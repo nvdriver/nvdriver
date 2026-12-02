@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
+PCI_DEVICES = Path("/sys/bus/pci/devices")
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
 VMLINUZ = ROOT / "target/vm/vmlinuz"
@@ -83,10 +84,6 @@ def stage_kmod(src: Path, dst_dir: Path, mod_name: str) -> Path:
 def check_clean_unload(out: str, driver: str) -> bool:
     """Verify clean driver teardown for pre-GSP (GV100/Maxwell/Pascal) and GSP-RM GPUs."""
     return evaluate_clean_unload(driver, out)
-
-
-def sh(cmd: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, shell=True, text=True, capture_output=True, check=check, timeout=timeout)
 
 
 def pci_slot_prefix(bdf: str) -> str:
@@ -305,30 +302,54 @@ def check_no_active_gpu_clients(
         )
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
-    iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
+def validate_device(bdf: str, no_rebind: bool) -> str | None:
+    device = PCI_DEVICES / bdf
+    vendor = (device / "vendor").read_text().strip()
+    pci_class = int((device / "class").read_text(), 16)
+    if vendor != "0x10de" or pci_class >> 16 != 3:
+        raise RuntimeError(f"{bdf} is not an NVIDIA display or 3D controller")
+    iommu_dir = device / "iommu_group/devices"
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
     members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
 
-    # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
+    if no_rebind:
+        for member in members:
+            driver = pci_driver(PCI_DEVICES / member)
+            if driver != "vfio-pci":
+                raise RuntimeError(f"{member} is bound to {driver or 'no driver'}; --no-rebind requires vfio-pci")
+    return pci_driver(device)
+
+
+def pci_driver(device: Path) -> str | None:
+    driver = device / "driver"
+    return driver.resolve().name if driver.exists() else None
+
+
+def write_sysfs(path: Path, value: str) -> None:
+    subprocess.run(
+        ["sudo", "-n", "tee", str(path)], input=value + "\n", text=True,
+        stdout=subprocess.DEVNULL, check=True, timeout=20,
+    )
+
+
+def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
+    validate_device(bdf, no_rebind=False)
+    members = validate_iommu_group(bdf, [p.name for p in (PCI_DEVICES / bdf / "iommu_group/devices").iterdir()])
+    drivers = {member: pci_driver(PCI_DEVICES / member) for member in members}
     if not force_unbind:
-        for dev in members:
-            drv_link = Path(f"/sys/bus/pci/devices/{dev}/driver")
-            if drv_link.exists() and drv_link.resolve().name == "nvidia":
-                check_no_active_gpu_clients(dev)
+        for member, driver in drivers.items():
+            if driver == "nvidia":
+                check_no_active_gpu_clients(member)
 
-    # Bind every member of the same-slot IOMMU group to vfio-pci so VFIO group ownership succeeds.
-    for dev in members:
-        drv_link = Path(f"/sys/bus/pci/devices/{dev}/driver")
-        if drv_link.exists():
-            drv = drv_link.resolve().name
-            if drv == "vfio-pci":
-                continue
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
-
-        sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
-        sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+    pci_drivers = PCI_DEVICES.parent / "drivers"
+    for member, driver in drivers.items():
+        if driver == "vfio-pci":
+            continue
+        if driver:
+            write_sysfs(pci_drivers / driver / "unbind", member)
+        write_sysfs(PCI_DEVICES / member / "driver_override", "vfio-pci")
+        write_sysfs(pci_drivers / "vfio-pci/bind", member)
 
 
 def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set[str]] = None) -> Tuple[str, Optional[Path]]:
@@ -399,7 +420,9 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path,
+                    initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False,
+                    *, guest_timeout: int = 90) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -439,7 +462,12 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
 
     if not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+        with tempfile.TemporaryDirectory(dir=VMLINUZ.parent) as staging:
+            image_path = Path(staging) / "vmlinuz"
+            with image_path.open("wb") as image:
+                subprocess.run(["sudo", "-n", "cat", f"/boot/vmlinuz-{kver}"], stdout=image,
+                               check=True, timeout=60)
+            image_path.replace(VMLINUZ)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
@@ -530,9 +558,9 @@ mount -t tmpfs tmpfs /tmp
 echo "NV_RS_VFIO_BOOT_OK"
 {kmod_insmod_lines}
 
-mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr || poweroff -f
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo || poweroff -f
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -570,7 +598,8 @@ if [ "$GPU_COUNT" -eq 0 ]; then
 fi
 {load_block}
 echo "NV_RS_VFIO_RUN_START"
-{guest_cmd}
+export GPU_BDF GPU_BDFS GPU_BDF_LIST GPU_COUNT
+timeout -k 5 {guest_timeout} /bin/sh -c {shlex.quote(guest_cmd)}
 RC=$?
 echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
@@ -581,7 +610,19 @@ poweroff -f
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
-    sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
+    with tempfile.TemporaryDirectory(dir=out_dir) as staging:
+        archive_path = Path(staging) / "initramfs.gz"
+        with tempfile.TemporaryFile() as files, tempfile.TemporaryFile() as archive:
+            subprocess.run(["find", ".", "-print0"], cwd=fs, stdout=files, check=True, timeout=60)
+            files.seek(0)
+            subprocess.run(["cpio", "--null", "-o", "-H", "newc"], cwd=fs, stdin=files,
+                           stdout=archive, check=True, timeout=60)
+            archive.seek(0)
+            with archive_path.open("wb") as output:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0,
+                                   compresslevel=1) as compressed:
+                    shutil.copyfileobj(archive, compressed)
+        archive_path.replace(initramfs_path)
 
 
 def _check(cond: bool, msg: str) -> None:
@@ -754,6 +795,7 @@ def main() -> int:
         help="attach a raw block device read-only as virtio-blk and mount it in the guest "
         "(9p is single-threaded and far too slow for multi-GiB model loads); repeatable",
     )
+    ap.add_argument("--no-rebind", action="store_true", help="Require GPUs already bound to vfio-pci")
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
@@ -761,16 +803,36 @@ def main() -> int:
     ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
-        help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
+        help="Command to execute inside the guest VM with /repo read-only and /tmp writable ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
-    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    bdfs = [bdf.lower() for bdf in args.bdf] if args.bdf else ["0000:b3:00.0"]
+    if any(not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", bdf) for bdf in bdfs):
+        ap.error("--bdf requires a full PCI address of the form dddd:bb:dd.f")
+    if len(set(bdfs)) != len(bdfs):
+        ap.error("each PCI address may only be selected once")
+    if args.timeout <= 0:
+        ap.error("--timeout must be positive")
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
+        return 1
+    tasks = subprocess.check_output(["ps", "-eo", "stat=,comm="], text=True, timeout=5)
+    if any(re.match(r"\s*D\S*\s+\S*(?:nv_open_q|nvidia)", line) for line in tasks.splitlines()):
+        print("ABORT: an NVIDIA task is in uninterruptible sleep")
+        return 1
+
+    try:
+        for bdf in bdfs:
+            validate_device(bdf, args.no_rebind)
+    except (OSError, ValueError, RuntimeError) as err:
+        print(f"ABORT: cannot pass through selected GPUs: {err}", file=sys.stderr)
+        return 1
+    if not Path("/dev/kvm").exists() or not shutil.which("qemu-system-x86_64"):
+        print("ABORT: KVM and qemu-system-x86_64 are required", file=sys.stderr)
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
@@ -803,9 +865,13 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    build_initramfs(
+        args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
+        mount_block, bool(args.extra_blk), guest_timeout=args.timeout,
+    )
+    if not args.no_rebind:
+        for bdf in bdfs:
+            ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
 
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
@@ -844,7 +910,7 @@ def main() -> int:
                 "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=args.rombar_off, romfile=args.romfile),
             ]
     qemu_cmd += [
-        "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none",
+        "-virtfs", f"local,path={ROOT},mount_tag=repo,security_model=none,readonly=on",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         *extra_args,
         "-kernel", str(VMLINUZ),

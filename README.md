@@ -210,7 +210,7 @@ echo 172 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1290 M
 ### Safe Live Testing in a Disposable VFIO VM
 ```sh
 # Single-GPU CUDA Parity Suite v19 on a VFIO-bound Tesla V100
-sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
+sudo python3 tools/vm/run_vfio_guest.py --no-rebind --bdf 0000:b3:00.0 --driver rust
 ```
 
 ---

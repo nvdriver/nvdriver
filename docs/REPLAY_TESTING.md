@@ -30,6 +30,15 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
   alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
   `replay_live.sh` and `replay_diff.py golden`.
 
+Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed to try async writes
+to the JSONL capture file. The recorder batches records into 64 KiB writes, keeps one append in
+flight while the workload continues, and drains the final batch on normal exit. Forced termination
+can lose the final buffered data. It uses synchronous writes when the kernel disallows ring setup.
+This setting applies to trace output. CUDA and RM/UVM calls use their existing interfaces.
+Recordings can contain process data. The capture script creates new outputs with a private umask
+and stops on failed, empty, or timed-out captures before replay or baseline updates. Each workload
+has a 20-second timeout unless `NV_CAPTURE_TIMEOUT` or `CAPTURE_TIMEOUT` is set.
+
 ## Re-recording (needs the user's explicit yes)
 
 The swap unloads `nvidia_rs` and loads the stock modules built for the running kernel

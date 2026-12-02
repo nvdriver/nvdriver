@@ -1,9 +1,9 @@
 //! Reusable `no_std` growable kernel slab (`KernelVec<T>`) backed by
 //! `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree`.
 //!
-//! Growth and insertion copy bytes using byte-wise volatile reads/writes on
-//! `MaybeUninit<u8>` so LLVM never emits `memcpy`/`memset`/`memmove` GOT
-//! relocations or SIMD vector instructions in `nvidia_rs.ko`.
+//! Growth uses the kernel's owned-memory copy adapter. Insertion uses volatile
+//! byte copies to avoid compiler-emitted runtime calls or SIMD instructions.
+use core::alloc::Layout;
 use core::ffi::c_void;
 use core::mem::{self, MaybeUninit};
 use core::{ptr, slice};
@@ -11,6 +11,7 @@ use core::{ptr, slice};
 unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
 }
 
 const INITIAL_CAP: usize = 8;
@@ -37,14 +38,13 @@ impl<T> KernelVec<T> {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        if self.ptr.is_null() || self.len == 0 {
+        if self.is_empty() {
             &[]
         } else {
             // SAFETY: `self.ptr` points to `self.cap >= self.len` initialized elements
@@ -55,7 +55,7 @@ impl<T> KernelVec<T> {
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        if self.ptr.is_null() || self.len == 0 {
+        if self.is_empty() {
             &mut []
         } else {
             // SAFETY: exclusive `&mut self`; `self.ptr` holds `self.len` initialized elements.
@@ -92,33 +92,31 @@ impl<T> KernelVec<T> {
                 None => return false,
             }
         };
-        let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+        let Ok(layout) = Layout::array::<T>(new_cap) else {
             return false;
         };
         // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed `kvzalloc` memory or NULL on OOM.
-        let new_raw = unsafe { nv_rs_uvm_kvzalloc(new_bytes) };
+        let new_raw = unsafe { nv_rs_uvm_kvzalloc(layout.size()) }.cast::<T>();
         if new_raw.is_null() {
             return false;
         }
-        if !self.ptr.is_null() && self.len > 0 {
-            let old_bytes = self.len * elem_size;
-            let src = self.ptr.cast::<MaybeUninit<u8>>();
-            let dst = new_raw.cast::<MaybeUninit<u8>>();
-            // Byte-wise volatile copy prevents LLVM from emitting `memcpy` GOT relocations
-            // or SIMD instructions while preserving any struct padding bytes.
-            for i in 0..old_bytes {
-                // SAFETY: `src` has `old_bytes` valid bytes and `dst` has `new_bytes >= old_bytes`
-                // writable bytes; allocations are disjoint.
-                unsafe {
-                    ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                }
+        if !new_raw.is_aligned() {
+            // SAFETY: The raw allocation can be freed without interpreting it as a `T`.
+            unsafe { nv_rs_uvm_kvfree(new_raw.cast()) };
+            return false;
+        }
+        if !self.is_empty() {
+            // SAFETY: The allocations are disjoint and both cover `self.len` elements.
+            // The adapter copies their object representation, including padding.
+            unsafe {
+                nv_rs_copy_owned(new_raw.cast(), self.ptr.cast(), self.len * elem_size);
             }
         }
         if !self.ptr.is_null() {
             // SAFETY: `self.ptr` was allocated by `nv_rs_uvm_kvzalloc`.
             unsafe { nv_rs_uvm_kvfree(self.ptr.cast()) };
         }
-        self.ptr = new_raw.cast::<T>();
+        self.ptr = new_raw;
         self.cap = new_cap;
         true
     }

@@ -91,13 +91,21 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
             ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c",
+                 'printf "{}\\n" >> "$NV_CAPTURE_OUT"; echo hi'],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
+
+            empty_ok = subprocess.run(
+                ["sh", tmp_script, "run", "sub/empty_ok", "--", "true"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(empty_ok.returncode, 1, empty_ok.stdout + empty_ok.stderr)
 
             fail = subprocess.run(
                 ["sh", tmp_script, "run", "sub/fail_case", "--", "sh", "-c", "exit 7"],
