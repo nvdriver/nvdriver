@@ -1,0 +1,198 @@
+"""Numerical and synchronization tests for the PyTorch update helper."""
+from contextlib import contextmanager, redirect_stdout
+from datetime import timedelta
+import importlib.util
+from io import StringIO
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from pytorch_training_perf import train_update
+
+
+class UpdateScheduling(unittest.TestCase):
+    def test_accumulation_defers_forward_and_backward_and_steps_scaler_once(self):
+        sync = True
+        trace = []
+
+        class Model:
+            def __call__(self, inputs):
+                trace.append(("forward", sync))
+                return inputs
+
+            @contextmanager
+            def no_sync(self):
+                nonlocal sync
+                sync = False
+                try:
+                    yield
+                finally:
+                    sync = True
+
+        class Loss:
+            def __truediv__(self, elements):
+                trace.append(("denominator", elements))
+                return self
+
+            def backward(self):
+                trace.append(("backward", sync))
+
+            def detach(self):
+                return self
+
+        model, optimizer, scaler = Model(), Mock(), Mock()
+        scaler.scale.side_effect = lambda loss: loss
+        batches = [(0, SimpleNamespace(numel=lambda size=size: size)) for size in (5, 2, 1)]
+        train_update(model, optimizer, batches, lambda *_: Loss(), scaler=scaler)
+        self.assertEqual(trace, [("forward", False), ("denominator", 8), ("backward", False),
+                                 ("forward", False), ("denominator", 8), ("backward", False),
+                                 ("forward", True), ("denominator", 8), ("backward", True)])
+        optimizer.zero_grad.assert_called_once_with(set_to_none=True)
+        optimizer.step.assert_not_called()
+        self.assertEqual(scaler.scale.call_count, 3)
+        scaler.step.assert_called_once_with(optimizer)
+        scaler.update.assert_called_once_with()
+
+    def test_empty_batch_does_not_touch_optimizer(self):
+        optimizer = Mock()
+        for batches in ([], [(0, SimpleNamespace(numel=lambda: 0))]):
+            with self.assertRaisesRegex(ValueError, "nonempty microbatches"):
+                train_update(Mock(), optimizer, batches, Mock())
+        optimizer.zero_grad.assert_not_called()
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
+class TorchMath(unittest.TestCase):
+    def test_uneven_microbatches_match_one_full_batch_update(self):
+        import torch
+
+        torch.manual_seed(42)
+        model = torch.nn.Linear(3, 2, dtype=torch.float64)
+        reference = torch.nn.Linear(3, 2, dtype=torch.float64)
+        reference.load_state_dict(model.state_dict())
+        x = torch.randn(7, 3, dtype=torch.float64)
+        y = torch.randn(7, 2, dtype=torch.float64)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
+        reference_opt = torch.optim.SGD(reference.parameters(), lr=0.2)
+        sum_loss = lambda result, target: torch.nn.functional.mse_loss(result, target, reduction="sum")
+        train_update(model, optimizer, list(zip(x.split((4, 2, 1)), y.split((4, 2, 1)))), sum_loss)
+        torch.nn.functional.mse_loss(reference(x), y).backward()
+        reference_opt.step()
+        for actual, expected in zip(model.parameters(), reference.parameters()):
+            torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+
+    def test_ignored_labels_use_the_supplied_valid_count(self):
+        import torch
+
+        torch.manual_seed(42)
+        model = torch.nn.Linear(3, 2, dtype=torch.float64)
+        reference = torch.nn.Linear(3, 2, dtype=torch.float64)
+        reference.load_state_dict(model.state_dict())
+        x = torch.randn(5, 3, dtype=torch.float64)
+        target = torch.tensor([0, 1, -100, 1, -100])
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.2)
+        loss_sum = lambda result, labels: torch.nn.functional.cross_entropy(result, labels, reduction="sum")
+        train_update(model, optimizer, list(zip(x.split(2), target.split(2))), loss_sum, loss_normalizer=3)
+        torch.nn.functional.cross_entropy(reference(x), target).backward()
+        reference_optimizer.step()
+        for actual, expected in zip(model.parameters(), reference.parameters()):
+            torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+
+    def test_nccl_parity_rejects_reduce_scatter_mismatch(self):
+        import pytorch_nccl_cudnn_parity as parity
+
+        rendezvous_paths = []
+        last_row = 6.0
+        results = Mock()
+
+        def fake_spawn(_worker, args, nprocs, join):
+            ranks, queue, store = args
+            self.assertEqual((ranks, nprocs, join), (2, 2, True))
+            self.assertTrue(Path(store).parent.is_dir())
+            self.assertIs(queue, results)
+            rendezvous_paths.append(store)
+            common = {name: "fixture" for name in ("all_reduce_digest", "broadcast_digest",
+                                                  "all_gather_digest", "ddp_weight_digest")}
+            results.get.side_effect = [
+                dict(common, rank=0, all_reduce_val=3.0, reduce_scatter_val=3.0),
+                dict(common, rank=1, all_reduce_val=3.0, reduce_scatter_val=last_row),
+            ]
+
+        with (
+            patch.object(parity.torch.cuda, "device_count", return_value=2),
+            patch.object(parity.torch.backends.cudnn, "version", return_value=None),
+            patch.object(parity.torch.cuda.nccl, "version", return_value=(2, 21)),
+            patch.object(parity.torch.cuda, "get_device_name", return_value="fixture"),
+            patch.object(parity, "run_single_gpu_suite", return_value={}),
+            patch.object(parity.mp, "get_context", return_value=SimpleNamespace(Queue=lambda: results)),
+            patch.object(parity.mp, "spawn", side_effect=fake_spawn),
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(parity.main(), 0)
+            last_row = 9.0
+            self.assertEqual(parity.main(), 1)
+        self.assertEqual(len(set(rendezvous_paths)), 2)
+        self.assertTrue(all(not Path(path).parent.exists() for path in rendezvous_paths))
+
+
+def check_ddp():
+    """Run under torchrun to count actual Gloo bucket reductions."""
+    import torch
+    import torch.distributed as dist
+    from torch.distributed.algorithms.ddp_comm_hooks.default_hooks import allreduce_hook
+
+    torch.set_num_threads(1)
+    rank = int(os.environ["RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    path = os.environ.get("NV_RS_TEST_FILESTORE")
+    kwargs = {"store": dist.FileStore(path, world_size), "rank": rank, "world_size": world_size} if path else {}
+    dist.init_process_group("gloo", timeout=timedelta(seconds=30), **kwargs)
+    try:
+        generator = torch.Generator().manual_seed(200 + rank)
+        batches = [(torch.randn(n, 3, generator=generator, dtype=torch.float64),
+                    torch.randn(n, 2, generator=generator, dtype=torch.float64)) for n in (4, 2, 1)]
+        weights, counts = [], []
+        for sync_each in (True, False):
+            torch.manual_seed(42)
+            model = torch.nn.parallel.DistributedDataParallel(
+                torch.nn.Linear(3, 2, dtype=torch.float64), gradient_as_bucket_view=True,
+            )
+            calls = []
+
+            def count_hook(state, bucket):
+                calls.append(bucket.index())
+                return allreduce_hook(state, bucket)
+
+            model.register_comm_hook(dist.group.WORLD, count_hook)
+            optimizer = torch.optim.SGD(model.parameters(), lr=0.2)
+            loss_sum = lambda result, target: torch.nn.functional.mse_loss(result, target, reduction="sum")
+            for _ in range(3):
+                calls.clear()
+                train_update(model, optimizer, batches, loss_sum, sync_each=sync_each)
+                assert len(calls) == (3 if sync_each else 1), calls
+            # This small model fits in one reduction bucket shared by both gradients.
+            grad_storage = {p.grad.untyped_storage().data_ptr() for p in model.parameters()}
+            assert len(grad_storage) == 1, grad_storage
+            weights.append(tuple(parameter.detach() for parameter in model.parameters()))
+            counts.append(len(calls))
+        assert counts == [3, 1], counts
+        for actual, reference in zip(*weights):
+            torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
+        if rank == 0:
+            print(json.dumps({"passed": True, "ranks": dist.get_world_size(), "reductions_each": 3,
+                              "reductions_update": 1}))
+    finally:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--ddp"]:
+        check_ddp()
+    else:
+        unittest.main()

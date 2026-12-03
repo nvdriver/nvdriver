@@ -1,0 +1,207 @@
+"""Offline tests for model loading using sparse GGUF and runtime fixtures."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).resolve().parents[1] / "tools/llama_cpp_load.py"
+MIB = 1024**2
+
+
+def string(value):
+    encoded = value.encode()
+    return struct.pack("<Q", len(encoded)) + encoded
+
+
+def write_gguf(path, *, size=4096, split=None, active=8, tensors=1):
+    values = [
+        ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 2) + string("a") + string("b")),
+        ("general.architecture", 8, string("step5")),
+        ("step5.block_count", 4, struct.pack("<I", 92)),
+    ]
+    if active is not None:
+        values += [("step5.expert_count", 4, struct.pack("<I", 352)),
+                   ("step5.expert_used_count", 4, struct.pack("<I", active))]
+    if split:
+        values.extend((key, 2, struct.pack("<H", value))
+                      for key, value in zip(("split.no", "split.count"), split))
+    with path.open("wb") as stream:
+        stream.write(struct.pack("<4sIQQ", b"GGUF", 3, tensors, len(values)))
+        for key, kind, value in values:
+            stream.write(string(key) + struct.pack("<I", kind) + value)
+        if tensors:
+            stream.write(string("fixture.weight") + struct.pack("<IQIQ", 1, 1, 0, 0))
+            stream.write(b"\0" * (-stream.tell() % 32) + struct.pack("<f", 1.0))
+        stream.truncate(size)
+
+
+class ModelLoadTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.model = self.root / "model.gguf"
+        write_gguf(self.model)
+        self.binary = self.root / "llama-completion"
+
+    def invoke(self, *args, model=None, gpu="8,12", env=None):
+        return subprocess.run([sys.executable, str(TOOL), str(model or self.model), "--gpu-mib", gpu,
+                               "--reserve-mib", "2", "--binary", str(self.binary), *args],
+                              capture_output=True, text=True, timeout=10, env=env)
+
+    def mock_runtime(self, help_flags="--cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
+                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True):
+        memory = "CUDA0" if cuda else "CUDA_Host"
+        self.binary.write_text(f"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if '--help' in sys.argv:
+    print('--no-warmup --perf ' + {help_flags!r})
+    sys.exit(0)
+assert 'LLAMA_ARG_HF_REPO' not in os.environ
+assert '--no-warmup' in sys.argv
+if '--file' in sys.argv:
+    assert int(sys.argv[sys.argv.index('-n') + 1]) > 0
+    print('synthetic output')
+    print('llama_perf_context_print: prompt eval time = 5 ms / 3 tokens (1.67 ms per token, 600.00 tokens per second)', file=sys.stderr)
+    print('llama_perf_context_print:        eval time = 10 ms / 2 runs (5 ms per token, 200.00 tokens per second)', file=sys.stderr)
+else:
+    assert sys.argv[sys.argv.index('-n') + 1] == '0'
+    assert sys.argv[sys.argv.index('-p') + 1].strip()
+if '--prompt-cache' in sys.argv:
+    path = Path(sys.argv[sys.argv.index('--prompt-cache') + 1])
+    if '--prompt-cache-ro' in sys.argv:
+        assert path.read_bytes() == b'fixture prompt state'
+    else:
+        path.write_bytes(b'fixture prompt state')
+    if 'FIXTURE_EXIT_FAILURE' in os.environ:
+        sys.exit(1)
+print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
+print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
+""")
+        self.binary.chmod(0o700)
+
+    def test_prints_a_plan_without_launching_runtime(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["gpu_weight_budget_mib"], [6, 10])
+        self.assertEqual(plan["cpu_experts"], "0")
+        self.assertEqual((plan["expert_count"], plan["active_experts"]), (352, 8))
+        self.assertIn("6,10", plan["command"])
+
+    def test_metadata_only_first_shard_requires_a_weight_shard(self):
+        first = self.root / "model-00001-of-00002.gguf"
+        second = self.root / "model-00002-of-00002.gguf"
+        write_gguf(first, split=(0, 2), tensors=0)
+        write_gguf(second, split=(1, 2))
+        planned = self.invoke(model=second)
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(json.loads(planned.stdout)["model"], str(first))
+        write_gguf(second, split=(1, 2), tensors=0)
+        self.assertNotEqual(self.invoke(model=first).returncode, 0)
+        write_gguf(self.model, tensors=0)
+        self.assertNotEqual(self.invoke().returncode, 0)
+
+    def test_dense_models_are_supported_without_cpu_expert_flags(self):
+        write_gguf(self.model, size=18 * MIB, active=None)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertIsNone(plan["expert_count"])
+        self.assertIn("--fit", plan["command"])
+        self.assertNotIn("--cpu-moe", plan["command"])
+        explicit = json.loads(self.invoke("--gpu-layers", "20").stdout)["command"]
+        self.assertEqual(explicit[explicit.index("-ngl") + 1], "20")
+        self.assertNotIn("--fit", explicit)
+        self.assertIn("requires a MoE model", self.invoke("--cpu-experts", "all").stderr)
+
+    def test_sums_shards_and_selects_host_experts_when_weights_exceed_budget(self):
+        part1 = self.root / "model-00001-of-00002.gguf"
+        part2 = self.root / "model-00002-of-00002.gguf"
+        write_gguf(part1, size=9 * MIB, split=(0, 2))
+        write_gguf(part2, size=9 * MIB, split=(1, 2))
+        result = self.invoke(model=part2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["model"], str(part1))
+        self.assertEqual(plan["model_bytes"], 18 * MIB)
+        self.assertEqual(plan["outside_gpu_budget_bytes"], 2 * MIB)
+        self.assertIn("--cpu-moe", plan["command"])
+        part2.unlink()
+        self.assertIn("model-00002-of-00002.gguf", self.invoke(model=part1).stderr)
+
+    def test_rejects_wrong_shard_number_and_invalid_metadata(self):
+        part1 = self.root / "test-00001-of-00002.gguf"
+        part2 = self.root / "test-00002-of-00002.gguf"
+        write_gguf(part1, split=(0, 2))
+        write_gguf(part2, split=(0, 2))
+        self.assertIn("split metadata does not match", self.invoke(model=part1).stderr)
+        write_gguf(self.model, active=353)
+        self.assertIn("invalid MoE expert counts", self.invoke().stderr)
+        self.model.write_bytes(b"GGUF")
+        self.assertIn("truncated GGUF", self.invoke().stderr)
+
+    def test_profiles_load_with_cpu_expert_layers_and_optional_direct_io(self):
+        self.mock_runtime()
+        result = self.invoke("--run", "--cpu-experts", "8", "--load-mode", "dio",
+                             env=dict(os.environ, LLAMA_ARG_HF_REPO="unused"))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["cuda_model_mib"], {"CUDA0": 12.5})
+        self.assertEqual(data["runtime_load_ms"], 42.5)
+        self.assertIn("--n-cpu-moe", data["placement"]["command"])
+
+    def test_runtime_must_support_requested_options_and_use_cuda(self):
+        self.mock_runtime(help_flags="--cpu-moe", cuda=False)
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("does not advertise --n-cpu-moe", result.stdout)
+        result = self.invoke("--run")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no CUDA model buffers", result.stdout)
+
+    def test_profiles_inference_and_reuses_only_matching_prompt_cache(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        cache = self.root / "cache"
+        arguments = ("--run", "--prompt-file", str(prompt), "--tokens", "8", "--threads", "4",
+                     "--threads-batch", "8", "--batch-size", "256", "--ubatch-size", "128",
+                     "--flash-attn", "auto", "--prompt-cache-dir", str(cache))
+        first = json.loads(self.invoke(*arguments).stdout)
+        self.assertTrue(first["passed"], first)
+        self.assertEqual(first["prompt_cache"], "created")
+        self.assertEqual(first["prompt_eval"], {"count": 3, "tokens_per_second": 600.0})
+        self.assertEqual(first["decode_eval"], {"count": 2, "tokens_per_second": 200.0})
+        cmd = first["placement"]["command"]
+        self.assertEqual(cmd[cmd.index("--threads-batch") + 1], "8")
+        self.assertEqual(cmd[cmd.index("--ubatch-size") + 1], "128")
+        self.assertEqual(first["output_text"], "synthetic output")
+        second = json.loads(self.invoke(*arguments).stdout)
+        self.assertTrue(second["passed"], second)
+        self.assertEqual(second["prompt_cache"], "provided")
+        prompt.write_text("two prompt")
+        third = json.loads(self.invoke(*arguments).stdout)
+        self.assertTrue(third["passed"], third)
+        self.assertEqual(third["prompt_cache"], "created")
+        self.assertEqual(len(list(cache.glob("*.cache"))), 2)
+
+    def test_failed_runtime_cannot_publish_prompt_state(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        cache = self.root / "cache"
+        result = self.invoke("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache),
+                             env=dict(os.environ, FIXTURE_EXIT_FAILURE="1"))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["prompt_cache"], "not_written")
+        self.assertEqual(list(cache.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
