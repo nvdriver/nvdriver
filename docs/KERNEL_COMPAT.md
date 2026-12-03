@@ -21,6 +21,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `fb_is_primary_device()` → `video_is_primary_device()` in `<asm/video.h>` | declaration in `asm/video.h` (**6.9**); before it `vga_default_device()` | `ga10x_adapter.c` (via `NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE` from `kernel-open/Kbuild`) |
 | `pci_resize_resource(..., exclude_bars)` | declaration in `pci.h` (6.19, backported to 6.18 stable), else **6.19** / `UTS_UBUNTU_RELEASE_ABI` | `pci_adapter.c` ×2 (via `NV_RS_PCI_RESIZE_EXCLUDE_BARS` from `kernel-open/Kbuild`) |
 | `drm_driver.date` (field removed) | **6.14** | `nvidia-drm/nvidia_rs_drm.c` |
+| `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |

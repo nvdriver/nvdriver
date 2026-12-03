@@ -9,6 +9,7 @@
 #include <linux/string.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "platform_driver.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
@@ -429,11 +430,20 @@ int nv_rs_pci_driver_register(void)
     error = nv_rs_gpu_owner_queue_init();
     if (error) return error;
     error = pci_register_driver(&nv_rs_driver);
-    if (error) nv_rs_gpu_owner_queue_destroy();
+    if (error) {
+        nv_rs_gpu_owner_queue_destroy();
+        return error;
+    }
+    error = nv_rs_platform_driver_register();
+    if (error) {
+        pci_unregister_driver(&nv_rs_driver);
+        nv_rs_gpu_owner_queue_destroy();
+    }
     return error;
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
     /* External GPU leases pin the module. Base-only removal may queue cleanup
      * during exit; the owner queue waits for every pending timer/worker owner. */
