@@ -1,7 +1,7 @@
 //! CPU timeout configuration at the adapter factory boundary.
 use crate::{
     acr_bringup, bar1_bringup, device_software, fifo_bringup,
-    firmware_pack::{self, LoadedPack},
+    firmware_pack::{self, FirmwareBytes, LoadedPack},
     gpu::{GpuLease, LockedGpuRegisters},
     gpu_registry, gr_bringup,
     hypervisor::BuildProduct,
@@ -1766,6 +1766,94 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+const NOTE_LEGACY_VPR_SCRUB: u32 = 0x4c47_0230;
+const NOTE_LEGACY_VPR_SCRUB_MB0: u32 = 0x4c47_0231;
+
+struct ScrubIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    error: i32,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.guard.read(offset).map_err(|error| {
+            self.error = error;
+            NvStatus(0x40)
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.guard.write(offset, value).map_err(|error| {
+            self.error = error;
+            NvStatus(0x40)
+        })
+    }
+}
+
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
+    fn delay_us(&mut self, microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+const fn gp10x_vpr_scrubber_path(
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Option<&'static [u8]> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    match chip_id {
+        ChipId::Gp102 => Some(b"nvidia/gp102/nvdec/scrubber.bin\0"),
+        ChipId::Gp104 => Some(b"nvidia/gp104/nvdec/scrubber.bin\0"),
+        ChipId::Gp106 => Some(b"nvidia/gp106/nvdec/scrubber.bin\0"),
+        ChipId::Gp107 => Some(b"nvidia/gp107/nvdec/scrubber.bin\0"),
+        ChipId::Gp108 => Some(b"nvidia/gp108/nvdec/scrubber.bin\0"),
+        _ => None,
+    }
+}
+
+/// Runs the NVDEC scrubber when the VBIOS left the video protected region locked, before
+/// ACR/WPR or VRAM writes run. Nothing is touched when it is not locked. Unlike Nouveau,
+/// a locked region without the scrubber file is an error: ACR/PRAMIN cannot run under it.
+#[inline(never)]
+unsafe fn scrub_protected_video(
+    lease: &GpuLease,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    let Some(path) = gp10x_vpr_scrubber_path(chip_id) else {
+        return Ok(());
+    };
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let pci = guard.pci_token();
+    let mut io = ScrubIo {
+        guard: &mut guard,
+        error: -5,
+    };
+    let required = scrub::scrub_required(&mut io);
+    if !required.map_err(|_| io.error)? {
+        return Ok(());
+    }
+    drop(guard);
+    let blob = unsafe { FirmwareBytes::request(pci, path)? };
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let mut io = ScrubIo {
+        guard: &mut guard,
+        error: -5,
+    };
+    let result = scrub::scrub(&mut io, blob.bytes());
+    let (code, error) = match result {
+        Ok(()) => (0, 0),
+        Err(Error::Register(_)) => (1, io.error),
+        Err(Error::Image) => (2, -22),
+        Err(Error::NoEngine) => (3, -19),
+        Err(Error::Timeout) => (4, -110),
+        Err(Error::Mailbox(mailbox)) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB_MB0, mailbox) };
+            (5, -5)
+        }
+        Err(Error::StillLocked) => (6, -5),
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB, code) };
+    if error == 0 { Ok(()) } else { Err(error) }
+}
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2357,6 +2445,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+
+    unsafe { scrub_protected_video(lease, profile.id)? };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
