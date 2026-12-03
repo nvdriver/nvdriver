@@ -58,19 +58,6 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
-    arch_mode: EngineArchMode,
-}
-
-// The GP102 pre-acknowledgement GR fault capture is a diagnostic outside the
-// MMIO order under test. Keep the fixture engine off GP102 so it stays idle.
-#[allow(dead_code)]
-enum ChipId {
-    Gp102,
-}
-#[allow(dead_code)]
-enum EngineArchMode {
-    VoltaGv100,
-    Pascal(ChipId),
 }
 
 fn clear_pgraph_exceptions(_: &mut LiveEngine, _: bool) -> Result<(), NvStatus> {
@@ -82,6 +69,12 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    // The GP102 pre-acknowledgement GR fault capture is a diagnostic outside
+    // the MMIO order under test. Keep it disabled in the fixture.
+    fn gr_diag_enabled(&self) -> bool {
+        false
+    }
+
     fn log_gr_interrupt_state(&mut self, _: u32) {}
 
     /* ENGINE_METHODS */
@@ -89,7 +82,7 @@ impl LiveEngine {
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, arch_mode: EngineArchMode::VoltaGv100 }.service_interrupts();
+    LiveEngine { active: true, pci: &mut pci }.service_interrupts();
     pci.accesses
 }
 
