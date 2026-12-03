@@ -77,6 +77,7 @@ fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
 }
 
 mod kernel_alloc {
+    use core::alloc::Layout;
     use core::ffi::c_void;
     use core::mem::{self, MaybeUninit};
     use core::{ptr, slice};
@@ -85,13 +86,14 @@ mod kernel_alloc {
     unsafe extern "C" {
         fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void;
         fn nv_rs_rmapi_kvfree(ptr: *mut c_void);
+        fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
     }
 
     const INITIAL_CAP: usize = 16;
 
     /// Growable kernel-heap array backed by `nv_rs_rmapi_kvzalloc`/`nv_rs_rmapi_kvfree`.
-    /// Uses byte-wise volatile copies so LLVM never emits `memcpy`/`memset`/`memmove`
-    /// GOT relocations or SIMD instructions.
+    /// Growth uses the owned-memory copy adapter. Insertion uses volatile byte
+    /// copies to keep compiler-emitted memory calls out of the Rust object.
     pub struct RmapiVec<T> {
         ptr: *mut T,
         len: usize,
@@ -147,27 +149,28 @@ mod kernel_alloc {
                     None => return false,
                 }
             };
-            let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+            let Ok(layout) = Layout::array::<T>(new_cap) else {
                 return false;
             };
-            let new_raw = unsafe { nv_rs_rmapi_kvzalloc(new_bytes) };
+            let new_raw = unsafe { nv_rs_rmapi_kvzalloc(layout.size()) }.cast::<T>();
             if new_raw.is_null() {
                 return false;
             }
+            if !new_raw.is_aligned() {
+                // Free the raw allocation without interpreting it as a T.
+                unsafe { nv_rs_rmapi_kvfree(new_raw.cast()) };
+                return false;
+            }
             if !self.ptr.is_null() && self.len > 0 {
-                let old_bytes = self.len * elem_size;
-                let src = self.ptr.cast::<MaybeUninit<u8>>();
-                let dst = new_raw.cast::<MaybeUninit<u8>>();
-                for i in 0..old_bytes {
-                    unsafe {
-                        ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-                    }
+                // The allocations are disjoint and both cover self.len elements.
+                unsafe {
+                    nv_rs_copy_owned(new_raw.cast(), self.ptr.cast(), self.len * elem_size);
                 }
             }
             if !self.ptr.is_null() {
                 unsafe { nv_rs_rmapi_kvfree(self.ptr.cast()) };
             }
-            self.ptr = new_raw.cast::<T>();
+            self.ptr = new_raw;
             self.cap = new_cap;
             true
         }
