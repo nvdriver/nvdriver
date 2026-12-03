@@ -51,7 +51,7 @@ class GuestReportTests(unittest.TestCase):
         return result["validation_errors"]
 
     def test_malformed_serial_result_writes_a_failed_report(self):
-        outcome = subprocess.CompletedProcess([], 0, '[timestamp] NV_RS_VM_PASS {"checks":wrong}\n', "")
+        outcome = subprocess.CompletedProcess([], 0, '[    3.712786] NV_RS_VM_PASS {"checks":wrong}\n', "")
         errors = self.run_fixture(lambda *args, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
 
@@ -61,6 +61,12 @@ class GuestReportTests(unittest.TestCase):
 
         errors = self.run_fixture(no_qemu)
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
+
+    def test_qemu_stderr_cannot_supply_guest_pass_markers(self):
+        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
+        result = subprocess.CompletedProcess([], 0, "", serial)
+        errors = self.run_fixture(lambda *args, **kwargs: result)
+        self.assertIn("expected one MSI and one INTx result", errors)
 
     def test_missing_build_artifact_writes_a_failed_report(self):
         (self.root / "target/vm/vmlinuz").unlink()

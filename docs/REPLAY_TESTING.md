@@ -75,8 +75,13 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `captures/NAME.jsonl`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.
-- `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript;
-  `diff` aligns a candidate with it step by step and gates on a baseline.
+- `tools/ioctl_capture/replay_diff.py`: `golden` reduces raw captures to a handle-free transcript.
+  `diff` checks status and size directly when the sequence of step keys matches, and aligns
+  other sequences before comparing them. Baseline entries cover one occurrence each. An absent
+  baseline starts with zero allowances. Unmatched RM control and allocation steps include the
+  parameter size in the baseline, so previous size-less entries for those steps need reconfirming.
+  Empty captures and records with missing required RM output fields leave the prior baseline in
+  place. Successful updates replace it atomically.
 - `captures/stock/*.jsonl`: raw stock recordings (evidence, category `[O]`). Not committed: they embed the GPU UUID. Re-record locally with `capture_stock.sh`.
 - `captures/golden/stock-620.73.04.json`, `controls.tsv`: normalised transcript and the control set.
 - `captures/golden/known-gaps.tsv`: controls the stock driver served that our 580-derived table does
@@ -86,8 +91,23 @@ The comparison does not validate GPU execution or memory contents.
   Ordinary comparisons report new and resolved divergences without rewriting the baseline;
   an explicit update can add or remove accepted divergences.
 - Workloads: `nvidia-smi -L`, `nvidia-smi`, `tools/ioctl_capture/cuda_basic.py` (cuInit, context,
-  alloc, H2D, D2H, free, destroy). Add a workload by recording it with `run` and listing it in
-  `replay_live.sh` and `replay_diff.py golden`.
+  alloc, H2D, D2H, free, destroy). The CUDA workload fails the capture if the round trip returns
+  different bytes or a CUDA operation fails, including cleanup. Add a workload by recording it
+  with `run` and listing it in `replay_live.sh` and `replay_diff.py golden`.
+
+Set `NV_CAPTURE_IO_URING=1` with the liburing development package installed for hybrid JSONL
+output. Encoded records under 64 KiB use direct writes. The first record at or above 64 KiB
+initializes the ring on demand. Each whole-record append completes before the ioctl wrapper
+returns, including when the application later calls `_exit` or `exec`. Forked children and late
+exit handlers use synchronous writes. The recorder also uses synchronous writes when the kernel
+or filesystem cannot use the ring.
+This setting applies to trace output. CUDA and RM/UVM calls use their existing interfaces.
+Recordings can contain process data. The capture script stages files privately and publishes a new
+trace only after a nonempty capture succeeds. Failed and timed-out captures leave the previous trace and its logs
+available and preserve attempt logs under a separate `NAME.failed.*` directory and stop replay before baseline updates. Read-only replay may compare a recorded
+`nvidia-smi` workload that returns an ordinary nonzero status. Launch failures, signals, timeouts,
+empty captures, and CUDA round-trip or cleanup failures stop replay before comparison. The timeout
+defaults to 20 seconds. Set `NV_CAPTURE_TIMEOUT` or its older alias `CAPTURE_TIMEOUT` to override it.
 
 ## Re-recording (needs the user's explicit yes)
 

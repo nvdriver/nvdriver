@@ -7,10 +7,17 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
-from guest_results import validate_guest_results
+from guest_results import module_result_lines, validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
+    def test_module_markers_accept_timestamps_and_reject_embedded_text(self):
+        serial = '\n'.join(['[    3.712786] NV_RS_VM_PASS {"checks":144}',
+                            'diagnostic: NV_RS_VM_PASS {"checks":1}',
+                            'NV_RS_VM_PASS {"checks":145}'])
+        self.assertEqual([json.loads(row) for row in module_result_lines(serial)],
+                         [{"checks": 144}, {"checks": 145}])
+
     def test_incomplete_and_differently_typed_json_records_are_rejected(self):
         report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
         serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
@@ -70,6 +77,9 @@ class ResultGate(unittest.TestCase):
                 with self.subTest(iommu=iommu, mutation=(field, value)):
                     self.assertTrue(validate_guest_results(modified, serial, iommu))
             for modified_serial in (serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "missing"),
+                                    serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "NV_RS_VM_CLEAN_UNLOAD_40"),
+                                    serial + "\nNV_RS_VM_CLEAN_UNLOAD_4\n",
+                                    serial.replace("NV_RS_VM_RMAPI_PASS", "diagnostic: NV_RS_VM_RMAPI_PASS", 1),
                                     serial + "\nNV_RS_VM_FAIL injected\n",
                                     serial + "\nrefcount_t: underflow\n",
                                     serial + "\nBUG: scheduling while atomic\n",

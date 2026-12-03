@@ -1,0 +1,134 @@
+"""Exercise the preload writer with a synthetic workload and no GPU I/O."""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / "tools/ioctl_capture/nv_ioctl_capture.c"
+FIXTURES = Path(__file__).resolve().parent
+
+
+class CaptureTests(unittest.TestCase):
+    def check_capture(self, flags, expect_ring=False):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            shim = work / "capture.so"
+            fixture = work / "fixture.so"
+            workload = work / "workload"
+            trace = work / "trace.jsonl"
+            cc = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
+            probe = ([str(FIXTURES / "uring_probe.c"), "-Wl,--wrap=io_uring_queue_init",
+                      "-Wl,--wrap=io_uring_submit_and_wait"] if flags else [])
+            subprocess.run(cc + ["-shared", "-fPIC", "-pthread", str(SOURCE), *probe,
+                                 "-o", str(shim), "-ldl", *flags], check=True)
+            subprocess.run(cc + ["-shared", "-fPIC", str(FIXTURES / "fixture.c"), "-o", str(fixture)], check=True)
+            subprocess.run(cc + [str(FIXTURES / "workload.c"), "-o", str(workload)], check=True)
+            env = dict(os.environ, NV_CAPTURE_OUT=str(trace), LD_PRELOAD=f"{shim}:{fixture}")
+            result = subprocess.run([workload], env=env, timeout=20, capture_output=True, check=True)
+            self.assertNotIn(b"NV_CAPTURE_ERROR", result.stderr)
+            if expect_ring:
+                self.assertNotIn(b"io_uring unavailable", result.stderr)
+            if probe and b"io_uring unavailable" not in result.stderr:
+                self.assertEqual(result.stderr.count(b"fixture: ring setup"), 1)
+                self.assertEqual(result.stderr.count(b"fixture: ring submit"), 24)
+
+            with trace.open() as stream:
+                records = [json.loads(line) for line in stream]
+            counts = Counter()
+            for record in records:
+                self.assertEqual(record["dev"], '/dev/nvidia"fixture\\device')
+                self.assertEqual(record["rc"], 0)
+                value = bytes.fromhex(record["pin"])
+                self.assertEqual(record["pin"], record["pout"])
+                self.assertEqual(value, value[:1] * len(value))
+                counts[(value[0], len(value))] += 1
+            self.assertEqual(counts, {(0x11, 16): 1, (0xAA, 65536): 24, (0xBB, 65536): 24,
+                                      (0x22, 64): 180, (0xCC, 8): 1})
+            trace.unlink()
+            result = subprocess.run([workload, "quick-exit"], env=env, timeout=20,
+                                    capture_output=True, check=True)
+            self.assertNotIn(b"NV_CAPTURE_ERROR", result.stderr)
+            if expect_ring:
+                self.assertNotIn(b"io_uring unavailable", result.stderr)
+            if probe and b"io_uring unavailable" not in result.stderr:
+                self.assertEqual(result.stderr.count(b"fixture: ring submit"), 1)
+            with trace.open() as stream:
+                sizes = [len(bytes.fromhex(json.loads(line)["pin"])) for line in stream]
+            self.assertEqual(sizes, [65536, 64])
+            trace.unlink()
+            result = subprocess.run([workload, "small-only"], env=env, timeout=20,
+                                    capture_output=True, check=True)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(len(bytes.fromhex(json.loads(trace.read_text())["pin"])), 4096)
+
+    def test_sync_capture(self):
+        self.check_capture([])
+
+    def test_optional_io_uring_capture(self):
+        flags = os.environ.get("NV_CAPTURE_TEST_URING_FLAGS")
+        if flags is None:
+            try:
+                flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "liburing"], text=True,
+                                                stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.CalledProcessError):
+                self.skipTest("liburing development flags unavailable")
+        self.check_capture(["-DNV_CAPTURE_IO_URING", *shlex.split(flags)],
+                           expect_ring=os.environ.get("NV_CAPTURE_TEST_REQUIRE_RING") == "1")
+
+    def test_stock_runner_keeps_last_trace_on_failure_and_replaces_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            tools = work / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            shutil.copy2(SOURCE, tools)
+            shutil.copy2(SOURCE.with_name("capture_stock.sh"), tools)
+            captures = work / "captures"
+            captures.mkdir()
+            commands = work / "bin"
+            commands.mkdir()
+            # Exercise shell publication without depending on the test host's GPU health.
+            for name, script in (("cat", "printf '0\\n'\n"), ("ps", "exit 0\n")):
+                stub = commands / name
+                stub.write_text("#!/bin/sh\n" + script)
+                stub.chmod(0o700)
+            env = dict(os.environ, PATH=f"{commands}:{os.environ['PATH']}")
+            sentinel = work / "sentinel"
+            sentinel.write_text("previous file\n")
+            trace = captures / "sample.jsonl"
+            trace.symlink_to(sentinel)
+            command = ["sh", str(tools / "capture_stock.sh"), "run", "sample", "--", "sh", "-c"]
+            failed = subprocess.run(command + ['printf "partial\\n" > "$NV_CAPTURE_OUT"; exit 7'],
+                                    env=env, timeout=10, capture_output=True)
+            self.assertEqual(failed.returncode, 7, failed.stderr)
+            self.assertTrue(trace.is_symlink())
+            incomplete = subprocess.run(command + ['printf "partial\\n" > "$NV_CAPTURE_OUT"; '
+                                                    'printf "progressNV_CAPTURE_ERROR: simulated\\n" >&2'],
+                                        env=env, timeout=10, capture_output=True)
+            self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
+            self.assertTrue(trace.is_symlink())
+            subprocess.run(command + ['printf "{}\\n" > "$NV_CAPTURE_OUT"; echo retained'],
+                           env=env, timeout=10, check=True, capture_output=True)
+            self.assertFalse(trace.is_symlink())
+            self.assertEqual(trace.read_text(), "{}\n")
+            self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(sentinel.read_text(), "previous file\n")
+            rejected = subprocess.run(command + ['echo replacement; echo error >&2; exit 7'],
+                                      env=env, timeout=10, capture_output=True)
+            self.assertEqual(rejected.returncode, 7, rejected.stderr)
+            self.assertEqual((captures / "sample.stdout").read_text(), "retained\n")
+            self.assertEqual((captures / "sample.stderr").read_text(), "")
+            failed_logs = list(captures.glob("sample.failed.*/stderr"))
+            self.assertEqual(len(failed_logs), 3)
+            rejected_log = next(path for path in failed_logs if path.read_text() == "error\n")
+            self.assertIn(str(rejected_log.relative_to(work)), rejected.stderr.decode())
+            self.assertEqual(list(captures.glob(".capture.*")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

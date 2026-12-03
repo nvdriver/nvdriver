@@ -30,29 +30,20 @@ GOLDEN=captures/golden/stock-620.73.04.json
 [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
 mkdir -p captures/ours captures/baseline
+workloads='nvidia-smi-L nvidia-smi cuda-basic'
+for name in $workloads; do
+    case "$name" in
+        nvidia-smi-L) set -- nvidia-smi -L ;;
+        nvidia-smi) set -- nvidia-smi ;;
+        cuda-basic) set -- python3 tools/ioctl_capture/cuda_basic.py ;;
+    esac
+    allow_failure=0
+    if [ -z "$UPDATE" ] && [ "$name" != cuda-basic ]; then allow_failure=1; fi
+    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=$allow_failure sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- "$@" || exit $?
+done
+
 rc=0
-for w in nvidia-smi-L:"nvidia-smi -L" nvidia-smi:"nvidia-smi" cuda-basic:"python3 tools/ioctl_capture/cuda_basic.py"; do
-    name=${w%%:*}
-    cmd=${w#*:}
-    # Allow baselined failing workloads to be judged solely by replay_diff.py while
-    # skipping diff/baseline updates if capture_stock.sh fails or records zero ioctls,
-    # and stopping the loop immediately on timeout (exit 124).
-    # shellcheck disable=SC2086
-    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- $cmd >/dev/null
-    cap_rc=$?
-    if [ "$cap_rc" -eq 124 ]; then
-        echo "capture timed out on $name (exit=124); stopping replay loop" >&2
-        exit 124
-    fi
-    if [ "$cap_rc" -ne 0 ]; then
-        rc=1
-        continue
-    fi
-    if [ ! -s "captures/ours/$name.jsonl" ]; then
-        echo "empty capture for $name despite exit=0; refusing to diff or update baseline" >&2
-        rc=1
-        continue
-    fi
+for name in $workloads; do
     python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
         "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done

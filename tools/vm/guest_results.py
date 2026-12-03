@@ -6,6 +6,11 @@ import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
 RMAPI_USER_CHECKS = 457
+MODULE_RESULT = re.compile(r"(?:\[\s*\d+\.\d+\]\s+)?NV_RS_VM_PASS (.*)")
+
+
+def module_result_lines(serial):
+    return [match[1] for line in serial.splitlines() if (match := MODULE_RESULT.fullmatch(line))]
 
 
 def _exact_int(record, field, expected):
@@ -69,7 +74,9 @@ def validate_guest_results(results, serial, iommu):
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
     # RM API control node driven from guest userspace, once per module load.
-    rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
+    lines = serial.splitlines()
+    prefix = "NV_RS_VM_RMAPI_PASS "
+    rmapi = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
     if len(rmapi) != 2:
         errors.append("expected two RM API userspace results")
     for text in rmapi:
@@ -84,8 +91,8 @@ def validate_guest_results(results, serial, iommu):
     if "NV_RS_VM_RMAPI_FAIL" in serial:
         errors.append("RM API userspace test failed")
     for mode in (2, 4):
-        if f"NV_RS_VM_CLEAN_UNLOAD_{mode}" not in serial:
-            errors.append(f"missing clean unload for IRQ mode {mode}")
+        if lines.count(f"NV_RS_VM_CLEAN_UNLOAD_{mode}") != 1:
+            errors.append(f"expected one clean unload for IRQ mode {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:
         errors.append("guest reported a failure")
     # "rmapi memory:" is the node's report of system memory records left at its exit.

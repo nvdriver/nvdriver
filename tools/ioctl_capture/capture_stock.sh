@@ -11,7 +11,7 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 STOCK_SRC=${STOCK_SRC:-$(pwd)/../nvidia-open-620.73.04/kernel-open}
-SHIM_DIR=captures/.build
+mkdir -p captures || exit 2
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
     t=$1; shift
@@ -63,47 +63,79 @@ run)
     name=$2; shift 2
     [ "${1:-}" = "--" ] && shift
     case "$name" in
-    ""|/*|*/|..|../*|*/..|*/../*|*[![:alnum:]._/-]*)
-        echo "invalid capture name: $name"; exit 2 ;;
+        ''|/*|*/|*[!a-zA-Z0-9_./-]*) echo "invalid capture name: $name" >&2; exit 2 ;;
     esac
-    [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
-    mkdir -p captures "$SHIM_DIR"
-    gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
-    out=captures/$name.jsonl
-    mkdir -p "$(dirname "$out")"
-    : > "$out"
+    case "/$name/" in
+        *'/../'*|*'/./'*|*'//'*) echo "invalid capture name: $name" >&2; exit 2 ;;
+    esac
+    [ "$#" -gt 0 ] || { echo "missing capture command" >&2; exit 2; }
+    duration=${NV_CAPTURE_TIMEOUT:-${CAPTURE_TIMEOUT:-20}}
+    case "$duration" in
+        ''|*[!0-9]*) echo "NV_CAPTURE_TIMEOUT must be a positive number of seconds" >&2; exit 2 ;;
+    esac
+    [ "$duration" -gt 0 ] || { echo "NV_CAPTURE_TIMEOUT must be positive" >&2; exit 2; }
+    taint=$(cat /proc/sys/kernel/tainted) || exit 1
+    if [ "$((taint & 128))" -ne 0 ]; then
+        echo "refusing capture: the kernel has an oops taint ($taint)" >&2
+        exit 1
+    fi
+    tasks=$(ps -eo stat=,comm=) || exit 1
+    if ! printf '%s\n' "$tasks" | awk '$1 ~ /^D/ && $2 ~ /nv_open_q|nvidia/ {print; bad=1} END {exit bad}'; then
+        echo "refusing capture: an NVIDIA task is in uninterruptible sleep" >&2
+        exit 1
+    fi
+    [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
+
+    umask 077
+    out=captures/$name
+    mkdir -p -- "${out%/*}" || exit 2
+    build=$(mktemp -d "${out%/*}/.capture.XXXXXXXX") || exit 2
+    trap 'rm -f -- "$build/nv_ioctl_capture.so" "$build/trace.jsonl" "$build/stdout" "$build/stderr"; rmdir -- "$build"' EXIT
+    trap 'exit 1' HUP INT TERM
+    shim="$build/nv_ioctl_capture.so"
+    if [ "${NV_CAPTURE_IO_URING:-0}" = 1 ]; then
+        uring_flags=$(pkg-config --cflags --libs liburing) || exit 2
+        # pkg-config emits separate compiler and linker arguments.
+        # shellcheck disable=SC2086
+        gcc -shared -fPIC -O2 -pthread -DNV_CAPTURE_IO_URING -o "$shim" \
+            tools/ioctl_capture/nv_ioctl_capture.c $uring_flags -ldl || exit 2
+    else
+        gcc -shared -fPIC -O2 -pthread -o "$shim" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
+    fi
+
+    trace="$build/trace.jsonl"
+    : > "$trace" || exit 2
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
-    if [ -n "${CAPTURE_SUDO:-}" ]; then
-        if ! ${CAPTURE_SUDO} true; then
-            echo "CAPTURE_SUDO (${CAPTURE_SUDO}) failed; refusing to run capture" >&2
-            exit 1
-        fi
-    fi
-    timeout_s=${CAPTURE_TIMEOUT:-120}
-    case "$timeout_s" in
-    ""|*[!0-9]*|0)
-        echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
-        exit 2 ;;
+    ${CAPTURE_SUDO:-} timeout -k 5 -- "$duration" env \
+        NV_CAPTURE_OUT="$(pwd)/$trace" LD_PRELOAD="$(pwd)/$shim" "$@" \
+        > "$build/stdout" 2> "$build/stderr"
+    status=$?
+    records=$(wc -l < "$trace") || exit 2
+    echo "exit=$status records=$records"
+    grep -aqF 'NV_CAPTURE_ERROR:' "$build/stderr"
+    trace_status=$?
+    result=$status
+    case "$status" in
+        124|125|126|127) ;;
+        *)
+            if [ "$status" -lt 128 ] && [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = 1 ] && [ "$records" -gt 0 ]; then
+                result=0
+            fi
+            ;;
     esac
-    ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
-        > "captures/$name.stdout" 2> "captures/$name.stderr"
-    rc=$?
-    records=$(wc -l < "$out")
-    echo "exit=$rc records=$records"
-    # Keep launch failures (125/126/127), timeouts (124), and signal kills (>=128) fatal
-    # even when NV_CAPTURE_ALLOW_WORKLOAD_FAIL=1 permits expected non-zero driver exits.
-    if [ "$rc" -eq 124 ] || [ "$rc" -eq 125 ] || [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 128 ]; then
-        echo "capture launch/timeout/signal failure (exit=$rc); refusing to accept result" >&2
-        exit "$rc"
+    if [ "$result" -eq 0 ] && { [ "$records" -eq 0 ] || [ "$trace_status" -ne 1 ]; }; then
+        result=1
     fi
-    if [ "${NV_CAPTURE_ALLOW_WORKLOAD_FAIL:-0}" = "1" ]; then
-        if [ "$rc" -ne 0 ] && [ "$records" -eq 0 ]; then
-            echo "capture exited non-zero ($rc) with 0 ioctl records; refusing to accept empty capture" >&2
-            exit "$rc"
-        fi
-        exit 0
+    if [ "$result" -ne 0 ]; then
+        failed=$(mktemp -d "$out.failed.XXXXXXXX") || exit 2
+        mv -fT -- "$build/stdout" "$failed/stdout" || exit 2
+        mv -fT -- "$build/stderr" "$failed/stderr" || exit 2
+        echo "capture failed: $name (see $failed/stdout and $failed/stderr)" >&2
+        exit "$result"
     fi
-    exit "$rc"
+    mv -fT -- "$build/stdout" "$out.stdout" || exit 2
+    mv -fT -- "$build/stderr" "$out.stderr" || exit 2
+    mv -fT -- "$trace" "$out.jsonl" || exit 2
     ;;
 restore)
     [ "$#" -eq 1 ] || { echo "usage: $0 restore"; exit 2; }

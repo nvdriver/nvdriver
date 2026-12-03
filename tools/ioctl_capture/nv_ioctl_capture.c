@@ -11,166 +11,310 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef NV_CAPTURE_IO_URING
+#include <liburing.h>
+#endif
 
-static FILE *out;
+enum {
+    TOP_BYTES = 1024,
+    NESTED_BYTES = 1 << 16,
+    DEVICE_BYTES = 128,
+    /* Two hex snapshots of each buffer, the escaped path, and JSON metadata. */
+    RECORD_BYTES = 4 * (TOP_BYTES + NESTED_BYTES) + 6 * DEVICE_BYTES + 512,
+};
+static int capture_fd = -1;
+static int regular_output;
+static char record[RECORD_BYTES];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t ioctl_once = PTHREAD_ONCE_INIT;
-static pthread_once_t out_once = PTHREAD_ONCE_INIT;
+static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
+static pthread_once_t output_once = PTHREAD_ONCE_INIT;
 static unsigned long seq;
 static int (*real_ioctl)(int, unsigned long, ...);
+static int output_failed;
+static _Thread_local int saved_fork_errno;
+static _Thread_local int saved_fork_cancel;
 
-static void resolve_real_ioctl(void) {
+static void resolve_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
-static void open_capture_out(void) {
-    const char *path = getenv("NV_CAPTURE_OUT");
-    out = fopen(path ? path : "/dev/stderr", "a");
-    if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+static void report_output_error(int err) {
+    if (!output_failed) {
+        output_failed = 1;
+        dprintf(STDERR_FILENO, "NV_CAPTURE_ERROR: writing trace: %s\n", strerror(err));
+    }
 }
 
-static size_t safe_read(const void *p, void *dst, size_t n) {
+static int append_bytes(const char *buf, size_t len) {
+    while (len) {
+        ssize_t count = write(capture_fd, buf, len);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return errno;
+        if (count == 0 || (regular_output && (size_t)count != len)) return EIO;
+        buf += count;
+        len -= (size_t)count;
+    }
+    return 0;
+}
+
+#ifdef NV_CAPTURE_IO_URING
+enum { RING_MIN_RECORD_BYTES = 64 * 1024 };
+static struct io_uring capture_ring;
+static pid_t ring_owner;
+static int ring_active;
+
+static void close_ring(void) {
+    if (ring_active) io_uring_queue_exit(&capture_ring);
+    ring_active = 0;
+    ring_owner = 0;
+}
+
+static void finish_ring(void) {
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&lock);
+    if (ring_owner == getpid()) close_ring();
+    /* Earlier atexit handlers can still append using the trace descriptor. */
+    pthread_mutex_unlock(&lock);
+    pthread_setcancelstate(cancel_state, NULL);
+}
+
+static int start_ring(void) {
+    int rc = io_uring_queue_init(2, &capture_ring, 0);
+    if (rc < 0) {
+        dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: %s\n", strerror(-rc));
+        ring_owner = 0;
+        return 0;
+    }
+    ring_active = 1;
+    if (atexit(finish_ring)) {
+        dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: cannot register cleanup\n");
+        close_ring();
+    }
+    return ring_active;
+}
+
+static int append_with_ring(size_t len) {
+    /* Complete each append before returning to the workload. _exit() and
+     * exec can both bypass normal exit handlers. */
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&capture_ring);
+    if (!sqe) return EIO;
+    io_uring_prep_write(sqe, capture_fd, record, len, (uint64_t)-1);
+    int rc;
+    do rc = io_uring_submit_and_wait(&capture_ring, 1); while (rc == -EINTR);
+    if (rc < 0) return -rc;
+    struct io_uring_cqe *cqe;
+    do rc = io_uring_wait_cqe(&capture_ring, &cqe); while (rc == -EINTR);
+    if (rc < 0) return -rc;
+
+    rc = cqe->res;
+    io_uring_cqe_seen(&capture_ring, cqe);
+    if (rc == -EOPNOTSUPP) {
+        dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: trace writes are unsupported\n");
+        close_ring();
+        return append_bytes(record, len);
+    }
+    if (rc == -EINTR) return append_bytes(record, len);
+    if (rc < 0) return -rc;
+    /* A suffix would be a separate append and could cross another writer's
+     * record. Treat a short regular-file write as an incomplete trace. */
+    return (size_t)rc == len ? 0 : EIO;
+}
+#endif
+
+static int append_record(size_t len, pid_t pid) {
+#ifdef NV_CAPTURE_IO_URING
+    if (len >= RING_MIN_RECORD_BYTES && ring_owner == pid && (ring_active || start_ring()))
+        return append_with_ring(len);
+#else
+    (void)pid;
+#endif
+    return append_bytes(record, len);
+}
+
+static void before_fork(void) {
+    saved_fork_errno = errno;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &saved_fork_cancel);
+    pthread_mutex_lock(&lock);
+}
+
+static void after_fork(void) {
+    pthread_mutex_unlock(&lock);
+    pthread_setcancelstate(saved_fork_cancel, NULL);
+    errno = saved_fork_errno;
+}
+
+static void open_output(void) {
+    const char *path = getenv("NV_CAPTURE_OUT");
+    int fd = path ? open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600)
+                  : fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0) {
+        report_output_error(errno);
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        report_output_error(errno);
+        close(fd);
+        return;
+    }
+    regular_output = S_ISREG(st.st_mode);
+    if (path && !regular_output) {
+        report_output_error(EINVAL);
+        close(fd);
+        return;
+    }
+    int err = pthread_atfork(before_fork, after_fork, after_fork);
+    if (err) {
+        report_output_error(err);
+        close(fd);
+        return;
+    }
+    capture_fd = fd;
+#ifdef NV_CAPTURE_IO_URING
+    if (path) ring_owner = getpid();
+#endif
+}
+
+static size_t safe_read(pid_t pid, const void *p, void *dst, size_t n) {
+    enum { PAGE = 4096, MAX_IOV = 17 };
+    struct iovec remote[MAX_IOV], local = {dst, n};
     size_t done = 0;
-    if (!p) return 0;
+    int count = 0;
+    uintptr_t address = (uintptr_t)p;
+    if (!address || !n || n > UINTPTR_MAX - address || n > (MAX_IOV - 1) * PAGE) return 0;
     while (done < n) {
-        size_t step = 4096 - (((uintptr_t)p + done) & 4095);
+        size_t step = PAGE - ((address + done) % PAGE);
         if (step > n - done) step = n - done;
-        struct iovec l = {(char *)dst + done, step}, r = {(char *)p + done, step};
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)step) break;
+        remote[count++] = (struct iovec){(void *)(address + done), step};
         done += step;
     }
-    return done;
+    ssize_t copied = process_vm_readv(pid, &local, 1, remote, count, 0);
+    return copied < 0 ? 0 : (size_t)copied;
 }
 
-static void hex(const unsigned char *b, size_t n) {
-    for (size_t i = 0; i < n; i++) fprintf(out, "%02x", b[i]);
+static char *hex(char *dst, const unsigned char *bytes, size_t len) {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        dst[i * 2] = digits[bytes[i] >> 4];
+        dst[i * 2 + 1] = digits[bytes[i] & 15];
+    }
+    return dst + len * 2;
 }
 
-static void json_str(const char *s) {
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if (*p == '"' || *p == '\\') {
-            fputc('\\', out);
-            fputc(*p, out);
-        } else if (*p < 0x20) {
-            fprintf(out, "\\u%04x", *p);
+static char *literal(char *dst, const char *s) {
+    size_t len = strlen(s);
+    memcpy(dst, s, len);
+    return dst + len;
+}
+
+static char *json_path(char *dst, const unsigned char *path) {
+    for (; *path; path++) {
+        if (*path < 0x20 || *path >= 0x7f) {
+            dst = hex(literal(dst, "\\u00"), path, 1);
         } else {
-            fputc(*p, out);
+            if (*path == '\\' || *path == '"') *dst++ = '\\';
+            *dst++ = *path;
         }
     }
+    return dst;
 }
 
 int ioctl(int fd, unsigned long req, ...) {
-    int saved_errno = errno;
+    int entry_errno = errno;
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    pthread_once(&resolve_once, resolve_ioctl);
 
-    pthread_once(&ioctl_once, resolve_real_ioctl);
-    if (!real_ioctl) {
-        errno = ENOSYS;
-        return -1;
-    }
-
-    char link[64], dev[128];
+    char link[64], dev[DEVICE_BYTES];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t dn = fd >= 0 ? readlink(link, dev, sizeof dev - 1) : -1;
     int nv = 0;
-    if (fd >= 0) {
-        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-        ssize_t dn = readlink(link, dev, sizeof dev - 1);
-        if (dn > 0) {
-            dev[dn] = 0;
-            nv = strncmp(dev, "/dev/nvidia", 11) == 0;
-            if (!nv && getenv("NV_CAPTURE_DRM") && strncmp(dev, "/dev/dri/", 9) == 0)
-                nv = 1;
-        }
+    if (dn > 0) {
+        dev[dn] = 0;
+        nv = strncmp(dev, "/dev/nvidia", 11) == 0;
+        if (!nv && getenv("NV_CAPTURE_DRM") && strncmp(dev, "/dev/dri/", 9) == 0)
+            nv = 1;
     }
-    if (!nv) {
-        errno = saved_errno;
-        return real_ioctl(fd, req, arg);
+    if (nv) pthread_once(&output_once, open_output);
+    if (!nv || capture_fd < 0) {
+        errno = entry_errno;
+        return real_ioctl ? real_ioctl(fd, req, arg) : syscall(SYS_ioctl, fd, req, arg);
     }
 
-    pthread_once(&out_once, open_capture_out);
     unsigned type = (req >> 8) & 0xff, nr = req & 0xff;
     size_t size = (req >> 16) & 0x3fff;
     int is_rm = type == 'F';
     int is_drm = type == 'd';
     int is_nvkms = type == 'm';
     size_t cap = (is_rm || is_drm || is_nvkms) ? size : 512;
-    if (cap > 1024) cap = 1024;
+    if (cap > TOP_BYTES) cap = TOP_BYTES;
 
-    static __thread unsigned char top_in[1024], top_out[1024], pin[1 << 16], pout[1 << 16];
+    static __thread unsigned char top_in[TOP_BYTES], top_out[TOP_BYTES], pin[NESTED_BYTES], pout[NESTED_BYTES];
     size_t top_in_n = 0, plen = 0;
     uint64_t pptr = 0;
-    if (out) {
-        top_in_n = safe_read(arg, top_in, cap);
-        if (is_rm && (nr == 0x2a || nr == 0x2b)) {
-            uint32_t l = 0;
-            if (nr == 0x2a && top_in_n >= 28) {
-                memcpy(&pptr, top_in + 16, 8);
-                memcpy(&l, top_in + 24, 4);
-            } else if (nr == 0x2b && size >= 48 && top_in_n >= 36) {
-                memcpy(&pptr, top_in + 16, 8);
-                memcpy(&l, top_in + 32, 4);
-            } else if (nr == 0x2b && size < 48 && top_in_n >= 28) {
-                memcpy(&pptr, top_in + 16, 8);
-                memcpy(&l, top_in + 24, 4);
-            }
-            if (pptr != 0) {
-                plen = l > sizeof pin ? sizeof pin : l;
-            }
-        } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
-            uint32_t l = 0;
-            memcpy(&l, top_in + 4, 4);
-            memcpy(&pptr, top_in + 8, 8);
-            if (pptr != 0)
-                plen = l > sizeof pin ? sizeof pin : l;
-        } else if (is_drm && (nr == 0x41 || nr == 0x49 || nr == 0x4d || nr == 0x54) && top_in_n >= 24) {
-            uint64_t l = 0;
-            memcpy(&pptr, top_in + 8, 8);
-            memcpy(&l, top_in + 16, 8);
-            if (pptr != 0)
-                plen = l > sizeof pin ? sizeof pin : (size_t)l;
-        }
+    pid_t pid = getpid();
+    top_in_n = safe_read(pid, arg, top_in, cap);
+    size_t len_offset = nr == 0x2b && size >= 48 ? 32 : 24;
+    if (is_rm && (nr == 0x2a || nr == 0x2b) && top_in_n >= len_offset + 4) {
+        uint32_t l = 0;
+        memcpy(&pptr, top_in + 16, 8);
+        memcpy(&l, top_in + len_offset, 4);
+        if (pptr) plen = l > sizeof pin ? sizeof pin : l;
+    } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
+        uint32_t l = 0;
+        memcpy(&l, top_in + 4, 4);
+        memcpy(&pptr, top_in + 8, 8);
+        if (pptr) plen = l > sizeof pin ? sizeof pin : l;
+    } else if (is_drm && (nr == 0x41 || nr == 0x49 || nr == 0x4d || nr == 0x54) && top_in_n >= 24) {
+        uint64_t l = 0;
+        memcpy(&pptr, top_in + 8, 8);
+        memcpy(&l, top_in + 16, 8);
+        if (pptr) plen = l > sizeof pin ? sizeof pin : (size_t)l;
     }
-    size_t pin_n = plen ? safe_read((void *)(uintptr_t)pptr, pin, plen) : 0;
+    size_t pin_n = plen ? safe_read(pid, (void *)(uintptr_t)pptr, pin, plen) : 0;
 
-    errno = saved_errno;
-    int rc = real_ioctl(fd, req, arg);
+    errno = entry_errno;
+    int rc = real_ioctl ? real_ioctl(fd, req, arg) : syscall(SYS_ioctl, fd, req, arg);
     int err = errno;
 
-    if (out) {
-        size_t top_out_n = safe_read(arg, top_out, cap);
-        size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
-        pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
-                seq++, (long)syscall(SYS_gettid));
-        json_str(dev);
-        fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
-                req, nr, rc, rc < 0 ? err : 0);
-        hex(top_in, top_in_n);
-        fprintf(out, "\",\"out\":\"");
-        hex(top_out, top_out_n);
-        fprintf(out, "\"");
+    size_t top_out_n = safe_read(pid, arg, top_out, cap);
+    size_t pout_n = plen ? safe_read(pid, (void *)(uintptr_t)pptr, pout, plen) : 0;
+    int cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
+    pthread_mutex_lock(&lock);
+    if (!output_failed) {
+        /* Fixed-width numeric fields fit the 512-byte metadata budget. */
+        char *dst = record + sprintf(record, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
+                                     seq++, (long)syscall(SYS_gettid));
+        dst = json_path(dst, (const unsigned char *)dev);
+        dst += sprintf(dst, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
+                       req, nr, rc, rc < 0 ? err : 0);
+        dst = hex(dst, top_in, top_in_n);
+        dst = hex(literal(dst, "\",\"out\":\""), top_out, top_out_n);
         if (plen) {
-            fprintf(out, ",\"pin\":\"");
-            hex(pin, pin_n);
-            fprintf(out, "\",\"pout\":\"");
-            hex(pout, pout_n);
-            fprintf(out, "\"");
+            dst = hex(literal(dst, "\",\"pin\":\""), pin, pin_n);
+            dst = hex(literal(dst, "\",\"pout\":\""), pout, pout_n);
         }
-        fprintf(out, "}\n");
-        fflush(out);
-        pthread_mutex_unlock(&lock);
+        dst = literal(dst, "\"}\n");
+        int write_err = append_record((size_t)(dst - record), pid);
+        if (write_err) report_output_error(write_err);
     }
+    pthread_mutex_unlock(&lock);
+    pthread_setcancelstate(cancel_state, NULL);
     errno = err;
     return rc;
 }
