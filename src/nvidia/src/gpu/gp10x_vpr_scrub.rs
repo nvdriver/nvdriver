@@ -136,9 +136,12 @@ impl<'a> Scrubber<'a> {
         // nvkm_falcon_pio_wr (falcon/base.c:186) refuses code that is not whole 256-byte
         // blocks, and gm200_flcn_pio_dmem_wr data that is not whole words.
         let blocks = |size: u32| size != 0 && (size as usize).is_multiple_of(BLOCK);
+        // The secure code is read a word at a time (`Scrubber::word`), so its start must be
+        // word-aligned or the last word of a block runs off the end of the signature.
         if !blocks(plain_size)
             || !blocks(secure_size)
             || !(plain_base as usize).is_multiple_of(BLOCK)
+            || secure_offset & 3 != 0
         {
             return None;
         }
@@ -265,6 +268,29 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     io.write32(engine.base + 0x040, 0xcafe_beef)?;
     io.write32(engine.base + 0x104, scrubber.plain_base)?;
     io.write32(engine.base + 0x100, 2)?;
+    // Once started, a falcon that does not halt (or whose halt poll fails) is stopped before
+    // returning, so a failed scrub does not leave the scrubber running. The original error is
+    // reported even if stopping fails.
+    let mailbox = match wait_halted(io, engine) {
+        Ok(Some(mailbox)) => mailbox,
+        Ok(None) => {
+            let _ = disable(io, engine);
+            return Err(Error::Timeout);
+        }
+        Err(error) => {
+            let _ = disable(io, engine);
+            return Err(error);
+        }
+    };
+    if mailbox != 0 {
+        return Err(Error::Mailbox(mailbox));
+    }
+    Ok(())
+}
+
+/// Polls for the falcon halt (gm200_flcn_fw_boot, falcon/gm200.c:217-246) and returns
+/// mailbox 0, or `None` if it did not halt in time.
+fn wait_halted<I: Io>(io: &mut I, engine: Engine) -> Result<Option<u32>, Error> {
     let mut halted = false;
     for _ in 0..200_000 {
         if io.read32(engine.base + 0x100)? & 0x10 != 0 {
@@ -275,13 +301,7 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     }
     let mailbox = io.read32(engine.base + 0x040)?;
     io.read32(engine.base + 0x044)?;
-    if !halted {
-        return Err(Error::Timeout);
-    }
-    if mailbox != 0 {
-        return Err(Error::Mailbox(mailbox));
-    }
-    Ok(())
+    Ok(halted.then_some(mailbox))
 }
 
 /// Runs the scrubber and checks that it released the region (fb/base.c:162-171). The
@@ -566,5 +586,16 @@ mod tests {
         let mut device = Device::new();
         device.halts = false;
         assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        // A falcon that never halts is stopped: NVDEC's PMC reset bit (15) is cleared again.
+        assert_eq!(device.pmc & (1 << 15), 0);
+    }
+
+    #[test]
+    fn a_secure_offset_that_is_not_word_aligned_is_rejected() {
+        let mut image = blob(0x200);
+        image[0x15c..0x160].copy_from_slice(&0x111u32.to_le_bytes());
+        let mut device = Device::new();
+        assert_eq!(scrub(&mut device, &image), Err(Error::Image));
+        assert!(device.writes.is_empty());
     }
 }
