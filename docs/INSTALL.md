@@ -313,6 +313,7 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+- **Tegra194 integrated Volta (`GV11B`, Jetson AGX Xavier):** Uses the 10-blob L4T `/lib/firmware/gv11b/*.bin` bundle (not `extract_gv100_firmware.py` / `gv100.fw`); opt-in validation and loading are tracked in open PRs `#434`/`#435`.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)

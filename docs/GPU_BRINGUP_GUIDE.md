@@ -233,6 +233,38 @@ echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
 
+### Stage 3c — Jetson AGX Xavier (`Tegra194 GV11B`, Opt-In `tegra_gv11b=1`, PR Stack `#385`/`#434`/`#435`/`#441`)
+
+> **Stack status:** The opt-in module parameters below (`tegra_gv11b=1`, `tegra_gv11b_bringup=0..2`) and platform DRM binding (`nvidia_rs_drm.ko tegra_gv11b=1`) live in the open Tegra194 PR stack (`#385`, `#434`, `#435`, `#441`) and are not yet active on stock `master` (where `nvidia_rs_init()` still registers PCI only).
+
+Tegra194 integrated `GV11B` (`17000000.gpu`, `sm_72`, unified sysmem, 40-bit DMA, BPMP `dev->pm_domain` reset ownership, separate `tegra-drm` HDMI scanout) binds only when explicitly opted in so stock `nvgpu`/`gk20a` is never preempted:
+
+| Parameter | Behavior on `17000000.gpu` |
+|---|---|
+| `tegra_gv11b=1 tegra_gv11b_bringup=0` | DT platform probe, BAR0/BAR1 ioremap, BPMP clocks + `pm_runtime`, RMAPI (`/dev/nvidia-rs-rmapi-{ctl,gpu0}`), `nvdriver` hwmon (`gpc_clock_mhz`, `15 W` cap, thermal limits). Pair with `nvidia_rs_drm.ko tegra_gv11b=1` for a render-only DRM node (`gpu_id=0xffff0000`, `modeset=0`) alongside `tegra-drm`. |
+| `tegra_gv11b=1 tegra_gv11b_bringup=1` | Stage 0 + 10-blob `/lib/firmware/gv11b/*.bin` `#![no_std]` validation, 4 KiB 40-bit coherent sysmem BAR2 instance block alloc, and GIC stall/nonstall IRQ registration. |
+| `tegra_gv11b=1 tegra_gv11b_bringup=2` | Stage 1 + live `NV_PBUS_BAR2_BLOCK` (`0x1714`) write & readback. |
+
+Before loading on Xavier, stop any desktop/display user holding `/dev/nvgpu/igpu0/*` and `rmmod nvgpu`, and sign `.ko` files with the active kernel key when `sig_enforce=Y`. In an unconditional `EXIT` cleanup trap, release `17000000.gpu` first by unloading `nvidia_rs_drm` and `nvidia_rs` (`rmmod nvidia_rs_drm nvidia_rs`, or unbinding `/sys/bus/platform/drivers/nvidia_rs_gv11b/unbind`) before running `modprobe nvgpu` and restarting the display manager (`sddm`). Runtime PMU HS ACR + GR/PFIFO CUDA execution for integrated `GV11B` remains in progress.
+
+```bash
+set -eu
+restore() {
+  sudo rmmod nvidia_rs_drm nvidia_rs 2>/dev/null || true
+  sudo modprobe nvgpu || true
+  sudo systemctl start sddm || true
+}
+trap restore EXIT
+
+sudo systemctl stop sddm
+sudo rmmod nvgpu
+
+# Stage 0 / 1 / 2 opt-in bring-up (run sequentially with clean rmmod between stages)
+sudo insmod kernel-open/nvidia_rs.ko tegra_gv11b=1 tegra_gv11b_bringup=2
+sudo insmod kernel-open/nvidia_rs_drm.ko tegra_gv11b=1
+sudo rmmod nvidia_rs_drm nvidia_rs
+```
+
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
