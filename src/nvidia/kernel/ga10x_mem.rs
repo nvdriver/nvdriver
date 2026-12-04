@@ -20,6 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use nv_rs_core::gpu::bar1_slots::{Bar1Slots, SLOTS, SLOT_SHIFT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::mmu_v3;
 
@@ -44,6 +45,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_flush(pci: *mut c_void) -> i32;
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
@@ -141,6 +143,10 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// BAR1 shorter than video memory: what the 2 MiB slots from BAR1 `bar1_mapped` on show, and the PD0 pages to change
+    /// that.
+    bar1_slots: Bar1Slots,
+    bar1_pd0: u64,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
@@ -734,6 +740,14 @@ impl Ga10xMem {
         }
         self.bar1_mapped = vram;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
+        // Not when the window reaches the page tables at the top of video memory: they are written through it (below).
+        if len < self.info.fb_length && self.int_top > vram {
+            // Three quarters follow the mappings (`bar1_take`); without that only the lowest `vram` bytes could be mapped.
+            let slots = ((vram / 4 * 3) >> SLOT_SHIFT).min(SLOTS as u64);
+            self.bar1_mapped = vram - (slots << SLOT_SHIFT);
+            self.bar1_pd0 = pd0;
+            self.bar1_slots.set_len(slots as usize);
+        }
         if self.int_top <= vram {
             let wc_rc = unsafe {
                 nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
@@ -761,13 +775,70 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
-    /// rely on it being zero. Only what the 1:1 window shows: the BAR0 window is too slow for the rest of a large block.
+    /// Where in BAR1 the video memory `[phys, phys + bytes)` is: in the 1:1 part, or in slots that are pointed there.
+    /// `bar1_give` ends the use.
     #[inline(never)]
-    pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+    pub fn bar1_take(&mut self, phys: u64, bytes: u64) -> Result<u64, i32> {
+        let end = phys.checked_add(bytes).ok_or(EINVAL)?;
+        if end <= self.bar1_mapped {
+            return Ok(phys);
+        }
+        if end > self.info.fb_length {
+            return Err(EINVAL);
+        }
+        let (at, n, fresh) = self.bar1_slots.get(phys, bytes).ok_or(ENOSPC)?;
+        let va = self.bar1_mapped + ((at as u64) << SLOT_SHIFT);
+        let offset = va + (phys & ((1 << SLOT_SHIFT) - 1));
+        if fresh {
+            // What was written through these slots before has to arrive before they move: inside the GPU a write to BAR0
+            // can overtake one to BAR1.
+            let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
+            if rc != 0 {
+                self.bar1_give(offset, bytes);
+                return Err(rc);
+            }
+            for i in 0..n as u64 {
+                let frame = ((phys >> SLOT_SHIFT) + i) << SLOT_SHIFT;
+                let pte = self.pte(frame, false, 0, false, false);
+                self.wr64(self.bar1_pd0 + ((va >> SLOT_SHIFT) + i) * 16, pte);
+            }
+            let _ = self.rd32(self.bar1_pd0);
+            if let Err(e) = self.tlb_invalidate(0) {
+                self.bar1_give(offset, bytes);
+                return Err(e);
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the slots.
+    pub fn bar1_give(&mut self, offset: u64, bytes: u64) {
+        if let Some(o) = offset.checked_sub(self.bar1_mapped) {
+            self.bar1_slots.put(o, bytes);
+        }
+    }
+
+    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
+    /// rely on it being zero.
+    #[inline(never)]
+    pub fn zero(&mut self, phys: u64, bytes: u64) -> Result<(), i32> {
         let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
-        while let Some(len) = fw::bar1_zero_len(at, end, self.bar1_mapped) {
-            if unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } != 0 {
+        // In 16 MiB pieces that start on a multiple of that: a piece needs no more slots than it has 2 MiB.
+        while let Some(mut len) = fw::bar1_zero_len(at, end, end) {
+            let window = match self.bar1_take(at, len) {
+                Ok(window) => Some(window),
+                // not that many slots free in a row: one
+                Err(_) => {
+                    len = len.min((1 << SLOT_SHIFT) - at % (1 << SLOT_SHIFT));
+                    self.bar1_take(at, len).ok()
+                }
+            };
+            let done = window.is_some_and(|window| {
+                let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
+                self.bar1_give(window, len);
+                rc == 0
+            });
+            if !done {
                 self.fill(at, 0, len)?;
             }
             at += len;

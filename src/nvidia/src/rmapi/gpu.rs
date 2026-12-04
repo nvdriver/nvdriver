@@ -7275,6 +7275,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             } else {
                                 os.unmap_video(memory.gpu, mapping.address);
                             }
+                            if mapping.window.1 != 0 {
+                                os.give_video_window(
+                                    memory.gpu,
+                                    mapping.window.0,
+                                    mapping.window.1,
+                                );
+                            }
                         }
                         Backing::Register { .. } => {
                             if mapping.kernel {

@@ -311,6 +311,12 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = match crate::gsp_route::bar1_take(gpu, offset, length) {
+            Some(result) => result?,
+            None => bar1_window_offset(gpu, offset, length)?,
+        };
+        #[cfg(nv_rs_edu_guest)]
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
@@ -318,7 +324,11 @@ impl OsMemory for KernelOs {
             nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
         } {
             0 => Ok(address),
-            error => Err(NvStatus(error)),
+            error => {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::gsp_route::bar1_give(gpu, bar1_offset, length);
+                Err(NvStatus(error))
+            }
         }
     }
     /// A kernel CPU mapping of the BAR1 window for a kernel client (`nvidia-modeset`): the
@@ -348,29 +358,6 @@ impl OsMemory for KernelOs {
         }
         #[cfg(not(nv_rs_edu_guest))]
         let bar1_base = super::bar1_identity_base(gpu);
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let doorbell = crate::gsp_route::bar1_doorbell(gpu);
-            for ext in extents {
-                if ext.last < ext.base {
-                    return Err(status::INVALID_ARGUMENT);
-                }
-                let seg_len = (ext.last - ext.base)
-                    .checked_add(1)
-                    .ok_or(status::INVALID_ARGUMENT)?;
-                let bar1_offset = ext
-                    .base
-                    .checked_add(bar1_base)
-                    .ok_or(status::INVALID_ADDRESS)?;
-                let bar1_end = bar1_offset
-                    .checked_add(seg_len)
-                    .ok_or(status::INVALID_ADDRESS)?;
-                if doorbell.is_some_and(|d| bar1_end > d) {
-                    // The doorbell's slot of the window is not video memory.
-                    return Err(status::INVALID_ADDRESS);
-                }
-            }
-        }
         #[cfg(nv_rs_edu_guest)]
         let bar1_base = 0u64;
         // SAFETY: `extents` is a valid slice for the call duration; node mutex is held.
@@ -493,6 +480,14 @@ impl OsMemory for KernelOs {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn take_video_window(&mut self, gpu: u32, phys: u64, length: u64) -> Result<u64, NvStatus> {
+        crate::gsp_route::bar1_take(gpu, phys, length).unwrap_or(Ok(phys))
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn give_video_window(&mut self, gpu: u32, window: u64, length: u64) {
+        crate::gsp_route::bar1_give(gpu, window, length);
     }
     fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;
@@ -1093,6 +1088,54 @@ pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRe
         }
         None => false,
     }
+}
+
+/// For `nv_rs_rmapi_os_map_video_scatter`: where one extent of video memory, already offset by the GPU's identity base, is
+/// in BAR1 (`out`) and on the bus (`io_phys`, for `nv_rs_rmapi_bar1_give`; 0 when there is nothing to give back). Returns
+/// the RM status. The caller holds the node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+    out: *mut u64,
+    io_phys: *mut u64,
+) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    let at = crate::gsp_route::bar1_take(gpu, phys, bytes).unwrap_or(Ok(phys));
+    #[cfg(nv_rs_edu_guest)]
+    let at: Result<u64, NvStatus> = {
+        let _ = (gpu, bytes);
+        Ok(phys)
+    };
+    match at {
+        Ok(at) => {
+            #[cfg(not(nv_rs_edu_guest))]
+            let bus = crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + at);
+            #[cfg(nv_rs_edu_guest)]
+            let bus = 0;
+            unsafe {
+                *out = at;
+                *io_phys = bus;
+            }
+            0
+        }
+        Err(error) => error.0,
+    }
+}
+
+/// The end of a use of BAR1 (`io_phys`: its bus address) that `nv_rs_rmapi_bar1_take` or `map_video` began. Ignores every
+/// other address. The caller holds the node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(offset) =
+        crate::gsp_route::bar1_phys(gpu).and_then(|bar1| io_phys.checked_sub(bar1))
+    {
+        crate::gsp_route::bar1_give(gpu, offset, bytes);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu, io_phys, bytes);
 }
 
 #[unsafe(no_mangle)]
