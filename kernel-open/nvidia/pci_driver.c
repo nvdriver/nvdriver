@@ -131,8 +131,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
+    nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
@@ -170,10 +169,17 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
-        dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    if (lost)
+        dev_warn(dev, "GPU appears lost during PM suspend\n");
+    if (!(lost ? nv_rs_gpu_owner_stop_lost_runtime(owner)
+               : nv_rs_gpu_owner_runtime_stop(owner))) {
+        nv_rs_gpu_pm_suspend_rollback(gpu);
+        if (!lost)
+            nv_rs_modeset_notify_resume(gpu_id);
+        /* USERD remains revoked until the runtime has retired and a new
+         * activation installs a verified BAR1 mapping. */
+        return -EIO;
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -192,6 +198,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
@@ -245,7 +253,8 @@ static int nv_rs_pmops_suspend(struct device *dev)
         struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
         if (owner)
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
-        nv_rs_pm_do_resume(dev);
+        if (!nv_rs_gpu_owner_runtime_lost(owner))
+            nv_rs_pm_do_resume(dev);
     }
     return error ? -EIO : 0;
 }
@@ -299,7 +308,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        if (!nv_rs_gpu_owner_runtime_stop(owner)) {
+            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
+            return -EIO;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -317,6 +329,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_runtime_resume(gpu, &flags);
     if (decision < 0)
@@ -374,19 +388,39 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    bool retired = true;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        nv_rs_gpu_owner_runtime_stop(owner);
+        if (nv_rs_gpu_owner_is_gp107(owner) && state != pci_channel_io_normal) {
+            /* The platform has frozen access. Join the software worker
+             * without touching BARs or PCI configuration space. */
+            bool permanent = state == pci_channel_io_perm_failure;
+            retired = nv_rs_gpu_owner_stop_frozen_runtime(owner, permanent);
+            if (!retired || permanent)
+                return PCI_ERS_RESULT_DISCONNECT;
+            return PCI_ERS_RESULT_NEED_RESET;
+        }
+        retired = nv_rs_gpu_owner_runtime_stop(owner);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (!retired || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     return PCI_ERS_RESULT_NEED_RESET;
 }
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* A link or slot reset does not prove that the quarantined PMU
+         * and channel state has been reset. Keep its backing pinned. */
+        nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
+        pci_clear_master(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     pci_set_master(pdev);
@@ -413,12 +447,50 @@ static const struct pci_device_id nv_rs_ids[] = {
       .class_mask = 0xff0000 },
     {0}
 };
+static ssize_t prepare_remove_store(struct device *dev,
+                                    struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+    int status;
+
+    if (!sysfs_streq(buf, "1"))
+        return -EINVAL;
+    status = nv_rs_gpu_owner_prepare_remove(dev_get_drvdata(dev));
+    if (status)
+        return status;
+    return count;
+}
+static DEVICE_ATTR_WO(prepare_remove);
+
+static struct attribute *nv_rs_attrs[] = {
+    &dev_attr_prepare_remove.attr,
+    NULL,
+};
+
+static umode_t nv_rs_attrs_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+    struct device *dev = kobj_to_dev(kobj);
+
+    return nv_rs_gpu_owner_is_gp107(dev_get_drvdata(dev)) ? attr->mode : 0;
+}
+
+static const struct attribute_group nv_rs_attr_group = {
+    .attrs = nv_rs_attrs,
+    .is_visible = nv_rs_attrs_visible,
+};
+
+static const struct attribute_group *nv_rs_dev_groups[] = {
+    &nv_rs_attr_group,
+    NULL,
+};
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
+    .dev_groups = nv_rs_dev_groups,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif

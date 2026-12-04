@@ -219,16 +219,31 @@ echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+  firmware_dir=target/firmware/nvidia-rs/580.178.04
+  if [ ! -f "$firmware_dir/gv100.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-acr.fw" ] ||
+     [ ! -f "$firmware_dir/gp107-pmu.fw" ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
-        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
-        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
-          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
-        break
+        if [ ! -f "$firmware_dir/gv100.fw" ]; then
+          echo "Extracting pre-GSP firmware packs from $cand ..."
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all ||
+            echo "WARN: could not extract pre-GSP firmware packs from $cand." >&2
+        else
+          for pack in gp107-acr gp107-pmu; do
+            [ -f "$firmware_dir/$pack.fw" ] && continue
+            python3 tools/extract_gv100_firmware.py --rm-object "$cand" "--$pack" ||
+              echo "WARN: could not extract $pack.fw from $cand." >&2
+          done
+        fi
+        if [ -f "$firmware_dir/gv100.fw" ] &&
+           [ -f "$firmware_dir/gp107-acr.fw" ] &&
+           [ -f "$firmware_dir/gp107-pmu.fw" ]; then
+          break
+        fi
       fi
     done
   fi
@@ -255,6 +270,45 @@ for fwdir in /usr/src/nvidia*/firmware; do
       sudo install -m 0644 "$gsp" "/lib/firmware/nvidia/$ver/$(basename "$gsp")"
     fi
   done
+done
+# The Linux firmware package supplies GP107's graphics initialization lists.
+firmware_config=
+for config in "/boot/config-$KREL" "/lib/modules/$KREL/build/.config" /proc/config.gz; do
+  [ -r "$config" ] || continue
+  if [[ "$config" == *.gz ]]; then
+    firmware_config=$(gzip -dc -- "$config") || continue
+  else
+    firmware_config=$(<"$config")
+  fi
+  break
+done
+for dev in /sys/bus/pci/devices/*; do
+  [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+  [ "$(<"$dev/vendor")" = "0x10de" ] || continue
+  case "$(<"$dev/device")" in
+    0x1c[89a-f][0-9a-f]) ;;
+    *) continue ;;
+  esac
+  for asset in sw_nonctx.bin sw_ctx.bin sw_bundle_init.bin sw_method_init.bin; do
+    found=0
+    for fwroot in "/lib/firmware/updates/$KREL" /lib/firmware/updates "/lib/firmware/$KREL" /lib/firmware; do
+      base="$fwroot/nvidia/gp107/gr/$asset"
+      if [ -r "$base" ] ||
+         { [ -r "$base.zst" ] && grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' <<<"$firmware_config"; } ||
+         { [ -r "$base.xz" ] && grep -Eqx 'CONFIG_FW_LOADER_COMPRESS(_XZ)?=y' <<<"$firmware_config" &&
+           ! grep -q '^# CONFIG_FW_LOADER_COMPRESS_XZ is not set$' <<<"$firmware_config"; }; then
+        found=1
+        break
+      fi
+    done
+    if [ "$found" -eq 0 ]; then
+      echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset in a format supported by the target kernel." >&2
+      if [ -z "$firmware_config" ]; then
+        echo "WARN: could not verify compressed firmware support for $KREL." >&2
+      fi
+    fi
+  done
+  break
 done
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
