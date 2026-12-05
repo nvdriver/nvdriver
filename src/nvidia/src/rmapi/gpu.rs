@@ -4926,6 +4926,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
         loop {
+            // Waiters fire in the order they were registered, not in slab order, when not all of them fit in `out`.
+            let limit = self.ready_order_limit(gpu_filter, &*os, out.len() - emitted);
             let mut wrote_new = false;
             let mut dirty_overflow = false;
             let mut dirty_slots = [(0u32, 0u64); 16];
@@ -4954,6 +4956,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 };
                 if cur < w.wait_val {
+                    continue;
+                }
+                if w.order > limit && Self::notifies(&self.events, &w) {
                     continue;
                 }
                 let key = (rec.id, w.index);
@@ -5012,6 +5017,42 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         emitted
+    }
+    /// Whether `w` hands a notification to the caller of [`Self::poll_semsurf_waiters`] when it fires.
+    fn notifies(events: &event::Table<A>, w: &SemSurfWaiter) -> bool {
+        w.callback_fn != 0
+            || (w.os_record != 0
+                && events
+                    .os
+                    .iter()
+                    .flatten()
+                    .any(|o| o.serial == w.os_record && o.file != 0))
+    }
+
+    /// The last registration order of the ready waiters that fit in `room` notifications, the oldest first. `u64::MAX`
+    /// when all of them fit.
+    #[inline(never)]
+    fn ready_order_limit(&self, gpu_filter: Option<u32>, os: &dyn OsMemory, room: usize) -> u64 {
+        let ready = |w: &SemSurfWaiter| {
+            gpu_filter.is_none_or(|g| g == w.gpu)
+                && Self::notifies(&self.events, w)
+                && self.find_semsurf(w.semsurf_id).is_some_and(|rec| {
+                    Self::read_semsurf_value_in(&self.memory, &rec, w.index, os)
+                        .is_some_and(|cur| cur >= w.wait_val)
+                })
+        };
+        let waiters = || self.semsurf_waiters.iter().flatten();
+        if waiters().filter(|w| ready(w)).count() <= room {
+            return u64::MAX;
+        }
+        let mut limit = None;
+        for _ in 0..room {
+            limit = waiters()
+                .filter(|w| limit.is_none_or(|l| w.order > l) && ready(w))
+                .map(|w| w.order)
+                .min();
+        }
+        limit.unwrap_or(0)
     }
     fn entry_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.entry_index.is_active() {
@@ -9349,5 +9390,145 @@ mod waiter_tests {
             .map(|w| w.new_val)
             .collect();
         assert_eq!(left, [12, 21]);
+    }
+
+    #[test]
+    fn ready_waiters_fire_in_registration_order() {
+        struct Sem(u64);
+        impl OsMemory for Sem {
+            fn alloc_pages(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: i32,
+            ) -> Result<memory::OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+            fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+                Ok(())
+            }
+            fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+            fn user_map(
+                &mut self,
+                _: memory::OsToken,
+                _: u64,
+                _: u32,
+                _: u64,
+                _: u32,
+            ) -> Result<u64, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+            fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+                None
+            }
+            fn add_context(&mut self, _: &memory::MappingContext) -> NvStatus {
+                status::OK
+            }
+            fn lock_user_pages(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+            fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+            fn register_user_pages(
+                &mut self,
+                _: u32,
+                _: memory::OsToken,
+                _: u64,
+                _: bool,
+            ) -> Result<memory::OsToken, NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+            fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+                status::OK
+            }
+            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn map_video(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: u64,
+                _: i32,
+            ) -> Result<(u64, u64), NvStatus> {
+                Err(status::NOT_SUPPORTED)
+            }
+            fn unmap_video(&mut self, _: u32, _: u64) {}
+            fn kernel_read_u64(&self, _: memory::OsToken, offset: u64) -> Option<u64> {
+                (offset == 0).then_some(self.0)
+            }
+        }
+        let waiter = |wait_val, callback_fn| SemSurfWaiter {
+            semsurf_id: 1,
+            gpu: 5,
+            client: 2,
+            handle: 3,
+            index: 0,
+            wait_val,
+            new_val: 0,
+            notify_handle: 0,
+            callback_fn,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+        };
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let backing = memory::Backing::System {
+            pages: 1,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: true,
+            shared: false,
+        };
+        classes
+            .memory
+            .insert(memory::Object {
+                client: 0,
+                handle: 0x8000_0001,
+                gpu: 5,
+                size: 0x1000,
+                backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        let rec = SemSurfEntry {
+            id: 1,
+            refcount: 1,
+            gpu: 5,
+            sem_pin: 0x8000_0001,
+            max_pin: 0,
+            same_as_sem: true,
+            is_64bit: true,
+            monitored_fence: false,
+        };
+        assert!(classes.semsurfs.insert(rec).is_some());
+        // Registered in the order 1, 2, 3, but 3 takes the slot the cancelled one left.
+        assert!(classes.add_semsurf_waiter(waiter(100, 9)));
+        assert!(classes.add_semsurf_waiter(waiter(5, 1)));
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 100, 0));
+        assert!(classes.add_semsurf_waiter(waiter(5, 2)));
+        assert!(classes.add_semsurf_waiter(waiter(5, 3)));
+        assert_eq!(classes.semsurf_waiters[0].map(|w| w.callback_fn), Some(3));
+
+        let mut os = Sem(5);
+        let mut out = [FiredSemWaiter::default(); 1];
+        for expected in [1, 2, 3] {
+            assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 1);
+            assert_eq!(out[0].callback_fn, expected);
+        }
+        assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 0);
     }
 }
