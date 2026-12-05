@@ -4452,6 +4452,8 @@ pub struct FiredSemWaiter {
     pub callback_fn: u64,
     pub callback_arg: u64,
     pub os_file: u64,
+    /// When the waiter was registered. Notifications from one pass are emitted in this order.
+    pub order: u64,
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
@@ -4932,6 +4934,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty_overflow = false;
             let mut dirty_slots = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
+            let pass_start = emitted;
             for slot in self.semsurf_waiters.iter_mut() {
                 if emitted >= out.len() {
                     break;
@@ -4996,8 +4999,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         callback_fn: w.callback_fn,
                         callback_arg: w.callback_arg,
                         os_file,
+                        order: w.order,
                     };
                     emitted += 1;
+                }
+            }
+            // The loop visits waiters in slab order.
+            for i in pass_start + 1..emitted {
+                let mut j = i;
+                while j > pass_start && out[j - 1].order > out[j].order {
+                    out.swap(j - 1, j);
+                    j -= 1;
                 }
             }
             for &(sid, idx) in &dirty_slots[..dirty_count] {
@@ -9481,46 +9493,50 @@ mod waiter_tests {
             os_record: 0,
             order: 0,
         };
-        let mut classes: GpuClasses<0> = GpuClasses::new();
-        let backing = memory::Backing::System {
-            pages: 1,
-            contiguous: false,
-            cache: 0,
-            gpu_cacheable: false,
-            kernel_mapped: true,
-            shared: false,
-        };
-        classes
-            .memory
-            .insert(memory::Object {
-                client: 0,
-                handle: 0x8000_0001,
+        let ready = || {
+            let mut classes: GpuClasses<0> = GpuClasses::new();
+            let backing = memory::Backing::System {
+                pages: 1,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: true,
+                shared: false,
+            };
+            classes
+                .memory
+                .insert(memory::Object {
+                    client: 0,
+                    handle: 0x8000_0001,
+                    gpu: 5,
+                    size: 0x1000,
+                    backing,
+                    p2p: 0,
+                    duped: false,
+                })
+                .unwrap();
+            let rec = SemSurfEntry {
+                id: 1,
+                refcount: 1,
                 gpu: 5,
-                size: 0x1000,
-                backing,
-                p2p: 0,
-                duped: false,
-            })
-            .unwrap();
-        let rec = SemSurfEntry {
-            id: 1,
-            refcount: 1,
-            gpu: 5,
-            sem_pin: 0x8000_0001,
-            max_pin: 0,
-            same_as_sem: true,
-            is_64bit: true,
-            monitored_fence: false,
+                sem_pin: 0x8000_0001,
+                max_pin: 0,
+                same_as_sem: true,
+                is_64bit: true,
+                monitored_fence: false,
+            };
+            assert!(classes.semsurfs.insert(rec).is_some());
+            // Registered in the order 1, 2, 3, but 3 takes the slot the cancelled one left.
+            assert!(classes.add_semsurf_waiter(waiter(100, 9)));
+            assert!(classes.add_semsurf_waiter(waiter(5, 1)));
+            assert!(classes.remove_semsurf_waiter(2, 1, 0, 100, 0));
+            assert!(classes.add_semsurf_waiter(waiter(5, 2)));
+            assert!(classes.add_semsurf_waiter(waiter(5, 3)));
+            assert_eq!(classes.semsurf_waiters[0].map(|w| w.callback_fn), Some(3));
+            classes
         };
-        assert!(classes.semsurfs.insert(rec).is_some());
-        // Registered in the order 1, 2, 3, but 3 takes the slot the cancelled one left.
-        assert!(classes.add_semsurf_waiter(waiter(100, 9)));
-        assert!(classes.add_semsurf_waiter(waiter(5, 1)));
-        assert!(classes.remove_semsurf_waiter(2, 1, 0, 100, 0));
-        assert!(classes.add_semsurf_waiter(waiter(5, 2)));
-        assert!(classes.add_semsurf_waiter(waiter(5, 3)));
-        assert_eq!(classes.semsurf_waiters[0].map(|w| w.callback_fn), Some(3));
 
+        let mut classes = ready();
         let mut os = Sem(5);
         let mut out = [FiredSemWaiter::default(); 1];
         for expected in [1, 2, 3] {
@@ -9528,5 +9544,14 @@ mod waiter_tests {
             assert_eq!(out[0].callback_fn, expected);
         }
         assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 0);
+
+        // A batch with room for some of them, which come out oldest first.
+        let mut classes = ready();
+        assert!(classes.add_semsurf_waiter(waiter(5, 4)));
+        let mut out = [FiredSemWaiter::default(); 3];
+        assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 3);
+        assert_eq!(out.map(|f| f.callback_fn), [1, 2, 3]);
+        assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 1);
+        assert_eq!(out[0].callback_fn, 4);
     }
 }
