@@ -1671,8 +1671,8 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
     let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
     if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
         let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
-            .min(256);
+        let n =
+            unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
         if n > 0 {
             let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
             return nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
@@ -1809,61 +1809,6 @@ const fn gp10x_vpr_scrubber_path(
     }
 }
 
-struct RetainedVprRecovery {
-    bdf_key: core::sync::atomic::AtomicU64,
-    engine: core::sync::atomic::AtomicU64,
-}
-
-static RETAINED_VPR_RECOVERY: [RetainedVprRecovery; 16] = [const {
-    RetainedVprRecovery {
-        bdf_key: core::sync::atomic::AtomicU64::new(0),
-        engine: core::sync::atomic::AtomicU64::new(0),
-    }
-}; 16];
-
-impl RetainedVprRecovery {
-    fn load(&self) -> nv_rs_core::gpu::gp10x_vpr_scrub::Recovery {
-        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
-        let raw = self.engine.load(core::sync::atomic::Ordering::Acquire);
-        Recovery::from_pending((raw != 0).then_some(Engine {
-            base: raw as u32,
-            reset: (raw >> 32) as u32,
-        }))
-    }
-
-    fn store(&self, recovery: nv_rs_core::gpu::gp10x_vpr_scrub::Recovery) {
-        use core::sync::atomic::Ordering;
-        let raw = recovery.pending_engine().map_or(0, |engine| {
-            u64::from(engine.base) | (u64::from(engine.reset) << 32)
-        });
-        self.engine.store(raw, Ordering::Release);
-        if raw == 0 {
-            self.bdf_key.store(0, Ordering::Release);
-        }
-    }
-}
-
-fn retained_vpr_recovery(key: u64) -> Option<&'static RetainedVprRecovery> {
-    RETAINED_VPR_RECOVERY
-        .iter()
-        .find(|slot| slot.bdf_key.load(core::sync::atomic::Ordering::Acquire) == key)
-}
-
-fn reserve_vpr_recovery(key: u64) -> Result<&'static RetainedVprRecovery, i32> {
-    use core::sync::atomic::Ordering;
-    if let Some(slot) = retained_vpr_recovery(key) {
-        return Ok(slot);
-    }
-    RETAINED_VPR_RECOVERY
-        .iter()
-        .find(|slot| {
-            slot.bdf_key
-                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        })
-        .ok_or(-28)
-}
-
 /// Runs the NVDEC scrubber before ACR/WPR or VRAM writes. A failed stop remains a
 /// recovery obligation even if a later open observes VPR clear.
 #[inline(never)]
@@ -1877,24 +1822,17 @@ unsafe fn scrub_protected_video(
     };
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
-    let key = gddr5x_pci_key(pci);
-    if key & (1u64 << 63) == 0 {
-        return Err(-19);
-    }
+    let mut recovery = guard.vpr_recovery();
     let mut io = ScrubIo {
         guard: &mut guard,
         error: None,
     };
-    // The device operation mutex serializes slot use; the table survives KernelGpu teardown.
-    if let Some(slot) = retained_vpr_recovery(key) {
-        let mut recovery = slot.load();
-        let result = recovery.recover(&mut io);
-        slot.store(recovery);
-        result.map_err(|error| match error {
-            Error::Timeout => -110,
-            _ => io.error.unwrap_or(-5),
-        })?;
-    }
+    let result = recovery.recover(&mut io);
+    io.guard.store_vpr_recovery(recovery);
+    result.map_err(|error| match error {
+        Error::Timeout => -110,
+        _ => io.error.unwrap_or(-5),
+    })?;
     let required = scrub::scrub_required(&mut io);
     if !required.map_err(|_| io.error.unwrap_or(-5))? {
         return Ok(());
@@ -1902,14 +1840,13 @@ unsafe fn scrub_protected_video(
     drop(guard);
     let blob = unsafe { FirmwareBytes::request(pci, path)? };
     let mut guard = unsafe { lease.lock_register_io()? };
-    let slot = reserve_vpr_recovery(key)?;
-    let mut recovery = slot.load();
+    let mut recovery = guard.vpr_recovery();
     let mut io = ScrubIo {
         guard: &mut guard,
         error: None,
     };
     let result = scrub::scrub(&mut io, blob.bytes(), &mut recovery);
-    slot.store(recovery);
+    io.guard.store_vpr_recovery(recovery);
     let (code, error) = match result {
         Ok(()) => (0, 0),
         Err(Error::Register(_)) => (1, io.error.unwrap_or(-5)),
@@ -2313,9 +2250,9 @@ impl PascalFlushOwnerStore {
         let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
         let result = if matches!(target, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci)
         {
-            *target = retained.map(PascalFlushOwnerState::Retained).or_else(|| {
-                reserve.then_some(PascalFlushOwnerState::Reserved(pci))
-            });
+            *target = retained
+                .map(PascalFlushOwnerState::Retained)
+                .or_else(|| reserve.then_some(PascalFlushOwnerState::Reserved(pci)));
             Ok(())
         } else {
             Err(-16)
@@ -2391,8 +2328,12 @@ impl PascalFlushPage {
                 return Err(error.0);
             }
         };
-        if mapping.address == 0 || mapping.address % FLUSH_BYTES != 0
-            || mapping.address.checked_add(FLUSH_BYTES).is_none_or(|end| end > 1u64 << 32)
+        if mapping.address == 0
+            || mapping.address % FLUSH_BYTES != 0
+            || mapping
+                .address
+                .checked_add(FLUSH_BYTES)
+                .is_none_or(|end| end > 1u64 << 32)
         {
             dma.unmap(&backing, &mapping).map_err(|e| e.0)?;
             dma.release(&backing).map_err(|e| e.0)?;
@@ -2423,7 +2364,10 @@ impl PascalFlushPage {
 
     fn retire(self, guard: &mut LockedGpuRegisters) -> Result<(), PascalFlushRetireFailure> {
         if let Err(error) = PascalFlushOwnerStore::begin_retire(&self) {
-            return Err(PascalFlushRetireFailure { error, owner: Some(self) });
+            return Err(PascalFlushRetireFailure {
+                error,
+                owner: Some(self),
+            });
         }
         let slot = self.owner_slot;
         let pci = self.pci;
@@ -2444,24 +2388,48 @@ impl PascalFlushPage {
         }
         let status = unsafe { nv_rs_pci_quiesce_dma(guard.pci_token()) };
         if status != 0 {
-            return Err(PascalFlushRetireFailure { error: status, owner: Some(self) });
+            return Err(PascalFlushRetireFailure {
+                error: status,
+                owner: Some(self),
+            });
         }
         // Do not republish the previous driver's retired IOVA. Keep the
         // new mapping alive if clearing the register cannot be verified.
         let idle = match guard.read(0x88004) {
             Ok(idle) => idle,
-            Err(error) => return Err(PascalFlushRetireFailure { error, owner: Some(self) }),
+            Err(error) => {
+                return Err(PascalFlushRetireFailure {
+                    error,
+                    owner: Some(self),
+                })
+            }
         };
         if idle == u32::MAX || (idle & 0xfff0_0000) == 0xbad0_0000 || idle & 4 != 0 {
-            return Err(PascalFlushRetireFailure { error: -5, owner: Some(self) });
+            return Err(PascalFlushRetireFailure {
+                error: -5,
+                owner: Some(self),
+            });
         }
         if let Err(error) = guard.write(FLUSH_ADDRESS_REGISTER, 0) {
-            return Err(PascalFlushRetireFailure { error, owner: Some(self) });
+            return Err(PascalFlushRetireFailure {
+                error,
+                owner: Some(self),
+            });
         }
         match guard.read(FLUSH_ADDRESS_REGISTER) {
             Ok(0) => {}
-            Ok(_) => return Err(PascalFlushRetireFailure { error: -5, owner: Some(self) }),
-            Err(error) => return Err(PascalFlushRetireFailure { error, owner: Some(self) }),
+            Ok(_) => {
+                return Err(PascalFlushRetireFailure {
+                    error: -5,
+                    owner: Some(self),
+                })
+            }
+            Err(error) => {
+                return Err(PascalFlushRetireFailure {
+                    error,
+                    owner: Some(self),
+                })
+            }
         }
         // All device reachability checks above have succeeded. Let the one
         // owned DMA context retire its mapping, backing and PCI reference as a
@@ -3097,24 +3065,24 @@ fn apply_opt_in_gddr5x_timings(
     guard: &mut LockedGpuRegisters,
 ) -> Gddr5xApplyOutcome {
     use nv_rs_core::gpu::gddr5x_timings::{
-        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
+        apply_profile, effective_profile_for_bdf, Gddr5xTimingError, Gddr5xTimingProfile,
     };
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
-    let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
-        .min(256);
+    let map_len =
+        unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
-        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-    {
-        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
-        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
-    } else {
-        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-    };
+    let target =
+        if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+            let map_slice =
+                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+            effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+        } else {
+            Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+        };
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }
