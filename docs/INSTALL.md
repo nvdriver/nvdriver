@@ -116,6 +116,24 @@ mokutil --sb-state
 
 ## Step 4 — Build & Install
 
+### GP10x VPR scrubber prerequisite
+
+Before switching drivers on GP102, GP104, GP106, GP107, or GP108, check whether
+your distro's `linux-firmware` package provides the matching file below in the
+kernel firmware search path (normally under `/lib/firmware/`):
+
+- `nvidia/gp102/nvdec/scrubber.bin`
+- `nvidia/gp104/nvdec/scrubber.bin`
+- `nvidia/gp106/nvdec/scrubber.bin`
+- `nvidia/gp107/nvdec/scrubber.bin`
+- `nvidia/gp108/nvdec/scrubber.bin`
+
+Only the file matching your GPU is needed, and only when the VBIOS leaves the
+video protected region (VPR) locked. The runtime skips scrubbing when VPR is
+already clear. A locked VPR with missing scrubber firmware fails bring-up.
+`install.sh` and the pre-GSP firmware-pack extraction steps do not install these
+files; the scrubber is separate from `gp10x.fw`.
+
 ### Option A: One-command install (recommended)
 
 ```sh
@@ -306,13 +324,14 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gv100.fw` / `gp10x.fw` / `scrubber.bin` / `gsp_*.bin`)
 
 - **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package:
   ```sh
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+- **GP102–GP108 with locked VPR:** A missing `nvidia/<chip>/nvdec/scrubber.bin` blocks bring-up even if `gp10x.fw` is installed. Check the [GP10x VPR scrubber prerequisite](#gp10x-vpr-scrubber-prerequisite) and your distro's `linux-firmware` package contents. Re-extracting `gp10x.fw` does not supply the scrubber.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 
 ### GP104 recovery after a Devinit DMA timeout
