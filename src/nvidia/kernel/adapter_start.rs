@@ -1710,19 +1710,19 @@ const NOTE_LEGACY_VPR_SCRUB_MB0: u32 = 0x4c47_0231;
 
 struct ScrubIo<'a> {
     guard: &'a mut LockedGpuRegisters,
-    error: i32,
+    error: Option<i32>,
 }
 
 impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.guard.read(offset).map_err(|error| {
-            self.error = error;
+            self.error.get_or_insert(error);
             NvStatus(0x40)
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.guard.write(offset, value).map_err(|error| {
-            self.error = error;
+            self.error.get_or_insert(error);
             NvStatus(0x40)
         })
     }
@@ -1748,9 +1748,63 @@ const fn gp10x_vpr_scrubber_path(
     }
 }
 
-/// Runs the NVDEC scrubber when the VBIOS left the video protected region locked, before
-/// ACR/WPR or VRAM writes run. Nothing is touched when it is not locked. Unlike Nouveau,
-/// a locked region without the scrubber file is an error: ACR/PRAMIN cannot run under it.
+struct RetainedVprRecovery {
+    bdf_key: core::sync::atomic::AtomicU64,
+    engine: core::sync::atomic::AtomicU64,
+}
+
+static RETAINED_VPR_RECOVERY: [RetainedVprRecovery; 16] = [const {
+    RetainedVprRecovery {
+        bdf_key: core::sync::atomic::AtomicU64::new(0),
+        engine: core::sync::atomic::AtomicU64::new(0),
+    }
+}; 16];
+
+impl RetainedVprRecovery {
+    fn load(&self) -> nv_rs_core::gpu::gp10x_vpr_scrub::Recovery {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+        let raw = self.engine.load(core::sync::atomic::Ordering::Acquire);
+        Recovery::from_pending((raw != 0).then_some(Engine {
+            base: raw as u32,
+            reset: (raw >> 32) as u32,
+        }))
+    }
+
+    fn store(&self, recovery: nv_rs_core::gpu::gp10x_vpr_scrub::Recovery) {
+        use core::sync::atomic::Ordering;
+        let raw = recovery.pending_engine().map_or(0, |engine| {
+            u64::from(engine.base) | (u64::from(engine.reset) << 32)
+        });
+        self.engine.store(raw, Ordering::Release);
+        if raw == 0 {
+            self.bdf_key.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn retained_vpr_recovery(key: u64) -> Option<&'static RetainedVprRecovery> {
+    RETAINED_VPR_RECOVERY
+        .iter()
+        .find(|slot| slot.bdf_key.load(core::sync::atomic::Ordering::Acquire) == key)
+}
+
+fn reserve_vpr_recovery(key: u64) -> Result<&'static RetainedVprRecovery, i32> {
+    use core::sync::atomic::Ordering;
+    if let Some(slot) = retained_vpr_recovery(key) {
+        return Ok(slot);
+    }
+    RETAINED_VPR_RECOVERY
+        .iter()
+        .find(|slot| {
+            slot.bdf_key
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+        .ok_or(-28)
+}
+
+/// Runs the NVDEC scrubber before ACR/WPR or VRAM writes. A failed stop remains a
+/// recovery obligation even if a later open observes VPR clear.
 #[inline(never)]
 unsafe fn scrub_protected_video(
     lease: &GpuLease,
@@ -1762,25 +1816,42 @@ unsafe fn scrub_protected_video(
     };
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
+    let key = gddr5x_pci_key(pci);
+    if key & (1u64 << 63) == 0 {
+        return Err(-19);
+    }
     let mut io = ScrubIo {
         guard: &mut guard,
-        error: -5,
+        error: None,
     };
+    // The device operation mutex serializes slot use; the table survives KernelGpu teardown.
+    if let Some(slot) = retained_vpr_recovery(key) {
+        let mut recovery = slot.load();
+        let result = recovery.recover(&mut io);
+        slot.store(recovery);
+        result.map_err(|error| match error {
+            Error::Timeout => -110,
+            _ => io.error.unwrap_or(-5),
+        })?;
+    }
     let required = scrub::scrub_required(&mut io);
-    if !required.map_err(|_| io.error)? {
+    if !required.map_err(|_| io.error.unwrap_or(-5))? {
         return Ok(());
     }
     drop(guard);
     let blob = unsafe { FirmwareBytes::request(pci, path)? };
     let mut guard = unsafe { lease.lock_register_io()? };
+    let slot = reserve_vpr_recovery(key)?;
+    let mut recovery = slot.load();
     let mut io = ScrubIo {
         guard: &mut guard,
-        error: -5,
+        error: None,
     };
-    let result = scrub::scrub(&mut io, blob.bytes());
+    let result = scrub::scrub(&mut io, blob.bytes(), &mut recovery);
+    slot.store(recovery);
     let (code, error) = match result {
         Ok(()) => (0, 0),
-        Err(Error::Register(_)) => (1, io.error),
+        Err(Error::Register(_)) => (1, io.error.unwrap_or(-5)),
         Err(Error::Image) => (2, -22),
         Err(Error::NoEngine) => (3, -19),
         Err(Error::Timeout) => (4, -110),
@@ -1791,7 +1862,11 @@ unsafe fn scrub_protected_video(
         Err(Error::StillLocked) => (6, -5),
     };
     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB, code) };
-    if error == 0 { Ok(()) } else { Err(error) }
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
 }
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
@@ -2375,6 +2450,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    if profile.id.is_pascal() {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
+                clear_retained_gddr5x_baseline(pci);
+            } else {
+                return Err(-5);
+            }
+        }
+    }
+
     unsafe { scrub_protected_video(lease, profile.id)? };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
@@ -2485,17 +2571,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
     // Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing tightening (#171).
-    // Any pending baseline from an earlier failed restore or failed rollback lives in
-    // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
-    // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
-            } else {
-                return Err(-5);
-            }
-        }
         match apply_opt_in_gddr5x_timings(pci, &mut guard) {
             Gddr5xApplyOutcome::Unchanged => {}
             Gddr5xApplyOutcome::Applied(snap) => {
