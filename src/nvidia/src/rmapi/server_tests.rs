@@ -706,3 +706,28 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
 }
+
+#[test]
+fn global_control_index_preserves_first_match_and_misses() {
+    use super::control_lookup::first_by_id;
+    use super::control_table::METHODS;
+    for method in &METHODS {
+        let expected = METHODS.iter().find(|entry| entry.id == method.id);
+        assert!(core::ptr::eq(
+            first_by_id(method.id).unwrap(),
+            expected.unwrap()
+        ));
+        for neighbor in [method.id.wrapping_sub(1), method.id.wrapping_add(1)] {
+            assert_eq!(
+                first_by_id(neighbor),
+                METHODS.iter().find(|entry| entry.id == neighbor)
+            );
+        }
+    }
+    for command in [0, 1, u32::MAX] {
+        assert_eq!(
+            first_by_id(command),
+            METHODS.iter().find(|entry| entry.id == command)
+        );
+    }
+}
