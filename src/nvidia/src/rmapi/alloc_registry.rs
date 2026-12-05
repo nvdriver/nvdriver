@@ -12,6 +12,9 @@ pub struct AllocRecord {
     pub token: u64,
     pub ptr: usize,
     pub count: u64,
+    /// What the record took from the budget, at most `count`. A record riding on a shared-file extent's charge
+    /// carries 0 while `count` keeps the real size the pages must be unpinned with.
+    pub charge: u64,
     pub users: u32,
     pub user_pinned: bool,
     pub freed: bool,
@@ -89,11 +92,15 @@ impl AllocLedger {
     /// Inserts a newly allocated record into the first free slot in `slots`.
     /// Returns `None` if `slots` has no free slot (caller should grow storage and retry)
     /// or `ptr == 0` or `count == 0`.
+    /// `charge` is what the record takes from the budget; it is at most `count`. A range of one
+    /// MAP_SHARED file pinned by several processes maps the same physical pages, so every
+    /// registration after the first charges nothing (see `nv_rs_rmapi_shared_range`).
     pub fn insert(
         &mut self,
         slots: &mut [Option<AllocRecord>],
         ptr: usize,
         count: u64,
+        charge: u64,
         user_pinned: bool,
     ) -> Option<u64> {
         if ptr == 0 || count == 0 {
@@ -121,15 +128,33 @@ impl AllocLedger {
             token,
             ptr,
             count,
+            charge: 0,
             users: 1,
             user_pinned,
             freed: false,
         });
-        self.total_pages = self.total_pages.saturating_add(count);
+        let charge = if charge > count { count } else { charge };
+        self.total_pages = self.total_pages.saturating_add(charge);
         if user_pinned {
-            self.user_pinned_pages = self.user_pinned_pages.saturating_add(count);
+            self.user_pinned_pages = self.user_pinned_pages.saturating_add(charge);
+        }
+        if let Some(rec) = slots[free_idx].as_mut() {
+            rec.charge = charge;
         }
         Some(token)
+    }
+
+    /// Charges `pages` on behalf of a shared-file extent, which owns the charge until its last record is released
+    /// ([`AllocLedger::uncharge_shared`]). Admission is the caller's decision (`can_admit`).
+    pub fn charge_shared(&mut self, pages: u64) {
+        self.total_pages = self.total_pages.saturating_add(pages);
+        self.user_pinned_pages = self.user_pinned_pages.saturating_add(pages);
+    }
+
+    /// Returns a shared-file extent's charge when its last record is released.
+    pub fn uncharge_shared(&mut self, pages: u64) {
+        self.total_pages = self.total_pages.saturating_sub(pages);
+        self.user_pinned_pages = self.user_pinned_pages.saturating_sub(pages);
     }
 
     /// Looks up a live (`!freed`) allocation by `token`, returning its C pointer.
@@ -207,10 +232,10 @@ impl AllocLedger {
             rec.freed = true;
             let ptr = rec.ptr;
             if rec.users <= 1 {
-                let count = rec.count;
+                let charge = rec.charge;
                 let user_pinned = rec.user_pinned;
                 *slot = None;
-                self.account_remove(count, user_pinned);
+                self.account_remove(charge, user_pinned);
                 return ReleaseResult { ptr, destroy: true };
             }
             rec.users -= 1;
@@ -239,10 +264,10 @@ impl AllocLedger {
                 continue;
             }
             if rec.users <= 1 {
-                let count = rec.count;
+                let charge = rec.charge;
                 let user_pinned = rec.user_pinned;
                 *slot = None;
-                self.account_remove(count, user_pinned);
+                self.account_remove(charge, user_pinned);
                 return true;
             }
             rec.users -= 1;
@@ -255,7 +280,7 @@ impl AllocLedger {
     pub fn pop_any(&mut self, slots: &mut [Option<AllocRecord>]) -> usize {
         for slot in slots.iter_mut() {
             if let Some(rec) = slot.take() {
-                self.account_remove(rec.count, rec.user_pinned);
+                self.account_remove(rec.charge, rec.user_pinned);
                 return rec.ptr;
             }
         }
@@ -357,13 +382,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn insert_charges_only_what_the_caller_asks_for() {
+        // A range of one MAP_SHARED file pinned by a second process maps pages the first
+        // registration already charged: the record keeps the full size, the budget moves by 0.
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        let first = ledger.insert(&mut slots, 0x1000, 16, 16, true).unwrap();
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        let second = ledger.insert(&mut slots, 0x2000, 16, 0, true).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        // A charge larger than the record is clamped to the record.
+        ledger.insert(&mut slots, 0x3000, 4, 400, false).unwrap();
+        assert_eq!(ledger.total_pages(), 20);
+        // Removal returns exactly what the record took: a record riding on a shared extent's charge returns nothing.
+        let zero = ledger.insert(&mut slots, 0x4000, 16, 0, true).unwrap();
+        assert_eq!(ledger.total_pages(), 20);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        assert!(ledger.mark_freed_and_put(&mut slots, zero).destroy);
+        assert_eq!(ledger.total_pages(), 20);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+    }
+
+    #[test]
+    fn shared_extent_charge_outlives_its_records() {
+        // The extent owns the charge and the records covering it carry none, so releasing them out of order never
+        // credits budget for pages that are still pinned elsewhere.
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        assert!(ledger.can_admit(16, true, 0, 100, 50));
+        ledger.charge_shared(16);
+        assert_eq!(ledger.total_pages(), 16);
+        assert_eq!(ledger.user_pinned_pages(), 16);
+        let a = ledger.insert(&mut slots, 0x1000, 16, 0, true).unwrap();
+        let b = ledger.insert(&mut slots, 0x2000, 16, 0, true).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(ledger.total_pages(), 16);
+        assert!(ledger.mark_freed_and_put(&mut slots, a).destroy);
+        assert_eq!(ledger.total_pages(), 16);
+        assert!(ledger.put_ptr(&mut slots, 0x2000));
+        assert_eq!(ledger.total_pages(), 16);
+        ledger.uncharge_shared(16);
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
     fn lifecycle_double_free_and_file_ref_retention() {
         let mut ledger = AllocLedger::new();
         let mut slots = [None; 8];
 
         // 1. Insert user-pinned allocation (class 0x71): token=1, users=1.
         assert!(ledger.can_admit(16, true, 0, 100, 50));
-        let tok = ledger.insert(&mut slots, 0x1000, 16, true).unwrap();
+        let tok = ledger.insert(&mut slots, 0x1000, 16, 16, true).unwrap();
         assert_eq!(tok, 1);
         assert_eq!(ledger.total_pages(), 16);
         assert_eq!(ledger.user_pinned_pages(), 16);
@@ -410,10 +483,10 @@ mod tests {
         let (source, pinned) = (0x1000, 0x2000);
 
         // class 0x3e allocation (RM object), mapped through a file context
-        let source_token = ledger.insert(&mut slots, source, 16, false).unwrap();
+        let source_token = ledger.insert(&mut slots, source, 16, 16, false).unwrap();
         assert_eq!(ledger.retain_live(&mut slots, source_token), source);
         // class 0x71 record pinned through that mapping: it holds the allocation
-        let pinned_token = ledger.insert(&mut slots, pinned, 16, true).unwrap();
+        let pinned_token = ledger.insert(&mut slots, pinned, 16, 16, true).unwrap();
         assert!(ledger.retain_ptr(&mut slots, source));
 
         // RM object freed, then the mapping's file released: the allocation stays
@@ -442,7 +515,7 @@ mod tests {
         let mut slots = [None; 2];
         assert!(!ledger.retain_ptr(&mut slots, 0));
         assert!(!ledger.retain_ptr(&mut slots, 0x1000));
-        ledger.insert(&mut slots, 0x1000, 1, false).unwrap();
+        ledger.insert(&mut slots, 0x1000, 1, 1, false).unwrap();
         if let Some(rec) = slots.iter_mut().flatten().next() {
             rec.users = u32::MAX;
         }
@@ -461,14 +534,14 @@ mod tests {
         // Driver allocation respects both mem_max and total_max.
         assert!(ledger.can_admit(40, false, 10, 100, 50));
         assert!(!ledger.can_admit(51, false, 0, 100, 50));
-        let t1 = ledger.insert(&mut slots, 0x2000, 40, false).unwrap();
+        let t1 = ledger.insert(&mut slots, 0x2000, 40, 40, false).unwrap();
         assert_eq!(ledger.total_pages(), 40);
         assert_eq!(ledger.user_pinned_pages(), 0);
 
         // User-pinned allocation bypasses mem_max (50) while staying under total_max (100).
         assert!(ledger.can_admit(55, true, 5, 100, 50));
         assert!(!ledger.can_admit(56, true, 5, 100, 50));
-        let t2 = ledger.insert(&mut slots, 0x3000, 55, true).unwrap();
+        let t2 = ledger.insert(&mut slots, 0x3000, 55, 55, true).unwrap();
         assert_ne!(t1, t2);
         assert_eq!(ledger.total_pages(), 95);
         assert_eq!(ledger.user_pinned_pages(), 55);
@@ -876,10 +949,10 @@ mod tests {
         // AllocLedger skips live tokens on u64 wrap and never returns 0.
         let mut alloc = AllocLedger::new();
         let mut slots = [None; 4];
-        let t1 = alloc.insert(&mut slots, 0x1000, 1, false).unwrap();
+        let t1 = alloc.insert(&mut slots, 0x1000, 1, 1, false).unwrap();
         assert_eq!(t1, 1);
         alloc.next_token = u64::MAX;
-        let t2 = alloc.insert(&mut slots, 0x2000, 1, false).unwrap();
+        let t2 = alloc.insert(&mut slots, 0x2000, 1, 1, false).unwrap();
         assert_eq!(t2, 2);
     }
 }
