@@ -21,8 +21,9 @@ dkms() { return 0; }
 sudo() {
     case "$1" in
         systemctl) printf 'service:%s\n' "$*" >> /work/events ;;
-        sh) [ "$FUSER_MISSING" != 1 ] ;;
-        fuser) [ "$FUSER_BUSY" = 1 ] ;;
+        fuser)
+            if [ "$3" = /dev/null ]; then [ "$FUSER_MISSING" != 1 ]
+            else [ "$FUSER_BUSY" = 1 ]; fi ;;
         tee)
             local bdf; read -r bdf
             case "$2" in
@@ -153,7 +154,7 @@ class UninstallUnbindOrder(unittest.TestCase):
     def test_missing_client_scanner_leaves_gpus_bound_and_core_loaded(self):
         ops, stderr = self.exercise(modules=[CORE], fuser_missing='1')
         self.assertEqual(ops, [])
-        self.assertIn('fuser is not installed', stderr)
+        self.assertIn('fuser is missing or cannot see open files', stderr)
 
     def test_dangling_device_entry_is_not_unbound(self):
         ops, _ = self.exercise(modules=[CORE], devices=('0000:01:00.0',), dangling=True)
