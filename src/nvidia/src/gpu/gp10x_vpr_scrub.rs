@@ -7,7 +7,7 @@
 //! Source: Linux v6.8 Nouveau (MIT), paths under drivers/gpu/drm/nouveau/nvkm:
 //! subdev/fb/base.c:136-175 (when to scrub), subdev/fb/gp102.c:29-41 and :57-66,
 //! falcon/fw.c:30-117, :167-186 and :205-296, falcon/gm200.c:69-112, :140-215, :217-246, :248-349,
-//! falcon/base.c:174-209 and :242-252, engine/nvdec/gm107.c:24-33,
+//! falcon/base.c:174-209, :242-252 and :273-275, engine/nvdec/gm107.c:24-33,
 //! subdev/top/gk104.c:45-68 and :90, subdev/mc/nv04.c:33-46.
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
@@ -276,6 +276,10 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     // nvkm_falcon_reset (falcon/base.c:242-252).
     disable(io, engine)?;
     enable(io, engine)?;
+    let dmem_bytes = (io.read32(engine.base + 0x108)? & 0x3fe00) >> 1;
+    if scrubber.data.1 > dmem_bytes as usize {
+        return Err(Error::Image);
+    }
     // gm200_flcn_fw_load (falcon/gm200.c:248-322).
     mask(io, engine.base + 0x624, 0x80, 0x80)?;
     io.write32(engine.base + 0x10c, 0)?;
@@ -384,6 +388,7 @@ mod tests {
         scrub_timeout_enable: Option<usize>,
         enables: usize,
         mailbox_read_fails: bool,
+        hwcfg: u32,
     }
 
     impl Device {
@@ -405,6 +410,7 @@ mod tests {
                 scrub_timeout_enable: None,
                 enables: 0,
                 mailbox_read_fails: false,
+                hwcfg: 0x40 << 9,
                 top: [
                     // GR: type 0, a chain of three entries.
                     0x8000_0003,
@@ -446,6 +452,7 @@ mod tests {
                 VPR_INFO => self.vpr_index,
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
                 o if o == NVDEC + 0x10c && self.scrub_timeout_enable == Some(self.enables) => 6,
+                o if o == NVDEC + 0x108 => self.hwcfg,
                 o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
                 o if o == NVDEC + 0x100 => u32::from(self.started && self.halts) << 4,
                 o if o == NVDEC + 0x040 && self.started => self.mailbox,
@@ -726,6 +733,50 @@ mod tests {
             image[0x148..0x14c].copy_from_slice(&plain_base.to_le_bytes());
             image[0x15c..0x160].copy_from_slice(&secure_offset.to_le_bytes());
             assert!(Scrubber::parse(&image).is_some());
+        }
+    }
+
+    #[test]
+    fn data_upload_must_fit_the_hwcfg_dmem_capacity() {
+        for capacity in [0u32, 0x100, 0x1ff00] {
+            for bytes in [capacity.max(16), (capacity + 4).max(16)] {
+                let mut image = blob(0x100);
+                image.resize(0x200 + 0x200 + bytes as usize, 0);
+                let image_bytes = image.len() as u32 - 0x200;
+                image[20..24].copy_from_slice(&image_bytes.to_le_bytes());
+                image[0x154..0x158].copy_from_slice(&bytes.to_le_bytes());
+                assert!(Scrubber::parse(&image).is_some());
+                let mut device = Device::new();
+                // All non-DMEM HWCFG bits are set to catch an unmasked field extraction.
+                device.hwcfg = (capacity << 1) | !0x3fe00;
+                let mut recovery = Recovery::default();
+                let result = super::scrub(&mut device, &image, &mut recovery);
+                if bytes <= capacity {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(
+                        device
+                            .writes
+                            .iter()
+                            .filter(|(r, _)| *r == NVDEC + 0x1c4)
+                            .count(),
+                        bytes as usize / 4
+                    );
+                } else {
+                    assert_eq!(result, Err(Error::Image));
+                    assert!(!device.writes.iter().any(|(r, _)| {
+                        [
+                            NVDEC + 0x180,
+                            NVDEC + 0x184,
+                            NVDEC + 0x1c0,
+                            NVDEC + 0x1c4,
+                            NVDEC + 0x100,
+                        ]
+                        .contains(r)
+                    }));
+                    assert_eq!(device.pmc & (1 << 15), 0);
+                    assert_eq!(recovery.pending_engine(), None);
+                }
+            }
         }
     }
 
