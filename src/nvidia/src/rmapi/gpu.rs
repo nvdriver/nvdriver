@@ -2490,6 +2490,9 @@ pub struct GpuFacts {
     pub bars: Option<PciBars>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
+    /// Pascal: PES masks the graphics bring-up read and made its SM order from
+    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` on other chips.
+    pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
@@ -2524,6 +2527,8 @@ pub struct GpuFacts {
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
+    pub live_fan_pwm: Option<u8>,
+    pub fan_pwm_inverted: Option<bool>,
     /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
@@ -2752,6 +2757,7 @@ impl GpuFacts {
             vram_total_bytes: 0,
             bars: None,
             gr_fs: None,
+            gr_pes: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -2777,6 +2783,8 @@ impl GpuFacts {
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            live_fan_pwm: None,
+            fan_pwm_inverted: None,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
@@ -2841,6 +2849,10 @@ impl GpuFacts {
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
         Some(match self.ce {
+            CeState::Loaded(mapping) if self.is_quadro_p2000_mobile() => {
+                // Keep the class database consistent with the four reported logical CEs.
+                Stage::Loaded(fuse, mapping.stubbed() & !0x0f)
+            }
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
             // unless every copy engine is stubbed.
@@ -2867,6 +2879,13 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
+    }
+    /// Any Pascal GPU (`0x130`: GP100..GP108).
+    pub fn is_pascal(&self) -> bool {
+        self.arch()[0] == 0x130
+    }
+    fn is_quadro_p2000_mobile(&self) -> bool {
+        self.pci_device_id == 0x1cba_10de && matches!(self.arch(), [0x130, 7, _])
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -3819,6 +3838,56 @@ pub fn gr_global_sm_order_for_arch(
     params[tail_offset + 2] = (num_tpc & 0xff) as u8;
     params[tail_offset + 3] = (num_tpc >> 8) as u8;
     status::OK
+}
+
+/// 0x2080121b on Pascal: the SM order the graphics bring-up programmed (`pascal_sm_order`), as
+/// NVIDIA's 580.178.04 answers it on Pascal: `gpcId`, `localTpcId` (the TPC's register index,
+/// `0..n-1` in its GPC), `localSmId` 0, `globalTpcId` = the SM id, `virtualTpcId` (the
+/// PES-aware TPC bit number); `virtualGpcId`, `migratableTpcId`, `ugpuId` and `physicalCpcId`
+/// stay 0 as in NVIDIA's answer. Returns `None` without modifying `params` when the masks give
+/// no valid order, so the caller can fall back to `gr_global_sm_order_for_arch`.
+/// Out of line so the control dispatcher's kernel stack frame does not grow by it.
+#[inline(never)]
+pub fn gr_global_sm_order_pascal(
+    pes: &crate::gpu::pascal_sm_order::PesMasks,
+    params: &mut [u8],
+) -> Option<NvStatus> {
+    if params.len() < 9240 {
+        return Some(status::INVALID_PARAM_STRUCT);
+    }
+    let order = pes.sm_order()?;
+    // R620 inserts virtualDpcId after virtualGpcId: virtualTpcId shifts from word 8 to word 9.
+    let (entry_stride, tail_offset, virtual_tpc_word) = if params.len() >= 10_264 {
+        (20usize, 0x2800usize, 9usize)
+    } else {
+        (18usize, 0x2400usize, 8usize)
+    };
+    let slot_of = |sm: usize| {
+        let slot = order.get(sm)?;
+        let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+        Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
+    };
+    // Validate every entry before touching `params`, so a `None` leaves it for the fallback.
+    if (0..order.len()).any(|sm| slot_of(sm).is_none()) {
+        return None;
+    }
+    clear(params);
+    let mut put16 = |at: usize, value: u16| {
+        params[at] = value as u8;
+        params[at + 1] = (value >> 8) as u8;
+    };
+    for sm in 0..order.len() {
+        let (gpc, tpc, virtual_tpc) = slot_of(sm)?;
+        let base = sm * entry_stride;
+        put16(base, gpc);
+        put16(base + 2, tpc);
+        put16(base + 6, sm as u16);
+        put16(base + 2 * virtual_tpc_word, virtual_tpc);
+    }
+    let count = order.len() as u16;
+    put16(tail_offset, count);
+    put16(tail_offset + 2, count);
+    Some(status::OK)
 }
 
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
@@ -6924,6 +6993,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
+        }
         match self
             .classes
             .find(object.client, object.handle)
@@ -7713,6 +7798,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                if params.len() != 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                self.engine.gp107_cuda_boost(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    get(params, 0),
+                    get(params, 4),
+                    false,
+                )
+            }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {
                 gpu.props.hwpm.sm_debugger_attached = true;
@@ -8058,6 +8158,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CE_ALL_CAPS
+                if gpu.swept && gpu.is_quadro_p2000_mobile() && gpu.ce != CeState::NotLoaded =>
+            {
+                clear(params);
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
+                put(params, 0, 0x03e3_03e3);
+                put(params, 4, 0x03e0_03e0);
+                put(params, 0x80, 0x0f);
+                status::OK
+            }
             CMD_CE_ALL_CAPS => match gpu.ce {
                 CeState::Loaded(mapping) => {
                     ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
@@ -8187,9 +8297,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
-                Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
+                Some(fs) => gpu
+                    .gr_pes
+                    .filter(|_| gpu.is_pascal())
+                    .and_then(|pes| gr_global_sm_order_pascal(&pes, params))
+                    .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_SET_CTXSW_PREEMPTION_MODE
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.classes.channels.set_gp107_compute_preemption(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    object.client,
+                    params,
+                )
+            }
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
                 let compute_mode = get(params, 12);
                 if compute_mode > 2 {
@@ -8291,6 +8415,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let gpc_id = get(params, 0x10);
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                        status::OK
+                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6) {
+                        // GTX 1070 discovery queries inactive GPCs; original-handler parity is unverified.
+                        put(params, 0x14, 0);
                         status::OK
                     } else {
                         status::INVALID_ARGUMENT
@@ -8430,10 +8558,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
+                let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if p2000_mobile {
+                    return kernel_ce::quadro_p2000_mobile_engines(params);
+                }
+                if gtx_1080_ti {
+                    return kernel_ce::gtx_1080_ti_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines(stage, params),
@@ -9025,6 +9163,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_PARAMETER;
                 }
                 status::OK
+            }
+            // 0x2080130e NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE: decode flags and execute real L2 flush.
+            ctrl_ext7::CMD_SUBDEV_130E => {
+                match crate::mmu::l2_flush::decode_fb_flush_gpu_cache(params) {
+                    Ok(0) => status::OK,
+                    Ok(op_mask) => self.os.flush_gpu_cache_op(entry.gpu_id, op_mask),
+                    Err(st) => st,
+                }
             }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))

@@ -306,14 +306,16 @@ pub enum MmioOp {
 /// - `_nv040836rm`: `gmmuInstBlkInitPdb_GM20X` (adds per-VAS big page size bit 11)
 /// - `_nv040839rm`: `gmmuInstBlkInitVaLimit_GM10X`
 /// - `_nv040940rm`: `gmmuInvalidateTlbPdb_GM10X` (`0x100cb8` only)
-/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc` + `0x100c80` bit 15)
+/// - `_nv040663rm`: `gmmuInvalidateTlbTrigger_GM10X` (`0x100cbc`, then wait for `0x100c80` bit 15 `PRI_FIFO_EMPTY`)
 pub mod mmu_v1 {
     use super::chip::ChipId;
     use super::MmioOp;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
-    pub const NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT: u32 = 1 << 15;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (bit 15, `_TRUE` = 1) in NVIDIA's published
+    /// `dev_fb.h`. Set while the MMU PRI FIFO is empty, i.e. when an invalidate has drained.
+    pub const NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
@@ -726,8 +728,8 @@ pub mod mmu_v1 {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT,
-                expect: 0,
+                mask: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -756,6 +758,8 @@ pub mod mmu_v2_pascal {
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     pub const NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB: u32 = 0x0010_0cec;
+    /// See `mmu_v1::NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY`.
+    pub const NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
 
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
@@ -1223,8 +1227,8 @@ pub mod mmu_v2_pascal {
             },
             MmioOp::Poll32 {
                 reg: NV_PFB_PRI_MMU_CTRL,
-                mask: 1 << 15,
-                expect: 0,
+                mask: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
     }
@@ -1336,6 +1340,18 @@ pub mod pre_gsp_boot {
     pub const WPR_INFO_INDEX_ALLOW_WRITE: u32 = 1;
     pub const WPR_INFO_INDEX_WPR1_ADDR_LO: u32 = 2;
     pub const WPR_INFO_INDEX_WPR1_ADDR_HI: u32 = 3;
+
+    // PTOP devinit completion status (Nouveau gm200_devinit_post / open-gpu-doc NV_PTOP_SCRATCH0).
+    pub const NV_PTOP_SCRATCH0: u32 = 0x0002_240c;
+    pub const NV_PTOP_SCRATCH0_DEVINIT_COMPLETED: u32 = 0x0000_0002;
+
+    /// Returns true iff `NV_PTOP_SCRATCH0` (`0x2240c`) is valid and has bit 1
+    /// (`DEVINIT_COMPLETED`) set, rejecting all-ones and `0xbad.....` bus sentinels.
+    pub const fn is_pascal_devinit_completed(scratch0: u32) -> bool {
+        scratch0 != u32::MAX
+            && (scratch0 >> 20) != 0xbad
+            && (scratch0 & NV_PTOP_SCRATCH0_DEVINIT_COMPLETED) != 0
+    }
 
     // FECS / GPCCS golden context registers
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0: u32 = 0x0040_9040;
@@ -1947,6 +1963,31 @@ mod tests {
     }
 
     #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+    }
+
+    #[test]
     fn pascal_copy_runlists_match_next_p100_and_p104() {
         // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
         let gp100 = [
@@ -2208,6 +2249,15 @@ mod tests {
                 val: 0x8000_00c1
             }
         );
+        // The invalidate has drained once PRI_FIFO_EMPTY (bit 15) reads 1; idle hardware reads it set.
+        assert_eq!(
+            ops[2],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
+            }
+        );
     }
 
     #[test]
@@ -2345,6 +2395,14 @@ mod tests {
             MmioOp::Write32 {
                 reg: 0x100cec,
                 val: 0x0000_0005
+            }
+        );
+        assert_eq!(
+            ops[3],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
             }
         );
 
@@ -2646,5 +2704,12 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(0));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(1));
+        assert!(pre_gsp_boot::is_pascal_devinit_completed(2));
+        assert!(pre_gsp_boot::is_pascal_devinit_completed(0x0000_0003));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(u32::MAX));
+        assert!(!pre_gsp_boot::is_pascal_devinit_completed(0xbadf_5602));
     }
 }

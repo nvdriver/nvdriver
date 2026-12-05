@@ -51,6 +51,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    struct mutex pramin_lock;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -355,6 +356,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
+    mutex_init(&p->pramin_lock);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
     raw_spin_lock_init(&p->fifo_context_irq);
@@ -878,6 +880,16 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
 }
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_lock(&p->pramin_lock);
+}
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_unlock(&p->pramin_lock);
+}
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
 {
     u32 i;
@@ -892,6 +904,24 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++)
             writel(value, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write32_buf(struct nv_rs_pci *p, u64 offset, const u32 *words, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (!words && count) || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++)
+            writel(words[i], dst + 4 * i);
     }
     mutex_unlock(&p->access);
     return error;

@@ -45,6 +45,19 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
 void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_khz,
                                  u32 fault_kind, u32 fault_fbpa, u32 fault_value);
 u32 nv_rs_v100_hbm_ndiv_gen(void);
+u32 nv_rs_gp10x_mclk_p0(void);
+u32 nv_rs_gp10x_mclk_p0_gen(void);
+size_t nv_rs_gp10x_mclk_p0_map_copy(u8 *out, size_t cap);
+u32 nv_rs_gp10x_fan_pmu(void);
+size_t nv_rs_gp10x_fan_pmu_map_copy(u8 *out, size_t cap);
+void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
+                           u8 class_id, u32 surface_offset, const u8 *data, size_t len);
+u32 nv_rs_gp10x_thermal_trip_c(void);
+u32 nv_rs_gp10x_boost3(void);
+size_t nv_rs_gp10x_boost3_map_copy(u8 *out, size_t cap);
+u32 nv_rs_gp10x_boost3_inject_fault(void);
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 expected);
+size_t nv_rs_gp10x_boost3_inject_fault_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
@@ -56,6 +69,7 @@ bool nv_rs_idle_pstate(void);
 u32 nv_rs_idle_pstate_delay_s(void);
 u32 nv_rs_idle_pstate_gpc_khz(void);
 u32 nv_rs_vram_limit_mb(void);
+bool nv_rs_gp102_cold_post(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
@@ -70,8 +84,30 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_stop_lost_runtime(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_stop_frozen_runtime(struct nv_rs_gpu_owner *owner, bool permanent);
+bool nv_rs_gpu_owner_runtime_stop_for_remove(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_is_gp107(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_begin_remove(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
+bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
+bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
+bool nv_rs_gp107_pmu_runtime_clock_control(void);
+bool nv_rs_gp104_runtime_boost(void);
+unsigned int nv_rs_gp102_events(void);
+void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
+void nv_rs_runtime_set_clock_blocked(struct nv_rs_pci *pci, bool blocked);
+bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
+bool nv_rs_runtime_get_clock_request(struct nv_rs_pci *pci, u32 *args);
+void nv_rs_runtime_complete_clock_request(struct nv_rs_pci *pci, u32 status);
+u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
+                                u32 flags, u32 duration, bool destroy);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
