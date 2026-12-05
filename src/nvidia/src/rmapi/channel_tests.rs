@@ -438,8 +438,12 @@ impl OsMemory for TestOs {
         status::OK
     }
     fn flush_gpu_cache(&mut self, _: u32) {}
-    fn map_video(&mut self, _: u32, offset: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-        Ok(0xd000_0000 + offset)
+    fn map_video(&mut self, _: u32, offset: u64, _: u64, fd: i32) -> Result<(u64, u64), NvStatus> {
+        if fd < 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        // The descriptor stands for the owner token of its file.
+        Ok((0xd000_0000 + offset, fd as u64))
     }
     fn map_pascal_userd(
         &mut self,
@@ -4265,6 +4269,56 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
         .unwrap();
     assert!(channel.runlist_set);
     assert_eq!(channel.runlist, 0);
+}
+
+#[test]
+fn freed_video_memory_is_not_reused_while_a_file_maps_it() {
+    const FILE: u32 = 17;
+    let mut world = World::new();
+    let client = world.client;
+    let who = world.who;
+    let backing = |world: &World, handle| {
+        let object = world.node.classes.memory.find(client, handle).unwrap();
+        (object.gpu, object.backing)
+    };
+    let allocate = |world: &mut World, handle| {
+        let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+        put(&mut video, 0, client);
+        let class = memory::CLASS_VIDEO;
+        assert_eq!(world.alloc_in(client, DEVICE, handle, class, &video).0, 0);
+        backing(world, handle)
+    };
+    let map = |world: &mut World, file: u32| {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, USERD);
+        put(&mut map, 24, 0x1000);
+        put(&mut map, 48, file);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!(rc, 0);
+        word(&reply, 40)
+    };
+    let (gpu, mapped) = backing(&world, USERD);
+
+    // A mapping that fails holds nothing.
+    assert_eq!(map(&mut world, u32::MAX), status::INVALID_ARGUMENT.0);
+    assert_eq!(world.free(USERD), 0);
+    assert!(!world.node.classes.memory.has_backing_ref(gpu, mapped));
+    assert_eq!(allocate(&mut world, USERD), (gpu, mapped));
+
+    // The user mapping is still there after the object is freed.
+    assert_eq!(map(&mut world, FILE), 0);
+    assert_eq!(world.free(USERD), 0);
+    assert_ne!(allocate(&mut world, USERD), (gpu, mapped));
+
+    // Another file does not end it, the mapped one does.
+    world.node.close(FILE as u64 + 1);
+    assert!(world.node.classes.memory.has_backing_ref(gpu, mapped));
+    world.node.close(FILE as u64);
+    assert!(!world.node.classes.memory.has_backing_ref(gpu, mapped));
+    assert_eq!(world.free(USERD), 0);
+    assert_eq!(allocate(&mut world, USERD), (gpu, mapped));
 }
 
 #[test]

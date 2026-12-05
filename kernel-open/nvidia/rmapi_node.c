@@ -1941,10 +1941,10 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address);
+                             u64 *address, u64 *file);
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address);
+                                     s32 descriptor, u64 *address, u64 *file);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
@@ -3842,7 +3842,7 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
  * BAR1 physical offset to the caller. */
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address)
+                             u64 *address, u64 *file)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
@@ -3875,12 +3875,14 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (rc == 0)
+        if (rc == 0) {
             *address = user_addr;
-        else if (rc == 1)
+            *file = context->owner;
+        } else if (rc == 1) {
             status = NV_RS_STATUS_STATE_IN_USE;
-        else
+        } else {
             status = NV_RS_STATUS_NO_MEMORY;
+        }
     }
     fput(target);
     return status;
@@ -3897,7 +3899,7 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
  * segments contiguously into a single user VMA via per-segment remap_pfn_range(). */
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address)
+                                     s32 descriptor, u64 *address, u64 *file)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
@@ -3985,6 +3987,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = first_user_addr;
+            *file = context->owner;
             sc = NULL; /* ownership transferred to FileMappingLedger */
         } else if (rc == 1) {
             status = NV_RS_STATUS_STATE_IN_USE;

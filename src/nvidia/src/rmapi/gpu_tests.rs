@@ -6189,7 +6189,7 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
         fn flush_gpu_cache(&mut self, a: u32) {
             NoOs.flush_gpu_cache(a)
         }
-        fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<(u64, u64), NvStatus> {
             NoOs.map_video(a, b, c, d)
         }
         fn unmap_video(&mut self, a: u32, b: u64) {
@@ -6498,7 +6498,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
             status::OK
         }
         fn flush_gpu_cache(&mut self, _: u32) {}
-        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
         fn unmap_video(&mut self, _: u32, _: u64) {}
@@ -7442,7 +7442,7 @@ fn semsurf_32bit_max_submitted_stride() {
             status::OK
         }
         fn flush_gpu_cache(&mut self, _: u32) {}
-        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
         fn unmap_video(&mut self, _: u32, _: u64) {}
@@ -7702,7 +7702,7 @@ fn map_memory_dma_dynamic_unaligned_and_turing_ctxdma_flags() {
             status::OK
         }
         fn flush_gpu_cache(&mut self, _: u32) {}
-        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
         fn unmap_video(&mut self, _: u32, _: u64) {}

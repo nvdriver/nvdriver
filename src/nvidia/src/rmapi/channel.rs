@@ -5776,7 +5776,13 @@ mod unit_tests {
                 NoOs.reserve_page_tables(g, b, s)
             }
             fn flush_gpu_cache(&mut self, _: u32) {}
-            fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
+            fn map_video(
+                &mut self,
+                g: u32,
+                o: u64,
+                l: u64,
+                d: i32,
+            ) -> Result<(u64, u64), NvStatus> {
                 NoOs.map_video(g, o, l, d)
             }
             fn unmap_video(&mut self, _: u32, _: u64) {}

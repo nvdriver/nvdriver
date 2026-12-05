@@ -2109,22 +2109,23 @@ pub trait OsMemory {
         None
     }
     /// Hardware: a CPU mapping of video memory through BAR1 (`kbusMapFbAperture`); the
-    /// address `NV_ESC_RM_MAP_MEMORY` returns.
+    /// address `NV_ESC_RM_MAP_MEMORY` returns, and the owner token of the file it is mapped
+    /// through (`0`: none).
     fn map_video(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         descriptor: i32,
-    ) -> Result<u64, NvStatus>;
+    ) -> Result<(u64, u64), NvStatus>;
     /// Hardware: a CPU mapping of discontiguous (`scatter_id != 0`) video memory segments
-    /// through BAR1 into a single contiguous user VMA.
+    /// through BAR1 into a single contiguous user VMA. Returns what [`Self::map_video`] does.
     fn map_video_scatter(
         &mut self,
         _gpu: u32,
         _extents: &[Extent],
         _descriptor: i32,
-    ) -> Result<u64, NvStatus> {
+    ) -> Result<(u64, u64), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Hardware: the end of such a mapping.
@@ -2312,7 +2313,7 @@ impl OsMemory for NoOs {
         status::NOT_SUPPORTED
     }
     fn flush_gpu_cache(&mut self, _: u32) {}
-    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
@@ -2457,6 +2458,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
+    /// Video memory a device-node file maps, as `(file, gpu, backing)`. The user mapping can
+    /// outlive the memory object, so the frames stay taken until the file closes.
+    file_pins: Slab<(u64, u32, Backing), 0, A>,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -2525,6 +2529,7 @@ impl<A: RmAlloc> Table<A> {
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
             export_pins: Slab::new(),
+            file_pins: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
@@ -2715,6 +2720,43 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Reserves a pin on `backing` for a user mapping that is about to be made, and returns its
+    /// slot. [`Self::set_file_pin`] then names the file, or drops the pin.
+    pub fn pin_file_mapping(&mut self, gpu: u32, backing: Backing) -> Option<usize> {
+        let idx = self.file_pins.alloc_slot()?;
+        self.file_pins[idx] = Some((0, gpu, backing));
+        self.video_cache_on_add(gpu, backing);
+        Some(idx)
+    }
+
+    /// Gives the pin in slot `idx` to `file`. No file (`0`): nothing was mapped, the pin ends.
+    pub fn set_file_pin(&mut self, idx: usize, file: u64) {
+        if file != 0 {
+            if let Some(pin) = self.file_pins[idx].as_mut() {
+                pin.0 = file;
+            }
+        } else if let Some((_, gpu, backing)) = self.file_pins.clear_slot(idx) {
+            self.video_cache_on_remove(gpu, backing);
+        }
+    }
+
+    /// Ends the pins of `file`, which has closed: nothing maps the memory through it any more.
+    pub fn unpin_file(&mut self, file: u64) {
+        if file == 0 {
+            return;
+        }
+        for idx in 0..self.file_pins.len() {
+            if self.file_pins[idx].is_some_and(|pin| pin.0 == file) {
+                if let Some((_, gpu, backing)) = self.file_pins.clear_slot(idx) {
+                    self.video_cache_on_remove(gpu, backing);
+                    if !self.has_backing_ref(gpu, backing) {
+                        self.release_video_scatter(backing);
+                    }
+                }
+            }
+        }
+    }
+
     fn video_cache_add_extent(&mut self, ext: Extent) {
         if !self.video_cache_valid {
             return;
@@ -2869,7 +2911,7 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
-    /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
+    /// `scatter_id` chain at most once across `self.objects` and the pins.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
     fn collect_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         self.scratch.clear();
@@ -2883,7 +2925,8 @@ impl<A: RmAlloc> Table<A> {
                 )?;
             }
         }
-        for &(pin_gpu, pin_backing) in self.export_pins.iter().flatten() {
+        let file_pins = self.file_pins.iter().flatten().map(|pin| (pin.1, pin.2));
+        for (pin_gpu, pin_backing) in self.export_pins.iter().flatten().copied().chain(file_pins) {
             if pin_gpu == gpu {
                 collect_backing_extent_or_scatter(
                     pin_backing,
@@ -3686,8 +3729,8 @@ impl<A: RmAlloc> Table<A> {
         }
         Some(removed)
     }
-    /// Returns `true` if any remaining live memory handle or FD export slot still references
-    /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
+    /// Returns `true` if any remaining live memory handle, FD export slot or file mapping still
+    /// references the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
     /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
@@ -3699,6 +3742,11 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
+            || self
+                .file_pins
+                .iter()
+                .flatten()
+                .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -5081,12 +5129,17 @@ mod tests {
         let tail = table.video_alloc(5, &mut tail_blk, &region).unwrap();
         assert_eq!(tail.offset, 0x00e0_0000);
 
-        // Unpin both export pins and release the scatter chain.
+        // A file that maps the memory holds the chain after both export pins are gone.
+        let pin = table.pin_file_mapping(5, backing).unwrap();
+        table.set_file_pin(pin, 9);
         table.unpin_export(5, backing);
         assert!(table.has_backing_ref(5, backing));
         table.unpin_export(5, backing);
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
+        // Closing the file releases it.
+        table.unpin_file(9);
         assert!(!table.has_backing_ref(5, backing));
-        table.release_video_scatter(backing);
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
     }
