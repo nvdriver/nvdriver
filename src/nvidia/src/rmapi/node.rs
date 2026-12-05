@@ -2296,6 +2296,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::OK;
         };
         if !self.classes.memory.mapping_room() {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, root, alloc.new, &mut bound);
             return status::INSUFFICIENT_RESOURCES;
         }
         if caller.is_kernel() {
