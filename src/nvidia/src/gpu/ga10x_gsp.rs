@@ -225,6 +225,19 @@ const NPDE: u32 = 0x4544_504e;
 /// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
 const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
+/// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
+/// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
+/// the little-endian word at a 4-byte-aligned PROM offset below `len`.
+pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
+    if rd32(0) != u32::from_le_bytes(*b"NVGI") {
+        return 0;
+    }
+    (0x200..len)
+        .step_by(0x200)
+        .find(|&o| rd32(o) & 0xffff == u32::from(ROM_SIG))
+        .unwrap_or(0)
+}
+
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
@@ -1819,6 +1832,24 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
+        // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
+        let mut prom = vec![0u8; 0x1_0000];
+        prom[..4].copy_from_slice(b"NVGI");
+        prom[0x5dc..0x5de].copy_from_slice(&[0x55, 0xaa]); // unaligned 0x55aa bytes inside the header area
+        prom[0x5e00..0x5e02].copy_from_slice(&[0x55, 0xaa]);
+        let rd32 = |p: &[u8], o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+        assert_eq!(pci_rom_offset(|o| rd32(&prom, o), prom.len()), 0x5e00);
+        // A plain ROM (and an NVGI header with no PCI image) keeps offset 0.
+        let mut plain = vec![0u8; 0x1000];
+        plain[..2].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(pci_rom_offset(|o| rd32(&plain, o), plain.len()), 0);
+        let mut bare = vec![0u8; 0x1000];
+        bare[..4].copy_from_slice(b"NVGI");
+        assert_eq!(pci_rom_offset(|o| rd32(&bare, o), bare.len()), 0);
+    }
 
     #[test]
     fn booters_parse_as_on_the_rtx_3090() {

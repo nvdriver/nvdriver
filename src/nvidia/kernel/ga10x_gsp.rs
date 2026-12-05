@@ -951,9 +951,15 @@ impl Ga10xGsp {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // PROM readable (ROM shadow off)
         }
         let rom = unsafe { core::slice::from_raw_parts_mut(p, VBIOS_BYTES) };
+        // An "NVGI"-wrapped PROM (A100 PCIe) has its PCI ROM image later: copy from there, zero the tail, and never
+        // read past the PROM window.
+        let base = fw::pci_rom_offset(|o| self.rd(0x30_0000 + o as u32), VBIOS_BYTES);
+        for b in &mut rom[VBIOS_BYTES - base..] {
+            unsafe { ptr::write_volatile(b, 0) }; // volatile: no memset call in the module
+        }
         let mut i = 0usize;
-        while i < VBIOS_BYTES {
-            let v = self.rd(0x30_0000 + i as u32).to_le_bytes();
+        while i < VBIOS_BYTES - base {
+            let v = self.rd(0x30_0000 + (base + i) as u32).to_le_bytes();
             rom[i] = v[0];
             rom[i + 1] = v[1];
             rom[i + 2] = v[2];
