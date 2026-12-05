@@ -95,8 +95,8 @@ static const struct kernel_param_ops v100_hbm_ndiv_ops = {
     .set = v100_hbm_ndiv_set,
     .get = param_get_uint,
 };
-module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
+module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0444);
+MODULE_PARM_DESC(v100_hbm_ndiv, "Voyager policy: read-only, pinned at 0 = stock 877.5MHz. Overclocking is forbidden on this host (GPU0 retired a page at 1053MHz); the upstream opt-ins 82/80/78/67 are intentionally not reachable here");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 u32 nv_rs_v100_hbm_ndiv_gen(void)
 {
@@ -123,8 +123,8 @@ static struct kparam_string v100_hbm_ndiv_map_kps = {
     .maxlen = sizeof(v100_hbm_ndiv_map),
     .string = v100_hbm_ndiv_map,
 };
-module_param_cb(v100_hbm_ndiv_map, &v100_hbm_ndiv_map_ops, &v100_hbm_ndiv_map_kps, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv_map, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+module_param_cb(v100_hbm_ndiv_map, &v100_hbm_ndiv_map_ops, &v100_hbm_ndiv_map_kps, 0444);
+MODULE_PARM_DESC(v100_hbm_ndiv_map, "Voyager policy: read-only and empty (per-BDF HBM overrides disabled on this host)");
 u32 nv_rs_v100_hbm_ndiv_map_gen(void)
 {
     u32 gen = (u32)atomic_read(&v100_hbm_ndiv_map_gen);
@@ -151,6 +151,9 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
+static unsigned int v100_p0_gpc_ndiv = 184;
+module_param(v100_p0_gpc_ndiv, uint, 0444);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Voyager policy: read-only, pinned at 184 = 1380MHz (the card's stock boost). 172 = 1290MHz is the conservative fallback if the stock point is unstable. 187 = 1402.5MHz is the 1.5% guard-band ceiling and is not the default; 190/1425 and 204/1530 are overclocks and are not reachable here");
 static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
@@ -326,13 +329,12 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         break;
     }
 }
-static unsigned int v100_p0_gpc_ndiv = 190;
-module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+/* The Voyager read-only 184 pin above is the host policy; the public
+ * 190/1425 dynamic default is intentionally not used on this host. */
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
-module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv_map, "Optional per-PCI-BDF GV100 P0 GPC NDIV overrides, e.g. '0000:81:00.0=172,82:00.0=190' (runtime-writable via sysfs)");
+module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0444);
+MODULE_PARM_DESC(v100_p0_gpc_ndiv_map, "Voyager policy: read-only and empty (per-BDF GPC overrides disabled on this host)");
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 {
     size_t n;
@@ -346,18 +348,150 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
+static bool v100_pmu_seed = true;
+module_param(v100_pmu_seed, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_seed, "Use a per-card PMU seed (nvidia-rs/pmu-seed/<dddd>-<bb>-<dd>.<f>.bin, captured with tools/gv100_pmu_seed.py) to start the PMU's own voltage/frequency control in the original driver's order; cards without a seed keep the boot rail and its 1290 MHz cap");
+bool nv_rs_v100_pmu_seed(void) { return v100_pmu_seed; }
+static bool v100_pmu_vfe_enable = true;
+module_param(v100_pmu_vfe_enable, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_vfe_enable, "Send the Perf function-2 VFE enable in the stock PMU start sequence (default: 1). The PCIe VBIOS's PMU rejects it at the INIT point and the transport marks the sequence failed, so set 0 to omit it there and let the runtime re-init enable it");
+bool nv_rs_v100_pmu_vfe_enable(void) { return v100_pmu_vfe_enable; }
+static unsigned int v100_p0_gpc_max_ndiv = 204;
+module_param(v100_p0_gpc_max_ndiv, uint, 0644);
+MODULE_PARM_DESC(v100_p0_gpc_max_ndiv, "Upper bound for v100_p0_gpc_ndiv on cards with a PMU seed (7.5 MHz per step; 204=1530 MHz, the original's P0; up to 233=1747.5 MHz, the top of the PMU's own V/F curve). The rail follows the curve and never exceeds the PMU's reliability ceiling; power and temperature are the operator's to watch");
+u32 nv_rs_v100_p0_gpc_max_ndiv(void) { return READ_ONCE(v100_p0_gpc_max_ndiv); }
+static unsigned int v100_p0_rail_extra_uv = 0;
+module_param(v100_p0_rail_extra_uv, uint, 0644);
+MODULE_PARM_DESC(v100_p0_rail_extra_uv, "Extra LOGIC rail voltage in uV above the V/F curve point on cards with a PMU seed (0..100000, rounded down to 6250): headroom for the voltage droop under load, which otherwise lowers the NAFLL frequency. Capped two grid steps under the PMU's ceiling");
+u32 nv_rs_v100_p0_rail_extra_uv(void) { return READ_ONCE(v100_p0_rail_extra_uv); }
+static unsigned int v100_vf_period = 1;
+module_param(v100_vf_period, uint, 0644);
+MODULE_PARM_DESC(v100_vf_period, "On cards with a PMU seed: seconds between two readings of the PMU's V/F curve (1..60). A reading is two PMU requests and 132 register reads per card");
+u32 nv_rs_v100_vf_period(void) { return READ_ONCE(v100_vf_period); }
+static unsigned int v100_vf_settle = 1;
+module_param(v100_vf_settle, uint, 0644);
+MODULE_PARM_DESC(v100_vf_settle, "On cards with a PMU seed: a new curve point is applied once it has been the plan this many readings in a row (1..60). Above 1 a card between two grid points no longer changes rail and clocks at every reading; a new v100_p0_gpc_ndiv is still applied at once");
+u32 nv_rs_v100_vf_settle(void) { return READ_ONCE(v100_vf_settle); }
+void nv_rs_stock_vf_log(u32 gpu_id, u32 gpc_khz, u32 rail_uv, u32 boot_uv)
+{
+    pr_info("nvidia_rs: GV100 PMU V/F active gpu=0x%08x: GPC %u.%u MHz, LOGIC rail %u uV (boot %u uV)\n",
+            gpu_id, gpc_khz / 1000, (gpc_khz % 1000) / 100, rail_uv, boot_uv);
+}
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve when volt_auto=1, clamped to [718750, 1050000] uV)");
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;
-    if (v100_p0_volt_uv < 800000u)
-        return 800000u;
+    if (v100_p0_volt_uv < 718750u)
+        return 718750u;
     if (v100_p0_volt_uv > 1050000u)
         return 1050000u;
     return v100_p0_volt_uv;
 }
+/* Test-only: use the captured 2026-12-04 CLK 0x0b vector and live floor.
+ * Default 0 keeps the production path fail-closed until G6 sources the live
+ * clock objects. */
+static bool v100_volt_test_vector = 0;
+module_param(v100_volt_test_vector, bool, 0444);
+MODULE_PARM_DESC(v100_volt_test_vector, "Test-only: use the boot-time CLK 0x0b vector and 718750 uV floor (default: 0)");
+bool nv_rs_v100_volt_test_vector(void) { return v100_volt_test_vector; }
+/* Test-only: use the live late-calibration CLK 0x0b vector and 693750 uV
+ * floor captured from the stock driver on 2026-12-04. */
+static bool v100_volt_live_vector = 0;
+module_param(v100_volt_live_vector, bool, 0444);
+MODULE_PARM_DESC(v100_volt_live_vector, "Test-only: use the live late CLK 0x0b vector and 693750 uV floor (default: 0)");
+bool nv_rs_v100_volt_live_vector(void) { return v100_volt_live_vector; }
+/* Test-only: allow an explicit 718750 uV no-op so W3 can validate the
+ * payload/framing/order without changing the rail. */
+static bool v100_volt_noop = 0;
+module_param(v100_volt_noop, bool, 0444);
+MODULE_PARM_DESC(v100_volt_noop, "Test-only: allow an explicit 718750 uV no-op change (default: 0)");
+bool nv_rs_v100_volt_noop(void) { return v100_volt_noop; }
+/* Opt-in for the experimental R1 VOLT BOARDOBJ_GRP_CMD upload. The OEM posts
+ * these groups inside the INIT client loop after the OBJVOLT object exists
+ * (five constructors, +0x152). Posting them from the post-FECS path halts the
+ * PMU at PC 0x560/EXCI 0x11, and a halted PMU cannot run the ACR unload
+ * (414300ff dead0007). Default 0 keeps the driver on the stable 1290 path. */
+static bool volt_groups = 0;
+module_param(volt_groups, bool, 0444);
+MODULE_PARM_DESC(volt_groups, "Opt-in: post the R1 VOLT BOARDOBJ_GRP_CMD groups from the post-FECS path (default: 0). The OEM posts them inside the INIT client loop after the OBJVOLT object exists; posting them early halts the PMU.");
+bool nv_rs_volt_groups(void) { return volt_groups; }
+/* Opt-in: with v100_p0_volt_uv=0, derive the rail from the card's own
+ * class-5 V/F curve for the requested P0 clock. Without it, 0 keeps the
+ * VOLT path closed so a window can post the groups and LOAD alone. */
+static bool volt_auto = 0;
+module_param(volt_auto, bool, 0444);
+MODULE_PARM_DESC(volt_auto, "Opt-in: with v100_p0_volt_uv=0, pick the rail from the card's class-5 V/F curve at the requested P0 clock (default: 0)");
+bool nv_rs_volt_auto(void) { return volt_auto; }
+/* Opt-in: post the Perf/Pmgr INIT group surfaces (commands 1-9) in OEM order
+ * before the OBJVOLT groups. The entry writers are not ported yet; the
+ * scaffold establishes the ordering. Default 0. */
+static bool init_groups = 0;
+module_param(init_groups, bool, 0444);
+MODULE_PARM_DESC(init_groups, "Opt-in: post the Perf/Pmgr INIT group surfaces in OEM order before VOLT (default: 0)");
+bool nv_rs_init_groups(void) { return init_groups; }
+static bool volt_probe = 0;
+module_param(volt_probe, bool, 0444);
+MODULE_PARM_DESC(volt_probe, "Diagnostic: issue a VOLT_RAIL_GET_VOLTAGE probe after PMU INIT and log status/voltage via CMDSTEP (default: 0)");
+bool nv_rs_volt_probe(void) { return volt_probe; }
+/* Opt-in: reproduce the _nv052476rm halt clear. On a halted PMU the
+ * handler dumps EXCI/DBG/PC and writes 0x10a100 = 0 before returning, so
+ * the ACR unload may still run and the card can avoid a cold power off.
+ * The exact write width/sequence is not fully proven; default 0 keeps the
+ * current report-only behaviour. */
+static bool pmu_halt_clear = 0;
+module_param(pmu_halt_clear, bool, 0444);
+MODULE_PARM_DESC(pmu_halt_clear, "Opt-in: clear PMU halt status (0x10a100) in the halt handler (default: 0)");
+bool nv_rs_pmu_halt_clear(void) { return pmu_halt_clear; }
+/* Opt-in for the OEM's early VOLT timing: the three groups are posted
+ * immediately after PMU INIT, before SEC2/FECS, instead of after FECS.
+ * Requires volt_groups=1. Default 0 keeps the current post-FECS path. */
+static bool volt_early = 0;
+module_param(volt_early, bool, 0444);
+MODULE_PARM_DESC(volt_early, "Opt-in: post the R1 VOLT groups immediately after PMU INIT instead of after FECS (requires volt_groups=1; default: 0)");
+bool nv_rs_volt_early(void) { return volt_early; }
+/* Opt-in for the OEM placement: post the R1 VOLT groups from the INIT
+ * message callback (_nv051824rm/_nv016598rm), after the bootstrap message is
+ * acknowledged and before the PMU leaves INIT. This is the only placement the
+ * OEM uses; the post-wait_init and post-FECS variants halt at PC 0x560.
+ * Requires volt_groups=1. Default 0. */
+static bool volt_init = 0;
+module_param(volt_init, bool, 0444);
+MODULE_PARM_DESC(volt_init, "Opt-in: post the R1 VOLT groups inside the INIT message callback (OEM _nv051824rm placement; requires volt_groups=1; default: 0)");
+bool nv_rs_volt_init(void) { return volt_init; }
+/* Opt-in: keep the OEM split between the INIT groups and the late SET.
+ * Stock posts the VOLT groups during INIT but sends VOLT_SET_VOLTAGE much
+ * later (VFIO #259, after THERM/CLK/PERF). With volt_init=1 this defers the
+ * SET to the post-SEC2/FECS path instead of running it inside init_done.
+ * Requires volt_groups=1 and volt_init=1. Default 0. */
+static bool volt_set_late = 0;
+module_param(volt_set_late, bool, 0444);
+MODULE_PARM_DESC(volt_set_late, "Opt-in: post the VOLT groups in INIT but defer VOLT_SET_VOLTAGE to the post-SEC2/FECS path (requires volt_groups=1 and volt_init=1; default: 0)");
+bool nv_rs_volt_set_late(void) { return volt_set_late; }
+/* Opt-in: send the func 5 VOLT sanity check immediately before the deferred
+ * SET (stock #257 precedes #259). Requires volt_set_late=1. Default 0. */
+static bool volt_sanity = 0;
+module_param(volt_sanity, bool, 0444);
+MODULE_PARM_DESC(volt_sanity, "Opt-in: send VOLT func 5 sanity before the deferred SET (requires volt_set_late=1; default: 0)");
+bool nv_rs_volt_sanity(void) { return volt_sanity; }
+/* Per-wait interval override for the in-INIT VOLT post. The PMU may still
+ * be finishing its own INIT when _nv051824rm posts the first group; the
+ * original default (~0.1 s) times out. 0 keeps the original interval. */
+static unsigned int volt_wait_us = 0;
+module_param(volt_wait_us, uint, 0444);
+MODULE_PARM_DESC(volt_wait_us, "Override the per-wait interval (microseconds) for the in-INIT VOLT post (default: 0 = original ~0.1 s)");
+u32 nv_rs_volt_wait_us(void) { return volt_wait_us; }
+/* Voyager policy: match the OEM P0 point, 184/1380 MHz, without the PMU VOLT
+ * unit. The P0 boost writes the OEM VID-duty curve itself (duty 75 at 184 =
+ * 768,750 uV), so the 172/1290 MHz safety cap is lifted for that one point.
+ * Values above 184 are still capped; this is not an overclock hatch and does
+ * not exceed the stock V/F table. Default 1: the card should see the OEM
+ * operating point, not a fork-specific derate. */
+static unsigned int voyager_stock_turbo = 1;
+module_param(voyager_stock_turbo, uint, 0444);
+MODULE_PARM_DESC(voyager_stock_turbo, "Voyager policy: 1 = OEM P0 point up to 184/1380 MHz through the OEM P0 VID-duty curve (default); 0 = cap GPC at 172/1290 MHz; >184 still capped");
+u32 nv_rs_voyager_stock_turbo(void) { return READ_ONCE(voyager_stock_turbo); }
 /* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
  * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
  * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then
@@ -367,6 +501,23 @@ static bool v100_pmu_power = false;
 module_param(v100_pmu_power, bool, 0444);
 MODULE_PARM_DESC(v100_pmu_power, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
 bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
+/* #136 follow-up: how many of the nine VBIOS-built groups to post. 1..9.
+ * Values below 9 stop before PWR_DEVICE/POLICY and skip the power copy-out;
+ * used to give the VOLT path the VFE/PMGR prerequisite on boards whose
+ * PWR_DEVICE layout the PMU rejects. */
+static unsigned int v100_pmu_groups = 9;
+module_param(v100_pmu_groups, uint, 0444);
+MODULE_PARM_DESC(v100_pmu_groups, "GV100: VBIOS-built Perf/PMGR groups to post (1..9; default 9; <9 skips PWR_DEVICE/POLICY and the power copy-out)");
+u32 nv_rs_v100_pmu_groups(void) { return v100_pmu_groups; }
+/* Diagnostic: post the three PWR_DEVICE status copy-outs after the nine groups.
+ * The copy-out is a read-only query, but on a board whose PWR_DEVICE table the
+ * PMU rejects it halts the PMU (PC 0x1bad, EXCI 0x01000ade) and poisons the
+ * VOLT path that stock runs after it. 0 skips the copy-outs and leaves all
+ * nine SET groups in place. */
+static unsigned int v100_pmu_copyout = 1;
+module_param(v100_pmu_copyout, uint, 0444);
+MODULE_PARM_DESC(v100_pmu_copyout, "GV100: post the PWR_DEVICE copy-outs after the groups (default 1; 0 skips them for the VOLT bring-up test)");
+u32 nv_rs_v100_pmu_copyout(void) { return v100_pmu_copyout; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
@@ -505,12 +656,23 @@ void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u
     pr_info("nvidia_rs: Pascal GDDR5X timings applied (profile=%u): t0 %u -> %u, t1 %u -> %u\n",
             profile, from_t0, to_t0, from_t1, to_t1);
 }
-void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
+void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz, u32 vid_duty)
 {
-    pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",
+    pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz, VID duty %u (0x%x)\n",
             gpc_from_khz / 1000, (gpc_from_khz % 1000) / 100,
             gpc_to_khz / 1000, (gpc_to_khz % 1000) / 100,
-            xbar_to_khz / 1000, (xbar_to_khz % 1000) / 100);
+            xbar_to_khz / 1000, (xbar_to_khz % 1000) / 100,
+            vid_duty, vid_duty);
+}
+void nv_rs_vid_priv_log(u32 gpu_id, u32 mask, u32 locked)
+{
+    pr_info("nvidia_rs: GV100 VID priv mask 0x%08x level3_locked=%u (gpu=0x%08x)\n",
+            mask, locked, gpu_id);
+}
+void nv_rs_vid_blocked_log(u32 gpu_id, u32 wanted, u32 got)
+{
+    pr_info("nvidia_rs: GV100 VID write blocked gpu=0x%08x wanted=%u got=%u; refusing stock point\n",
+            gpu_id, wanted, got);
 }
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz)
 {
@@ -520,15 +682,39 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
-                          u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
+                          u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after,
+                          u32 period)
 {
-    pr_info("nvidia_rs: GV100 PMU VOLT gpu=0x%08x load=0x%x get=0x%x set=0x%x uv=%u->%u vid0_pwm1=0x%08x->0x%08x\n",
-            gpu_id, load_st, get_st, set_st, boot_uv, target_uv, pwm_before, pwm_after);
+    pr_info("nvidia_rs: GV100 PMU VOLT gpu=0x%08x load=0x%x get=0x%x set=0x%x uv=%u->%u period=%u vid0_pwm1=0x%08x->0x%08x\n",
+            gpu_id, load_st, get_st, set_st, boot_uv, target_uv, period, pwm_before, pwm_after);
+}
+void nv_rs_volt_skip_log(u32 gpu_id, u32 target_uv)
+{
+    pr_info("nvidia_rs: GV100 PMU VOLT skipped gpu=0x%08x target=%u uV: OBJVOLT/INIT client-loop state not implemented; keeping the boot rail and the 1290 MHz cap\n",
+            gpu_id, target_uv);
 }
 void nv_rs_pmgr_power_log(u32 gpu_id, u32 load_st, u32 poll_st, u32 ch0_mw, u32 ch7_mw)
 {
     pr_info("nvidia_rs: GV100 PMU PMGR gpu=0x%08x load=0x%x poll=0x%x ch0=%u mW ch7=%u mW\n",
             gpu_id, load_st, poll_st, ch0_mw, ch7_mw);
+}
+void nv_rs_cmdmem_log(u32 gpu_id, u32 present, u32 blocks, u32 largest_free)
+{
+    pr_info("nvidia_rs: GV100 PMU CMDMEM gpu=0x%08x present=%u blocks=%u largest_free=%u\n",
+            gpu_id, present, blocks, largest_free);
+}
+void nv_rs_cmd_step_log(u32 gpu_id, u32 unit, u32 function, u32 step, u32 status)
+{
+    pr_info("nvidia_rs: PMU CMDSTEP gpu=0x%08x unit=0x%x func=0x%x step=%u status=0x%x\n",
+            gpu_id, unit, function, step, status);
+}
+void nv_rs_pmu_rx_fail_log(u32 gpu_id, u32 reason, u32 unit, u32 sequence, u32 want,
+                           u32 head, u32 tail, u32 size, u32 length)
+{
+    if (nv_rs_v100_p0_volt_uv() == 0)
+        return;
+    pr_info("nvidia_rs: PMU RXFAIL gpu=0x%08x reason=%u unit=0x%x seq=0x%x want=0x%x head=%u tail=%u size=%u len=%u\n",
+            gpu_id, reason, unit, sequence, want, head, tail, size, length);
 }
 static bool nvlink = true;
 module_param(nvlink, bool, 0444);

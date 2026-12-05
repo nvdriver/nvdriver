@@ -1678,6 +1678,14 @@ fn run_first_open_stages(
     } else {
         None
     };
+    // The card's PMU seed, if one is installed; declared before the stages so
+    // it is released after them. The PMU level looks it up by PCI token.
+    let _pmu_seed = if level >= 9 {
+        let pci = unsafe { lease.lock_register_io() }?.pci_token();
+        unsafe { crate::pmu_seed::Loaded::request(pci) }
+    } else {
+        None
+    };
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
     let mut stages = StageOwner::new(lease, firmware, level, runtime, inventory, bar1_option);
     let pre_init_outcome = stage::pre_init(&mut stages);

@@ -1,0 +1,118 @@
+# GV100 PMU boardobj group inventory with class bytes (580.178.04)
+# site | enclosing | unit(0xa0) | class(desc+3) | surface | size(r9) | slots(r8)
+# class 0x12/0x13/0x14 = VOLT rail/device/policy; 0x19-0x1c = PERF;
+# 0x26-0x2a = PMGR; 0x22-0x25 = THERM; unit 0x0d classes 1-6 = CLK.
+0019056e _nv019531rm+0xae unit=d class=f surface=26e570 size=7fb0 slots=80
+001905a6 _nv019531rm+0xe6 unit=d class=f surface=276520 size=2010 slots=20
+0019673d _nv020295rm+0xfd unit=d class=1 surface=79d30 size=3270 slots=190
+00196774 _nv020295rm+0x134 unit=d class=1 surface=27a0c0 size=430 slots=20
+001a52e9 _nv020677rm+0x129 unit=d class=7 surface=aa590 size=410 slots=20
+001a61ae _nv020005rm+0x11e unit=d class=2 surface=7f3f0 size=af80 slots=b0
+001a61e5 _nv020005rm+0x155 unit=d class=2 surface=159280 size=1020 slots=10
+001aeef4 _nv020041rm+0x1a4 unit=d class=5 surface=8a370 size=20220 slots=20
+001aef2b _nv020041rm+0x1db unit=d class=5 surface=b8c50 size=a0220 slots=a0
+001af57c _nv020035rm+0x8c unit=d class=5 surface=8a370 size=10110 slots=20
+001af5b3 _nv020035rm+0xc3 unit=d class=5 surface=b8c50 size=50110 slots=a0
+001b3ee5 _nv020013rm+0x125 unit=d class=c surface=25c400 size=240 slots=10
+001b6025 _nv020028rm+0x135 unit=d class=d surface=25c640 size=4620 slots=230
+001b605c _nv020028rm+0x16c unit=d class=d surface=260c60 size=210 slots=10
+001b7785 _nv020020rm+0x125 unit=d class=e surface=260e70 size=2110 slots=20
+001b9ee5 _nv019930rm+0x125 unit=d class=10 surface=262f80 size=610 slots=30
+001bcfb1 _nv019989rm+0xc1 unit=? class=a surface=263590 size=1020 slots=10
+001be376 _nv020050rm+0x126 unit=d class=b surface=2645b0 size=7fb0 slots=80
+001be3ad _nv020050rm+0x15d unit=d class=b surface=26c560 size=2010 slots=20
+001c6eed _nv019994rm+0x15d unit=d class=6 surface=7cfa0 size=1c20 slots=e0
+001c7020 _nv019994rm+0x290 unit=? class=? surface=ab1d0 size=1670 slots=b0
+001ca1aa _nv020057rm+0x21a unit=d class=9 surface=207e00 size=620 slots=30
+001ca238 _nv020057rm+0x2a8 unit=d class=9 surface=208420 size=650 slots=30
+001cba4e _nv020410rm+0x17e unit=d class=8 surface=aa9a0 size=220 slots=10
+001cbb96 _nv020410rm+0x2c6 unit=? class=? surface=158e70 size=410 slots=20
+001d0780 _nv020625rm+0x160 unit=d class=4 surface=7ebc0 size=830 slots=40
+001d07cb _nv020625rm+0x1ab unit=d class=4 surface=ac840 size=c410 slots=620
+001d087f _nv020625rm+0x25f unit=d class=4 surface=542000 size=10610 slots=830
+001d4915 _nv020139rm+0x125 unit=d class=3 surface=79500 size=830 slots=40
+001d494c _nv020139rm+0x15c unit=d class=3 surface=aabc0 size=610 slots=30
+0025a796 _nv060134rm+0x1a6 unit=18 class=2a surface=1b6e0 size=210 slots=10
+0025fd3a _nv059935rm+0x1ca unit=c class=0 surface=43a60 size=410 slots=20
+004631f4 _nv027043rm+0x744 unit=12 class=16 surface=10650 size=a10 slots=50
+00463250 _nv027043rm+0x7a0 unit=12 class=16 surface=10650 size=a10 slots=50
+00463287 _nv027043rm+0x7d7 unit=12 class=16 surface=12280 size=610 slots=30
+00467ec6 _nv027079rm+0x696 unit=12 class=17 surface=11060 size=e10 slots=70
+00467f23 _nv027079rm+0x6f3 unit=12 class=17 surface=11060 size=e10 slots=70
+00467f58 _nv027079rm+0x728 unit=12 class=17 surface=12890 size=610 slots=30
+0046cc0b _nv026998rm+0x5eb unit=12 class=18 surface=11e70 size=410 slots=20
+0046cc67 _nv026998rm+0x647 unit=12 class=18 surface=11e70 size=410 slots=20
+0046cca0 _nv026998rm+0x680 unit=12 class=18 surface=12ea0 size=410 slots=20
+00869fa1 _nv050838rm+0xd1 unit=13 class=1e surface=2398b0 size=220 slots=10
+00869fd8 _nv050838rm+0x108 unit=13 class=1e surface=239ad0 size=a80 slots=50
+008731c7 _nv050529rm+0x1e7 unit=13 class=1d surface=2102a0 size=c100 slots=c0
+008731fe _nv050529rm+0x21e unit=13 class=1d surface=21c3a0 size=1d510 slots=1d0
+008867dc _nv050767rm+0x1bc unit=13 class=20 surface=2f4640 size=4020 slots=40
+00886813 _nv050767rm+0x1f3 unit=13 class=20 surface=2f8660 size=2070 slots=20
+00887b1d _nv050762rm+0x15d unit=13 class=1f surface=2ef5c0 size=2010 slots=20
+00887b54 _nv050762rm+0x194 unit=13 class=1f surface=2f15d0 size=3070 slots=30
+008a4be6 _nv050923rm+0x136 unit=13 class=1c surface=1d1130 size=8410 slots=420
+008a7f07 _nv050921rm+0xc7 unit=? class=? surface=1dc540 size=8610 slots=430
+008a9ee2 _nv050925rm+0xc2 unit=? class=? surface=1dc540 size=8610 slots=430
+008aaf67 _nv050927rm+0xe7 unit=13 class=1c surface=1d1130 size=8410 slots=420
+008abe11 _nv051081rm+0x1c1 unit=13 class=1b surface=1c0200 size=10f30 slots=110
+008b6abc _nv060263rm+0xec unit=13 class=1a surface=15a2a0 size=48110 slots=90
+008baa47 _nv060328rm+0xf7 unit=13 class=19 surface=1a23b0 size=1de50 slots=1e0
+008baa7e _nv060328rm+0x12e unit=13 class=19 surface=1d9540 size=3000 slots=30
+008c9bef _nv050243rm+0x11f unit=1c class=2e surface=23a550 size=610 slots=30
+008c9c26 _nv050243rm+0x156 unit=1c class=2e surface=23e9e0 size=610 slots=30
+008d04a2 _nv050050rm+0x152 unit=1c class=2f surface=2fa760 size=1a10 slots=d0
+008d04db _nv050050rm+0x18b unit=1c class=2f surface=2fc170 size=88410 slots=4420
+008d4d35 _nv050278rm+0x155 unit=1c class=30 surface=23ab60 size=210 slots=10
+008d4d6c _nv050278rm+0x18c unit=1c class=30 surface=23eff0 size=610 slots=30
+008d92d2 _nv049982rm+0x92 unit=? class=? surface=23ad70 size=620 slots=30
+008d9309 _nv049982rm+0xc9 unit=? class=? surface=23f600 size=1040 slots=70
+008d9552 _nv049983rm+0x92 unit=? class=? surface=384580 size=7020 slots=380
+008d9589 _nv049983rm+0xc9 unit=? class=? surface=38b5a0 size=103e40 slots=81e0
+008e12db _nv050348rm+0x15b unit=1c class=36 surface=4dc770 size=210 slots=10
+008e1312 _nv050348rm+0x192 unit=1c class=36 surface=4dc980 size=410 slots=20
+008e2b8d _nv050078rm+0x15d unit=1c class=32 surface=23b390 size=430 slots=20
+008e2bc6 _nv050078rm+0x196 unit=1c class=32 surface=240640 size=420 slots=20
+008e4f4b _nv050357rm+0x14b unit=1c class=35 surface=240a60 size=210 slots=10
+008e4f82 _nv050357rm+0x182 unit=1c class=35 surface=240c70 size=210 slots=10
+008e60cd _nv050730rm+0x13d unit=1c class=33 surface=23b7c0 size=3220 slots=190
+008e6105 _nv050730rm+0x175 unit=1c class=33 surface=48f3e0 size=2010 slots=100
+008e98ef _nv050360rm+0x11f unit=1c class=34 surface=25bf50 size=410 slots=20
+00953b66 _nv053437rm+0x116 unit=18 class=27 surface=132b0 size=7e20 slots=3f0
+00953bb4 _nv053437rm+0x164 unit=18 class=27 surface=235f0 size=4810 slots=240
+00953c7f _nv053437rm+0x22f unit=? class=27 surface=4f94c0 size=a410 slots=520
+00954dbe _nv053467rm+0xfe unit=18 class=26 surface=1b0d0 size=610 slots=30
+0095539f _nv051697rm+0x14f unit=18 class=28 surface=203b0 size=3240 slots=150
+009553e8 _nv051697rm+0x198 unit=18 class=28 surface=38690 size=e20 slots=60
+00955497 _nv051697rm+0x247 unit=18 class=28 surface=52bf70 size=4220 slots=200
+0095bd26 _nv053485rm+0x106 unit=18 class=29 surface=1bcf0 size=46c0 slots=1e0
+0095bd74 _nv053485rm+0x154 unit=18 class=29 surface=5038d0 size=286a0 slots=13c0
+0095be7f _nv053485rm+0x25f unit=? class=? surface=27e00 size=10890 slots=7d0
+009698ee _nv051551rm+0x10e unit=18 class=2b surface=240e80 size=610 slots=30
+0096b561 _nv051566rm+0x101 unit=18 class=2c surface=241490 size=410 slots=20
+0096b6fc _nv051566rm+0x29c unit=18 class=2c surface=241490 size=410 slots=20
+009caf83 _nv060968rm+0xe3 unit=e class=12 surface=1e5770 size=a20 slots=50
+009cafba _nv060968rm+0x11a unit=e class=12 surface=1e6da0 size=c10 slots=60
+009d047f _nv060941rm+0x13f unit=e class=13 surface=1e4b50 size=810 slots=40
+009d4586 _nv060945rm+0x176 unit=e class=14 surface=1e5360 size=410 slots=20
+009d45be _nv060945rm+0x1ae unit=e class=14 surface=1e6190 size=c10 slots=60
+00a670d6 _nv059442rm+0x1c6 unit=14 class=25 surface=3c8c0 size=220 slots=10
+00a6710d _nv059442rm+0x1fd unit=14 class=25 surface=41d20 size=410 slots=20
+00a74a62 _nv058901rm+0xf2 unit=14 class=23 surface=394b0 size=3000 slots=30
+00a74a99 _nv058901rm+0x129 unit=14 class=23 surface=3dd30 size=3ff0 slots=40
+00a78e3f _nv059036rm+0xcf unit=14 class=22 surface=3c4b0 size=410 slots=20
+00a78e76 _nv059036rm+0x106 unit=14 class=22 surface=43850 size=210 slots=10
+00a8191b _nv059151rm+0x15b unit=14 class=24 surface=3cae0 size=1250 slots=90
+00a81952 _nv059151rm+0x192 unit=14 class=24 surface=42130 size=1720 slots=b0
+00abef87 _nv046691rm+0xf7 unit=1e class=37 surface=28d5b0 size=2050 slots=10
+00ac07b5 _nv046601rm+0x115 unit=1e class=38 surface=28f600 size=2010 slots=20
+00ac1846 _nv046567rm+0x106 unit=1e class=39 surface=291610 size=25f0 slots=80
+
+# Inferred secondaries (class/unit from the constructor's primary group)
+# _nv019994rm+0x290  -> unit 0x0d class 0x06  (copy-out; sibling of +0x15d)
+# _nv020410rm+0x2c6  -> unit 0x0d class 0x08  (copy-out; sibling of +0x17e)
+# _nv053437rm+0x22f  -> unit 0x18 class 0x27  (copy-out; sibling of +0x116)
+# _nv053485rm+0x25f  -> unit 0x18 class 0x29  (copy-out; sibling of +0x106)
+# _nv050921rm/925rm  -> unit 0x13 class 0x1c  (called from _nv050910rm; PERF copy-out)
+# _nv049982rm/983rm  -> unit 0x1c class 0x2e/0x2f (called from _nv049981rm)
+# _nv019989rm+0xc1   -> unit 0x0d class 0x0a  (CLK family; unit not stored locally)

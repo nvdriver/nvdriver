@@ -203,6 +203,26 @@ fn copy_out_region_matches_the_recorded_stock_span() {
     );
 }
 
+/// The copy-out header names the same device table as the SET group, so its
+/// slot count is the same mask-derived value: 8 on the reference card (mask
+/// 0x83), 16 for the PCIe board (mask 0x83ff). A mismatch is a copy-out
+/// shape the PMU rejects (PC 0xc1dc on this board).
+#[test]
+fn copy_out_header_slots_follow_the_highest_device_bit() {
+    assert_eq!(copy_out_byte(0x83, 7, 4), 8);
+    assert_eq!(copy_out_byte(0x83ff, 7, 4), 16);
+}
+
+#[test]
+fn pwr_device_header_slots_follow_the_highest_device_bit() {
+    // Reference card: one type-2 at bit 7 -> 8, the old hard-coded value.
+    assert_eq!(pwr_device_slots(0x83), 8);
+    // PCIe board: devices through bit 15 -> 16, not 8.
+    assert_eq!(pwr_device_slots(0x83ff), 16);
+    assert_eq!(pwr_device_slots(0), 0);
+    assert_eq!(pwr_device_slots(0x8000_0001), 32);
+}
+
 #[test]
 fn status_shape_matches_reference_card_when_fixture_present() {
     let Ok(rom) = std::env::var("NV_RS_V100_VBIOS") else {
@@ -215,6 +235,106 @@ fn status_shape_matches_reference_card_when_fixture_present() {
         - 2;
     let vb = Vbios::new(&rom, bit, 0xe400, 0x1fc00 - 0xe400).unwrap();
     assert_eq!(pwr_device_status_shape(&vb), Some((0x83, 7)));
+}
+
+/// The policy table (P slot 0x2c) type-0x01 entry is the board envelope; the
+/// class-0x29 entry 2 block in the stock surface must carry the same triplet
+/// at `0x1c158` (min), `0x1c15c` (rated) and `0x1c160` (max).
+#[test]
+fn board_power_limit_matches_the_vbios_when_fixture_present() {
+    let Ok(rom) = std::env::var("NV_RS_V100_VBIOS") else {
+        return;
+    };
+    let rom = std::fs::read(rom).unwrap();
+    let bit = (0..rom.len() - 4)
+        .find(|&i| &rom[i..i + 4] == b"BIT\0")
+        .unwrap() as u32
+        - 2;
+    let vb = Vbios::new(&rom, bit, 0xe400, 0x1fc00 - 0xe400).unwrap();
+    let limit = board_power_limit(&vb).expect("board policy");
+    assert_eq!(limit.min_mw, 100_000);
+    assert_eq!(limit.rated_mw, 250_000);
+    assert_eq!(limit.max_mw, 250_000);
+    assert_ne!(limit.max_mw, 300_000);
+
+    let Ok(surf) = std::env::var("NV_RS_V100_SURF") else {
+        return;
+    };
+    let surf = std::fs::read(surf).unwrap();
+    let at = 0x1c158;
+    let u = |o: usize| u32::from_le_bytes(surf[o..o + 4].try_into().unwrap());
+    assert_eq!(
+        (u(at), u(at + 4), u(at + 8)),
+        (limit.min_mw, limit.rated_mw, limit.max_mw),
+        "class-0x29 entry 2 must carry the VBIOS policy"
+    );
+}
+
+/// A P slot-0x2c policy table at `0x100` with one `entry_len`-byte entry.
+fn policy_rom(entry: &[u8], es: u8, n: u8) -> Vec<u8> {
+    let mut rom = rom_with_p(0x40);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
+    let t = 0x100;
+    rom[t] = 0x30;
+    rom[t + 1] = 4;
+    rom[t + 2] = es;
+    rom[t + 3] = n;
+    rom[t + 4..t + 4 + entry.len()].copy_from_slice(entry);
+    rom
+}
+
+fn policy_entry(ty: u8, min: u32, rated: u32, max: u32) -> [u8; 14] {
+    let mut e = [0u8; 14];
+    e[0] = ty;
+    e[2..6].copy_from_slice(&min.to_le_bytes());
+    e[6..10].copy_from_slice(&rated.to_le_bytes());
+    e[10..14].copy_from_slice(&max.to_le_bytes());
+    e
+}
+
+#[test]
+fn board_power_limit_decodes_the_policy_entry() {
+    let rom = policy_rom(&policy_entry(0x01, 100_000, 250_000, 250_000), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        board_power_limit(&vb),
+        Some(BoardPowerLimit {
+            min_mw: 100_000,
+            rated_mw: 250_000,
+            max_mw: 250_000,
+        })
+    );
+}
+
+#[test]
+fn board_power_limit_refuses_a_malformed_policy() {
+    // Stride too short for the triplet.
+    let rom = policy_rom(&policy_entry(0x01, 100_000, 250_000, 250_000), 13, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // No type-0x01 entry.
+    let rom = policy_rom(&policy_entry(0x04, 1_000, 250_000, 250_000), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // Inverted triplet.
+    let rom = policy_rom(&policy_entry(0x01, 250_000, 100_000, 250_000), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // The generic GV100 ceiling is not a board value.
+    let rom = policy_rom(&policy_entry(0x01, 100_000, 300_001, 300_001), 14, 1);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
+
+    // Two board entries are ambiguous.
+    let mut two = [0u8; 28];
+    two[..14].copy_from_slice(&policy_entry(0x01, 100_000, 250_000, 250_000));
+    two[14..].copy_from_slice(&policy_entry(0x01, 100_000, 200_000, 200_000));
+    let rom = policy_rom(&two, 14, 2);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(board_power_limit(&vb), None);
 }
 
 /// A BIT header at 0 with one 'P' v2 token whose data (at 0x40) is `p_size` bytes long.
@@ -270,17 +390,6 @@ fn pstate_sub_entries_that_spill_into_the_next_record_are_refused() {
     }
 }
 
-/// PWR_DEVICE slot count = highest device index + 1: 8 for the reference board's mask
-/// (0x83), 16 for the #136 PCIe board's (0x83ff), where a fixed 8 faulted the PMU.
-#[test]
-fn pwr_device_slots_follow_the_highest_device() {
-    assert_eq!(pwr_device_slots(0x83), 8);
-    assert_eq!(pwr_device_slots(0x83ff), 16);
-    assert_eq!(pwr_device_slots(0x1), 1);
-    assert_eq!(pwr_device_slots(0x8000_0000), 32);
-    assert_eq!(copy_out_byte(0x83ff, 7, 4), 16);
-}
-
 /// A PWR_DEVICE table (P slot 0x3c -> 0x100: header 6 bytes, 22-byte entries, 20 entries)
 /// with these entry types and, for type 2, these input pairs.
 fn rom_with_pwr_devices(types: &[u8], inputs: &[(usize, u8, u8)]) -> Vec<u8> {
@@ -330,8 +439,8 @@ fn pwr_device_header_count_is_derived_from_the_table() {
     assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
 }
 
-/// The #136 PCIe board: four type-2 devices sharing inputs 1 and 2. The sub-group layout
-/// for that has no stock reference, so both the SET group and the copy-out shape refuse it.
+/// The #136 PCIe board: four type-2 devices sharing inputs. The sub-group layout for
+/// that has no stock reference, so both the SET group and the copy-out shape refuse it.
 #[test]
 fn several_type_2_devices_are_refused() {
     let rom = rom_with_pwr_devices(
@@ -341,4 +450,105 @@ fn several_type_2_devices_are_refused() {
     assert_eq!(pwr_device_header(&rom), None);
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_device_status_shape(&vb), None);
+}
+
+/// `Vbios::remap`: slots at or below the legacy image length are used as-is; a slot
+/// above it is an offset into the expanded image and gets `expansion` added.
+#[test]
+fn p_slots_above_the_legacy_image_use_the_expansion() {
+    let mut rom = vec![0u8; 0x400];
+    rom[..7].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0]);
+    rom[7] = 1; // version
+    rom[8] = 12; // header size
+    rom[9] = 6; // token size
+    rom[10] = 1; // one token
+    rom[12] = 0x50; // 'P'
+    rom[13] = 2;
+    rom[14..16].copy_from_slice(&0xa0u16.to_le_bytes());
+    rom[16..18].copy_from_slice(&0x80u16.to_le_bytes());
+    let p = 0x80usize;
+    rom[p + 0x48..p + 0x4c].copy_from_slice(&0x150u32.to_le_bytes());
+    rom[p + 0x4c..p + 0x50].copy_from_slice(&0x100u32.to_le_bytes());
+    let vb = Vbios::new(&rom, 0, 0x100, 0x200).expect("P token");
+    assert_eq!(vb.p_fan_mgmt_table(), Some(0x350));
+    assert_eq!(vb.table(0x4c), Some(0x100));
+    assert_eq!(vb.table(0xa0), None);
+}
+
+/// Real 88.00.48.00.02 image: BIT 'P' slot `0x48` is the fan-management table
+/// at `0x330f4` (tag `0x10`, header 9, entry 5, count 32), not the class-0x25
+/// table `0x12` (that is the captured `0x1a5e0` pointer).
+#[test]
+fn real_rom_p_slot_0x48_is_fan_management_when_present() {
+    let Ok(path) = std::env::var("NV_RS_VBIOS_ROM") else {
+        return;
+    };
+    let rom = std::fs::read(path).expect("rom");
+    let bit = (0..rom.len() - 4)
+        .find(|&i| &rom[i..i + 4] == b"BIT\0")
+        .expect("BIT") as u32
+        - 2;
+    let parsed =
+        crate::gpu::rom_descriptors::parse_owned_gv100::<64>(&rom).expect("owned descriptors");
+    let (expansion, base) = crate::gpu::gr_level::vbios_expansion(
+        parsed
+            .entries()
+            .iter()
+            .map(|e| (e.relative_offset, e.bytes, e.code_type)),
+    );
+    let vb = Vbios::new(&rom, bit, base, expansion).expect("P token");
+    let at = vb.p_fan_mgmt_table().expect("table 0x12");
+    assert_eq!(at, 0x330f4);
+    assert_eq!(&rom[at..at + 4], &[0x10, 0x09, 0x05, 0x20]);
+}
+
+/// The class-0x25 THERM group captured from the stock INIT is a single-entry
+/// header with VBIOS table 0x12 = 0x1a5e0; both 0x220/0x410 regions are zero
+/// apart from that header.
+#[test]
+fn class25_group_matches_the_stock_capture() {
+    let mut primary = [0xffu8; CLASS25_REGION as usize];
+    let mut copy = [0xffu8; CLASS25_COPY_REGION as usize];
+    emit_class25(&mut primary, &mut copy).expect("class25 regions");
+    assert_eq!(&primary[..CLASS25_HEADER.len()], &CLASS25_HEADER);
+    assert!(primary[CLASS25_HEADER.len()..].iter().all(|&b| b == 0));
+    assert!(copy.iter().all(|&b| b == 0));
+    assert_eq!(
+        u32::from_le_bytes(primary[12..16].try_into().expect("table pointer")),
+        CLASS25_TABLE_12
+    );
+    assert_eq!(CLASS25_TABLE_12, 0x1a5e0);
+    assert_eq!(
+        CLASS25_HEADER,
+        [
+            0x01, 0xff, 0x25, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xe0, 0xa5,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+    );
+}
+
+#[test]
+fn class25_short_buffers_are_refused() {
+    assert_eq!(emit_class25(&mut [0u8; 0x21f], &mut [0u8; 0x410]), None);
+    assert_eq!(emit_class25(&mut [0u8; 0x220], &mut [0u8; 0x40f]), None);
+}
+
+#[test]
+fn group_headers_match_the_fresh_stock_init_capture() {
+    // Fresh stock INIT (module reload, read-only capture) and the post-INIT
+    // capture agree: [0]/[1] is per class, not a constant `01 ff`.
+    let want = [
+        (0x01, 0x04),
+        (0x02, 0x03),
+        (0x02, 0xff),
+        (0x05, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+        (0x01, 0xff),
+    ];
+    for (group, header) in GROUPS.iter().zip(want) {
+        assert_eq!(group.header, header, "class {:#x}", group.class);
+    }
 }

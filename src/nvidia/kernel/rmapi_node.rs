@@ -2554,6 +2554,8 @@ pub(crate) fn take_hbm_instability_reasons(gpu_id: u32) -> u32 {
 struct PowerLimitSlot {
     gpu_id: AtomicU32,
     limit_mw: AtomicU32,
+    /// Board envelope parsed from the VBIOS policy table; 0 = not parsed.
+    board_mw: AtomicU32,
     activity_epoch: AtomicU32,
 }
 
@@ -2562,6 +2564,7 @@ impl PowerLimitSlot {
         Self {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
+            board_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
         }
     }
@@ -2604,6 +2607,21 @@ pub(crate) fn set_gpu_power_limit_mw(gpu_id: u32, limit_mw: u32) {
 pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// The board power envelope parsed from the VBIOS (0 = not parsed).
+#[inline]
+pub(crate) fn set_gpu_board_power_limit_mw(gpu_id: u32, limit_mw: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.board_mw.store(limit_mw, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn gpu_board_power_limit_mw(gpu_id: u32) -> u32 {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| slot.board_mw.load(Ordering::Acquire))
         .unwrap_or(0)
 }
 

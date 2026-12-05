@@ -2716,8 +2716,21 @@ impl GpuFacts {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         let imp = (boot0 >> 20) & 0xf;
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
-        let default_pwr_mw =
-            crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
+        // GV100 has two board classes with different factory power envelopes:
+        // the SXM2 boards (0x1db1/0x1db4/0x1db5) are 300 W, the PCIe boards
+        // (0x1db2/0x1db6) are 250 W. The architecture-only control default is
+        // the PCIe 250 W Voyager policy; restore the SXM2 300 W default here.
+        // `device_id` is packed as device << 16 | vendor at the call sites.
+        let device = if device_id > 0xffff {
+            (device_id >> 16) & 0xffff
+        } else {
+            device_id & 0xffff
+        };
+        let default_pwr_mw = if matches!(device, 0x1db1 | 0x1db4 | 0x1db5) {
+            300_000
+        } else {
+            crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw
+        };
         Self {
             boot0,
             pci_device_id: device_id,
@@ -2754,7 +2767,7 @@ impl GpuFacts {
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            live_volt_uv: crate::gpu::pmu_volt::BOOT_VOLT_UV, // 0.719 V VBIOS boot decode
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],

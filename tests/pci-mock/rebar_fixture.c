@@ -166,6 +166,29 @@ int main(void)
     CHECK(rebar_pci_cmd == (PCI_COMMAND_MEMORY | 0x04));
     nv_rs_pci_put(lease);
 
+    /* 10. BAR1 already at the largest ReBAR size (32 GiB): OEM-parity no-op.
+     * The 32 GiB V100 aperture is already the maximum; no release, no config
+     * write and no pci_resize_resource() call may happen. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    p.resource[1].len = 32ULL << 30;
+    rebar_possible_sizes = (1UL << 8) | (1UL << 12) | (1UL << 14) | (1UL << 15);
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_cmd_writes == 0 && rebar_releases == 0 && rebar_resize_calls == 0);
+    CHECK(p.resource[1].len == (32ULL << 30));
+    CHECK(dev_infos == 0);
+    nv_rs_pci_put(lease);
+
+    /* 11. enable_resizable_bar=0 leaves even a small BAR1 untouched. */
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    enable_resizable_bar = false;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_cmd_writes == 0 && rebar_releases == 0 && rebar_resize_calls == 0);
+    CHECK(p.resource[1].len == (256ULL << 20));
+    enable_resizable_bar = true;
+    nv_rs_pci_put(lease);
+
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_rebar_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;

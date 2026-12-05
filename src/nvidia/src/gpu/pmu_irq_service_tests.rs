@@ -223,7 +223,7 @@ impl Io for Model {
         Ok(true)
     }
 
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    fn init_done(&mut self, _transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         self.trace.push("n:2d".to_string());
         Ok(())
     }

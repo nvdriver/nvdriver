@@ -38,6 +38,14 @@ static char *pci_target = "*";
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
+/* Voyager policy: GPU0 (0000:02:00.0) carries a retired HBM page. This build
+ * does not consume the InfoROM PBL/RRL retired-page list yet, so it must never
+ * bind that card. The deny list is read-only and applies even if pci_target
+ * names the same BDF explicitly. */
+static char *voyager_deny_bdf = "0000:02:00.0";
+module_param(voyager_deny_bdf, charp, 0444);
+MODULE_PARM_DESC(voyager_deny_bdf, "Voyager policy: BDF(s) this build must never bind (default 0000:02:00.0, the card with a retired HBM page)");
+
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
     size_t bdf_len;
@@ -78,6 +86,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
+    if (nv_rs_pci_target_matches(voyager_deny_bdf, pci_name(pdev))) {
+        dev_info(&pdev->dev,
+                 "nvdriver: Voyager policy refuses this GPU (retired HBM page; InfoROM PBL not consumed)\n");
+        return -ENODEV;
+    }
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
             pdev->subsystem_vendor, pdev->subsystem_device)) {

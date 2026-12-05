@@ -88,6 +88,7 @@ mod pci;
 #[allow(dead_code)]
 mod pf_software;
 mod pmu_bringup;
+mod pmu_seed;
 mod protocol;
 #[allow(dead_code)]
 mod registry;

@@ -315,6 +315,14 @@ int main(void)
     CHECK(make(fd, client, hdev, hbin, 0x2081, NULL) == 0x36);
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
+    /* 0x9096 is in the merged GV100 class DB (class_db_gv100.rs). An absent
+     * class must be refused; the exact status depends on the allocator path
+     * (0x56, 0x1f, another RM status, or the escape failing with EINVAL and
+     * make() returning 0xffffffff). Only a success (0) is wrong. */
+    {
+        uint32_t refused = make(fd, client, hsub, 0, 0xdead, NULL);
+        CHECK(refused != 0);
+    }
     /* A class without a constructor: GK110_SUBDEVICE_GRAPHICS (0xa0e0) is Kepler-only, so
      * the original refuses it here too (unsupported class -> NOT_SUPPORTED, 0x56). */
     CHECK(make(fd, client, hsub, 0, 0xa0e0, NULL) == 0x56);
