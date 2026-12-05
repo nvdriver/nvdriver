@@ -1864,8 +1864,8 @@ pub(crate) unsafe fn activate_runtime(
                 }
                 Some(v)
             };
-            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
-                .unwrap_or(f.uuid);
+            let uuid =
+                nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
             refresh_live_fb_geometry(f, &rd);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
@@ -3012,6 +3012,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
+            modeset_holds_retire(&mut *node, gpu_id);
             crate::ga10x::end(gpu_id);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
@@ -3286,51 +3287,66 @@ static MODESET_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 static mut MODESET_VRAM_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
     [0; nv_rs_core::rmapi::memory::PARAMS];
 
-/// BAR1 ranges held for the GA10x allocations `modeset_vram_alloc` made BAR1-mappable, until `modeset_vram_free`: a short
-/// window has no 1:1 part to put them in. (gpu, handle, video memory offset, bytes, BAR1 offset); handle 0: free.
-#[cfg(not(nv_rs_edu_guest))]
-static mut MODESET_BAR1_HOLDS: [(u32, u32, u64, u64, u64); 64] = [(0, 0, 0, 0, 0); 64];
+// A GA10x allocation `modeset_vram_alloc` made BAR1-mappable outside the 1:1 part of a short window holds a BAR1 range
+// until `modeset_vram_free`. The hold is a kernel mapping record of the allocation, `window` = (gpu, BAR1 offset, bytes).
 
-/// Records a range `modeset_vram_alloc` took. False: the table is full.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
+/// Records the range `at` the allocation `handle` holds. False: no room for the record.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn modeset_hold_add(gpu: u32, handle: u32, vram: u64, bytes: u64, at: u64) -> bool {
-    let holds = unsafe { &mut *ptr::addr_of_mut!(MODESET_BAR1_HOLDS) };
-    holds
-        .iter_mut()
-        .find(|h| h.1 == 0)
-        .map(|h| *h = (gpu, handle, vram, bytes, at))
-        .is_some()
+fn modeset_hold_add(node: &mut Node, gpu: u32, handle: u32, at: u64, bytes: u64) -> bool {
+    node.classes
+        .memory
+        .add_mapping(nv_rs_core::rmapi::memory::Mapping {
+            client: MODESET_VRAM_CLIENT,
+            memory: handle,
+            address: at,
+            video: true,
+            kernel: true,
+            phys_only: true,
+            kernel_io: false,
+            userd_cookie: 0,
+            window: (gpu, at, bytes),
+        })
+        .is_ok()
 }
 
 /// Gives back the range held for `handle`, if any.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn modeset_hold_end(gpu: u32, handle: u32) {
-    let holds = unsafe { &mut *ptr::addr_of_mut!(MODESET_BAR1_HOLDS) };
-    for h in holds.iter_mut().filter(|h| h.1 == handle && h.0 == gpu) {
-        crate::gsp_route::bar1_give(gpu, h.4, h.3);
-        *h = (0, 0, 0, 0, 0);
+fn modeset_hold_end(node: &mut Node, handle: u32) {
+    node.classes
+        .memory
+        .drop_mappings(MODESET_VRAM_CLIENT, handle, |m| {
+            crate::gsp_route::bar1_give(m.window.0, m.window.1, m.window.2);
+        });
+}
+
+/// A GPU is going away, and its BAR1 window with it: its holds end without giving anything back, so that an allocation
+/// freed later cannot give a range back to a GPU probed again at the same address.
+#[cfg(not(nv_rs_edu_guest))]
+fn modeset_holds_retire(node: &mut Node, gpu: u32) {
+    for slot in node.classes.memory.mappings.iter_mut() {
+        if slot.is_some_and(|m| m.client == MODESET_VRAM_CLIENT && m.window.0 == gpu) {
+            *slot = None;
+        }
     }
 }
 
 /// Where a held range shows the video memory `[vram, end)` in BAR1.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn modeset_hold_find(gpu: u32, vram: u64, end: u64) -> Option<u64> {
-    let holds = unsafe { &*ptr::addr_of!(MODESET_BAR1_HOLDS) };
-    holds
-        .iter()
-        .find(|h| {
-            h.1 != 0 && h.0 == gpu && h.2 <= vram && h.2.checked_add(h.3).is_some_and(|e| end <= e)
-        })
-        .map(|h| h.4 + (vram - h.2))
+fn modeset_hold_find(node: &Node, gpu: u32, vram: u64, end: u64) -> Option<u64> {
+    let memory = &node.classes.memory;
+    memory.mappings.iter().flatten().find_map(|m| {
+        let (owner, at, bytes) = m.window;
+        if m.client != MODESET_VRAM_CLIENT || owner != gpu || bytes == 0 {
+            return None;
+        }
+        let nv_rs_core::rmapi::memory::Backing::Video { offset, .. } =
+            memory.find(MODESET_VRAM_CLIENT, m.memory)?.backing
+        else {
+            return None;
+        };
+        (offset <= vram && offset.checked_add(bytes).is_some_and(|e| end <= e))
+            .then(|| at + (vram - offset))
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3514,11 +3530,15 @@ pub(crate) unsafe fn modeset_vram_alloc(
             return -12; // -ENOMEM
         }
 
-        let held = if ga10x && bar1_req {
+        let in_identity = bar1_mapped != 0
+            && granted
+                .offset
+                .checked_add(granted.size)
+                .is_some_and(|end| end <= bar1_mapped);
+        // The 1:1 part (all of a full-size BAR1) shows it already: nothing to hold.
+        let held = if ga10x && bar1_req && !in_identity {
             match crate::gsp_route::bar1_take(gpu_id, granted.offset, granted.size) {
-                Some(Ok(at))
-                    if modeset_hold_add(gpu_id, handle, granted.offset, granted.size, at) =>
-                {
+                Some(Ok(at)) if modeset_hold_add(node, gpu_id, handle, at, granted.size) => {
                     Some(at)
                 }
                 taken => {
@@ -3532,13 +3552,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             None
         };
-        let is_bar1 = held.is_some()
-            || (bar1_phys_base != 0
-                && bar1_mapped != 0
-                && granted
-                    .offset
-                    .checked_add(granted.size)
-                    .is_some_and(|end| end <= bar1_mapped));
+        let is_bar1 = held.is_some() || (bar1_phys_base != 0 && in_identity);
         *out = crate::modeset_ffi::NvRsModesetVramAlloc {
             vram_offset: granted.offset,
             bar1_phys: if is_bar1 {
@@ -3579,7 +3593,7 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
         let node = &mut *node_ptr;
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
             if gpu_id == 0 || obj.gpu == gpu_id {
-                modeset_hold_end(obj.gpu, handle);
+                modeset_hold_end(node, handle);
                 let _ = node.classes.memory.remove(MODESET_VRAM_CLIENT, handle);
             }
         }
@@ -3685,7 +3699,7 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
             return -19; // -ENODEV
         };
         if let Some(at) =
-            modeset_hold_find(gpu_id, vram_offset, end).filter(|_| bar1_phys_base != 0)
+            modeset_hold_find(&*node_ptr, gpu_id, vram_offset, end).filter(|_| bar1_phys_base != 0)
         {
             *out_bar1_phys = bar1_phys_base.saturating_add(at);
             return 0;
@@ -5420,8 +5434,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         use nv_rs_core::rmapi::status;
         const BUFFER_TOO_SMALL: u32 = 0x02;
 
-        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0)
-        {
+        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0) {
             return status::INVALID_ARGUMENT.0;
         }
         if size == 0 || ((offset | size) & 0xfff) != 0 {
@@ -5475,8 +5488,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     }
                 } else {
                     if (count as usize) < max_ranges as usize {
-                        let bar1 = dmabuf_bar1_offset(obj.gpu, phys, len)
-                            .map_err(nv_rs_abi::NvStatus)?;
+                        let bar1 =
+                            dmabuf_bar1_offset(obj.gpu, phys, len).map_err(nv_rs_abi::NvStatus)?;
                         ptr::write(
                             ranges.add(count as usize),
                             DmabufRange {
