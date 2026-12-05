@@ -385,6 +385,9 @@ pub(super) struct TestOs {
     pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
+    /// Parts of BAR1 that kernel mappings hold.
+    pub windows: i32,
+    pub unmapped_io: u32,
 }
 
 impl OsMemory for TestOs {
@@ -465,6 +468,19 @@ impl OsMemory for TestOs {
     }
 
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn take_video_window(&mut self, _: u32, phys: u64, _: u64) -> Result<u64, NvStatus> {
+        self.windows += 1;
+        Ok(phys)
+    }
+    fn give_video_window(&mut self, _: u32, _: u64, _: u64) {
+        self.windows -= 1;
+    }
+    fn kernel_map_video(&mut self, _: u32, offset: u64, _: u64) -> Result<u64, NvStatus> {
+        Ok(0xffff_c900_0000_0000 + offset)
+    }
+    fn kernel_unmap_io(&mut self, _: u64) {
+        self.unmapped_io += 1;
+    }
     fn map_register(
         &mut self,
         _: u32,
@@ -4319,6 +4335,60 @@ fn freed_video_memory_is_not_reused_while_a_file_maps_it() {
     assert!(!world.node.classes.memory.has_backing_ref(gpu, mapped));
     assert_eq!(world.free(USERD), 0);
     assert_eq!(allocate(&mut world, USERD), (gpu, mapped));
+}
+
+#[test]
+fn kernel_channel_mappings_give_their_bar1_window_back() {
+    let mut world = World::bare();
+    world.who = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        admin: true,
+        gpu_access: u32::MAX,
+        ..world.who
+    };
+    world.client = world.root(super::server::KERNEL_MODESET_OWNER);
+    let client = world.client;
+    let who = world.who;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let map = |world: &mut World| {
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, client);
+        put(&mut map, 4, DEVICE);
+        put(&mut map, 8, CH0);
+        put(&mut map, 24, fifo::USERD_BYTES as u32);
+        let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+        assert_eq!((rc, word(&reply, 40)), (0, 0));
+        u64::from_le_bytes(reply[32..40].try_into().unwrap())
+    };
+
+    // Unmapped: the channel is not a memory object, the window still comes back.
+    let address = map(&mut world);
+    assert_eq!(world.os.windows, 1);
+    let mut unmap = [0u8; 0x20];
+    put(&mut unmap, 0, client);
+    put(&mut unmap, 4, DEVICE);
+    put(&mut unmap, 8, CH0);
+    unmap[16..24].copy_from_slice(&address.to_le_bytes());
+    let (rc, reply, _) = world.call(&who, escape::RM_UNMAP_MEMORY, true, &unmap, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
+    assert_eq!((world.os.windows, world.os.unmapped_io), (0, 1));
+
+    // Still mapped when the channel is freed.
+    map(&mut world);
+    map(&mut world);
+    assert_eq!(world.os.windows, 2);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!((world.os.windows, world.os.unmapped_io), (0, 3));
 }
 
 #[test]

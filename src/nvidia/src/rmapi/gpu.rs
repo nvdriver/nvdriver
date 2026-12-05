@@ -7216,14 +7216,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
-                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
-                    let os = &mut *self.os;
-                    self.classes
-                        .memory
-                        .drop_mappings(object.client, object.handle, |mapping| {
+                // Its CPU mappings end with it: a kernel mapping of its USERD gives its part of BAR1 back.
+                let os = &mut *self.os;
+                self.classes
+                    .memory
+                    .drop_mappings(object.client, object.handle, |mapping| {
+                        if mapping.userd_cookie != 0 {
                             os.unmap_pascal_userd(mapping.userd_cookie);
-                        });
-                }
+                        } else {
+                            mapping.end_kernel_video(os);
+                        }
+                    });
                 self.classes.channels.channel_free_with_memory(
                     &mut *self.engine,
                     &mut self.classes.memory,
@@ -7309,19 +7312,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
                         Backing::Video { .. } => {
-                            if mapping.phys_only {
+                            if mapping.end_kernel_video(os) {
+                                // Its part of BAR1 is given back with it.
+                            } else if mapping.phys_only {
                                 // Raw physical address: no CPU virtual mapping to release.
                             } else if mapping.kernel {
                                 os.kernel_unmap_io(mapping.address);
                             } else {
                                 os.unmap_video(memory.gpu, mapping.address);
-                            }
-                            if mapping.window.1 != 0 {
-                                os.give_video_window(
-                                    memory.gpu,
-                                    mapping.window.0,
-                                    mapping.window.1,
-                                );
                             }
                         }
                         Backing::Register { .. } => {
