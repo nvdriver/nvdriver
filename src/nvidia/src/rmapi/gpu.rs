@@ -4441,6 +4441,8 @@ pub struct SemSurfWaiter {
     pub os_record: u64,
     /// Set by [`GpuClasses::add_semsurf_waiter`]: higher in a waiter that was registered later.
     pub order: u64,
+    /// The poll of [`GpuClasses::poll_semsurf_waiters`] in which `new_val` could not be written; 0: none. Set by it.
+    pub failed_poll: u64,
 }
 
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
@@ -4468,6 +4470,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     next_waiter_order: u64,
+    /// Polls of [`Self::poll_semsurf_waiters`] so far.
+    semsurf_polls: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -4498,6 +4502,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
             next_waiter_order: 0,
+            semsurf_polls: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -4555,6 +4560,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> bool {
         waiter.order = self.next_waiter_order;
+        waiter.failed_poll = 0;
         self.next_waiter_order += 1;
         self.semsurf_waiters.insert(waiter).is_some()
     }
@@ -4927,17 +4933,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) -> usize {
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
-        // Ready waiters whose `new_val` could not be written: they stay, and leave their place in `out` to the next.
-        let mut failed = [0u64; 8];
-        let mut failed_count = 0usize;
+        // A ready waiter whose `new_val` cannot be written stays, and leaves its place in `out` to the next for the rest of
+        // this poll. Each waiter fails at most once per poll, which bounds the passes that follow.
+        self.semsurf_polls += 1;
+        let poll = self.semsurf_polls;
         loop {
             // Waiters fire in the order they were registered, not in slab order, when not all of them fit in `out`.
-            let limit = self.ready_order_limit(
-                gpu_filter,
-                &*os,
-                out.len() - emitted,
-                &failed[..failed_count],
-            );
+            let limit = self.ready_order_limit(gpu_filter, &*os, out.len() - emitted, poll);
             let mut wrote_new = false;
             let mut gave_way = false;
             let mut dirty_overflow = false;
@@ -4971,7 +4973,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     continue;
                 }
                 let notifies = Self::notifies(&self.events, &w);
-                if notifies && (w.order > limit || failed[..failed_count].contains(&w.order)) {
+                if notifies && (w.order > limit || w.failed_poll == poll) {
                     continue;
                 }
                 let key = (rec.id, w.index);
@@ -4982,9 +4984,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
                 if w.new_val != 0 && w.new_val > cur {
                     if !Self::write_semsurf_value_in(&self.memory, &rec, w.index, w.new_val, os) {
-                        if notifies && limit != u64::MAX && failed_count < failed.len() {
-                            failed[failed_count] = w.order;
-                            failed_count += 1;
+                        if notifies && limit != u64::MAX {
+                            if let Some(s) = slot.as_mut() {
+                                s.failed_poll = poll;
+                            }
                             gave_way = true;
                         }
                         continue;
@@ -5057,18 +5060,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// The last registration order of the ready waiters that fit in `room` notifications, the oldest first, leaving out
-    /// those in `skip`. `u64::MAX` when all of them fit.
+    /// those that failed in `poll`. `u64::MAX` when all of them fit.
     #[inline(never)]
     fn ready_order_limit(
         &self,
         gpu_filter: Option<u32>,
         os: &dyn OsMemory,
         room: usize,
-        skip: &[u64],
+        poll: u64,
     ) -> u64 {
         let ready = |w: &SemSurfWaiter| {
             gpu_filter.is_none_or(|g| g == w.gpu)
-                && !skip.contains(&w.order)
+                && w.failed_poll != poll
                 && Self::notifies(&self.events, w)
                 && self.find_semsurf(w.semsurf_id).is_some_and(|rec| {
                     Self::read_semsurf_value_in(&self.memory, &rec, w.index, os)
@@ -9404,6 +9407,7 @@ mod waiter_tests {
             callback_arg: 0,
             os_record: 0,
             order: 0,
+            failed_poll: 0,
         };
         let mut classes: GpuClasses<0> = GpuClasses::new();
         assert!(classes.add_semsurf_waiter(waiter(7, 8)));
@@ -9514,6 +9518,7 @@ mod waiter_tests {
             callback_arg: 0,
             os_record: 0,
             order: 0,
+            failed_poll: 0,
         };
         let ready = || {
             let mut classes: GpuClasses<0> = GpuClasses::new();
@@ -9596,5 +9601,20 @@ mod waiter_tests {
             .map(|w| w.callback_fn)
             .collect();
         assert_eq!(left, [1]);
+
+        // However many fail before it, a healthy waiter fires, and a later poll tries the failed ones again.
+        let mut classes = ready();
+        for callback in 10..20 {
+            assert!(classes.add_semsurf_waiter(SemSurfWaiter {
+                new_val: if callback < 19 { 6 } else { 0 },
+                ..waiter(5, callback)
+            }));
+        }
+        let mut out = [FiredSemWaiter::default(); 4];
+        assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 4);
+        assert_eq!(out.map(|f| f.callback_fn), [1, 2, 3, 19]);
+        let mut out = [FiredSemWaiter::default(); 1];
+        assert_eq!(classes.poll_semsurf_waiters(None, &mut os, &mut out), 0);
+        assert_eq!(classes.semsurf_waiters.iter().flatten().count(), 9);
     }
 }
