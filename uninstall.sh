@@ -36,6 +36,11 @@ if [ "$UNLOAD" = "1" ]; then
     module_list=$(lsmod)
     if grep -q "^$m " <<<"$module_list"; then
       if [ "$m" = nvidia_rs ]; then
+        # Without a client scanner an open client looks like an idle GPU: leave the GPUs bound.
+        if ! sudo sh -c 'command -v fuser' >/dev/null 2>&1; then
+          echo "WARN: fuser is not installed, so open clients cannot be checked; $m stays loaded and its GPUs stay bound until the next boot (install psmisc and run ./uninstall.sh again)." >&2
+          continue
+        fi
         # A process with a device node open is a real client: leave its GPUs bound.
         if sudo fuser -s /dev/nvidia* 2>/dev/null; then
           echo "WARN: $m has open clients and stays loaded until the next boot (sudo fuser -v /dev/nvidia*)." >&2

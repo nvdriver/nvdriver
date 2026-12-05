@@ -21,6 +21,7 @@ dkms() { return 0; }
 sudo() {
     case "$1" in
         systemctl) printf 'service:%s\n' "$*" >> /work/events ;;
+        sh) [ "$FUSER_MISSING" != 1 ] ;;
         fuser) [ "$FUSER_BUSY" = 1 ] ;;
         tee)
             local bdf; read -r bdf
@@ -62,7 +63,7 @@ INSTALL_DIRS = [d for d in ('/usr/lib/modules', '/usr/local/sbin', '/usr/lib/fir
 class UninstallUnbindOrder(unittest.TestCase):
     def exercise(self, modules=MODULES, devices=('0000:01:00.0', '0000:02:00.0'),
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
-                 fuser_busy='0', fail_bind='0'):
+                 fuser_busy='0', fail_bind='0', fuser_missing='0'):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             driver = work / 'sys/bus/pci/drivers/nvidia_rs'
@@ -94,6 +95,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_RMMOD', fail_rmmod,
                        '--setenv', 'FUSER_BUSY', fuser_busy,
                        '--setenv', 'FAIL_BIND', fail_bind,
+                       '--setenv', 'FUSER_MISSING', fuser_missing,
                        '/bin/bash', '/work/uninstall.sh']
             proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
             events = (work / 'events').read_text().splitlines()
@@ -147,6 +149,11 @@ class UninstallUnbindOrder(unittest.TestCase):
         ops, stderr = self.exercise(modules=[CORE], fuser_busy='1')
         self.assertEqual(ops, [])
         self.assertIn('nvidia_rs has open clients', stderr)
+
+    def test_missing_client_scanner_leaves_gpus_bound_and_core_loaded(self):
+        ops, stderr = self.exercise(modules=[CORE], fuser_missing='1')
+        self.assertEqual(ops, [])
+        self.assertIn('fuser is not installed', stderr)
 
     def test_dangling_device_entry_is_not_unbound(self):
         ops, _ = self.exercise(modules=[CORE], devices=('0000:01:00.0',), dangling=True)
