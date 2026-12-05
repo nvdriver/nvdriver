@@ -1751,13 +1751,23 @@ impl LiveEngine {
     }
 
     fn flush_bus(&self) {
+        let _ = self.flush_bus_checked();
+    }
+
+    /// [`Self::flush_bus`] that reports whether the flush completed: `false` on a
+    /// lost bus (`0xffff_ffff` / `0xbad*` PRI error) or when the poll bound runs out.
+    fn flush_bus_checked(&self) -> bool {
         self.wr32(BUS_FLUSH_REG, 1);
         for _ in 0..10_000 {
             let v = self.rd32(BUS_FLUSH_REG);
-            if v == u32::MAX || v & 1 == 0 {
-                break;
+            if v == u32::MAX || v >> 20 == 0xbad {
+                return false;
+            }
+            if v & 1 == 0 {
+                return true;
             }
         }
+        false
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -2844,15 +2854,15 @@ impl LiveEngine {
                 for op in ops {
                     if let MmioOp::Poll32 { mask, expect, .. } = op {
                         let v = self.exec_legacy_mmio(op);
-                        if v == u32::MAX || (v & mask) != expect {
+                        // A PRI error readback (`0xbad*`) can carry the FIFO-empty bit.
+                        if v == u32::MAX || v >> 20 == 0xbad || (v & mask) != expect {
                             return false;
                         }
                     } else {
                         self.exec_legacy_mmio(op);
                     }
                 }
-                self.flush_bus();
-                return true;
+                return self.flush_bus_checked();
             }
             EngineArchMode::Pascal(_) => {
                 let ops =
@@ -2869,15 +2879,15 @@ impl LiveEngine {
                 for op in ops {
                     if let MmioOp::Poll32 { mask, expect, .. } = op {
                         let v = self.exec_legacy_mmio(op);
-                        if v == u32::MAX || (v & mask) != expect {
+                        // A PRI error readback (`0xbad*`) can carry the FIFO-empty bit.
+                        if v == u32::MAX || v >> 20 == 0xbad || (v & mask) != expect {
                             return false;
                         }
                     } else {
                         self.exec_legacy_mmio(op);
                     }
                 }
-                self.flush_bus();
-                return true;
+                return self.flush_bus_checked();
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
@@ -2933,7 +2943,7 @@ impl LiveEngine {
                 let mut v = 0u32;
                 for _ in 0..10_000 {
                     v = self.rd32(u64::from(reg));
-                    if v == u32::MAX || (v & mask) == expect {
+                    if v == u32::MAX || v >> 20 == 0xbad || (v & mask) == expect {
                         break;
                     }
                 }
