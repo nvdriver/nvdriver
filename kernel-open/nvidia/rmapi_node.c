@@ -3846,11 +3846,10 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
-    u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
+    u64 aligned_len, taken = 0, io_phys = 0, user_addr = 0;
     u32 status = 0;
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    aligned_off = offset & PAGE_MASK;
     aligned_len = PAGE_ALIGN((offset & ~PAGE_MASK) + length);
     if (!aligned_len)
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -3861,16 +3860,22 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
+    } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id) ||
+               /* opened on a GPU that was replaced since */
+               !nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
         /* Do not create an identity-window mapping before or after BAR1 takeover. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
-    } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
-                                             aligned_off, aligned_len, offset,
-                                             &io_phys, &user_addr)) {
-        status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
+        /* A BAR1 shorter than video memory is pointed there. It moves by 2 MiB: the place in the page stays. */
+        status = nv_rs_rmapi_bar1_take(gpu_id, offset, length, &offset, &taken);
+    }
+    if (!status && !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                                 offset & PAGE_MASK, aligned_len, offset,
+                                                 &io_phys, &user_addr))
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
+    if (!status) {
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
@@ -3884,6 +3889,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
             status = NV_RS_STATUS_NO_MEMORY;
         }
     }
+    if (status && taken)
+        nv_rs_rmapi_bar1_give(gpu_id, taken, length);
     fput(target);
     return status;
 }

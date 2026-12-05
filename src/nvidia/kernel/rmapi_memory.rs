@@ -314,10 +314,14 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64), NvStatus> {
         let (mut address, mut file) = (0u64, 0u64);
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = match crate::gsp_route::bar1_take(gpu, offset, length) {
-            Some(result) => result?,
-            None => bar1_window_offset(gpu, offset, length)?,
-        };
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = offset
+            .checked_add(super::bar1_identity_base(gpu))
+            .ok_or(status::INVALID_ADDRESS)?;
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
@@ -333,11 +337,7 @@ impl OsMemory for KernelOs {
             )
         } {
             0 => Ok((address, file)),
-            error => {
-                #[cfg(not(nv_rs_edu_guest))]
-                crate::gsp_route::bar1_give(gpu, bar1_offset, length);
-                Err(NvStatus(error))
-            }
+            error => Err(NvStatus(error)),
         }
     }
     /// A kernel CPU mapping of the BAR1 window for a kernel client (`nvidia-modeset`): the
@@ -1100,9 +1100,9 @@ pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRe
     }
 }
 
-/// For `nv_rs_rmapi_os_map_video_scatter`: where one extent of video memory, already offset by the GPU's identity base, is
-/// in BAR1 (`out`) and on the bus (`io_phys`, for `nv_rs_rmapi_bar1_give`; 0 when there is nothing to give back). Returns
-/// the RM status. The caller holds the node lock.
+/// For `nv_rs_rmapi_os_map_video` and its scatter variant: where one extent of video memory, already offset by the GPU's
+/// identity base, is in BAR1 (`out`) and on the bus (`io_phys`, for `nv_rs_rmapi_bar1_give`; 0 when there is nothing to
+/// give back). Returns the RM status. The caller holds the node lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     gpu: u32,
@@ -1134,8 +1134,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     }
 }
 
-/// The end of a use of BAR1 (`io_phys`: its bus address) that `nv_rs_rmapi_bar1_take` or `map_video` began. Ignores every
-/// other address. The caller holds the node lock.
+/// The end of a use of BAR1 (`io_phys`: its bus address) that `nv_rs_rmapi_bar1_take` began. Ignores every other
+/// address. The caller holds the node lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
     #[cfg(not(nv_rs_edu_guest))]
