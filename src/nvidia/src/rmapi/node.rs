@@ -1386,6 +1386,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         caller: &Caller,
         top: &mut [u8],
     ) -> NvStatus {
+        self.classes.memory.clear_last_map_dma_rollback();
         let client = word(top, 0);
         let dma = word(top, 8);
         let handle = word(top, 12);
@@ -1610,29 +1611,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
                 return st;
             }
+            self.classes
+                .memory
+                .set_last_map_dma_rollback(dma_slot, prev_dma, in_va);
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
         } else {
-            let reply_va = if let Some(va) = fixed_reply_va {
-                if self
-                    .classes
-                    .memory
-                    .record_dma_va_transactional(
-                        client,
-                        space,
-                        dma,
-                        handle,
-                        va & !0xfff,
-                        map_len_for_va,
-                        map_len_for_va,
-                        dma_range.is_none(),
-                    )
-                    .is_none()
-                {
+            let (reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
+                let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional(
+                    client,
+                    space,
+                    dma,
+                    handle,
+                    va & !0xfff,
+                    map_len_for_va,
+                    map_len_for_va,
+                    dma_range.is_none(),
+                ) else {
                     return status::NO_MEMORY;
-                }
-                va
+                };
+                (va, slot, prev)
             } else {
-                let Some((alloc_va, _)) = self.classes.alloc_dma_va(
+                let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
                     client,
                     space,
                     dma,
@@ -1642,8 +1641,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ) else {
                     return status::NO_MEMORY;
                 };
-                alloc_va | page_off
+                (alloc_va | page_off, slot, None)
             };
+            self.classes
+                .memory
+                .set_last_map_dma_rollback(dma_slot, prev_dma, in_va);
             top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
         }
         status::OK

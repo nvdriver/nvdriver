@@ -234,8 +234,9 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
-    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
-    fn window(&self, fb: u64) -> u32 {
+    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`,
+    /// or `Err(EIO)` if the PRAMIN window register readback does not confirm the new base.
+    fn window(&self, fb: u64) -> Result<u32, i32> {
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
         let reg = if self.v3 {
             XAL_EP_BAR0_WINDOW
@@ -244,19 +245,24 @@ impl Ga10xMem {
         };
         if self.regs.rd(reg) != want {
             self.regs.wr(reg, want);
-            let _ = self.regs.rd(reg);
+            if self.regs.rd(reg) != want {
+                return Err(EIO);
+            }
         }
-        PRAMIN + (fb & 0xffff) as u32
+        Ok(PRAMIN + (fb & 0xffff) as u32)
     }
 
     pub fn rd32(&self, fb: u64) -> u32 {
-        let a = self.window(fb);
-        self.regs.rd(a)
+        match self.window(fb) {
+            Ok(a) => self.regs.rd(a),
+            Err(_) => u32::MAX,
+        }
     }
 
     pub fn wr32(&self, fb: u64, v: u32) {
-        let a = self.window(fb);
-        self.regs.wr(a, v);
+        if let Ok(a) = self.window(fb) {
+            self.regs.wr(a, v);
+        }
     }
 
     /// Writes `words` sequentially within a single 64 KiB BAR0 window (or via BAR1 WC when in kernel pool).
@@ -272,9 +278,10 @@ impl Ga10xMem {
                 return;
             }
         }
-        let a = self.window(fb);
-        for (i, &w) in words.iter().enumerate() {
-            self.regs.wr(a + (i as u32) * 4, w);
+        if let Ok(a) = self.window(fb) {
+            for (i, &w) in words.iter().enumerate() {
+                self.regs.wr(a + (i as u32) * 4, w);
+            }
         }
     }
 
@@ -296,30 +303,39 @@ impl Ga10xMem {
         Err(ETIMEDOUT)
     }
 
-    pub fn rd64(&self, fb: u64) -> u64 {
+    fn try_rd64(&self, fb: u64) -> Result<u64, i32> {
         if (fb & 7) == 0 {
             if let Some(rel) = self.pt_wc_off(fb, 8) {
                 let mut v = 0u64;
                 if unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, rel, &mut v) } == 0 {
-                    return v;
+                    return Ok(v);
                 }
             }
         }
-        let a = self.window(fb);
-        u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
+        let a = self.window(fb)?;
+        Ok(u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32)
     }
 
-    pub fn wr64(&self, fb: u64, v: u64) {
+    fn try_wr64(&self, fb: u64, v: u64) -> Result<(), i32> {
         if (fb & 7) == 0 {
             if let Some(rel) = self.pt_wc_off(fb, 8) {
                 if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, v) } == 0 {
-                    return;
+                    return Ok(());
                 }
             }
         }
-        let a = self.window(fb);
+        let a = self.window(fb)?;
         self.regs.wr(a, v as u32);
         self.regs.wr(a + 4, (v >> 32) as u32);
+        Ok(())
+    }
+
+    pub fn rd64(&self, fb: u64) -> u64 {
+        self.try_rd64(fb).unwrap_or(u64::MAX)
+    }
+
+    pub fn wr64(&self, fb: u64, v: u64) {
+        let _ = self.try_wr64(fb, v);
     }
 
     /// `bytes` (4-byte multiple) of `v` from `fb`.
@@ -334,7 +350,7 @@ impl Ga10xMem {
             }
         }
         while bytes > 0 {
-            let a = self.window(fb);
+            let a = self.window(fb)?;
             let n = bytes.min(0x10_0000 - (fb & 0xffff));
             let rc =
                 unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), v, (n / 4) as u32) };
@@ -376,7 +392,7 @@ impl Ga10xMem {
                 return Ok(());
             }
         }
-        let pt_bar0 = self.window(pt);
+        let pt_bar0 = self.window(pt)?;
         let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
         let rc = unsafe {
             nv_rs_ga10x_bar0_write_vram_ptes(
@@ -422,7 +438,7 @@ impl Ga10xMem {
                 return Ok(());
             }
         }
-        let pt_bar0 = self.window(pt);
+        let pt_bar0 = self.window(pt)?;
         let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
         let rc = unsafe {
             nv_rs_ga10x_bar0_write_sysmem_ptes(self.regs.0, a, dmas.as_ptr(), flags, count as u32)
@@ -435,20 +451,21 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn zero_ptes(&self, pt: u64, start_idx: u64, count: u64) {
+    fn zero_ptes(&self, pt: u64, start_idx: u64, count: u64) -> Result<(), i32> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         let dst = pt + start_idx * 8;
         if let Some(rel) = self.pt_wc_off(dst, count * 8) {
             if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, 0, (count as u32) * 2) } == 0 {
-                return;
+                return Ok(());
             }
         }
-        let pt_bar0 = self.window(pt);
+        let pt_bar0 = self.window(pt)?;
         let a = pt_bar0 + (start_idx as u32) * 8;
-        let _ =
+        let rc =
             unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), 0, (count as u32) * 2) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
@@ -667,7 +684,7 @@ impl Ga10xMem {
             return Err(EINVAL);
         };
         let root = self.info.bar1_pde;
-        let old = self.rd64(root);
+        let old = self.try_rd64(root)?;
         // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3
         let uppers: u64 = if self.v3 { 3 } else { 2 };
         let Some(pd1) = self.alloc(uppers << 12, 0x1000) else {
@@ -714,13 +731,20 @@ impl Ga10xMem {
             self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
             small = Some(pt);
         }
-        self.wr64(root, self.pde(pd1 + ((uppers - 1) << 12)));
+        if let Err(e) = self.try_wr64(root, self.pde(pd1 + ((uppers - 1) << 12))) {
+            self.free(pd0, (n_pd0 as u64) << 12);
+            self.free(pd1, uppers << 12);
+            if let Some(pt) = small {
+                self.free(pt, 0x1000);
+            }
+            return Err(e);
+        }
         let _ = self.rd32(root);
         let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
-            self.wr64(root, old);
-            // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if self.tlb_invalidate(0).is_ok() {
+            // Confirm both the restored root write and TLB invalidation before reclaiming tables:
+            // otherwise the GPU may still walk them, so they stay allocated.
+            if self.try_wr64(root, old).is_ok() && self.tlb_invalidate(0).is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -876,27 +900,28 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn fill_ptes(&self, pt: u64, start_idx: u64, count: u64, val: u64) {
+    fn fill_ptes(&self, pt: u64, start_idx: u64, count: u64, val: u64) -> Result<(), i32> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         if val == 0 {
-            self.zero_ptes(pt, start_idx, count);
+            self.zero_ptes(pt, start_idx, count)
         } else {
-            let _ = self.write_vram_ptes(pt, start_idx, 0, 0, val, count);
+            self.write_vram_ptes(pt, start_idx, 0, 0, val, count)
         }
     }
 
     #[inline(never)]
-    fn fill_sparse_table(&self, table: u64, is_pd0: bool) {
+    fn fill_sparse_table(&self, table: u64, is_pd0: bool) -> Result<(), i32> {
         if is_pd0 {
             // PD0 holds 256 × 16-byte DUAL_PDE entries; sparse pattern is (low = 0x8, high = 0x0)
             // (`kgmmuFmtFamiliesInit_GM200` 0x2905be..0x290624). `table` is zeroed by `alloc`.
             for i in 0..256u64 {
-                self.wr64(table + i * 16, SPARSE_PDE);
+                self.try_wr64(table + i * 16, SPARSE_PDE)?;
             }
+            Ok(())
         } else {
-            self.fill_ptes(table, 0, 512, SPARSE_PDE);
+            self.fill_ptes(table, 0, 512, SPARSE_PDE)
         }
     }
 
@@ -904,15 +929,19 @@ impl Ga10xMem {
     /// sparse entries when splitting a `SPARSE_PDE`) from the kernel-side area when absent.
     #[inline(never)]
     fn pde_child(&mut self, table: u64, off: u64, child_is_pd0: bool) -> Option<u64> {
-        let e = self.rd64(table + off);
+        let e = self.try_rd64(table + off).ok()?;
         if (e >> 1) & 3 != 0 {
             return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
         }
         let child = self.alloc(0x1000, 0x1000)?;
-        if e == SPARSE_PDE {
-            self.fill_sparse_table(child, child_is_pd0);
+        if e == SPARSE_PDE && self.fill_sparse_table(child, child_is_pd0).is_err() {
+            self.free(child, 0x1000);
+            return None;
         }
-        self.wr64(table + off, pde_vid(child));
+        if self.try_wr64(table + off, pde_vid(child)).is_err() {
+            self.free(child, 0x1000);
+            return None;
+        }
         Some(child)
     }
 
@@ -974,49 +1003,65 @@ impl Ga10xMem {
         Ok(pd0)
     }
 
+    /// Walks PD3 -> PD2 -> PD1 for `va` without allocating; propagates BAR0 window errors.
+    #[inline(never)]
+    fn try_find_pd1(&self, root: u64, va: u64) -> Result<Option<u64>, i32> {
+        let walk = |table: u64, off: u64| -> Result<Option<u64>, i32> {
+            let e = self.try_rd64(table + off)?;
+            if (e >> 1) & 3 != 0 {
+                Ok(Some(((e >> 8) & ((1 << 46) - 1)) << 12))
+            } else {
+                Ok(None)
+            }
+        };
+        let Some(pd2) = walk(root, ((va >> 47) & 3) * 8)? else {
+            return Ok(None);
+        };
+        walk(pd2, ((va >> 38) & 0x1ff) * 8)
+    }
+
     /// Walks PD3 -> PD2 -> PD1 for `va` without allocating; returns `None` if absent.
     #[inline(never)]
     fn find_pd1(&self, root: u64, va: u64) -> Option<u64> {
-        let walk = |table: u64, off: u64| -> Option<u64> {
-            let e = self.rd64(table + off);
-            if (e >> 1) & 3 != 0 {
-                Some(((e >> 8) & ((1 << 46) - 1)) << 12)
-            } else {
-                None
-            }
+        self.try_find_pd1(root, va).ok().flatten()
+    }
+
+    /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; propagates BAR0 window errors.
+    #[inline(never)]
+    fn try_find_pd0(&self, root: u64, va: u64) -> Result<Option<u64>, i32> {
+        let key = va >> 29;
+        let slot = Self::pd0_slot(root, key);
+        let (c_root, c_key, c_pd0) = self.pd0_cache[slot];
+        if c_pd0 != 0 && c_root == root && c_key == key {
+            return Ok(Some(c_pd0));
+        }
+        let Some(pd1) = self.try_find_pd1(root, va)? else {
+            return Ok(None);
         };
-        let pd2 = walk(root, ((va >> 47) & 3) * 8)?;
-        walk(pd2, ((va >> 38) & 0x1ff) * 8)
+        let e = self.try_rd64(pd1 + ((va >> 29) & 0x1ff) * 8)?;
+        if (e >> 1) & 3 != 0 {
+            Ok(Some(((e >> 8) & ((1 << 46) - 1)) << 12))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Walks PD3 -> PD2 -> PD1 -> PD0 for `va` without allocating; returns `None` if absent.
     #[inline(never)]
     fn find_pd0(&self, root: u64, va: u64) -> Option<u64> {
-        let key = va >> 29;
-        let slot = Self::pd0_slot(root, key);
-        let (c_root, c_key, c_pd0) = self.pd0_cache[slot];
-        if c_pd0 != 0 && c_root == root && c_key == key {
-            return Some(c_pd0);
-        }
-        let pd1 = self.find_pd1(root, va)?;
-        let e = self.rd64(pd1 + ((va >> 29) & 0x1ff) * 8);
-        if (e >> 1) & 3 != 0 {
-            Some(((e >> 8) & ((1 << 46) - 1)) << 12)
-        } else {
-            None
-        }
+        self.try_find_pd0(root, va).ok().flatten()
     }
 
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 4 KiB Small-PT at `pd0 + slot_off + 8`.
     #[inline(never)]
     fn demote_2m_to_4k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
-        let low = self.rd64(pd0 + slot_off);
+        let low = self.try_rd64(pd0 + slot_off)?;
         let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
             self.write_vram_ptes(small_pt, 0, base_pa, 0x1000, flags, 512)?;
-            self.wr64(pd0 + slot_off, 0);
+            self.try_wr64(pd0 + slot_off, 0)?;
         }
         Ok(small_pt)
     }
@@ -1024,7 +1069,7 @@ impl Ga10xMem {
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 64 KiB Big-PT at `pd0 + slot_off`.
     #[inline(never)]
     fn demote_2m_to_64k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
-        let low = self.rd64(pd0 + slot_off);
+        let low = self.try_rd64(pd0 + slot_off)?;
         let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
@@ -1034,19 +1079,22 @@ impl Ga10xMem {
                 return Err(e);
             }
         }
-        self.wr64(pd0 + slot_off, pde_vid(big_pt));
+        if let Err(e) = self.try_wr64(pd0 + slot_off, pde_vid(big_pt)) {
+            self.free(big_pt, 0x1000);
+            return Err(e);
+        }
         Ok(big_pt)
     }
 
     /// Demotes one valid 64 KiB Big-PT entry (`big_idx` in `0..32`) into 16 × 4 KiB Small-PT entries.
     #[inline(never)]
     fn demote_64k_to_4k(&self, big_pt: u64, small_pt: u64, big_idx: u64) -> Result<(), i32> {
-        let entry = self.rd64(big_pt + big_idx * 8);
+        let entry = self.try_rd64(big_pt + big_idx * 8)?;
         if (entry & 1) != 0 {
             let base_pa = ((entry >> 8) & ((1 << 46) - 1)) << 12;
             let flags = entry & !0x003f_ffff_ffff_ff00u64;
             self.write_vram_ptes(small_pt, big_idx * 16, base_pa, 0x1000, flags, 16)?;
-            self.wr64(big_pt + big_idx * 8, 0);
+            self.try_wr64(big_pt + big_idx * 8, 0)?;
         }
         Ok(())
     }
@@ -1062,14 +1110,14 @@ impl Ga10xMem {
         chunk: u64,
     ) -> Result<u64, i32> {
         let slot_off = ((cur_va >> 21) & 0xff) * 16;
-        let low = self.rd64(pd0 + slot_off);
+        let low = self.try_rd64(pd0 + slot_off)?;
         if (low & 1) != 0 {
             return self.demote_2m_to_4k(pd0, slot_off);
         }
         if low == SPARSE_PDE {
             let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
-            self.fill_ptes(small_pt, 0, 512, SPARSE_PTE);
-            self.wr64(pd0 + slot_off, 0);
+            self.fill_ptes(small_pt, 0, 512, SPARSE_PTE)?;
+            self.try_wr64(pd0 + slot_off, 0)?;
             return Ok(small_pt);
         }
         let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
@@ -1078,12 +1126,12 @@ impl Ga10xMem {
             let b0 = pt_idx >> 4;
             let b1 = (pt_idx + chunk - 1) >> 4;
             for bi in b0..=b1 {
-                let entry = self.rd64(big_pt + bi * 8);
+                let entry = self.try_rd64(big_pt + bi * 8)?;
                 if (entry & 1) != 0 {
                     self.demote_64k_to_4k(big_pt, small_pt, bi)?;
                 } else if entry == SPARSE_PTE {
-                    self.fill_ptes(small_pt, bi * 16, 16, SPARSE_PTE);
-                    self.wr64(big_pt + bi * 8, 0);
+                    self.fill_ptes(small_pt, bi * 16, 16, SPARSE_PTE)?;
+                    self.try_wr64(big_pt + bi * 8, 0)?;
                 }
             }
         }
@@ -1215,14 +1263,17 @@ impl Ga10xMem {
                 } else {
                     let p = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
                     if low == SPARSE_PDE && high == 0 {
-                        self.fill_ptes(p, 0, 32, SPARSE_PTE);
+                        if let Err(e) = self.fill_ptes(p, 0, 32, SPARSE_PTE) {
+                            self.free(p, 0x1000);
+                            return Err(e);
+                        }
                     }
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
-                    self.zero_ptes(small_pt, pt_idx, n_big * 16);
+                    self.zero_ptes(small_pt, pt_idx, n_big * 16)?;
                 }
                 self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)?;
                 done += n_big * 16;
@@ -1427,7 +1478,7 @@ impl Ga10xMem {
                             (cur_va >> 12) & 0x1ff,
                             step >> 12,
                         )?;
-                        self.zero_ptes(small_pt, (cur_va >> 12) & 0x1ff, step >> 12);
+                        self.zero_ptes(small_pt, (cur_va >> 12) & 0x1ff, step >> 12)?;
                     }
                     cur_va += step;
                     rem -= step;
@@ -1456,6 +1507,14 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
+        let mut first_err: Option<i32> = None;
+        let mut record_err = |res: Result<(), i32>| {
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        };
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0: Option<u64> = None;
         while done < pages_n {
@@ -1466,21 +1525,38 @@ impl Ga10xMem {
             let pd0_opt = if pd0_key == cached_pd0_key {
                 cached_pd0
             } else {
-                let p = self.find_pd0(root, cur_va);
-                cached_pd0_key = pd0_key;
-                cached_pd0 = p;
-                p
+                match self.try_find_pd0(root, cur_va) {
+                    Ok(p) => {
+                        cached_pd0_key = pd0_key;
+                        cached_pd0 = p;
+                        p
+                    }
+                    Err(e) => {
+                        record_err(Err(e));
+                        done += chunk;
+                        continue;
+                    }
+                }
             };
             if let Some(pd0) = pd0_opt {
                 let slot_off = ((cur_va >> 21) & 0xff) * 16;
-                let low = self.rd64(pd0 + slot_off);
-                let high = self.rd64(pd0 + slot_off + 8);
+                let (low, high) = match (
+                    self.try_rd64(pd0 + slot_off),
+                    self.try_rd64(pd0 + slot_off + 8),
+                ) {
+                    (Ok(l), Ok(h)) => (l, h),
+                    (Err(e), _) | (_, Err(e)) => {
+                        record_err(Err(e));
+                        done += chunk;
+                        continue;
+                    }
+                };
                 if (low & 1) != 0 {
                     if pt_idx == 0 && chunk == 512 {
-                        self.wr64(pd0 + slot_off, fill_val);
+                        record_err(self.try_wr64(pd0 + slot_off, fill_val));
                     } else {
                         let small_pt = self.demote_2m_to_4k(pd0, slot_off)?;
-                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
+                        record_err(self.fill_ptes(small_pt, pt_idx, chunk, fill_val));
                     }
                 } else {
                     let mut created_small = false;
@@ -1494,22 +1570,45 @@ impl Ga10xMem {
                             let u_start = pt_idx.max(b_start);
                             let u_end = (pt_idx + chunk).min(b_end);
                             if u_start == b_start && u_end == b_end {
-                                self.wr64(big_pt + bi * 8, if high == 0 { fill_val } else { 0 });
+                                record_err(self.try_wr64(
+                                    big_pt + bi * 8,
+                                    if high == 0 { fill_val } else { 0 },
+                                ));
                             } else {
-                                let entry = self.rd64(big_pt + bi * 8);
+                                let entry = match self.try_rd64(big_pt + bi * 8) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        record_err(Err(e));
+                                        continue;
+                                    }
+                                };
                                 if (entry & 1) != 0 {
                                     let small_pt =
                                         self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
                                     created_small = true;
                                     self.demote_64k_to_4k(big_pt, small_pt, bi)?;
-                                    self.fill_ptes(small_pt, u_start, u_end - u_start, fill_val);
+                                    record_err(self.fill_ptes(
+                                        small_pt,
+                                        u_start,
+                                        u_end - u_start,
+                                        fill_val,
+                                    ));
                                 } else if entry == SPARSE_PTE && !restore_sparse {
                                     let small_pt =
                                         self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
                                     created_small = true;
-                                    self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE);
-                                    self.wr64(big_pt + bi * 8, 0);
-                                    self.zero_ptes(small_pt, u_start, u_end - u_start);
+                                    if let Err(e) = self.fill_ptes(small_pt, b_start, 16, SPARSE_PTE)
+                                    {
+                                        record_err(Err(e));
+                                    } else if let Err(e) = self.try_wr64(big_pt + bi * 8, 0) {
+                                        record_err(Err(e));
+                                    } else {
+                                        record_err(self.zero_ptes(
+                                            small_pt,
+                                            u_start,
+                                            u_end - u_start,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1517,19 +1616,28 @@ impl Ga10xMem {
                     let cur_high = if high != 0 {
                         high
                     } else if created_small {
-                        self.rd64(pd0 + slot_off + 8)
+                        match self.try_rd64(pd0 + slot_off + 8) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                record_err(Err(e));
+                                0
+                            }
+                        }
                     } else {
                         0
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
-                        self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
+                        record_err(self.fill_ptes(small_pt, pt_idx, chunk, fill_val));
                     }
                 }
             }
             done += chunk;
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` to `0` (`INVALID`).
