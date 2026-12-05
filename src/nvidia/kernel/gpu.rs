@@ -89,6 +89,8 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Survives adapter teardown, but never leaves the PCI probe owner.
+    vpr_recovery: AtomicU64,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -683,6 +685,33 @@ impl Drop for PowerReference {
 }
 
 impl LockedGpuRegisters {
+    pub(crate) fn vpr_recovery(&self) -> nv_rs_core::gpu::gp10x_vpr_scrub::Recovery {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+        let raw = unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .vpr_recovery
+                .load(Ordering::Acquire)
+        };
+        Recovery::from_pending((raw != 0).then_some(Engine {
+            base: raw as u32,
+            reset: (raw >> 32) as u32,
+        }))
+    }
+
+    pub(crate) fn store_vpr_recovery(
+        &mut self,
+        recovery: nv_rs_core::gpu::gp10x_vpr_scrub::Recovery,
+    ) {
+        let raw = recovery.pending_engine().map_or(0, |engine| {
+            u64::from(engine.base) | (u64::from(engine.reset) << 32)
+        });
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .vpr_recovery
+                .store(raw, Ordering::Release);
+        }
+    }
+
     /// Execute a sleepable adapter operation under a temporary PCI runtime
     /// power reference. The reference is always released before unlocking.
     /// # Safety
@@ -894,6 +923,7 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                vpr_recovery: AtomicU64::new(0),
             })
         }
     }
@@ -915,7 +945,9 @@ impl KernelGpu {
         if pending_hbm != 0 {
             let dsn = unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) };
             let retained = match self.pci_identity {
-                Some(id) => retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm),
+                Some(id) => {
+                    retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm)
+                }
                 None => false,
             };
             if !retained {
@@ -978,7 +1010,10 @@ impl KernelGpu {
                 ptr::addr_of_mut!((*storage).retained_devinit_dma),
                 self.retained_devinit_dma,
             );
-            ptr::write(ptr::addr_of_mut!((*storage).devinit_progress), self.devinit_progress);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).devinit_progress),
+                self.devinit_progress,
+            );
             ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
             ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
             ptr::write(
@@ -997,6 +1032,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).vpr_recovery),
+                self.vpr_recovery,
             );
         }
     }
@@ -1289,7 +1328,12 @@ fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
     false
 }
 
-fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
+fn retain_gp100_baseline_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+    baseline: u32,
+) -> bool {
     if baseline == 0 {
         return true;
     }
@@ -1298,9 +1342,9 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.dsn.store(dsn, Ordering::Release);
             slot.boot0.store(boot0, Ordering::Release);
-            let _ = slot
-                .baseline
-                .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
+            let _ =
+                slot.baseline
+                    .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
             return true;
         }
     }
@@ -1391,12 +1435,8 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         } else {
             if let Some(id) = (*storage).pci_identity {
                 let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
-                let _ = retain_gp100_baseline_for_identity(
-                    id,
-                    dsn,
-                    (*storage).boot.boot0,
-                    baseline,
-                );
+                let _ =
+                    retain_gp100_baseline_for_identity(id, dsn, (*storage).boot.boot0, baseline);
             }
             -5
         }
