@@ -1807,6 +1807,8 @@ pub(crate) unsafe fn activate_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
         }
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -1840,7 +1842,7 @@ pub(crate) unsafe fn activate_runtime(
         );
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
+            engines.set_nvlink_ready_and_train(gpu_id);
             engines.for_each_nvlink_state(|gid, mask, links| {
                 if let Some(f) = node.gpus.facts_mut(gid) {
                     f.active_nvlink_mask = mask;
@@ -1849,6 +1851,17 @@ pub(crate) unsafe fn activate_runtime(
                     }
                 }
             });
+            // #500 phase 2 preempts runlists of GPUs clients may already be using, so it runs
+            // under the node lock that serializes their submits and preempts (this thread
+            // holds nv_rs_rm_api_lock, the documented outer lock). GPUs it moved to another
+            // CE auto-config record get their attach-time CE facts re-read, or a client would
+            // be given an LCE without PCEs.
+            nv_rs_rmapi_node_lock();
+            let ce_changes = engines.update_ce_maps();
+            for &gid in ce_changes.ids() {
+                refresh_ce_facts(node, engines, gid);
+            }
+            nv_rs_rmapi_node_unlock();
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
@@ -1904,6 +1917,33 @@ pub(crate) unsafe fn activate_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
+    }
+}
+
+/// Re-reads `gpu_id`'s CE map into its `facts.ce` after a #500 phase-2 switch and flushes
+/// the GPU's cached RM answers. A GPU whose CE facts are not loaded yet reads the current
+/// registers at attach. An unreadable map makes the facts `Unknown` rather than stale.
+fn refresh_ce_facts(
+    node: &mut Node,
+    engines: &LiveEnginePool,
+    gpu_id: u32,
+) {
+    use nv_rs_core::rmapi::gpu::CeState;
+    use nv_rs_core::rmapi::providers::kernel_ce::CeMapping;
+    let words = engines.read_ce_map(gpu_id);
+    let Some(facts) = node.gpus.facts_mut(gpu_id) else {
+        return;
+    };
+    if facts.ce == CeState::NotLoaded {
+        return;
+    }
+    let arch = facts.arch();
+    facts.ce = match words.and_then(|w| CeMapping::from_registers_for_arch(arch, &w)) {
+        Some(mapping) => CeState::Loaded(mapping),
+        None => CeState::Unknown,
+    };
+    if let Some(instance) = node.gpus.instance_of(gpu_id) {
+        node.cache.flush(instance as u8);
     }
 }
 

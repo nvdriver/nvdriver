@@ -276,11 +276,19 @@ const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
 const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
+/// #500 phase 2, per GPU and training pass: bits `[7:0]` the selected record, `[15:8]` the
+/// record the cache matched (0xff none), `[23:16]` 0 unchanged / 1 switched / 2 preempt
+/// timeout / 3 no reset bit / 4 unreadable, bit 24 whether the key matched a record exactly.
+const NOTE_CE_PEER_UPDATE: u32 = 0x4345_0002;
+/// Follows a non-zero status: the pulsed-LCE mask, the stuck runlist or the LCE without a
+/// reset bit.
+const NOTE_CE_PEER_DETAIL: u32 = 0x4345_0003;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
-/// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
-/// and PCE 1 + PCE 8 in NVLink mode (`GV100_NVLINK_PCE2LCE`). Reserved top TSG/ChID `0xffe`.
+/// GV100 internal CE scrubber channel on LCE 3 (`runlist 7`), which every CE auto-config
+/// record exposes (`GV100_CE_AUTOCONFIG`), so a phase-2 map switch (#500) only preempts it and
+/// never unbinds it. Reserved top TSG/ChID `0xffe`.
 const SCRUB_RUNLIST: u32 = 7;
 const SCRUB_TSG: u16 = 0xffe;
 const SCRUB_CHID: u16 = 0xffe;
@@ -492,8 +500,6 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
-    /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
-    pub ce_pce2lce_key: u64,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -566,7 +572,6 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
-            ce_pce2lce_key: u64::MAX,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -1820,11 +1825,6 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
-        let mut hw_pce_key = 0u64;
-        for i in 0..9u64 {
-            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
-        }
-        self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
@@ -4726,6 +4726,49 @@ impl Engine for LiveEngine {
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
 pub const MAX_LIVE_GPUS: usize = 8;
 
+/// BAR0 access for the #500 phase-2 CE map path that reports a failed read as an error.
+/// `LiveEngine`'s own `RegisterIo` turns a failed read into 0, which the switch would take for
+/// a completed preempt, a clean PTOP word or a valid map word.
+struct CheckedIo(*mut c_void);
+
+impl RegisterIo for CheckedIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let mut value = 0u32;
+        if self.0.is_null() || unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0
+        {
+            return Err(NvStatus(0x40)); // NV_ERR_INVALID_STATE
+        }
+        Ok(value)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if self.0.is_null() || unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) } != 0
+        {
+            return Err(NvStatus(0x40));
+        }
+        Ok(())
+    }
+}
+
+/// GPUs whose CE map a #500 phase-2 update changed.
+#[derive(Default)]
+pub struct CeMapChanges {
+    ids: [u32; MAX_LIVE_GPUS],
+    len: usize,
+}
+
+impl CeMapChanges {
+    fn push(&mut self, gpu_id: u32) {
+        if let Some(slot) = self.ids.get_mut(self.len) {
+            *slot = gpu_id;
+            self.len += 1;
+        }
+    }
+
+    pub fn ids(&self) -> &[u32] {
+        &self.ids[..self.len]
+    }
+}
+
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
 /// `LiveEngine` instances.
 pub struct LiveEnginePool {
@@ -4950,10 +4993,11 @@ impl LiveEnginePool {
         }
     }
 
-    /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
-    /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
+    /// Marks `gpu_id` as MINION-ready and discovers & trains all GV100 NVLink 2.0 peer links
+    /// across all currently active `nvlink_ready` GPUs. The caller then runs #500 phase 2,
+    /// [`Self::update_ce_maps`], under the RM API node lock whether or not a link came up.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -5291,75 +5335,81 @@ impl LiveEnginePool {
                     }
                 }
             }
-            // Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count.
-            let mut peer_ids = [0u32; 6];
-            let mut peer_counts = [0u32; 6];
-            let mut num_peers = 0usize;
-            for link in 0..6usize {
-                let info = eng.nvlink_links[link];
-                if info.active && info.remote_gpu_id != 0 {
-                    let mut found = false;
-                    for p in 0..num_peers {
-                        if peer_ids[p] == info.remote_gpu_id {
-                            peer_counts[p] += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found && num_peers < 6 {
-                        peer_ids[num_peers] = info.remote_gpu_id;
-                        peer_counts[num_peers] = 1;
-                        num_peers += 1;
-                    }
-                }
-            }
-            if num_peers > 0 {
-                let mut max_links = 0u32;
-                for p in 0..num_peers {
-                    if peer_counts[p] > max_links {
-                        max_links = peer_counts[p];
-                    }
-                }
-                let fused_off = nvl::nvlink_is_fused_off(eng);
-                let topo =
-                    nvl::select_gv100_pce2lce_topology(fused_off, 0, max_links, num_peers as u32);
-                let mut topo_key = 0u64;
-                for i in 0..9usize {
-                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
-                }
-                if eng.ce_pce2lce_key != topo_key {
-                    // Quiesce & unbind the internal CE3 scrubber, then reset CE0..CE8 in
-                    // NV_PMC_ENABLE (0x200) before changing PCE2LCE so newly-bonded PCEs
-                    // (notably PCE8 -> LCE3) latch the updated PCE-to-LCE mapping cleanly
-                    // instead of faulting with UNBOUND_INST_BLOCK.
-                    let had_scrub = eng.scrub_ce.active;
-                    let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
-                    if quiesced {
-                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
-                            | (1 << 7)
-                            | (1 << 9)
-                            | (1 << 10)
-                            | (1 << 11)
-                            | (1 << 21)
-                            | (1 << 22)
-                            | (1 << 23)
-                            | (1 << 24);
-                        let pmc = eng.rd32(0x200);
-                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
-                        let _ = eng.rd32(0x200);
-                        unsafe { nv_rs_os_busy_us(20) };
-                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
-                        let _ = eng.rd32(0x200);
-                        unsafe { nv_rs_os_busy_us(20) };
-                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
-                        eng.ce_pce2lce_key = topo_key;
-                        if had_scrub {
-                            eng.init_scrub_ce(runlists);
-                        }
-                    }
-                }
+        }
+    }
+
+    /// #500 phase 2 on every active, MINION-ready GV100: builds the topology key from the
+    /// links that are up to GPUs that are still active, selects the CE auto-config record
+    /// against the GPU's cache entry, and switches the live map to it only when it differs
+    /// ([`nv_rs_core::gpu::nvlink_gv100::switch_gv100_ce_pce2lce`]: runlists preempted, never
+    /// torn down; aborted if a preempt times out). Returns the GPUs whose map changed; their
+    /// CE facts must be refreshed.
+    ///
+    /// The caller must hold `nv_rs_rmapi_node_lock`, which serializes every client runlist
+    /// submit and preempt and the internal scrubber, on every GPU this touches. Run it after
+    /// every training pass, so a map an earlier pass could not program is retried.
+    #[inline(never)]
+    pub fn update_ce_maps(&self) -> CeMapChanges {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
+        let mut changes = CeMapChanges::default();
+        let mut live = [0u32; MAX_LIVE_GPUS];
+        for (slot, eng) in live.iter_mut().zip(self.engines.iter()) {
+            if eng.active {
+                *slot = eng.gpu_id;
             }
         }
+        for eng in self.engines.iter() {
+            if !(eng.active && eng.nvlink_ready) {
+                continue;
+            }
+            let key = nvl::Gv100CeTopology::from_live_links(&eng.nvlink_links, |gpu| {
+                gpu != eng.gpu_id && live.contains(&gpu)
+            });
+            let mut io = CheckedIo(eng.pci);
+            if !nvl::gv100_ce_autoconfig_applies(&mut io, true) {
+                continue;
+            }
+            let engines = nvl::Gv100CeEngines::from_device_info(
+                (0..64u32).map(|i| io.read32(nvl::PTOP_DEVICE_INFO + 4 * i).unwrap_or(u32::MAX)),
+            );
+            let update = nvl::gv100_ce_peer_update(
+                &mut io,
+                &nvl::GV100_CE_TOPOLOGY_CACHE,
+                crate::pmu_bringup::gv100_ce_cache_address(eng.pci),
+                &key,
+                &engines,
+                |us| unsafe { nv_rs_os_busy_us(us) },
+            );
+            let (status, detail) = match update.switch {
+                nvl::Gv100CeSwitch::Unchanged => (0, 0),
+                nvl::Gv100CeSwitch::Switched { pulsed } => (1, u32::from(pulsed)),
+                nvl::Gv100CeSwitch::PreemptTimeout { runlist } => (2, runlist),
+                nvl::Gv100CeSwitch::NoResetBit { lce } => (3, lce),
+                nvl::Gv100CeSwitch::Unreadable => (4, 0),
+            };
+            unsafe {
+                nv_rs_bringup_note(
+                    eng.pci,
+                    NOTE_CE_PEER_UPDATE,
+                    update.choice.index() as u32
+                        | update.cached.map_or(0xff, |c| c as u32) << 8
+                        | status << 16
+                        | u32::from(update.choice.matched()) << 24,
+                );
+                if status != 0 {
+                    nv_rs_bringup_note(eng.pci, NOTE_CE_PEER_DETAIL, detail);
+                }
+            }
+            if update.changed() {
+                changes.push(eng.gpu_id);
+            }
+        }
+        changes
+    }
+
+    /// The GV100 CE map of `gpu_id` in `kernel_ce::REGISTERS` order, for refreshing its CE facts.
+    pub fn read_ce_map(&self, gpu_id: u32) -> Option<[u32; 11]> {
+        nv_rs_core::gpu::nvlink_gv100::read_gv100_ce_map(&mut CheckedIo(self.by_gpu(gpu_id)?.pci))
     }
 
     /// Returns the 6-bit mask of ACTIVE NVLinks from `local_gpu` to `remote_gpu`.

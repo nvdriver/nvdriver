@@ -1224,9 +1224,17 @@ impl<'a> StageOwner<'a> {
         self.saved_regs = Some((saved, saved_bus_mask));
         if self.level >= 3
             && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
-            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
+            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(
+                guard,
+                nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup_choice(
+                    &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
+                    crate::pmu_bringup::gv100_ce_cache_address(self.pci_token),
+                )
+                .record(),
+            )
         {
-            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
+            // CEs were left disabled with another map than the bring-up record (a warm handoff
+            // from stock that cached a bigger record, #134 / #500): bonded while still in reset.
             unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
         }
         if self.level >= 3 {
