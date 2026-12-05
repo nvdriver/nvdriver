@@ -57,6 +57,11 @@ if [ "$UNLOAD" = "1" ]; then
             unbound+=("${d##*/}")
           fi
         done
+        # The check above and the unbind are separate steps, so a program can open a GPU node
+        # between them; the unbind then removes that GPU under it. Name that loss.
+        if [ ${#unbound[@]} -gt 0 ] && sudo fuser -s /dev/nvidia* 2>/dev/null; then
+          echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
+        fi
         if ! sudo rmmod "$m" 2>/dev/null; then
           echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
           # The module stays loaded, so it takes back the GPUs this run unbound.
