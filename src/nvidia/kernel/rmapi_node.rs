@@ -1858,8 +1858,8 @@ pub(crate) unsafe fn activate_runtime(
             // be given an LCE without PCEs.
             nv_rs_rmapi_node_lock();
             let ce_changes = engines.update_ce_maps();
-            for &gid in ce_changes.ids() {
-                refresh_ce_facts(node, engines, gid);
+            for &(gid, unconfirmed) in ce_changes.ids() {
+                refresh_ce_facts(node, engines, gid, unconfirmed);
             }
             nv_rs_rmapi_node_unlock();
         }
@@ -1921,16 +1921,17 @@ pub(crate) unsafe fn activate_runtime(
 }
 
 /// Re-reads `gpu_id`'s CE map into its `facts.ce` after a #500 phase-2 switch and flushes
-/// the GPU's cached RM answers. A GPU whose CE facts are not loaded yet reads the current
-/// registers at attach. An unreadable map makes the facts `Unknown` rather than stale.
-fn refresh_ce_facts(
-    node: &mut Node,
-    engines: &LiveEnginePool,
-    gpu_id: u32,
-) {
+/// the GPU's cached RM answers. LCEs in `unconfirmed` (their reset pulse was not confirmed)
+/// are hidden until a later switch confirms them. A GPU whose CE facts are not loaded yet
+/// reads the current registers at attach. An unreadable map makes the facts `Unknown`
+/// rather than stale.
+fn refresh_ce_facts(node: &mut Node, engines: &LiveEnginePool, gpu_id: u32, unconfirmed: u16) {
     use nv_rs_core::rmapi::gpu::CeState;
     use nv_rs_core::rmapi::providers::kernel_ce::CeMapping;
-    let words = engines.read_ce_map(gpu_id);
+    let words = engines.read_ce_map(gpu_id).map(|mut words| {
+        nv_rs_core::gpu::nvlink_gv100::mask_unconfirmed_lces(&mut words, unconfirmed);
+        words
+    });
     let Some(facts) = node.gpus.facts_mut(gpu_id) else {
         return;
     };

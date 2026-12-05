@@ -1268,7 +1268,37 @@ pub fn read_gv100_ce_map<R: RegisterIo>(regs: &mut R) -> Option<[u32; GV100_CE_M
     Some(words)
 }
 
+/// Hides the LCEs in `unconfirmed` from CE map words in [`read_gv100_ce_map`] order: every
+/// PCE bonded to one becomes unassigned (`0xf`) and a GRCE among them loses its shared bit,
+/// so a `CeMapping` built from the words treats them as stubbed. Used after
+/// [`Gv100CeSwitch::PulseUnverified`]: the registers hold the new map, but an LCE whose reset
+/// pulse was not confirmed must not be offered to clients until a later switch confirms it.
+pub fn mask_unconfirmed_lces(words: &mut [u32; GV100_CE_MAP_WORDS], unconfirmed: u16) {
+    for word in &mut words[..9] {
+        if unconfirmed & (1 << (*word & 0xf)) != 0 {
+            *word = (*word & !0xf) | 0xf;
+        }
+    }
+    for (i, word) in words[9..].iter_mut().enumerate() {
+        if unconfirmed & (1 << i) != 0 {
+            *word &= !CE_GRCE_SHARED;
+        }
+    }
+}
+
 impl Gv100CeAutoConfigRecord {
+    /// This record's map in [`read_gv100_ce_map`] order.
+    pub fn map_words(&self) -> [u32; GV100_CE_MAP_WORDS] {
+        let grce = self.grce_words();
+        let mut words = [0u32; GV100_CE_MAP_WORDS];
+        for (word, &lce) in words.iter_mut().zip(&self.pce2lce_raw) {
+            *word = u32::from(lce);
+        }
+        words[9] = grce[0];
+        words[10] = grce[1];
+        words
+    }
+
     /// Whether map words in [`read_gv100_ce_map`] order hold this record.
     pub fn is_programmed_in(&self, words: &[u32; GV100_CE_MAP_WORDS]) -> bool {
         let grce = self.grce_words();
@@ -1660,6 +1690,12 @@ pub enum Gv100CeSwitch {
     /// The map was rewritten. `pulsed` has bit `i` set for every LCE whose engine was pulsed
     /// through `NV_PMC_ENABLE`.
     Switched { pulsed: u16 },
+    /// The map was rewritten and every pulse written, but a flush read of `NV_PMC_ENABLE`
+    /// failed for the LCEs in `unverified`, so their PCEs may not have latched. Scheduling was
+    /// restored. The caller must refresh its CE facts (the registers changed) with the
+    /// `unverified` LCEs hidden ([`mask_unconfirmed_lces`]) and must not treat the record as
+    /// programmed: the next update repeats the switch.
+    PulseUnverified { pulsed: u16, unverified: u16 },
     /// `runlist` did not finish preempting. Scheduling was restored and the map left as it was.
     /// Stock would go on into recovery; aborting is a deliberate deviation.
     PreemptTimeout { runlist: u32 },
@@ -1718,17 +1754,26 @@ fn for_each_switch_pulse(
 /// only preempts, which never shrinks a live runlist. The caller must hold the lock that
 /// serializes runlist submits and preempts for this GPU, and must refresh its cached CE
 /// mapping after a switch.
+///
+/// `previous` is the record last confirmed programmed (the cache entry). When the hardware
+/// already holds `record` but `previous` is another record, an earlier switch wrote the map
+/// without confirming its pulses ([`Gv100CeSwitch::PulseUnverified`]); the switch is then
+/// repeated as if the hardware still held `previous`, so the pulses run again.
 pub fn switch_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     record: &Gv100CeAutoConfigRecord,
+    previous: Option<&Gv100CeAutoConfigRecord>,
     engines: &Gv100CeEngines,
     mut delay_us: D,
 ) -> Gv100CeSwitch {
-    let Some(old) = read_gv100_ce_map(regs) else {
+    let Some(mut old) = read_gv100_ce_map(regs) else {
         return Gv100CeSwitch::Unreadable;
     };
     if record.is_programmed_in(&old) {
-        return Gv100CeSwitch::Unchanged;
+        match previous {
+            Some(prev) if !prev.is_programmed_in(&old) => old = prev.map_words(),
+            _ => return Gv100CeSwitch::Unchanged,
+        }
     }
     if !engines.complete {
         return Gv100CeSwitch::Unreadable;
@@ -1773,38 +1818,56 @@ pub fn switch_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
             delay_us(1);
         }
         if !done {
-            resume_runlists(regs, set_here);
+            resume_runlists(regs, set_here, prior);
             return Gv100CeSwitch::PreemptTimeout { runlist };
         }
     }
     write_gv100_ce_map(regs, record);
-    let mut pulsed = 0u16;
+    let (mut pulsed, mut unverified) = (0u16, 0u16);
     // Each pulse starts from the NV_PMC_ENABLE value validated before the bracket, not a
     // fresh read: nothing else writes it while the caller holds the RM lock, and a failed
-    // read here must not skip a pulse that a newly bonded PCE needs to latch.
+    // read must not skip the write that turns the engine back on. A failed flush read is
+    // recorded instead: the pulse may not have reached the engine.
     for_each_switch_pulse(&old, record, |lce| {
         if let Some(bit) = engines.reset_bits.get(lce as usize).copied().flatten() {
             let mask = 1u32 << (bit & 0x1f);
             wr(regs, PMC_ENABLE, pmc & !mask);
-            let _ = rd(regs, PMC_ENABLE);
+            let off_ok = flush_ok(regs, PMC_ENABLE);
             wr(regs, PMC_ENABLE, pmc);
-            let _ = rd(regs, PMC_ENABLE);
+            let on_ok = flush_ok(regs, PMC_ENABLE);
             pulsed |= 1 << lce;
+            if !(off_ok && on_ok) {
+                unverified |= 1 << lce;
+            }
         }
     });
-    resume_runlists(regs, set_here);
-    Gv100CeSwitch::Switched { pulsed }
+    resume_runlists(regs, set_here, prior);
+    if unverified != 0 {
+        Gv100CeSwitch::PulseUnverified { pulsed, unverified }
+    } else {
+        Gv100CeSwitch::Switched { pulsed }
+    }
 }
 
-/// Clears the `PFIFO_SCHED_DISABLE` bits in `mask`, keeping any other bit as it is now.
-fn resume_runlists<R: RegisterIo>(regs: &mut R, mask: u32) {
+/// A flush read that returned a value (not an error, all ones or a `0xbad` PRI word).
+fn flush_ok<R: RegisterIo>(regs: &mut R, offset: u32) -> bool {
+    regs.read32(offset)
+        .is_ok_and(|v| v != u32::MAX && v >> 20 != 0xbad)
+}
+
+/// Clears the `PFIFO_SCHED_DISABLE` bits in `mask` (the ones the switch set), keeping any
+/// other bit as it is now. If the re-read fails, the bits are cleared from `entry`, the value
+/// validated when the bracket began: the caller's lock keeps every other writer out, so that
+/// is exactly the state before the switch. The restoring write is never skipped.
+fn resume_runlists<R: RegisterIo>(regs: &mut R, mask: u32, entry: u32) {
     if mask == 0 {
         return;
     }
-    let sched = rd(regs, PFIFO_SCHED_DISABLE);
-    if sched != u32::MAX {
-        wr(regs, PFIFO_SCHED_DISABLE, sched & !mask);
-    }
+    let sched = match regs.read32(PFIFO_SCHED_DISABLE) {
+        Ok(v) if v != u32::MAX && v >> 20 != 0xbad => v,
+        _ => entry,
+    };
+    wr(regs, PFIFO_SCHED_DISABLE, sched & !mask);
 }
 
 /// What phase 2 of #500 decided and did for one GPU.
@@ -1820,15 +1883,18 @@ pub struct Gv100CePeerUpdate {
 impl Gv100CePeerUpdate {
     /// Whether the hardware map changed (the caller must then refresh the GPU's CE facts).
     pub const fn changed(&self) -> bool {
-        matches!(self.switch, Gv100CeSwitch::Switched { .. })
+        matches!(
+            self.switch,
+            Gv100CeSwitch::Switched { .. } | Gv100CeSwitch::PulseUnverified { .. }
+        )
     }
 }
 
 /// Phase 2 of #500, after NVLink training or a peer change: selects the record for `key`
 /// against the cache entry of `address` and switches to it with [`switch_gv100_ce_pce2lce`]
 /// only if the hardware does not already hold it. The cache entry is updated only when the
-/// hardware holds the selected record afterwards, so an aborted switch is retried by the
-/// next update rather than remembered as done.
+/// hardware holds the selected record afterwards with every pulse confirmed, so an aborted
+/// or unconfirmed switch is repeated by the next update rather than remembered as done.
 pub fn gv100_ce_peer_update<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     cache: &Gv100CeTopologyCache,
@@ -1839,7 +1905,11 @@ pub fn gv100_ce_peer_update<R: RegisterIo, D: FnMut(u32)>(
 ) -> Gv100CePeerUpdate {
     let cached_key = address.and_then(|a| cache.lookup(a));
     let choice = gv100_ce_autoconfig_select(cached_key.as_ref(), key);
-    let switch = switch_gv100_ce_pce2lce(regs, choice.record(), engines, delay_us);
+    let previous = cached_key
+        .as_ref()
+        .and_then(gv100_ce_autoconfig_match)
+        .map(|i| &GV100_CE_AUTOCONFIG[i]);
+    let switch = switch_gv100_ce_pce2lce(regs, choice.record(), previous, engines, delay_us);
     if matches!(
         switch,
         Gv100CeSwitch::Unchanged | Gv100CeSwitch::Switched { .. }
@@ -2385,7 +2455,8 @@ mod tests {
         let mut hw = CeHw::sxm2(map_of(0));
         hw.sched = 1 << 3; // NVENC's runlist was already disabled by someone else.
         let engines = v100_engines();
-        let out = switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &engines, |_| {});
+        let out =
+            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], None, &engines, |_| {});
         // New PCEs 0, 5, 6, 7 -> LCE 2, 5, 6, 7; GRCE 1 shares LCE 5.
         assert_eq!(
             out,
@@ -2432,6 +2503,7 @@ mod tests {
             let out = switch_gv100_ce_pce2lce(
                 &mut hw,
                 &GV100_CE_AUTOCONFIG[record],
+                None,
                 &v100_engines(),
                 |_| {},
             );
@@ -2440,8 +2512,13 @@ mod tests {
         // An unreadable map is never rewritten.
         let mut hw = CeHw::sxm2(map_of(0));
         hw.map[4] = 0xbadf_5040;
-        let out =
-            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &v100_engines(), |_| {});
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
         assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
     }
 
@@ -2485,13 +2562,23 @@ mod tests {
         // it, so the switch must not start.
         let mut hw = CeHw::sxm2(map_of(0));
         hw.pmc = PMC_RUNNING & !(1 << 9);
-        let out =
-            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &v100_engines(), |_| {});
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
         assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
         // An unreadable NV_PMC_ENABLE is never written back.
         hw.pmc = u32::MAX;
-        let out =
-            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &v100_engines(), |_| {});
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
         assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
     }
 
@@ -2501,14 +2588,15 @@ mod tests {
         let mut engines = v100_engines();
         engines.complete = false;
         let mut hw = CeHw::sxm2(map_of(0));
-        let out = switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &engines, |_| {});
+        let out =
+            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], None, &engines, |_| {});
         assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
     }
 
     #[test]
     fn switch_pulses_from_the_validated_pmc_value() {
-        // NV_PMC_ENABLE reads all ones once the map is written: every pulse still happens
-        // and restores the value read before the bracket.
+        // NV_PMC_ENABLE reads all ones once the map is written: every pulse is still
+        // written and restores the value read before the bracket, but none is confirmed.
         struct FlakyPmc(CeHw);
         impl RegisterIo for FlakyPmc {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -2523,12 +2611,18 @@ mod tests {
             }
         }
         let mut hw = FlakyPmc(CeHw::sxm2(map_of(0)));
-        let out =
-            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &v100_engines(), |_| {});
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
         assert_eq!(
             out,
-            Gv100CeSwitch::Switched {
-                pulsed: 0b1110_0110
+            Gv100CeSwitch::PulseUnverified {
+                pulsed: 0b1110_0110,
+                unverified: 0b1110_0110
             }
         );
         assert_eq!(hw.0.pmc_writes(), 10);
@@ -2542,12 +2636,227 @@ mod tests {
                 && v & !PMC_ENABLE_ALL_CE == PMC_RUNNING & !PMC_ENABLE_ALL_CE));
     }
 
+    /// [`CeHw`] whose reads of `offset` return a real `Err` once `armed` says so: after
+    /// `healthy` successful reads of it, and (with `after_map`) only once the new map's last
+    /// GRCE word is in place.
+    struct FailingRead {
+        hw: CeHw,
+        offset: u32,
+        healthy: u32,
+        after_map: bool,
+        failed: u32,
+    }
+
+    impl FailingRead {
+        fn new(hw: CeHw, offset: u32, healthy: u32, after_map: bool) -> Self {
+            Self {
+                hw,
+                offset,
+                healthy,
+                after_map,
+                failed: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for FailingRead {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let mapped = !self.after_map || self.hw.map[10] == 0x4000_0005;
+            if offset == self.offset && mapped {
+                if self.healthy == 0 {
+                    self.failed += 1;
+                    return Err(NvStatus(0x40));
+                }
+                self.healthy -= 1;
+            }
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.hw.write32(offset, value)
+        }
+    }
+
+    fn mesh_key() -> Gv100CeTopology {
+        Gv100CeTopology::from_live_links(&dgx1_gpu0_links(), |_| true)
+    }
+
+    #[test]
+    fn preempt_poll_read_error_aborts_and_restores_scheduling() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        let mut io = FailingRead::new(hw, PFIFO_RUNLIST_PREEMPT, 0, false);
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let update = gv100_ce_peer_update(
+            &mut io,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert_eq!(update.switch, Gv100CeSwitch::PreemptTimeout { runlist: 0 });
+        assert!(!update.changed());
+        assert_eq!(io.hw.map, map_of(0));
+        assert_eq!(io.hw.pmc_writes(), 0);
+        assert_eq!(
+            io.hw.sched,
+            1 << 3,
+            "the switch's own SCHED_DISABLE bit is cleared"
+        );
+        assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+    }
+
+    #[test]
+    fn pmc_flush_read_error_after_the_map_write_is_not_a_switch() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        let mut io = FailingRead::new(hw, PMC_ENABLE, 0, true);
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let update = gv100_ce_peer_update(
+            &mut io,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert!(
+            !matches!(update.switch, Gv100CeSwitch::Switched { .. }),
+            "{:?}",
+            update.switch
+        );
+        assert_eq!(
+            update.switch,
+            Gv100CeSwitch::PulseUnverified {
+                pulsed: 0b1110_0110,
+                unverified: 0b1110_0110
+            }
+        );
+        assert!(
+            update.changed(),
+            "the registers changed: CE facts must be refreshed"
+        );
+        assert_eq!(io.hw.map, map_of(13));
+        assert_eq!(
+            cache.lookup(ADDR),
+            Some(Gv100CeTopology::EMPTY),
+            "cache keeps record 0"
+        );
+        // Every engine pulsed is back on and scheduling is restored.
+        assert_eq!(io.hw.pmc, PMC_RUNNING);
+        assert_eq!(io.hw.sched, 1 << 3);
+        // The next pass, with reads healthy again, repeats the switch although the map
+        // already holds record 13: bracket, map, the same five pulses, then the cache.
+        let mut hw = io.hw;
+        hw.n = 0;
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(
+            update.switch,
+            Gv100CeSwitch::Switched {
+                pulsed: 0b1110_0110
+            }
+        );
+        assert_eq!(hw.pmc_writes(), 10);
+        assert!(hw
+            .writes()
+            .iter()
+            .any(|&(o, _, _)| o == PFIFO_RUNLIST_PREEMPT));
+        assert_eq!((hw.map, hw.sched), (map_of(13), 1 << 3));
+        assert_eq!(cache.lookup(ADDR), Some(GV100_CE_AUTOCONFIG[13].key()));
+        // Once confirmed, a further pass touches nothing.
+        hw.n = 0;
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Unchanged, 0));
+    }
+
+    #[test]
+    fn unconfirmed_lces_are_hidden_from_the_ce_facts() {
+        use crate::rmapi::providers::kernel_ce::CeMapping;
+        let facts = |words: &[u32; GV100_CE_MAP_WORDS]| {
+            let mapping = CeMapping::from_registers_for_arch([0x140, 0, 0xa1], words).unwrap();
+            !mapping.stubbed() & 0x1ff
+        };
+        let mut words = map_of(13);
+        assert_eq!(facts(&words), 0xff);
+        // 0 -> 13 with no pulse confirmed: only LCE 0 (GRCE sharing LCE 4), 3 (the scrubber's)
+        // and 4 (its PCEs needed no pulse) stay offered.
+        mask_unconfirmed_lces(&mut words, 0b1110_0110);
+        assert_eq!(facts(&words), 0b0001_1001);
+        // Every remaining word is still the record's own or unassigned.
+        for (i, (&w, &r)) in words.iter().zip(map_of(13).iter()).enumerate() {
+            assert!(w == r || (i < 9 && w == 0xf) || (i >= 9 && w == r & !CE_GRCE_SHARED));
+        }
+        // Nothing unconfirmed: unchanged.
+        let mut words = map_of(13);
+        mask_unconfirmed_lces(&mut words, 0);
+        assert_eq!(words, map_of(13));
+    }
+
+    #[test]
+    fn sched_reread_error_in_resume_still_clears_the_switch_bits() {
+        // After a completed switch: the first SCHED_DISABLE read (bracket entry) works, the
+        // re-read in resume fails.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        let mut io = FailingRead::new(hw, PFIFO_SCHED_DISABLE, 1, false);
+        let out = switch_gv100_ce_pce2lce(
+            &mut io,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert_eq!(
+            out,
+            Gv100CeSwitch::Switched {
+                pulsed: 0b1110_0110
+            }
+        );
+        assert_eq!(io.hw.sched, 1 << 3, "no switch bit left disabled");
+        // After a preempt timeout: same guarantee.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        hw.stuck = 1 << 7;
+        let mut io = FailingRead::new(hw, PFIFO_SCHED_DISABLE, 1, false);
+        let out = switch_gv100_ce_pce2lce(
+            &mut io,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert_eq!(out, Gv100CeSwitch::PreemptTimeout { runlist: 7 });
+        assert_eq!(io.hw.sched, 1 << 3, "no switch bit left disabled");
+        assert_eq!(io.hw.map, map_of(0));
+    }
+
     #[test]
     fn switch_without_a_reset_bit_touches_nothing() {
         let mut hw = CeHw::sxm2(map_of(0));
         let mut engines = v100_engines();
         engines.reset_bits[6] = None;
-        let out = switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], &engines, |_| {});
+        let out =
+            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], None, &engines, |_| {});
         assert_eq!((out, hw.n), (Gv100CeSwitch::NoResetBit { lce: 6 }, 0));
     }
 
