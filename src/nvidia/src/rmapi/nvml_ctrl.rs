@@ -188,12 +188,51 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
     }
 }
 
-/// Per-board P0 / Boost clock ratings (kHz) parsed from the GPU's PROM VBIOS
+/// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
+/// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable and its
+/// 8-bit checksum (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes.
+fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+    let mut off = 0u32;
+    while off + 12 <= 0x1000 {
+        if prom_u8(rd32, off) == 0xff
+            && prom_u8(rd32, off + 1) == 0xb8
+            && prom_u8(rd32, off + 2) == b'B'
+            && prom_u8(rd32, off + 3) == b'I'
+            && prom_u8(rd32, off + 4) == b'T'
+            && prom_u8(rd32, off + 5) == 0x00
+        {
+            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
+            let tok_sz = u32::from(prom_u8(rd32, off + 9));
+            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
+            if hdr_sz >= 12
+                && tok_sz >= 6
+                && tok_cnt > 0
+                && tok_cnt <= 64
+                && off.saturating_add(hdr_sz) <= PROM_BYTES
+            {
+                let mut sum = 0u8;
+                let mut k = 0u32;
+                while k < hdr_sz {
+                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
+                    k += 1;
+                }
+                if sum == 0 {
+                    return Some((off, hdr_sz, tok_sz, tok_cnt));
+                }
+            }
+        }
+        off += 1;
+    }
+    None
+}
+
+/// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
 /// (`BIT 'C'` Clock Domains 3.0/3.5 + `BIT 'P'` P-state 5.0 / Virtual P-state 2.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosP0Clocks {
     pub base_gpc_khz: u32,
     pub boost_gpc_khz: u32,
+    pub cuda_max_gpc_khz: u32,
     pub p0_mclk_khz: u32,
 }
 
@@ -265,7 +304,7 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
     if raw_ptr == 0 {
         return None;
     }
-    let ptr = if image0_end != 0 && raw_ptr > image0_end {
+    let ptr = if image0_end != 0 && raw_ptr >= image0_end {
         raw_ptr.checked_add(expansion_delta)?
     } else {
         raw_ptr
@@ -282,7 +321,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     const TOKEN_CLOCK: u8 = 0x43;
     const TOKEN_PERF: u8 = 0x50;
 
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
 
     let mut clocks_table_raw = 0u32;
@@ -333,6 +372,11 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let mut p0_gpc_max = 0u32;
     let mut p0_mclk_mhz = 0u32;
     if let Some(pptr) = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta) {
+        if pptr + 1 <= PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x40 {
+            // Maxwell P-state 4.0 uses a different layout; keep arch defaults instead of
+            // partially overlaying VPSTATE without P-state 5.0 validation.
+            return None;
+        }
         if pptr + 10 <= PROM_BYTES && prom_u8(&mut rd32, pptr) == 0x50 {
             let phsz = u32::from(prom_u8(&mut rd32, pptr + 1));
             let bsz = u32::from(prom_u8(&mut rd32, pptr + 2));
@@ -378,6 +422,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     // 3. Overlay Virtual P-state Table 2.0 (`0x20`/`0x21`, `_nv013055rm`) for Base / Boost / CUDA_MAX.
     let mut vp_base_gpc = 0u32;
     let mut vp_boost_gpc = 0u32;
+    let mut vp_cuda_gpc = 0u32;
     let mut vp_mclk_mhz = 0u32;
     if let Some(vptr) = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta) {
         if vptr + 11 <= PROM_BYTES {
@@ -419,17 +464,26 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                     }
                     prom_u32(&mut rd32, co) & 0x3fff
                 };
-                vp_base_gpc = read_vp_clk(rated_idx, gpc_idx);
-                if vp_base_gpc == 0 {
-                    vp_base_gpc = read_vp_clk(boost_idx, gpc_idx);
-                }
-                vp_boost_gpc = read_vp_clk(cuda_idx, gpc_idx);
-                if vp_boost_gpc == 0 {
-                    vp_boost_gpc = read_vp_clk(turbo_idx, gpc_idx);
-                }
-                if vp_boost_gpc == 0 {
-                    vp_boost_gpc = read_vp_clk(boost_idx, gpc_idx);
-                }
+                let raw_rated = read_vp_clk(rated_idx, gpc_idx);
+                let raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
+                let raw_boost = read_vp_clk(boost_idx, gpc_idx);
+                let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
+
+                vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
+                vp_boost_gpc = if raw_boost != 0 {
+                    raw_boost
+                } else if raw_turbo != 0 {
+                    raw_turbo
+                } else {
+                    raw_cuda
+                };
+                vp_cuda_gpc = if raw_cuda != 0 {
+                    raw_cuda
+                } else if raw_turbo != 0 {
+                    raw_turbo
+                } else {
+                    raw_boost
+                };
                 vp_mclk_mhz = read_vp_clk(rated_idx, mclk_idx);
                 if vp_mclk_mhz == 0 {
                     vp_mclk_mhz = read_vp_clk(cuda_idx, mclk_idx);
@@ -453,6 +507,11 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     } else {
         p0_gpc_max
     };
+    let cuda_max_gpc_mhz = if vp_cuda_gpc != 0 {
+        vp_cuda_gpc
+    } else {
+        p0_gpc_max
+    };
     let mclk_mhz = if p0_mclk_mhz != 0 {
         p0_mclk_mhz
     } else {
@@ -462,10 +521,12 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
     let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
     let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
+    let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
     let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
 
     if !(100_000..=3_500_000).contains(&base_gpc_khz)
         || !(100_000..=3_500_000).contains(&boost_gpc_khz)
+        || !(100_000..=3_500_000).contains(&cuda_max_gpc_khz)
         || !(100_000..=10_000_000).contains(&p0_mclk_khz)
     {
         return None;
@@ -474,6 +535,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     Some(VbiosP0Clocks {
         base_gpc_khz,
         boost_gpc_khz,
+        cuda_max_gpc_khz,
         p0_mclk_khz,
     })
 }
@@ -2361,7 +2423,11 @@ mod tests {
             rom[0x108] = 12; // hdr_sz
             rom[0x109] = 6; // tok_sz
             rom[0x10a] = 2; // tok_cnt
-                            // Token 0: 'C' v2, size 12, dptr 0x200
+            let cksum = rom[0x100..0x10b]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[0x10b] = 0u8.wrapping_sub(cksum);
+            // Token 0: 'C' v2, size 12, dptr 0x200
             rom[0x10c] = 0x43;
             rom[0x10d] = 2;
             rom[0x10e..0x110].copy_from_slice(&12u16.to_le_bytes());
@@ -2447,33 +2513,46 @@ mod tests {
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_303_000,
                 boost_gpc_khz: 1_531_000,
+                cuda_max_gpc_khz: 1_531_000,
                 p0_mclk_khz: 3_615_000,
             })
         );
 
-        // 2. GTX 1080 Ti (GP102, clocksHAL=1, VPSTATE 2.0): Base 1480 MHz, CUDA_MAX 1607 MHz, P0 MCLK 5505 MHz.
+        // 2. GTX 1080 Ti (GP102, clocksHAL=1, VPSTATE 2.0): Base 1480 MHz, BOOST 1480 MHz, CUDA_MAX 1607 MHz, P0 MCLK 5505 MHz.
         let ti = build_rom(1, 2960, 3164, 5505, Some(2960), Some(3214));
         assert_eq!(
             read_rom(&ti),
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_480_000,
-                boost_gpc_khz: 1_607_000,
+                boost_gpc_khz: 1_480_000,
+                cuda_max_gpc_khz: 1_607_000,
                 p0_mclk_khz: 5_505_000,
             })
         );
 
-        // 3. Tesla V100 (GV100, clocksHAL=3 -> 1x GPCCLK, MCLK at clk[2]): Base 1290 MHz, Boost 1530 MHz, MCLK 877 MHz.
+        // 3. Tesla V100 (GV100, clocksHAL=3 -> 1x GPCCLK, MCLK at clk[2]): Base 1290 MHz, BOOST 1290 MHz, CUDA_MAX 1530 MHz, MCLK 877 MHz.
         let v100 = build_rom(3, 555, 1530, 877, Some(1290), Some(1530));
         assert_eq!(
             read_rom(&v100),
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_290_000,
-                boost_gpc_khz: 1_530_000,
+                boost_gpc_khz: 1_290_000,
+                cuda_max_gpc_khz: 1_530_000,
                 p0_mclk_khz: 877_000,
             })
         );
 
-        // 4. Empty / un-POSTed PROM safely returns None.
+        // 4. Corrupt BIT header checksum is rejected.
+        let mut bad_cksum = v100;
+        bad_cksum[0x10b] ^= 1;
+        assert_eq!(read_rom(&bad_cksum), None);
+
+        // 5. Maxwell P-state 4.0 (0x40) is rejected even when VPSTATE 2.0 is present.
+        let mut maxwell_p4 = ti;
+        maxwell_p4[0x1a00] = 0x40;
+        assert_eq!(read_rom(&maxwell_p4), None);
+
+        // 6. Empty / un-POSTed PROM safely returns None.
         assert_eq!(read_prom_vbios_p0_clocks(|_| 0xffff_ffff), None);
     }
 }

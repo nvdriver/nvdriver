@@ -2687,6 +2687,9 @@ pub struct GpuFacts {
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
+    /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
+    /// the `GpuFacts::new` architecture seed.
+    pub live_mclk_observed: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
     pub live_gpu_util_pct: u32,
@@ -2942,6 +2945,7 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
+            live_mclk_observed: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
@@ -8149,18 +8153,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, p0_mclk_khz) = match gpu.vbios_clocks {
-                    Some(c) => (c.base_gpc_khz, c.boost_gpc_khz, c.p0_mclk_khz),
-                    None => GpuFacts::arch_clock_defaults(gpu.boot0),
-                };
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) =
+                    match gpu.vbios_clocks {
+                        Some(c) => (
+                            c.base_gpc_khz,
+                            c.boost_gpc_khz,
+                            c.cuda_max_gpc_khz,
+                            c.p0_mclk_khz,
+                        ),
+                        None => {
+                            let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                            (base, boost, boost, mclk)
+                        }
+                    };
                 let gpc_khz = match idx {
-                    1 | 3 => boost_gpc_khz,
+                    1 => cuda_max_gpc_khz,
+                    3 => boost_gpc_khz,
                     _ => base_gpc_khz,
                 };
                 // Virtual P-state P0/CUDA_MAX reports the P0 maximum MCLK rather than an idle P8
                 // clock (e.g. 405 MHz on GP102 GDDR5X, #631), while still reflecting P0 overclocks
                 // above the VBIOS/arch baseline (e.g. GV100 HBM2 at 1107 MHz vs 877.5 MHz stock).
-                let mclk_khz = p0_mclk_khz.max(gpu.live_mclk_khz);
+                // Before a live hardware sample arrives, do not let the arch seed override a lower
+                // VBIOS P0 MCLK rating.
+                let mclk_khz = match gpu.vbios_clocks {
+                    Some(c) if !gpu.live_mclk_observed => c.p0_mclk_khz,
+                    _ => p0_mclk_khz.max(gpu.live_mclk_khz),
+                };
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
