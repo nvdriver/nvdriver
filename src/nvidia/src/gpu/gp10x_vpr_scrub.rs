@@ -172,8 +172,11 @@ impl<'a> Scrubber<'a> {
             return None;
         }
         let secure_base = secure_offset.checked_next_multiple_of(BLOCK as u32)?;
-        if plain_base.checked_add(plain_size)? > IMEM_BYTES
-            || secure_base.checked_add(secure_size)? > IMEM_BYTES
+        let plain_end = plain_base.checked_add(plain_size)?;
+        let secure_end = secure_base.checked_add(secure_size)?;
+        if plain_end > IMEM_BYTES
+            || secure_end > IMEM_BYTES
+            || (plain_base < secure_end && secure_base < plain_end)
         {
             return None;
         }
@@ -705,6 +708,25 @@ mod tests {
         image[0x15c..0x160].copy_from_slice(&0xff00u32.to_le_bytes());
         image[0x160..0x164].copy_from_slice(&0x200u32.to_le_bytes());
         assert_eq!(Scrubber::parse(&image), None);
+    }
+
+    #[test]
+    fn overlapping_plain_and_secure_imem_blocks_are_rejected() {
+        for (plain_base, secure_offset) in [(0x100u32, 0x100u32), (0x200, 0x104)] {
+            let mut image = blob(0x200);
+            image[0x148..0x14c].copy_from_slice(&plain_base.to_le_bytes());
+            image[0x15c..0x160].copy_from_slice(&secure_offset.to_le_bytes());
+            let mut device = Device::new();
+            assert_eq!(scrub(&mut device, &image), Err(Error::Image));
+            assert!(device.writes.is_empty());
+        }
+        // Adjacent ranges are valid in either order, including a rounded secure start.
+        for (plain_base, secure_offset) in [(0u32, 0x100u32), (0x300, 0x100), (0x100, 0x104)] {
+            let mut image = blob(0x200);
+            image[0x148..0x14c].copy_from_slice(&plain_base.to_le_bytes());
+            image[0x15c..0x160].copy_from_slice(&secure_offset.to_le_bytes());
+            assert!(Scrubber::parse(&image).is_some());
+        }
     }
 
     #[test]
