@@ -72,12 +72,15 @@ pub mod regs {
     pub const NV_PDISP_IHUB_COMMON_CAPD: u32 = 0x0062_500c;
     pub const NV_PDISP_IHUB_COMMON_CAPE: u32 = 0x0062_5010;
 
-    /// User-area base addresses (`_nv040096rm`, `_nv040098rm`, `_nv040100rm`, `_nv040102rm`, `_nv040103rm`).
+    /// User-area base addresses (`_nv040102rm`, `_nv040104rm`, `_nv040106rm`, `_nv040108rm`, `_nv040109rm`).
     pub const NV_UDISP_EVO_BASE: u32 = 0x0064_0000;
     pub const NV_UDISP_NVDISP_CORE_BASE: u32 = 0x0068_0000;
     pub const NV_UDISP_NVDISP_CORE_SIZE: u32 = 0x0001_0000;
     pub const NV_UDISP_NVDISP_NONCORE_BASE: u32 = 0x0068_f000;
-    pub const NV_UDISP_NVDISP_SFUSER_BASE: u32 = 0x0069_0000;
+    /// EVO (`v02_*` Maxwell/Pascal) `DispSfUser` BAR0 base (`_nv040108rm`, `0x690000`).
+    pub const NV_UDISP_EVO_SFUSER_BASE: u32 = 0x0069_0000;
+    /// NvDisplay (`v03_00+` Volta–Blackwell, incl. Ada `0xc771`) `DispSfUser` BAR0 base (`_nv040109rm`, `0x6f0000`).
+    pub const NV_UDISP_NVDISP_SFUSER_BASE: u32 = 0x006f_0000;
     pub const NV_UDISP_BLACKWELL_SFUSER_BASE: u32 = 0x006f_0000;
     pub const NV_UDISP_CHANNEL_STRIDE: u32 = 0x0000_1000;
 }
@@ -117,8 +120,14 @@ impl DispChannelClass {
     }
 
     /// True if this channel class uses a DMA pushbuffer (`is_dma != 0` in `_nv025217rm`).
+    /// Matches `nvRMAllocateWindowChannels+0xc6..0x114` which allocates both `Window`
+    /// and `WindowImm` via `RmAllocEvoChannel` 40-byte DMA; only `CursorImm` (and legacy
+    /// EVO `OverlayImm`) are PIO.
     pub const fn is_dma(self) -> bool {
-        matches!(self, Self::Core | Self::Base | Self::Overlay | Self::Window)
+        matches!(
+            self,
+            Self::Core | Self::Base | Self::Overlay | Self::Window | Self::WindowImm
+        )
     }
 }
 
@@ -227,18 +236,22 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 }
 
 /// Returns the `DispSfUser` BAR0 register base and size for `family`, matching
-/// `_nv040096rm` (EVO), `_nv040102rm` (Volta–Ada), and `_nv040103rm` (Blackwell).
+/// `_nv005909rm` in 580.196.07 `nv-kernel.o_binary`: EVO (`Maxwell`/`Pascal`, `_nv040108rm`)
+/// at `0x690000`, and NvDisplay `v03_00+` (`Volta`–`Blackwell`, incl. Ada `0xc771`, `_nv040109rm`)
+/// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => regs::NV_UDISP_EVO_BASE,
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            regs::NV_UDISP_EVO_SFUSER_BASE
+        }
         ArchFamily::Volta
         | ArchFamily::Turing
         | ArchFamily::Ampere
         | ArchFamily::Ada
-        | ArchFamily::Hopper => regs::NV_UDISP_NVDISP_SFUSER_BASE,
-        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
-            regs::NV_UDISP_BLACKWELL_SFUSER_BASE
-        }
+        | ArchFamily::Hopper
+        | ArchFamily::Blackwell1
+        | ArchFamily::Blackwell2
+        | ArchFamily::Rubin => regs::NV_UDISP_NVDISP_SFUSER_BASE,
     };
     DispUserArea {
         offset,
@@ -672,6 +685,30 @@ impl DispIrqRegistry {
         self.slots[slot].active = false;
         self.slots[slot].callback_fn = 0;
         true
+    }
+
+    pub const fn slot_info(&self, slot: usize) -> Option<DispIrqCallback> {
+        if slot < MAX_DISP_IRQ_CALLBACKS && self.slots[slot].active {
+            Some(self.slots[slot])
+        } else {
+            None
+        }
+    }
+
+    pub fn has_active(&self, kind: DispIrqEventKind, gpu_id: u32, head_or_dpy_mask: u32) -> bool {
+        let mut i = 0;
+        while i < MAX_DISP_IRQ_CALLBACKS {
+            let s = self.slots[i];
+            if s.active
+                && s.kind == kind as u32
+                && s.gpu_id == gpu_id
+                && s.head_or_dpy_mask == head_or_dpy_mask
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     pub fn record_hotplug(&mut self, hotplug_mask: u32, unplug_mask: u32) {
@@ -2221,12 +2258,14 @@ mod tests {
                 DispChannelClass::from_rm_class(c),
                 Ok(DispChannelClass::WindowImm)
             );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
         }
         for c in [0xc37e, 0xc57e, 0xc67e, 0xc97e, 0xca7e, 0xcb7e, 0xcc7e] {
             assert_eq!(
                 DispChannelClass::from_rm_class(c),
                 Ok(DispChannelClass::Window)
             );
+            assert!(DispChannelClass::from_rm_class(c).unwrap().is_dma());
         }
         assert_eq!(
             DispChannelClass::from_rm_class(0xc77f),
@@ -2337,8 +2376,9 @@ mod tests {
                 size: 0x1000
             }
         );
-        assert_eq!(disp_sf_user_area(ArchFamily::Pascal).offset, 0x640000);
-        assert_eq!(disp_sf_user_area(ArchFamily::Volta).offset, 0x690000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Pascal).offset, 0x690000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Volta).offset, 0x6f0000);
+        assert_eq!(disp_sf_user_area(ArchFamily::Ada).offset, 0x6f0000);
         assert_eq!(disp_sf_user_area(ArchFamily::Blackwell1).offset, 0x6f0000);
     }
 
@@ -2550,7 +2590,7 @@ mod tests {
             .unwrap();
         assert_eq!(common.rm_class, 0x0073);
         let sf = disp.alloc_object(0x1002, 0xc371, 0, 0).unwrap();
-        assert_eq!(sf.user_area_offset, 0x69_0000);
+        assert_eq!(sf.user_area_offset, 0x6f_0000);
         let core_ch = disp.alloc_object(0x2001, 0xc37d, 0, 0).unwrap();
         assert_eq!(core_ch.channel_num, 0);
         assert_eq!(core_ch.user_area_offset, 0x68_0000);

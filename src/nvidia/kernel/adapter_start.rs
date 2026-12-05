@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
@@ -257,6 +258,7 @@ impl mc_load::Io for McRegisters<'_> {
 /// Note codes logged by the first-open hardware bring-up stages.
 const NOTE_MC_RESET: u32 = 0x4d43_0003;
 const NOTE_MC_RESET_ENABLE: u32 = 0x4d43_0004;
+const NOTE_CE_PREBOND: u32 = 0x5343_0002;
 const NOTE_RESET_DIAGNOSTIC: u32 = 0x4d43_00d0;
 const NOTE_MC_LOAD: u32 = 0x4d43_0001;
 /// The PMC enable word or the bus interrupt mask could not be written back
@@ -1220,6 +1222,13 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
+        if self.level >= 3
+            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
+            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
+        {
+            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
+            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        }
         if self.level >= 3 {
             let mut state = mc_reset::State {
                 gpu_96c: 0,
@@ -1867,31 +1876,29 @@ fn run_legacy_acr_hs_falcon(
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
-/// returning the last read value (if any).
+/// returning the last read value (if any). A poll that reads a lost BAR0 or never
+/// matches reports `-5` (`-EIO`) / `-110` (`-ETIMEDOUT`) instead of continuing
+/// silently with a stale readback.
 #[inline(never)]
 fn exec_legacy_mmio_ops(
     guard: &mut LockedGpuRegisters,
     ops: &[nv_rs_core::gpu::legacy_hal::MmioOp],
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::legacy_hal::MmioOp;
-    let mut last_read = 0u32;
-    for &op in ops {
-        match op {
-            MmioOp::Write32 { reg, val } => guard.write(reg, val)?,
-            MmioOp::Read32 { reg } => last_read = guard.read(reg)?,
-            MmioOp::Poll32 { reg, mask, expect } => {
-                for _ in 0..10_000 {
-                    let v = guard.read(reg)?;
-                    last_read = v;
-                    if (v & mask) == expect {
-                        break;
-                    }
-                    unsafe { nv_rs_os_busy_us(1) };
-                }
-            }
-        }
-    }
-    Ok(last_read)
+    nv_rs_core::gpu::legacy_hal::pre_gsp_boot::exec_mmio_ops(
+        |op| match op {
+            MmioOp::Write32 { reg, val } => guard.write(reg, val).map(|()| 0),
+            MmioOp::Read32 { reg } => guard.read(reg),
+            MmioOp::Poll32 { .. } => Err(-22),
+        },
+        ops,
+        || unsafe { nv_rs_os_busy_us(1) },
+    )
+    .map_err(|error| match error {
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::Register(errno) => errno,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::BusLost => -5,
+        nv_rs_core::gpu::legacy_hal::pre_gsp_boot::ExecError::Timeout => -110,
+    })
 }
 
 /// Live pre-GSP bring-up for Maxwell (`GM107`–`GM206`) and Pascal (`GP100`–`GP108`),
@@ -2264,7 +2271,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     if level == 0 {
         return Err(-95);
     }
-
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
@@ -2289,8 +2295,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
     };
-    let probed_vram_bytes =
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok());
+    #[cfg(nv_rs_edu_guest)]
+    let posted_vram = None;
+    #[cfg(not(nv_rs_edu_guest))]
+    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    } else {
+        None
+    };
+    let probed_vram_bytes = posted_vram.or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    });
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));

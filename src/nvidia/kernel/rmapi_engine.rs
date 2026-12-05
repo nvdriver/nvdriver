@@ -1284,7 +1284,7 @@ impl LiveEngine {
     /// covering `va`, returning `None` if any intermediate table is absent.
     #[inline(never)]
     fn walk_v2_pte4k(&mut self, pde3: u64, va: u64) -> Option<u64> {
-        let mut read_next = |entry_addr: u64| -> Option<u64> {
+        let read_next = |entry_addr: u64| -> Option<u64> {
             let existing = u64::from(self.pramin_read32(entry_addr))
                 | (u64::from(self.pramin_read32(entry_addr + 4)) << 32);
             if (existing & 0x3) == 2 {
@@ -6066,6 +6066,12 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        match crate::gsp_route::zero_video(gpu, offset, bytes) {
+            Some(true) => return status::OK,
+            Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+            None => {}
+        }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
             None => status::OK,

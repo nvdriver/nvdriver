@@ -4,6 +4,7 @@
 #include "pci_mock.h"
 #else
 #include <linux/pci.h>
+#include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
 #include <generated/utsrelease.h>
@@ -47,6 +48,8 @@ struct nv_rs_pci {
     resource_size_t bar2_length;
     void __iomem *bar1;
     resource_size_t bar1_length;
+    void __iomem *bar1_wc;
+    resource_size_t bar1_wc_length;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -55,6 +58,9 @@ struct nv_rs_pci {
     raw_spinlock_t pmu_dmem_irq;
     struct kref refs;
     bool removed;
+    struct nv_rs_pci *next_retained;
+    bool devinit_dma_retained;
+    bool devinit_dma_drained;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -62,17 +68,42 @@ struct nv_rs_pci {
     atomic_t pm_resuming;
 #endif
 };
+static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
+
+/* A failed Devinit owns at most one entry per PCI function. Keeping the
+ * registry on the old lease requires no allocation on the failure path. */
+static DEFINE_MUTEX(retained_lock);
+static struct nv_rs_pci *retained_pci;
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    pci_clear_master(p->pdev);
+    bool retained = p->devinit_dma_retained;
+    /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
+    if (!retained)
+        pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
+    if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     pci_release_region(p->pdev, 0);
     pci_disable_device(p->pdev);
+    if (retained) {
+        struct nv_rs_pci **link;
+        mutex_lock(&retained_lock);
+        for (link = &retained_pci; *link; link = &(*link)->next_retained) {
+            if (*link == p) {
+                *link = p->next_retained;
+                break;
+            }
+        }
+        mutex_unlock(&retained_lock);
+        dev_info(&p->pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
+    }
     pci_dev_put(p->pdev);
     kfree(p);
+    if (retained)
+        module_put(THIS_MODULE);
 }
 bool nv_rs_pci_get(struct nv_rs_pci *p)
 {
@@ -163,7 +194,49 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     if (!p) return;
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
+    /* Record quiescence while this binding still owns the function. */
+    if (p->devinit_dma_retained && !p->devinit_dma_drained &&
+        !pci_dev_is_disconnected(p->pdev)) {
+        int error = nv_rs_pci_quiesce_dma_locked(p);
+        WRITE_ONCE(p->devinit_dma_drained, !error);
+        if (error)
+            dev_warn(&p->pdev->dev, "Devinit DMA drain failed (%d); see GP104 recovery in docs/INSTALL.md\n", error);
+    }
     mutex_unlock(&p->access);
+}
+/* Probe holds the device lock and the PCI core has resumed the function.
+ * Give an earlier binding its drain opportunity before taking BAR0 or
+ * changing the device's resources. Its worker still owns DMA teardown. */
+static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *old;
+    int error = 0;
+
+    mutex_lock(&retained_lock);
+    for (old = retained_pci; old; old = old->next_retained) {
+        if (old->pdev == pdev) {
+            if (!nv_rs_pci_get(old)) {
+                mutex_unlock(&retained_lock);
+                return -EAGAIN;
+            }
+            break;
+        }
+    }
+    mutex_unlock(&retained_lock);
+    if (!old)
+        return 0;
+
+    mutex_lock(&old->access);
+    if (!old->removed)
+        error = -EBUSY;
+    else if (!old->devinit_dma_drained && !pci_dev_is_disconnected(pdev)) {
+        error = nv_rs_pci_quiesce_dma_locked(old);
+        if (!error)
+            WRITE_ONCE(old->devinit_dma_drained, true);
+    }
+    mutex_unlock(&old->access);
+    nv_rs_pci_put(old);
+    return error ? error : -EAGAIN;
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
@@ -182,6 +255,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
         (((pdev->class >> 8) & 0xff) != 0 && ((pdev->class >> 8) & 0xff) != 2))
         return -ENODEV;
 #endif
+    error = nv_rs_pci_recover_retained(pdev);
+    if (error) return error;
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
         return -ENXIO;
@@ -377,36 +452,72 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
-int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;
+
+    if (!pci_is_pcie(p->pdev))
+        return -ENODEV;
+    pci_clear_master(p->pdev);
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER))
+        return -EIO;
+    if (!pci_wait_for_pending_transaction(p->pdev))
+        return -ETIMEDOUT;
+    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
+        return -EIO;
+    return 0;
+}
+
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
     int error;
 
     if (!p)
         return -EINVAL;
     mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p) || !pci_is_pcie(p->pdev)) {
-        error = -ENODEV;
-        goto unlock;
-    }
-    pci_clear_master(p->pdev);
-    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
-        command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
-        error = -EIO;
-        goto unlock;
-    }
-    if (!pci_wait_for_pending_transaction(p->pdev)) {
-        error = -ETIMEDOUT;
-        goto unlock;
-    }
-    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
-        status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) {
-        error = -EIO;
-        goto unlock;
-    }
-    error = 0;
-unlock:
+    error = nv_rs_pci_is_removed(p) ? -ENODEV : nv_rs_pci_quiesce_dma_locked(p);
     mutex_unlock(&p->access);
+    return error;
+}
+
+void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
+{
+    /* Called under the same GPU operation lock that serializes removal. */
+    if (p->devinit_dma_retained)
+        return;
+    /* The first-open GPU lease already pins this module. Transfer an extra
+     * pin to cleanup so rmmod reports busy before module_exit can wait. */
+    __module_get(THIS_MODULE);
+    p->devinit_dma_retained = true;
+    mutex_lock(&retained_lock);
+    p->next_retained = retained_pci;
+    retained_pci = p;
+    mutex_unlock(&retained_lock);
+    dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+}
+int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
+{
+    int error = -EBUSY;
+
+    if (!READ_ONCE(p->removed))
+        return -EBUSY;
+    if (READ_ONCE(p->devinit_dma_drained) || pci_dev_is_disconnected(p->pdev))
+        return 0;
+
+    /* remove() can run under the device lock. Never wait for it here.
+     * Retry only on the unbound function, excluding probe and removal. */
+    if (device_trylock(&p->pdev->dev)) {
+        if (!p->pdev->driver) {
+            mutex_lock(&p->access);
+            error = nv_rs_pci_quiesce_dma_locked(p);
+            if (!error)
+                WRITE_ONCE(p->devinit_dma_drained, true);
+            mutex_unlock(&p->access);
+        }
+        device_unlock(&p->pdev->dev);
+    }
     return error;
 }
 
@@ -595,6 +706,170 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar1_access(p, offset, &value, true);
 }
+/* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The read makes sure the writes have arrived. */
+int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+    return -ENODEV;
+#else
+    void __iomem *va;
+
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+        !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+        offset > pci_resource_len(p->pdev, 1) - bytes)
+        return -ENXIO;
+    va = ioremap_wc(pci_resource_start(p->pdev, 1) + offset, bytes);
+    if (!va) return -ENOMEM;
+    memset_io(va, 0, bytes);
+    nv_rs_pci_context_wc_flush();
+    (void)readl((char __iomem *)va + bytes - 4);
+    iounmap(va);
+    cond_resched();
+    return 0;
+#endif
+}
+int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+    return -ENODEV;
+#else
+    int error = 0;
+
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->bar1_wc) error = -EBUSY;
+    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+             offset > pci_resource_len(p->pdev, 1) - bytes)
+        error = -ENXIO;
+    else {
+        p->bar1_wc = ioremap_wc(pci_resource_start(p->pdev, 1) + offset, bytes);
+        if (!p->bar1_wc) error = -ENOMEM;
+        else p->bar1_wc_length = bytes;
+    }
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *p)
+{
+    if (!p) return;
+#if !defined(NV_RS_PCI_TEST_EDU) && !defined(NV_RS_PCI_HOST_FIXTURE)
+    mutex_lock(&p->access);
+    if (p->bar1_wc) iounmap(p->bar1_wc);
+    p->bar1_wc = NULL;
+    p->bar1_wc_length = 0;
+    mutex_unlock(&p->access);
+#endif
+}
+int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
+{
+    if (!p || !value || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
+    {
+        char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+        u32 lo = readl(src);
+        u32 hi = readl(src + 4);
+        *value = (u64)lo | ((u64)hi << 32);
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *p, u64 rel_off, u64 value)
+{
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (p->bar1_wc_length < 8 || rel_off > p->bar1_wc_length - 8) return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        writel_relaxed((u32)value, dst);
+        writel_relaxed((u32)(value >> 32), dst + 4);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *p, u64 rel_off, const u32 *words, u32 count)
+{
+    u32 i;
+    if (!p || !words || (rel_off & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            writel_relaxed(words[i], dst + 4 * i);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *p, u64 rel_off, u32 value, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 4 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            writel_relaxed(value, dst + 4 * i);
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
+{
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)
+    /* Single atomic 64-bit MMIO store so live MMU PTEs never tear across DWORDS. */
+    writeq_relaxed(pte, dst);
+#else
+    writel_relaxed((u32)pte, dst);
+    writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
+#endif
+}
+int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *p, u64 rel_off, u64 phys_start,
+                                      u64 step_bytes, u64 flags, u32 count)
+{
+    u32 i;
+    if (!p || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++) {
+            u64 pa = phys_start + (u64)i * step_bytes;
+            u64 pte = (pa >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
+int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const u64 *dmas,
+                                        u64 flags, u32 count)
+{
+    u32 i;
+    if (!p || !dmas || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    {
+        char __iomem *dst = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        nv_rs_pci_context_wc_flush();
+    }
+    return 0;
+}
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
     return nv_rs_pci_access(p, offset, value, false);
@@ -617,6 +892,51 @@ int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
         char __iomem *dst = (char __iomem *)p->bar0 + offset;
         for (i = 0; i < count; i++)
             writel(value, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write_vram_ptes(struct nv_rs_pci *p, u64 offset, u64 phys_start,
+                                   u64 step_bytes, u64 flags, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            u64 pa = phys_start + (u64)i * step_bytes;
+            u64 pte = (pa >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        wmb();
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_bar0_write_sysmem_ptes(struct nv_rs_pci *p, u64 offset, const u64 *dmas,
+                                     u64 flags, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || !dmas || (offset & 7)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 8 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++) {
+            u64 pte = (dmas[i] >> 4) | flags;
+            nv_rs_pci_write_pte64(pte, dst + 8 * i);
+        }
+        wmb();
     }
     mutex_unlock(&p->access);
     return error;

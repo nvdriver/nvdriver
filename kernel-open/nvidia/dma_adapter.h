@@ -2,6 +2,7 @@
 #ifndef NV_RS_DMA_ADAPTER_H
 #define NV_RS_DMA_ADAPTER_H
 #include <linux/types.h>
+struct device;
 struct nv_rs_pci;
 struct nv_rs_dma_context;
 struct nv_rs_dma_backing {
@@ -18,6 +19,12 @@ struct nv_rs_dma_mapping { u64 token, address, bytes; };
  * keep code loaded until the context is closed. */
 int nv_rs_dma_context_create(struct nv_rs_pci *, unsigned int dma_bits,
                             struct nv_rs_dma_context **);
+/* Platform GPUs without a PCI lease (Tegra194 GV11B). The caller has already
+ * negotiated dev's DMA masks; the context holds a get_device() reference that
+ * close drops with put_device(). There is no removal state: allocation and
+ * mapping never report -ENODEV, so the owner must close before unbinding. */
+int nv_rs_dma_context_create_dev(struct device *dev, unsigned int dma_bits,
+                                 struct nv_rs_dma_context **);
 int nv_rs_dma_context_close(struct nv_rs_dma_context *);
 /* Last resort when close returns -EBUSY: frees every allocation still held,
  * mapped or not, then closes. Only for an owner that has established that the
@@ -55,6 +62,11 @@ int nv_rs_dma_read_word(struct nv_rs_dma_context *, const struct nv_rs_dma_backi
                         const struct nv_rs_dma_mapping *, u64 offset, u32 *value);
 int nv_rs_dma_write_word(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,
                          const struct nv_rs_dma_mapping *, u64 offset, u32 value);
+/* Returns the direct kernel virtual address and byte size of a mapped coherent
+ * backing for lockless ring-buffer polling (e.g. GSP CMDQ/MSGQ). Caller must
+ * clear its cached pointer before unmapping or releasing the backing. */
+int nv_rs_dma_cpu_ptr(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,
+                      const struct nv_rs_dma_mapping *, void **cpu_out, u64 *bytes_out);
 /* Full system-memory publication fence; not a GPU cache/TLB invalidation. */
 int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *);
 #endif
