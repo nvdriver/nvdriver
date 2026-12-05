@@ -29,12 +29,15 @@ pub struct ReleaseResult {
 /// Slice-backed allocation lifecycle & budget state machine.
 ///
 /// Storage is owned by the caller (e.g. a growable `KernelVec<Option<AllocRecord>>`
-/// in kernel mode or a fixed array in host unit tests).
+/// in kernel mode or a fixed array in host unit tests). Storage starts empty;
+/// only ledger operations may insert records. Production serializes both
+/// ledger and storage using the allocation lock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocLedger {
     next_token: u64,
     total_pages: u64,
     user_pinned_pages: u64,
+    tokens_wrapped: bool,
 }
 
 impl AllocLedger {
@@ -43,6 +46,7 @@ impl AllocLedger {
             next_token: 0,
             total_pages: 0,
             user_pinned_pages: 0,
+            tokens_wrapped: false,
         }
     }
 
@@ -100,21 +104,24 @@ impl AllocLedger {
             return None;
         }
         let free_idx = slots.iter().position(|s| s.is_none())?;
-        // Advance next_token past 0 and past any still-live token in case of u64 wrap.
-        let mut token = self.next_token;
-        let mut unique = false;
-        for _ in 0..=slots.len() {
-            token = token.wrapping_add(1);
-            if token == 0 {
-                token = 1;
+        // The caller-owned storage starts empty and receives tokens only here.
+        // Before wraparound, the next monotonically issued token is unique.
+        // Once wrapped, continue checking all records, including retained frees.
+        let mut token = self.next_token.wrapping_add(1);
+        if token == 0 || self.tokens_wrapped {
+            token = self.next_token;
+            let mut unique = false;
+            for _ in 0..=slots.len() {
+                token = token.wrapping_add(1).max(1);
+                if !slots.iter().flatten().any(|r| r.token == token) {
+                    unique = true;
+                    break;
+                }
             }
-            if !slots.iter().flatten().any(|r| r.token == token) {
-                unique = true;
-                break;
+            if !unique {
+                return None;
             }
-        }
-        if !unique {
-            return None;
+            self.tokens_wrapped = true;
         }
         self.next_token = token;
         slots[free_idx] = Some(AllocRecord {
@@ -451,6 +458,62 @@ mod tests {
             slots.iter().flatten().next().map(|rec| rec.users),
             Some(u32::MAX)
         );
+    }
+
+    #[test]
+    fn insertion_reuses_lowest_hole_without_reusing_retained_tokens() {
+        extern crate std;
+        let mut ledger = AllocLedger::new();
+        let mut slots = std::vec![None; 4];
+        let a = ledger.insert(&mut slots, 0x1000, 1, false).unwrap();
+        let b = ledger.insert(&mut slots, 0x2000, 2, true).unwrap();
+        let c = ledger.insert(&mut slots, 0x3000, 3, false).unwrap();
+        assert_eq!(ledger.retain_live(&mut slots, a), 0x1000);
+        assert!(!ledger.mark_freed_and_put(&mut slots, a).destroy);
+        assert!(ledger.mark_freed_and_put(&mut slots, b).destroy);
+        let d = ledger.insert(&mut slots, 0x4000, 4, true).unwrap();
+        assert_eq!(slots[1].unwrap().token, d);
+        assert!(ledger.put_ptr(&mut slots, 0x1000));
+        let e = ledger.insert(&mut slots, 0x5000, 5, false).unwrap();
+        assert_eq!(slots[0].unwrap().token, e);
+        let f = ledger.insert(&mut slots, 0x6000, 6, false).unwrap();
+        assert_eq!(slots[3].unwrap().token, f);
+        assert_eq!(ledger.insert(&mut slots, 0x7000, 7, true), None);
+        slots.push(None);
+        let g = ledger.insert(&mut slots, 0x7000, 7, true).unwrap();
+        assert_eq!(g, f + 1);
+        assert_eq!(slots[4].unwrap().token, g);
+        assert_eq!(ledger.find_live(&slots, c), 0x3000);
+        for ptr in [0x5000, 0x4000, 0x3000, 0x6000, 0x7000] {
+            assert_eq!(ledger.pop_any(&mut slots), ptr);
+        }
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+        slots.clear();
+        slots.push(None);
+        assert_eq!(ledger.insert(&mut slots, 0x8000, 8, false), Some(g + 1));
+    }
+
+    #[test]
+    fn token_wrap_continues_checking_existing_tokens_on_later_insertions() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 8];
+        for i in 1..=4 {
+            assert_eq!(
+                ledger.insert(&mut slots, i * 0x1000, 1, false),
+                Some(i as u64)
+            );
+        }
+        // Token 1 becomes a hole; token 2 is freed but still retained.
+        assert!(ledger.mark_freed_and_put(&mut slots, 1).destroy);
+        assert_ne!(ledger.retain_live(&mut slots, 2), 0);
+        assert!(!ledger.mark_freed_and_put(&mut slots, 2).destroy);
+        ledger.next_token = u64::MAX;
+        assert_eq!(ledger.insert(&mut slots, 0x5000, 1, false), Some(1));
+        // The next insert must skip 2, 3 and 4, not just the first wrap.
+        assert_eq!(ledger.insert(&mut slots, 0x6000, 1, false), Some(5));
+        assert_eq!(ledger.find_live(&slots, 2), 0);
+        assert!(ledger.put_ptr(&mut slots, 0x2000));
     }
 
     #[test]
