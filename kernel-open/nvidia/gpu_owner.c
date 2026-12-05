@@ -45,6 +45,7 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    int runtime_exit_error;
     bool aer_recovering;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
@@ -367,11 +368,11 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed override (0=auto max on Pascal / untouched elsewhere, 1=Gen1 2.5GT/s pin (including Volta), 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
-MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=1' (0=leave this device untouched, 1=Gen1 pin including Volta; absent entry uses global policy, #168)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;
@@ -386,57 +387,70 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
+/* Zero means no upstream bridge; ~0U means its cap could not be established. */
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0;
+    u32 lnkcap = 0, gen;
     if (!device)
-        return 0;
+        return ~0U;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    if (!bridge)
         return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
-    return lnkcap & PCI_EXP_LNKCAP_SLS;
+    if (!pci_is_pcie(bridge) ||
+        pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+        return ~0U;
+    gen = lnkcap & PCI_EXP_LNKCAP_SLS;
+    return gen >= 1 && gen <= 6 ? gen : ~0U;
 }
 u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u16 lnkctl2 = 0;
+    u32 gen;
     if (!device)
-        return 0;
+        return ~0U;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    if (!bridge)
         return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    if (!pci_is_pcie(bridge) ||
+        pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
+        return ~0U;
+    gen = lnkctl2 & PCI_EXP_LNKCTL2_TLS;
+    return gen >= 1 && gen <= 6 ? gen : ~0U;
 }
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
     struct pci_dev *pdev, *bridge;
     u32 lnkcap = 0, max_gen;
-    u16 lnkctl2 = 0;
-    if (!device || target_gen < 1 || target_gen > 5)
+    u16 lnkctl2 = 0, readback = 0;
+    int ret;
+    if (!device || target_gen < 1 || target_gen > 6)
         return -EINVAL;
     pdev = to_pci_dev(device);
     bridge = pci_upstream_bridge(pdev);
     if (!bridge || !pci_is_pcie(bridge))
-        return 0;
+        return -ENODEV;
     if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
+        return -EIO;
     max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    if (max_gen == 0 || target_gen > max_gen)
+    if (max_gen == 0 || max_gen > 6 || target_gen > max_gen)
         return -EINVAL;
     if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
+        return -EIO;
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
-    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    ret = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
+    if (ret)
+        return ret;
+    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &readback) != 0 ||
+        (readback & PCI_EXP_LNKCTL2_TLS) != target_gen)
+        return -EIO;
+    return 0;
 }
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
@@ -633,6 +647,7 @@ static int runtime_kthread_fn(void *data)
         }
     }
     mutex_unlock(&runtime_owner_lock);
+    WRITE_ONCE(owner->runtime_exit_error, err);
     complete(&owner->runtime_stopped);
     return 0;
 }
@@ -834,6 +849,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    owner->runtime_exit_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -956,6 +972,12 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
             }
         }
         if (retired) {
+            int exit_err = READ_ONCE(owner->runtime_exit_error);
+
+            if (exit_err)
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: runtime worker stopped with teardown error %d; link recovery may remain pending\n",
+                         exit_err);
             if (task) {
                 kthread_stop(task);
                 put_task_struct(task);
@@ -1245,6 +1267,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+    nv_rs_retire_link_recovery(owner->key.generation);
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)
