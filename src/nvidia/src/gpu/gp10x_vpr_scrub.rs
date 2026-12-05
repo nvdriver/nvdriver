@@ -18,6 +18,8 @@ pub const TOP_NVDEC: u32 = 0x10;
 const TOP: u32 = 0x2_2700;
 const PMC_ENABLE: u32 = 0x200;
 const BLOCK: usize = 0x100;
+// The IMEM port has a 16-bit byte address (see falcon_imem::load's 0xfffc mask).
+const IMEM_BYTES: u32 = 0x1_0000;
 
 pub trait Io: RegisterIo {
     fn delay_us(&mut self, microseconds: u32);
@@ -53,6 +55,30 @@ pub struct Engine {
     pub base: u32,
     /// Its bit in NV_PMC_ENABLE.
     pub reset: u32,
+}
+
+/// Retained by the adapter until a failed scrub's NVDEC reset is confirmed.
+#[derive(Clone, Copy, Default)]
+pub struct Recovery {
+    engine: Option<Engine>,
+}
+
+impl Recovery {
+    pub const fn from_pending(engine: Option<Engine>) -> Self {
+        Self { engine }
+    }
+
+    pub const fn pending_engine(&self) -> Option<Engine> {
+        self.engine
+    }
+
+    pub fn recover<I: Io>(&mut self, io: &mut I) -> Result<(), Error> {
+        if let Some(engine) = self.engine {
+            disable(io, engine)?;
+            self.engine = None;
+        }
+        Ok(())
+    }
 }
 
 /// Address and reset bit of an engine type, as top/gk104.c:45-68 decodes the table.
@@ -145,6 +171,12 @@ impl<'a> Scrubber<'a> {
         {
             return None;
         }
+        let secure_base = secure_offset.checked_next_multiple_of(BLOCK as u32)?;
+        if plain_base.checked_add(plain_size)? > IMEM_BYTES
+            || secure_base.checked_add(secure_size)? > IMEM_BYTES
+        {
+            return None;
+        }
         if data_size == 0 || data_size & 3 != 0 || data_base & 3 != 0 {
             return None;
         }
@@ -160,7 +192,7 @@ impl<'a> Scrubber<'a> {
             patch: patch as usize,
             plain_base,
             plain_bytes: plain_size as usize,
-            secure_base: secure_offset.checked_next_multiple_of(BLOCK as u32)?,
+            secure_base,
             secure: (secure_offset as usize, secure_size as usize),
             data: (data_base as usize, data_size as usize),
         })
@@ -202,7 +234,11 @@ fn enable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
 fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
     mask(io, engine.base + 0x048, 3, 0)?;
     io.write32(engine.base + 0x014, u32::MAX)?;
-    Ok(mask(io, PMC_ENABLE, engine.reset, 0)?)
+    mask(io, PMC_ENABLE, engine.reset, 0)?;
+    if io.read32(PMC_ENABLE)? & engine.reset != 0 {
+        return Err(Error::Timeout);
+    }
+    Ok(())
 }
 
 /// gm200_flcn_pio_imem_wr_init and _wr (falcon/gm200.c:97-112) under nvkm_falcon_pio_wr.
@@ -268,20 +304,7 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     io.write32(engine.base + 0x040, 0xcafe_beef)?;
     io.write32(engine.base + 0x104, scrubber.plain_base)?;
     io.write32(engine.base + 0x100, 2)?;
-    // Once started, a falcon that does not halt (or whose halt poll fails) is stopped before
-    // returning, so a failed scrub does not leave the scrubber running. The original error is
-    // reported even if stopping fails.
-    let mailbox = match wait_halted(io, engine) {
-        Ok(Some(mailbox)) => mailbox,
-        Ok(None) => {
-            let _ = disable(io, engine);
-            return Err(Error::Timeout);
-        }
-        Err(error) => {
-            let _ = disable(io, engine);
-            return Err(error);
-        }
-    };
+    let mailbox = wait_halted(io, engine)?.ok_or(Error::Timeout)?;
     if mailbox != 0 {
         return Err(Error::Mailbox(mailbox));
     }
@@ -299,17 +322,27 @@ fn wait_halted<I: Io>(io: &mut I, engine: Engine) -> Result<Option<u32>, Error> 
         }
         io.delay_us(10);
     }
+    if !halted {
+        return Ok(None);
+    }
     let mailbox = io.read32(engine.base + 0x040)?;
     io.read32(engine.base + 0x044)?;
-    Ok(halted.then_some(mailbox))
+    Ok(Some(mailbox))
 }
 
 /// Runs the scrubber and checks that it released the region (fb/base.c:162-171). The
 /// caller has seen `scrub_required`. NVDEC is left enabled and halted, as Nouveau leaves it.
-pub fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Error> {
+pub fn scrub<I: Io>(io: &mut I, blob: &[u8], recovery: &mut Recovery) -> Result<(), Error> {
+    recovery.recover(io)?;
     let scrubber = Scrubber::parse(blob).ok_or(Error::Image)?;
     let engine = top_engine(io, TOP_NVDEC)?.ok_or(Error::NoEngine)?;
-    boot(io, &scrubber, engine)?;
+    // A failed MMIO write may still have changed hardware; retain ownership before enabling.
+    recovery.engine = Some(engine);
+    if let Err(error) = boot(io, &scrubber, engine) {
+        let _ = recovery.recover(io);
+        return Err(error);
+    }
+    recovery.engine = None;
     if scrub_required(io)? {
         return Err(Error::StillLocked);
     }
@@ -324,6 +357,10 @@ mod tests {
 
     const NVDEC: u32 = 0x8_4000;
 
+    fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Error> {
+        super::scrub(io, blob, &mut Recovery::default())
+    }
+
     /// A GP102-like device: NVDEC in TOP at 0x84000 with reset bit 15, a falcon that halts
     /// when started, and VPR that the scrubber releases.
     struct Device {
@@ -337,6 +374,13 @@ mod tests {
         releases: bool,
         mailbox: u32,
         top: [u32; 6],
+        accesses: usize,
+        fail_at: Option<usize>,
+        fail_cleanup: bool,
+        ignore_reset: bool,
+        scrub_timeout_enable: Option<usize>,
+        enables: usize,
+        mailbox_read_fails: bool,
     }
 
     impl Device {
@@ -351,6 +395,13 @@ mod tests {
                 halts: true,
                 releases: true,
                 mailbox: 0,
+                accesses: 0,
+                fail_at: None,
+                fail_cleanup: false,
+                ignore_reset: false,
+                scrub_timeout_enable: None,
+                enables: 0,
+                mailbox_read_fails: false,
                 top: [
                     // GR: type 0, a chain of three entries.
                     0x8000_0003,
@@ -365,14 +416,33 @@ mod tests {
         }
     }
 
+    impl Device {
+        fn access(&mut self) -> Result<(), NvStatus> {
+            self.accesses += 1;
+            if self.fail_at == Some(self.accesses) {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
+    }
+
     impl RegisterIo for Device {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.access()?;
+            if (self.fail_cleanup && self.started && offset == NVDEC + 0x048)
+                || (self.mailbox_read_fails
+                    && self.started
+                    && matches!(offset, o if o == NVDEC + 0x040 || o == NVDEC + 0x044))
+            {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
             Ok(match offset {
                 0 => 0x1320_00a1,
                 PMC_ENABLE => self.pmc,
                 VPR_INFO if self.vpr_index == 2 => 0x2a | (u32::from(self.locked) << 4),
                 VPR_INFO => self.vpr_index,
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
+                o if o == NVDEC + 0x10c && self.scrub_timeout_enable == Some(self.enables) => 6,
                 o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
                 o if o == NVDEC + 0x100 => u32::from(self.started && self.halts) << 4,
                 o if o == NVDEC + 0x040 && self.started => self.mailbox,
@@ -380,9 +450,19 @@ mod tests {
             })
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.access()?;
             self.writes.push((offset, value));
             match offset {
-                PMC_ENABLE => self.pmc = value,
+                PMC_ENABLE => {
+                    if value & (1 << 15) != 0 {
+                        self.enables += 1;
+                    } else if self.ignore_reset {
+                        return Ok(());
+                    } else {
+                        self.started = false;
+                    }
+                    self.pmc = value;
+                }
                 VPR_INFO => self.vpr_index = value & 3,
                 o if o == NVDEC + 0x100 && value == 2 => {
                     self.started = true;
@@ -597,5 +677,126 @@ mod tests {
         let mut device = Device::new();
         assert_eq!(scrub(&mut device, &image), Err(Error::Image));
         assert!(device.writes.is_empty());
+    }
+
+    #[test]
+    fn imem_destinations_and_extents_fit_the_port_address() {
+        for base in [0x1_0000u32, 0x0100_0000, 0x1000_0000, 0xffff_ff00] {
+            let mut image = blob(0x200);
+            image[0x148..0x14c].copy_from_slice(&base.to_le_bytes());
+            let mut device = Device::new();
+            assert_eq!(scrub(&mut device, &image), Err(Error::Image));
+            assert!(device.writes.is_empty());
+        }
+        let mut image = blob(0x200);
+        image[0x148..0x14c].copy_from_slice(&0xff00u32.to_le_bytes());
+        assert!(Scrubber::parse(&image).is_some());
+        image[0x14c..0x150].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(Scrubber::parse(&image), None);
+
+        let mut image = blob(0x1_0000);
+        image[0x160..0x164].copy_from_slice(&0x100u32.to_le_bytes());
+        image[0x15c..0x160].copy_from_slice(&0xff00u32.to_le_bytes());
+        assert!(Scrubber::parse(&image).is_some());
+        for offset in [0xff04u32, 0x1_0000] {
+            image[0x15c..0x160].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(Scrubber::parse(&image), None);
+        }
+        image[0x15c..0x160].copy_from_slice(&0xff00u32.to_le_bytes());
+        image[0x160..0x164].copy_from_slice(&0x200u32.to_le_bytes());
+        assert_eq!(Scrubber::parse(&image), None);
+    }
+
+    #[test]
+    fn every_boot_register_failure_attempts_reset_and_preserves_the_error() {
+        let image = blob(0x100);
+        let mut successful = Device::new();
+        assert_eq!(scrub(&mut successful, &image), Ok(()));
+        // Six TOP reads precede boot; the final two accesses check VPR after halt.
+        for fail_at in 7..=successful.accesses - 2 {
+            let mut device = Device::new();
+            device.fail_at = Some(fail_at);
+            let mut recovery = Recovery::default();
+            assert_eq!(
+                super::scrub(&mut device, &image, &mut recovery),
+                Err(Error::Register(NvStatus::INVALID_ARGUMENT)),
+                "access {fail_at}"
+            );
+            assert_eq!(device.pmc & (1 << 15), 0, "access {fail_at}");
+            assert_eq!(recovery.pending_engine(), None, "access {fail_at}");
+        }
+    }
+
+    #[test]
+    fn both_enable_timeouts_reset_nvdec() {
+        for enable in [1, 2] {
+            let mut device = Device::new();
+            device.scrub_timeout_enable = Some(enable);
+            assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+            assert_eq!(device.pmc & (1 << 15), 0);
+            assert!(!device.started);
+        }
+    }
+
+    #[test]
+    fn halt_timeout_does_not_read_mailboxes_but_halted_boot_does() {
+        for halts in [false, true] {
+            let mut device = Device::new();
+            device.halts = halts;
+            device.mailbox_read_fails = true;
+            assert_eq!(
+                scrub(&mut device, &blob(0x100)),
+                Err(if halts {
+                    Error::Register(NvStatus::NOT_SUPPORTED)
+                } else {
+                    Error::Timeout
+                })
+            );
+            assert_eq!(device.pmc & (1 << 15), 0);
+        }
+    }
+
+    #[test]
+    fn failed_cleanup_is_retained_even_when_vpr_becomes_clear() {
+        let mut device = Device::new();
+        device.halts = false;
+        device.fail_cleanup = true;
+        let mut recovery = Recovery::default();
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Err(Error::Timeout)
+        );
+        let pending = Some(Engine {
+            base: NVDEC,
+            reset: 1 << 15,
+        });
+        assert_eq!(recovery.pending_engine(), pending);
+        device.locked = false;
+        assert_eq!(scrub_required(&mut device), Ok(false));
+        assert_eq!(
+            recovery.recover(&mut device),
+            Err(Error::Register(NvStatus::NOT_SUPPORTED))
+        );
+        assert_eq!(recovery.pending_engine(), pending);
+        device.fail_cleanup = false;
+        assert_eq!(recovery.recover(&mut device), Ok(()));
+        assert_eq!(recovery.pending_engine(), None);
+        assert!(!device.started);
+        assert_eq!(device.pmc & (1 << 15), 0);
+    }
+
+    #[test]
+    fn cleanup_requires_the_reset_bit_to_read_back_clear() {
+        let mut device = Device::new();
+        device.ignore_reset = true;
+        let mut recovery = Recovery::default();
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Err(Error::Timeout)
+        );
+        assert!(recovery.pending_engine().is_some());
+        device.ignore_reset = false;
+        assert_eq!(recovery.recover(&mut device), Ok(()));
+        assert_eq!(recovery.pending_engine(), None);
     }
 }
