@@ -147,6 +147,8 @@ pub(crate) struct Ga10xMem {
     /// that.
     bar1_slots: Bar1Slots,
     bar1_pd0: u64,
+    /// The last slot, kept for `zero`: where it is in BAR1. 0: no slots.
+    bar1_spare: u64,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
@@ -746,7 +748,10 @@ impl Ga10xMem {
             let slots = ((vram / 4 * 3) >> SLOT_SHIFT).min(SLOTS as u64);
             self.bar1_mapped = vram - (slots << SLOT_SHIFT);
             self.bar1_pd0 = pd0;
-            self.bar1_slots.set_len(slots as usize);
+            if slots > 1 {
+                self.bar1_slots.set_len(slots as usize - 1);
+                self.bar1_spare = vram - (1 << SLOT_SHIFT);
+            }
         }
         if self.int_top <= vram {
             let wc_rc = unsafe {
@@ -790,25 +795,30 @@ impl Ga10xMem {
         let va = self.bar1_mapped + ((at as u64) << SLOT_SHIFT);
         let offset = va + (phys & ((1 << SLOT_SHIFT) - 1));
         if fresh {
-            // What was written through these slots before has to arrive before they move: inside the GPU a write to BAR0
-            // can overtake one to BAR1.
-            let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
-            if rc != 0 {
-                self.bar1_give(offset, bytes);
-                return Err(rc);
-            }
-            for i in 0..n as u64 {
-                let frame = ((phys >> SLOT_SHIFT) + i) << SLOT_SHIFT;
-                let pte = self.pte(frame, false, 0, false, false);
-                self.wr64(self.bar1_pd0 + ((va >> SLOT_SHIFT) + i) * 16, pte);
-            }
-            let _ = self.rd32(self.bar1_pd0);
-            if let Err(e) = self.tlb_invalidate(0) {
+            if let Err(e) = self.bar1_point(va, phys, n as u64) {
                 self.bar1_give(offset, bytes);
                 return Err(e);
             }
         }
         Ok(offset)
+    }
+
+    /// Points the `n` slots from BAR1 `va` on at the video memory from the 2 MiB around `phys` on.
+    #[inline(never)]
+    fn bar1_point(&self, va: u64, phys: u64, n: u64) -> Result<(), i32> {
+        // What was written through these slots before has to arrive before they move: inside the GPU a write to BAR0 can
+        // overtake one to BAR1.
+        let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        for i in 0..n {
+            let frame = ((phys >> SLOT_SHIFT) + i) << SLOT_SHIFT;
+            let pte = self.pte(frame, false, 0, false, false);
+            self.wr64(self.bar1_pd0 + ((va >> SLOT_SHIFT) + i) * 16, pte);
+        }
+        let _ = self.rd32(self.bar1_pd0);
+        self.tlb_invalidate(0)
     }
 
     /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the slots.
@@ -827,11 +837,16 @@ impl Ga10xMem {
         while let Some(mut len) = fw::bar1_zero_len(at, end, end) {
             let window = match self.bar1_take(at, len) {
                 Ok(window) => Some(window),
-                // not that many slots free in a row: one
-                Err(_) => {
-                    len = len.min((1 << SLOT_SHIFT) - at % (1 << SLOT_SHIFT));
-                    self.bar1_take(at, len).ok()
+                // Not that many slots free in a row: the one kept for this. The BAR0 window (`fill`) would take far
+                // longer, with every other client waiting.
+                Err(_) if self.bar1_spare != 0 => {
+                    let start = at % (1 << SLOT_SHIFT);
+                    len = len.min((1 << SLOT_SHIFT) - start);
+                    self.bar1_point(self.bar1_spare, at, 1)
+                        .ok()
+                        .map(|()| self.bar1_spare + start)
                 }
+                Err(_) => None,
             };
             let done = window.is_some_and(|window| {
                 let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
