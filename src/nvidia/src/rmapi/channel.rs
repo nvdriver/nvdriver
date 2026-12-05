@@ -41,6 +41,19 @@ pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
+/// Why a hardware page-table installation or removal did not complete.
+///
+/// `BackingMayBeMapped` is not a plain failure: PTEs may have reached the GPU, so the caller
+/// must keep the backing alive until a verified teardown clears the translation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvmPageMapError {
+    Unavailable,
+    NoMemory,
+    GpuLost,
+    BackingMayBeMapped(nv_rs_abi::NvStatus),
+    Rejected(nv_rs_abi::NvStatus),
+}
+
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
@@ -262,6 +275,12 @@ pub trait Engine {
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
+    /// Which RAMFC word map to write: 0 = the Volta GV100 table (`image::ramfc_words`),
+    /// 1 = the GP100/Pascal table captured from live stock 580 channels on GP100 silicon.
+    /// GP100 rejects the Volta subcontext and aperture words, so the Pascal map omits them.
+    fn ramfc_flavor(&mut self, _gpu: u32) -> u8 {
+        0
+    }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
@@ -2127,7 +2146,13 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if engine.ramfc_flavor(gpu) == 1 {
+                gp100_ramfc(&parameters, physical.userd, &mut |op| {
+                    apply(engine, gpu, instance, op)
+                })
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -4444,6 +4469,58 @@ struct Physical<'a> {
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
 /// those of `fifo::initialize_ramfc`.
 #[inline(never)]
+/// GP100/Pascal RAMFC word map, word-for-word from the live stock 580 capture of an
+/// active user channel instance on GP100 silicon (PR #477, `e4fc170`). GP100 insists on
+/// the sysmem aperture encoding at 0x1c/0x24 and rejects the Volta subcontext instance
+/// words that `image::ramfc_words` writes, so the two maps are not interchangeable.
+/// Offsets whose meaning is unknown stay zero; bind acceptance is checked by the CCSR
+/// state read in `Engine::enable`.
+#[inline(never)]
+fn gp100_ramfc(
+    parameters: &RamfcParameters,
+    userd: u64,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let chid = u32::from(parameters.channel_id);
+    let gp = parameters.gpfifo_va;
+    // GPFIFO words carry the whole address: bits 31:0 in 0x18/0x54 and bits 39:32 in the
+    // sibling word, exactly like word 0x48 of `fifo::initialize_ramfc`. The captured table
+    // held a page number only because that channel was page aligned; keeping the shift here
+    // would silently move an unaligned request onto the page boundary and give two different
+    // bases the same channel image.
+    let gp_page = gp as u32;
+    let gp_hi = ((gp >> 32) as u32) & 0xff;
+    let userd_enc = (userd >> 9) as u32;
+    sink(Op::Write(&[
+        (0x000, chid),
+        (0x008, 0xfd20_0000 | ((chid & 3) << 9)),
+        (0x00c, 3),
+        (0x010, 0xface),
+        (0x014, chid),
+        (0x018, gp_page),
+        (0x01c, gp_hi | 1),
+        (0x020, gp_page),
+        (0x024, 0x8000_0000 | (gp_hi << 16) | 1),
+        (0x02c, userd_enc),
+        (0x030, 0x7fff_f902),
+        (0x050, chid),
+        (0x054, gp_page),
+        (0x058, gp_hi | 1),
+        (0x05c, gp_page),
+        (0x060, 1),
+        (0x084, 0x6040_0000),
+        (0x088, 0x8000_0000),
+        (0x094, 0x3000_0001),
+        (0x09c, 0x0000_0100),
+        (0x0e0, 0x0000_0010),
+        (0x0e4, 0x0000_0020),
+        (0x0e8, chid),
+        (0x0ec, chid),
+        (0x0f4, 0x0000_0100),
+        (0x0f8, 0x1000_3080),
+    ]))
+}
+
 fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
     let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
     if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {

@@ -5,6 +5,8 @@
 mod dma;
 #[path = "../../src/nvidia/kernel/system_memory_ffi.rs"]
 mod ffi;
+#[path = "../offline/gp104_preflight_disabled.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 #[allow(dead_code)]
 mod gpu;

@@ -73,7 +73,7 @@ struct resource {struct resource *child; resource_size_t start,len; unsigned lon
 struct pci_host_bridge {bool preserve_config;};
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
-bool pcie, pending_timeout;
+bool pcie, pending_timeout, exclusive_bar0;
 int command_read_error, device_status_read_error;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
@@ -159,7 +159,17 @@ static resource_size_t pci_resource_len(struct pci_dev*p,int bar){(void)bar;retu
 static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->enables++;return 0;}
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}
 static int pci_request_region(struct pci_dev*p,int bar,const char*name){(void)bar;(void)name;if(fail_at==3||p->region)return -EBUSY;p->region=1;return 0;}
-static void pci_release_region(struct pci_dev*p,int bar){(void)bar;assert(p->region);p->region=0;}
+static int pci_request_selected_regions_exclusive(struct pci_dev *p, int bars,
+                                                  const char *name)
+{
+    assert(bars == 1);
+    int error = pci_request_region(p, 0, name);
+
+    if (!error)
+        p->exclusive_bar0 = true;
+    return error;
+}
+static void pci_release_region(struct pci_dev*p,int bar){(void)bar;assert(p->region);p->region=0;p->exclusive_bar0=false;}
 static void*pci_iomap(struct pci_dev*p,int bar,int length){(void)bar;(void)length;if(fail_at==4)return NULL;p->mappings++;return mmio;}
 /* A partial mapping of one BAR; the mock has a single window. */
 static void*pci_iomap_range(struct pci_dev*p,int bar,unsigned long offset,unsigned long length){(void)offset;return pci_iomap(p,bar,(int)length);}

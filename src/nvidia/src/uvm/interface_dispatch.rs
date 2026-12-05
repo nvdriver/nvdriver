@@ -6,6 +6,7 @@
 
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::multi_gpu::PeerLink;
+use crate::mmu::vram::Range;
 use crate::uvm::interface_abi::{
     arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
@@ -137,11 +138,26 @@ pub struct UvmGpuPlatformInfo {
     pub dma_addressable_limit: u64,
 }
 
+/// The exact slot and generation in the kernel's retained GPU registry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PmaOwner {
+    pub slot: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PmaScratchReservation {
+    pub owner: PmaOwner,
+    pub range: Range,
+}
+
 #[derive(Clone, Copy)]
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
     pma_next_phys: u64,
+    scratch: Option<PmaScratchReservation>,
+    scratch_retired: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -352,23 +368,93 @@ impl UvmInterfaceRegistry {
 
     /// Registers a probed GPU in the RM table so UVM can discover it by UUID.
     pub fn add_probed_gpu(&mut self, desc: UvmGpuDescriptor) -> Result<usize, NvStatus> {
+        if self.gpus.iter().flatten().any(|gpu| {
+            gpu.scratch.is_some() && (gpu.desc.uuid == desc.uuid || gpu.desc.gpu_id == desc.gpu_id)
+        }) {
+            return Err(NV_ERR_IN_USE);
+        }
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
                 return Ok(idx);
             }
         }
+        self.insert_probed_gpu(desc, None)
+    }
+
+    /// Publish an opt-in descriptor carrying the reservation of its live owner.
+    /// No pre-existing descriptor may be rebound to a different owner.
+    pub fn add_gp104_scratch_gpu(
+        &mut self,
+        desc: UvmGpuDescriptor,
+        scratch: PmaScratchReservation,
+    ) -> Result<usize, NvStatus> {
+        if desc.family != ArchFamily::Pascal
+            || desc.gpu_arch != 0x130
+            || desc.gpu_implementation != 0x4
+            || desc.uuid == [0; 16]
+            || desc.fb_size_bytes == 0
+            || desc.fb_size_bytes > scratch.range.start
+            || scratch.range.start >= scratch.range.end
+            || scratch.owner.generation == 0
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        if self.gpus.iter().flatten().any(|gpu| {
+            gpu.desc.uuid == desc.uuid
+                || gpu.desc.gpu_id == desc.gpu_id
+                || gpu
+                    .scratch
+                    .is_some_and(|binding| binding.owner == scratch.owner)
+        }) {
+            return Err(NV_ERR_IN_USE);
+        }
+        self.insert_probed_gpu(desc, Some(scratch))
+    }
+
+    fn insert_probed_gpu(
+        &mut self,
+        desc: UvmGpuDescriptor,
+        scratch: Option<PmaScratchReservation>,
+    ) -> Result<usize, NvStatus> {
         for (idx, slot) in self.gpus.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(RegisteredGpu {
                     desc,
                     refcount: 0,
                     pma_next_phys: self.pma_next_phys,
+                    scratch,
+                    scratch_retired: false,
                 });
                 return Ok(idx);
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Stop new admission. Preserve the descriptor until clients release
+    /// existing handles so an old PMA handle cannot resolve to a reused slot.
+    pub fn retire_gp104_scratch_gpu(&mut self, owner: PmaOwner) {
+        if let Some(idx) = self.gpus.iter().position(|slot| {
+            slot.is_some_and(|gpu| gpu.scratch.is_some_and(|scratch| scratch.owner == owner))
+        }) {
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                gpu.scratch_retired = true;
+            }
+            self.reap_scratch_gpu(idx);
+        }
+    }
+
+    fn reap_scratch_gpu(&mut self, idx: usize) {
+        if self.gpus[idx].is_some_and(|gpu| gpu.scratch_retired && gpu.refcount == 0)
+            && !self
+                .devices
+                .iter()
+                .flatten()
+                .any(|device| device.gpu_index == idx)
+        {
+            self.gpus[idx] = None;
+        }
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -407,6 +493,9 @@ impl UvmInterfaceRegistry {
     pub fn register_gpu(&mut self, uuid: &[u8; 16]) -> Result<UvmGpuPlatformInfo, NvStatus> {
         let idx = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
         let gpu = self.gpus[idx].as_mut().ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if gpu.scratch_retired {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         gpu.refcount = gpu.refcount.saturating_add(1);
         Ok(UvmGpuPlatformInfo {
             pci_dev_cookie: gpu.desc.pci_dev_cookie,
@@ -421,6 +510,7 @@ impl UvmInterfaceRegistry {
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.refcount = gpu.refcount.saturating_sub(1);
             }
+            self.reap_scratch_gpu(idx);
         }
     }
 
@@ -481,6 +571,9 @@ impl UvmInterfaceRegistry {
             return Err(NV_ERR_INVALID_OBJECT_HANDLE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if self.gpus[gpu_index].is_some_and(|gpu| gpu.scratch_retired) {
+            return Err(NV_ERR_GPU_UUID_NOT_FOUND);
+        }
         let handle = self.alloc_handle();
         for slot in &mut self.devices {
             if slot.is_none() {
@@ -499,17 +592,14 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceDeviceDestroy` (`nv_uvm_interface.c:258-266`).
     pub fn device_destroy(&mut self, device: u64) {
-        let mut found = false;
-        for slot in &mut self.devices {
-            if slot.is_some_and(|d| d.handle == device) {
-                *slot = None;
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        let Some(slot) = self
+            .devices
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|d| d.handle == device))
+        else {
             return;
-        }
+        };
+        let gpu_index = slot.take().expect("matching device").gpu_index;
         for pch in self.paging_channels.iter_mut() {
             if pch.is_some_and(|c| c.device_handle == device) {
                 *pch = None;
@@ -547,6 +637,7 @@ impl UvmInterfaceRegistry {
                 *slot = None;
             }
         }
+        self.reap_scratch_gpu(gpu_index);
     }
 
     fn device_gpu(&self, device: u64) -> Result<&UvmGpuDescriptor, NvStatus> {
@@ -2028,6 +2119,9 @@ impl UvmInterfaceRegistry {
         let Some(gpu) = self.gpus[gpu_idx].as_mut() else {
             return NV_ERR_GPU_UUID_NOT_FOUND;
         };
+        if gpu.scratch_retired {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        }
         if page_size == 0 || !page_size.is_power_of_two() || out_pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
         }
@@ -2056,13 +2150,56 @@ impl UvmInterfaceRegistry {
         NvStatus::OK
     }
 
+    fn pma_gpu(&self, pma: u64) -> Option<&RegisteredGpu> {
+        let device = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|device| device.handle == pma)?;
+        self.gpus[device.gpu_index].as_ref()
+    }
+
+    pub fn pma_scratch_reservation(&self, pma: u64) -> Option<PmaScratchReservation> {
+        self.pma_gpu(pma)?.scratch
+    }
+
     /// `nvUvmInterfacePmaPinPages` (`nv_uvm_interface.c:476-495`).
     pub fn pma_pin_pages(&self, pma: u64, pages: &[u64], page_size: u64) -> NvStatus {
-        if self.device_gpu(pma).is_err() {
+        self.pma_pin_pages_with_owner(pma, pages, page_size, None)
+    }
+
+    /// Guarded PMA needs the exact reservation from a currently admitted
+    /// owner. Nothing changes for an ordinary descriptor.
+    pub fn pma_pin_pages_with_owner(
+        &self,
+        pma: u64,
+        pages: &[u64],
+        page_size: u64,
+        live: Option<PmaScratchReservation>,
+    ) -> NvStatus {
+        let Some(gpu) = self.pma_gpu(pma) else {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        };
+        if gpu.scratch_retired {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
         if page_size == 0 || !page_size.is_power_of_two() || pages.is_empty() {
             return NvStatus::INVALID_ARGUMENT;
+        }
+        if let Some(reservation) = gpu.scratch {
+            if live != Some(reservation) {
+                return NV_ERR_INVALID_OBJECT_HANDLE;
+            }
+            for &start in pages {
+                let Some(end) = start.checked_add(page_size) else {
+                    return NvStatus::INVALID_ARGUMENT;
+                };
+                if start & (page_size - 1) != 0
+                    || (start < reservation.range.end && reservation.range.start < end)
+                {
+                    return NvStatus::INVALID_ARGUMENT;
+                }
+            }
         }
         NvStatus::OK
     }
@@ -2989,6 +3126,121 @@ mod tests {
         assert_eq!(
             reg.p2p_object_destroy(sess2, p_other),
             NV_ERR_INVALID_OBJECT_HANDLE
+        );
+    }
+
+    fn scratch_pma(generation: u64) -> PmaScratchReservation {
+        PmaScratchReservation {
+            owner: PmaOwner {
+                slot: 2,
+                generation,
+            },
+            range: Range {
+                start: 0x3000,
+                end: 0x5000,
+            },
+        }
+    }
+
+    fn scratch_desc() -> UvmGpuDescriptor {
+        let mut desc = UvmGpuDescriptor::tesla_v100([0x87; 16], 0x1b87_10de, 0x3000);
+        desc.family = ArchFamily::Pascal;
+        desc.gpu_arch = 0x130;
+        desc.gpu_implementation = 0x4;
+        desc.gpu_id = 0x300;
+        desc
+    }
+
+    #[test]
+    fn gp104_pma_pin_checks_whole_pages_and_preserves_standard_pin() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let reservation = scratch_pma(41);
+        let guarded = scratch_desc();
+        reg.add_gp104_scratch_gpu(guarded, reservation).unwrap();
+        let other_uuid = [2; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(other_uuid))
+            .unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let other = reg.device_create(session, &other_uuid).unwrap();
+        let gp104 = reg.device_create(session, &guarded.uuid).unwrap();
+        assert_eq!(reg.pma_scratch_reservation(gp104), Some(reservation));
+        assert_eq!(reg.pma_scratch_reservation(other), None);
+        let pin = |pages: &[u64], size| {
+            reg.pma_pin_pages_with_owner(gp104, pages, size, Some(reservation))
+        };
+        assert_eq!(pin(&[0x2000, 0x5000], 4096), NvStatus::OK);
+        assert_eq!(pin(&[0x3000], 4096), NvStatus::INVALID_ARGUMENT);
+        assert_eq!(pin(&[0x2000], 8192), NvStatus::INVALID_ARGUMENT); // starts below scratch
+        assert_eq!(pin(&[0x4fff], 4096), NvStatus::INVALID_ARGUMENT);
+        assert_eq!(pin(&[u64::MAX - 4095], 4096), NvStatus::INVALID_ARGUMENT);
+        assert_eq!(pin(&[0x5000, 0x4000], 4096), NvStatus::INVALID_ARGUMENT);
+        assert_eq!(
+            reg.pma_pin_pages(other, &[0x3001, u64::MAX], 4096),
+            NvStatus::OK
+        );
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(gp104, &[0x5000], 4096, None),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(gp104, &[0x5000], 4096, Some(scratch_pma(42))),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+    }
+
+    #[test]
+    fn gp104_pma_retirement_drains_handles_before_reusing_descriptor_slot() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let desc = scratch_desc();
+        let old = scratch_pma(41);
+        let new = scratch_pma(42);
+        let idx = reg.add_gp104_scratch_gpu(desc, old).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        reg.register_gpu(&desc.uuid).unwrap();
+        let pma = reg.device_create(session, &desc.uuid).unwrap();
+
+        // Neither the standard publisher nor another generation can replace it.
+        assert_eq!(reg.add_probed_gpu(desc), Err(NV_ERR_IN_USE));
+        let mut changed_uuid = desc;
+        changed_uuid.uuid = [0x33; 16];
+        assert_eq!(reg.add_probed_gpu(changed_uuid), Err(NV_ERR_IN_USE));
+        assert_eq!(reg.add_gp104_scratch_gpu(desc, new), Err(NV_ERR_IN_USE));
+        reg.retire_gp104_scratch_gpu(new.owner);
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(pma, &[0x5000], 4096, Some(old)),
+            NvStatus::OK
+        );
+        reg.retire_gp104_scratch_gpu(old.owner);
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(pma, &[0x5000], 4096, Some(old)),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.pma_alloc_pages(pma, 4096, &mut [0]),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.device_create(session, &desc.uuid),
+            Err(NV_ERR_GPU_UUID_NOT_FOUND)
+        );
+        reg.device_destroy(pma);
+        assert_eq!(reg.add_gp104_scratch_gpu(desc, new), Err(NV_ERR_IN_USE));
+        reg.unregister_gpu(&desc.uuid);
+        assert_eq!(reg.add_gp104_scratch_gpu(desc, new), Ok(idx));
+        let new_pma = reg.device_create(session, &desc.uuid).unwrap();
+        assert_ne!(pma, new_pma);
+        assert_eq!(reg.pma_scratch_reservation(pma), None);
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(pma, &[0x5000], 4096, Some(new)),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(new_pma, &[0x5000], 4096, Some(old)),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.pma_pin_pages_with_owner(new_pma, &[0x5000], 4096, Some(new)),
+            NvStatus::OK
         );
     }
 

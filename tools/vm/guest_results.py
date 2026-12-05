@@ -4,8 +4,8 @@
 import json
 import re
 
-# Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = 457
+# Assertions of tests/vm/rmapi_user_test.c, including the GF100_ZBC_CLEAR allocation.
+RMAPI_USER_CHECKS = 458
 
 
 def _exact_int(record, field, expected):

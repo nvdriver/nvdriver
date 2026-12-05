@@ -64,6 +64,7 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    bool owns_resources;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     atomic_t pm_resuming;
 #endif
@@ -78,7 +79,13 @@ static struct nv_rs_pci *retained_pci;
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    bool retained = p->devinit_dma_retained;
+    bool retained;
+    if (!p->owns_resources) {
+        pci_dev_put(p->pdev);
+        kfree(p);
+        return;
+    }
+    retained = p->devinit_dma_retained;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
     if (!retained)
         pci_clear_master(p->pdev);
@@ -117,13 +124,28 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 {
     return p ? &p->pdev->dev : NULL;
 }
+
+unsigned short nv_rs_pci_device_id(struct nv_rs_pci *p)
+{
+    return p ? p->pdev->device : 0;
+}
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
 }
+/* Match the PCI core's permanent-disconnect predicate on older headers too.
+ * A frozen channel is recoverable and must not retire the PCI wrapper. */
+static bool nv_rs_pci_device_disconnected(struct pci_dev *pdev)
+{
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    return pci_dev_is_disconnected(pdev);
+#else
+    return READ_ONCE(pdev->error_state) == pci_channel_io_perm_failure;
+#endif
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
-    return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
+    return !p || READ_ONCE(p->removed) || nv_rs_pci_device_disconnected(p->pdev);
 }
 int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
 {
@@ -238,7 +260,8 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     nv_rs_pci_put(old);
     return error ? error : -EAGAIN;
 }
-int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+static int nv_rs_pci_open_impl(struct pci_dev *pdev, struct nv_rs_pci **out,
+                               bool exclusive)
 {
     struct nv_rs_pci *p;
     int error;
@@ -265,7 +288,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
-    if (enable_resizable_bar) {
+    if (!exclusive && enable_resizable_bar) {
         const int bar1 = 1;
         const int bar3 = 3;
         resource_size_t bar1_len = pci_resource_len(pdev, bar1);
@@ -342,7 +365,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     p->pdev = pci_dev_get(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
-    error = pci_request_region(pdev, 0, "nvidia_rs");
+    if (exclusive)
+        error = pci_request_selected_regions_exclusive(pdev, 1, "nvidia_rs");
+    else
+        error = pci_request_region(pdev, 0, "nvidia_rs");
     if (error) goto fail_enable;
     p->length = pci_resource_len(pdev, 0);
     p->bar0 = pci_iomap(pdev, 0, 0);
@@ -352,6 +378,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
     if (error) goto fail_mapping;
     p->dma_bits = 32;
+    p->owns_resources = true;
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
@@ -373,6 +400,40 @@ fail_reference:
     pci_dev_put(p->pdev);
     kfree(p);
     return error;
+}
+int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_impl(pdev, out, false);
+}
+
+int nv_rs_pci_open_gp104_probe(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_impl(pdev, out, true);
+}
+
+int nv_rs_pci_borrow_bar0(struct pci_dev *pdev, void *bar0, u64 length,
+                          struct nv_rs_pci **out)
+{
+    struct nv_rs_pci *p;
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!pdev || !bar0 || length < 0x0093c000 || !pdev->driver ||
+        strcmp(pdev->driver->name, "nvidia_rs_gp100_cold"))
+        return -EPERM;
+    p = kzalloc(sizeof(*p), GFP_KERNEL);
+    if (!p) return -ENOMEM;
+    p->pdev = pci_dev_get(pdev);
+    p->bar0 = bar0;
+    p->length = length;
+    mutex_init(&p->access);
+    raw_spin_lock_init(&p->timer_irq);
+    raw_spin_lock_init(&p->fifo_irq);
+    raw_spin_lock_init(&p->fifo_context_irq);
+    raw_spin_lock_init(&p->pmu_mutex_irq);
+    raw_spin_lock_init(&p->pmu_dmem_irq);
+    kref_init(&p->refs);
+    *out = p;
+    return 0;
 }
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *p, unsigned int bits)
 {
@@ -538,7 +599,7 @@ int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
         target = pci_get_domain_bus_and_slot((int)domain, bus,
                                              PCI_DEVFN(slot, function));
         if (target) {
-            *present = !pci_dev_is_disconnected(target);
+            *present = !nv_rs_pci_device_disconnected(target);
             pci_dev_put(target);
         }
     }
@@ -560,7 +621,7 @@ int nv_rs_pci_read_config32(struct nv_rs_pci *p, u32 domain, u32 bus,
     if (nv_rs_pci_is_removed(p)) { error = -ENODEV; goto unlock; }
     target = pci_get_domain_bus_and_slot((int)domain, bus, PCI_DEVFN(slot, function));
     if (!target) { error = -ENOENT; goto unlock; }
-    if (pci_dev_is_disconnected(target)) error = -ENODEV;
+    if (nv_rs_pci_device_disconnected(target)) error = -ENODEV;
     else if (pci_read_config_dword(target, offset, &result) != PCIBIOS_SUCCESSFUL)
         error = -EIO;
     else *value = result;

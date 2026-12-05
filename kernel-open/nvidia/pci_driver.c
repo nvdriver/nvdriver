@@ -9,6 +9,7 @@
 #include <linux/string.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "gp104_cold.h"
 #include "platform_driver.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
@@ -37,6 +38,9 @@ static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
+
+/* Valid only across synchronous registration of the opted-in device. */
+static struct pci_dev *gp104_probe_candidate;
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -78,6 +82,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
+    if (nv_rs_gp104_same_owner_enabled()) {
+        if (READ_ONCE(gp104_probe_candidate) != pdev)
+            return -ENODEV;
+        return nv_rs_gp104_same_owner_probe(pdev);
+    }
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
             pdev->subsystem_vendor, pdev->subsystem_device)) {
@@ -449,6 +458,115 @@ static struct pci_driver nv_rs_driver = {
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };
+/* Use the normal driver name and probe without the ordinary PM/AER and
+ * drvdata callbacks. The incomplete owner cannot enter runtime recovery.
+ */
+static int gp104_probe_suspend(struct device *dev)
+{
+    return -EBUSY;
+}
+
+static int gp104_probe_resume(struct device *dev)
+{
+    return -EIO;
+}
+
+static const struct dev_pm_ops gp104_probe_pm_ops = {
+    .suspend = gp104_probe_suspend,
+    .resume = gp104_probe_resume,
+    .freeze = gp104_probe_suspend,
+    .thaw = gp104_probe_resume,
+    .poweroff = gp104_probe_suspend,
+    .restore = gp104_probe_resume,
+    .runtime_suspend = gp104_probe_suspend,
+    .runtime_resume = gp104_probe_resume,
+};
+
+static pci_ers_result_t gp104_probe_aer(struct pci_dev *pdev,
+                                      pci_channel_state_t state)
+{
+    nv_rs_gp104_same_owner_pci_lost(pdev);
+    return PCI_ERS_RESULT_DISCONNECT;
+}
+
+static pci_ers_result_t gp104_probe_slot_reset(struct pci_dev *pdev)
+{
+    nv_rs_gp104_same_owner_pci_lost(pdev);
+    return PCI_ERS_RESULT_DISCONNECT;
+}
+
+static const struct pci_error_handlers gp104_probe_err_handlers = {
+    .error_detected = gp104_probe_aer,
+    .slot_reset = gp104_probe_slot_reset,
+};
+
+static const struct pci_device_id gp104_probe_ids[] = {
+    { PCI_DEVICE_SUB(0x10de, 0x1b87, 0x10de, 0x1237) },
+    { }
+};
+
+static struct pci_driver nv_rs_gp104_probe_driver = {
+    .name = "nvidia_rs",
+    .id_table = gp104_probe_ids,
+    .probe = nv_rs_probe,
+    .remove = nv_rs_gp104_same_owner_remove,
+    .err_handler = &gp104_probe_err_handlers,
+    .driver = {
+        .probe_type = PROBE_FORCE_SYNCHRONOUS,
+        .suppress_bind_attrs = true,
+        .pm = &gp104_probe_pm_ops,
+    },
+};
+
+int nv_rs_pci_gp104_probe_register(void)
+{
+    struct pci_dev *pdev = pci_get_domain_bus_and_slot(0, 3, PCI_DEVFN(0, 0));
+    int error;
+
+    if (!pdev) {
+        pr_err("nvidia_rs: same-owner DEVINIT stage=1 rc=%d runtime=blocked\n", -ENODEV);
+        return -ENODEV;
+    }
+    error = nv_rs_gp104_same_owner_target(pdev);
+    if (!error && !nv_rs_pci_target_matches(pci_target, pci_name(pdev)))
+        error = -EINVAL;
+    if (error) {
+        dev_err(&pdev->dev, "same-owner DEVINIT stage=1 rc=%d runtime=blocked\n", error);
+        goto put;
+    }
+
+    error = nv_rs_gpu_owner_queue_init();
+    if (error)
+        goto put;
+
+    WRITE_ONCE(gp104_probe_candidate, pdev);
+    error = pci_register_driver(&nv_rs_gp104_probe_driver);
+    WRITE_ONCE(gp104_probe_candidate, NULL);
+    if (error)
+        goto destroy_queue;
+
+    /* A retained attempt pins the module even if AER or removal raced
+     * probe completion. Never unwind module init after taking that pin.
+     */
+    if (!nv_rs_gp104_same_owner_retained()) {
+        pci_unregister_driver(&nv_rs_gp104_probe_driver);
+        error = -ENODEV;
+    }
+    if (!error)
+        goto put;
+destroy_queue:
+    nv_rs_gpu_owner_queue_destroy();
+put:
+    pci_dev_put(pdev);
+    return error;
+}
+
+void nv_rs_pci_gp104_probe_unregister(void)
+{
+    pci_unregister_driver(&nv_rs_gp104_probe_driver);
+    nv_rs_gpu_owner_queue_destroy();
+}
+
 int nv_rs_pci_driver_register(void)
 {
     int error;

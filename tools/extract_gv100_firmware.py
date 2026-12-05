@@ -91,7 +91,8 @@ MINION_BUNDLES = (0x1143968,)
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
-#                     _nv052098rm (0x1143768 PMU LS)
+#                     _nv052098rm (0x1143768 PMU LS), GP104 _nv055663rm
+#                     (0x11401d8 SEC2 HS bootstrap loader and its metadata)
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),

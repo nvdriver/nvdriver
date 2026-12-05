@@ -17,6 +17,11 @@ struct Model {
     checks: Vec<u32>,
     replies: Vec<Reply>,
     passes: u32,
+    gp104: bool,
+    gp104_commands: Vec<(u32, Vec<u8>)>,
+    binding_checks: usize,
+    stale_binding_at: Option<usize>,
+    skip_gp104_writeback: bool,
 }
 
 impl Model {
@@ -28,6 +33,11 @@ impl Model {
             checks: Vec::new(),
             replies: Vec::new(),
             passes: 0,
+            gp104: false,
+            gp104_commands: Vec::new(),
+            binding_checks: 0,
+            stale_binding_at: None,
+            skip_gp104_writeback: false,
         }
     }
 
@@ -110,6 +120,11 @@ impl Io for Model {
             &sha256(bytes)[..16]
         ));
         self.surface[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+        if self.gp104 {
+            let from = REQUEST_OFFSET as usize;
+            self.gp104_commands
+                .push((offset, bytes[from..from + ACR_REQUEST_BYTES].to_vec()));
+        }
         Ok(())
     }
 
@@ -144,12 +159,22 @@ impl Io for Model {
         else {
             return Ok(false);
         };
-        let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
+        let start = if self.gp104 {
+            let offset = self.gp104_commands.last().unwrap().0;
+            let bank = if offset < LPQ_OFFSET { 0 } else { 4 };
+            let head = self.registers[&(GP104_COMMAND_HEAD + bank)];
+            self.registers.insert(GP104_COMMAND_TAIL + bank, head);
+            offset as usize
+        } else {
+            let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
+            (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize
+        };
         let sequence = self.surface[start + 0xb];
-        self.surface[start + 0x18] = 0;
-        self.surface[start + 0x19] = reply.4;
-        self.surface[start + 0x24] = 0x77;
+        if !self.skip_gp104_writeback {
+            self.surface[start + 0x18] = 0;
+            self.surface[start + 0x19] = reply.4;
+            self.surface[start + 0x24] = 0x77;
+        }
         let message = (MSGQ_OFFSET + reply.1 * MESSAGE_ELEMENT) as usize;
         self.surface[message..message + MESSAGE_ELEMENT as usize]
             .copy_from_slice(&reply_message(sequence, reply));
@@ -660,4 +685,298 @@ fn a_failed_wait_leaves_no_pending_request() {
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
+}
+
+use crate::gpu::gp104_pmu::{self, Bootstrap, Firmware, OwnedFbq, Stage};
+
+impl OwnedFbq for Model {
+    fn verify_binding(&mut self, _: Firmware, bytes: u32) -> Result<(), NvStatus> {
+        self.binding_checks += 1;
+        if !self.gp104
+            || bytes != gp104_pmu::SURFACE_BYTES
+            || self.stale_binding_at == Some(self.binding_checks)
+        {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+}
+
+fn gp104_model() -> Model {
+    let mut model = Model::new(0);
+    model.gp104 = true;
+    model.registers.extend([
+        (MSGQ_HEAD, 1),
+        (GP104_COMMAND_HEAD, 0),
+        (GP104_COMMAND_HEAD + 4, 0),
+        (GP104_COMMAND_TAIL, 0),
+        (GP104_COMMAND_TAIL + 4, 0),
+        (gp104_pmu::PMU_CPUCTL, gp104_pmu::STOCK_PMU_CPUCTL),
+        (gp104_pmu::PMU_HWCFG, gp104_pmu::STOCK_PMU_HWCFG),
+    ]);
+    model.surface[MSGQ_OFFSET as usize..MSGQ_OFFSET as usize + MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    model.replies = (1..=3).map(|i| (i, i, i as u16, 0, 0, 0, 4)).collect();
+    model
+}
+
+// Exact 60 bytes reconstructed from stock 580.178.04 P104 BAR3 reads.
+const GP104_STOCK_INIT: &str = concat!(
+    "0f3c0000000f00000000380000003bd1",
+    "0053596a000000000000000000000000",
+    "00000008241c00000102000000000000",
+    "000000000000000000000000",
+);
+
+#[test]
+fn gp104_stock_init_accepts_zero_based_command_heap() {
+    let mut model = gp104_model();
+    let message = unhex(GP104_STOCK_INIT);
+    model.surface[MSGQ_OFFSET as usize..MSGQ_OFFSET as usize + INIT_MESSAGE_BYTES]
+        .copy_from_slice(&message);
+    let mut transport = Transport::for_gp104();
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    assert!(transport.is_ready());
+    assert_eq!(transport.falcon_value(), 0x1c24);
+    let memory = transport.memory.as_mut().unwrap();
+    assert_eq!(memory.largest_free_bytes(), 0x800);
+    assert_eq!(memory.allocate(32), Allocation::Allocated { offset: 0 });
+    assert!(memory.contains_command(0, 32));
+    assert_eq!(memory.release(0), Ok(()));
+    assert_eq!(model.registers[&MSGQ_TAIL], 1);
+    assert_eq!(
+        model
+            .trace
+            .iter()
+            .filter(|entry| entry.starts_with("w:"))
+            .count(),
+        1
+    );
+    assert!(model.gp104_commands.is_empty());
+}
+
+#[test]
+fn gp104_stock_init_rejects_bad_heap_or_stale_queue_without_ack() {
+    for (offset, value, head, tail) in [
+        (1, 0x40, 1, 0),    // Wrong element size.
+        (0x20, 1, 1, 0),    // Unaligned heap base.
+        (0x22, 1, 1, 0),    // Unaligned heap length.
+        (0x23, 0, 1, 0),    // Empty heap.
+        (0x23, 0x20, 1, 0), // Larger than the command allocator supports.
+        (0x26, 1, 1, 0),    // Firmware error.
+        (1, 0x3c, 0, 0),    // No fresh reply.
+        (1, 0x3c, 1, 1),    // Reply already consumed.
+    ] {
+        let mut model = gp104_model();
+        let mut message = unhex(GP104_STOCK_INIT);
+        message[offset] = value;
+        model.surface[MSGQ_OFFSET as usize..MSGQ_OFFSET as usize + INIT_MESSAGE_BYTES]
+            .copy_from_slice(&message);
+        model
+            .registers
+            .extend([(MSGQ_HEAD, head), (MSGQ_TAIL, tail)]);
+        let mut transport = Transport::for_gp104();
+        let result = transport.receive_init(&mut model);
+        assert!(matches!(result, Ok(INVALID_STATE) | Err(INVALID_STATE)));
+        assert!(!transport.is_ready());
+        assert_eq!(model.registers[&MSGQ_TAIL], tail);
+        assert!(!model.trace.iter().any(|entry| entry.starts_with("w:")));
+    }
+}
+
+fn gp104_archive() -> Vec<u8> {
+    let mut bytes = vec![0u8; 811008];
+    fn put(bytes: &mut [u8], at: usize, words: &[u32]) {
+        for (index, word) in words.iter().enumerate() {
+            bytes[at + 4 * index..at + 4 * (index + 1)].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    for (index, (id, lsb, lazy, words)) in [
+        (
+            3,
+            0x39300,
+            1,
+            [0x3a000, 0x3500, 0x900, 0x100, 0x3400, 0x3de00, 0x100],
+        ),
+        (
+            2,
+            0x3df00,
+            1,
+            [0x3e000, 0x5c00, 0xb00, 0x100, 0x5e00, 0x44700, 0x100],
+        ),
+        (
+            0,
+            0x44800,
+            0,
+            [0x45000, 0x31300, 0x18200, 0x100, 0x5e00, 0x8e500, 0x100],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(&mut bytes, (index + 1) * 24, &[id, lsb, 7, lazy, 2]);
+        put(&mut bytes, lsb as usize + 64, &[1, 1, id, 1, 2, 0]);
+        put(&mut bytes, lsb as usize + 192, &words);
+    }
+    bytes
+}
+
+#[test]
+fn gp104_stock_bootstrap_frames_follow_fresh_init_and_registration_ack() {
+    let mut model = gp104_model();
+    let mut bootstrap = Bootstrap::new();
+    let input = Firmware::from_archive(&gp104_archive()).unwrap();
+    assert_eq!(bootstrap.run(&mut model, input), Ok(()));
+    assert_eq!(
+        model.gp104_commands,
+        [
+            (
+                LPQ_OFFSET,
+                unhex("000a00001b00000000000000000000000100000000000000")
+            ),
+            (
+                LPQ_OFFSET + COMMAND_ELEMENT,
+                unhex("000a02001b00000000000000000000000200000001000000")
+            ),
+            (
+                LPQ_OFFSET + 2 * COMMAND_ELEMENT,
+                unhex("000a02001b00000000000000000000000300000001000000")
+            ),
+        ]
+    );
+    // 0x1b is added by _nv052461rm; the constructor submitted byte 4 as zero.
+    assert!(!model
+        .trace
+        .iter()
+        .any(|entry| entry.contains("10a800") || entry.contains("10a804")));
+    assert_eq!(model.binding_checks, 5);
+    assert_eq!(
+        bootstrap.run(&mut model, input).unwrap_err().stage,
+        Stage::Ownership
+    );
+    assert_eq!(model.gp104_commands.len(), 3);
+}
+
+#[test]
+fn gp104_bootstrap_rejects_bad_inputs_before_command() {
+    let mut bytes = gp104_archive();
+    let input = Firmware::from_archive(&bytes).unwrap();
+    bytes[0x44800 + 80] = 1;
+    assert!(Firmware::from_archive(&bytes).is_none());
+    assert!(Firmware::from_archive(&gp104_archive()[..0x8e500]).is_none());
+
+    let mut model = gp104_model();
+    model.stale_binding_at = Some(1);
+    let error = Bootstrap::new().run(&mut model, input).unwrap_err();
+    assert_eq!(error.stage, Stage::Ownership);
+    assert!(!error.may_have_written && model.trace.is_empty());
+
+    let mut model = gp104_model();
+    model.registers.insert(gp104_pmu::PMU_CPUCTL, 0xbadf_1301);
+    let error = Bootstrap::new().run(&mut model, input).unwrap_err();
+    assert_eq!(error.stage, Stage::PmuControl);
+    assert!(!error.may_have_written);
+    assert!(model.gp104_commands.is_empty());
+
+    let mut model = gp104_model();
+    model.registers.insert(MSGQ_HEAD, 0);
+    assert_eq!(
+        Bootstrap::new().run(&mut model, input).unwrap_err().stage,
+        Stage::Init
+    );
+    assert!(!model.trace.iter().any(|entry| entry.starts_with("w:")));
+    assert!(model.gp104_commands.is_empty());
+
+    let mut model = gp104_model();
+    model.surface[(MSGQ_OFFSET + 0x22) as usize] = 4;
+    model.surface[(MSGQ_OFFSET + 0x23) as usize] = 0;
+    assert_eq!(
+        Bootstrap::new().run(&mut model, input).unwrap_err().stage,
+        Stage::Init
+    );
+    assert!(!model.trace.iter().any(|entry| entry.starts_with("w:")));
+}
+
+#[test]
+fn gp104_bootstrap_never_crosses_failed_stage_or_polls_unbounded() {
+    let input = Firmware::from_archive(&gp104_archive()).unwrap();
+    let mut model = gp104_model();
+    model.replies[0].4 = 1;
+    let mut bootstrap = Bootstrap::new();
+    let error = bootstrap.run(&mut model, input).unwrap_err();
+    assert_eq!(error.stage, Stage::RegisterWpr);
+    assert!(error.may_have_written);
+    assert_eq!(model.gp104_commands.len(), 1);
+    assert_eq!(
+        bootstrap.run(&mut model, input).unwrap_err().stage,
+        Stage::Ownership
+    );
+    assert_eq!(model.gp104_commands.len(), 1);
+
+    let mut model = gp104_model();
+    model.skip_gp104_writeback = true;
+    let error = Bootstrap::new().run(&mut model, input).unwrap_err();
+    assert_eq!(
+        (error.stage, error.status),
+        (Stage::RegisterWpr, INVALID_STATE)
+    );
+    assert_eq!(model.gp104_commands.len(), 1);
+
+    let mut model = gp104_model();
+    model.replies[1].5 = 1;
+    assert_eq!(
+        Bootstrap::new().run(&mut model, input).unwrap_err().stage,
+        Stage::Fecs
+    );
+    assert_eq!(model.gp104_commands.len(), 2);
+
+    let mut model = gp104_model();
+    model.stale_binding_at = Some(3);
+    assert_eq!(
+        Bootstrap::new().run(&mut model, input).unwrap_err().stage,
+        Stage::Fecs
+    );
+    assert_eq!(model.gp104_commands.len(), 1);
+
+    let mut model = gp104_model();
+    model.registers.insert(GP104_COMMAND_TAIL + 4, 1);
+    assert_eq!(
+        Bootstrap::new().run(&mut model, input).unwrap_err().stage,
+        Stage::RegisterWpr
+    );
+    assert!(model.gp104_commands.is_empty());
+
+    let mut model = gp104_model();
+    model.replies.clear();
+    model.checks = vec![0; 1024];
+    model.checks.push(TIMEOUT.0);
+    let error = Bootstrap::new().run(&mut model, input).unwrap_err();
+    assert_eq!((error.stage, error.status), (Stage::RegisterWpr, TIMEOUT));
+    assert_eq!(model.passes, 1026);
+    assert_eq!(model.gp104_commands.len(), 1);
+}
+
+#[test]
+fn gp104_accepts_reply_after_1024_polls_before_deadline() {
+    let input = Firmware::from_archive(&gp104_archive()).unwrap();
+    let mut model = gp104_model();
+    for (index, reply) in model.replies.iter_mut().enumerate() {
+        reply.0 = 1025 + index as u32;
+    }
+    model.checks = vec![0; 1030];
+    assert_eq!(Bootstrap::new().run(&mut model, input), Ok(()));
+    assert!(model.passes >= 1027);
+}
+
+#[test]
+#[ignore = "requires exact archived signed GP104 WPR input path"]
+fn gp104_signed_archive_offline() {
+    let path = std::env::var("NV_RS_GP104_WPR_ARCHIVE").unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(
+        sha256(&bytes),
+        "adebb10f68e695a6bfe28a9ac220a2fde2ba030fa811fd28edf3a28a9763778f"
+    );
+    let input = Firmware::from_archive(&bytes).unwrap();
+    assert_eq!(Bootstrap::new().run(&mut gp104_model(), input), Ok(()));
 }

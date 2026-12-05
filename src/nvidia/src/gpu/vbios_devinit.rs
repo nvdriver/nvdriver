@@ -33,6 +33,9 @@ pub enum Error {
     NoDevinitInterface,
     BufferTooSmall,
     OversizedImage,
+    BadRomHeader,
+    UnsupportedIfrVersion,
+    WrongPciDevice,
 }
 
 /// Parsed GV100 VBIOS Devinit HS ucode + tables + scripts (`_nv000287rm`).
@@ -157,6 +160,177 @@ fn rd32(b: &[u8], off: usize) -> Result<u32, Error> {
     let end = off.checked_add(4).ok_or(Error::Truncated)?;
     let s = b.get(off..end).ok_or(Error::Truncated)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn checked_span(b: &[u8], off: usize, len: usize) -> Result<&[u8], Error> {
+    b.get(off..off.checked_add(len).ok_or(Error::Truncated)?)
+        .ok_or(Error::Truncated)
+}
+
+/// Locate the PCI ROM using IFR metadata, not a signature scan or a fixed
+/// board-specific offset. IFR v1/v2 use the extended-section ROM pointer;
+/// v3 uses the RFRD directory following the redundant-flash status block.
+/// See Linux nova-core VbiosIterator::rom_offset and Nouveau shadowrom.c.
+/// The returned view is relative to image zero, not the original EEPROM.
+fn pci_rom_view(raw: &[u8]) -> Result<(usize, &[u8]), Error> {
+    if !raw.starts_with(b"NVGI") {
+        return Ok((0, raw));
+    }
+    let fixed1 = rd32(raw, 4)?;
+    let fixed = ((fixed1 >> 16) & 0x7fff) as usize;
+    let version = (fixed1 >> 8) & 0xff;
+    let total = (rd32(raw, 8)? & 0xfffff) as usize;
+    if fixed < 12 || total < fixed {
+        return Err(Error::BadRomHeader);
+    }
+    let (base, metadata_end) = match version {
+        1 | 2 => {
+            let end = fixed.checked_add(8).ok_or(Error::Truncated)?;
+            if total < end {
+                return Err(Error::BadRomHeader);
+            }
+            (rd32(raw, fixed + 4)? as usize, total)
+        }
+        3 => {
+            let status = rd32(raw, total)? as usize;
+            if status < total.checked_add(4).ok_or(Error::Truncated)? {
+                return Err(Error::BadRomHeader);
+            }
+            let dir = status.checked_add(0x1000).ok_or(Error::Truncated)?;
+            let header = checked_span(raw, dir, 12)?;
+            if &header[..4] != b"RFRD" {
+                return Err(Error::BadRomHeader);
+            }
+            (rd32(header, 8)? as usize, dir + 12)
+        }
+        _ => return Err(Error::UnsupportedIfrVersion),
+    };
+    if base < metadata_end || !base.is_multiple_of(512) {
+        return Err(Error::BadRomHeader);
+    }
+    let rom = raw.get(base..).ok_or(Error::Truncated)?;
+    if !rom.starts_with(b"\x55\xaa") {
+        return Err(Error::BadRomHeader);
+    }
+    Ok((base, rom))
+}
+
+/// A PCI or NVIDIA extension image, with the NPDE length and last bit
+/// taking precedence over PCIR/NPDS. PCI's last bit alone does not mark
+/// the end of the NVIDIA chain (observed on all three P102 ROMs).
+#[derive(Clone, Copy)]
+struct RomImage {
+    len: usize,
+    kind: u8,
+    last: bool,
+}
+
+fn rom_image(rom: &[u8], at: usize) -> Result<RomImage, Error> {
+    let rest = rom.get(at..).ok_or(Error::Truncated)?;
+    let sig = checked_span(rest, 0, 2)?;
+    if sig != b"\x55\xaa" && sig != b"VN" {
+        return Err(Error::BadRomHeader);
+    }
+    let pcir = usize::from(rd16(rest, 0x18)?);
+    if pcir < 0x1a {
+        return Err(Error::BadRomHeader);
+    }
+    let h = checked_span(rest, pcir, 0x16)?;
+    if (sig == b"\x55\xaa" && &h[..4] != b"PCIR")
+        || (sig == b"VN" && &h[..4] != b"NPDS")
+        || rd16(h, 4)? != 0x10de
+    {
+        return Err(Error::BadRomHeader);
+    }
+    let hs = usize::from(rd16(h, 0x0a)?);
+    let mut len = usize::from(rd16(h, 0x10)?) * 512;
+    if hs < 0x16 || len == 0 || pcir + hs > len {
+        return Err(Error::BadRomHeader);
+    }
+    let mut last = h[0x15] & 0x80 != 0;
+    // NPDE follows the aligned PCI data structure when present.
+    let ext = (pcir + hs + 15) & !15;
+    let mut header_end = pcir + hs;
+    if ext + 4 <= len && rest.get(ext..ext + 4).is_some_and(|sig| sig == b"NPDE") {
+        let e = checked_span(rest, ext, 12)?;
+        let es = usize::from(rd16(e, 6)?);
+        let n = usize::from(rd16(e, 8)?) * 512;
+        if es < 12 || n == 0 || ext + es > n {
+            return Err(Error::BadRomHeader);
+        }
+        header_end = ext + es;
+        len = n;
+        last = e[0x0a] & 0x80 != 0;
+    }
+    if header_end > len {
+        return Err(Error::BadRomHeader);
+    }
+    checked_span(rest, 0, len)?;
+    Ok(RomImage {
+        len,
+        kind: h[0x14],
+        last,
+    })
+}
+
+/// The logical NVIDIA address space excludes intervening EFI images.
+/// Each span must fit in one non-EFI image, even when two such images
+/// are logically adjacent. No pointer may enter IFR, EFI or padding
+/// following the last declared image.
+struct PascalRom<'a> {
+    rom: &'a [u8],
+    image0: usize,
+}
+
+impl<'a> PascalRom<'a> {
+    fn new(raw: &'a [u8]) -> Result<Self, Error> {
+        let (_, rom) = pci_rom_view(raw)?;
+        // A standalone BIT signature does not establish a valid ROM image.
+        // Reject malformed and headerless input rather than guessing bounds.
+        let first = rom_image(rom, 0)?;
+        if first.kind != 0 || !rom.starts_with(b"\x55\xaa") {
+            return Err(Error::BadRomHeader);
+        }
+        let mut at = 0;
+        loop {
+            let image = rom_image(rom, at)?;
+            at = at.checked_add(image.len).ok_or(Error::Truncated)?;
+            if image.last {
+                break;
+            }
+        }
+        Ok(Self {
+            rom,
+            image0: first.len,
+        })
+    }
+
+    fn legacy(&self) -> &'a [u8] {
+        &self.rom[..self.image0]
+    }
+
+    fn span(&self, logical: usize, bytes: usize) -> Result<&'a [u8], Error> {
+        let mut physical = 0usize;
+        let mut start = 0usize;
+        loop {
+            let image = rom_image(self.rom, physical)?;
+            if image.kind != 3 {
+                let end = start.checked_add(image.len).ok_or(Error::Truncated)?;
+                if logical >= start && logical < end {
+                    let delta = logical - start;
+                    if bytes > image.len - delta {
+                        return Err(Error::Truncated);
+                    }
+                    return checked_span(self.rom, physical + delta, bytes);
+                }
+                start = end;
+            }
+            if image.last {
+                return Err(Error::Truncated);
+            }
+            physical = physical.checked_add(image.len).ok_or(Error::Truncated)?;
+        }
+    }
 }
 
 /// Computes `(image0_len, uefi_skip)` from PCI expansion ROM headers (`_nv059989rm`).
@@ -385,6 +559,419 @@ pub fn parse_devinit_from_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     })
 }
 
+/// GP104 selects gm200_devinit_post in Nouveau's nv134 chipset table.
+/// This is the PMU PIO layout from bios/pmu.c and BIT I, not GV100's
+/// host-DMA application-interface layout. Keep the two ABIs separate.
+#[derive(Clone, Copy, Debug)]
+pub struct PascalDevinit<'a> {
+    pub boot: &'a [u8],
+    pub boot_dest: u32,
+    pub code: &'a [u8],
+    pub code_dest: u32,
+    pub data: &'a [u8],
+    pub data_dest: u32,
+    pub entry: u32,
+    pub args: u32,
+    pub tables: &'a [u8],
+    pub scripts: &'a [u8],
+    // Nouveau pmu_data reads full little-endian words, including the
+    // trailing bytes in ROM when the declared length is not word aligned.
+    pub(crate) tables_pio: &'a [u8],
+    pub(crate) scripts_pio: &'a [u8],
+}
+
+/// Parse the signed DEVINIT application (type 4, PMU target 1) from a
+/// trusted complete board ROM supplied by the caller. Parsing is not
+/// authenticity or proof that this is the ROM of the bound GPU. Unknown
+/// descriptor/token variants are deliberately refused.
+pub fn parse_pascal_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
+    parse_pascal_devinit_map(PascalRom::new(raw)?)
+}
+
+/// PCI device id declared by the ROM's own PCIR record, located the same way the parser locates
+/// it.
+///
+/// The kernel's cold-devinit path has to check that a board ROM belongs to the device it is
+/// bound to, before any PMU write. It cannot re-implement the lookup: the PCIR pointer lives at
+/// offset 0x18 of the *located PCI image*, not of the raw buffer, and an NVGI container can put
+/// that image at 0xa00. This returns the declared id from the same view `parse_board_devinit`
+/// reads, and applies no minimum offset of its own.
+pub fn declared_pci_device(raw: &[u8]) -> Result<u16, Error> {
+    let map = PascalRom::new(raw)?;
+    let legacy = map.legacy();
+    let pcir = usize::from(rd16(legacy, 0x18)?);
+    // PCIR is 4-byte aligned; `+ 6` holds the device id as a 16-bit field.
+    let _ = rd16(legacy, pcir + 4)?;
+    rd16(legacy, pcir + 6)
+}
+
+/// Test-only: the GP104 cold-devinit suite parses a captured board ROM with the P104 device
+/// id. The production build reaches the same parser through `parse_board_devinit` and the
+/// device id decoded from the ROM, so this entry point is not linked into the module.
+#[cfg(test)]
+pub(crate) fn parse_gp104_board_devinit(raw: &[u8]) -> Result<PascalDevinit<'_>, Error> {
+    parse_board_devinit(raw, 0x1b87)
+}
+
+/// Parse the signed DEVINIT application from a board ROM after checking that the ROM
+/// claims the expected PCI device. The caller supplies the device it is bound to, so the
+/// same parser serves GP100 (0x15f8), GP104 (0x1b87) and the rest of the family instead of
+/// trusting a ROM that belongs to some other board.
+pub fn parse_board_devinit(raw: &[u8], device: u16) -> Result<PascalDevinit<'_>, Error> {
+    let map = PascalRom::new(raw)?;
+    let legacy = map.legacy();
+    let pcir = usize::from(rd16(legacy, 0x18)?);
+    if rd16(legacy, pcir + 6)? != device {
+        return Err(Error::WrongPciDevice);
+    }
+    let _ = rd16(legacy, pcir + 4)?;
+    parse_pascal_devinit_map(map)
+}
+
+fn parse_pascal_devinit_map(map: PascalRom<'_>) -> Result<PascalDevinit<'_>, Error> {
+    let rom = map.legacy();
+    let bit = rom
+        .windows(6)
+        .position(|w| w == b"\xff\xb8BIT\x00")
+        .ok_or(Error::NoBitHeader)?;
+    let hdr = *rom.get(bit + 8).ok_or(Error::Truncated)? as usize;
+    let stride = *rom.get(bit + 9).ok_or(Error::Truncated)? as usize;
+    let count = *rom.get(bit + 10).ok_or(Error::Truncated)? as usize;
+    if hdr < 12 || stride < 6 || count == 0 {
+        return Err(Error::NoBitHeader);
+    }
+    checked_span(rom, bit, hdr + stride * count)?;
+    let mut p = None;
+    let mut init = None;
+    for i in 0..count {
+        let off = bit + hdr + i * stride;
+        let e = rom.get(off..off + 6).ok_or(Error::Truncated)?;
+        let size = usize::from(rd16(e, 2)?);
+        let ptr = usize::from(rd16(e, 4)?);
+        let target = match (e[0], e[1]) {
+            (b'p', 2) if size >= 4 => &mut p,
+            (b'I', 1) if size >= 0x1c => &mut init,
+            _ => continue,
+        };
+        if target.replace(map.span(ptr, size)?).is_some() {
+            return Err(Error::BadUcodeDesc);
+        }
+    }
+    let p = p.ok_or(Error::NoFalconDataToken)?;
+    let init = init.ok_or(Error::NoDevinitInterface)?;
+    let tbl = rd32(p, 0)? as usize;
+    if tbl == 0 {
+        return Err(Error::NoPmuLookupTable);
+    }
+    let h = map.span(tbl, 4)?;
+    let (header, stride, count) = (h[1] as usize, h[2] as usize, h[3] as usize);
+    if h[0] != 1 || header < 4 || stride < 6 || count == 0 {
+        return Err(Error::NoPmuLookupTable);
+    }
+    let table = map.span(tbl, header + count * stride)?;
+    let mut desc = None;
+    for i in 0..count {
+        let e = checked_span(table, header + i * stride, 6)?;
+        if e[0] == 4 && e[1] == 1 {
+            let at = rd32(e, 2)? as usize;
+            if at == 0 || desc.replace(at).is_some() {
+                return Err(Error::BadUcodeDesc);
+            }
+        }
+    }
+    let at = desc.ok_or(Error::NoDevinitEntry)?;
+    let d = map.span(at, 0x30)?;
+    let stored = rd32(d, 0)?;
+    if stored == 0 || stored & 1 != 0 {
+        return Err(Error::BadUcodeDesc);
+    }
+    let total = 0x30usize
+        .checked_add(stored as usize)
+        .ok_or(Error::Truncated)?;
+    let payload = &map.span(at, total)?[0x30..];
+    let boot_offset = rd32(d, 0x18)?;
+    let boot_end = rd32(d, 0x1c)?;
+    let boot_size = boot_end
+        .checked_sub(boot_offset)
+        .ok_or(Error::BadUcodeDesc)?;
+    let code_size = rd32(d, 0x20)?;
+    let boot_dest = rd32(d, 0x10)?
+        .checked_add(boot_offset)
+        .ok_or(Error::BadUcodeDesc)?;
+    let code_dest = boot_dest
+        .checked_add(boot_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    let boot = payload.get(..boot_size as usize).ok_or(Error::Truncated)?;
+    let code_end = boot_size
+        .checked_add(code_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    let code = payload
+        .get(boot_size as usize..code_end as usize)
+        .ok_or(Error::Truncated)?;
+    let data_offset = rd32(d, 0x24)?;
+    let data_size = rd32(d, 0x2c)?;
+    let data_end = data_offset
+        .checked_add(data_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    if code_end > data_offset || boot.is_empty() || code.is_empty() || data_size == 0 {
+        return Err(Error::BadUcodeDesc);
+    }
+    let data = payload
+        .get(data_offset as usize..data_end as usize)
+        .ok_or(Error::Truncated)?;
+    let tables_len = usize::from(rd16(init, 0x16)?);
+    let scripts_len = usize::from(rd16(init, 0x1a)?);
+    if tables_len == 0 || scripts_len == 0 {
+        return Err(Error::NoDevinitInterface);
+    }
+    // The entire final word must be present in the same declared image.
+    // Do not synthesize zero padding or read into EFI/another image.
+    let tables_pio = map.span(usize::from(rd16(init, 0x14)?), tables_len.div_ceil(4) * 4)?;
+    let scripts_pio = map.span(usize::from(rd16(init, 0x18)?), scripts_len.div_ceil(4) * 4)?;
+    let tables = &tables_pio[..tables_len];
+    let scripts = &scripts_pio[..scripts_len];
+    Ok(PascalDevinit {
+        boot,
+        boot_dest,
+        code,
+        code_dest,
+        data,
+        data_dest: rd32(d, 0x28)?,
+        entry: rd32(d, 8)?,
+        args: rd32(d, 0xc)?,
+        tables,
+        scripts,
+        tables_pio,
+        scripts_pio,
+    })
+}
+
+#[cfg(test)]
+pub(super) mod pascal_devinit_tests {
+    use super::*;
+    fn put16(rom: &mut [u8], at: usize, word: u16) {
+        rom[at..at + 2].copy_from_slice(&word.to_le_bytes());
+    }
+    fn put32(rom: &mut [u8], at: usize, word: u32) {
+        rom[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    pub(crate) fn pascal_fixture() -> [u8; 0x800] {
+        let mut rom = [0u8; 0x800];
+        rom[0x40..0x46].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x48..0x4b].copy_from_slice(&[12, 6, 2]);
+        rom[0x4c..0x4e].copy_from_slice(&[b'p', 2]);
+        put16(&mut rom, 0x4e, 4);
+        put16(&mut rom, 0x50, 0x100);
+        rom[0x52..0x54].copy_from_slice(&[b'I', 1]);
+        put16(&mut rom, 0x54, 0x1c);
+        put16(&mut rom, 0x56, 0x120);
+        put32(&mut rom, 0x100, 0x180);
+        put16(&mut rom, 0x134, 0x600);
+        put16(&mut rom, 0x136, 0x10);
+        put16(&mut rom, 0x138, 0x620);
+        put16(&mut rom, 0x13a, 0x20);
+        rom[0x180..0x184].copy_from_slice(&[1, 6, 6, 1]);
+        rom[0x186..0x188].copy_from_slice(&[4, 1]);
+        put32(&mut rom, 0x188, 0x200);
+        for (at, value) in [
+            (0x200, 0x300),
+            (0x208, 0),
+            (0x20c, 0x20),
+            (0x210, 0),
+            (0x218, 0),
+            (0x21c, 0x100),
+            (0x220, 0x100),
+            (0x224, 0x200),
+            (0x228, 0),
+            (0x22c, 0x100),
+        ] {
+            put32(&mut rom, at, value);
+        }
+        rom[0x230..0x330].fill(0x11);
+        rom[0x330..0x430].fill(0x22);
+        rom[0x430..0x530].fill(0x33);
+        rom[0x600..0x610].fill(0x44);
+        rom[0x620..0x640].fill(0x55);
+        image_header(&mut rom, false, 0, true, None);
+        rom
+    }
+
+    #[test]
+    fn pascal_bit_p_and_i_have_distinct_layout_from_gv100() {
+        let mut rom = pascal_fixture();
+        let p = parse_pascal_devinit(&rom).unwrap();
+        assert_eq!(p.boot, &[0x11; 256]);
+        assert_eq!(p.code, &[0x22; 256]);
+        assert_eq!(p.data, &[0x33; 256]);
+        assert_eq!(p.tables, &[0x44; 16]);
+        assert_eq!(p.scripts, &[0x55; 32]);
+        assert_eq!(
+            (p.boot_dest, p.code_dest, p.entry, p.args),
+            (0, 0x100, 0, 0x20)
+        );
+        assert!(parse_pascal_devinit(&rom[..0x500]).is_err());
+        put32(&mut rom, 0x224, 0x100);
+        assert!(parse_pascal_devinit(&rom).is_err());
+        put32(&mut rom, 0x224, 0x200);
+        rom[0x187] = 2;
+        assert!(parse_pascal_devinit(&rom).is_err());
+    }
+
+    #[test]
+    fn pascal_non_word_lengths_keep_real_rom_tail_bytes() {
+        let mut rom = pascal_fixture();
+        put16(&mut rom, 0x136, 3);
+        put16(&mut rom, 0x13a, 5);
+        rom[0x603] = 0xa7;
+        rom[0x625..0x628].copy_from_slice(&[0xb1, 0xb2, 0xb3]);
+        let p = parse_pascal_devinit(&rom).unwrap();
+        assert_eq!(p.tables, &[0x44; 3]);
+        assert_eq!(p.tables_pio, &[0x44, 0x44, 0x44, 0xa7]);
+        assert_eq!(p.scripts, &[0x55; 5]);
+        assert_eq!(
+            p.scripts_pio,
+            &[0x55, 0x55, 0x55, 0x55, 0x55, 0xb1, 0xb2, 0xb3]
+        );
+        // Declared logical bytes fit, but the PIO read would cross the
+        // PCI image boundary. Refuse it even if the dump has more data.
+        put16(&mut rom, 0x134, 0x7fd);
+        assert!(parse_pascal_devinit(&rom).is_err());
+    }
+
+    // An image with a PCI data structure at +0x80, optionally an NPDE
+    // overriding the PCI last bit. No proprietary firmware is embedded.
+    fn image_header(
+        rom: &mut [u8],
+        vendor_image: bool,
+        kind: u8,
+        pci_last: bool,
+        npde_last: Option<bool>,
+    ) {
+        let units = (rom.len() / 512) as u16;
+        let (sig, data_sig): (&[u8], &[u8]) = if vendor_image {
+            (b"VN", b"NPDS")
+        } else {
+            (b"\x55\xaa", b"PCIR")
+        };
+        rom[..2].copy_from_slice(sig);
+        put16(rom, 0x18, 0x80);
+        rom[0x80..0x84].copy_from_slice(data_sig);
+        put16(rom, 0x84, 0x10de);
+        put16(rom, 0x86, 0x1b07);
+        put16(rom, 0x8a, 0x18);
+        put16(rom, 0x90, units);
+        rom[0x94] = kind;
+        rom[0x95] = if pci_last { 0x80 } else { 0 };
+        if let Some(last) = npde_last {
+            rom[0xa0..0xa4].copy_from_slice(b"NPDE");
+            put16(rom, 0xa4, 0x101);
+            put16(rom, 0xa6, 0x14);
+            put16(rom, 0xa8, units);
+            rom[0xaa] = if last { 0x80 } else { 0 };
+        }
+    }
+
+    fn expansion_fixture() -> [u8; 0xc00] {
+        let mut rom = [0u8; 0xc00];
+        let fixture = pascal_fixture();
+        rom[..0x200].copy_from_slice(&fixture[..0x200]);
+        // Leave room for NPDS/NPDE in the extension. Logical descriptor
+        // 0x300 is physical 0x500 because image 1 is skipped.
+        rom[0x500..0xb00].copy_from_slice(&fixture[0x200..]);
+        put32(&mut rom, 0x188, 0x300);
+        put16(&mut rom, 0x134, 0x700);
+        put16(&mut rom, 0x138, 0x720);
+        image_header(&mut rom[..0x200], false, 0, false, Some(false));
+        image_header(&mut rom[0x200..0x400], false, 3, true, Some(false));
+        image_header(&mut rom[0x400..], true, 0xe0, true, Some(true));
+        rom
+    }
+
+    fn ifr_fixture(base: usize, version: u8, raw: &mut [u8]) {
+        raw[..4].copy_from_slice(b"NVGI");
+        put32(raw, 4, 0x0010_0000 | (u32::from(version) << 8));
+        put32(raw, 8, 0x18);
+        put32(raw, 0x14, base as u32);
+        // A false BIT marker in the IFR must never be searched.
+        raw[0x30..0x36].copy_from_slice(b"\xff\xb8BIT\x00");
+        raw[base..].copy_from_slice(&expansion_fixture());
+    }
+
+    #[test]
+    fn ifr_v1_v2_rebase_and_skip_efi_with_npde_override() {
+        let mut raw = [0u8; 0x1600];
+        for version in [1, 2] {
+            ifr_fixture(0xa00, version, &mut raw);
+            let (base, view) = pci_rom_view(&raw).unwrap();
+            assert_eq!(base, 0xa00);
+            let wrapped = parse_pascal_devinit(&raw).unwrap();
+            let plain = parse_pascal_devinit(view).unwrap();
+            assert_eq!(wrapped.boot, &[0x11; 256]);
+            assert_eq!(wrapped.code, &[0x22; 256]);
+            assert_eq!(wrapped.data, &[0x33; 256]);
+            assert_eq!(wrapped.tables, &[0x44; 16]);
+            assert_eq!(wrapped.scripts, &[0x55; 32]);
+            assert_eq!(wrapped.boot, plain.boot);
+            assert_eq!(wrapped.code, plain.code);
+            assert_eq!(wrapped.data, plain.data);
+            assert_eq!(wrapped.tables, plain.tables);
+            assert_eq!(wrapped.scripts, plain.scripts);
+            assert_eq!(wrapped.args, plain.args);
+        }
+        // A different declared prefix works too.
+        let mut shorter = [0u8; 0xe00];
+        ifr_fixture(0x200, 2, &mut shorter);
+        assert_eq!(parse_pascal_devinit(&shorter).unwrap().boot, &[0x11; 256]);
+    }
+
+    #[test]
+    fn ifr_v3_uses_rfrd_directory() {
+        let mut raw = [0u8; 0x2000];
+        ifr_fixture(0x1400, 3, &mut raw);
+        put32(&mut raw, 0x18, 0x200);
+        raw[0x1200..0x1204].copy_from_slice(b"RFRD");
+        put32(&mut raw, 0x1208, 0x1400);
+        assert_eq!(parse_pascal_devinit(&raw).unwrap().data, &[0x33; 256]);
+        raw[0x1200] = 0;
+        assert_eq!(pci_rom_view(&raw), Err(Error::BadRomHeader));
+    }
+
+    #[test]
+    fn ifr_and_image_boundaries_fail_closed() {
+        let mut raw = [0u8; 0x1600];
+        ifr_fixture(0xa00, 2, &mut raw);
+        assert!(parse_pascal_devinit(&raw[..raw.len() - 1]).is_err());
+        let mut invalid = expansion_fixture();
+        invalid[0] = 0;
+        assert!(parse_pascal_devinit(&invalid).is_err());
+        put32(&mut raw, 0x14, 0xffff_fe00);
+        assert!(parse_pascal_devinit(&raw).is_err());
+        put32(&mut raw, 0x14, 0x10);
+        assert!(parse_pascal_devinit(&raw).is_err());
+        put32(&mut raw, 0x14, 0xa00);
+        raw[5] = 9;
+        assert_eq!(pci_rom_view(&raw), Err(Error::UnsupportedIfrVersion));
+        raw[5] = 2;
+        let rom = &mut raw[0xa00..];
+        let map = PascalRom::new(rom).unwrap();
+        assert!(map.span(0x1ff, 2).is_err());
+        assert!(map.span(0x9ff, 2).is_err());
+        assert!(map.span(0xa00, 1).is_err());
+        assert!(map.span(usize::MAX, 2).is_err());
+        assert_eq!(map.span(0x300 + 0x30, 1).unwrap(), &[0x11]);
+        // Descriptor header fits but header+payload crosses the image end.
+        put32(rom, 0x500, 0x800);
+        assert!(parse_pascal_devinit(rom).is_err());
+        put32(rom, 0x500, 0x300);
+        // Zero image length and invalid NPDE length are fatal.
+        put16(rom, 0x490, 0);
+        assert!(parse_pascal_devinit(rom).is_err());
+        put16(rom, 0x490, 4);
+        put16(rom, 0x4a8, 0);
+        assert!(parse_pascal_devinit(rom).is_err());
+    }
+}
+
 fn zero_bytes(dst: &mut [u8]) {
     for b in dst.iter_mut() {
         *b = core::hint::black_box(0);
@@ -500,17 +1087,24 @@ pub fn pack_devinit_buffers(
 
 /// Exact `_nv000286rm` 0x54-byte `RM_FLCN_BL_DMEM_DESC` for PMU HS Devinit.
 pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -> [u8; 0x54] {
-    let mut desc = [0u8; 0x54];
-    desc[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
-    desc[0x24..0x2c].copy_from_slice(&code_dma.to_le_bytes());
-    desc[0x2c..0x30].copy_from_slice(&packed.non_sec_code_off.to_le_bytes());
-    desc[0x30..0x34].copy_from_slice(&packed.non_sec_code_size.to_le_bytes());
-    desc[0x34..0x38].copy_from_slice(&packed.sec_code_off.to_le_bytes());
-    desc[0x38..0x3c].copy_from_slice(&packed.sec_code_size.to_le_bytes());
-    desc[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
-    desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
-    desc[0x48..0x4c].copy_from_slice(&packed.data_buf_size.to_le_bytes());
-    desc
+    super::falcon_bl_dmem::Descriptor {
+        reserved: [0; 4],
+        signature: [0; 4],
+        context_dma: 4,
+        code_dma_base: code_dma,
+        layout: super::falcon_bl_dmem::ImageLayout {
+            non_secure_code_offset: packed.non_sec_code_off,
+            non_secure_code_size: packed.non_sec_code_size,
+            secure_code_offset: packed.sec_code_off,
+            secure_code_size: packed.sec_code_size,
+            code_entry_point: 0,
+            data_size: packed.data_buf_size,
+        },
+        data_dma_base: data_dma,
+        argc: 0,
+        argv: 0,
+    }
+    .serialize()
 }
 
 // ---------------------------------------------------------------------------

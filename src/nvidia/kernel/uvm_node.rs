@@ -459,6 +459,16 @@ fn v3_tables(_gpu_id: u32) -> bool {
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 
+/// Caller holds the RM node mutex followed by the UVM node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_scratch_vm_clean(gpu: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .all(|tree| !tree.active || tree.gpu_id != gpu)
+    }
+}
+
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
 /// address, so nothing a later file does finds or reuses them.
 const KEPT_OWNER: usize = usize::MAX;
@@ -476,6 +486,13 @@ fn keeps_memory(owner: usize) -> bool {
 /// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`).
 fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     tree.active && tree.owner == owner && tree.hold.takes_new_mappings()
+}
+
+fn takes_fault_mappings(tree: &SysmemPageTree, owner: usize, faulting_gpu: u32) -> bool {
+    tree.active
+        && tree.hold.takes_new_mappings()
+        && (faulting_gpu == 0 || tree.gpu_id == faulting_gpu)
+        && (owner == 0 || tree.owner == 0 || tree.owner == owner)
 }
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
@@ -601,6 +618,10 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
 }
 
 fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+        return None;
+    }
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
         return Some(&mut trees.as_mut_slice()[pos]);
@@ -1803,11 +1824,9 @@ impl FaultPageMapper for ManagedFaultMapper {
             r.active
                 && va >= r.base
                 && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-                && trees_ro.iter().any(|t| {
-                    t.active
-                        && (self.faulting_gpu_id == 0 || t.gpu_id == self.faulting_gpu_id)
-                        && (r.owner == 0 || t.owner == 0 || t.owner == r.owner)
-                })
+                && trees_ro
+                    .iter()
+                    .any(|tree| takes_fault_mappings(tree, r.owner, self.faulting_gpu_id))
         }) else {
             return FaultMapResult::Cancel;
         };
@@ -1828,13 +1847,7 @@ impl FaultPageMapper for ManagedFaultMapper {
         let mut target_pdb = 0u64;
         let mut active_trees = 0u32;
         for tree in trees.iter_mut() {
-            if !tree.active {
-                continue;
-            }
-            if self.faulting_gpu_id != 0 && tree.gpu_id != self.faulting_gpu_id {
-                continue;
-            }
-            if range.owner != 0 && tree.owner != 0 && tree.owner != range.owner {
+            if !takes_fault_mappings(tree, range.owner, self.faulting_gpu_id) {
                 continue;
             }
             {

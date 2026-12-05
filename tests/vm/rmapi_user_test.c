@@ -315,6 +315,8 @@ int main(void)
     CHECK(make(fd, client, hdev, hbin, 0x2081, NULL) == 0x36);
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
+    /* GV100 advertises 0x85b6, but the replacement has no constructor yet. */
+    CHECK(make(fd, client, hsub, 0, 0x85b6, NULL) == 0x56);
     /* A class without a constructor: GK110_SUBDEVICE_GRAPHICS (0xa0e0) is Kepler-only, so
      * the original refuses it here too (unsupported class -> NOT_SUPPORTED, 0x56). */
     CHECK(make(fd, client, hsub, 0, 0xa0e0, NULL) == 0x56);

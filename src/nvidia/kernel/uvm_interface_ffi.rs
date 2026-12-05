@@ -58,6 +58,59 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
 }
 
+/// Caller holds the RM API mutex. A descriptor can retain issued PMA pages
+/// after the runtime engine exits; require absence rather than a zero refcount.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_scratch_pma_clean(gpu: u32) -> bool {
+    unsafe { iface_mut().gpu_uuid_by_id(gpu).is_none() }
+}
+
+/// Future opt-in publisher. Only a verified runtime owning the registered
+/// scratch range may call this, with the RM API mutex already held. The
+/// diagnostic preflight never invokes it or publishes a PMA device.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn register_gp104_scratch(
+    lease: &crate::gpu::GpuLease,
+    desc: UvmGpuDescriptor,
+    acr: &crate::gp104_sec2::Retained,
+) -> Result<(), NvStatus> {
+    use nv_rs_core::uvm::interface_dispatch::{PmaOwner, NV_ERR_INVALID_OBJECT_HANDLE};
+
+    let pci = lease
+        .pci_identity()
+        .map_err(|_| NV_ERR_INVALID_OBJECT_HANDLE)?;
+    let key = crate::gpu_registry::key_for(lease).map_err(|_| NV_ERR_INVALID_OBJECT_HANDLE)?;
+    let fixed_limit = u64::from(crate::adapter_start::effective_vram_limit_mb(
+        lease.pci_token(),
+    )) << 20;
+    if desc.gpu_id != pci.gpu_id() || fixed_limit == 0 || desc.fb_size_bytes != fixed_limit {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let reservation = crate::gpu_registry::live_gp104_reservation(PmaOwner {
+        slot: key.index(),
+        generation: key.generation(),
+    })
+    .ok_or(NV_ERR_INVALID_OBJECT_HANDLE)?;
+    if !acr.has_verified_fecs() || acr.pma_binding(lease) != Some(reservation) {
+        return Err(NV_ERR_INVALID_OBJECT_HANDLE);
+    }
+    let iface = unsafe { iface_mut() };
+    iface.add_gp104_scratch_gpu(desc, reservation)?;
+    iface.set_gpu_pma_base(&desc.uuid, (desc.fb_size_bytes / 2) & !0x1f_ffff);
+    Ok(())
+}
+
+/// Called after the exact owner key has been unpublished and the registry
+/// spinlock has been released. Only the matching opt-in descriptor is retired.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retire_gp104_scratch(owner: nv_rs_core::uvm::interface_dispatch::PmaOwner) {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut().retire_gp104_scratch_gpu(owner);
+    }
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// # Safety
@@ -76,6 +129,10 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
 ) {
+    #[cfg(not(nv_rs_edu_guest))]
+    if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+        return;
+    }
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.gpu_id = gpu_id;
@@ -387,18 +444,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
+pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys_checked(
     va_space: u64,
     length: u64,
     page_phys_list: *const u64,
     page_count: u64,
     gpu_va_out: *mut u64,
     alloc_info: *mut UvmGpuAllocInfo,
+    retain_backing: *mut bool,
 ) -> u32 {
     unsafe {
-        if gpu_va_out.is_null() || alloc_info.is_null() {
+        if gpu_va_out.is_null() || alloc_info.is_null() || retain_backing.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        *retain_backing = false;
         if page_count > 0 && page_phys_list.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
@@ -408,6 +467,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
         };
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        let previous_alloc_info = *alloc_info;
         match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
             Ok(va) => {
                 if !page_phys_list.is_null() && page_count_usize > 0 {
@@ -415,8 +475,27 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
                         if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
                             let pages =
                                 core::slice::from_raw_parts(page_phys_list, page_count_usize);
-                            let _ =
-                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages);
+                            use crate::rmapi_engine::UvmPageMapError;
+
+                            if let Err(error) =
+                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages)
+                            {
+                                *alloc_info = previous_alloc_info;
+                                if matches!(error, UvmPageMapError::BackingMayBeMapped(_)) {
+                                    // Keep the private allocation record until VA space
+                                    // teardown. The bridge keeps its backing even then.
+                                    *retain_backing = true;
+                                } else {
+                                    iface.memory_free(va_space, va);
+                                }
+                                return match error {
+                                    UvmPageMapError::Unavailable => nv_rs_core::uvm::status::INVALID_STATE.0,
+                                    UvmPageMapError::NoMemory => 0x51,
+                                    UvmPageMapError::GpuLost => 0x0f,
+                                    UvmPageMapError::BackingMayBeMapped(status)
+                                    | UvmPageMapError::Rejected(status) => status.0,
+                                };
+                            }
                         }
                     }
                 }
@@ -1850,7 +1929,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_pma_pin_pages(
             slice::from_raw_parts(pages_ptr, page_count)
         };
         let _guard = LockGuard::acquire();
-        iface_mut().pma_pin_pages(pma, pages, page_size).0
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(binding) = iface.pma_scratch_reservation(pma) {
+            let live = crate::gpu_registry::live_gp104_reservation(binding.owner);
+            return iface
+                .pma_pin_pages_with_owner(pma, pages, page_size, live)
+                .0;
+        }
+        iface.pma_pin_pages(pma, pages, page_size).0
     }
 }
 
@@ -2867,7 +2954,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
             i += 1;
         }
         let mut tag = [0u8; 16];
-        aes256_gcm_crypt(&ctx.enc_key, &nonce, &[], input, output, len, true, &mut tag);
+        aes256_gcm_crypt(
+            &ctx.enc_key,
+            &nonce,
+            &[],
+            input,
+            output,
+            len,
+            true,
+            &mut tag,
+        );
         let mut j = 0usize;
         while j < 16 {
             ctx.last_tag[j] = tag[j];

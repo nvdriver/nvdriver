@@ -118,6 +118,153 @@ pub fn read_vram_bytes_for_family(
     }
 }
 
+/// Maximum raw register/value pairs exported by one GP100 FBPA topology snapshot.
+/// This reader captures raw evidence without deciding capacity. The diagnostic
+/// exporter reports it and the private handoff validates it before admitting VRAM.
+pub const GP100_FBPA_SNAPSHOT_MAX_RECORDS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp100FbpaSnapshotError {
+    Read = 1,
+    Invalid = 2,
+    Geometry = 3,
+    LogLimit = 4,
+}
+
+pub struct Gp100FbpaSnapshot<'a> {
+    records: &'a mut [(u32, u32)],
+    count: u8,
+    error: Option<Gp100FbpaSnapshotError>,
+}
+
+impl<'a> Gp100FbpaSnapshot<'a> {
+    pub fn new(records: &'a mut [(u32, u32)]) -> Self {
+        Self {
+            records,
+            count: 0,
+            error: None,
+        }
+    }
+
+    pub fn records(&self) -> &[(u32, u32)] {
+        &self.records[..usize::from(self.count)]
+    }
+
+    pub fn status(&self) -> u32 {
+        (self.error.map_or(0, |error| error as u32) << 16) | u32::from(self.count)
+    }
+
+    pub fn complete(&self) -> bool {
+        self.error.is_none()
+    }
+
+    fn push(&mut self, register: u32, value: u32) {
+        let index = usize::from(self.count);
+        self.records[index] = (register, value);
+        self.count += 1;
+    }
+}
+
+/// Capture the raw GP100 FBPA topology inputs used by Nouveau v6.8.
+///
+/// Register order follows `gm200_ram_new_()` and `gp100_ram_new_()`: FBP count,
+/// FBP/FBPA disable masks, LTC geometry, per-active-FBP LTC masks, then the
+/// amount register for every active FBPA. No capacity is inferred here.
+pub fn capture_gp100_fbpa_snapshot(
+    snapshot: &mut Gp100FbpaSnapshot<'_>,
+    mut read32: impl FnMut(u32) -> Option<u32>,
+) {
+    snapshot.count = 0;
+    snapshot.error = None;
+    if snapshot.records.len() < 5 {
+        snapshot.error = Some(Gp100FbpaSnapshotError::LogLimit);
+        return;
+    }
+    let valid = |value: u32| value != 0xffff_ffff && (value >> 20) != 0xbad;
+    let mut read = |register: u32| -> Option<u32> {
+        let value = read32(register)?;
+        valid(value).then_some(value)
+    };
+    let Some(fbp_count_raw) = read(0x0002_2438) else {
+        snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+        return;
+    };
+    let Some(fbp_disable) = read(0x0002_1d38) else {
+        snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+        return;
+    };
+    let Some(ltc_count_raw) = read(0x0002_2450) else {
+        snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+        return;
+    };
+    let Some(fbpa_per_fbp_raw) = read(0x0002_2458) else {
+        snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+        return;
+    };
+    let Some(fbpa_disable) = read(0x0002_1c14) else {
+        snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+        return;
+    };
+    for pair in [
+        (0x0002_2438, fbp_count_raw),
+        (0x0002_1d38, fbp_disable),
+        (0x0002_2450, ltc_count_raw),
+        (0x0002_2458, fbpa_per_fbp_raw),
+        (0x0002_1c14, fbpa_disable),
+    ] {
+        snapshot.push(pair.0, pair.1);
+    }
+
+    let fbp_count = fbp_count_raw & 0x1f;
+    let ltc_count = ltc_count_raw & 0x1f;
+    let fbpa_per_fbp = fbpa_per_fbp_raw & 0x1f;
+    if fbp_count == 0
+        || fbp_count > 16
+        || ltc_count == 0
+        || ltc_count > 16
+        || fbpa_per_fbp == 0
+        || fbpa_per_fbp > 8
+        || fbp_count * fbpa_per_fbp > u32::BITS
+    {
+        snapshot.error = Some(Gp100FbpaSnapshotError::Geometry);
+        return;
+    }
+    let active_fbps = (0..fbp_count).filter(|fbp| fbp_disable & (1 << fbp) == 0);
+    let active_fbpas = active_fbps
+        .clone()
+        .flat_map(|fbp| (0..fbpa_per_fbp).map(move |fbpa| fbp * fbpa_per_fbp + fbpa))
+        .filter(|fbpa| fbpa_disable & (1 << fbpa) == 0);
+    let required = 5 + active_fbps.clone().count() + active_fbpas.clone().count();
+    if required > snapshot.records.len().min(GP100_FBPA_SNAPSHOT_MAX_RECORDS) {
+        snapshot.error = Some(Gp100FbpaSnapshotError::LogLimit);
+        return;
+    }
+    for fbp in active_fbps {
+        let register = 0x0002_1d70 + fbp * 4;
+        let Some(value) = read(register) else {
+            snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+            return;
+        };
+        if ((!value) & ((1 << ltc_count) - 1)) == 0 {
+            snapshot.error = Some(Gp100FbpaSnapshotError::Invalid);
+            return;
+        }
+        snapshot.push(register, value);
+    }
+    for fbpa in active_fbpas {
+        let register = 0x0090_020c + fbpa * 0x4000;
+        let Some(value) = read(register) else {
+            snapshot.error = Some(Gp100FbpaSnapshotError::Read);
+            return;
+        };
+        if value & 0x000f_ffff == 0 {
+            snapshot.error = Some(Gp100FbpaSnapshotError::Invalid);
+            return;
+        }
+        snapshot.push(register, value);
+    }
+}
+
 /// Clamps detected physical VRAM size downward when an opt-in `vram_limit_mb` override is set
 /// (`#174`: allows unlocked CMP 100-100 / CMP 170HX cards with defective upper HBM banks to clamp
 /// cleanly to their verified good ceiling as a single source of truth; never exceeds `detected_bytes`).
@@ -501,6 +648,15 @@ impl<'a, const N: usize> Heap<'a, N> {
 }
 #[cfg(test)]
 mod tests {
+    fn read_fbpa_fixture(
+        records: &mut [(u32, u32)],
+        read: impl FnMut(u32) -> Option<u32>,
+    ) -> Gp100FbpaSnapshot<'_> {
+        let mut snapshot = Gp100FbpaSnapshot::new(records);
+        capture_gp100_fbpa_snapshot(&mut snapshot, read);
+        snapshot
+    }
+
     extern crate std;
     use super::*;
     struct Io {
@@ -776,5 +932,63 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+
+        // GP100 diagnostic export preserves raw Nouveau topology inputs, in
+        // deterministic order, without deriving or admitting a capacity.
+        let mut records = [(0, 0); GP100_FBPA_SNAPSHOT_MAX_RECORDS];
+        let snapshot = read_fbpa_fixture(&mut records, |register| match register {
+            0x0002_2438 => Some(4),
+            0x0002_1d38 => Some(0),
+            0x0002_2450 => Some(2),
+            0x0002_2458 => Some(2),
+            0x0002_1c14 => Some(0),
+            0x0002_1d70..=0x0002_1d7c => Some(0),
+            0x0090_020c..=0x0091_c20c if (register - 0x0090_020c) % 0x4000 == 0 => Some(2048),
+            _ => None,
+        });
+        assert!(snapshot.complete());
+        assert_eq!(snapshot.records().len(), 17);
+        assert_eq!(snapshot.records()[0], (0x0002_2438, 4));
+        assert_eq!(snapshot.records()[5], (0x0002_1d70, 0));
+        assert_eq!(snapshot.records()[16], (0x0091_c20c, 2048));
+        assert_eq!(snapshot.status(), 17);
+
+        let mut records = [(0, 0); GP100_FBPA_SNAPSHOT_MAX_RECORDS];
+        let limited = read_fbpa_fixture(&mut records, |register| match register {
+            0x0002_2438 => Some(16),
+            0x0002_1d38 => Some(0),
+            0x0002_2450 => Some(2),
+            0x0002_2458 => Some(2),
+            0x0002_1c14 => Some(0),
+            _ => panic!("dynamic register read after log-limit decision: {register:#x}"),
+        });
+        assert_eq!(limited.error, Some(Gp100FbpaSnapshotError::LogLimit));
+        assert_eq!(limited.records().len(), 5);
+    }
+
+    #[test]
+    fn gp100_fbpa_rejects_oversized_masks_and_skips_disabled_fbp() {
+        let mut records = [(0, 0); GP100_FBPA_SNAPSHOT_MAX_RECORDS];
+        let oversized = read_fbpa_fixture(&mut records, |register| match register {
+            0x0002_2438 => Some(16),
+            0x0002_1d38 => Some(0),
+            0x0002_2450 => Some(2),
+            0x0002_2458 => Some(8),
+            0x0002_1c14 => Some(0),
+            _ => panic!("dynamic register read for oversized topology: {register:#x}"),
+        });
+        assert_eq!(oversized.error, Some(Gp100FbpaSnapshotError::Geometry));
+
+        let mut records = [(0, 0); GP100_FBPA_SNAPSHOT_MAX_RECORDS];
+        let disabled = read_fbpa_fixture(&mut records, |register| match register {
+            0x0002_2438 => Some(2),
+            0x0002_1d38 => Some(2),
+            0x0002_2450 | 0x0002_2458 => Some(1),
+            0x0002_1c14 | 0x0002_1d70 => Some(0),
+            0x0090_020c => Some(8192),
+            _ => panic!("register read for a disabled FBP: {register:#x}"),
+        });
+        assert!(disabled.complete());
+        assert_eq!(disabled.records().len(), 7);
     }
 }

@@ -15,6 +15,9 @@
 #endif
 #include "ioctl_policy.h"
 #include "pci_driver.h"
+#include "gp104_cold.h"
+#include "gp100_cold.h"
+#include "cold_owner_lifecycle.h"
 #include "gpu_owner.h"
 #include "file_cleanup.h"
 #include "event_work_adapter.h"
@@ -206,9 +209,32 @@ static void drain_software_manager(void)
         msleep(20);
     }
 }
+static const struct nv_rs_cold_owner_lifecycle_ops gp104_cold_owner_ops = {
+    .queue_init = nv_rs_gpu_owner_queue_init,
+    .queue_destroy = nv_rs_gpu_owner_queue_destroy,
+    .driver_register = nv_rs_gp104_cold_register,
+    .driver_unregister = nv_rs_gp104_cold_unregister,
+};
+static const struct nv_rs_cold_owner_lifecycle_ops gp100_cold_owner_ops = {
+    .queue_init = nv_rs_gpu_owner_queue_init,
+    .queue_destroy = nv_rs_gpu_owner_queue_destroy,
+    .driver_register = nv_rs_gp100_cold_register,
+    .driver_unregister = nv_rs_gp100_cold_unregister,
+};
 static int __init nvidia_rs_init(void)
 {
     int status;
+
+    if (!nv_rs_gp100_cold_options_valid() || !nv_rs_gp104_same_owner_options_valid() ||
+        nv_rs_gp104_cold_enabled() + nv_rs_gp104_same_owner_enabled() +
+        nv_rs_gp100_cold_enabled() > 1)
+        return -EINVAL;
+    if (nv_rs_gp104_same_owner_enabled())
+        return nv_rs_pci_gp104_probe_register();
+    if (nv_rs_gp104_cold_enabled())
+        return nv_rs_cold_owner_register(&gp104_cold_owner_ops);
+    if (nv_rs_gp100_cold_enabled())
+        return nv_rs_cold_owner_register(&gp100_cold_owner_ops);
     protocol_version = nv_rs_protocol_version();
     if (nv_rs_gpu_capabilities() != 0 || nv_rs_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_device_size() > 1048576 || nv_rs_file_size() > 65536)
@@ -255,6 +281,18 @@ fail_queue:
 }
 static void __exit nvidia_rs_exit(void)
 {
+    if (nv_rs_gp104_same_owner_enabled()) {
+        nv_rs_pci_gp104_probe_unregister();
+        return;
+    }
+    if (nv_rs_gp104_cold_enabled()) {
+        nv_rs_cold_owner_unregister(&gp104_cold_owner_ops);
+        return;
+    }
+    if (nv_rs_gp100_cold_enabled()) {
+        nv_rs_cold_owner_unregister(&gp100_cold_owner_ops);
+        return;
+    }
     misc_deregister(&nv_rs_control);
     nv_rs_pci_driver_unregister();
     nv_rs_uvm_node_exit();

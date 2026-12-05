@@ -3,6 +3,8 @@
 mod clock_store;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
+#[path = "../offline/gp104_preflight_disabled.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 use clock_store::{Capacity, ClockStore, InitialRegion, Providers};

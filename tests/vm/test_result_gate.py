@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
-from guest_results import validate_guest_results
+from guest_results import RMAPI_USER_CHECKS, validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
@@ -75,7 +75,11 @@ class ResultGate(unittest.TestCase):
                                     serial + "\nBUG: scheduling while atomic\n",
                                     serial + "\nuse-after-free\n",
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
-                                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
+                                    serial.replace(
+                                        f'NV_RS_VM_RMAPI_PASS {{"checks":{RMAPI_USER_CHECKS}',
+                                        f'NV_RS_VM_RMAPI_PASS {{"checks":{RMAPI_USER_CHECKS - 1}',
+                                        1,
+                                    ),
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"):
                 self.assertTrue(validate_guest_results(results, modified_serial, iommu))
             self.assertTrue(validate_guest_results(results[:1], serial, iommu))

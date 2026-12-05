@@ -3137,6 +3137,22 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x20803801 `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm` [D], 1928 bytes).
+/// TPC mask for a logical GPC selector, or `None` when the selector is out of range for this
+/// architecture.
+///
+/// `CMD_GPU_GET_FERMI_TPC_INFO` (0x20800138) forwards to `CMD_GR_TPC_MASK` (0x2080122b), so both
+/// ask this one question. A valid selector returns its mask. A selector past the active topology
+/// answers zero on GP104 (`0x130:4`), as stock selector 0x1f does, and is refused elsewhere.
+pub fn tpc_mask_for(facts: &GpuFacts, fs: &GrFloorsweeping, gpc_id: u32) -> Option<u32> {
+    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
+        return Some(fs.tpc_masks[gpc_id as usize]);
+    }
+    if facts.arch()[..2] == [0x130, 4] {
+        return Some(0);
+    }
+    None
+}
+
 pub fn grmgr_fs_info(fs: &GrFloorsweeping, params: &mut [u8]) -> NvStatus {
     let num_queries = u16::from_le_bytes([params[0], params[1]]) as usize;
     if num_queries > 0x60 {
@@ -4243,6 +4259,15 @@ impl<const N: usize, A: RmAlloc> Default for GpuClasses<N, A> {
 }
 
 impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
+    /// A clean-owner diagnostic must not coexist with existing GPU-bound
+    /// RM objects, including device-default and explicit address spaces.
+    pub fn has_bound_objects(&self, gpu: u32) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.gpu_id == gpu)
+    }
+
     pub const fn new() -> Self {
         Self {
             entries: Slab::new(),
@@ -8206,16 +8231,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
+            // It has to answer the way the command it forwards to does, including the selector
+            // past the active topology, or the same query succeeds through one selector and
+            // fails through the other.
             CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
-                Some(fs) => {
-                    let gpc_id = get(params, 0);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 4, fs.tpc_masks[gpc_id as usize]);
+                Some(fs) => match tpc_mask_for(&gpu, fs, get(params, 0)) {
+                    Some(mask) => {
+                        put(params, 4, mask);
                         status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
                     }
-                }
+                    None => status::INVALID_ARGUMENT,
+                },
                 None => status::NOT_SUPPORTED,
             },
             // 0x20800143 `_nv057903rm` [A]: 1 sets GPU+0x1e38=1, 2 clears it, else INVALID_ARGUMENT.
@@ -8255,6 +8281,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let gpc_id = get(params, 0x10);
                     if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
+                        status::OK
+                    } else if gpu.arch()[..2] == [0x130, 4] {
+                        // Stock selector 0x1f returns a zero mask successfully
+                        // when the logical GPC index exceeds the active topology.
+                        put(params, 0x14, 0);
                         status::OK
                     } else {
                         status::INVALID_ARGUMENT

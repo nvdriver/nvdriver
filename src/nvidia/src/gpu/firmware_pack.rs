@@ -47,6 +47,73 @@ pub struct Pack<'a> {
     count: u32,
 }
 
+pub const GP100_ACR_IMAGE_BUNDLE: u32 = 0x0114_3290;
+pub const GP100_ACR_SIGNATURE_BUNDLE: u32 = 0x0114_31b8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100AcrInventory {
+    pub records: u32,
+    pub image_decoded_bytes: u32,
+    pub metadata_bytes: u32,
+    pub signature_mask: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gp100AcrInventoryError {
+    Image,
+    Metadata,
+    SignatureLocation,
+    Signature,
+    PatchBounds,
+}
+
+/// Qualify only the immutable inputs consumed by `run_legacy_acr_hs_falcon`.
+/// This neither authenticates firmware nor establishes that PMU/ACR can run.
+pub fn gp100_acr_inventory(pack: &Pack<'_>) -> Result<Gp100AcrInventory, Gp100AcrInventoryError> {
+    let image = pack
+        .tagged(GP100_ACR_IMAGE_BUNDLE, 0x23)
+        .filter(|record| record.header.decoded_size >= 16 && !record.stored.is_empty())
+        .ok_or(Gp100AcrInventoryError::Image)?;
+    let metadata = pack
+        .tagged(GP100_ACR_IMAGE_BUNDLE, 0x18)
+        .filter(|record| record.header.decoded_size >= 36 && !record.stored.is_empty())
+        .ok_or(Gp100AcrInventoryError::Metadata)?;
+    let location = pack
+        .tagged(GP100_ACR_SIGNATURE_BUNDLE, 0x3b)
+        .filter(|record| record.stored.len() >= 4)
+        .ok_or(Gp100AcrInventoryError::SignatureLocation)?;
+    let patch = word(location.stored, 0) as usize;
+    if patch
+        .checked_add(16)
+        .filter(|end| *end <= image.header.decoded_size as usize)
+        .is_none()
+    {
+        return Err(Gp100AcrInventoryError::PatchBounds);
+    }
+    let mut signature_mask = 0;
+    if pack
+        .tagged(GP100_ACR_SIGNATURE_BUNDLE, 0x39)
+        .is_some_and(|record| record.stored.len() >= 16)
+    {
+        signature_mask |= 1;
+    }
+    if pack
+        .tagged(GP100_ACR_SIGNATURE_BUNDLE, 0x3d)
+        .is_some_and(|record| record.stored.len() >= 16)
+    {
+        signature_mask |= 2;
+    }
+    if signature_mask == 0 {
+        return Err(Gp100AcrInventoryError::Signature);
+    }
+    Ok(Gp100AcrInventory {
+        records: pack.len(),
+        image_decoded_bytes: image.header.decoded_size,
+        metadata_bytes: metadata.header.decoded_size,
+        signature_mask,
+    })
+}
+
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
@@ -236,6 +303,78 @@ mod tests {
         assert_eq!(Pack::parse(&duplicate).unwrap_err(), Error::Duplicate(7));
         let unequal = build(&[(7, 0, 0, 5, 0x2, &[1])]);
         assert_eq!(Pack::parse(&unequal).unwrap_err(), Error::Size(7));
+    }
+
+    #[test]
+    fn gp100_acr_inventory_requires_the_exact_non_executing_inputs() {
+        let rows = [
+            (1, GP100_ACR_IMAGE_BUNDLE, 0x23, 0x3000, 0xb, &[1, 2][..]),
+            (2, GP100_ACR_IMAGE_BUNDLE, 0x18, 36, 0xb, &[0; 36][..]),
+            (
+                3,
+                GP100_ACR_SIGNATURE_BUNDLE,
+                0x3b,
+                4,
+                0xa,
+                &[0x20, 0, 0, 0][..],
+            ),
+            (4, GP100_ACR_SIGNATURE_BUNDLE, 0x39, 16, 0xa, &[3; 16][..]),
+            (5, GP100_ACR_SIGNATURE_BUNDLE, 0x3d, 16, 0xa, &[4; 16][..]),
+        ];
+        let bytes = build(&rows);
+        assert_eq!(
+            gp100_acr_inventory(&Pack::parse(&bytes).unwrap()).unwrap(),
+            Gp100AcrInventory {
+                records: 5,
+                image_decoded_bytes: 0x3000,
+                metadata_bytes: 36,
+                signature_mask: 3,
+            }
+        );
+        for missing in 0..3 {
+            let subset: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| (index != missing).then_some(*row))
+                .collect();
+            assert!(gp100_acr_inventory(&Pack::parse(&build(&subset)).unwrap()).is_err());
+        }
+        let no_signatures = build(&rows[..3]);
+        assert_eq!(
+            gp100_acr_inventory(&Pack::parse(&no_signatures).unwrap()),
+            Err(Gp100AcrInventoryError::Signature)
+        );
+        let mut bad_location = rows;
+        bad_location[2] = (
+            3,
+            GP100_ACR_SIGNATURE_BUNDLE,
+            0x3b,
+            4,
+            0xa,
+            &[0xf8, 0x2f, 0, 0],
+        );
+        assert_eq!(
+            gp100_acr_inventory(&Pack::parse(&build(&bad_location)).unwrap()),
+            Err(Gp100AcrInventoryError::PatchBounds)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the extracted GP100 firmware container"]
+    fn extracted_gp100_inventory_matches_the_installed_inputs() {
+        let path =
+            std::env::var_os("NV_RS_GP100_FIRMWARE").expect("set NV_RS_GP100_FIRMWARE to gp100.fw");
+        let bytes = std::fs::read(path).unwrap();
+        let inventory = gp100_acr_inventory(&Pack::parse(&bytes).unwrap()).unwrap();
+        assert_eq!(
+            inventory,
+            Gp100AcrInventory {
+                records: 10,
+                image_decoded_bytes: 12_288,
+                metadata_bytes: 36,
+                signature_mask: 3,
+            }
+        );
     }
 
     #[test]

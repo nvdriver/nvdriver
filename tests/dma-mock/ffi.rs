@@ -172,6 +172,9 @@ fn actual_rust_backend_links_actual_c_adapter() {
     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "../offline/gp104_preflight_disabled.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 #[allow(dead_code)]
 mod kernel_gpu;
@@ -275,6 +278,98 @@ fn gpu_storage_leases_block_unique_close_and_retry_removed_cleanup() {
             Err(-19)
         ));
         kernel_gpu::nv_rs_gpu_retry_cleanup(gpu);
+        assert_eq!(destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(close_result.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn private_gp100_owner_is_pinned_locked_and_has_no_dma() {
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    struct PrivateOwner {
+        gpu: *mut core::mem::MaybeUninit<kernel_gpu::KernelGpu>,
+        pci: *mut c_void,
+        locked: AtomicBool,
+        destroyed: *const AtomicU32,
+        close_result: *const AtomicI32,
+    }
+    unsafe extern "C" fn destroy(owner: *mut c_void) {
+        unsafe {
+            let owner = Box::from_raw(owner.cast::<PrivateOwner>());
+            (*owner.close_result).store(fixture_pci_close(owner.pci), Ordering::Release);
+            (*owner.destroyed).fetch_add(1, Ordering::AcqRel);
+            drop(Box::from_raw(owner.gpu));
+        }
+    }
+    unsafe extern "C" fn retry(_: *mut c_void) {
+        panic!("private GP100 without DMA/software must not need cleanup retry");
+    }
+    unsafe extern "C" fn lock(owner: *mut c_void) -> i32 {
+        unsafe {
+            (*owner.cast::<PrivateOwner>())
+                .locked
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| 0)
+                .unwrap_or(-16)
+        }
+    }
+    unsafe extern "C" fn unlock(owner: *mut c_void) {
+        unsafe {
+            assert!((*owner.cast::<PrivateOwner>()).locked.swap(false, Ordering::AcqRel));
+        }
+    }
+
+    let _guard = OS_MOCK_LOCK.lock().unwrap();
+    let destroyed = AtomicU32::new(0);
+    let close_result = AtomicI32::new(-999);
+    unsafe {
+        let pci = fixture_pci_create();
+        assert!(!pci.is_null());
+        let gpu = Box::into_raw(Box::new(
+            core::mem::MaybeUninit::<kernel_gpu::KernelGpu>::uninit(),
+        ));
+        let owner = Box::into_raw(Box::new(PrivateOwner {
+            gpu,
+            pci,
+            locked: AtomicBool::new(false),
+            destroyed: &destroyed,
+            close_result: &close_result,
+        }));
+        let info = kernel_gpu::ProbeInfo {
+            vendor: 0x10de,
+            device: 0x15f8,
+            subvendor: 0x10de,
+            subdevice: 0x118f,
+            boot0: 0x130000a1,
+            boot1: 0,
+            boot42: 0x13000000,
+        };
+        assert_eq!(
+            kernel_gpu::nv_rs_gpu_prepare_private_owned(
+                pci,
+                &info,
+                gpu.cast(),
+                owner.cast(),
+                Some(destroy),
+                Some(retry),
+                Some(lock),
+                Some(unlock),
+            ),
+            0
+        );
+        let lease = kernel_gpu::GpuLease::acquire_pinned(gpu.cast()).unwrap();
+        assert!(lease.is_private());
+        assert!(!lease.has_dma_for_test());
+        assert!(!lease.hardware_ready());
+        let locked = lease.lock_register_io().unwrap();
+        assert!((*owner).locked.load(Ordering::Acquire));
+        assert_eq!(kernel_gpu::nv_rs_gpu_close(gpu.cast()), -16);
+        kernel_gpu::nv_rs_gpu_mark_removed(gpu.cast());
+        kernel_gpu::nv_rs_gpu_release_driver(gpu.cast());
+        assert_eq!(destroyed.load(Ordering::Acquire), 0);
+        drop(locked);
+        assert!(!(*owner).locked.load(Ordering::Acquire));
+        drop(lease);
         assert_eq!(destroyed.load(Ordering::Acquire), 1);
         assert_eq!(close_result.load(Ordering::Acquire), 0);
     }

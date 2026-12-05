@@ -34,7 +34,7 @@ extern u32 nv_rs_uvm_iface_get_nvlink_info(u64 device, void *out_info);
 extern u32 nv_rs_uvm_iface_query_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_query_copy_engines_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_memory_alloc_fb(u64 va_space, u64 length, u64 *gpu_va_out, void *alloc_info);
-extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info);
+extern u32 nv_rs_uvm_iface_memory_alloc_sys_checked(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info, bool *retain_backing);
 extern void nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
 extern u32 nv_rs_uvm_iface_service_device_interrupts_rm(u64 device);
 extern u32 nv_rs_uvm_iface_own_page_fault_intr(u64 device, bool own);
@@ -688,6 +688,7 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 				       UvmGpuAllocInfo *allocInfo)
 {
 	NV_STATUS st;
+	bool retain_backing = false;
 	void *cpu_ptr = NULL;
 	u64 *phys_arr = NULL;
 	size_t alloc_sz = 0;
@@ -717,10 +718,16 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 		}
 	}
 
-	st = nv_rs_uvm_iface_memory_alloc_sys(h2u(vaSpace), length, phys_arr, num_pages, gpuPointer, allocInfo);
+	st = nv_rs_uvm_iface_memory_alloc_sys_checked(h2u(vaSpace), length, phys_arr, num_pages,
+						   gpuPointer, allocInfo, &retain_backing);
 	kvfree(phys_arr);
 	if (st != NV_OK || !gpuPointer) {
-		kvfree(cpu_ptr);
+		/* There is no verified PTE rollback after loss. Never return
+		 * pages potentially referenced by the GPU to the host allocator. */
+		if (retain_backing)
+			pr_err("nvidia_rs_uvm_bridge: retaining unconfirmed system mapping backing until reboot\n");
+		else
+			kvfree(cpu_ptr);
 		return st;
 	}
 	if (cpu_ptr && bridge_mem_insert(h2u(vaSpace), *gpuPointer, cpu_ptr, alloc_sz, false) != 0) {

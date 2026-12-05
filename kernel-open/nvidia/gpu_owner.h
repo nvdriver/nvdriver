@@ -15,12 +15,35 @@ int nv_rs_gpu_owner_queue_init(void);
 void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
+/* Same PCI reference transfer as create, with no DMA context or public key. */
+int nv_rs_gpu_owner_create_private(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
+int nv_rs_gpu_owner_check_private(struct nv_rs_gpu_owner *, struct nv_rs_pci *, u64 *generation);
+int nv_rs_gpu_owner_qualify_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *, u64 owner_cookie,
+        const struct nv_rs_gp100_handoff_snapshot *, const struct nv_rs_gp100_handoff_snapshot *, u64 *bytes);
+int nv_rs_gpu_owner_pre_acr_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
+        struct nv_rs_gp100_pre_acr_sample *);
+int nv_rs_gpu_owner_signed_acr_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
+        struct nv_rs_gp100_acr_checkpoint *);
+int nv_rs_gpu_owner_signature_proof_gp100(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
+        struct nv_rs_gp100_signature_proof *);
+int nv_rs_gpu_owner_reserve_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *, u32 posted_cstatus);
+struct firmware;
+int nv_rs_gpu_owner_bootstrap_gp104(struct nv_rs_gpu_owner *, struct nv_rs_pci *,
+        const struct firmware *, const struct firmware *, void **);
+int nv_rs_gpu_owner_probe_gp104_fecs(struct nv_rs_gpu_owner *, struct nv_rs_pci *, void *, unsigned int);
+u32 nv_rs_gp104_scratch_preflight_mb(void);
 /* Exclusive probe owns a newly published owner through registration. */
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
+/* On success ownership transfers to final-reference cleanup and *owner becomes
+ * NULL. On retirement failure the exact owner remains in *owner for retry. */
+int nv_rs_gpu_owner_remove_retained(struct nv_rs_gpu_owner **owner);
+/* Terminal PCI remove transfers the owner to cleanup retry on retirement
+ * failure. No caller reference remains after this call. */
+void nv_rs_gpu_owner_remove_terminal(struct nv_rs_gpu_owner *owner);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);

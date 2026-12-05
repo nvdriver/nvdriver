@@ -38,6 +38,18 @@ pub struct ProbeInfo {
     pub boot1: u32,
     pub boot42: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100PreAcrCheckpoint {
+    pub boot0: u32,
+    pub post: u32,
+    pub cstatus: u32,
+    pub records: u32,
+    pub image_decoded_bytes: u32,
+    pub metadata_bytes: u32,
+    pub signature_mask: u32,
+}
 /// Immutable facts captured from this driver's actual retained Linux PCI
 /// device before publication. The GPU ID is distinct from an RM instance or
 /// device-group ID, and from the private generation-tagged storage key.
@@ -76,6 +88,7 @@ pub struct KernelGpu {
     cleanup: Option<Cleanup>,
     pci: NonNull<c_void>,
     dma: Option<LinuxDma>,
+    private_owner: bool,
     retained_devinit_dma: Cell<Option<LinuxDma>>,
     devinit_progress: Cell<DevinitProgress>,
     boot: BootRegisters,
@@ -89,6 +102,11 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Capacity correlated by the cold-owner handoff from two identical FBPA
+    // snapshots and CSTATUS. Zero means no handoff; it is not engine readiness.
+    gp100_handoff_vram: AtomicU64,
+    #[cfg(not(nv_rs_edu_guest))]
+    gp104_scratch_preflight: AtomicU64,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -426,6 +444,12 @@ impl GpuLease {
         }
         unsafe { (*self.raw.as_ptr()).pci_identity.ok_or(-95) }
     }
+    /// State of the diagnostic reservation in this retained owner generation.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn gp104_scratch_preflight(&self) -> &AtomicU64 {
+        unsafe { &(*self.raw.as_ptr()).gp104_scratch_preflight }
+    }
+
     pub fn boot(&self) -> Result<BootRegisters, i32> {
         if self.removed() {
             return Err(-19);
@@ -444,6 +468,14 @@ impl GpuLease {
         } else {
             Some(nv_rs_core::gpu::hbm_clock::HbmCoeff(raw))
         }
+    }
+    pub(crate) fn gp100_handoff_vram(&self) -> Option<u64> {
+        let bytes = unsafe {
+            (*self.raw.as_ptr())
+                .gp100_handoff_vram
+                .load(Ordering::Acquire)
+        };
+        (bytes != 0).then_some(bytes)
     }
     /// Reserves a module-lifetime baseline retention slot BEFORE any GP100 HBMPLL write.
     /// Returns `false` if the retention table is full (caller must leave the GPU at stock).
@@ -564,6 +596,15 @@ impl GpuLease {
                 && (*p).hardware_ready()
         }
     }
+    pub(crate) fn is_private(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).private_owner }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_dma_for_test(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).dma.is_some() }
+    }
+
     pub fn matches_pci(&self, pci: *mut c_void) -> bool {
         self.pci_token() == pci
     }
@@ -841,10 +882,39 @@ unsafe fn finish_removed(storage: *mut KernelGpu) {
     }
 }
 impl KernelGpu {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn has_gp104_preflight(&self) -> bool {
+        self.gp104_scratch_preflight.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn live_gp104_reservation(&self) -> Option<nv_rs_core::mmu::vram::Range> {
+        if self.lifetime.load(Ordering::Acquire) & (REMOVED | CLOSED) != 0 {
+            return None;
+        }
+        crate::gp104_preflight::registered_range(
+            self.gp104_scratch_preflight.load(Ordering::Acquire),
+        )
+    }
+
     /// # Safety
     /// pci is an owning Linux nv_rs_pci lease for the device described by info.
     /// The caller serializes probe/remove and has not enabled engine DMA/IRQs.
     pub unsafe fn prepare(pci: *mut c_void, info: ProbeInfo) -> Result<Self, i32> {
+        unsafe { Self::prepare_inner(pci, info, false) }
+    }
+
+    unsafe fn prepare_inner(pci: *mut c_void, info: ProbeInfo, private_owner: bool) -> Result<Self, i32> {
+        if private_owner
+            && !matches!(
+                (info.vendor, info.device, info.subvendor, info.subdevice, info.boot0),
+                (0x10de, 0x1b87, 0x10de, 0x1237, 0x1340_00a1)
+                    | (0x10de, 0x15f8, 0x10de, 0x118f, 0x1300_00a1)
+            )
+        {
+            return Err(-19);
+        }
+
         unsafe {
             if pci.is_null()
                 || info.vendor != 0x10de
@@ -874,13 +944,18 @@ impl KernelGpu {
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A
             // verified chip/platform capability must widen it before wider use.
-            let dma = LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?;
+            let dma = if private_owner {
+                None
+            } else {
+                Some(LinuxDma::from_owned_pci(pci, 32).map_err(|e| e.0)?)
+            };
             Ok(Self {
                 lifetime: AtomicU32::new(1),
                 pm: PmState::new(),
                 cleanup: None,
                 pci: NonNull::new_unchecked(pci),
-                dma: Some(dma),
+                dma,
+                private_owner,
                 retained_devinit_dma: Cell::new(None),
                 devinit_progress: Cell::new(DevinitProgress::Fresh),
                 boot: BootRegisters {
@@ -894,6 +969,9 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp100_handoff_vram: AtomicU64::new(0),
+                #[cfg(not(nv_rs_edu_guest))]
+                gp104_scratch_preflight: AtomicU64::new(0),
             })
         }
     }
@@ -915,7 +993,9 @@ impl KernelGpu {
         if pending_hbm != 0 {
             let dsn = unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) };
             let retained = match self.pci_identity {
-                Some(id) => retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm),
+                Some(id) => {
+                    retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm)
+                }
                 None => false,
             };
             if !retained {
@@ -974,6 +1054,7 @@ impl KernelGpu {
             ptr::write(ptr::addr_of_mut!((*storage).cleanup), self.cleanup);
             ptr::write(ptr::addr_of_mut!((*storage).pci), self.pci);
             ptr::write(ptr::addr_of_mut!((*storage).dma), self.dma);
+            ptr::write(ptr::addr_of_mut!((*storage).private_owner), self.private_owner);
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_devinit_dma),
                 self.retained_devinit_dma,
@@ -997,6 +1078,15 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_handoff_vram),
+                self.gp100_handoff_vram,
+            );
+            #[cfg(not(nv_rs_edu_guest))]
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_scratch_preflight),
+                self.gp104_scratch_preflight,
             );
         }
     }
@@ -1101,6 +1191,38 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
     lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     unlock: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> i32 {
+    unsafe { prepare_owned(pci, info, storage, owner, destroy, retry, lock, unlock, false) }
+}
+
+/// # Safety
+/// Same ownership contract as nv_rs_gpu_prepare_owned. Caller holds the exact
+/// exclusive PCI lease for the GP100 or GP104, establishes the required POST
+/// state, and keeps PCI bus mastering disabled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_prepare_private_owned(
+    pci: *mut c_void,
+    info: *const ProbeInfo,
+    storage: *mut KernelGpu,
+    owner: *mut c_void,
+    destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    retry: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> i32 {
+    unsafe { prepare_owned(pci, info, storage, owner, destroy, retry, lock, unlock, true) }
+}
+
+unsafe fn prepare_owned(
+    pci: *mut c_void,
+    info: *const ProbeInfo,
+    storage: *mut KernelGpu,
+    owner: *mut c_void,
+    destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    retry: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    private_owner: bool,
+) -> i32 {
     unsafe {
         if !valid(info) || !valid(storage) || owner.is_null() {
             return -22;
@@ -1113,7 +1235,10 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
             (None, None) => None,
             _ => return -22,
         };
-        match KernelGpu::prepare(pci, ptr::read(info)) {
+        if private_owner && operation.is_none() {
+            return -22;
+        }
+        match KernelGpu::prepare_inner(pci, ptr::read(info), private_owner) {
             Ok(mut gpu) => {
                 gpu.cleanup = Some(Cleanup {
                     owner,
@@ -1128,6 +1253,229 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
         }
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp100_capture_handoff_snapshot(
+    context: *mut c_void,
+    read32: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32>,
+    owner_cookie: u64,
+    pci_cookie: u64,
+    output: *mut nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
+) -> i32 {
+    unsafe {
+        let Some(read32) = read32 else { return -22 };
+        if context.is_null() || output.is_null() || owner_cookie == 0 || pci_cookie == 0 {
+            return -22;
+        }
+        match nv_rs_core::gpu::gp100_runtime_handoff::capture(
+            owner_cookie,
+            pci_cookie,
+            |register| {
+                let mut value = 0u32;
+                (read32(context, register, &mut value) == 0).then_some(value)
+            },
+        ) {
+            Ok(snapshot) => {
+                ptr::write(output, snapshot);
+                0
+            }
+            Err(_) => -5,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_qualify_private_gp100_handoff(
+    pci: *mut c_void,
+    storage: *mut KernelGpu,
+    owner_cookie: u64,
+    first: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
+    second: *const nv_rs_core::gpu::gp100_runtime_handoff::Snapshot,
+    admitted_bytes: *mut u64,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || !valid(first) || !valid(second)
+            || admitted_bytes.is_null() || pci.is_null() || owner_cookie == 0 {
+            return -22;
+        }
+        let evidence = match nv_rs_core::gpu::gp100_runtime_handoff::validate_pair(&*first, &*second) {
+            Ok(evidence) => evidence,
+            Err(_) => return -5,
+        };
+        if evidence.owner_cookie != owner_cookie || evidence.pci_cookie != pci as usize as u64 {
+            return -18;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || gpu.cleanup.is_none()
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+            || gpu.boot.boot0 != nv_rs_core::gpu::gp100_runtime_handoff::GP100_BOOT0
+        {
+            return -18;
+        }
+        if gpu.gp100_handoff_vram.compare_exchange(
+            0, evidence.bytes, Ordering::AcqRel, Ordering::Acquire
+        ).is_err() {
+            return -16;
+        }
+        ptr::write(admitted_bytes, evidence.bytes);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+#[cfg(not(test))]
+pub unsafe extern "C" fn nv_rs_gpu_private_gp100_pre_acr_check(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    output: *mut Gp100PreAcrCheckpoint,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || pci.is_null() || output.is_null() {
+            return -22;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+        {
+            return -18;
+        }
+        let qualified = gpu.gp100_handoff_vram.load(Ordering::Acquire);
+        let sample = || -> Result<nv_rs_core::gpu::gp100_pre_acr::Sample, i32> {
+            let mut values = [0u32; 3];
+            for (index, register) in [0u64, 0x0002_240c, 0x0010_0ce0]
+                .into_iter()
+                .enumerate()
+            {
+                let status = nv_rs_pci_read32(pci, register, &mut values[index]);
+                if status != 0 {
+                    return Err(status);
+                }
+            }
+            Ok(nv_rs_core::gpu::gp100_pre_acr::Sample {
+                boot0: values[0],
+                post: values[1],
+                cstatus: values[2],
+            })
+        };
+        let first = match sample() { Ok(value) => value, Err(error) => return error };
+        let second = match sample() { Ok(value) => value, Err(error) => return error };
+        let accepted = match nv_rs_core::gpu::gp100_pre_acr::validate(first, second, qualified) {
+            Ok(accepted) => accepted,
+            Err(_) => return -5,
+        };
+        // The firmware loader may sleep, but no BAR0/register lock or DMA owner
+        // is held. This validates inputs only; no Falcon is started.
+        let loaded = match crate::firmware_pack::LoadedPack::request_legacy(
+            pci,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100,
+        ) {
+            Ok(loaded) => loaded,
+            Err(crate::firmware_pack::Error::Request(error)) => return error,
+            Err(crate::firmware_pack::Error::Format(_)) => return -22,
+        };
+        let pack = match loaded.pack() {
+            Ok(pack) => pack,
+            Err(_) => return -22,
+        };
+        let inventory = match nv_rs_core::gpu::firmware_pack::gp100_acr_inventory(&pack) {
+            Ok(inventory) => inventory,
+            Err(_) => return -2,
+        };
+        ptr::write(output, Gp100PreAcrCheckpoint {
+            boot0: accepted.boot0,
+            post: accepted.post,
+            cstatus: accepted.cstatus,
+            records: inventory.records,
+            image_decoded_bytes: inventory.image_decoded_bytes,
+            metadata_bytes: inventory.metadata_bytes,
+            signature_mask: inventory.signature_mask,
+        });
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+#[cfg(not(test))]
+pub unsafe extern "C" fn nv_rs_gpu_private_gp100_signed_acr_checkpoint(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    output: *mut crate::adapter_start::Gp100SignedAcrCheckpoint,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || pci.is_null() || output.is_null() {
+            return -22;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+            || gpu.gp100_handoff_vram.load(Ordering::Acquire) != 16u64 << 30
+        {
+            return -18;
+        }
+        let lease = match GpuLease::acquire_pinned(storage) {
+            Ok(lease) => lease,
+            Err(error) => return error,
+        };
+        match crate::adapter_start::run_gp100_private_signed_acr_checkpoint(&lease) {
+            Ok(checkpoint) => {
+                ptr::write(output, checkpoint);
+                0
+            }
+            Err(error) => error,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+#[cfg(not(test))]
+pub unsafe extern "C" fn nv_rs_gpu_private_gp100_signature_proof(
+    storage: *mut KernelGpu,
+    pci: *mut c_void,
+    output: *mut nv_rs_core::gpu::gp100_signature_selector::Sample,
+) -> i32 {
+    unsafe {
+        if !valid(storage) || pci.is_null() || output.is_null() {
+            return -22;
+        }
+        let gpu = &*storage;
+        if gpu.lifetime.load(Ordering::Acquire) != 1
+            || !gpu.private_owner
+            || gpu.pci.as_ptr() != pci
+            || gpu.dma.is_some()
+            || gpu.device != 0x15f8
+            || gpu.gp100_handoff_vram.load(Ordering::Acquire) != 16u64 << 30
+        {
+            return -18;
+        }
+        let lease = match GpuLease::acquire_pinned(storage) {
+            Ok(lease) => lease,
+            Err(error) => return error,
+        };
+        let mut registers = match lease.lock_register_io() {
+            Ok(registers) => registers,
+            Err(error) => return error,
+        };
+        match nv_rs_core::gpu::gp100_signature_selector::capture_pair(&mut registers) {
+            Ok(proof) => {
+                ptr::write(output, proof);
+                0
+            }
+            Err(nv_rs_core::gpu::gp100_signature_selector::Error::Changed) => -11,
+            Err(_) => -5,
+        }
+    }
+}
+
 /// # Safety
 /// Storage is live through a base reference or lease; caller serializes legacy
 /// base close with first lookup. Managed owner storage always returns Busy and
@@ -1197,6 +1545,18 @@ pub unsafe extern "C" fn nv_rs_gpu_set_cleanup(
 pub unsafe extern "C" fn nv_rs_gpu_mark_removed(storage: *mut KernelGpu) {
     unsafe {
         (&*ptr::addr_of!((*storage).lifetime)).fetch_or(REMOVED, Ordering::AcqRel);
+    }
+}
+
+/// Validate the retained private driver's base without taking a new lease.
+/// The caller owns that base and the PCI token for the whole call. This is
+/// intentionally usable after REMOVED was set by a failed terminal teardown.
+pub(crate) unsafe fn private_owner_matches(storage: *mut KernelGpu, pci: *mut c_void) -> bool {
+    unsafe {
+        valid(storage)
+            && !pci.is_null()
+            && (*storage).private_owner
+            && (*storage).pci.as_ptr() == pci
     }
 }
 /// # Safety
@@ -1289,7 +1649,12 @@ fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
     false
 }
 
-fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
+fn retain_gp100_baseline_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+    baseline: u32,
+) -> bool {
     if baseline == 0 {
         return true;
     }
@@ -1298,9 +1663,9 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.dsn.store(dsn, Ordering::Release);
             slot.boot0.store(boot0, Ordering::Release);
-            let _ = slot
-                .baseline
-                .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
+            let _ =
+                slot.baseline
+                    .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
             return true;
         }
     }
@@ -1391,12 +1756,8 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         } else {
             if let Some(id) = (*storage).pci_identity {
                 let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
-                let _ = retain_gp100_baseline_for_identity(
-                    id,
-                    dsn,
-                    (*storage).boot.boot0,
-                    baseline,
-                );
+                let _ =
+                    retain_gp100_baseline_for_identity(id, dsn, (*storage).boot.boot0, baseline);
             }
             -5
         }

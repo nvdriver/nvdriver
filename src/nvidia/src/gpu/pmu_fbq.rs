@@ -55,6 +55,9 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+// GP104 _nv052160rm: independent command head/tail banks, stride four.
+pub const GP104_COMMAND_HEAD: u32 = 0x10_a4a0;
+pub const GP104_COMMAND_TAIL: u32 = 0x10_a4b0;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -332,6 +335,7 @@ struct Pending {
 }
 
 pub struct Transport {
+    gp104: bool,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -361,6 +365,7 @@ pub struct Transport {
 impl Default for Transport {
     fn default() -> Self {
         Self {
+            gp104: false,
             memory: None,
             ready: false,
             failed: false,
@@ -381,6 +386,21 @@ impl Default for Transport {
 }
 
 impl Transport {
+    pub(super) fn for_gp104() -> Self {
+        Self {
+            gp104: true,
+            ..Self::default()
+        }
+    }
+
+    fn command_head(&self, queue: Queue) -> u32 {
+        if self.gp104 {
+            GP104_COMMAND_HEAD + if queue == Queue::High { 0 } else { 4 }
+        } else {
+            queue.head()
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -411,7 +431,7 @@ impl Transport {
             return Err(INVALID_STATE);
         }
         let tail = io.read32(MSGQ_TAIL)?;
-        if tail != 0 {
+        if tail != 0 || (self.gp104 && io.read32(MSGQ_HEAD)? != 1) {
             return Ok(INVALID_STATE);
         }
         let mut bytes = [0u8; INIT_MESSAGE_BYTES];
@@ -420,6 +440,23 @@ impl Transport {
         let Some(message) = InitMessage::parse(&bytes) else {
             return Ok(INVALID_STATE);
         };
+        if self.gp104 {
+            let at = u32::from(message.memory_offset);
+            let len = u32::from(message.memory_bytes);
+            // Stock GP104 advertises a DMEM command heap starting at zero.
+            if bytes[1] as usize != INIT_MESSAGE_BYTES
+                || at % 4 != 0
+                || len < 0x2c
+                || len % 4 != 0
+                || at + len > 0x1_0000
+                || message.status != 0
+                || CommandMemory::new(at, len).is_err()
+                || io.read32(MSGQ_HEAD)? != 1
+                || io.read32(MSGQ_TAIL)? != 0
+            {
+                return Err(INVALID_STATE);
+            }
+        }
         io.write32(MSGQ_TAIL, tail + 1)?;
         let status = firmware_status(message.status);
         if status != NvStatus::OK {
@@ -471,7 +508,11 @@ impl Transport {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
-            if head == io.read32(MSGQ_TAIL)? {
+            let tail = io.read32(MSGQ_TAIL)?;
+            if self.gp104 && (head >= ELEMENTS || tail >= ELEMENTS) {
+                return Err(INVALID_STATE);
+            }
+            if head == tail {
                 return Ok(());
             }
             if taken_messages >= RECEIVE_LIMIT {
@@ -488,11 +529,26 @@ impl Transport {
             let message = MessageElement::parse(&element);
             if message.number != self.next_number || !message.checksum_ok {
                 self.irregular_messages += 1;
+                if self.gp104 {
+                    return Err(INVALID_STATE);
+                }
             }
             self.next_number = message.number.wrapping_add(1);
             let rejected = u32::from(message.length) + 4 >= MESSAGE_ELEMENT
                 || message.unit >= UNIT_LIMIT
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
+            if self.gp104
+                && (rejected
+                    || !message.is_reply
+                    || message.bytes < 0x18
+                    || message.length < 0x14
+                    || message.flags & 2 != 0
+                    || !self
+                        .pending
+                        .is_some_and(|p| message.sequence == p.sequence && !p.done))
+            {
+                return Err(INVALID_STATE);
+            }
             if rejected {
                 io.write32(MSGQ_TAIL, position)?;
                 self.rejected_messages += 1;
@@ -547,7 +603,7 @@ impl Transport {
                 let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
                 io.surface_read(source, target)?;
             }
-            io.read32(pending.queue.head())?;
+            io.read32(self.command_head(pending.queue))?;
             if let Some(memory) = self.memory.as_mut() {
                 memory
                     .release(u32::from(pending.heap_offset))
@@ -657,10 +713,16 @@ impl Transport {
             _ => return Err(NOT_SUPPORTED),
         };
         self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        if index >= ELEMENTS {
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        let second = io.read32(head)?;
+        let third = io.read32(head)?;
+        if index >= ELEMENTS
+            || (self.gp104
+                && (second != index
+                    || third != index
+                    || io.read32(GP104_COMMAND_TAIL + (head - GP104_COMMAND_HEAD))? != index))
+        {
             return Err(INVALID_STATE);
         }
         let (header, _) =
@@ -668,7 +730,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head, (index + 1) % ELEMENTS)?;
         self.pending = Some(Pending {
             queue,
             sequence,
@@ -687,6 +749,12 @@ impl Transport {
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
             return Ok(status);
+        }
+        // A matching message does not prove that the command element was
+        // written back. The untouched request already has byte 5 == 0.
+        if self.gp104 && request[4] == STATUS_PRESET {
+            self.failed = true;
+            return Err(INVALID_STATE);
         }
         Ok(match firmware_status(request[5]) {
             NvStatus(0x2a) => NOT_SUPPORTED,

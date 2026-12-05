@@ -1698,6 +1698,18 @@ const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
 const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
+/// PMC_ENABLE bit 8: PFIFO. Enabled by the OBJMC state load on every other path.
+const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+
+/// True when the framebuffer cannot report its own capacity yet, which on this path means
+/// VBIOS Devinit has not run. `usable_bytes(0)` is zero and the capacity HAL rejects it, so
+/// this is exactly the state that makes `probed_vram_bytes` missing later on.
+fn vram_window_is_unreadable(guard: &mut LockedGpuRegisters) -> bool {
+    guard
+        .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
+        .map(|raw| nv_rs_core::mmu::vram::usable_bytes(raw) == 0)
+        .unwrap_or(true)
+}
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
@@ -1715,11 +1727,22 @@ struct LegacyAcrScratch {
 /// `gm20x.fw` / `gp100.fw` / `gp10x.fw` container onto `falcon_base` (`0x10a000` PMU or
 /// `0x087000` SEC2), returning `MAILBOX0` after Falcon halt.
 #[inline(never)]
-fn run_legacy_acr_hs_falcon(
+pub(crate) fn run_legacy_acr_hs_falcon(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
+) -> Result<u32, i32> {
+    let mut stage = 0;
+    run_legacy_acr_hs_falcon_staged(guard, pack, chip_id, falcon_base, &mut stage)
+}
+
+fn run_legacy_acr_hs_falcon_staged(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    falcon_base: u32,
+    stage: &mut u32,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -1728,6 +1751,7 @@ fn run_legacy_acr_hs_falcon(
         fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
     }
 
+    *stage = 1; // exact firmware records
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
         return Ok(0);
     };
@@ -1755,6 +1779,7 @@ fn run_legacy_acr_hs_falcon(
         max_blocks: 1024,
         max_symbols: 1_000_000,
     };
+    *stage = 2; // bounded unpack and metadata
     let img_len = firmware_unpack::unpack(
         img_rec.header,
         img_rec.stored,
@@ -1791,36 +1816,54 @@ fn run_legacy_acr_hs_falcon(
     let app_code_off = rd32(&scratch.meta, 20) as usize;
     let app_code_sz = rd32(&scratch.meta, 24) as usize;
 
-    // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
+    let gp100 = chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
+    if gp100
+        && [(os_code_off, os_code_sz), (app_code_off, app_code_sz), (os_data_off, os_data_sz)]
+            .iter()
+            .any(|&(off, len)| (off | len) & 3 != 0 || off > img_len || len > img_len - off)
+    {
+        return Err(-22);
+    }
+
+    *stage = 3; // signed image selection/patch
+    // Patch the HS signature selected by the Falcon's debug-mode bit.
+    let mut signature_patched = false;
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
-            let is_debug = (scp_ctl & (1 << 20)) != 0;
-            let sig_rec = if is_debug {
-                pack.tagged(sig_bundle, 0x39)
-                    .or_else(|| pack.tagged(sig_bundle, 0x3d))
+            let (tag, fallback) = if gp100 {
+                let tag = nv_rs_core::gpu::gp100_signature_selector::signed_acr_tag(guard)
+                    .map_err(|_| -5)?;
+                (tag, if tag == 0x39 { 0x3d } else { 0x39 })
             } else {
-                pack.tagged(sig_bundle, 0x3d)
-                    .or_else(|| pack.tagged(sig_bundle, 0x39))
+                let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
+                if (scp_ctl & (1 << 20)) != 0 { (0x39, 0x3d) } else { (0x3d, 0x39) }
+            };
+            let sig_rec = pack.tagged(sig_bundle, tag);
+            let sig_rec = if gp100 {
+                sig_rec
+            } else {
+                sig_rec.or_else(|| pack.tagged(sig_bundle, fallback))
             };
             if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
-                    for i in 0..16 {
-                        scratch.image[patch_loc + i] = sig.stored[i];
-                    }
+                if sig.stored.len() >= 16
+                    && patch_loc.checked_add(16).is_some_and(|end| end <= img_len)
+                {
+                    scratch.image[patch_loc..patch_loc + 16].copy_from_slice(&sig.stored[..16]);
+                    signature_patched = true;
                 }
             }
         }
     }
+    if gp100 && !signature_patched {
+        return Err(-22);
+    }
 
-    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
-    for _ in 0..10_000 {
-        let dma = guard.read(falcon_base + 0x10c)?;
-        if (dma & 0x6) == 0 {
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(1) };
+    *stage = 4; // Falcon scrub idle
+    // Wait for Falcon IMEM/DMEM scrubbing idle (DMACTL bits 2:1).
+    let scrubbed = poll_legacy_acr(guard, falcon_base + 0x10c, 0x6, 0, 10_000, gp100)?;
+    if gp100 && !scrubbed {
+        return Err(-110);
     }
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
@@ -1846,6 +1889,7 @@ fn run_legacy_acr_hs_falcon(
             Ok(())
         };
 
+    *stage = 5; // bounded PIO IMEM/DMEM upload
     load_imem(os_code_off, os_code_off, os_code_sz, false)?;
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
 
@@ -1861,18 +1905,256 @@ fn run_legacy_acr_hs_falcon(
         off += 4;
     }
 
+    *stage = 6; // start writes
     // Kick Falcon HS execution at BOOTVEC=0 and wait for CPUCTL.HALTED (bit 4).
     guard.write(falcon_base + 0x040, 0)?;
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
-    for _ in 0..200_000 {
-        let cpuctl = guard.read(falcon_base + 0x100)?;
-        if (cpuctl & 0x10) != 0 {
-            break;
+    *stage = 7; // HALTED poll
+    let halted = poll_legacy_acr(guard, falcon_base + 0x100, 0x10, 0x10, 200_000, gp100)?;
+    if gp100 && !halted {
+        return Err(-110);
+    }
+    *stage = 8; // mailbox readback
+    let mailbox = guard.read(falcon_base + 0x040);
+    if gp100 {
+        mailbox.and_then(gp100_acr_readback)
+    } else {
+        mailbox
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Gp100SignedAcrCheckpoint {
+    pub boot0: u32,
+    pub post_before: u32,
+    pub cstatus_before: u32,
+    pub wpr_lo_before: u32,
+    pub wpr_hi_before: u32,
+    pub mailbox0: u32,
+    pub post_after: u32,
+    pub cstatus_after: u32,
+    pub wpr_lo_after: u32,
+    pub wpr_hi_after: u32,
+    pub records: u32,
+    pub image_decoded_bytes: u32,
+    pub metadata_bytes: u32,
+    pub signature_mask: u32,
+}
+
+const NOTE_GP100_PRIVATE_ACR_STAGE: u32 = 0x4c47_0390;
+const NOTE_GP100_PRIVATE_ACR_ERRNO: u32 = 0x4c47_0391;
+const NOTE_GP100_PRIVATE_ACR_CPUCTL: u32 = 0x4c47_0392;
+const NOTE_GP100_PRIVATE_ACR_DMACTL: u32 = 0x4c47_0393;
+const NOTE_GP100_PRIVATE_ACR_MAILBOX0: u32 = 0x4c47_0394;
+const NOTE_GP100_PRIVATE_ACR_MAILBOX1: u32 = 0x4c47_0395;
+const NOTE_GP100_PRIVATE_ACR_WPR_LO: u32 = 0x4c47_0396;
+const NOTE_GP100_PRIVATE_ACR_WPR_HI: u32 = 0x4c47_0397;
+const NOTE_GP100_PRIVATE_ACR_READ_ERROR: u32 = 0x4c47_0398;
+
+fn note_gp100_private_acr_stage(pci: *mut core::ffi::c_void, stage: u32) {
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage) };
+}
+
+fn fail_gp100_private_acr_before_guard(
+    pci: *mut core::ffi::c_void,
+    stage: u32,
+    error: i32,
+) -> i32 {
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage);
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_ERRNO, error as u32);
+    }
+    error
+}
+
+fn report_gp100_private_acr_failure(
+    guard: &mut LockedGpuRegisters,
+    stage: u32,
+    error: i32,
+) {
+    let pci = guard.pci_token();
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_STAGE, stage);
+        nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_ERRNO, error as u32);
+    }
+    for (register, note) in [
+        (0x0010_a100, NOTE_GP100_PRIVATE_ACR_CPUCTL),
+        (0x0010_a10c, NOTE_GP100_PRIVATE_ACR_DMACTL),
+        (0x0010_a040, NOTE_GP100_PRIVATE_ACR_MAILBOX0),
+        (0x0010_a044, NOTE_GP100_PRIVATE_ACR_MAILBOX1),
+    ] {
+        match guard.read(register).and_then(gp100_acr_readback) {
+            Ok(value) => unsafe { nv_rs_bringup_note(pci, note, value) },
+            Err(errno) => unsafe {
+                nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_READ_ERROR, errno as u32)
+            },
+        }
+    }
+    // Selector writes only choose the readback field. Failure remains the
+    // primary result and no decoded WPR claim is made from a partial pair.
+    match gp100_checkpoint_wpr(guard) {
+        Ok((lo, hi)) => unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_WPR_LO, lo);
+            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_WPR_HI, hi);
+        },
+        Err(errno) => unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP100_PRIVATE_ACR_READ_ERROR, errno as u32)
+        },
+    }
+}
+
+fn gp100_checkpoint_identity(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, u32), i32> {
+    let boot0 = gp100_acr_readback(guard.read(0)?)?;
+    let post = gp100_acr_readback(guard.read(0x0002_240c)?)?;
+    let cstatus = gp100_acr_readback(guard.read(0x0010_0ce0)?)?;
+    if boot0 != 0x1300_00a1 || post != 2 || cstatus != 0x209 {
+        return Err(-117);
+    }
+    Ok((boot0, post, cstatus))
+}
+
+fn gp100_checkpoint_wpr(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
+    use nv_rs_core::gpu::legacy_hal::pre_gsp_boot::{
+        NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_HI,
+        WPR_INFO_INDEX_WPR1_ADDR_LO,
+    };
+    guard.write(NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_LO)?;
+    let lo = gp100_acr_readback(guard.read(NV_PFB_PRI_MMU_WPR_INFO)?)?;
+    guard.write(NV_PFB_PRI_MMU_WPR_INFO, WPR_INFO_INDEX_WPR1_ADDR_HI)?;
+    let hi = gp100_acr_readback(guard.read(NV_PFB_PRI_MMU_WPR_INFO)?)?;
+    Ok((lo, hi))
+}
+
+/// Execute only the signed GP100 PMU ACR HS image on an already-qualified
+/// private owner. This allocates no DMA, never enables bus mastering, and does
+/// not enter RM/UVM, FECS or PFIFO. Success is narrower than memory/runtime
+/// readiness: Falcon halt/mailbox plus the stock-derived WPR1 selector pair.
+pub(crate) fn run_gp100_private_signed_acr_checkpoint(
+    lease: &GpuLease,
+) -> Result<Gp100SignedAcrCheckpoint, i32> {
+    use nv_rs_core::gpu::firmware_pack::gp100_acr_inventory;
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+    let pci = lease.pci_token();
+    note_gp100_private_acr_stage(pci, 0x10);
+    if !lease.is_private() || lease.gp100_handoff_vram() != Some(16u64 << 30) {
+        return Err(fail_gp100_private_acr_before_guard(pci, 0x10, -18));
+    }
+    if lease.boot()?.boot0 != 0x1300_00a1 {
+        return Err(fail_gp100_private_acr_before_guard(pci, 0x10, -18));
+    }
+    note_gp100_private_acr_stage(pci, 0x20);
+    let loaded = unsafe { LoadedPack::request_legacy(pci, ChipId::Gp100) }
+        .map_err(|error| match error {
+            crate::firmware_pack::Error::Request(errno) => errno,
+            crate::firmware_pack::Error::Format(_) => -22,
+        })
+        .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x20, error))?;
+    let pack = loaded
+        .pack()
+        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x20, -22))?;
+    note_gp100_private_acr_stage(pci, 0x30);
+    let inventory = gp100_acr_inventory(&pack)
+        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -2))?;
+    nv_rs_core::gpu::gp100_acr_checkpoint::validate_inventory(inventory)
+        .map_err(|_| fail_gp100_private_acr_before_guard(pci, 0x30, -22))?;
+    note_gp100_private_acr_stage(pci, 0x40);
+    let mut guard = unsafe { lease.lock_register_io() }
+        .map_err(|error| fail_gp100_private_acr_before_guard(pci, 0x40, error))?;
+    let (boot0, post_before, cstatus_before) = match gp100_checkpoint_identity(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x40, error);
+            return Err(error);
+        }
+    };
+    let (wpr_lo_before, wpr_hi_before) = match gp100_checkpoint_wpr(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x40, error);
+            return Err(error);
+        }
+    };
+    let mut stage = 0;
+    let mailbox0 = match run_legacy_acr_hs_falcon_staged(
+        &mut guard, &pack, ChipId::Gp100, 0x0010_a000, &mut stage,
+    ) {
+        Ok(mailbox) => mailbox,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x100 + stage, error);
+            return Err(error);
+        }
+    };
+    let (_, post_after, cstatus_after) = match gp100_checkpoint_identity(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x109, error);
+            return Err(error);
+        }
+    };
+    let (wpr_lo_after, wpr_hi_after) = match gp100_checkpoint_wpr(&mut guard) {
+        Ok(values) => values,
+        Err(error) => {
+            report_gp100_private_acr_failure(&mut guard, 0x109, error);
+            return Err(error);
+        }
+    };
+    let evidence = nv_rs_core::gpu::gp100_acr_checkpoint::Evidence {
+        boot0,
+        post_before,
+        cstatus_before,
+        mailbox0,
+        post_after,
+        cstatus_after,
+        wpr_lo_after,
+        wpr_hi_after,
+        records: inventory.records,
+        image_decoded_bytes: inventory.image_decoded_bytes,
+        metadata_bytes: inventory.metadata_bytes,
+        signature_mask: inventory.signature_mask,
+    };
+    stage = 0x109; // mailbox and WPR guard
+    if nv_rs_core::gpu::gp100_acr_checkpoint::validate(evidence).is_err() {
+        report_gp100_private_acr_failure(&mut guard, stage, -117);
+        return Err(-117);
+    }
+    Ok(Gp100SignedAcrCheckpoint {
+        boot0, post_before, cstatus_before, wpr_lo_before, wpr_hi_before,
+        mailbox0, post_after, cstatus_after, wpr_lo_after, wpr_hi_after,
+        records: inventory.records,
+        image_decoded_bytes: inventory.image_decoded_bytes,
+        metadata_bytes: inventory.metadata_bytes,
+        signature_mask: inventory.signature_mask,
+    })
+}
+
+fn gp100_acr_readback(value: u32) -> Result<u32, i32> {
+    if value == u32::MAX || value >> 20 == 0xbad {
+        Err(-5)
+    } else {
+        Ok(value)
+    }
+}
+
+fn poll_legacy_acr(
+    guard: &mut LockedGpuRegisters,
+    reg: u32,
+    mask: u32,
+    expected: u32,
+    attempts: usize,
+    gp100: bool,
+) -> Result<bool, i32> {
+    for _ in 0..attempts {
+        let value = guard.read(reg)?;
+        let value = if gp100 { gp100_acr_readback(value)? } else { value };
+        if (value & mask) == expected {
+            return Ok(true);
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    guard.read(falcon_base + 0x040)
+    Ok(false)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -1914,6 +2196,15 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    if lease.is_private() {
+        return Err(-95);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gp104 {
+        if let Some(result) = crate::gp104_preflight::maybe_run(lease) {
+            return result;
+        }
+    }
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
         return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
     }
@@ -2250,6 +2541,67 @@ impl PascalFlushPage {
     }
 }
 
+/// Record a successful raw value separately from a register-access error.
+pub(crate) fn report_pascal_register(
+    guard: &mut crate::gpu::LockedGpuRegisters,
+    register: u32,
+    value_note: u32,
+    error_note: u32,
+) {
+    let (note, value) = match guard.read(register) {
+        Ok(value) => (value_note, value),
+        Err(errno) => (error_note, errno as u32),
+    };
+    // SAFETY: this live register guard retains the PCI owner.
+    unsafe { nv_rs_bringup_note(guard.pci_token(), note, value) };
+}
+
+// Keep diagnostic snapshot storage out of the legacy bring-up stack frame.
+#[inline(never)]
+fn report_gp100_fbpa_topology(
+    pci: *mut core::ffi::c_void,
+    guard: &mut crate::gpu::LockedGpuRegisters,
+) {
+    use nv_rs_core::mmu::vram::{
+        GP100_FBPA_SNAPSHOT_MAX_RECORDS, Gp100FbpaSnapshot, capture_gp100_fbpa_snapshot,
+    };
+
+    let mut storage = crate::kernel_vec::KernelVec::new();
+    for _ in 0..2 * GP100_FBPA_SNAPSHOT_MAX_RECORDS {
+        if storage.push((0, 0)).is_none() {
+            storage.clear_and_free();
+            // SAFETY: the live GPU lease and this register guard pin pci.
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0083, 12) };
+            return;
+        }
+    }
+    let (first_records, second_records) = storage
+        .as_mut_slice()
+        .split_at_mut(GP100_FBPA_SNAPSHOT_MAX_RECORDS);
+    let mut first = Gp100FbpaSnapshot::new(first_records);
+    let mut second = Gp100FbpaSnapshot::new(second_records);
+    capture_gp100_fbpa_snapshot(&mut first, |reg| guard.read(reg).ok());
+    capture_gp100_fbpa_snapshot(&mut second, |reg| guard.read(reg).ok());
+    // SAFETY: the live GPU lease and this register guard pin pci. These notes
+    // report observations only and do not influence admission.
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0080, first.status());
+        nv_rs_bringup_note(pci, 0x4c47_0081, second.status());
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0082,
+            u32::from(first.complete() && second.complete() && first.records() == second.records()),
+        );
+        for &(register, value) in first.records() {
+            nv_rs_bringup_note(pci, 0x4d00_0000 | register, value);
+        }
+        for &(register, value) in second.records() {
+            nv_rs_bringup_note(pci, 0x4e00_0000 | register, value);
+        }
+    }
+    storage.clear_and_free();
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2286,6 +2638,62 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // The OBJMC state load (`_nv043630rm`) that the GSP-era stage path runs enables every
+    // engine bit in PMC_ENABLE (`enable | 0xffff_fffe`). The Maxwell/Pascal pre-GSP path has
+    // no such stage, so PFIFO (bit 8) stayed clear here while the engine was taken over:
+    // the BAR1 USERD pool refused to build (-95), `pascal_userd_slot` had no slot, and every
+    // 0xc06f channel allocation answered 0x56. Enable PFIFO explicitly and record both the
+    // observed and the programmed value, as `_nv028145rm` does for the FIFO engine.
+    // A failed BAR0 read is answered with 0xbadxxxxx, not an Err. Writing
+    // `0xbad00001` back would disable every engine, so the sentinel is rejected here exactly
+    // like `unavailable_mmio`, `gp100_acr_readback` and `sane_mmio` do.
+    let pmc_before = guard
+        .read(nv_rs_core::gpu::mc_load::PMC_ENABLE)
+        .ok()
+        .filter(|raw| *raw != u32::MAX && (*raw >> 20) != 0xbad);
+    if let Some(pmc) = pmc_before {
+        if pmc & PMC_ENABLE_PFIFO == 0 {
+            let _ = guard.write(nv_rs_core::gpu::mc_load::PMC_ENABLE, pmc | PMC_ENABLE_PFIFO);
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_006a, pmc);
+                nv_rs_bringup_note(pci, 0x4c47_006b, pmc | PMC_ENABLE_PFIFO);
+            }
+        }
+    }
+
+    // A Pascal board that reaches this path has not run VBIOS Devinit: on real hardware the
+    // system POST executes it, but a VFIO guest attaches the device after the host driver
+    // released it and nothing here replays it. Without Devinit the framebuffer answers every
+    // store with an error word (0xbad0fbXX with a counter in the low byte) and
+    // LOCAL_MEMORY_RANGE (0x100ce0) reads zero, so VRAM placement, the BAR1 USERD pool and
+    // the 0xc06f channel allocation all fail. Replay it here, before the capacity read, and
+    // record the outcome; a failure is reported and the path continues as before.
+    if profile.id.is_pascal() && vram_window_is_unreadable(&mut guard) {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0058, 1) };
+        // A card re-opened by a fresh lease without a reset still holds the one-shot epoch and
+        // its PMU may be half-started by the earlier attempt. Refuse instead of replaying into
+        // it, and instead of probing a framebuffer nobody initialized.
+        if crate::pascal_devinit::replay_already_attempted(pci) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, 0x8000_0010) };
+            return Err(-16);
+        }
+        let outcome = crate::pascal_devinit::run_on_legacy_path(&mut guard, profile.id);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, outcome) };
+        // 0 is the only success value; 0x8000_000N carries the failure code. Continuing after a
+        // failed replay reproduces the exact condition this block exists to fix: stores land on
+        // 0xbad0fbXX and LOCAL_MEMORY_RANGE reads zero, so every later stage is built on an
+        // uninitialized framebuffer.
+        if outcome != 0 {
+            return Err(-5);
+        }
+        if vram_window_is_unreadable(&mut guard) {
+            // The replay reported success but the framebuffer still answers nothing. Do not
+            // hand an uninitialized card to VRAM sizing and the BAR1 pool.
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_005a, 0x8000_0011) };
+            return Err(-5);
+        }
+    }
+
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
@@ -2303,8 +2711,33 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         None
     };
-    let probed_vram_bytes = posted_vram.or_else(|| {
-        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    // Every Pascal part uses BAR1 USERD: the pool is a Pascal design, not a GP100/GP104 one.
+    // The narrow gate left GP102/GP106/GP107 on `internal_userd`, where ChID 0 computes a zero
+    // offset that `Kind::Channel` refuses as NOT_SUPPORTED (upstream #427, same cause).
+    let has_pascal_userd = profile.id.is_pascal();
+    if runtime && has_pascal_userd {
+        report_pascal_register(
+            &mut guard,
+            nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
+            0x4c47_0380,
+            0x4c47_0381,
+        );
+    }
+    let mut cstatus = None;
+    let transferred_vram = if profile.id == ChipId::Gp100 {
+        lease.gp100_handoff_vram()
+    } else {
+        None
+    };
+    let probed_vram_bytes = transferred_vram.or(posted_vram).or_else(|| {
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
+            let value = guard.read(reg).ok();
+            if reg == 0x0010_0ce0 {
+                cstatus = value;
+            }
+            value
+        })
     });
     let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
     let vram_bytes =
@@ -2460,6 +2893,35 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
+    // A cold GP100 or GP104 can report no capacity before firmware initialization
+    // has completed. Retry an unavailable result after ACR/FECS under the same
+    // register owner. The capacity HAL still rejects zero and invalid samples.
+    let probed_vram_bytes = if runtime && has_pascal_userd && probed_vram_bytes.is_none()
+    {
+        let late = guard.read(0x0010_0ce0);
+        // SAFETY: the live GPU lease and this register guard pin `pci`.
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_007c, late.unwrap_or(u32::MAX)) };
+        nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |_| late.ok())
+    } else {
+        probed_vram_bytes
+    };
+    if runtime && has_pascal_userd {
+        report_pascal_register(
+            &mut guard,
+            nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED,
+            0x4c47_0382,
+            0x4c47_0383,
+        );
+    }
+    if runtime && profile.id == ChipId::Gp100 {
+        // Capture the raw observation before the FBPA validator rejects
+        // unavailable reads and sentinel values as the same snapshot error.
+        report_pascal_register(&mut guard, 0x0090_020c, 0x4c47_0384, 0x4c47_0385);
+        report_gp100_fbpa_topology(pci, &mut guard);
+    }
+    let raw_vram_bytes = probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024);
+    let vram_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -2475,12 +2937,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
+            let vram_probed = probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024;
+            if has_pascal_userd && !vram_probed {
+                let reason = match (cstatus, probed_vram_bytes) {
+                    (None, _) => 1,
+                    (Some(_), None) => 2,
+                    (Some(_), Some(_)) => 3,
+                };
+                nv_rs_bringup_note(pci, 0x4c47_0077, reason);
+                if let Some(raw) = cstatus {
+                    nv_rs_bringup_note(pci, 0x4c47_0078, raw);
+                }
+            }
             crate::rmapi_node::activate_legacy_runtime(
-                pci,
+                lease,
                 profile,
                 main_ctx_size,
                 vram_bytes,
-                probed_vram_bytes.is_some() && vram_bytes >= 256 * 1024 * 1024,
+                vram_probed,
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);

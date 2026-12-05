@@ -5314,6 +5314,72 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
 }
 
 #[test]
+fn pascal_gr_tpc_mask_only_returns_zero_for_inactive_gp104_gpcs() {
+    // Physical GPCs 1 and 3 survive. Logical GPCs 0 and 1 address their
+    // packed TPC masks, while logical index 3 is out of range.
+    let fs = GrFloorsweeping::from_registers(&[4, 5, 0b0101, 0, 0b10, 0, 0b1000, 0, 0]);
+    assert_eq!(fs.gpc_mask, 0b1010);
+    for (boot0, pci_id, topology, inactive_status) in [
+        (0x1340_00a1, 0x1b87, Some(fs), status::OK),
+        (
+            0x1340_00a1,
+            0x1b87,
+            Some(GrFloorsweeping::from_registers(&[0; 9])),
+            status::OK,
+        ),
+        (0x1340_00a1, 0x1b87, None, status::NOT_SUPPORTED),
+        (0x1300_00a1, 0x15f8, Some(fs), status::INVALID_ARGUMENT),
+        (0x1370_00a1, 0x1cba, Some(fs), status::INVALID_ARGUMENT),
+        (0x1360_00a1, 0x1c07, Some(fs), status::INVALID_ARGUMENT),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = pci_id;
+        let mut facts = GpuFacts::new(boot0, u32::from(pci_id) << 16 | 0x10de, 0x1237_10de, 0xa1);
+        facts.gr_fs = topology;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, 0);
+        let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdev.to_le_bytes());
+        req[8..12].copy_from_slice(&CMD_GR_TPC_MASK.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&24u32.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let sentinel = 0xdead_beefu32;
+        for gpc_id in [0u32, 1, 2, 3, u32::MAX] {
+            let mut params = std::vec![0u8; 24];
+            params[0x10..0x14].copy_from_slice(&gpc_id.to_le_bytes());
+            params[0x14..0x18].copy_from_slice(&sentinel.to_le_bytes());
+            let (rc, reply) = escape_call(&mut node, &call, &req, &mut params);
+            let (expected_status, expected_mask) = match (topology, gpc_id) {
+                (Some(fs), 0) if fs.gpc_mask != 0 => (status::OK, 0x1d),
+                (Some(fs), 1) if fs.gpc_mask != 0 => (status::OK, 0x17),
+                _ if inactive_status == status::OK => (status::OK, 0),
+                _ => (inactive_status, sentinel),
+            };
+            assert_eq!(
+                (rc, word(&reply, 28), word(&params, 0x14)),
+                (0, expected_status.0, expected_mask),
+                "PCI device {pci_id:#x}, GPC {gpc_id:#x}",
+            );
+        }
+    }
+}
+
+#[test]
 fn r620_resized_controls_execute_cleanly_on_gv100() {
     let mut node = Box::new(Node::new());
     let mut g = v100(0);

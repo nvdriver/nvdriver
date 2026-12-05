@@ -1,6 +1,8 @@
 #[path = "../../src/nvidia/kernel/dma.rs"]
 #[allow(dead_code)]
 mod dma;
+#[path = "../offline/gp104_preflight_disabled.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 #[allow(dead_code)]
 mod gpu;

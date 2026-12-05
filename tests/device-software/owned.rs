@@ -3,6 +3,8 @@
 mod device_software;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
+#[path = "../offline/gp104_preflight_disabled.rs"]
+mod gp104_preflight;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]

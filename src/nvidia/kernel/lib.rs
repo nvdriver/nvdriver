@@ -15,6 +15,7 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
+mod pascal_devinit;
 #[allow(dead_code)]
 mod dma;
 #[allow(dead_code)]
@@ -53,6 +54,15 @@ mod ga10x_gsp;
 mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)] // Private SEC2 diagnostic helpers.
+mod gp104_scratch_io;
+mod gp100_cold;
+mod gp104_cold;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_preflight;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_sec2;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]

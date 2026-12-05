@@ -60,6 +60,10 @@ void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
+/* The diagnostic caller already holds nv_rs_rmapi_node_lock. */
+void nv_rs_uvm_preflight_lock(void) { mutex_lock(&nv_rs_uvm_lock); }
+void nv_rs_uvm_preflight_unlock(void) { mutex_unlock(&nv_rs_uvm_lock); }
+
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
     (void)work;

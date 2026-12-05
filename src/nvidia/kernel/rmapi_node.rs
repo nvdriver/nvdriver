@@ -2017,16 +2017,57 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
+/// Return the immutable PCI ID of the registered RM owner under its node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_preflight_pci_id(gpu: u32) -> Result<u32, i32> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_ref().ok_or(-19)?;
+        Ok(node.gpus.facts(gpu).ok_or(-19)?.pci_device_id)
+    }
+}
+
+/// Called under the RM node mutex. No GPU engine (including a failed
+/// BAR1 retirement) and no previously issued RM video backing may exist.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_scratch_rm_clean(gpu: u32) -> Result<(), i32> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_ref().ok_or(-19)?;
+        let facts = node.gpus.facts(gpu).ok_or(-19)?;
+        if facts.video.is_some()
+            || node.classes.has_bound_objects(gpu)
+            || node.classes.memory.video_extent(gpu, 0).is_some()
+            || (&*ptr::addr_of!(LIVE_ENGINES)).owns_legacy_resources(gpu)
+        {
+            return Err(-16);
+        }
+        Ok(())
+    }
+}
+
+/// No engine, including a retained BAR1 retirement, or inventory row
+/// may precede the private owner. Caller holds the RM node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp104_private_rm_clean(gpu: u32) -> bool {
+    unsafe {
+        RMAPI_NODE_PTR.as_ref().is_none_or(|node| {
+            node.gpus.facts(gpu).is_none()
+                && !node.classes.has_bound_objects(gpu)
+                && node.classes.memory.video_extent(gpu, 0).is_none()
+        }) && !(&*ptr::addr_of!(LIVE_ENGINES)).owns_legacy_resources(gpu)
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
-    pci: *mut core::ffi::c_void,
+    lease: &crate::gpu::GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
 ) -> Result<(), i32> {
+    let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2040,6 +2081,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
             return Err(-19);
+        }
+        if crate::gpu_registry::nv_rs_gpu_registry_private_p104(gpu_id) {
+            return Err(-16);
+        }
+        // A reservation requires the generation-bearing GP104 descriptor.
+        // Never let the unguarded legacy publisher inherit it.
+        if lease.gp104_scratch_preflight().load(core::sync::atomic::Ordering::Acquire) != 0 {
+            return Err(-95);
         }
         let raw_vram = if vram_bytes >= 256 * 1024 * 1024 {
             vram_bytes
@@ -2075,8 +2124,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 Some(v)
             };
+            // The BAR1 USERD pool and its instance tables sit at a fixed low window inside
+            // this region and must never be handed out as general video memory. Trim the
+            // published base to the end of that span; anything else in [0, base) is still
+            // reachable through the pool's own BAR1 mapping, not through the RM heap.
+            let video_base = if profile.id.is_pascal() {
+                let (_, span_end) = crate::rmapi_engine::LiveEngine::userd_reserved_span();
+                span_end.min(legacy_video_last.saturating_sub(0x1000))
+            } else {
+                0
+            };
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                base: video_base,
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
@@ -2248,21 +2307,10 @@ pub(crate) unsafe fn uvm_hw_map_range(
     None
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn uvm_hw_map_pages(
-    gpu_id: u32,
-    pde3: u64,
-    pde0: u64,
-    va_base: u64,
-    page_phys: &[u64],
-) -> Option<()> {
-    unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_map_pages(pde3, pde0, va_base, page_phys)
-    }
-}
-
+/// EDU guest build: there is no live engine, so a hardware page map is unavailable. The
+/// non-EDU body returns the same variant when no engine exists for the GPU, but this
+/// fixture crate does not carry the engine module at all, so the type is named through the
+/// core crate.
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn uvm_hw_map_pages(
     _gpu_id: u32,
@@ -2270,8 +2318,24 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     _pde0: u64,
     _va_base: u64,
     _page_phys: &[u64],
-) -> Option<()> {
-    None
+) -> Result<(), nv_rs_core::rmapi::channel::UvmPageMapError> {
+    Err(nv_rs_core::rmapi::channel::UvmPageMapError::Unavailable)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_map_pages(
+    gpu_id: u32,
+    pde3: u64,
+    pde0: u64,
+    va_base: u64,
+    page_phys: &[u64],
+) -> Result<(), super::rmapi_engine::UvmPageMapError> {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .ok_or(super::rmapi_engine::UvmPageMapError::Unavailable)?
+            .uvm_map_pages(pde3, pde0, va_base, page_phys)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

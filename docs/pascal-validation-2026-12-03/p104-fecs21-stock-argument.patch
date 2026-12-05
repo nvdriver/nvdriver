@@ -1,0 +1,13 @@
+diff --git a/src/nvidia/kernel/gp107_firmware.rs b/src/nvidia/kernel/gp107_firmware.rs
+index bc1eb25e..af0fa703 100644
+--- a/src/nvidia/kernel/gp107_firmware.rs
++++ b/src/nvidia/kernel/gp107_firmware.rs
+@@ -881,7 +881,7 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+         guard.write(0x400100, 0x0008_0000)?;
+     }
+     let p104 = crate::gp107_gr::p104_snapshot_target(guard);
+-    const P104_FECS_METHOD_21_DATA: u32 = 0x7fff_ffff;
++    const P104_FECS_METHOD_21_DATA: u32 = 0x3fff_ffff;
+     let method_data = if p104 { P104_FECS_METHOD_21_DATA } else { 0x7fff_ffff };
+     guard.write(FECS_MAILBOX0, 0)?;
+     guard.write(FECS_METHOD_DATA, method_data)?;
