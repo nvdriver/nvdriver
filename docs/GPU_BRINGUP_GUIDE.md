@@ -35,6 +35,24 @@ This guide explains how contributors can safely test `nvdriver` on new NVIDIA GP
   ```
 - **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` under `/lib/firmware/nvidia/580.178.04/` (and extract RISC-V boot ucode if needed via `python3 tools/extract_gsp_boot_ucode.py --help`), then boot with `gsp_abi=580`.
 
+### GP10x VPR scrubber prerequisite
+
+Before switching drivers on GP102, GP104, GP106, GP107, or GP108, check whether
+your distro's `linux-firmware` package provides the matching file below in the
+kernel firmware search path (normally under `/lib/firmware/`):
+
+- `nvidia/gp102/nvdec/scrubber.bin`
+- `nvidia/gp104/nvdec/scrubber.bin`
+- `nvidia/gp106/nvdec/scrubber.bin`
+- `nvidia/gp107/nvdec/scrubber.bin`
+- `nvidia/gp108/nvdec/scrubber.bin`
+
+Only the file matching your GPU is needed, and only when the VBIOS leaves the
+video protected region (VPR) locked. The runtime skips scrubbing when VPR is
+already clear. A locked VPR with missing scrubber firmware fails bring-up.
+`install.sh` and the pre-GSP firmware-pack extraction steps do not install these
+files; the scrubber is separate from `gp10x.fw`.
+
 ---
 
 ## 3. Step 1 — Run Offline Validation First
