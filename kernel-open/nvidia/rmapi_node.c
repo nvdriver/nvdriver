@@ -3782,6 +3782,17 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
     return node->live && node->gpu_id == gpu_id;
 }
 
+/* Whether the file already has its one mapping. A request that will be refused for that must not move BAR1 first. */
+static bool nv_rs_rmapi_file_is_mapped(const struct nv_rs_rmapi_file *context)
+{
+    bool mapped;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    mapped = nv_rs_file_map_get(context->owner, NULL);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return mapped;
+}
+
 /* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
 static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
                               s32 descriptor, u64 *address)
@@ -3867,6 +3878,8 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
         /* Do not create an identity-window mapping before or after BAR1 takeover. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
+    } else if (nv_rs_rmapi_file_is_mapped(context)) {
+        status = NV_RS_STATUS_STATE_IN_USE;
     } else {
         /* A BAR1 shorter than video memory is pointed there. It moves by 2 MiB: the place in the page stays. */
         status = nv_rs_rmapi_bar1_take(gpu_id, offset, length, &offset, &taken);
@@ -3927,6 +3940,10 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         !nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (nv_rs_rmapi_file_is_mapped(context)) {
+        fput(target);
+        return NV_RS_STATUS_STATE_IN_USE;
     }
     sc = kvzalloc(struct_size(sc, segs, count), GFP_KERNEL);
     if (!sc) {
