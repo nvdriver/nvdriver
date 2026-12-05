@@ -207,6 +207,7 @@ extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 ind
                                                      u64 event_ptr, u64 event_size);
 extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
                                                      u8 target_present, u32 ctx_type);
+extern u8 nv_rs_drm_effective_modeset(u8 modeset_enabled, u8 tegra_gv11b, u8 render_only);
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
@@ -385,3 +386,4 @@ EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_nvkms);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_dmabuf);
 EXPORT_SYMBOL(nv_rs_drm_validate_prime_fence_ctx_create);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_prime_fence_attach);
+EXPORT_SYMBOL(nv_rs_drm_effective_modeset);
