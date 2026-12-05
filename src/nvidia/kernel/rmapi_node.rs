@@ -1871,6 +1871,9 @@ pub(crate) unsafe fn activate_runtime(
                 f.bios_version = bver;
                 f.bios_oem_version = oem;
             }
+            if let Some(clks) = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd) {
+                f.vbios_clocks = Some(clks);
+            }
             populate_live_inforom(pci, &mut f.props);
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -2116,6 +2119,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
+            }
+            if let Some(clks) = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd) {
+                facts.vbios_clocks = Some(clks);
             }
             facts.vbios_ecc_capable =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
