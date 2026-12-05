@@ -1431,6 +1431,16 @@ pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usiz
     let mut timed_out_gpus = [0u32; nv_rs_core::rmapi::client::MAX_GPUS];
     let mut timed_out_count = 0usize;
     let mut next_cursor: Option<usize> = None;
+    if max_actions != 0 {
+        // Budgeted batch: resume the pass in progress with its earlier timeouts.
+        let (restart, carried) = node.gpu_nice.drain_timeouts();
+        next_cursor = restart;
+        let n = carried.len().min(timed_out_gpus.len());
+        while timed_out_count < n {
+            timed_out_gpus[timed_out_count] = core::hint::black_box(carried[timed_out_count]);
+            timed_out_count += 1;
+        }
+    }
     let mut drained = 0usize;
     while drained < limit {
         let Some((slot, mut action)) =
@@ -1571,6 +1581,8 @@ pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usiz
             });
     if more_pending {
         node.gpu_nice.set_drain_continuation(cursor, remaining);
+        node.gpu_nice
+            .set_drain_timeouts(next_cursor, &timed_out_gpus[..timed_out_count]);
     } else {
         node.gpu_nice.set_drain_cursor(next_cursor.unwrap_or(0));
     }

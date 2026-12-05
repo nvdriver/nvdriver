@@ -819,6 +819,12 @@ pub struct GpuNiceTable {
     next_pid_seq: u64,
     drain_cursor: usize,
     drain_remaining: usize,
+    /// First-timeout restart slot of the circular pass in progress, kept across
+    /// budgeted continuation batches until the pass completes.
+    drain_restart: Option<usize>,
+    /// GPUs that timed out earlier in the pass in progress (skipped for the rest of it).
+    drain_timed_out: [u32; crate::rmapi::client::MAX_GPUS],
+    drain_timed_out_count: usize,
 }
 
 impl Default for GpuNiceTable {
@@ -860,6 +866,9 @@ impl GpuNiceTable {
             next_pid_seq: 1,
             drain_cursor: 0,
             drain_remaining: 0,
+            drain_restart: None,
+            drain_timed_out: [0; crate::rmapi::client::MAX_GPUS],
+            drain_timed_out_count: 0,
         }
     }
 
@@ -875,9 +884,34 @@ impl GpuNiceTable {
         }
     }
 
+    /// Ends the circular pass: the next pass starts at `cursor` with no carried timeouts.
     pub fn set_drain_cursor(&mut self, cursor: usize) {
         self.drain_cursor = cursor % MAX_TRACKED_TSGS;
         self.drain_remaining = 0;
+        self.drain_restart = None;
+        self.drain_timed_out_count = 0;
+    }
+
+    /// Timeout state carried by the pass in progress: the first-timeout restart slot and
+    /// the GPUs already skipped. Empty when no continuation is pending.
+    pub fn drain_timeouts(&self) -> (Option<usize>, &[u32]) {
+        (
+            self.drain_restart,
+            &self.drain_timed_out[..self.drain_timed_out_count],
+        )
+    }
+
+    /// Saves the pass-in-progress timeout state alongside [`Self::set_drain_continuation`].
+    pub fn set_drain_timeouts(&mut self, restart: Option<usize>, timed_out_gpus: &[u32]) {
+        self.drain_restart = restart.map(|c| c % MAX_TRACKED_TSGS);
+        let n = timed_out_gpus.len().min(self.drain_timed_out.len());
+        // Explicit loop: the kernel object must not call memcpy.
+        let mut i = 0usize;
+        while i < n {
+            self.drain_timed_out[i] = core::hint::black_box(timed_out_gpus[i]);
+            i += 1;
+        }
+        self.drain_timed_out_count = n;
     }
 
     pub fn set_drain_continuation(&mut self, cursor: usize, remaining: usize) {
@@ -6215,6 +6249,30 @@ mod tests {
             tbl.pid_summary(2).unwrap().applied_preempt,
             PreemptionHint::FINE_GRAINED
         );
+    }
+
+    #[test]
+    fn drain_timeouts_survive_continuation_and_clear_at_pass_end() {
+        let mut tbl = GpuNiceTable::new();
+        assert_eq!(tbl.drain_timeouts(), (None, &[][..]));
+        // First batch timed out at slot 0 on GPU 0x100: restart at 1, skip 0x100.
+        tbl.set_drain_continuation(8, MAX_TRACKED_TSGS - 8);
+        tbl.set_drain_timeouts(Some(1), &[0x100]);
+        assert_eq!(tbl.drain_cursor(), 8);
+        assert_eq!(tbl.drain_timeouts(), (Some(1), &[0x100u32][..]));
+        // A later continuation batch keeps the carried state.
+        tbl.set_drain_continuation(16, MAX_TRACKED_TSGS - 16);
+        assert_eq!(tbl.drain_timeouts(), (Some(1), &[0x100u32][..]));
+        // Pass end: next pass starts at the first-timeout slot, nothing carried.
+        let restart = tbl.drain_timeouts().0;
+        tbl.set_drain_cursor(restart.unwrap_or(0));
+        assert_eq!(tbl.drain_cursor(), 1);
+        assert_eq!(tbl.drain_timeouts(), (None, &[][..]));
+        // Oversized input is clamped to MAX_GPUS.
+        let many = [7u32; crate::rmapi::client::MAX_GPUS + 4];
+        tbl.set_drain_timeouts(Some(MAX_TRACKED_TSGS + 2), &many);
+        assert_eq!(tbl.drain_timeouts().0, Some(2));
+        assert_eq!(tbl.drain_timeouts().1.len(), crate::rmapi::client::MAX_GPUS);
     }
 
     #[test]
