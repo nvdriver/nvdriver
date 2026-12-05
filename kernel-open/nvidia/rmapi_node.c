@@ -904,6 +904,9 @@ struct nv_rs_rmapi_alloc {
      * a user mapping of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
      * the pages' attribute stays their allocation's. */
     bool kernel_uc;
+    /* GPU L2 sysmem eviction failed on release: pages may still have dirty GPU cache lines and
+     * must be leaked (never pooled or returned to the page allocator). */
+    bool l2_evict_failed;
     /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each once
      * however many areas of the range map it and holding one use until this record is destroyed, so none restores
      * write-back, pools or frees its pages while this record still pins and maps them. Never another pinned record
@@ -2104,6 +2107,7 @@ u32 nv_rs_rmapi_os_alloc_rusd(u32 gpu_id, u64 count, u64 *token_out, u64 *dma_ou
 u32 nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_retained(u64 token);
 void nv_rs_rmapi_os_abandon_pages(u64 token);
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
@@ -2792,6 +2796,11 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
          * They are never pinned records themselves, so this does not recurse further. */
         nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
         nv_rs_rmapi_shared_release(alloc->extent);
+    } else if (alloc->l2_evict_failed) {
+        /* GPU L2 eviction failed while releasing GPU-cacheable system memory: pages may still
+         * be dirty in GPU L2 and are leaked (never pooled, never returned to the page allocator). */
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages after GPU L2 eviction failure\n",
+                            alloc->count);
     } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
         /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
          * uncached are leaked: never pooled, never handed back to the page allocator. */
@@ -3888,6 +3897,28 @@ void nv_rs_rmapi_os_release_retained(u64 token)
     destroy = nv_rs_alloc_reg_put_token(token, &ptr, &charge);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (destroy && ptr)
+        nv_rs_rmapi_alloc_destroy(ptr, charge);
+}
+
+/* Releases the RM object's hold on a GPU-cacheable sysmem allocation whose L2 eviction
+ * failed: marks the record so final teardown leaks the backing pages instead of returning
+ * them to the pool or page allocator. */
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
+{
+    void *ptr = NULL;
+    u64 charge = 0;
+    bool destroy;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
+    if (ptr) {
+        ((struct nv_rs_rmapi_alloc *)ptr)->l2_evict_failed = true;
+        if (!destroy)
+            nv_rs_rmapi_alloc_unmap(ptr);
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ptr)
+        return;
+    if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
