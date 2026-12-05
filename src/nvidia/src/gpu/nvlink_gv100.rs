@@ -931,15 +931,14 @@ pub const CE_PCE_OPT: u32 = 0x0010_4204;
 pub const CE_PCE_PIPELINED_BASE: u32 = 0x0010_4414;
 pub const CE_PCE_PIPELINED_STRIDE: u32 = 0x80;
 
-/// GV100 NVLink PCE-to-LCE auto-config derived from `580.178.04` `_nv039739rm` (`DAT_00f8f4a0`
-/// entry 13, verified against `b3-bar0.txt` and `GV100_CE_CAPS` `presentMask = 0xff`), plus
-/// bonding the otherwise-unassigned 9th physical copy engine (`PCE 8`) onto `LCE 3`:
-/// - PCE 0 -> LCE 2 (PCIe Sysmem Read)
-/// - PCE 1 + PCE 8 -> LCE 3 (2 PCEs bonded so `cudaMemcpyPeerAsync` on LCE 3 saturates NV2 48.5/97 GB/s!)
-/// - PCE 2 + PCE 3 -> LCE 4 (2 PCEs bonded to NVLink P2P LCE 4)
-/// - PCE 4 + PCE 5 -> LCE 5 (2 PCEs bonded to NVLink P2P LCE 5)
-/// - PCE 6 -> LCE 6, PCE 7 -> LCE 7 (NVLink P2P LCEs)
-/// - GRCE 0 shares LCE 4 (`0x4000_0004`), GRCE 1 shares LCE 5 (`0x4000_0005`).
+/// The 8-GPU mesh map (record 13 of [`GV100_CE_AUTOCONFIG`]) with the otherwise unassigned
+/// 9th physical copy engine (PCE 8) bonded onto LCE 3, as upstream programmed it before #500
+/// for `cudaMemcpyPeerAsync` bandwidth on LCE 3 (#134). Stock 580.178.04 leaves PCE 8
+/// unassigned (all five record-13 writes in `b3-bar0.txt`). Nothing in the driver programs
+/// this map any more; it stays as the reference for decision D1 of #500 (whether to add an
+/// opt-in PCE 8 overlay to record 13) and for [`configure_gv100_ce_pce2lce`].
+/// - PCE 0 -> LCE 2, PCE 1 + PCE 8 -> LCE 3, PCE 2 + 3 -> LCE 4, PCE 4 + 5 -> LCE 5,
+///   PCE 6 -> LCE 6, PCE 7 -> LCE 7; GRCE 0 shares LCE 4, GRCE 1 shares LCE 5.
 pub const GV100_NVLINK_PCE2LCE: [u32; 9] = [2, 3, 4, 4, 5, 5, 6, 7, 3];
 pub const GV100_NVLINK_GRCE: [u32; 2] = [CE_GRCE_SHARED | 4, CE_GRCE_SHARED | 5];
 
@@ -958,113 +957,250 @@ pub fn nvlink_is_fused_off<R: RegisterIo>(regs: &mut R) -> bool {
     (fuse & GV100_ALL_NVLINKS_MASK) == GV100_ALL_NVLINKS_MASK
 }
 
-/// One topology entry from 580.178.04 `_nv039739rm` (`DAT_00f8f4a0`, stride `0xd4`).
+/// The topology key `_nv039739rm` (580.178.04, KernelCE HAL +0x178) builds for one GPU and
+/// matches against [`GV100_CE_AUTOCONFIG`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Gv100PceLceTopoEntry {
+pub struct Gv100CeTopology {
+    /// Number of NVLinks to the CPU (popcount of the KernelNvlink sysmem link mask).
+    pub sysmem_links: u32,
+    /// Largest link count to any one peer GPU.
+    pub max_links_per_peer: u32,
+    /// Number of peer GPUs with at least one link. Ignored by the matcher for switch keys.
+    pub num_peers: u32,
+    /// Every peer has the same link count (true with no peers).
+    pub symmetric: bool,
+    /// Every connected link reaches an NVSwitch (remote type 3).
+    pub switch_config: bool,
+}
+
+impl Gv100CeTopology {
+    /// No NVLink peers, no CPU links: the key of a lone or unbridged GPU (record 0).
+    pub const EMPTY: Self = Self {
+        sysmem_links: 0,
+        max_links_per_peer: 0,
+        num_peers: 0,
+        symmetric: true,
+        switch_config: false,
+    };
+
+    /// Builds the key from the link count to every other attached GPU (zero entries, i.e.
+    /// GPUs without a link, are skipped) the way `_nv039739rm` does: a peer is counted when it
+    /// has links, `symmetric` stays set while every counted peer has the running maximum.
+    pub fn from_peer_links(sysmem_links: u32, peer_links: &[u32], switch_config: bool) -> Self {
+        let mut key = Self {
+            sysmem_links,
+            switch_config,
+            ..Self::EMPTY
+        };
+        for &links in peer_links {
+            if links == 0 {
+                continue;
+            }
+            key.num_peers = key.num_peers.saturating_add(1);
+            key.symmetric &= key.max_links_per_peer == 0 || key.max_links_per_peer == links;
+            key.max_links_per_peer = key.max_links_per_peer.max(links);
+        }
+        key
+    }
+}
+
+/// One `0xd4`-byte record of the 580.178.04 GV100 CE auto-config table (`.data + 0x10c20`,
+/// file offset `0xe8f4e0`). Only the first 9 PCE and 2 GRCE words are used; the rest are 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100CeAutoConfigRecord {
     pub sysmem_links: u32,
     pub max_links_per_peer: u32,
+    /// 255 in the NVSwitch records, where the matcher ignores it.
     pub num_peers: u32,
     pub symmetric: bool,
-    pub pce2lce: [u32; 9],
-    pub grce_config: [u32; 2],
+    pub switch_config: bool,
+    /// `PCE2LCE_CONFIG(0..9)` as stored and written: the LCE number, or `0xf` = unassigned.
+    pub pce2lce_raw: [u8; 9],
+    /// The stored GRCE values; [`Self::grce_words`] gives the register words.
+    pub grce_raw: [u8; 2],
     pub expose_ce_mask: u32,
 }
 
-/// Exact REA-recovered `DAT_00f8f4a0` entries from 580.178.04 `_nv039739rm`:
-/// - Index 0: PCIe-only (`0` NVLinks): `pce2lce = [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf]`,
-///   dedicated GRCEs `[0, 0]`, `expose_ce_mask = 0x0f`.
-/// - Index 1: 2 sysmem links, 2 peers x 2 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
-/// - Index 2: 3 sysmem links, 1 peer x 3 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
-/// - Index 3: 3 sysmem links, 0 peers: `expose_ce_mask = 0x0f`, GRCE 0 shares LCE 1.
-/// - Index 4: 6-link SXM2 NVLink mesh (3 peers x 2 links): `expose_ce_mask = 0xff`.
-/// - Index 5: Dual-V100 NV6 (1 peer x 6 links, `#165`): `pce2lce = [2, 3, 4, 4, 4, 4, 4, 5, 5]`
-///   so LCE 4 is backed by 5 PCEs (PCEs 2–6) and saturates all 6 NVLink 2.0 links (~144 GB/s).
-pub const GV100_PCE2LCE_TOPOLOGY_TABLE: [Gv100PceLceTopoEntry; 6] = [
-    Gv100PceLceTopoEntry {
-        sysmem_links: 0,
-        max_links_per_peer: 0,
-        num_peers: 0,
-        symmetric: true,
-        pce2lce: [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf],
-        grce_config: [0, 0],
-        expose_ce_mask: 0x0f,
-    },
-    Gv100PceLceTopoEntry {
-        sysmem_links: 2,
-        max_links_per_peer: 2,
-        num_peers: 2,
-        symmetric: true,
-        pce2lce: [0xf, 2, 2, 3, 3, 4, 4, 5, 5],
-        grce_config: [CE_GRCE_SHARED | 2, CE_GRCE_SHARED | 3],
-        expose_ce_mask: 0x3f,
-    },
-    Gv100PceLceTopoEntry {
-        sysmem_links: 3,
-        max_links_per_peer: 3,
-        num_peers: 1,
-        symmetric: true,
-        pce2lce: [0xf, 2, 2, 3, 3, 4, 4, 5, 5],
-        grce_config: [CE_GRCE_SHARED | 2, CE_GRCE_SHARED | 3],
-        expose_ce_mask: 0x3f,
-    },
-    Gv100PceLceTopoEntry {
-        sysmem_links: 3,
-        max_links_per_peer: 0,
-        num_peers: 0,
-        symmetric: true,
-        pce2lce: [0xf, 1, 1, 2, 2, 3, 3, 0xf, 0xf],
-        grce_config: [CE_GRCE_SHARED | 1, 0],
-        expose_ce_mask: 0x0f,
-    },
-    Gv100PceLceTopoEntry {
-        sysmem_links: 0,
-        max_links_per_peer: 2,
-        num_peers: 3,
-        symmetric: true,
-        pce2lce: GV100_NVLINK_PCE2LCE,
-        grce_config: GV100_NVLINK_GRCE,
-        expose_ce_mask: 0xff,
-    },
-    Gv100PceLceTopoEntry {
-        sysmem_links: 0,
-        max_links_per_peer: 6,
-        num_peers: 1,
-        symmetric: true,
-        pce2lce: [2, 3, 4, 4, 4, 4, 4, 5, 5],
-        grce_config: GV100_NVLINK_GRCE,
-        expose_ce_mask: 0x3f,
-    },
-];
-
-/// Selects the matching `DAT_00f8f4a0` PCE2LCE entry for the discovered NVLink topology
-/// (defaulting to entry 0 PCIe-only when `nvlink_fused_off` or no peers/sysmem links).
-pub fn select_gv100_pce2lce_topology(
-    nvlink_fused_off: bool,
-    sysmem_links: u32,
-    max_links_per_peer: u32,
-    num_peers: u32,
-) -> &'static Gv100PceLceTopoEntry {
-    if nvlink_fused_off || (sysmem_links == 0 && num_peers == 0) {
-        return &GV100_PCE2LCE_TOPOLOGY_TABLE[0];
+/// The register word `_nv039739rm` writes for a stored GRCE value: `0xf` (compared as a whole
+/// word) means not shared and becomes 0; anything else becomes shared with LCE `raw & 0xf`.
+/// A stored 0 therefore means "shared with LCE 0", not "dedicated".
+pub const fn gv100_ce_grce_word(raw: u32) -> u32 {
+    if raw == 0xf {
+        0
+    } else {
+        CE_GRCE_SHARED | (raw & 0xf)
     }
-    for entry in &GV100_PCE2LCE_TOPOLOGY_TABLE {
-        if entry.sysmem_links == sysmem_links
-            && entry.max_links_per_peer == max_links_per_peer
-            && entry.num_peers == num_peers
-        {
-            return entry;
-        }
-    }
-    // Multi-peer SXM2 fallback (e.g. 4-peer or asymmetric 6-link cube).
-    &GV100_PCE2LCE_TOPOLOGY_TABLE[4]
 }
 
-/// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
-/// the `expose_ce_mask`.
-pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
-    regs: &mut R,
-    entry: &Gv100PceLceTopoEntry,
-) -> u32 {
+impl Gv100CeAutoConfigRecord {
+    /// The key the record is selected by; also what stock stores in the topology cache.
+    pub const fn key(&self) -> Gv100CeTopology {
+        Gv100CeTopology {
+            sysmem_links: self.sysmem_links,
+            max_links_per_peer: self.max_links_per_peer,
+            num_peers: self.num_peers,
+            symmetric: self.symmetric,
+            switch_config: self.switch_config,
+        }
+    }
+
+    /// `PCE2LCE_CONFIG(0..9)` register words.
+    pub fn pce2lce(&self) -> [u32; 9] {
+        let mut words = [0u32; 9];
+        for (word, &raw) in words.iter_mut().zip(self.pce2lce_raw.iter()) {
+            *word = u32::from(raw);
+        }
+        words
+    }
+
+    /// `GRCE_CONFIG(0..2)` register words.
+    pub const fn grce_words(&self) -> [u32; 2] {
+        [
+            gv100_ce_grce_word(self.grce_raw[0] as u32),
+            gv100_ce_grce_word(self.grce_raw[1] as u32),
+        ]
+    }
+
+    /// The matcher rule of `_nv039709rm` (KernelCE HAL +0x198): every key field equal, except
+    /// that the peer count is not compared for a switch key.
+    pub const fn matches(&self, key: &Gv100CeTopology) -> bool {
+        self.sysmem_links == key.sysmem_links
+            && self.max_links_per_peer == key.max_links_per_peer
+            && self.symmetric == key.symmetric
+            && self.switch_config == key.switch_config
+            && (self.num_peers == key.num_peers || key.switch_config)
+    }
+}
+
+const fn ce_rec(
+    key: (u32, u32, u32, bool, bool),
+    pce2lce_raw: [u8; 9],
+    grce_raw: [u8; 2],
+    expose_ce_mask: u32,
+) -> Gv100CeAutoConfigRecord {
+    Gv100CeAutoConfigRecord {
+        sysmem_links: key.0,
+        max_links_per_peer: key.1,
+        num_peers: key.2,
+        symmetric: key.3,
+        switch_config: key.4,
+        pce2lce_raw,
+        grce_raw,
+        expose_ce_mask,
+    }
+}
+
+/// All 20 records of the 580.178.04 GV100 CE auto-config table, in table order (the matcher
+/// returns the first match). Key = (sysmem links, max links per peer, peers, symmetric,
+/// switch). Topologies served, where known: 0 no NVLink peer (PCIe, or SXM2 on an adapter);
+/// 1-4 CPU NVLink; 5-8 two GPUs with 2/3/4/6 links; 9-10 three GPUs; 11-12 four GPUs x 2
+/// links; 13 the 8-GPU hybrid cube mesh (stock writes it on `geodd03`, PCE 8 unassigned);
+/// 14-19 NVSwitch. Checked byte for byte by `tools/check_ce_autoconfig_binary.py`.
+#[rustfmt::skip]
+pub const GV100_CE_AUTOCONFIG: [Gv100CeAutoConfigRecord; 20] = [
+    ce_rec((0, 0, 0, true, false), [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf], [0xf, 0xf], 0x0f),
+    ce_rec((2, 2, 2, true, false), [0xf, 2, 2, 3, 3, 4, 4, 5, 5], [2, 3], 0x3f),
+    ce_rec((3, 3, 1, true, false), [0xf, 2, 2, 3, 3, 4, 4, 5, 5], [2, 3], 0x3f),
+    ce_rec((3, 0, 0, true, false), [0xf, 1, 1, 2, 2, 3, 3, 0xf, 0xf], [1, 0xf], 0x0f),
+    ce_rec((2, 0, 0, true, false), [0xf, 1, 1, 2, 2, 3, 3, 0xf, 0xf], [1, 0xf], 0x0f),
+    ce_rec((0, 2, 1, true, false), [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf], [0xf, 0xf], 0x1f),
+    ce_rec((0, 3, 1, true, false), [2, 3, 4, 4, 4, 5, 5, 0, 1], [0xf, 0xf], 0x3f),
+    ce_rec((0, 4, 1, true, false), [2, 2, 3, 4, 4, 4, 4, 5, 5], [2, 3], 0x3f),
+    ce_rec((0, 6, 1, true, false), [2, 3, 4, 4, 4, 4, 4, 5, 5], [5, 3], 0x3f),
+    ce_rec((0, 3, 2, true, false), [2, 3, 4, 5, 0, 4, 5, 0, 0xf], [0xf, 0], 0x3f),
+    ce_rec((0, 4, 2, false, false), [2, 3, 4, 4, 4, 4, 5, 5, 0], [0xf, 0], 0x3f),
+    ce_rec((0, 2, 3, true, false), [2, 3, 4, 4, 5, 5, 6, 6, 0], [0xf, 0], 0x7f),
+    ce_rec((0, 2, 3, false, false), [2, 3, 4, 4, 5, 5, 6, 6, 0], [0xf, 0], 0x7f),
+    ce_rec((0, 2, 4, false, false), [2, 3, 4, 4, 5, 5, 6, 7, 0xf], [4, 5], 0xff),
+    ce_rec((0, 1, 255, true, true), [2, 3, 4, 0, 1, 0xf, 0xf, 0xf, 0xf], [0xf, 0xf], 0x1f),
+    ce_rec((0, 2, 255, true, true), [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf], [0xf, 0xf], 0x1f),
+    ce_rec((0, 3, 255, true, true), [2, 3, 4, 4, 4, 5, 5, 0, 1], [0xf, 0xf], 0x3f),
+    ce_rec((0, 4, 255, true, true), [2, 3, 4, 4, 4, 4, 5, 5, 0], [0xf, 0], 0x3f),
+    ce_rec((0, 5, 255, true, true), [2, 3, 4, 4, 4, 4, 4, 5, 5], [5, 3], 0x3f),
+    ce_rec((0, 6, 255, true, true), [2, 3, 4, 4, 4, 4, 4, 5, 5], [5, 3], 0x3f),
+];
+
+/// Index of the first [`GV100_CE_AUTOCONFIG`] record matching `key` (`_nv039709rm`).
+pub fn gv100_ce_autoconfig_match(key: &Gv100CeTopology) -> Option<usize> {
+    GV100_CE_AUTOCONFIG
+        .iter()
+        .position(|record| record.matches(key))
+}
+
+/// The record `_nv039739rm` programs, given the key cached for this GPU's PCI address (if
+/// any) and the current topology key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Only [`gv100_ce_autoconfig_select`] constructs it, so `index` is always in range.
+pub struct Gv100CeAutoConfigChoice {
+    index: usize,
+    matched: bool,
+    expose_changed: bool,
+}
+
+impl Gv100CeAutoConfigChoice {
+    /// Index into [`GV100_CE_AUTOCONFIG`].
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// `false` when neither key matched a record; stock then uses record 0 and still
+    /// returns success.
+    pub const fn matched(&self) -> bool {
+        self.matched
+    }
+
+    /// Stock calls KernelCE HAL +0x190 (`_nv039701rm`, clears a per-sibling KernelCE field
+    /// of unresolved meaning; no register effect): both keys matched, the current record was
+    /// chosen, and its expose mask differs from the cached record's.
+    pub const fn expose_changed(&self) -> bool {
+        self.expose_changed
+    }
+
+    pub fn record(&self) -> &'static Gv100CeAutoConfigRecord {
+        &GV100_CE_AUTOCONFIG[self.index]
+    }
+
+    /// The key stock stores in the topology cache afterwards: the selected record's key, so
+    /// record 0's key after a no-match.
+    pub fn cache_key(&self) -> Gv100CeTopology {
+        self.record().key()
+    }
+}
+
+/// The cache combiner `_nv039743rm` (KernelCE HAL +0x180) plus `_nv039739rm`'s fallback.
+/// The cache is sticky: when both keys match and the cached record exposes an LCE the
+/// current one would drop (`cached_expose & !current_expose != 0`), the cached record stays.
+/// Otherwise the current record wins; with only one key matching that one is used; with
+/// neither, record 0.
+pub fn gv100_ce_autoconfig_select(
+    cached: Option<&Gv100CeTopology>,
+    current: &Gv100CeTopology,
+) -> Gv100CeAutoConfigChoice {
+    let cached = cached.and_then(gv100_ce_autoconfig_match);
+    let current = gv100_ce_autoconfig_match(current);
+    let (index, expose_changed) = match (cached, current) {
+        (Some(a), Some(b)) => {
+            let expose_a = GV100_CE_AUTOCONFIG[a].expose_ce_mask;
+            let expose_b = GV100_CE_AUTOCONFIG[b].expose_ce_mask;
+            if expose_a & !expose_b != 0 {
+                (Some(a), false)
+            } else {
+                (Some(b), expose_a != expose_b)
+            }
+        }
+        (Some(a), None) => (Some(a), false),
+        (None, b) => (b, false),
+    };
+    Gv100CeAutoConfigChoice {
+        index: index.unwrap_or(0),
+        matched: index.is_some(),
+        expose_changed,
+    }
+}
+
+/// Writes the CE prod words (`0x104204 = 0x40`, `0x104200 = 0xc242`, `0x104414 + pce * 0x80
+/// = 0xa`), then `record`'s map in the order the 580.178.04 writer `_nv019073rm` uses.
+pub fn configure_gv100_ce_record<R: RegisterIo>(regs: &mut R, record: &Gv100CeAutoConfigRecord) {
     wr(regs, CE_PCE_OPT, 0x0000_0040);
     wr(regs, CE_LCE_OPT, 0x0000_c242);
     for pce in 0u32..9u32 {
@@ -1074,18 +1210,29 @@ pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
             0x0000_000a,
         );
     }
-    wr(regs, CE_GRCE_CONFIG_0, 0);
-    wr(regs, CE_GRCE_CONFIG_1, 0);
-    for (pce, &lce) in entry.pce2lce.iter().enumerate() {
-        wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
-    }
-    wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
-    wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
-    entry.expose_ce_mask
+    write_gv100_ce_map(regs, record);
 }
 
-/// `NV_PMC_ENABLE` and its GV100 copy-engine bits (CE0..CE8), as used by the runtime
-/// PCE2LCE reprogram and fault recovery in `rmapi_engine.rs`.
+/// The writer's map order (`_nv019073rm`, [T] `b3-bar0.txt`): `GRCE_CONFIG(0..2) = 0`, then
+/// `PCE2LCE_CONFIG(0..9)`, then the record's GRCE words.
+fn write_gv100_ce_map<R: RegisterIo>(regs: &mut R, record: &Gv100CeAutoConfigRecord) {
+    wr(regs, CE_GRCE_CONFIG_0, 0);
+    wr(regs, CE_GRCE_CONFIG_1, 0);
+    for (pce, &lce) in record.pce2lce_raw.iter().enumerate() {
+        wr(
+            regs,
+            CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4,
+            u32::from(lce),
+        );
+    }
+    let grce = record.grce_words();
+    wr(regs, CE_GRCE_CONFIG_0, grce[0]);
+    wr(regs, CE_GRCE_CONFIG_1, grce[1]);
+}
+
+/// `NV_PMC_ENABLE` and its GV100 copy-engine bits (CE0..CE8). Bring-up holds all of them
+/// while no channel exists; a live map switch pulses only the PTOP reset bit of each LCE
+/// that needs it ([`Gv100CeEngines`]).
 pub const PMC_ENABLE: u32 = 0x0000_0200;
 pub const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
     | (1 << 7)
@@ -1097,27 +1244,99 @@ pub const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
     | (1 << 23)
     | (1 << 24);
 
-/// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` already holds `entry.pce2lce`.
-pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
-    entry
-        .pce2lce
-        .iter()
-        .enumerate()
-        .all(|(pce, &lce)| rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4) & 0xf == lce & 0xf)
+/// Number of words [`read_gv100_ce_map`] returns.
+pub const GV100_CE_MAP_WORDS: usize = 11;
+/// The bits of `GRCE_CONFIG` the map owns: the shared flag and the LCE nibble.
+const CE_GRCE_COMPARE_MASK: u32 = CE_GRCE_SHARED | 0xf;
+
+/// Reads `PCE2LCE_CONFIG(0..9)` then `GRCE_CONFIG(0..2)` (the `kernel_ce::REGISTERS` order).
+/// `None` when any read fails or returns all ones or a `0xbad` PRI error word.
+pub fn read_gv100_ce_map<R: RegisterIo>(regs: &mut R) -> Option<[u32; GV100_CE_MAP_WORDS]> {
+    let mut words = [0u32; GV100_CE_MAP_WORDS];
+    for (i, word) in words.iter_mut().enumerate() {
+        let offset = if i < 9 {
+            CE_PCE2LCE_CONFIG_BASE + (i as u32) * 4
+        } else {
+            CE_GRCE_CONFIG_0 + ((i - 9) as u32) * 4
+        };
+        let value = regs.read32(offset).ok()?;
+        if value == u32::MAX || value >> 20 == 0xbad {
+            return None;
+        }
+        *word = value;
+    }
+    Some(words)
+}
+
+/// Hides the LCEs in `unconfirmed` from CE map words in [`read_gv100_ce_map`] order: every
+/// PCE bonded to one becomes unassigned (`0xf`) and a GRCE among them loses its shared bit,
+/// so a `CeMapping` built from the words treats them as stubbed. Used after
+/// [`Gv100CeSwitch::PulseUnverified`]: the registers hold the new map, but an LCE whose reset
+/// pulse was not confirmed must not be offered to clients until a later switch confirms it.
+pub fn mask_unconfirmed_lces(words: &mut [u32; GV100_CE_MAP_WORDS], unconfirmed: u16) {
+    for word in &mut words[..9] {
+        if unconfirmed & (1 << (*word & 0xf)) != 0 {
+            *word = (*word & !0xf) | 0xf;
+        }
+    }
+    for (i, word) in words[9..].iter_mut().enumerate() {
+        if unconfirmed & (1 << i) != 0 {
+            *word &= !CE_GRCE_SHARED;
+        }
+    }
+}
+
+impl Gv100CeAutoConfigRecord {
+    /// This record's map in [`read_gv100_ce_map`] order.
+    pub fn map_words(&self) -> [u32; GV100_CE_MAP_WORDS] {
+        let grce = self.grce_words();
+        let mut words = [0u32; GV100_CE_MAP_WORDS];
+        for (word, &lce) in words.iter_mut().zip(&self.pce2lce_raw) {
+            *word = u32::from(lce);
+        }
+        words[9] = grce[0];
+        words[10] = grce[1];
+        words
+    }
+
+    /// Whether map words in [`read_gv100_ce_map`] order hold this record.
+    pub fn is_programmed_in(&self, words: &[u32; GV100_CE_MAP_WORDS]) -> bool {
+        let grce = self.grce_words();
+        self.pce2lce_raw
+            .iter()
+            .zip(&words[..9])
+            .all(|(&lce, &word)| word & 0xf == u32::from(lce))
+            && words[9] & CE_GRCE_COMPARE_MASK == grce[0]
+            && words[10] & CE_GRCE_COMPARE_MASK == grce[1]
+    }
+}
+
+/// Whether the hardware already holds `record` (all nine PCE2LCE words and both GRCE words).
+/// An unreadable map never matches.
+pub fn gv100_ce_map_matches<R: RegisterIo>(regs: &mut R, record: &Gv100CeAutoConfigRecord) -> bool {
+    read_gv100_ce_map(regs).is_some_and(|words| record.is_programmed_in(&words))
 }
 
 /// GV100 `NV_PMC_BOOT_0`.
 const PMC_BOOT_0_GV100: u32 = 0x1400_00a1;
 
+/// `NV_PMC_BOOT_0` chip id 0x140 (GV100, any stepping).
+pub const fn is_gv100_boot0(boot0: u32) -> bool {
+    boot0 != u32::MAX && (boot0 >> 20) & 0x1ff == 0x140
+}
+
 /// Before the first engine reset of a bring-up: if CE0..CE8 are still disabled in
 /// `NV_PMC_ENABLE` (as stock `nvidia.ko` leaves them on unload) and NVLink is present, writes
-/// the NVLink PCE2LCE/GRCE map (`GV100_PCE2LCE_TOPOLOGY_TABLE[4]`, the one bring-up programs
-/// later) so the CEs come out of reset already bonded. Returns `true` when it wrote the map.
+/// `record` (the bring-up record, [`gv100_ce_bringup_choice`]) so the CEs come out of reset
+/// with it. Returns `true` when it wrote the map.
 ///
-/// The later `reset_and_configure_gv100_ce_pce2lce` then finds the map in place. Without
-/// this, a GPU handed over warm from stock (PCIe map `[f, 2, 3, 0, 1, f, f, f, f]`) can keep
-/// PCE 8 out of LCE 3, and the CE3 scrubber's first memset never completes (#134).
-pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) -> bool {
+/// A PCE that was unassigned (`0xf`) only latches a new LCE while its CE is in reset (#134).
+/// After stock the hardware usually already holds the bring-up record (stock leaves record 0
+/// on a GPU without NVLink peers), and then nothing is written.
+pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(
+    regs: &mut R,
+    record: &Gv100CeAutoConfigRecord,
+) -> bool {
     if rd(regs, 0) != PMC_BOOT_0_GV100 {
         return false;
     }
@@ -1128,57 +1347,588 @@ pub fn prebond_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) -> bool {
     if !has_nvlink_ioctrl(regs) || nvlink_is_fused_off(regs) {
         return false;
     }
-    let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[4];
-    if gv100_pce2lce_matches(regs, entry) {
+    if gv100_ce_map_matches(regs, record) {
         return false;
     }
-    wr(regs, CE_GRCE_CONFIG_0, 0);
-    wr(regs, CE_GRCE_CONFIG_1, 0);
-    for (pce, &lce) in entry.pce2lce.iter().enumerate() {
-        wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
-    }
-    wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
-    wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
+    write_gv100_ce_map(regs, record);
     true
 }
 
-/// Programs `entry` like `configure_gv100_ce_pce2lce_for_topology`. When the hardware map
-/// differs, it first writes the PCE2LCE and GRCE words with CE0..CE8 held in reset through
-/// `NV_PMC_ENABLE`, then releases them and runs the normal sequence (which also writes the
-/// per-CE prod and pipelined registers, so those land on running engines).
+/// Programs `record` like [`configure_gv100_ce_record`]. When the hardware map differs, it
+/// first writes the map with CE0..CE8 held in reset through `NV_PMC_ENABLE`, then releases
+/// them and runs the normal sequence (which also writes the prod and pipelined registers, so
+/// those land on running engines). Only for bring-up, before any channel exists. Returns
+/// whether the map differed.
 ///
 /// A PCE that the previous owner left unassigned (`0xf`) does not pick up a new bonding while
-/// its CE is running: after stock `nvidia.ko` (which leaves the PCIe map
-/// `[f, 2, 3, 0, 1, f, f, f, f]`) PCE 8 never joins LCE 3, the internal CE3 scrubber's first
-/// memset never completes, and every later `NV01_MEMORY_LOCAL_USER` alloc fails with
-/// `NV_ERR_TIMEOUT` (#134).
+/// its CE is running (#134).
 pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
-    entry: &Gv100PceLceTopoEntry,
+    record: &Gv100CeAutoConfigRecord,
     mut delay_us: D,
-) -> Result<u32, nv_rs_abi::NvStatus> {
+) -> Result<bool, nv_rs_abi::NvStatus> {
     let pmc = regs.read32(PMC_ENABLE)?;
-    if !gv100_pce2lce_matches(regs, entry) && pmc != u32::MAX {
+    let changed = !gv100_ce_map_matches(regs, record);
+    if changed && pmc == u32::MAX {
+        // Without NV_PMC_ENABLE the CEs cannot be held in reset, and a PCE written while its
+        // CE runs may not latch (#134): fail closed rather than write the map unbracketed.
+        return Err(nv_rs_abi::NvStatus(0x40)); // NV_ERR_INVALID_STATE
+    }
+    if changed {
         regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
         let _ = regs.read32(PMC_ENABLE)?;
         delay_us(20);
-        wr(regs, CE_GRCE_CONFIG_0, 0);
-        wr(regs, CE_GRCE_CONFIG_1, 0);
-        for (pce, &lce) in entry.pce2lce.iter().enumerate() {
-            wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
-        }
-        wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
-        wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
+        write_gv100_ce_map(regs, record);
         regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
         let _ = regs.read32(PMC_ENABLE)?;
         delay_us(20);
     }
-    Ok(configure_gv100_ce_pce2lce_for_topology(regs, entry))
+    configure_gv100_ce_record(regs, record);
+    Ok(changed)
 }
 
-/// Programs GV100 `NV_CE_PCE2LCE_CONFIG(0..8)`, `NV_CE_GRCE_CONFIG(0..1)`, and CE prod/pipelined
-/// registers (`0x104204=0x40`, `0x104200=0xc242`, `0x104414+pce*0x80=0xa`) using the exact
-/// `580.178.04` `_nv019124rm` + `b3-bar0.txt` sequence.
+/// Per-PCI-address cache of the topology key the CE auto-config last programmed, stock's
+/// 32-slot table (`_nv031515rm` / `_nv031451rm`, keyed by GPU+0xd70). It lives for the
+/// module's lifetime, so a GPU never moves to a record that hides an LCE it exposed before
+/// ([`gv100_ce_autoconfig_select`]). Whether stock clears a slot when the GPU is removed is
+/// unresolved; this cache does not.
+///
+/// Every slot is one atomic word (PCI address in the high half, packed key and a valid bit in
+/// the low half), so lookups and stores for different GPUs may run concurrently. Stores for
+/// one address must be serialized by the caller: bring-up of a GPU and the NVLink peer path
+/// that touches it never overlap (the peer path only touches activated GPUs).
+pub struct Gv100CeTopologyCache {
+    slots: [core::sync::atomic::AtomicU64; Self::SLOTS],
+}
+
+impl Gv100CeTopologyCache {
+    /// Stock's slot count.
+    pub const SLOTS: usize = 32;
+    const VALID: u32 = 1 << 31;
+
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { core::sync::atomic::AtomicU64::new(0) }; Self::SLOTS],
+        }
+    }
+
+    /// The key cached for `address`.
+    pub fn lookup(&self, address: u32) -> Option<Gv100CeTopology> {
+        self.slots.iter().find_map(|slot| {
+            let word = slot.load(core::sync::atomic::Ordering::Acquire);
+            let low = word as u32;
+            (low & Self::VALID != 0 && (word >> 32) as u32 == address)
+                .then(|| Gv100CeTopology::from_packed(low))
+        })
+    }
+
+    /// Caches `key` for `address`, replacing that address's slot or taking a free one.
+    /// `false` when the key does not pack (a field above 255; record keys always pack) or
+    /// all 32 slots hold other addresses; the GPU then behaves as uncached.
+    pub fn store(&self, address: u32, key: &Gv100CeTopology) -> bool {
+        use core::sync::atomic::Ordering;
+        let Some(packed) = key.packed() else {
+            return false;
+        };
+        let word = (u64::from(address) << 32) | u64::from(packed | Self::VALID);
+        for slot in &self.slots {
+            let old = slot.load(Ordering::Acquire);
+            if old as u32 & Self::VALID != 0 && (old >> 32) as u32 == address {
+                slot.store(word, Ordering::Release);
+                return true;
+            }
+        }
+        self.slots.iter().any(|slot| {
+            slot.compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+}
+
+/// The driver's one topology cache, shared by bring-up, the pre-reset bond and the NVLink peer
+/// path of every GPU.
+pub static GV100_CE_TOPOLOGY_CACHE: Gv100CeTopologyCache = Gv100CeTopologyCache::new();
+
+/// The cache address of a PCI function: domain `[31:16]`, bus `[15:8]`, device `[7:3]`,
+/// function `[2:0]`.
+pub const fn gv100_ce_pci_address(domain: u16, bus: u8, dev: u8, func: u8) -> u32 {
+    (domain as u32) << 16 | (bus as u32) << 8 | ((dev as u32) & 0x1f) << 3 | (func as u32) & 7
+}
+
+impl Default for Gv100CeTopologyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gv100CeTopology {
+    /// Packs the key into 26 bits: sysmem links `[7:0]`, max links per peer `[15:8]`, peers
+    /// `[23:16]`, symmetric bit 24, switch bit 25. `None` when a count exceeds 255.
+    pub fn packed(&self) -> Option<u32> {
+        let byte = |v: u32| (v <= 0xff).then_some(v);
+        Some(
+            byte(self.sysmem_links)?
+                | byte(self.max_links_per_peer)? << 8
+                | byte(self.num_peers)? << 16
+                | u32::from(self.symmetric) << 24
+                | u32::from(self.switch_config) << 25,
+        )
+    }
+
+    /// Inverse of [`Self::packed`].
+    pub const fn from_packed(word: u32) -> Self {
+        Self {
+            sysmem_links: word & 0xff,
+            max_links_per_peer: (word >> 8) & 0xff,
+            num_peers: (word >> 16) & 0xff,
+            symmetric: word & (1 << 24) != 0,
+            switch_config: word & (1 << 25) != 0,
+        }
+    }
+
+    /// The key for one GPU from its live NVLink table, as phase 2 of #500 builds it: active
+    /// links are grouped by remote GPU, and only remote GPUs for which `is_live` holds count.
+    /// `sysmem_links` and `switch_config` are 0 because the driver trains neither CPU NVLink
+    /// nor NVSwitch links.
+    pub fn from_live_links(
+        links: &[super::nvlink::NvlinkLiveLinkInfo],
+        mut is_live: impl FnMut(u32) -> bool,
+    ) -> Self {
+        let mut ids = [0u32; GV100_MAX_LINKS];
+        let mut counts = [0u32; GV100_MAX_LINKS];
+        let mut peers = 0usize;
+        for link in links {
+            if !link.active || link.remote_gpu_id == 0 || !is_live(link.remote_gpu_id) {
+                continue;
+            }
+            match ids[..peers].iter().position(|&id| id == link.remote_gpu_id) {
+                Some(p) => counts[p] += 1,
+                None if peers < GV100_MAX_LINKS => {
+                    ids[peers] = link.remote_gpu_id;
+                    counts[peers] = 1;
+                    peers += 1;
+                }
+                None => {}
+            }
+        }
+        Self::from_peer_links(0, &counts[..peers], false)
+    }
+}
+
+/// What bring-up (phase 1 of #500) did to the CE map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gv100CeBringup {
+    /// Not a GV100, or no NVLink: the `nvlink=0` module option, no IOCTRL, or every link
+    /// fused off with MINION not booted. Stock has no KernelNvlink then and writes nothing.
+    Skipped,
+    /// Every link fused off but MINION reported booted: record 0, as before #500.
+    FusedOff { changed: bool },
+    /// The auto-config for an empty topology: record 0 unless the cache holds a record that
+    /// exposes more. `cached` is the record the cache matched, `changed` whether the map
+    /// differed (the CEs were then held in reset while it was written).
+    AutoConfig {
+        choice: Gv100CeAutoConfigChoice,
+        cached: Option<usize>,
+        changed: bool,
+    },
+}
+
+/// Whether stock would have a KernelNvlink object for this GPU and so run the CE auto-config:
+/// a GV100 with the NVLink IOCTRL present, NVLink not disabled by the module option, and not
+/// every link fused off. MINION boot and link training do not matter.
+pub fn gv100_ce_autoconfig_applies<R: RegisterIo>(regs: &mut R, nvlink_enabled: bool) -> bool {
+    nvlink_enabled
+        && is_gv100_boot0(rd(regs, 0))
+        && has_nvlink_ioctrl(regs)
+        && !nvlink_is_fused_off(regs)
+}
+
+/// The record bring-up programs: the auto-config of an empty topology (no trained link yet)
+/// against this GPU's cache entry. Record 0 unless an earlier load cached a bigger record.
+pub fn gv100_ce_bringup_choice(
+    cache: &Gv100CeTopologyCache,
+    address: Option<u32>,
+) -> Gv100CeAutoConfigChoice {
+    let cached = address.and_then(|a| cache.lookup(a));
+    gv100_ce_autoconfig_select(cached.as_ref(), &Gv100CeTopology::EMPTY)
+}
+
+/// Phase 1 of #500, at bring-up before PFIFO and the CEs come up: programs the bring-up
+/// record whenever the auto-config applies, whether or not MINION booted or any link
+/// trained, and caches its key. A lone SXM2 module on a PCIe adapter (MINION boots, no link
+/// trains) therefore keeps record 0, the map stock leaves. The map is written with the CEs
+/// held in reset when it changes, which is safe because no channel exists yet.
+pub fn gv100_ce_bringup<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    cache: &Gv100CeTopologyCache,
+    address: Option<u32>,
+    nvlink_enabled: bool,
+    nvlink_ready: bool,
+    delay_us: D,
+) -> Result<Gv100CeBringup, nv_rs_abi::NvStatus> {
+    if !is_gv100_boot0(rd(regs, 0)) {
+        return Ok(Gv100CeBringup::Skipped);
+    }
+    if gv100_ce_autoconfig_applies(regs, nvlink_enabled) {
+        let cached = address.and_then(|a| cache.lookup(a));
+        let choice = gv100_ce_autoconfig_select(cached.as_ref(), &Gv100CeTopology::EMPTY);
+        let changed = reset_and_configure_gv100_ce_pce2lce(regs, choice.record(), delay_us)?;
+        if let Some(a) = address {
+            cache.store(a, &choice.cache_key());
+        }
+        return Ok(Gv100CeBringup::AutoConfig {
+            choice,
+            cached: cached.as_ref().and_then(gv100_ce_autoconfig_match),
+            changed,
+        });
+    }
+    if nvlink_ready && nvlink_is_fused_off(regs) {
+        let changed =
+            reset_and_configure_gv100_ce_pce2lce(regs, &GV100_CE_AUTOCONFIG[0], delay_us)?;
+        return Ok(Gv100CeBringup::FusedOff { changed });
+    }
+    Ok(Gv100CeBringup::Skipped)
+}
+
+/// `NV_PTOP_DEVICE_INFO(0..64)`.
+pub const PTOP_DEVICE_INFO: u32 = 0x0002_2700;
+/// Copy-engine and graphics engine classes in the PTOP device-type map
+/// (`engine_discovery::device_class`).
+const PTOP_CLASS_CE: u32 = 0x793c_eb00;
+const PTOP_CLASS_GR: u32 = 0xd334_df00;
+
+/// The copy-engine facts a live map switch needs, decoded from `NV_PTOP_DEVICE_INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100CeEngines {
+    /// The `NV_PMC_ENABLE` bit of LCE `i`, when PTOP lists it with a valid reset field.
+    pub reset_bits: [Option<u8>; 9],
+    /// The GR runlist plus every CE runlist: what stock stops around a map change
+    /// (`_nv018856rm`; [T] runlists 0 and 6..12).
+    pub runlist_mask: u32,
+    /// Whether the table was read to its end without a PRI error and listed GR and all nine
+    /// LCEs with a runlist. A live switch refuses an incomplete table: it could not know it
+    /// had stopped every runlist that can reach a CE.
+    pub complete: bool,
+}
+
+impl Gv100CeEngines {
+    /// Walks the device-info chains: an engine-type word gives the class, a data word the
+    /// instance, an enum word the runlist (valid bit 4, bits `[24:21]`) and reset bit (valid
+    /// bit 2, bits `[13:9]`). A chain ends at a word without bit 31; an all-ones or `0xbad`
+    /// word ends the table and leaves it incomplete. Reads at most the 64 table words `words`
+    /// yields, so the caller can read PTOP word by word without a buffer.
+    pub fn from_device_info(words: impl IntoIterator<Item = u32>) -> Self {
+        let mut engines = Self {
+            reset_bits: [None; 9],
+            runlist_mask: 0,
+            complete: false,
+        };
+        // Bits 0..8: LCE `i` listed with a runlist; bit 9: GR listed with a runlist.
+        const ALL_SEEN: u16 = 0x3ff;
+        let mut seen = 0u16;
+        let mut readable = true;
+        let (mut class, mut instance, mut enumeration) = (None, None, None);
+        for word in words.into_iter().take(64) {
+            if word == u32::MAX || word >> 20 == 0xbad {
+                readable = false;
+                break;
+            }
+            match word & 3 {
+                1 => instance = Some((word >> 26) & 0xf),
+                2 => enumeration = Some(word),
+                3 => {
+                    class = Some(crate::mmu::engine_discovery::device_class(
+                        (word >> 2) & 0x1fff_ffff,
+                    ))
+                }
+                _ => continue,
+            }
+            if word & (1 << 31) != 0 {
+                continue;
+            }
+            if let (Some(class), Some(enumeration)) = (class, enumeration) {
+                let runlist = (enumeration & (1 << 4) != 0).then_some((enumeration >> 21) & 0xf);
+                let is_ce = class == PTOP_CLASS_CE;
+                if is_ce || class == PTOP_CLASS_GR {
+                    if let Some(runlist) = runlist {
+                        engines.runlist_mask |= 1 << runlist;
+                        seen |= match (is_ce, instance) {
+                            (false, _) => 1 << 9,
+                            (true, Some(lce)) if lce < 9 => 1 << lce,
+                            (true, _) => 0,
+                        };
+                    }
+                }
+                if let (true, Some(lce)) = (is_ce, instance) {
+                    if let Some(slot) = engines.reset_bits.get_mut(lce as usize) {
+                        if enumeration & (1 << 2) != 0 {
+                            *slot = Some(((enumeration >> 9) & 0x1f) as u8);
+                        }
+                    }
+                }
+            }
+            (class, instance, enumeration) = (None, None, None);
+        }
+        engines.complete = readable && seen == ALL_SEEN;
+        engines
+    }
+}
+
+/// GV100 PFIFO registers the live map switch brackets the write with.
+pub const PFIFO_SCHED_DISABLE: u32 = 0x0000_2630;
+pub const PFIFO_RUNLIST_PREEMPT: u32 = 0x0000_2638;
+/// Polls of `PFIFO_RUNLIST_PREEMPT`, 1 us apart, before a runlist counts as stuck (the bound
+/// the driver's other runlist preempts use).
+pub const CE_SWITCH_PREEMPT_POLLS: u32 = 50_000;
+
+/// Outcome of [`switch_gv100_ce_pce2lce`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gv100CeSwitch {
+    /// The hardware already held the record: nothing paused or written. (Stock rewrites the
+    /// same words under the full bracket; skipping avoids preempting a live GPU for nothing.)
+    Unchanged,
+    /// The map was rewritten. `pulsed` has bit `i` set for every LCE whose engine was pulsed
+    /// through `NV_PMC_ENABLE`.
+    Switched { pulsed: u16 },
+    /// The map was rewritten and every pulse written, but a flush read of `NV_PMC_ENABLE`
+    /// failed for the LCEs in `unverified`, so their PCEs may not have latched. Scheduling was
+    /// restored. The caller must refresh its CE facts (the registers changed) with the
+    /// `unverified` LCEs hidden ([`mask_unconfirmed_lces`]) and must not treat the record as
+    /// programmed: the next update repeats the switch.
+    PulseUnverified { pulsed: u16, unverified: u16 },
+    /// `runlist` did not finish preempting. Scheduling was restored and the map left as it was.
+    /// Stock would go on into recovery; aborting is a deliberate deviation.
+    PreemptTimeout { runlist: u32 },
+    /// LCE `lce` needs a reset pulse but PTOP gave it no reset bit. Nothing was touched.
+    NoResetBit { lce: u32 },
+    /// The CE map, `NV_PMC_ENABLE`, `PFIFO_SCHED_DISABLE` or the PTOP table was unreadable
+    /// (or the table incomplete), or an engine that needs a pulse was not enabled. Nothing
+    /// was touched.
+    Unreadable,
+}
+
+/// Calls `pulse(lce)` in stock's order for every LCE the switch from `old` to `record` must
+/// reset, each once: for every PCE that was unassigned (`0xf`) and is now assigned, its new
+/// LCE, then each GRCE that `record` shares with that LCE. These are the PCEs that only latch
+/// while their engine is in reset (#134).
+fn for_each_switch_pulse(
+    old: &[u32; GV100_CE_MAP_WORDS],
+    record: &Gv100CeAutoConfigRecord,
+    mut pulse: impl FnMut(u32),
+) {
+    let grce = record.grce_words();
+    let mut done = 0u16;
+    for (pce, &new) in record.pce2lce_raw.iter().enumerate() {
+        let new = u32::from(new);
+        if old[pce] & 0xf != 0xf || new == 0xf {
+            continue;
+        }
+        let sharing = grce
+            .iter()
+            .enumerate()
+            .filter(|&(_, &word)| word & CE_GRCE_SHARED != 0 && word & 0xf == new)
+            .map(|(i, _)| i as u32);
+        for lce in core::iter::once(new).chain(sharing) {
+            if done & (1 << lce) == 0 {
+                done |= 1 << lce;
+                pulse(lce);
+            }
+        }
+    }
+}
+
+/// Phase-2 map switch on a live GPU, in stock's order (`_nv019124rm` -> `_nv018856rm`,
+/// `_nv019073rm`, `_nv018862rm`; [T] `b3-bar0.txt`):
+///
+/// 1. For each runlist in `engines.runlist_mask`, lowest first: set its
+///    `PFIFO_SCHED_DISABLE` bit, write its `PFIFO_RUNLIST_PREEMPT` bit, poll until clear. On a
+///    timeout, clear the scheduling bits this call set and return without touching the map.
+/// 2. `GRCE_CONFIG(0..2) = 0`, `PCE2LCE_CONFIG(0..9)`, the new GRCE words.
+/// 3. Pulse (off, flush read, on, flush read of `NV_PMC_ENABLE`) the reset bit of each LCE
+///    [`for_each_switch_pulse`] lists, and nothing else.
+/// 4. Clear the scheduling bits this call set.
+///
+/// Channels are never unbound or torn down: they are preempted and resume on the new PCEs.
+/// Stock also resubmits each runlist (empty, then with its current length) before the
+/// preempt; the driver does not track a runlist's current length outside the builder, so it
+/// only preempts, which never shrinks a live runlist. The caller must hold the lock that
+/// serializes runlist submits and preempts for this GPU, and must refresh its cached CE
+/// mapping after a switch.
+///
+/// `previous` is the record last confirmed programmed (the cache entry). When the hardware
+/// already holds `record` but `previous` is another record, an earlier switch wrote the map
+/// without confirming its pulses ([`Gv100CeSwitch::PulseUnverified`]); the switch is then
+/// repeated as if the hardware still held `previous`, so the pulses run again.
+pub fn switch_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    record: &Gv100CeAutoConfigRecord,
+    previous: Option<&Gv100CeAutoConfigRecord>,
+    engines: &Gv100CeEngines,
+    mut delay_us: D,
+) -> Gv100CeSwitch {
+    let Some(mut old) = read_gv100_ce_map(regs) else {
+        return Gv100CeSwitch::Unreadable;
+    };
+    if record.is_programmed_in(&old) {
+        match previous {
+            Some(prev) if !prev.is_programmed_in(&old) => old = prev.map_words(),
+            _ => return Gv100CeSwitch::Unchanged,
+        }
+    }
+    if !engines.complete {
+        return Gv100CeSwitch::Unreadable;
+    }
+    let mut missing = None;
+    let mut pulse_mask = 0u32;
+    for_each_switch_pulse(&old, record, |lce| {
+        match engines.reset_bits.get(lce as usize).copied().flatten() {
+            Some(bit) => pulse_mask |= 1 << (bit & 0x1f),
+            None => missing = missing.or(Some(lce)),
+        }
+    });
+    if let Some(lce) = missing {
+        return Gv100CeSwitch::NoResetBit { lce };
+    }
+    // Every engine to pulse must be running (a pulse turns its bit back on), and a bogus
+    // NV_PMC_ENABLE read must never be written back.
+    let pmc = rd(regs, PMC_ENABLE);
+    let prior = rd(regs, PFIFO_SCHED_DISABLE);
+    if pmc == u32::MAX || pmc & pulse_mask != pulse_mask || prior == u32::MAX {
+        return Gv100CeSwitch::Unreadable;
+    }
+    let mut set_here = 0u32;
+    for runlist in 0..32u32 {
+        let bit = 1u32 << runlist;
+        if engines.runlist_mask & bit == 0 {
+            continue;
+        }
+        set_here |= bit & !prior;
+        wr(regs, PFIFO_SCHED_DISABLE, prior | set_here);
+        wr(regs, PFIFO_RUNLIST_PREEMPT, bit);
+        let mut done = false;
+        for _ in 0..CE_SWITCH_PREEMPT_POLLS {
+            let pending = rd(regs, PFIFO_RUNLIST_PREEMPT);
+            if pending == u32::MAX {
+                break;
+            }
+            if pending & bit == 0 {
+                done = true;
+                break;
+            }
+            delay_us(1);
+        }
+        if !done {
+            resume_runlists(regs, set_here, prior);
+            return Gv100CeSwitch::PreemptTimeout { runlist };
+        }
+    }
+    write_gv100_ce_map(regs, record);
+    let (mut pulsed, mut unverified) = (0u16, 0u16);
+    // Each pulse starts from the NV_PMC_ENABLE value validated before the bracket, not a
+    // fresh read: nothing else writes it while the caller holds the RM lock, and a failed
+    // read must not skip the write that turns the engine back on. A failed flush read is
+    // recorded instead: the pulse may not have reached the engine.
+    for_each_switch_pulse(&old, record, |lce| {
+        if let Some(bit) = engines.reset_bits.get(lce as usize).copied().flatten() {
+            let mask = 1u32 << (bit & 0x1f);
+            wr(regs, PMC_ENABLE, pmc & !mask);
+            let off_ok = flush_ok(regs, PMC_ENABLE);
+            wr(regs, PMC_ENABLE, pmc);
+            let on_ok = flush_ok(regs, PMC_ENABLE);
+            pulsed |= 1 << lce;
+            if !(off_ok && on_ok) {
+                unverified |= 1 << lce;
+            }
+        }
+    });
+    resume_runlists(regs, set_here, prior);
+    if unverified != 0 {
+        Gv100CeSwitch::PulseUnverified { pulsed, unverified }
+    } else {
+        Gv100CeSwitch::Switched { pulsed }
+    }
+}
+
+/// A flush read that returned a value (not an error, all ones or a `0xbad` PRI word).
+fn flush_ok<R: RegisterIo>(regs: &mut R, offset: u32) -> bool {
+    regs.read32(offset)
+        .is_ok_and(|v| v != u32::MAX && v >> 20 != 0xbad)
+}
+
+/// Clears the `PFIFO_SCHED_DISABLE` bits in `mask` (the ones the switch set), keeping any
+/// other bit as it is now. If the re-read fails, the bits are cleared from `entry`, the value
+/// validated when the bracket began: the caller's lock keeps every other writer out, so that
+/// is exactly the state before the switch. The restoring write is never skipped.
+fn resume_runlists<R: RegisterIo>(regs: &mut R, mask: u32, entry: u32) {
+    if mask == 0 {
+        return;
+    }
+    let sched = match regs.read32(PFIFO_SCHED_DISABLE) {
+        Ok(v) if v != u32::MAX && v >> 20 != 0xbad => v,
+        _ => entry,
+    };
+    wr(regs, PFIFO_SCHED_DISABLE, sched & !mask);
+}
+
+/// What phase 2 of #500 decided and did for one GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100CePeerUpdate {
+    /// The record selected for the current key and the cache entry.
+    pub choice: Gv100CeAutoConfigChoice,
+    /// The record the cache entry matched before this update, if any.
+    pub cached: Option<usize>,
+    pub switch: Gv100CeSwitch,
+}
+
+impl Gv100CePeerUpdate {
+    /// Whether the hardware map changed (the caller must then refresh the GPU's CE facts).
+    pub const fn changed(&self) -> bool {
+        matches!(
+            self.switch,
+            Gv100CeSwitch::Switched { .. } | Gv100CeSwitch::PulseUnverified { .. }
+        )
+    }
+}
+
+/// Phase 2 of #500, after NVLink training or a peer change: selects the record for `key`
+/// against the cache entry of `address` and switches to it with [`switch_gv100_ce_pce2lce`]
+/// only if the hardware does not already hold it. The cache entry is updated only when the
+/// hardware holds the selected record afterwards with every pulse confirmed, so an aborted
+/// or unconfirmed switch is repeated by the next update rather than remembered as done.
+pub fn gv100_ce_peer_update<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    cache: &Gv100CeTopologyCache,
+    address: Option<u32>,
+    key: &Gv100CeTopology,
+    engines: &Gv100CeEngines,
+    delay_us: D,
+) -> Gv100CePeerUpdate {
+    let cached_key = address.and_then(|a| cache.lookup(a));
+    let choice = gv100_ce_autoconfig_select(cached_key.as_ref(), key);
+    let previous = cached_key
+        .as_ref()
+        .and_then(gv100_ce_autoconfig_match)
+        .map(|i| &GV100_CE_AUTOCONFIG[i]);
+    let switch = switch_gv100_ce_pce2lce(regs, choice.record(), previous, engines, delay_us);
+    if matches!(
+        switch,
+        Gv100CeSwitch::Unchanged | Gv100CeSwitch::Switched { .. }
+    ) {
+        if let Some(a) = address {
+            cache.store(a, &choice.cache_key());
+        }
+    }
+    Gv100CePeerUpdate {
+        choice,
+        cached: cached_key.as_ref().and_then(gv100_ce_autoconfig_match),
+        switch,
+    }
+}
+
+/// Programs the CE prod words and the non-stock bonded map [`GV100_NVLINK_PCE2LCE`] /
+/// [`GV100_NVLINK_GRCE`] in the `_nv019124rm` + `b3-bar0.txt` order. Not called by the driver
+/// since #500 (bring-up and the peer path use [`GV100_CE_AUTOCONFIG`] records); kept with
+/// those constants for decision D1.
 pub fn configure_gv100_ce_pce2lce<R: RegisterIo>(regs: &mut R) {
     wr(regs, CE_PCE_OPT, 0x0000_0040);
     wr(regs, CE_LCE_OPT, 0x0000_c242);
@@ -1315,34 +2065,102 @@ mod tests {
         }
     }
 
-    /// Records PMC_ENABLE / PCE2LCE writes in order, starting from the map stock leaves.
-    struct CeRegs {
+    /// GV100 CE, PFIFO and PMC registers as the CE map code sees them. Every write is logged
+    /// with the `NV_PMC_ENABLE` value at that moment. A preempt of a runlist in `stuck` never
+    /// completes.
+    struct CeHw {
+        boot0: u32,
+        ioctrl: u32,
+        fuse: u32,
         pmc: u32,
-        pce2lce: [u32; 9],
-        log: [(u32, u32, u32); 32],
+        map: [u32; GV100_CE_MAP_WORDS],
+        sched: u32,
+        preempt: u32,
+        stuck: u32,
+        log: [(u32, u32, u32); 128],
         n: usize,
     }
 
-    impl RegisterIo for CeRegs {
+    /// `PMC_ENABLE` with every CE running, as after the bring-up engine reset.
+    const PMC_RUNNING: u32 = 0x5fec_dff1 | PMC_ENABLE_ALL_CE;
+
+    fn map_of(record: usize) -> [u32; GV100_CE_MAP_WORDS] {
+        let rec = &GV100_CE_AUTOCONFIG[record];
+        let mut map = [0u32; GV100_CE_MAP_WORDS];
+        map[..9].copy_from_slice(&rec.pce2lce());
+        map[9..].copy_from_slice(&rec.grce_words());
+        map
+    }
+
+    fn map_slot(offset: u32) -> Option<usize> {
+        if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&offset) {
+            Some(((offset - CE_PCE2LCE_CONFIG_BASE) / 4) as usize)
+        } else if offset == CE_GRCE_CONFIG_0 || offset == CE_GRCE_CONFIG_1 {
+            Some(9 + ((offset - CE_GRCE_CONFIG_0) / 4) as usize)
+        } else {
+            None
+        }
+    }
+
+    impl CeHw {
+        /// An SXM2 V100 (NVLink present, not fused) holding `map`, CEs running.
+        fn sxm2(map: [u32; GV100_CE_MAP_WORDS]) -> Self {
+            Self {
+                boot0: PMC_BOOT_0_GV100,
+                ioctrl: 0x8020_0005,
+                fuse: 0,
+                pmc: PMC_RUNNING,
+                map,
+                sched: 0,
+                preempt: 0,
+                stuck: 0,
+                log: [(0, 0, 0); 128],
+                n: 0,
+            }
+        }
+
+        fn writes(&self) -> &[(u32, u32, u32)] {
+            &self.log[..self.n]
+        }
+
+        fn map_writes(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+            self.writes()
+                .iter()
+                .copied()
+                .filter(|&(off, _, _)| map_slot(off).is_some())
+        }
+
+        fn pmc_writes(&self) -> usize {
+            self.writes()
+                .iter()
+                .filter(|&&(off, _, _)| off == PMC_ENABLE)
+                .count()
+        }
+    }
+
+    impl RegisterIo for CeHw {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match offset {
-                0 => PMC_BOOT_0_GV100,
-                IOCTRL_BASE => 0x8020_0005,
+                0 => self.boot0,
+                IOCTRL_BASE => self.ioctrl,
+                NV_FUSE_OPT_NVLINK_DISABLE => self.fuse,
                 PMC_ENABLE => self.pmc,
-                a if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&a) => {
-                    self.pce2lce[((a - CE_PCE2LCE_CONFIG_BASE) / 4) as usize]
-                }
-                _ => 0,
+                PFIFO_SCHED_DISABLE => self.sched,
+                PFIFO_RUNLIST_PREEMPT => self.preempt,
+                a => map_slot(a).map_or(0, |i| self.map[i]),
             })
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
                 PMC_ENABLE => self.pmc = value,
-                a if (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&a) => {
-                    self.pce2lce[((a - CE_PCE2LCE_CONFIG_BASE) / 4) as usize] = value;
+                PFIFO_SCHED_DISABLE => self.sched = value,
+                PFIFO_RUNLIST_PREEMPT => self.preempt = value & self.stuck,
+                a => {
+                    if let Some(i) = map_slot(a) {
+                        self.map[i] = value;
+                    }
                 }
-                _ => return Ok(()),
             }
             self.log[self.n] = (offset, value, self.pmc);
             self.n += 1;
@@ -1350,83 +2168,823 @@ mod tests {
         }
     }
 
+    /// The physical V100 PTOP snapshot `engine_cache_vectors.rs` carries.
+    fn v100_engines() -> Gv100CeEngines {
+        #[allow(dead_code)]
+        mod vectors {
+            include!("../mmu/engine_cache_vectors.rs");
+        }
+        Gv100CeEngines::from_device_info(vectors::V100.2.iter().copied())
+    }
+
+    const ADDR: u32 = 0x0000_0100; // 0000:01:00.0
+
     #[test]
-    fn pce2lce_after_stock_handoff_is_written_with_ce_held_in_reset() {
-        let mut regs = CeRegs {
-            pmc: 0x1fec_dff1,
-            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce,
-            log: [(0, 0, 0); 32],
-            n: 0,
+    fn ptop_gives_ce_reset_bits_and_switch_runlists() {
+        let engines = v100_engines();
+        // CE0..CE8 reset bits are not in LCE order: CE2..CE5 use bits 21..24, CE6..CE8 9..11.
+        assert_eq!(
+            engines.reset_bits,
+            [6, 7, 21, 22, 23, 24, 9, 10, 11].map(Some)
+        );
+        // GR + CE0/CE1 on runlist 0, CE2..CE8 on runlists 6..12 (as stock stops them in [T]).
+        assert_eq!(engines.runlist_mask, 0x1fc1);
+        let mut pmc_bits = 0u32;
+        for bit in engines.reset_bits.into_iter().flatten() {
+            pmc_bits |= 1 << bit;
+        }
+        assert_eq!(pmc_bits, PMC_ENABLE_ALL_CE);
+        // An unreadable table yields nothing.
+        assert_eq!(
+            Gv100CeEngines::from_device_info([0xbadf_1100; 64]),
+            Gv100CeEngines {
+                reset_bits: [None; 9],
+                runlist_mask: 0,
+                complete: false,
+            }
+        );
+        assert!(engines.complete);
+        // A PRI error mid-table: whatever was decoded before it is kept, but incomplete.
+        mod vectors2 {
+            #![allow(dead_code)]
+            include!("../mmu/engine_cache_vectors.rs");
+        }
+        let words = vectors2::V100.2;
+        let cut = words
+            .iter()
+            .position(|&w| w & 3 == 3 && w != words[0])
+            .unwrap()
+            + 8;
+        let partial = Gv100CeEngines::from_device_info(words.iter().enumerate().map(|(i, &w)| {
+            if i < cut {
+                w
+            } else {
+                0xbadf_1100
+            }
+        }));
+        assert!(!partial.complete);
+        assert_ne!(
+            partial.runlist_mask, 0,
+            "the cut falls after a decoded engine"
+        );
+        // The table ending cleanly without listing every engine is incomplete too.
+        let short = Gv100CeEngines::from_device_info(words.iter().take(cut).copied());
+        assert!(!short.complete);
+    }
+
+    #[test]
+    fn bringup_on_adapter_card_keeps_record_0_although_minion_booted() {
+        // Warm from stock: record 0 in the registers. MINION booted, no link trained.
+        let mut hw = CeHw::sxm2(map_of(0));
+        let cache = Gv100CeTopologyCache::new();
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        let Gv100CeBringup::AutoConfig {
+            choice,
+            cached,
+            changed,
+        } = out
+        else {
+            panic!("{out:?}");
         };
-        let entry = &GV100_PCE2LCE_TOPOLOGY_TABLE[4];
+        assert_eq!(
+            (choice.index(), choice.matched(), cached, changed),
+            (0, true, None, false)
+        );
+        assert_eq!(hw.map, map_of(0));
+        assert_eq!(
+            hw.pmc_writes(),
+            0,
+            "no CE reset when the map is already record 0"
+        );
+        // Every map write is record 0's own word: the NVLink map is never written.
+        for (off, value, _) in hw.map_writes() {
+            let slot = map_slot(off).unwrap();
+            assert!(
+                value == map_of(0)[slot] || (slot >= 9 && value == 0),
+                "{off:#x}={value:#x}"
+            );
+        }
+        assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+
+        // Cold, after a previous owner left the 1:1 map: record 0 with the CEs held in reset.
+        let mut hw = CeHw::sxm2([0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]);
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, false, |_| {}).unwrap();
+        assert!(matches!(
+            out,
+            Gv100CeBringup::AutoConfig { changed: true, .. }
+        ));
+        assert_eq!(hw.map, map_of(0));
+        let first_map: [(u32, u32, u32); 13] =
+            core::array::from_fn(|i| hw.map_writes().nth(i).unwrap());
+        assert!(first_map
+            .iter()
+            .all(|&(_, _, pmc)| pmc & PMC_ENABLE_ALL_CE == 0));
+        assert_eq!(hw.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
+    }
+
+    #[test]
+    fn bringup_takes_the_cached_record() {
+        let cache = Gv100CeTopologyCache::new();
+        assert!(cache.store(ADDR, &GV100_CE_AUTOCONFIG[13].key()));
+        let mut hw = CeHw::sxm2(map_of(0));
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        assert!(matches!(
+            out,
+            Gv100CeBringup::AutoConfig { cached: Some(13), changed: true, choice }
+                if choice.index() == 13
+        ));
+        assert_eq!(hw.map, map_of(13));
+        assert_eq!(gv100_ce_bringup_choice(&cache, Some(ADDR)).index(), 13);
+        // Another GPU's entry does not leak.
+        assert_eq!(gv100_ce_bringup_choice(&cache, Some(ADDR + 1)).index(), 0);
+        assert_eq!(gv100_ce_bringup_choice(&cache, None).index(), 0);
+    }
+
+    #[test]
+    fn bringup_without_nvlink_writes_nothing() {
+        // V100-PCIE: every link fused off, MINION not booted.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.fuse = GV100_ALL_NVLINKS_MASK;
+        let cache = Gv100CeTopologyCache::new();
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, false, |_| {}).unwrap();
+        assert_eq!(out, Gv100CeBringup::Skipped);
+        assert_eq!(hw.n, 0);
+        assert_eq!(cache.lookup(ADDR), None);
+        // Fused off but MINION reported booted: record 0 as before #500.
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        assert_eq!(out, Gv100CeBringup::FusedOff { changed: false });
+        assert_eq!(hw.map, map_of(0));
+        assert_eq!(cache.lookup(ADDR), None);
+        // SXM2 with the nvlink=0 module option.
+        let mut hw = CeHw::sxm2([0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]);
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), false, false, |_| {}).unwrap();
+        assert_eq!((out, hw.n), (Gv100CeBringup::Skipped, 0));
+        // No IOCTRL, and not a GV100.
+        hw.ioctrl = 0xbadf_1000;
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, false, |_| {}).unwrap();
+        assert_eq!((out, hw.n), (Gv100CeBringup::Skipped, 0));
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.boot0 = 0x1360_00a1;
+        let out = gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        assert_eq!((out, hw.n), (Gv100CeBringup::Skipped, 0));
+    }
+
+    #[test]
+    fn prebond_writes_the_bringup_record_only_while_ce_are_disabled() {
+        // Stock unloaded from an adapter card: CE bits clear, record 0 left behind. The
+        // bring-up record is record 0 too, so nothing is written (master wrote the NVLink map).
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.pmc = 0x4200_1120;
+        assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[0]));
+        assert_eq!(hw.n, 0);
+        // A cached mesh record is bonded while the CEs are still disabled.
+        assert!(prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
+        assert_eq!(hw.map, map_of(13));
+        assert_eq!(hw.pmc, 0x4200_1120);
+        assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
+        // The later bring-up configure then needs no CE reset.
         let mut delays = 0;
-        reset_and_configure_gv100_ce_pce2lce(&mut regs, entry, |_| delays += 1).unwrap();
-        assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
-        assert_eq!(regs.pmc, 0x1fec_dff1 | PMC_ENABLE_ALL_CE);
-        assert_eq!(delays, 2);
+        let changed =
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {
+                delays += 1
+            })
+            .unwrap();
+        assert_eq!((changed, delays), (false, 0));
+        // CEs running: never touch the map here.
+        let mut hw = CeHw::sxm2(map_of(0));
+        assert!(!prebond_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13]));
+        assert_eq!(hw.n, 0);
+    }
+
+    #[test]
+    fn reset_and_configure_holds_ce_only_when_the_map_changes() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        let mut delays = 0;
+        let changed =
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {
+                delays += 1
+            })
+            .unwrap();
+        assert!(changed);
+        assert_eq!((hw.map, hw.pmc, delays), (map_of(13), PMC_RUNNING, 2));
         // The first full map is written with the CEs in reset, the second (prod sequence)
         // with them running again.
-        let mut ce_bits = [0u32; 32];
-        let mut writes = 0;
-        for &(off, _, pmc) in &regs.log[..regs.n] {
-            if off != PMC_ENABLE {
-                ce_bits[writes] = pmc & PMC_ENABLE_ALL_CE;
-                writes += 1;
+        let pmc_at: [u32; 26] = core::array::from_fn(|i| hw.map_writes().nth(i).unwrap().2);
+        assert!(pmc_at[..13].iter().all(|&p| p & PMC_ENABLE_ALL_CE == 0));
+        assert!(pmc_at[13..]
+            .iter()
+            .all(|&p| p & PMC_ENABLE_ALL_CE == PMC_ENABLE_ALL_CE));
+        assert_eq!(hw.map_writes().count(), 26);
+        // A GRCE difference alone also counts as a change.
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.map[10] = 0;
+        assert!(
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {})
+                .unwrap()
+        );
+        // NV_PMC_ENABLE unreadable while the map must change: fail closed, write nothing.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.pmc = u32::MAX;
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], |_| {}),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(hw.n, 0);
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &GV100_CE_AUTOCONFIG[13].key());
+        assert!(gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).is_err());
+        assert_eq!(hw.n, 0);
+        // Already programmed: no CE reset.
+        let mut hw = CeHw::sxm2(map_of(0));
+        let changed =
+            reset_and_configure_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[0], |_| {}).unwrap();
+        assert!(!changed);
+        assert_eq!(hw.pmc_writes(), 0);
+    }
+
+    /// GPU 0's view of a DGX-1V hybrid cube mesh: peers 0x100 and 0x200 with one link,
+    /// 0x300 and 0x400 with two.
+    fn dgx1_gpu0_links() -> [crate::gpu::nvlink::NvlinkLiveLinkInfo; 6] {
+        let link = |active, remote_gpu_id| crate::gpu::nvlink::NvlinkLiveLinkInfo {
+            active,
+            remote_gpu_id,
+            remote_link: 0,
+        };
+        [
+            link(true, 0x100),
+            link(true, 0x200),
+            link(true, 0x300),
+            link(true, 0x300),
+            link(true, 0x400),
+            link(true, 0x400),
+        ]
+    }
+
+    #[test]
+    fn peer_key_from_live_links() {
+        let live = |gpu: u32| gpu != 0x900;
+        let mesh = Gv100CeTopology::from_live_links(&dgx1_gpu0_links(), live);
+        assert_eq!(
+            (mesh.max_links_per_peer, mesh.num_peers, mesh.symmetric),
+            (2, 4, false)
+        );
+        assert_eq!(gv100_ce_autoconfig_match(&mesh), Some(13));
+        // Links to a GPU that is no longer live, inactive links and empty slots do not count.
+        let mut links = dgx1_gpu0_links();
+        links[4].remote_gpu_id = 0x900;
+        links[5].active = false;
+        let key = Gv100CeTopology::from_live_links(&links, live);
+        assert_eq!((key.max_links_per_peer, key.num_peers), (2, 3));
+        let none = [crate::gpu::nvlink::NvlinkLiveLinkInfo::default(); 6];
+        assert_eq!(
+            Gv100CeTopology::from_live_links(&none, live),
+            Gv100CeTopology::EMPTY
+        );
+        // NV6 pair.
+        let nv6 = [crate::gpu::nvlink::NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0x200,
+            remote_link: 0,
+        }; 6];
+        let key = Gv100CeTopology::from_live_links(&nv6, live);
+        assert_eq!(gv100_ce_autoconfig_match(&key), Some(8));
+    }
+
+    #[test]
+    fn switch_from_record_0_to_13_writes_in_stock_order_and_pulses_only_new_lces() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3; // NVENC's runlist was already disabled by someone else.
+        let engines = v100_engines();
+        let out =
+            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], None, &engines, |_| {});
+        // New PCEs 0, 5, 6, 7 -> LCE 2, 5, 6, 7; GRCE 1 shares LCE 5.
+        assert_eq!(
+            out,
+            Gv100CeSwitch::Switched {
+                pulsed: 0b1110_0110
+            }
+        );
+        assert_eq!(hw.map, map_of(13));
+        let mut want = [(0u32, 0u32); 64];
+        let mut n = 0;
+        let mut push = |w: (u32, u32)| {
+            want[n] = w;
+            n += 1;
+        };
+        let mut sched = 1 << 3;
+        for runlist in [0, 6, 7, 8, 9, 10, 11, 12] {
+            sched |= 1 << runlist;
+            push((PFIFO_SCHED_DISABLE, sched));
+            push((PFIFO_RUNLIST_PREEMPT, 1 << runlist));
+        }
+        push((CE_GRCE_CONFIG_0, 0));
+        push((CE_GRCE_CONFIG_1, 0));
+        for (pce, lce) in [2, 3, 4, 4, 5, 5, 6, 7, 0xf].into_iter().enumerate() {
+            push((CE_PCE2LCE_CONFIG_BASE + 4 * pce as u32, lce));
+        }
+        push((CE_GRCE_CONFIG_0, 0x4000_0004));
+        push((CE_GRCE_CONFIG_1, 0x4000_0005));
+        // Stock order: LCE 2 (PCE 0), LCE 5 (PCE 5) then GRCE 1, LCE 6, LCE 7.
+        for bit in [21, 24, 7, 9, 10] {
+            push((PMC_ENABLE, PMC_RUNNING & !(1 << bit)));
+            push((PMC_ENABLE, PMC_RUNNING));
+        }
+        push((PFIFO_SCHED_DISABLE, 1 << 3));
+        let got: [(u32, u32); 64] =
+            core::array::from_fn(|i| hw.log.get(i).map_or((0, 0), |&(o, v, _)| (o, v)));
+        assert_eq!(&got[..hw.n], &want[..n]);
+        assert_eq!(hw.sched, 1 << 3);
+    }
+
+    #[test]
+    fn switch_to_the_same_record_touches_nothing() {
+        for record in [0, 13] {
+            let mut hw = CeHw::sxm2(map_of(record));
+            let out = switch_gv100_ce_pce2lce(
+                &mut hw,
+                &GV100_CE_AUTOCONFIG[record],
+                None,
+                &v100_engines(),
+                |_| {},
+            );
+            assert_eq!((out, hw.n), (Gv100CeSwitch::Unchanged, 0));
+        }
+        // An unreadable map is never rewritten.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.map[4] = 0xbadf_5040;
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
+    }
+
+    #[test]
+    fn preempt_timeout_aborts_the_switch_and_keeps_the_map() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        hw.stuck = 1 << 7; // the scrubber's runlist (LCE 3) never preempts
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let mesh = Gv100CeTopology::from_live_links(&dgx1_gpu0_links(), |_| true);
+        let mut polls = 0u32;
+        let update =
+            gv100_ce_peer_update(&mut hw, &cache, Some(ADDR), &mesh, &v100_engines(), |_| {
+                polls += 1
+            });
+        assert_eq!(update.choice.index(), 13);
+        assert_eq!(update.switch, Gv100CeSwitch::PreemptTimeout { runlist: 7 });
+        assert!(!update.changed());
+        assert_eq!(polls, CE_SWITCH_PREEMPT_POLLS);
+        assert_eq!(hw.map, map_of(0), "map untouched");
+        assert_eq!(hw.pmc_writes(), 0, "no CE reset");
+        assert_eq!(hw.map_writes().count(), 0);
+        assert_eq!(
+            hw.sched,
+            1 << 3,
+            "only the bits this switch set are cleared"
+        );
+        // The cache still says record 0, so the next update tries again.
+        assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+        hw.stuck = 0;
+        let update =
+            gv100_ce_peer_update(&mut hw, &cache, Some(ADDR), &mesh, &v100_engines(), |_| {});
+        assert!(update.changed());
+        assert_eq!(cache.lookup(ADDR), Some(GV100_CE_AUTOCONFIG[13].key()));
+    }
+
+    #[test]
+    fn switch_with_a_pulse_target_held_in_reset_touches_nothing() {
+        // CE6 is already disabled (someone else holds it in reset): a pulse would re-enable
+        // it, so the switch must not start.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.pmc = PMC_RUNNING & !(1 << 9);
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
+        // An unreadable NV_PMC_ENABLE is never written back.
+        hw.pmc = u32::MAX;
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
+    }
+
+    #[test]
+    fn switch_with_an_incomplete_ptop_table_touches_nothing() {
+        // No reset pulse is missing here, but the runlists to stop are not known.
+        let mut engines = v100_engines();
+        engines.complete = false;
+        let mut hw = CeHw::sxm2(map_of(0));
+        let out =
+            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], None, &engines, |_| {});
+        assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
+    }
+
+    #[test]
+    fn switch_pulses_from_the_validated_pmc_value() {
+        // NV_PMC_ENABLE reads all ones once the map is written: every pulse is still
+        // written and restores the value read before the bracket, but none is confirmed.
+        struct FlakyPmc(CeHw);
+        impl RegisterIo for FlakyPmc {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let mapped = self.0.map[10] == 0x4000_0005;
+                if offset == PMC_ENABLE && mapped {
+                    return Ok(u32::MAX);
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.write32(offset, value)
             }
         }
-        assert_eq!(writes, 18);
-        assert_eq!(ce_bits[..9], [0; 9]);
-        assert_eq!(ce_bits[9..18], [PMC_ENABLE_ALL_CE; 9]);
-    }
-
-    #[test]
-    fn prebond_writes_map_only_while_ce_are_disabled() {
-        // Stock unloaded: CE bits clear, PCIe map left behind.
-        let mut regs = CeRegs {
-            pmc: 0x4200_1120,
-            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce,
-            log: [(0, 0, 0); 32],
-            n: 0,
-        };
-        assert!(prebond_gv100_ce_pce2lce(&mut regs));
-        assert_eq!(regs.pce2lce, GV100_NVLINK_PCE2LCE);
-        assert_eq!(regs.pmc, 0x4200_1120);
-        // Already bonded: nothing to do, and the later configure skips the CE reset.
-        assert!(!prebond_gv100_ce_pce2lce(&mut regs));
-        let mut delays = 0;
-        reset_and_configure_gv100_ce_pce2lce(&mut regs, &GV100_PCE2LCE_TOPOLOGY_TABLE[4], |_| {
-            delays += 1
-        })
-        .unwrap();
-        assert_eq!(delays, 0);
-        // CEs running: never touch the map here.
-        let mut regs = CeRegs {
-            pmc: 0x1fec_dff1,
-            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[0].pce2lce,
-            log: [(0, 0, 0); 32],
-            n: 0,
-        };
-        assert!(!prebond_gv100_ce_pce2lce(&mut regs));
-        assert_eq!(regs.n, 0);
-    }
-
-    #[test]
-    fn pce2lce_already_programmed_skips_ce_reset() {
-        let mut regs = CeRegs {
-            pmc: 0x1fec_dff1,
-            pce2lce: GV100_NVLINK_PCE2LCE,
-            log: [(0, 0, 0); 32],
-            n: 0,
-        };
-        let mut delays = 0;
-        reset_and_configure_gv100_ce_pce2lce(&mut regs, &GV100_PCE2LCE_TOPOLOGY_TABLE[4], |_| {
-            delays += 1
-        })
-        .unwrap();
-        assert_eq!(delays, 0);
-        assert!(regs.log[..regs.n]
+        let mut hw = FlakyPmc(CeHw::sxm2(map_of(0)));
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(
+            out,
+            Gv100CeSwitch::PulseUnverified {
+                pulsed: 0b1110_0110,
+                unverified: 0b1110_0110
+            }
+        );
+        assert_eq!(hw.0.pmc_writes(), 10);
+        assert_eq!(hw.0.pmc, PMC_RUNNING);
+        assert!(hw
+            .0
+            .writes()
             .iter()
-            .all(|&(off, _, _)| off != PMC_ENABLE));
+            .filter(|&&(o, _, _)| o == PMC_ENABLE)
+            .all(|&(_, v, _)| v != u32::MAX
+                && v & !PMC_ENABLE_ALL_CE == PMC_RUNNING & !PMC_ENABLE_ALL_CE));
+    }
+
+    /// [`CeHw`] whose reads of `offset` return a real `Err` once `armed` says so: after
+    /// `healthy` successful reads of it, and (with `after_map`) only once the new map's last
+    /// GRCE word is in place.
+    struct FailingRead {
+        hw: CeHw,
+        offset: u32,
+        healthy: u32,
+        after_map: bool,
+        failed: u32,
+    }
+
+    impl FailingRead {
+        fn new(hw: CeHw, offset: u32, healthy: u32, after_map: bool) -> Self {
+            Self {
+                hw,
+                offset,
+                healthy,
+                after_map,
+                failed: 0,
+            }
+        }
+    }
+
+    impl RegisterIo for FailingRead {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let mapped = !self.after_map || self.hw.map[10] == 0x4000_0005;
+            if offset == self.offset && mapped {
+                if self.healthy == 0 {
+                    self.failed += 1;
+                    return Err(NvStatus(0x40));
+                }
+                self.healthy -= 1;
+            }
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.hw.write32(offset, value)
+        }
+    }
+
+    fn mesh_key() -> Gv100CeTopology {
+        Gv100CeTopology::from_live_links(&dgx1_gpu0_links(), |_| true)
+    }
+
+    #[test]
+    fn preempt_poll_read_error_aborts_and_restores_scheduling() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        let mut io = FailingRead::new(hw, PFIFO_RUNLIST_PREEMPT, 0, false);
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let update = gv100_ce_peer_update(
+            &mut io,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert_eq!(update.switch, Gv100CeSwitch::PreemptTimeout { runlist: 0 });
+        assert!(!update.changed());
+        assert_eq!(io.hw.map, map_of(0));
+        assert_eq!(io.hw.pmc_writes(), 0);
+        assert_eq!(
+            io.hw.sched,
+            1 << 3,
+            "the switch's own SCHED_DISABLE bit is cleared"
+        );
+        assert_eq!(cache.lookup(ADDR), Some(Gv100CeTopology::EMPTY));
+    }
+
+    #[test]
+    fn pmc_flush_read_error_after_the_map_write_is_not_a_switch() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        let mut io = FailingRead::new(hw, PMC_ENABLE, 0, true);
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let update = gv100_ce_peer_update(
+            &mut io,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert!(
+            !matches!(update.switch, Gv100CeSwitch::Switched { .. }),
+            "{:?}",
+            update.switch
+        );
+        assert_eq!(
+            update.switch,
+            Gv100CeSwitch::PulseUnverified {
+                pulsed: 0b1110_0110,
+                unverified: 0b1110_0110
+            }
+        );
+        assert!(
+            update.changed(),
+            "the registers changed: CE facts must be refreshed"
+        );
+        assert_eq!(io.hw.map, map_of(13));
+        assert_eq!(
+            cache.lookup(ADDR),
+            Some(Gv100CeTopology::EMPTY),
+            "cache keeps record 0"
+        );
+        // Every engine pulsed is back on and scheduling is restored.
+        assert_eq!(io.hw.pmc, PMC_RUNNING);
+        assert_eq!(io.hw.sched, 1 << 3);
+        // The next pass, with reads healthy again, repeats the switch although the map
+        // already holds record 13: bracket, map, the same five pulses, then the cache.
+        let mut hw = io.hw;
+        hw.n = 0;
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(
+            update.switch,
+            Gv100CeSwitch::Switched {
+                pulsed: 0b1110_0110
+            }
+        );
+        assert_eq!(hw.pmc_writes(), 10);
+        assert!(hw
+            .writes()
+            .iter()
+            .any(|&(o, _, _)| o == PFIFO_RUNLIST_PREEMPT));
+        assert_eq!((hw.map, hw.sched), (map_of(13), 1 << 3));
+        assert_eq!(cache.lookup(ADDR), Some(GV100_CE_AUTOCONFIG[13].key()));
+        // Once confirmed, a further pass touches nothing.
+        hw.n = 0;
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Unchanged, 0));
+    }
+
+    #[test]
+    fn unconfirmed_lces_are_hidden_from_the_ce_facts() {
+        use crate::rmapi::providers::kernel_ce::CeMapping;
+        let facts = |words: &[u32; GV100_CE_MAP_WORDS]| {
+            let mapping = CeMapping::from_registers_for_arch([0x140, 0, 0xa1], words).unwrap();
+            !mapping.stubbed() & 0x1ff
+        };
+        let mut words = map_of(13);
+        assert_eq!(facts(&words), 0xff);
+        // 0 -> 13 with no pulse confirmed: only LCE 0 (GRCE sharing LCE 4), 3 (the scrubber's)
+        // and 4 (its PCEs needed no pulse) stay offered.
+        mask_unconfirmed_lces(&mut words, 0b1110_0110);
+        assert_eq!(facts(&words), 0b0001_1001);
+        // Every remaining word is still the record's own or unassigned.
+        for (i, (&w, &r)) in words.iter().zip(map_of(13).iter()).enumerate() {
+            assert!(w == r || (i < 9 && w == 0xf) || (i >= 9 && w == r & !CE_GRCE_SHARED));
+        }
+        // Nothing unconfirmed: unchanged.
+        let mut words = map_of(13);
+        mask_unconfirmed_lces(&mut words, 0);
+        assert_eq!(words, map_of(13));
+    }
+
+    #[test]
+    fn sched_reread_error_in_resume_still_clears_the_switch_bits() {
+        // After a completed switch: the first SCHED_DISABLE read (bracket entry) works, the
+        // re-read in resume fails.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        let mut io = FailingRead::new(hw, PFIFO_SCHED_DISABLE, 1, false);
+        let out = switch_gv100_ce_pce2lce(
+            &mut io,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert_eq!(
+            out,
+            Gv100CeSwitch::Switched {
+                pulsed: 0b1110_0110
+            }
+        );
+        assert_eq!(io.hw.sched, 1 << 3, "no switch bit left disabled");
+        // After a preempt timeout: same guarantee.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.sched = 1 << 3;
+        hw.stuck = 1 << 7;
+        let mut io = FailingRead::new(hw, PFIFO_SCHED_DISABLE, 1, false);
+        let out = switch_gv100_ce_pce2lce(
+            &mut io,
+            &GV100_CE_AUTOCONFIG[13],
+            None,
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(io.failed > 0);
+        assert_eq!(out, Gv100CeSwitch::PreemptTimeout { runlist: 7 });
+        assert_eq!(io.hw.sched, 1 << 3, "no switch bit left disabled");
+        assert_eq!(io.hw.map, map_of(0));
+    }
+
+    #[test]
+    fn switch_without_a_reset_bit_touches_nothing() {
+        let mut hw = CeHw::sxm2(map_of(0));
+        let mut engines = v100_engines();
+        engines.reset_bits[6] = None;
+        let out =
+            switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], None, &engines, |_| {});
+        assert_eq!((out, hw.n), (Gv100CeSwitch::NoResetBit { lce: 6 }, 0));
+    }
+
+    #[test]
+    fn peer_update_8x_cube_moves_to_record_13_once() {
+        // Phase 1 left record 0 and cached its key.
+        let cache = Gv100CeTopologyCache::new();
+        let mut hw = CeHw::sxm2([0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]);
+        gv100_ce_bringup(&mut hw, &cache, Some(ADDR), true, true, |_| {}).unwrap();
+        assert_eq!(hw.map, map_of(0));
+        hw.n = 0;
+        let mesh = Gv100CeTopology::from_live_links(&dgx1_gpu0_links(), |_| true);
+        let update =
+            gv100_ce_peer_update(&mut hw, &cache, Some(ADDR), &mesh, &v100_engines(), |_| {});
+        assert_eq!((update.choice.index(), update.cached), (13, Some(0)));
+        assert!(update.changed());
+        assert_eq!(hw.map, map_of(13));
+        assert_eq!(cache.lookup(ADDR), Some(GV100_CE_AUTOCONFIG[13].key()));
+        // Training again with the same topology: no bracket, no write.
+        hw.n = 0;
+        let update =
+            gv100_ce_peer_update(&mut hw, &cache, Some(ADDR), &mesh, &v100_engines(), |_| {});
+        assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Unchanged, 0));
+    }
+
+    #[test]
+    fn peer_update_without_links_keeps_record_0() {
+        // Two unbridged GV100s reach phase 2 with an empty key.
+        let cache = Gv100CeTopologyCache::new();
+        let mut hw = CeHw::sxm2(map_of(0));
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &Gv100CeTopology::EMPTY,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(update.choice.index(), 0);
+        assert_eq!((update.switch, hw.n), (Gv100CeSwitch::Unchanged, 0));
+    }
+
+    #[test]
+    fn sticky_cache_never_drops_an_exposed_lce() {
+        for (i, cached) in GV100_CE_AUTOCONFIG.iter().enumerate() {
+            for current in &GV100_CE_AUTOCONFIG {
+                let cache = Gv100CeTopologyCache::new();
+                assert!(cache.store(ADDR, &cached.key()));
+                let choice = gv100_ce_bringup_choice(&cache, Some(ADDR));
+                assert_eq!(
+                    choice.record().expose_ce_mask & cached.expose_ce_mask,
+                    cached.expose_ce_mask
+                );
+                let mut hw = CeHw::sxm2(map_of(i));
+                let update = gv100_ce_peer_update(
+                    &mut hw,
+                    &cache,
+                    Some(ADDR),
+                    &current.key(),
+                    &v100_engines(),
+                    |_| {},
+                );
+                let exposed = update.choice.record().expose_ce_mask;
+                assert_eq!(
+                    exposed & cached.expose_ce_mask,
+                    cached.expose_ce_mask,
+                    "{i}"
+                );
+                // Whatever was exposed before stays backed in the registers.
+                let mapping = crate::rmapi::providers::kernel_ce::CeMapping {
+                    pce2lce: hw.map[..9].try_into().unwrap(),
+                    grce: hw.map[9..].try_into().unwrap(),
+                };
+                assert_eq!(
+                    !mapping.stubbed() & cached.expose_ce_mask,
+                    cached.expose_ce_mask
+                );
+            }
+        }
+        // The mesh GPU whose peers went away keeps record 13.
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &GV100_CE_AUTOCONFIG[13].key());
+        let mut hw = CeHw::sxm2(map_of(13));
+        let update = gv100_ce_peer_update(
+            &mut hw,
+            &cache,
+            Some(ADDR),
+            &Gv100CeTopology::EMPTY,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(
+            (update.choice.index(), update.switch),
+            (13, Gv100CeSwitch::Unchanged)
+        );
+    }
+
+    #[test]
+    fn topology_cache_slots() {
+        let cache = Gv100CeTopologyCache::default();
+        assert_eq!(cache.lookup(7), None);
+        for record in &GV100_CE_AUTOCONFIG {
+            let key = record.key();
+            assert_eq!(key.packed().map(Gv100CeTopology::from_packed), Some(key));
+        }
+        assert_eq!(
+            Gv100CeTopology {
+                num_peers: 256,
+                ..Gv100CeTopology::EMPTY
+            }
+            .packed(),
+            None
+        );
+        // Address 0 (domain 0, bus 0) is a valid key, distinct from an empty slot.
+        assert!(cache.store(0, &GV100_CE_AUTOCONFIG[5].key()));
+        assert_eq!(cache.lookup(0), Some(GV100_CE_AUTOCONFIG[5].key()));
+        assert!(cache.store(0, &GV100_CE_AUTOCONFIG[13].key()));
+        assert_eq!(cache.lookup(0), Some(GV100_CE_AUTOCONFIG[13].key()));
+        for address in 1..Gv100CeTopologyCache::SLOTS as u32 {
+            assert!(cache.store(address, &Gv100CeTopology::EMPTY));
+        }
+        assert!(!cache.store(0xffff, &Gv100CeTopology::EMPTY), "full");
+        assert_eq!(cache.lookup(0xffff), None);
+        assert!(
+            cache.store(3, &GV100_CE_AUTOCONFIG[8].key()),
+            "replacing still works"
+        );
+        assert_eq!(cache.lookup(3), Some(GV100_CE_AUTOCONFIG[8].key()));
     }
 
     #[test]
@@ -1509,27 +3067,218 @@ mod tests {
         );
     }
 
-    #[test]
-    fn gv100_pce2lce_topology_table_matches_580_dat_00f8f4a0() {
-        // PCIe-only (NVLink fused off) selects entry 0: expose_ce_mask=0x0f, dedicated GRCEs.
-        let pcie = select_gv100_pce2lce_topology(true, 0, 0, 0);
-        assert_eq!(pcie.expose_ce_mask, 0x0f);
-        assert_eq!(pcie.grce_config, [0, 0]);
-        assert_eq!(pcie.pce2lce[1], 2);
-        assert_eq!(pcie.pce2lce[2], 3);
+    mod ce_autoconfig {
+        use super::super::*;
+        use crate::rmapi::providers::kernel_ce::CeMapping;
 
-        // 2 sysmem links, 2 peers x 2 links selects entry 1: expose_ce_mask=0x3f.
-        let e1 = select_gv100_pce2lce_topology(false, 2, 2, 2);
-        assert_eq!(e1.expose_ce_mask, 0x3f);
-        assert_eq!(e1.grce_config, [CE_GRCE_SHARED | 2, CE_GRCE_SHARED | 3]);
+        include!("nvlink_gv100_ce_vectors.rs");
 
-        // 6-link SXM2 mesh selects entry 4: expose_ce_mask=0xff.
-        let sxm = select_gv100_pce2lce_topology(false, 0, 2, 3);
-        assert_eq!(sxm.expose_ce_mask, 0xff);
+        fn key(k: (u32, u32, bool, bool, u32)) -> Gv100CeTopology {
+            Gv100CeTopology {
+                sysmem_links: k.0,
+                max_links_per_peer: k.1,
+                symmetric: k.2,
+                switch_config: k.3,
+                num_peers: k.4,
+            }
+        }
 
-        // Dual-V100 NV6 (1 peer x 6 links, #165) selects entry 5: LCE 4 backed by 5 PCEs (2..6).
-        let nv6 = select_gv100_pce2lce_topology(false, 0, 6, 1);
-        assert_eq!(nv6.pce2lce, [2, 3, 4, 4, 4, 4, 4, 5, 5]);
-        assert_eq!(nv6.expose_ce_mask, 0x3f);
+        fn select(current: (u32, u32, bool, bool, u32)) -> Gv100CeAutoConfigChoice {
+            gv100_ce_autoconfig_select(None, &key(current))
+        }
+
+        #[test]
+        fn table_matches_original_records() {
+            assert_eq!(ORACLE_RECORDS.len(), GV100_CE_AUTOCONFIG.len());
+            for (i, (rec, &(sys, max, peers, sym, sw, pce, grce, expose))) in
+                GV100_CE_AUTOCONFIG.iter().zip(ORACLE_RECORDS).enumerate()
+            {
+                let key = (sys, max, peers, sym, sw);
+                let ours = (
+                    rec.sysmem_links,
+                    rec.max_links_per_peer,
+                    rec.num_peers,
+                    rec.symmetric,
+                    rec.switch_config,
+                );
+                assert_eq!(ours, key, "record {i} key");
+                assert_eq!(rec.pce2lce(), pce, "record {i} pce2lce");
+                assert_eq!(rec.grce_raw.map(u32::from), grce, "record {i} grce");
+                assert_eq!(rec.expose_ce_mask, expose, "record {i} expose");
+            }
+        }
+
+        #[test]
+        fn literal_records_that_upstream_got_wrong() {
+            // Record 8 (NV6 pair): GRCE shares LCE 5 and LCE 3.
+            let r8 = &GV100_CE_AUTOCONFIG[8];
+            assert_eq!(r8.pce2lce(), [2, 3, 4, 4, 4, 4, 4, 5, 5]);
+            assert_eq!(r8.grce_words(), [0x4000_0005, 0x4000_0003]);
+            // Record 11 (4 GPUs x 2 links, symmetric) is not record 13.
+            let r11 = &GV100_CE_AUTOCONFIG[11];
+            assert_eq!(r11.pce2lce(), [2, 3, 4, 4, 5, 5, 6, 6, 0]);
+            assert_eq!(r11.grce_words(), [0, 0x4000_0000]);
+            assert_eq!(r11.expose_ce_mask, 0x7f);
+            // Record 13 (8-GPU mesh, as in b3-bar0.txt): PCE 8 stays unassigned.
+            let r13 = &GV100_CE_AUTOCONFIG[13];
+            assert_eq!(r13.pce2lce(), [2, 3, 4, 4, 5, 5, 6, 7, 0xf]);
+            assert_eq!(r13.grce_words(), [0x4000_0004, 0x4000_0005]);
+            assert_eq!(r13.expose_ce_mask, 0xff);
+        }
+
+        #[test]
+        fn expose_mask_equals_register_derived_present_mask() {
+            for (i, rec) in GV100_CE_AUTOCONFIG.iter().enumerate() {
+                let mapping = CeMapping {
+                    pce2lce: rec.pce2lce(),
+                    grce: rec.grce_words(),
+                };
+                assert_eq!(!mapping.stubbed() & 0x1ff, rec.expose_ce_mask, "record {i}");
+            }
+        }
+
+        #[test]
+        fn grce_word_matches_original_conversion() {
+            for &(raw, word) in ORACLE_GRCE_WORD {
+                assert_eq!(gv100_ce_grce_word(raw), word, "raw {raw:#x}");
+            }
+            assert_eq!(gv100_ce_grce_word(0xf), 0);
+            assert_eq!(gv100_ce_grce_word(0), CE_GRCE_SHARED);
+        }
+
+        #[test]
+        fn matcher_matches_original_over_key_grid() {
+            assert_eq!(ORACLE_MATCH.len(), 1280);
+            for &(k, idx, expose) in ORACLE_MATCH {
+                let got = gv100_ce_autoconfig_match(&key(k));
+                let want = usize::try_from(idx).ok();
+                assert_eq!(got, want, "key {k:?}");
+                if let Some(i) = got {
+                    assert_eq!(GV100_CE_AUTOCONFIG[i].expose_ce_mask, expose);
+                }
+            }
+        }
+
+        #[test]
+        fn every_record_selects_itself() {
+            for (i, rec) in GV100_CE_AUTOCONFIG.iter().enumerate() {
+                assert_eq!(gv100_ce_autoconfig_match(&rec.key()), Some(i));
+                if rec.switch_config {
+                    for peers in [0, 1, 7, 255] {
+                        let k = Gv100CeTopology {
+                            num_peers: peers,
+                            ..rec.key()
+                        };
+                        assert_eq!(gv100_ce_autoconfig_match(&k), Some(i), "{k:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn no_match_falls_back_to_record_0() {
+            for k in [
+                (0, 5, true, false, 1),
+                (0, 1, true, false, 1),
+                (0, 9, true, false, 1),
+                (0, 0, true, true, 0),
+                (4, 2, true, false, 1),
+            ] {
+                let c = select(k);
+                assert_eq!((c.index(), c.matched()), (0, false), "{k:?}");
+                assert_eq!(c.cache_key(), Gv100CeTopology::EMPTY);
+            }
+            assert_eq!(select((0, 5, true, true, 3)).index(), 18);
+            assert_eq!(select((0, 1, true, true, 9)).index(), 14);
+            // The lone GPU is an exact match for record 0, not the fallback.
+            let lone = gv100_ce_autoconfig_select(None, &Gv100CeTopology::EMPTY);
+            assert_eq!((lone.index(), lone.matched()), (0, true));
+        }
+
+        #[test]
+        fn symmetric_and_switch_flags_are_part_of_the_key() {
+            assert_eq!(select((0, 2, true, false, 3)).index(), 11);
+            assert_eq!(select((0, 2, false, false, 3)).index(), 12);
+            assert_eq!(select((0, 2, false, false, 4)).index(), 13);
+            assert!(!select((0, 2, true, false, 4)).matched());
+            assert_eq!(select((0, 4, false, false, 2)).index(), 10);
+            assert!(!select((0, 4, true, false, 2)).matched());
+            assert_eq!(select((0, 2, true, true, 3)).index(), 15);
+            assert_eq!(select((0, 2, true, false, 1)).index(), 5);
+        }
+
+        #[test]
+        fn cache_is_sticky_superset() {
+            let k = |i: usize| GV100_CE_AUTOCONFIG[i].key();
+            let pick = |cached: Option<usize>, current: Gv100CeTopology| {
+                gv100_ce_autoconfig_select(cached.map(k).as_ref(), &current)
+            };
+            assert_eq!(pick(Some(13), k(0)).index(), 13);
+            let up = pick(Some(0), k(13));
+            assert_eq!((up.index(), up.expose_changed()), (13, true));
+            assert_eq!(pick(Some(8), k(13)).index(), 13);
+            assert_eq!(pick(Some(13), k(8)).index(), 13);
+            assert_eq!(pick(Some(11), k(8)).index(), 11);
+            let none = key((0, 5, true, false, 1));
+            assert_eq!(pick(Some(5), none).index(), 5);
+            assert!(pick(Some(5), none).matched());
+            let same = pick(Some(8), k(8));
+            assert_eq!((same.index(), same.expose_changed()), (8, false));
+            assert_eq!(
+                pick(None, none),
+                Gv100CeAutoConfigChoice {
+                    index: 0,
+                    matched: false,
+                    expose_changed: false,
+                }
+            );
+            // A cached key that matches nothing behaves like no cache.
+            assert_eq!(gv100_ce_autoconfig_select(Some(&none), &k(5)).index(), 5);
+        }
+
+        #[test]
+        fn key_from_peer_links() {
+            let t = Gv100CeTopology::from_peer_links;
+            assert_eq!(t(0, &[], false), Gv100CeTopology::EMPTY);
+            assert_eq!(t(0, &[0], false), Gv100CeTopology::EMPTY);
+            assert_eq!(t(0, &[2], false), key((0, 2, true, false, 1)));
+            assert_eq!(t(0, &[6], false), key((0, 6, true, false, 1)));
+            assert_eq!(t(0, &[2, 2, 2], false), key((0, 2, true, false, 3)));
+            // DGX-1V GPU 0: peers with 1, 1, 2, 2 links, four GPUs without a link.
+            let mesh = t(0, &[1, 1, 2, 2, 0, 0, 0], false);
+            assert_eq!(mesh, key((0, 2, false, false, 4)));
+            assert_eq!(gv100_ce_autoconfig_match(&mesh), Some(13));
+            // Ascending vs descending link counts both clear `symmetric`.
+            assert!(!t(0, &[2, 1], false).symmetric);
+            assert!(!t(0, &[1, 2], false).symmetric);
+            assert_eq!(t(3, &[], true), key((3, 0, true, true, 0)));
+        }
+
+        #[test]
+        fn autoconfig_matches_original_end_to_end() {
+            for &((sysmem, links, switch, cached), want) in ORACLE_AUTOCONFIG {
+                let (status, pce, grce, expose, stored, hal190) = want;
+                assert_eq!(status, 0);
+                let current = Gv100CeTopology::from_peer_links(sysmem, links, switch);
+                let cached = cached.map(key);
+                let choice = gv100_ce_autoconfig_select(cached.as_ref(), &current);
+                let rec = choice.record();
+                let case = (sysmem, links, switch, cached);
+                assert_eq!(rec.pce2lce(), pce, "{case:?}");
+                assert_eq!(rec.grce_words(), grce, "{case:?}");
+                assert_eq!(rec.expose_ce_mask, expose, "{case:?}");
+                assert_eq!(choice.cache_key(), key(stored), "{case:?}");
+                assert_eq!(u32::from(choice.expose_changed()), hal190, "{case:?}");
+            }
+            // Every record is reached end to end with an empty cache.
+            let mut seen = [false; 20];
+            for &((sysmem, links, switch, cached), _) in ORACLE_AUTOCONFIG {
+                if cached.is_none() {
+                    let k = Gv100CeTopology::from_peer_links(sysmem, links, switch);
+                    seen[gv100_ce_autoconfig_select(None, &k).index()] = true;
+                }
+            }
+            assert_eq!(seen, [true; 20]);
+        }
     }
 }

@@ -3194,44 +3194,46 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     *field!(tmp_io, budget) = saved_budget;
                                     hshub_ok && seq_ok
                                 };
+                                // #500 phase 1: before PFIFO and the CEs come up, program the
+                                // CE auto-config record for a topology with no trained link
+                                // (record 0, or the record this GPU cached on an earlier load),
+                                // whether or not MINION booted. Stock does the same in
+                                // KernelNvlink's state load; the map follows the real peers
+                                // only after training (rmapi_engine, phase 2).
                                 let mut ce_ready = true;
-                                if nvlink_ready {
-                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
-                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
-                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
-                                    let fused_off =
-                                        nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                            io.registers,
+                                match nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup(
+                                    io.registers,
+                                    &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
+                                    gv100_ce_cache_address(io.registers.pci_token()),
+                                    unsafe { nv_rs_nvlink_enabled() },
+                                    nvlink_ready,
+                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                ) {
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::Skipped) => {}
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::FusedOff {
+                                        changed,
+                                    }) => {
+                                        io.parts
+                                            .notes
+                                            .note(NOTE_CE_BRINGUP, 0x00ff_0000 | u32::from(changed));
+                                    }
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::AutoConfig {
+                                        choice,
+                                        cached,
+                                        changed,
+                                    }) => {
+                                        io.parts.notes.note(
+                                            NOTE_CE_BRINGUP,
+                                            (choice.index() as u32) << 8
+                                                | cached.map_or(0xff, |c| c as u32) << 16
+                                                | u32::from(changed),
                                         );
-                                    let topo = if fused_off {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[0]
-                                    } else {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[4]
-                                    };
-                                    // Hold the CEs in reset if the map changes: a GPU handed over
-                                    // warm from stock nvidia.ko has PCE 8 unassigned, and it only
-                                    // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
-                                        io.registers,
-                                        topo,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    )
-                                    .is_err()
-                                    {
+                                    }
+                                    Err(_) => {
                                         // Do not enter runtime hold with CE0..CE8 left disabled;
                                         // fall through to normal teardown so clocks/SEC2 unwind.
                                         ce_ready = false;
                                     }
-                                } else if unsafe { nv_rs_nvlink_enabled() }
-                                    && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                        io.registers,
-                                    )
-                                {
-                                    // Clear any prebonded entry-4 map when NVLink boot did not
-                                    // succeed so LCE0/LCE1 keep valid PCE mappings.
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
                                 }
                                 if ce_ready {
                                     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
@@ -3735,6 +3737,18 @@ fn log_hbm_outcome(
             value,
         );
     }
+}
+
+/// Bring-up note for the #500 phase-1 CE map: bits `[7:0]` 1 when the map changed, `[15:8]`
+/// the auto-config record, `[23:16]` the record the cache matched (0xff none, or 0xff with
+/// record bits 0 for the fused-off record-0 path).
+const NOTE_CE_BRINGUP: u32 = 0x4345_0001;
+
+/// The `GV100_CE_TOPOLOGY_CACHE` address of `pci` (`None` when the PCI function is unknown).
+pub(crate) fn gv100_ce_cache_address(pci: *mut c_void) -> Option<u32> {
+    let (mut dom, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
+        .then(|| nv_rs_core::gpu::nvlink_gv100::gv100_ce_pci_address(dom, bus, dev, func))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
