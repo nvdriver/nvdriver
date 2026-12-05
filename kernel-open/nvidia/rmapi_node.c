@@ -258,25 +258,34 @@ static void nv_rs_gpu_nice_apply_params_locked(bool drain)
                                     drain);
 }
 
-static void nv_rs_gpu_nice_schedule_delay(bool has_tracked, unsigned long delay)
+/*
+ * Arms the GPU-nice worker. The 250 ms poll (`pull_in == false`) never moves an
+ * already-pending deadline. Continuation and contention retries (`pull_in ==
+ * true`) pull a later pending deadline in to their shorter delay, but never
+ * push an earlier one out.
+ */
+static void nv_rs_gpu_nice_schedule_delay(bool has_tracked, unsigned long delay, bool pull_in)
 {
+    struct workqueue_struct *wq;
     unsigned long flags;
 
     if (!has_tracked)
         return;
     spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
     if (!atomic_read(&nv_rs_gpu_nice_stopping)) {
-        if (nv_rs_gpu_nice_wq)
-            queue_delayed_work(nv_rs_gpu_nice_wq, &nv_rs_gpu_nice_work, delay);
+        wq = nv_rs_gpu_nice_wq ? nv_rs_gpu_nice_wq : system_wq;
+        if (pull_in && delayed_work_pending(&nv_rs_gpu_nice_work) &&
+            time_after(nv_rs_gpu_nice_work.timer.expires, jiffies + delay))
+            mod_delayed_work(wq, &nv_rs_gpu_nice_work, delay);
         else
-            schedule_delayed_work(&nv_rs_gpu_nice_work, delay);
+            queue_delayed_work(wq, &nv_rs_gpu_nice_work, delay);
     }
     spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
 }
 
 static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
 {
-    nv_rs_gpu_nice_schedule_delay(has_tracked, msecs_to_jiffies(NV_RS_GPU_NICE_POLL_MS));
+    nv_rs_gpu_nice_schedule_delay(has_tracked, msecs_to_jiffies(NV_RS_GPU_NICE_POLL_MS), false);
 }
 
 static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *kp)
@@ -466,7 +475,7 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
      * across long on-CPU MMIO/busy-wait paths (e.g. Pascal PRAMIN context copy
      * or channel teardown). */
     if (!mutex_trylock(&nv_rs_rmapi_lock)) {
-        nv_rs_gpu_nice_schedule_delay(true, msecs_to_jiffies(NV_RS_GPU_NICE_CONTEND_MS));
+        nv_rs_gpu_nice_schedule_delay(true, msecs_to_jiffies(NV_RS_GPU_NICE_CONTEND_MS), true);
         return;
     }
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
@@ -482,7 +491,7 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (more_pending)
-        nv_rs_gpu_nice_schedule_delay(has_tracked, msecs_to_jiffies(NV_RS_GPU_NICE_BATCH_MS));
+        nv_rs_gpu_nice_schedule_delay(has_tracked, msecs_to_jiffies(NV_RS_GPU_NICE_BATCH_MS), true);
     else
         nv_rs_gpu_nice_schedule_if_active(has_tracked);
 }
