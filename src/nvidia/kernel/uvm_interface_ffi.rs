@@ -10,6 +10,8 @@
 //! A standalone build without stock `nvidia.ko` can alias `nvUvmInterface*`
 //! directly to these entry points.
 
+#[cfg(not(nv_rs_edu_guest))]
+use crate::rmapi_node::BridgeLock;
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
@@ -52,6 +54,31 @@ impl Drop for LockGuard {
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
     }
+}
+
+/// The RM dup share check for a user `(hClient, hObject)` that stock `nvidia-uvm.ko` passes to
+/// `DupAddressSpace`, `DupMemory` or `RetainChannel`; see
+/// `rmapi_node::uvm_bridge_may_use_rm_object`. Runs before `LockGuard` is taken. Zero handles
+/// are left to the registry, which answers them with `NV_ERR_INVALID_ARGUMENT`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn bridge_rm_object_check(client: u32, handle: u32, lock: BridgeLock) -> NvStatus {
+    if client == 0 || handle == 0 {
+        return NvStatus::OK;
+    }
+    unsafe { crate::rmapi_node::uvm_bridge_may_use_rm_object(client, handle, lock) }
+}
+
+/// The education guest has no RM API node to check against.
+#[cfg(nv_rs_edu_guest)]
+unsafe fn bridge_rm_object_check(_client: u32, _handle: u32, _lock: BridgeLock) -> NvStatus {
+    NvStatus::OK
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[derive(Clone, Copy)]
+enum BridgeLock {
+    Wait,
+    Try,
 }
 
 #[inline(always)]
@@ -991,6 +1018,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_address_space(
         if va_space_out.is_null() || info_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        let st = bridge_rm_object_check(user_client, user_va_space, BridgeLock::Wait);
+        if st != NvStatus::OK {
+            return st.0;
+        }
         let _guard = LockGuard::acquire();
         match iface_mut().dup_address_space(device, user_client, user_va_space) {
             Ok((h, info)) => {
@@ -1047,6 +1078,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
     unsafe {
         if duped_handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let st = bridge_rm_object_check(user_client, user_memory, BridgeLock::Try);
+        if st != NvStatus::OK {
+            return st.0;
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
@@ -1181,6 +1216,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     unsafe {
         if retained_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let st = bridge_rm_object_check(user_client, user_channel, BridgeLock::Try);
+        if st != NvStatus::OK {
+            return st.0;
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();

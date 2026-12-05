@@ -760,3 +760,66 @@ fn gss_legacy_controls_are_not_sized_by_an_exported_row_under_615() {
     assert_eq!(gss, ControlPlan::Copy(7));
     assert_eq!(ordinary, ControlPlan::Done(status::INVALID_ARGUMENT));
 }
+
+/// The stock-UVM bridge has no control file, so it checks with owner `u64::MAX` and only the
+/// PID, admin and per-object share rules can grant access.
+#[test]
+fn bridge_caller_without_a_control_file_follows_the_dup_share_policy() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let creator = Caller {
+        pid: 4242,
+        ..CALLER
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&creator, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x200, 0xcb33),
+        status::OK
+    );
+    let bridge = Caller {
+        owner: u64::MAX,
+        pid: 4242,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    // Same process as the client's creator.
+    assert!(server.may_dup_from(&bridge, root, 0x200));
+    // An object this table does not hold (forwarded to GSP-RM) is judged on the client alone.
+    assert!(server.may_dup_from(&bridge, root, 0x201));
+    let stranger = Caller { pid: 99, ..bridge };
+    assert!(!server.may_dup_from(&stranger, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, root, 0x201));
+    assert!(!server.may_dup_from(&Caller { pid: 0, ..bridge }, root, 0x200));
+    assert!(server.may_dup_from(
+        &Caller {
+            admin: true,
+            ..stranger
+        },
+        root,
+        0x200
+    ));
+    // An unknown client grants nothing to a non-admin caller.
+    assert!(!server.may_dup_from(&bridge, root.wrapping_add(1), 0x200));
+    // NV_ESC_RM_SHARE to the stranger's PID opens that object only.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 99, 4, 0),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, root, 0x201));
+    assert!(!server.may_dup_from(&Caller { pid: 100, ..bridge }, root, 0x200));
+}
