@@ -970,7 +970,12 @@ pub struct Gv100PceLceTopoEntry {
     pub expose_ce_mask: u32,
 }
 
-/// Exact REA-recovered `DAT_00f8f4a0` entries from 580.178.04 `_nv039739rm`:
+/// Legacy six-entry subset of `DAT_00f8f4a0` that bring-up and the NVLink peer path still use.
+/// Superseded by [`GV100_CE_AUTOCONFIG`] (all 20 records) and [`gv100_ce_autoconfig_select`];
+/// the callers move over in a follow-up commit (#500). Two entries are not stock records:
+/// index 4 carries record 11's key (`0, 2, 3`, symmetric) with record 13's data plus PCE 8
+/// bonded to LCE 3 (stock leaves PCE 8 unassigned), and index 5 (record 8) has GRCE words
+/// `0x4000_0004, 0x4000_0005` where stock has `0x4000_0005, 0x4000_0003`.
 /// - Index 0: PCIe-only (`0` NVLinks): `pce2lce = [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf]`,
 ///   dedicated GRCEs `[0, 0]`, `expose_ce_mask = 0x0f`.
 /// - Index 1: 2 sysmem links, 2 peers x 2 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
@@ -1057,6 +1062,247 @@ pub fn select_gv100_pce2lce_topology(
     }
     // Multi-peer SXM2 fallback (e.g. 4-peer or asymmetric 6-link cube).
     &GV100_PCE2LCE_TOPOLOGY_TABLE[4]
+}
+
+/// The topology key `_nv039739rm` (580.178.04, KernelCE HAL +0x178) builds for one GPU and
+/// matches against [`GV100_CE_AUTOCONFIG`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100CeTopology {
+    /// Number of NVLinks to the CPU (popcount of the KernelNvlink sysmem link mask).
+    pub sysmem_links: u32,
+    /// Largest link count to any one peer GPU.
+    pub max_links_per_peer: u32,
+    /// Number of peer GPUs with at least one link. Ignored by the matcher for switch keys.
+    pub num_peers: u32,
+    /// Every peer has the same link count (true with no peers).
+    pub symmetric: bool,
+    /// Every connected link reaches an NVSwitch (remote type 3).
+    pub switch_config: bool,
+}
+
+impl Gv100CeTopology {
+    /// No NVLink peers, no CPU links: the key of a lone or unbridged GPU (record 0).
+    pub const EMPTY: Self = Self {
+        sysmem_links: 0,
+        max_links_per_peer: 0,
+        num_peers: 0,
+        symmetric: true,
+        switch_config: false,
+    };
+
+    /// Builds the key from the link count to every other attached GPU (zero entries, i.e.
+    /// GPUs without a link, are skipped) the way `_nv039739rm` does: a peer is counted when it
+    /// has links, `symmetric` stays set while every counted peer has the running maximum.
+    pub fn from_peer_links(sysmem_links: u32, peer_links: &[u32], switch_config: bool) -> Self {
+        let mut key = Self {
+            sysmem_links,
+            switch_config,
+            ..Self::EMPTY
+        };
+        for &links in peer_links {
+            if links == 0 {
+                continue;
+            }
+            key.num_peers = key.num_peers.saturating_add(1);
+            key.symmetric &= key.max_links_per_peer == 0 || key.max_links_per_peer == links;
+            key.max_links_per_peer = key.max_links_per_peer.max(links);
+        }
+        key
+    }
+}
+
+/// One `0xd4`-byte record of the 580.178.04 GV100 CE auto-config table (`.data + 0x10c20`,
+/// file offset `0xe8f4e0`). Only the first 9 PCE and 2 GRCE words are used; the rest are 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100CeAutoConfigRecord {
+    pub sysmem_links: u32,
+    pub max_links_per_peer: u32,
+    /// 255 in the NVSwitch records, where the matcher ignores it.
+    pub num_peers: u32,
+    pub symmetric: bool,
+    pub switch_config: bool,
+    /// `PCE2LCE_CONFIG(0..9)` as stored and written: the LCE number, or `0xf` = unassigned.
+    pub pce2lce_raw: [u8; 9],
+    /// The stored GRCE values; [`Self::grce_words`] gives the register words.
+    pub grce_raw: [u8; 2],
+    pub expose_ce_mask: u32,
+}
+
+/// The register word `_nv039739rm` writes for a stored GRCE value: `0xf` (compared as a whole
+/// word) means not shared and becomes 0; anything else becomes shared with LCE `raw & 0xf`.
+/// A stored 0 therefore means "shared with LCE 0", not "dedicated".
+pub const fn gv100_ce_grce_word(raw: u32) -> u32 {
+    if raw == 0xf {
+        0
+    } else {
+        CE_GRCE_SHARED | (raw & 0xf)
+    }
+}
+
+impl Gv100CeAutoConfigRecord {
+    /// The key the record is selected by; also what stock stores in the topology cache.
+    pub const fn key(&self) -> Gv100CeTopology {
+        Gv100CeTopology {
+            sysmem_links: self.sysmem_links,
+            max_links_per_peer: self.max_links_per_peer,
+            num_peers: self.num_peers,
+            symmetric: self.symmetric,
+            switch_config: self.switch_config,
+        }
+    }
+
+    /// `PCE2LCE_CONFIG(0..9)` register words.
+    pub fn pce2lce(&self) -> [u32; 9] {
+        let mut words = [0u32; 9];
+        for (word, &raw) in words.iter_mut().zip(self.pce2lce_raw.iter()) {
+            *word = u32::from(raw);
+        }
+        words
+    }
+
+    /// `GRCE_CONFIG(0..2)` register words.
+    pub const fn grce_words(&self) -> [u32; 2] {
+        [
+            gv100_ce_grce_word(self.grce_raw[0] as u32),
+            gv100_ce_grce_word(self.grce_raw[1] as u32),
+        ]
+    }
+
+    /// The matcher rule of `_nv039709rm` (KernelCE HAL +0x198): every key field equal, except
+    /// that the peer count is not compared for a switch key.
+    pub const fn matches(&self, key: &Gv100CeTopology) -> bool {
+        self.sysmem_links == key.sysmem_links
+            && self.max_links_per_peer == key.max_links_per_peer
+            && self.symmetric == key.symmetric
+            && self.switch_config == key.switch_config
+            && (self.num_peers == key.num_peers || key.switch_config)
+    }
+}
+
+const fn ce_rec(
+    key: (u32, u32, u32, bool, bool),
+    pce2lce_raw: [u8; 9],
+    grce_raw: [u8; 2],
+    expose_ce_mask: u32,
+) -> Gv100CeAutoConfigRecord {
+    Gv100CeAutoConfigRecord {
+        sysmem_links: key.0,
+        max_links_per_peer: key.1,
+        num_peers: key.2,
+        symmetric: key.3,
+        switch_config: key.4,
+        pce2lce_raw,
+        grce_raw,
+        expose_ce_mask,
+    }
+}
+
+/// All 20 records of the 580.178.04 GV100 CE auto-config table, in table order (the matcher
+/// returns the first match). Key = (sysmem links, max links per peer, peers, symmetric,
+/// switch). Topologies served, where known: 0 no NVLink peer (PCIe, or SXM2 on an adapter);
+/// 1-4 CPU NVLink; 5-8 two GPUs with 2/3/4/6 links; 9-10 three GPUs; 11-12 four GPUs x 2
+/// links; 13 the 8-GPU hybrid cube mesh (stock writes it on `geodd03`, PCE 8 unassigned);
+/// 14-19 NVSwitch. Checked byte for byte by `tools/check_ce_autoconfig_binary.py`.
+#[rustfmt::skip]
+pub const GV100_CE_AUTOCONFIG: [Gv100CeAutoConfigRecord; 20] = [
+    ce_rec((0, 0, 0, true, false), [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf], [0xf, 0xf], 0x0f),
+    ce_rec((2, 2, 2, true, false), [0xf, 2, 2, 3, 3, 4, 4, 5, 5], [2, 3], 0x3f),
+    ce_rec((3, 3, 1, true, false), [0xf, 2, 2, 3, 3, 4, 4, 5, 5], [2, 3], 0x3f),
+    ce_rec((3, 0, 0, true, false), [0xf, 1, 1, 2, 2, 3, 3, 0xf, 0xf], [1, 0xf], 0x0f),
+    ce_rec((2, 0, 0, true, false), [0xf, 1, 1, 2, 2, 3, 3, 0xf, 0xf], [1, 0xf], 0x0f),
+    ce_rec((0, 2, 1, true, false), [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf], [0xf, 0xf], 0x1f),
+    ce_rec((0, 3, 1, true, false), [2, 3, 4, 4, 4, 5, 5, 0, 1], [0xf, 0xf], 0x3f),
+    ce_rec((0, 4, 1, true, false), [2, 2, 3, 4, 4, 4, 4, 5, 5], [2, 3], 0x3f),
+    ce_rec((0, 6, 1, true, false), [2, 3, 4, 4, 4, 4, 4, 5, 5], [5, 3], 0x3f),
+    ce_rec((0, 3, 2, true, false), [2, 3, 4, 5, 0, 4, 5, 0, 0xf], [0xf, 0], 0x3f),
+    ce_rec((0, 4, 2, false, false), [2, 3, 4, 4, 4, 4, 5, 5, 0], [0xf, 0], 0x3f),
+    ce_rec((0, 2, 3, true, false), [2, 3, 4, 4, 5, 5, 6, 6, 0], [0xf, 0], 0x7f),
+    ce_rec((0, 2, 3, false, false), [2, 3, 4, 4, 5, 5, 6, 6, 0], [0xf, 0], 0x7f),
+    ce_rec((0, 2, 4, false, false), [2, 3, 4, 4, 5, 5, 6, 7, 0xf], [4, 5], 0xff),
+    ce_rec((0, 1, 255, true, true), [2, 3, 4, 0, 1, 0xf, 0xf, 0xf, 0xf], [0xf, 0xf], 0x1f),
+    ce_rec((0, 2, 255, true, true), [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf], [0xf, 0xf], 0x1f),
+    ce_rec((0, 3, 255, true, true), [2, 3, 4, 4, 4, 5, 5, 0, 1], [0xf, 0xf], 0x3f),
+    ce_rec((0, 4, 255, true, true), [2, 3, 4, 4, 4, 4, 5, 5, 0], [0xf, 0], 0x3f),
+    ce_rec((0, 5, 255, true, true), [2, 3, 4, 4, 4, 4, 4, 5, 5], [5, 3], 0x3f),
+    ce_rec((0, 6, 255, true, true), [2, 3, 4, 4, 4, 4, 4, 5, 5], [5, 3], 0x3f),
+];
+
+/// Index of the first [`GV100_CE_AUTOCONFIG`] record matching `key` (`_nv039709rm`).
+pub fn gv100_ce_autoconfig_match(key: &Gv100CeTopology) -> Option<usize> {
+    GV100_CE_AUTOCONFIG
+        .iter()
+        .position(|record| record.matches(key))
+}
+
+/// The record `_nv039739rm` programs, given the key cached for this GPU's PCI address (if
+/// any) and the current topology key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Only [`gv100_ce_autoconfig_select`] constructs it, so `index` is always in range.
+pub struct Gv100CeAutoConfigChoice {
+    index: usize,
+    matched: bool,
+    expose_changed: bool,
+}
+
+impl Gv100CeAutoConfigChoice {
+    /// Index into [`GV100_CE_AUTOCONFIG`].
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// `false` when neither key matched a record; stock then uses record 0 and still
+    /// returns success.
+    pub const fn matched(&self) -> bool {
+        self.matched
+    }
+
+    /// Stock calls KernelCE HAL +0x190 (`_nv039701rm`, clears a per-sibling KernelCE field
+    /// of unresolved meaning; no register effect): both keys matched, the current record was
+    /// chosen, and its expose mask differs from the cached record's.
+    pub const fn expose_changed(&self) -> bool {
+        self.expose_changed
+    }
+
+    pub fn record(&self) -> &'static Gv100CeAutoConfigRecord {
+        &GV100_CE_AUTOCONFIG[self.index]
+    }
+
+    /// The key stock stores in the topology cache afterwards: the selected record's key, so
+    /// record 0's key after a no-match.
+    pub fn cache_key(&self) -> Gv100CeTopology {
+        self.record().key()
+    }
+}
+
+/// The cache combiner `_nv039743rm` (KernelCE HAL +0x180) plus `_nv039739rm`'s fallback.
+/// The cache is sticky: when both keys match and the cached record exposes an LCE the
+/// current one would drop (`cached_expose & !current_expose != 0`), the cached record stays.
+/// Otherwise the current record wins; with only one key matching that one is used; with
+/// neither, record 0.
+pub fn gv100_ce_autoconfig_select(
+    cached: Option<&Gv100CeTopology>,
+    current: &Gv100CeTopology,
+) -> Gv100CeAutoConfigChoice {
+    let cached = cached.and_then(gv100_ce_autoconfig_match);
+    let current = gv100_ce_autoconfig_match(current);
+    let (index, expose_changed) = match (cached, current) {
+        (Some(a), Some(b)) => {
+            let expose_a = GV100_CE_AUTOCONFIG[a].expose_ce_mask;
+            let expose_b = GV100_CE_AUTOCONFIG[b].expose_ce_mask;
+            if expose_a & !expose_b != 0 {
+                (Some(a), false)
+            } else {
+                (Some(b), expose_a != expose_b)
+            }
+        }
+        (Some(a), None) => (Some(a), false),
+        (None, b) => (b, false),
+    };
+    Gv100CeAutoConfigChoice {
+        index: index.unwrap_or(0),
+        matched: index.is_some(),
+        expose_changed,
+    }
 }
 
 /// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
@@ -1531,5 +1777,220 @@ mod tests {
         let nv6 = select_gv100_pce2lce_topology(false, 0, 6, 1);
         assert_eq!(nv6.pce2lce, [2, 3, 4, 4, 4, 4, 4, 5, 5]);
         assert_eq!(nv6.expose_ce_mask, 0x3f);
+    }
+
+    mod ce_autoconfig {
+        use super::super::*;
+        use crate::rmapi::providers::kernel_ce::CeMapping;
+
+        include!("nvlink_gv100_ce_vectors.rs");
+
+        fn key(k: (u32, u32, bool, bool, u32)) -> Gv100CeTopology {
+            Gv100CeTopology {
+                sysmem_links: k.0,
+                max_links_per_peer: k.1,
+                symmetric: k.2,
+                switch_config: k.3,
+                num_peers: k.4,
+            }
+        }
+
+        fn select(current: (u32, u32, bool, bool, u32)) -> Gv100CeAutoConfigChoice {
+            gv100_ce_autoconfig_select(None, &key(current))
+        }
+
+        #[test]
+        fn table_matches_original_records() {
+            assert_eq!(ORACLE_RECORDS.len(), GV100_CE_AUTOCONFIG.len());
+            for (i, (rec, &(sys, max, peers, sym, sw, pce, grce, expose))) in
+                GV100_CE_AUTOCONFIG.iter().zip(ORACLE_RECORDS).enumerate()
+            {
+                let key = (sys, max, peers, sym, sw);
+                let ours = (
+                    rec.sysmem_links,
+                    rec.max_links_per_peer,
+                    rec.num_peers,
+                    rec.symmetric,
+                    rec.switch_config,
+                );
+                assert_eq!(ours, key, "record {i} key");
+                assert_eq!(rec.pce2lce(), pce, "record {i} pce2lce");
+                assert_eq!(rec.grce_raw.map(u32::from), grce, "record {i} grce");
+                assert_eq!(rec.expose_ce_mask, expose, "record {i} expose");
+            }
+        }
+
+        #[test]
+        fn literal_records_that_upstream_got_wrong() {
+            // Record 8 (NV6 pair): GRCE shares LCE 5 and LCE 3.
+            let r8 = &GV100_CE_AUTOCONFIG[8];
+            assert_eq!(r8.pce2lce(), [2, 3, 4, 4, 4, 4, 4, 5, 5]);
+            assert_eq!(r8.grce_words(), [0x4000_0005, 0x4000_0003]);
+            // Record 11 (4 GPUs x 2 links, symmetric) is not record 13.
+            let r11 = &GV100_CE_AUTOCONFIG[11];
+            assert_eq!(r11.pce2lce(), [2, 3, 4, 4, 5, 5, 6, 6, 0]);
+            assert_eq!(r11.grce_words(), [0, 0x4000_0000]);
+            assert_eq!(r11.expose_ce_mask, 0x7f);
+            // Record 13 (8-GPU mesh, as in b3-bar0.txt): PCE 8 stays unassigned.
+            let r13 = &GV100_CE_AUTOCONFIG[13];
+            assert_eq!(r13.pce2lce(), [2, 3, 4, 4, 5, 5, 6, 7, 0xf]);
+            assert_eq!(r13.grce_words(), [0x4000_0004, 0x4000_0005]);
+            assert_eq!(r13.expose_ce_mask, 0xff);
+        }
+
+        #[test]
+        fn expose_mask_equals_register_derived_present_mask() {
+            for (i, rec) in GV100_CE_AUTOCONFIG.iter().enumerate() {
+                let mapping = CeMapping {
+                    pce2lce: rec.pce2lce(),
+                    grce: rec.grce_words(),
+                };
+                assert_eq!(!mapping.stubbed() & 0x1ff, rec.expose_ce_mask, "record {i}");
+            }
+        }
+
+        #[test]
+        fn grce_word_matches_original_conversion() {
+            for &(raw, word) in ORACLE_GRCE_WORD {
+                assert_eq!(gv100_ce_grce_word(raw), word, "raw {raw:#x}");
+            }
+            assert_eq!(gv100_ce_grce_word(0xf), 0);
+            assert_eq!(gv100_ce_grce_word(0), CE_GRCE_SHARED);
+        }
+
+        #[test]
+        fn matcher_matches_original_over_key_grid() {
+            assert_eq!(ORACLE_MATCH.len(), 1280);
+            for &(k, idx, expose) in ORACLE_MATCH {
+                let got = gv100_ce_autoconfig_match(&key(k));
+                let want = usize::try_from(idx).ok();
+                assert_eq!(got, want, "key {k:?}");
+                if let Some(i) = got {
+                    assert_eq!(GV100_CE_AUTOCONFIG[i].expose_ce_mask, expose);
+                }
+            }
+        }
+
+        #[test]
+        fn every_record_selects_itself() {
+            for (i, rec) in GV100_CE_AUTOCONFIG.iter().enumerate() {
+                assert_eq!(gv100_ce_autoconfig_match(&rec.key()), Some(i));
+                if rec.switch_config {
+                    for peers in [0, 1, 7, 255] {
+                        let k = Gv100CeTopology {
+                            num_peers: peers,
+                            ..rec.key()
+                        };
+                        assert_eq!(gv100_ce_autoconfig_match(&k), Some(i), "{k:?}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn no_match_falls_back_to_record_0() {
+            for k in [
+                (0, 5, true, false, 1),
+                (0, 1, true, false, 1),
+                (0, 9, true, false, 1),
+                (0, 0, true, true, 0),
+                (4, 2, true, false, 1),
+            ] {
+                let c = select(k);
+                assert_eq!((c.index(), c.matched()), (0, false), "{k:?}");
+                assert_eq!(c.cache_key(), Gv100CeTopology::EMPTY);
+            }
+            assert_eq!(select((0, 5, true, true, 3)).index(), 18);
+            assert_eq!(select((0, 1, true, true, 9)).index(), 14);
+            // The lone GPU is an exact match for record 0, not the fallback.
+            let lone = gv100_ce_autoconfig_select(None, &Gv100CeTopology::EMPTY);
+            assert_eq!((lone.index(), lone.matched()), (0, true));
+        }
+
+        #[test]
+        fn symmetric_and_switch_flags_are_part_of_the_key() {
+            assert_eq!(select((0, 2, true, false, 3)).index(), 11);
+            assert_eq!(select((0, 2, false, false, 3)).index(), 12);
+            assert_eq!(select((0, 2, false, false, 4)).index(), 13);
+            assert!(!select((0, 2, true, false, 4)).matched());
+            assert_eq!(select((0, 4, false, false, 2)).index(), 10);
+            assert!(!select((0, 4, true, false, 2)).matched());
+            assert_eq!(select((0, 2, true, true, 3)).index(), 15);
+            assert_eq!(select((0, 2, true, false, 1)).index(), 5);
+        }
+
+        #[test]
+        fn cache_is_sticky_superset() {
+            let k = |i: usize| GV100_CE_AUTOCONFIG[i].key();
+            let pick = |cached: Option<usize>, current: Gv100CeTopology| {
+                gv100_ce_autoconfig_select(cached.map(k).as_ref(), &current)
+            };
+            assert_eq!(pick(Some(13), k(0)).index(), 13);
+            let up = pick(Some(0), k(13));
+            assert_eq!((up.index(), up.expose_changed()), (13, true));
+            assert_eq!(pick(Some(8), k(13)).index(), 13);
+            assert_eq!(pick(Some(13), k(8)).index(), 13);
+            assert_eq!(pick(Some(11), k(8)).index(), 11);
+            let none = key((0, 5, true, false, 1));
+            assert_eq!(pick(Some(5), none).index(), 5);
+            assert!(pick(Some(5), none).matched());
+            let same = pick(Some(8), k(8));
+            assert_eq!((same.index(), same.expose_changed()), (8, false));
+            assert_eq!(
+                pick(None, none),
+                Gv100CeAutoConfigChoice {
+                    index: 0,
+                    matched: false,
+                    expose_changed: false,
+                }
+            );
+            // A cached key that matches nothing behaves like no cache.
+            assert_eq!(gv100_ce_autoconfig_select(Some(&none), &k(5)).index(), 5);
+        }
+
+        #[test]
+        fn key_from_peer_links() {
+            let t = Gv100CeTopology::from_peer_links;
+            assert_eq!(t(0, &[], false), Gv100CeTopology::EMPTY);
+            assert_eq!(t(0, &[0], false), Gv100CeTopology::EMPTY);
+            assert_eq!(t(0, &[2], false), key((0, 2, true, false, 1)));
+            assert_eq!(t(0, &[6], false), key((0, 6, true, false, 1)));
+            assert_eq!(t(0, &[2, 2, 2], false), key((0, 2, true, false, 3)));
+            // DGX-1V GPU 0: peers with 1, 1, 2, 2 links, four GPUs without a link.
+            let mesh = t(0, &[1, 1, 2, 2, 0, 0, 0], false);
+            assert_eq!(mesh, key((0, 2, false, false, 4)));
+            assert_eq!(gv100_ce_autoconfig_match(&mesh), Some(13));
+            // Ascending vs descending link counts both clear `symmetric`.
+            assert!(!t(0, &[2, 1], false).symmetric);
+            assert!(!t(0, &[1, 2], false).symmetric);
+            assert_eq!(t(3, &[], true), key((3, 0, true, true, 0)));
+        }
+
+        #[test]
+        fn autoconfig_matches_original_end_to_end() {
+            for &((sysmem, links, switch, cached), want) in ORACLE_AUTOCONFIG {
+                let (status, pce, grce, expose, stored, hal190) = want;
+                assert_eq!(status, 0);
+                let current = Gv100CeTopology::from_peer_links(sysmem, links, switch);
+                let cached = cached.map(key);
+                let choice = gv100_ce_autoconfig_select(cached.as_ref(), &current);
+                let rec = choice.record();
+                let case = (sysmem, links, switch, cached);
+                assert_eq!(rec.pce2lce(), pce, "{case:?}");
+                assert_eq!(rec.grce_words(), grce, "{case:?}");
+                assert_eq!(rec.expose_ce_mask, expose, "{case:?}");
+                assert_eq!(choice.cache_key(), key(stored), "{case:?}");
+                assert_eq!(u32::from(choice.expose_changed()), hal190, "{case:?}");
+            }
+            // Every record is reached end to end with an empty cache.
+            let mut seen = [false; 20];
+            for &((sysmem, links, switch, cached), _) in ORACLE_AUTOCONFIG {
+                if cached.is_none() {
+                    let k = Gv100CeTopology::from_peer_links(sysmem, links, switch);
+                    seen[gv100_ce_autoconfig_select(None, &k).index()] = true;
+                }
+            }
+            assert_eq!(seen, [true; 20]);
+        }
     }
 }
