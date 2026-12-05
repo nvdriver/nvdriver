@@ -642,7 +642,10 @@ static u64 nv_rs_rmapi_total_max_pages(void)
 /* Rust-owned allocation/refcount/budget registry (src/nvidia/kernel/rmapi_memory.rs). */
 bool nv_rs_alloc_reg_can_admit(u64 count, bool user_pinned, u64 pool_pages,
                                u64 total_max, u64 mem_max);
-bool nv_rs_alloc_reg_insert(void *alloc_ptr, u64 count, bool user_pinned, u64 *out_token);
+bool nv_rs_alloc_reg_insert(void *alloc_ptr, u64 count, u64 charge, bool user_pinned, u64 *out_token);
+/* A charge owned by a shared-file extent, not by a record: admitted and released as a unit. */
+bool nv_rs_alloc_reg_charge_shared(u64 pages, u64 total_max, u64 mem_max);
+void nv_rs_alloc_reg_uncharge_shared(u64 pages);
 void *nv_rs_alloc_reg_find(u64 token);
 void *nv_rs_alloc_reg_retain(u64 token);
 bool nv_rs_alloc_reg_retain_ptr(void *alloc_ptr);
@@ -698,6 +701,9 @@ struct nv_rs_rmapi_alloc {
      * (nv_rs_rmapi_pin_scan). */
     struct nv_rs_rmapi_alloc **sources;
     u64 source_count;
+    /* Slot of the charged shared-file extent this record rides on (nv_rs_rmapi_shared_extents), or -1 when the
+     * range is not shared-file backed and the record carries its own charge. */
+    int extent;
     void *kernel;
     struct page *pages[];
 };
@@ -2039,6 +2045,9 @@ static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 coun
 
 /* Releases DMA maps, kernel mapping, OS page references, and the record itself
  * after Rust's AllocLedger has dropped its final reference. */
+/* Drops one use of a shared-file extent's charge (nv_rs_rmapi_pin_charge). */
+static void nv_rs_rmapi_shared_release(int extent);
+
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
@@ -2049,6 +2058,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
         /* Only now may the allocations the range was pinned through restore write-back, pool or free their pages.
          * They are never pinned records themselves, so this does not recurse further. */
         nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
+        nv_rs_rmapi_shared_release(alloc->extent);
     } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
         /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
          * uncached are leaked: never pooled, never handed back to the page allocator. */
@@ -2173,6 +2183,205 @@ static u64 nv_rs_rmapi_pin_retain(void *const *set, struct nv_rs_rmapi_alloc **s
     return taken;
 }
 
+/* Charged shared-file extents: one charge per (inode, page range), held until the last registration covering it
+ * is released.
+ *
+ * Several processes pinning one shared file map the same physical pages: vLLM's Host KV opens its /dev/shm pool in
+ * every TP worker and registers the whole mapping in each of them. The first registration of an extent is charged
+ * against the host-pin budget through the ordinary admission check; later registrations of the same extent ride on
+ * that charge and are charged nothing, because they pin pages that are already pinned and paid for. The charge stays
+ * live until the last record covering the extent is destroyed, so a record that was charged nothing never returns
+ * budget to the ledger it did not consume.
+ *
+ * Only an exact (inode, pgoff_start, pgoff_end) match rides on an existing charge. Overlapping but different ranges
+ * of one file are charged separately: over-charging is safe, under-charging is not.
+ *
+ * A range that needs a new extent while the table is full is refused with NV_ERR_INSUFFICIENT_RESOURCES rather than
+ * charged in full and left without a slot: charged in full, the same range would be charged a second time later,
+ * when a slot has freed and a registration of it takes that slot, while its first charge is still live. The table is
+ * bounded so that no client can make the driver hold unbounded state; NV_RS_RMAPI_SHARED_MAX live extents is far
+ * beyond the few dozen shared mappings a client such as vLLM registers. */
+#define NV_RS_RMAPI_SHARED_INITIAL 64
+#define NV_RS_RMAPI_SHARED_MAX 4096
+static struct nv_rs_rmapi_shared_extent {
+    struct inode *inode;
+    u64 start; /* first file page of the range, inclusive */
+    u64 end;   /* last file page of the range, exclusive */
+    u64 pages; /* pages charged when the extent was created */
+    u64 users; /* live records covering this extent */
+} *nv_rs_rmapi_shared_extents;
+static int nv_rs_rmapi_shared_cap;
+
+/* Doubles the table, up to the cap, when it has no free slot. A client can hold dozens of small shared mappings
+ * besides the one large pool that matters (vLLM opens many before it registers its KV pool), so a fixed table runs
+ * out exactly when the pool needs its charge. Called with nv_rs_rmapi_alloc_lock held; `false` at the cap or when the
+ * allocation fails, and the caller then charges the range like any other. */
+static bool nv_rs_rmapi_shared_grow(void)
+{
+    struct nv_rs_rmapi_shared_extent *grown;
+    int cap;
+
+    if (nv_rs_rmapi_shared_cap >= NV_RS_RMAPI_SHARED_MAX)
+        return false;
+    cap = nv_rs_rmapi_shared_cap ? nv_rs_rmapi_shared_cap * 2 : NV_RS_RMAPI_SHARED_INITIAL;
+    if (cap > NV_RS_RMAPI_SHARED_MAX)
+        cap = NV_RS_RMAPI_SHARED_MAX;
+    grown = kvzalloc(array_size((size_t)cap, sizeof(*grown)), GFP_KERNEL);
+    if (!grown)
+        return false;
+    if (nv_rs_rmapi_shared_extents) {
+        memcpy(grown, nv_rs_rmapi_shared_extents,
+               array_size((size_t)nv_rs_rmapi_shared_cap, sizeof(*grown)));
+        kvfree(nv_rs_rmapi_shared_extents);
+    }
+    nv_rs_rmapi_shared_extents = grown;
+    nv_rs_rmapi_shared_cap = cap;
+    return true;
+}
+
+/* Frees the table with the rest of the driver's storage. */
+static void nv_rs_rmapi_shared_release_storage(void)
+{
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    kvfree(nv_rs_rmapi_shared_extents);
+    nv_rs_rmapi_shared_extents = NULL;
+    nv_rs_rmapi_shared_cap = 0;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
+/* Describes [start, end) as one shared file range. Called with mmap_read_lock held, which also keeps the VMAs and
+ * their files alive, so the answer cannot go stale before the pin that follows it. `false` when any page is outside a
+ * MAP_SHARED mapping of a regular file, when an area is one this node mapped, or when the areas do not all belong to
+ * one inode. */
+static bool nv_rs_rmapi_shared_range(struct mm_struct *mm, unsigned long start, unsigned long end,
+                                     struct inode **inode, u64 *pgoff_start, u64 *pgoff_end)
+{
+    struct vm_area_struct *vma;
+    struct inode *first = NULL;
+    unsigned long cursor = start;
+    u64 pages = 0;
+
+    for (vma = find_vma(mm, start); vma && cursor < end; vma = find_vma(mm, vma->vm_end)) {
+        /* VM_MAYSHARE rather than VM_SHARED: the kernel clears VM_SHARED on a MAP_SHARED mapping of a read-only file
+         * (VmFlags "ms" without "sh", measured on 7.0.0-44), though such a mapping shares the file's pages as a
+         * writable one does. A MAP_PRIVATE mapping has neither flag. */
+        if (vma->vm_start > cursor || !(vma->vm_flags & VM_MAYSHARE) || !vma->vm_file)
+            return false;
+        /* An area of this node's system memory (nv_rs_rmapi_mmap, recognised as nv_rs_rmapi_area_alloc does), and any
+         * other mapping of a device node, is not a file extent: its pages depend on the open, not on the inode. Two
+         * opens of the control node can map different allocations at the same page offset (tests/vm/rmapi_user_test.c
+         * maps two of them at 0 and at 4096), so an (inode, pgoff range) key would let the second registration ride on
+         * the charge of the first while pinning unrelated pages. Such ranges are charged in full. */
+        if (vma->vm_ops == &nv_rs_rmapi_vm_operations ||
+            !S_ISREG(file_inode(vma->vm_file)->i_mode))
+            return false;
+        if (!first) {
+            first = file_inode(vma->vm_file);
+            *pgoff_start = vma->vm_pgoff + (u64)((cursor - vma->vm_start) >> PAGE_SHIFT);
+        } else if (file_inode(vma->vm_file) != first) {
+            return false;
+        }
+        pages += (u64)((min(vma->vm_end, end) - cursor) >> PAGE_SHIFT);
+        cursor = min(vma->vm_end, end);
+    }
+    if (!first || cursor < end)
+        return false;
+    *inode = first;
+    *pgoff_end = *pgoff_start + pages;
+    return true;
+}
+
+/* Charges a pin of `count` pages covering [start, end). Called with mmap_read_lock held, before the pages are pinned.
+ * Sets `*charge` to what the record itself must carry (the full count for a private range, 0 for a shared extent
+ * whose pages are already charged) and `*extent` to the extent slot or -1. Returns a status: NO_MEMORY when the
+ * admission check refuses the charge or the table cannot grow, INSUFFICIENT_RESOURCES when the range needs a new
+ * extent and the table is full. */
+static u32 nv_rs_rmapi_pin_charge(struct mm_struct *mm, unsigned long start, unsigned long end, u64 count,
+                                  u64 *charge, int *extent)
+{
+    struct inode *inode = NULL;
+    u64 pgoff_start = 0, pgoff_end = 0;
+    int slot, i;
+    bool ok, shared;
+
+    *extent = -1;
+    *charge = count;
+    shared = nv_rs_rmapi_shared_range(mm, start, end, &inode, &pgoff_start, &pgoff_end);
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (shared) {
+        for (;;) {
+            slot = -1;
+            for (i = 0; i < nv_rs_rmapi_shared_cap; i++) {
+                if (!nv_rs_rmapi_shared_extents[i].users) {
+                    if (slot < 0)
+                        slot = i;
+                    continue;
+                }
+                if (nv_rs_rmapi_shared_extents[i].inode == inode &&
+                    nv_rs_rmapi_shared_extents[i].start == pgoff_start &&
+                    nv_rs_rmapi_shared_extents[i].end == pgoff_end) {
+                    nv_rs_rmapi_shared_extents[i].users++;
+                    *charge = 0;
+                    *extent = i;
+                    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                    return 0;
+                }
+            }
+            if (slot >= 0)
+                break;
+            /* At the cap: refuse (nv_rs_rmapi_shared_extents' comment). */
+            if (nv_rs_rmapi_shared_cap >= NV_RS_RMAPI_SHARED_MAX) {
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                return NV_RS_STATUS_INSUFFICIENT_RESOURCES;
+            }
+            if (!nv_rs_rmapi_shared_grow()) {
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                return NV_RS_STATUS_NO_MEMORY;
+            }
+        }
+        ok = nv_rs_alloc_reg_charge_shared(count, nv_rs_rmapi_total_max_pages(),
+                                           nv_rs_rmapi_memory_max_pages());
+        if (!ok) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+        nv_rs_rmapi_shared_extents[slot].inode = inode;
+        nv_rs_rmapi_shared_extents[slot].start = pgoff_start;
+        nv_rs_rmapi_shared_extents[slot].end = pgoff_end;
+        nv_rs_rmapi_shared_extents[slot].pages = count;
+        nv_rs_rmapi_shared_extents[slot].users = 1;
+        *charge = 0;
+        *extent = slot;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return 0;
+    }
+    ok = nv_rs_alloc_reg_can_admit(count, true, nv_rs_sysmem_pool_len(),
+                                   nv_rs_rmapi_total_max_pages(),
+                                   nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return ok ? 0 : NV_RS_STATUS_NO_MEMORY;
+}
+
+/* Drops one use of a shared extent and releases its charge with the last one. */
+static void nv_rs_rmapi_shared_release(int extent)
+{
+    u64 pages;
+
+    if (extent < 0 || extent >= nv_rs_rmapi_shared_cap)
+        return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (nv_rs_rmapi_shared_extents[extent].users && !--nv_rs_rmapi_shared_extents[extent].users) {
+        pages = nv_rs_rmapi_shared_extents[extent].pages;
+        nv_rs_rmapi_shared_extents[extent].inode = NULL;
+        nv_rs_rmapi_shared_extents[extent].start = 0;
+        nv_rs_rmapi_shared_extents[extent].end = 0;
+        nv_rs_rmapi_shared_extents[extent].pages = 0;
+        nv_rs_alloc_reg_uncharge_shared(pages);
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
  * addresses directly.
@@ -2194,7 +2403,9 @@ static u64 nv_rs_rmapi_pin_retain(void *const *set, struct nv_rs_rmapi_alloc **s
  *   write-back, pools or frees its pages first. It holds each of them once, however many areas of the range map it
  *   and through however many mappings of pinned records, and takes one use of each; a range that lies in user
  *   mappings of more than NV_RS_PINNED_SOURCES_MAX allocations, or would hold more, is refused with
- *   NV_ERR_INSUFFICIENT_RESOURCES (0x1a; the original has no such list, so no such refusal). */
+ *   NV_ERR_INSUFFICIENT_RESOURCES (0x1a; the original has no such list, so no such refusal). A range of a MAP_SHARED
+ *   file that needs a new charge extent while the extent table is full is refused with the same status (see
+ *   nv_rs_rmapi_shared_extents). */
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -2203,7 +2414,8 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     struct mm_struct *mm = current->mm;
     unsigned long start = (unsigned long)address, end;
     u64 pinned = 0, uncached = 0, write_combined = 0, source_count = 0, taken = 0;
-    u64 pool;
+    u64 charge = 0;
+    int extent = -1;
     u64 tok = 0;
     u32 cache = NV_RS_PINNED_RANGE_REFUSED, status = NV_RS_STATUS_INVALID_ADDRESS;
     bool ok;
@@ -2215,20 +2427,25 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 
     if (!count || !token || !mm || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pool = nv_rs_sysmem_pool_len();
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    ok = nv_rs_alloc_reg_can_admit(count, true, pool,
-                                   nv_rs_rmapi_total_max_pages(),
-                                   nv_rs_rmapi_memory_max_pages());
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!ok)
-        return NV_RS_STATUS_NO_MEMORY;
-    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
-    if (!alloc)
-        return NV_RS_STATUS_NO_MEMORY;
+    end = start + (unsigned long)(count << PAGE_SHIFT);
 
-    /* The mmap lock also keeps the areas the pages were pinned through for the scan below. */
+    /* One mmap read lock covers the classification, the charge and the pin, so another thread cannot replace the
+     * mapping between them (a private remap must not inherit a sharedFile exemption). The charge comes first: the
+     * page array is 8 bytes per page (205 MiB for a 98 GiB range), and a range the host-pin budget refuses must not
+     * allocate and zero it first. */
     mmap_read_lock(mm);
+    status = nv_rs_rmapi_pin_charge(mm, start, end, count, &charge, &extent);
+    if (status) {
+        mmap_read_unlock(mm);
+        return status;
+    }
+    alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
+    if (!alloc) {
+        mmap_read_unlock(mm);
+        nv_rs_rmapi_shared_release(extent);
+        return NV_RS_STATUS_NO_MEMORY;
+    }
+    alloc->extent = -1;
     while (pinned < count) {
         u64 remain = count - pinned;
         unsigned long chunk = remain > 1024 ? 1024 : (unsigned long)remain;
@@ -2240,7 +2457,6 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     }
     if (pinned == count) {
         /* every page is mapped, so [start, end) is a valid user range */
-        end = start + (unsigned long)(count << PAGE_SHIFT);
         status = nv_rs_rmapi_pin_scan(mm, start, end, &uncached, &write_combined, &set, &source_count);
         cache = nv_rs_pinned_range_cache(count << PAGE_SHIFT, uncached, write_combined);
         if (cache == NV_RS_PINNED_RANGE_REFUSED)
@@ -2259,6 +2475,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
         if (pinned > 0)
             unpin_user_pages(alloc->pages, pinned);
         nv_rs_rmapi_put_sources(sources, taken);
+        nv_rs_rmapi_shared_release(extent);
         kvfree(alloc);
         return status;
     }
@@ -2271,12 +2488,14 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     alloc->writable = writable;
     alloc->sources = sources;
     alloc->source_count = source_count;
+    alloc->extent = extent;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    ok = nv_rs_alloc_reg_insert(alloc, count, true, &tok);
+    ok = nv_rs_alloc_reg_insert(alloc, count, charge, true, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
         unpin_user_pages(alloc->pages, count);
         nv_rs_rmapi_put_sources(sources, source_count);
+        nv_rs_rmapi_shared_release(extent);
         kvfree(alloc);
         return NV_RS_STATUS_NO_MEMORY;
     }
@@ -2373,7 +2592,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         alloc->kernel_uc = uc == 0;
     }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    ok = nv_rs_alloc_reg_insert(alloc, count, false, &tok);
+    ok = nv_rs_alloc_reg_insert(alloc, count, count, false, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
         /* as on free: pages that may still be uncached are leaked */
@@ -5487,6 +5706,7 @@ void nv_rs_rmapi_node_exit(void)
         while ((rem = nv_rs_alloc_reg_pop_any()) != NULL)
             nv_rs_rmapi_alloc_destroy(rem);
         nv_rs_alloc_reg_release_storage();
+        nv_rs_rmapi_shared_release_storage();
     }
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
