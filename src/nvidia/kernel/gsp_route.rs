@@ -13,7 +13,9 @@
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
+use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::nvml_ctrl;
 use nv_rs_core::rmapi::pid_info as pi;
 
 unsafe extern "C" {
@@ -27,6 +29,7 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
+    fn nv_rs_os_pid_in_namespace(tgid: u32, start: u64) -> u32;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_dma_batch(
@@ -696,6 +699,50 @@ fn validate(
     Ok(())
 }
 
+fn visible_pid(process: Option<(u32, u64)>) -> u32 {
+    process.map_or(0, |(tgid, start)| unsafe {
+        nv_rs_os_pid_in_namespace(tgid, start)
+    })
+}
+
+/// The R580 GPU process queries run in kernel RM on Ada. GSP mirrors have
+/// synthetic PIDs and cannot see the host's client VRAM allocator.
+#[inline(never)]
+fn ada_process_control(node: &mut Node, gpu: u32, cmd: u32, params: &mut [u8]) -> Option<u32> {
+    match cmd {
+        nvml_ctrl::CMD_GPU_GET_PIDS if rd(params, 0) != 1 => {
+            let class = rd(params, 4);
+            let reportable = class == 0x2080 || is_gsp_gr_class(class) || is_gsp_copy_class(class);
+            if rd(params, 0) == 0 && !reportable {
+                return None;
+            }
+            let pids = table()
+                .iter()
+                .filter(|mirror| mirror.used && mirror.gpu == gpu && mirror.class == class)
+                .map(|mirror| visible_pid(node.server.client_process(mirror.client)));
+            Some(nvml_ctrl::gpu_get_class_pids(params, pids).0)
+        }
+        nvml_ctrl::CMD_GPU_GET_PID_INFO => {
+            let mut usage = match nvml_ctrl::PidInfoUsage::new(params) {
+                Ok(usage) => usage,
+                Err(status) => return Some(status.0),
+            };
+            let server = &node.server;
+            let result = node.classes.memory.visit_video_usage(
+                gpu,
+                &mut usage,
+                |usage, client| {
+                    let pid = visible_pid(server.client_process(client));
+                    usage.contains(pid).then_some(pid)
+                },
+                nvml_ctrl::PidInfoUsage::account,
+            );
+            Some(result.map_or_else(|status| status.0, |()| 0))
+        }
+        _ => None,
+    }
+}
+
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
@@ -857,6 +904,13 @@ pub(crate) fn pre(
         );
         return Some(0);
     }
+    let is_ada = g.boot_id().arch_family() == Some(ArchFamily::Ada);
+    if m.class == 0x2080 && is_ada
+        && let Some(st) = ada_process_control(node, m.gpu, cmd, params)
+    {
+        wr(top, 28, st);
+        return Some(0);
+    }
     match cmd {
         // NV2080_CTRL_CMD_GPU_GET_PIDS, NV2080_CTRL_CMD_GPU_GET_PID_INFO (NVML's process list): the kernel side's own.
         // GSP-RM knows no processes and answers NOT_SUPPORTED.
@@ -887,14 +941,14 @@ pub(crate) fn pre(
         }
         // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN
         0xc36f_0108 if is_gsp_channel_class(m.class) && params.len() >= 4 => {
-            if let Some(token) = objs::work_submit_token(g, client, object) {
+            if let Some((token, st)) = objs::work_submit_token(g, client, object) {
                 wr(params, 0, token);
-                wr(top, 28, 0);
+                wr(top, 28, st);
                 trace(
-                    b"kernel-side: work submit token (channel, token)\0",
+                    b"kernel-side: work submit token (channel, token, status)\0",
                     object,
                     token,
-                    0,
+                    st,
                     0,
                 );
                 return Some(0);
@@ -1652,6 +1706,15 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r.map(|(st, _)| st)),
     );
+    // Stock GSP clients return remote errors before processing local interrupts.
+    if cmd == nv_rs_core::rmapi::gpu::CMD_MC_SERVICE_INTERRUPTS {
+        let st = match r {
+            Err(crate::ga10x_gsp::ETIMEDOUT) => 0x65, // NV_ERR_TIMEOUT
+            _ => status(r.map(|(st, _)| st)),
+        };
+        wr(top, 28, st);
+        return Some(0);
+    }
     // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
     // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
     let copied_back = match r {
@@ -2167,7 +2230,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Nothing => false,
         };
         if holds {
-            let pid = node.server.client_pid(m.client).unwrap_or(0);
+            let pid = visible_pid(node.server.client_process(m.client));
             count = pi::pids_add(params, count, pid);
             if count == pi::GET_PIDS_MAX {
                 break;
@@ -5713,12 +5776,14 @@ pub(crate) fn ga10x_stop_channel(
     client: u32,
     handle: u32,
     immediate: bool,
-) -> Option<nv_rs_core::uvm::channel_stop::ChannelStop> {
+) -> Option<Result<nv_rs_core::uvm::channel_stop::ChannelStop, nv_rs_abi::NvStatus>> {
     let m = find(client, handle)?;
     if !is_gsp_channel_class(m.class) {
         return None;
     }
-    let g = ga10x::get(m.gpu)?;
+    let Some(g) = ga10x::get(m.gpu) else {
+        return Some(Err(nv_rs_abi::NvStatus(ST_INVALID_STATE)));
+    };
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
     Some(objs::stop_channel(g, client, sub, handle, immediate))
 }

@@ -42,6 +42,110 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
     }
 }
 
+pub const CMD_GPU_GET_PIDS: u32 = 0x2080_018d;
+pub const CMD_GPU_GET_PID_INFO: u32 = 0x2080_018e;
+const MAX_GPU_PIDS: usize = 950;
+const MAX_GPU_PID_INFO: usize = 200;
+const PID_INFO_ENTRY_BYTES: usize = 72;
+
+/// The class query on a non-partitioned GPU. Entries invisible in the caller's
+/// PID namespace are supplied as zero and skipped. Stock caps the table at 950.
+#[inline(never)]
+pub fn gpu_get_class_pids(params: &mut [u8], pids: impl Iterator<Item = u32>) -> NvStatus {
+    if params.len() < 12 + 4 * MAX_GPU_PIDS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if get(params, 0) != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    let mut count = 0;
+    for pid in pids {
+        if pid == 0 || (0..count).any(|i| get(params, 12 + 4 * i) == pid) {
+            continue;
+        }
+        put(params, 12 + 4 * count, pid);
+        count += 1;
+        if count == MAX_GPU_PIDS {
+            break;
+        }
+    }
+    put(params, 8, count as u32);
+    status::OK
+}
+
+/// Queries on a non-partitioned GPU. The callback returns private, shared
+/// owner, and shared duplicate bytes in the ABI's order.
+#[inline(never)]
+pub fn gpu_get_pid_info(params: &mut [u8], mut memory: impl FnMut(u32) -> [u64; 3]) -> NvStatus {
+    if params.len() < 8 + MAX_GPU_PID_INFO * PID_INFO_ENTRY_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 0) as usize;
+    if !(1..=MAX_GPU_PID_INFO).contains(&count) {
+        return status::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let base = 8 + i * PID_INFO_ENTRY_BYTES;
+        let pid = get(params, base);
+        let index = get(params, base + 4);
+        put(params, base + 64, u32::MAX);
+        put(params, base + 68, u32::MAX);
+        let mut result = status::INVALID_ARGUMENT;
+        if index == 0 {
+            zero_slice(&mut params[base + 16..base + 64]);
+            if pid != 0 {
+                for (field, bytes) in memory(pid).into_iter().enumerate() {
+                    put(params, base + 16 + field * 8, bytes as u32);
+                    put(params, base + 20 + field * 8, (bytes >> 32) as u32);
+                }
+                result = status::OK;
+            }
+        }
+        put(params, base + 8, result.0);
+    }
+    status::OK
+}
+
+/// Accumulates memory totals into validated GET_PID_INFO entries without
+/// allocating a separate array of up to 200 process records.
+pub struct PidInfoUsage<'a> {
+    params: &'a mut [u8],
+    count: usize,
+}
+
+impl<'a> PidInfoUsage<'a> {
+    pub fn new(params: &'a mut [u8]) -> Result<Self, NvStatus> {
+        let status = gpu_get_pid_info(params, |_| [0; 3]);
+        if status != status::OK {
+            return Err(status);
+        }
+        let count = get(params, 0) as usize;
+        Ok(Self { params, count })
+    }
+
+    pub fn contains(&self, pid: u32) -> bool {
+        pid != 0 && (0..self.count).any(|i| self.matches(i, pid))
+    }
+
+    fn matches(&self, index: usize, pid: u32) -> bool {
+        let base = 8 + index * PID_INFO_ENTRY_BYTES;
+        get(self.params, base) == pid && get(self.params, base + 8) == status::OK.0
+    }
+
+    pub fn account(&mut self, pid: u32, bucket: usize, bytes: u64) {
+        for index in 0..self.count {
+            if self.matches(index, pid) {
+                let offset = 8 + index * PID_INFO_ENTRY_BYTES + 16 + bucket * 8;
+                let total = u64::from(get(self.params, offset))
+                    | (u64::from(get(self.params, offset + 4)) << 32);
+                let total = total.saturating_add(bytes);
+                put(self.params, offset, total as u32);
+                put(self.params, offset + 4, (total >> 32) as u32);
+            }
+        }
+    }
+}
+
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 const PROM_BASE: u64 = 0x30_0000;
 const PROM_BYTES: u32 = 0x10_0000;
@@ -1672,6 +1776,84 @@ pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_class_pid_query_deduplicates_visible_pids_and_caps_the_reply() {
+        let mut params = [0xa5; 12 + 4 * MAX_GPU_PIDS];
+        put(&mut params, 0, 0);
+        put(&mut params, 4, 0xc9c0);
+        assert_eq!(
+            gpu_get_class_pids(&mut params, [0, 72, 72, 19].into_iter()),
+            status::OK
+        );
+        assert_eq!(get(&params, 4), 0xc9c0);
+        assert_eq!(get(&params, 8), 2);
+        assert_eq!(get(&params, 12), 72);
+        assert_eq!(get(&params, 16), 19);
+        assert_eq!(get(&params, 20), 0xa5a5_a5a5);
+        assert_eq!(gpu_get_class_pids(&mut params, 1..1000), status::OK);
+        assert_eq!(get(&params, 8), MAX_GPU_PIDS as u32);
+        assert_eq!(get(&params, params.len() - 4), MAX_GPU_PIDS as u32);
+    }
+
+    #[test]
+    fn gpu_pid_info_writes_memory_and_per_entry_status() {
+        let mut params = [0xa5; 8 + MAX_GPU_PID_INFO * PID_INFO_ENTRY_BYTES];
+        put(&mut params, 0, 3);
+        for (index, (pid, kind)) in [(72, 0), (0, 0), (72, 4)].into_iter().enumerate() {
+            let base = 8 + index * PID_INFO_ENTRY_BYTES;
+            put(&mut params, base, pid);
+            put(&mut params, base + 4, kind);
+        }
+        assert_eq!(
+            gpu_get_pid_info(&mut params, |pid| {
+                assert_eq!(pid, 72);
+                [0x1_0200_0000, 8192, 4096]
+            }),
+            status::OK
+        );
+        assert_eq!(get(&params, 16), status::OK.0);
+        assert_eq!(get(&params, 24), 0x0200_0000);
+        assert_eq!(get(&params, 28), 1);
+        assert_eq!(get(&params, 32), 8192);
+        assert_eq!(get(&params, 40), 4096);
+        assert_eq!(get(&params, 48), 0);
+        assert_eq!(get(&params, 72), u32::MAX);
+        assert_eq!(get(&params, 88), status::INVALID_ARGUMENT.0);
+        assert_eq!(get(&params, 96), 0);
+        assert_eq!(get(&params, 160), status::INVALID_ARGUMENT.0);
+        assert_eq!(get(&params, 168), 0xa5a5_a5a5);
+        put(&mut params, 0, 201);
+        assert_eq!(
+            gpu_get_pid_info(&mut params, |_| unreachable!()),
+            status::INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn batched_pid_totals_match_per_entry_queries_with_duplicates() {
+        let mut params = [0xa5; 8 + MAX_GPU_PID_INFO * PID_INFO_ENTRY_BYTES];
+        put(&mut params, 0, 4);
+        for (index, (pid, kind)) in [(72, 0), (0, 0), (72, 4), (72, 0)].into_iter().enumerate() {
+            let base = 8 + index * PID_INFO_ENTRY_BYTES;
+            put(&mut params, base, pid);
+            put(&mut params, base + 4, kind);
+        }
+        let mut expected = params;
+        assert_eq!(
+            gpu_get_pid_info(&mut expected, |_| [0x1_0000_0003, 8192, 0]),
+            status::OK
+        );
+
+        let mut usage = PidInfoUsage::new(&mut params).expect("valid PID info");
+        assert!(usage.contains(72));
+        assert!(!usage.contains(0));
+        assert!(!usage.contains(73));
+        usage.account(72, 0, u32::MAX.into());
+        usage.account(72, 0, 4);
+        usage.account(72, 1, 8192);
+        assert_eq!(params, expected);
+    }
 
     #[test]
     fn read_prom_bios_version_parses_bit_biosdata() {

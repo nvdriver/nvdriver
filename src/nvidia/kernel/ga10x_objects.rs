@@ -12,7 +12,9 @@ use core::ffi::c_void;
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::channel::ENGINE_GR0;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
 unsafe extern "C" {
@@ -189,13 +191,13 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
+    fn tsg(&self, client: u32, handle: u32) -> Option<usize> {
         self.tsg
             .iter()
             .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
     }
 
-    fn chan_tsg(&mut self, c: usize) -> Option<usize> {
+    fn chan_tsg(&self, c: usize) -> Option<usize> {
         let ch = self.chan[c];
         if ch.internal_tsg_slot != 0 {
             let ts = (ch.internal_tsg_slot - 1) as usize;
@@ -209,6 +211,16 @@ impl Objects {
         } else {
             None
         }
+    }
+
+    fn channel_engine(&self, index: usize) -> Option<u32> {
+        let channel = &self.chan[index];
+        let engine = if channel.tsg == 0 && channel.internal_tsg_slot == 0 {
+            channel.engine
+        } else {
+            self.tsg[self.chan_tsg(index)?].engine
+        };
+        Some(if engine == 0 { ENGINE_GR0 } else { engine })
     }
 
     fn chan(&mut self, client: u32, handle: u32) -> Option<usize> {
@@ -295,7 +307,8 @@ impl SysPool {
         }
         let n = (fw::align_up(bytes, 0x1000) >> 12) as usize;
         for c in 0..POOL_CHUNKS {
-            if !self.chunks[c].live {
+            if !self.chunks[c].mapped {
+                self.chunks[c].try_free(&mut self.dma)?;
                 self.chunks[c].alloc_into(&mut self.dma, POOL_CHUNK)?;
             }
             let mut i = 0usize;
@@ -338,17 +351,17 @@ impl SysPool {
         );
     }
     #[inline(never)]
-    pub fn close(&mut self) {
+    pub fn close(&mut self) -> Result<(), i32> {
         if !self.open {
-            return;
+            return Ok(());
         }
         let (chunks, dma) = (&mut self.chunks, &mut self.dma);
         for c in chunks.iter_mut() {
-            c.free(dma);
+            c.try_free(dma)?;
         }
-        if self.dma.close_in_place().is_ok() {
-            self.open = false;
-        }
+        self.dma.close_in_place().map_err(|e| e.0)?;
+        self.open = false;
+        Ok(())
     }
 }
 
@@ -795,9 +808,8 @@ pub(crate) fn tsg_alloc(
     }
 }
 
-/// `FERMI_CONTEXT_SHARE_A`: the kernel side picks the subcontext id (params: hVASpace, flags, subctxId): ASYNC
-/// (flags 1) the highest free one, SYNC the lowest (`kctxshareInitCommon`); the id stays taken until the share is
-/// freed.
+/// `FERMI_CONTEXT_SHARE_A`: select the subcontext ID using `kctxshareInitCommon`'s
+/// heap ordering. Reserve it after the firmware accepts the allocation.
 #[inline(never)]
 pub(crate) fn ctxshare_alloc(
     g: &mut Ga10xGpu,
@@ -816,15 +828,19 @@ pub(crate) fn ctxshare_alloc(
     if params.len() < 12 {
         return Err(EINVAL);
     }
-    let used = g.objs.tsg[t].subctx;
-    let async_ = fw::rd32(params, 4).unwrap_or(0) & 1 != 0;
-    let id = if async_ {
-        (0..64).rev().find(|&i| used & (1 << i) == 0)
+    use nv_rs_core::rmapi::channel::{select_veid, MAX_SUBCONTEXTS};
+
+    let limit = if g.gr_max_subctx == 0 {
+        MAX_SUBCONTEXTS
     } else {
-        (0..64).find(|&i| used & (1 << i) == 0)
+        g.gr_max_subctx
     };
-    let Some(id) = id else {
-        return Ok(ST_INSUFFICIENT_RESOURCES);
+    let used = g.objs.tsg[t].subctx;
+    let flags = fw::rd32(params, 4).map_err(|_| EINVAL)?;
+    let requested = fw::rd32(params, 8).map_err(|_| EINVAL)?;
+    let id = match select_veid(used, limit, flags, requested) {
+        Ok(id) => id,
+        Err(status) => return Ok(status.0),
     };
     fw::wr32(params, 8, id).map_err(|_| EINVAL)?;
     let st = g.rm_alloc(client, parent, object, 0x9067, params)?;
@@ -1881,49 +1897,42 @@ pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
 /// `NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN`):
 /// timeStamp (PTIMER ns), info32 = token, info16 = 0, status = IN_PROGRESS | 0x7fff, the status written last. libcuda
 /// reads the token there and rings the doorbell only once it has it.
+/// Returns the token and notifier RM status; absent notifiers remain successful.
 #[inline(never)]
-pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
+pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<(u32, u32)> {
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
-    let engine_nv2080 = if let Some(t) = g.objs.chan_tsg(c) {
-        if g.objs.tsg[t].engine != 0 {
-            g.objs.tsg[t].engine
-        } else {
-            1
-        }
-    } else if ch.tsg != 0 {
-        return None;
-    } else if ch.engine != 0 {
-        ch.engine
-    } else {
-        1
-    };
-    let engine = nv2080_to_rm_engine_type(engine_nv2080)?;
+    let engine = nv2080_to_rm_engine_type(g.objs.channel_engine(c)?)?;
     if engine >= g.runlist.len() || !g.runlist_valid[engine] {
         return None;
     }
-    // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
-    let gb20x =
-        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
-    let token = u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
+    let gb20x = g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
+    let token = u32::from(gb20x) << 30
+        | (u32::from(g.runlist[engine]) & 0x7f) << 16
+        | (ch.chid & 0xfff);
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
-        && notif_off
-            .checked_add(16)
-            .is_some_and(|end| end <= ch.err_size)
+        && notif_off + 16 <= ch.err_size
         && ch.err_off.checked_add(notif_off + 16).is_some()
     {
-        // NvNotification slot `notif_index` at `err_off`: timeStamp, info32, then info16 + status (written last)
-        let base = ch.err_off + notif_off;
         let ns = ptimer(g);
-        let mut rec = [0u8; 12];
-        let _ = fw::wr64(&mut rec, 0, ns);
-        let _ = fw::wr32(&mut rec, 8, token);
-        let tail = 0xffff_0000u32.to_le_bytes();
-        unsafe {
-            nv_rs_rmapi_os_kernel_write(ch.err, base, rec.as_ptr(), rec.len());
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(ch.err, base + 12, tail.as_ptr(), tail.len());
+        // Original 580 _nv046727rm: info16, info32, timestamp high/low, status.
+        let writes = nv_rs_core::rmapi::channel_image::notification(
+            notif_off,
+            [(ns >> 32) as u32, ns as u32],
+            token,
+            0,
+            0xffff,
+        );
+        for (offset, value, bytes) in writes {
+            if offset == notif_off + 14 {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            }
+            let word = value.to_le_bytes();
+            let st = unsafe { nv_rs_rmapi_os_kernel_write(ch.err, ch.err_off + offset, word.as_ptr(), bytes) };
+            if st != 0 {
+                return Some((token, nv_rs_core::rmapi::status::INVALID_STATE.0));
+            }
         }
     } else if ch.err_vram && ch.err_pa != 0 && notif_off + 16 <= ch.err_size {
         let ns = ptimer(g);
@@ -1932,21 +1941,11 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         g.mem.wr32(ch.err_pa + notif_off + 12, 0xffff_0000);
     }
-    Some(token)
+    Some((token, 0))
 }
 
-/// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
-/// `remove_gpu_va_space`). NVIDIA's UVM (`nvGpuOpsStopChannel`) sends `NVA06F_CTRL_CMD_STOP_CHANNEL` (0xa06f0112,
-/// the caller's bImmediate: 580.178.04 nv_gpu_ops.c:10960; one NvBool, ctrla06fgpfifo.h:241-243) on the channel, then
-/// for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0, hClient, ChID 0, hChanClient, hObject;
-/// 20 bytes) on its session's subdevice, so the engine saves the context while the buffers are still mapped. Here on
-/// the channel's own client and subdevice (`channel_stop::gsp_stop_channel`). EVICT_CTX goes out whatever
-/// STOP_CHANNEL returned, as in stock (each control is only `NV_ASSERT_OK`, nv_gpu_ops.c:10961-10988).
-///
-/// `Unconfirmed` when neither control was answered: nothing shows that GSP-RM finished the stop, and the integrated
-/// UVM then keeps the channel's GPU VA space instead of unmapping it (`VaSpace::remove_gpu_va_space`). Logged once
-/// here. A channel the kernel side no longer has was freed in GSP-RM (`obj_free` runs only after GSP-RM freed it):
-/// `Stopped`.
+/// Runs the GSP stop sequence before UVM unmaps the channel's context buffers.
+/// A channel absent from the object table has already been freed in GSP-RM.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
@@ -1954,59 +1953,41 @@ pub(crate) fn stop_channel(
     subdevice: u32,
     handle: u32,
     immediate: bool,
-) -> ChannelStop {
+) -> Result<ChannelStop, NvStatus> {
     let Some(c) = g.objs.chan(client, handle) else {
-        return ChannelStop::Stopped;
+        return Ok(ChannelStop::Stopped);
     };
-    let ch = g.objs.chan[c];
-    let engine = if ch.tsg != 0 {
-        g.objs.chan_tsg(c).map_or(1, |t| {
-            if g.objs.tsg[t].engine != 0 {
-                g.objs.tsg[t].engine
-            } else {
-                1
-            }
-        })
-    } else if ch.engine != 0 {
-        ch.engine
-    } else {
-        1
-    };
-    // A STOP_CHANNEL whose reply wait timed out here (bImmediate = 0 may wait for a busy channel) does not skip
-    // EVICT_CTX. GSP-RM answers in order (620.73.04 kernel_gsp.c:3957-3961, :1852-1854), so EVICT_CTX's reply
-    // comes only after GSP-RM has finished the stop; the late STOP_CHANNEL reply is dropped as stale
-    // (`Ga10xGsp::wait`).
-    let r = channel_stop::gsp_stop_channel(
+    let engine = g.objs.channel_engine(c).unwrap_or(ENGINE_GR0);
+    let replies = channel_stop::gsp_stop_channel(
         &mut |object, cmd, p: &mut [u8]| g.rm_control(client, object, cmd, p),
         client,
         subdevice,
         handle,
-        engine == 1,
+        engine == ENGINE_GR0,
         immediate,
     );
-    let (st, st2) = (r.stop.unwrap_or(0), r.evict.map_or(0, |e| e.unwrap_or(0)));
-    if st != 0 || st2 != 0 {
-        ga10x_gsp::error(
+    let outcome = replies.outcome();
+    match outcome {
+        Err(_) => ga10x_gsp::error(
             g.pci,
             b"stop channel: STOP_CHANNEL, EVICT_CTX status (handle)\0",
-            u64::from(st),
-            u64::from(st2),
+            u64::from(replies.stop.unwrap_or(0)),
+            u64::from(replies.evict.map_or(0, |reply| reply.unwrap_or(0))),
             u64::from(handle),
             0,
-        );
-    }
-    let outcome = r.outcome();
-    if outcome == ChannelStop::Unconfirmed {
-        let errno =
-            |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
-        ga10x_gsp::error(
-            g.pci,
-            b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
-            errno(r.stop),
-            r.evict.map_or(0, errno),
-            u64::from(handle),
-            0,
-        );
+        ),
+        Ok(ChannelStop::Unconfirmed) => {
+            let errno = |reply: Result<u32, i32>| u64::from(reply.err().unwrap_or(0).unsigned_abs());
+            ga10x_gsp::error(
+                g.pci,
+                b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
+                errno(replies.stop),
+                replies.evict.map_or(0, errno),
+                u64::from(handle),
+                0,
+            );
+        }
+        Ok(ChannelStop::Stopped) => {}
     }
     outcome
 }

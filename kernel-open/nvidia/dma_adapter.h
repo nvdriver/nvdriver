@@ -31,6 +31,14 @@ unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *);
 void nv_rs_dma_context_leaked(struct nv_rs_dma_context *);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
+/* One paged allocation per context. The caller publishes the returned DMA
+ * addresses and keeps the backing live until every device reader is quiesced.
+ * Writing requires exclusive CPU ownership of the affected range. */
+int nv_rs_dma_paged_allocate(struct nv_rs_dma_context *, u64 bytes);
+int nv_rs_dma_paged_address(struct nv_rs_dma_context *, u64 offset, u64 *address);
+int nv_rs_dma_paged_write(struct nv_rs_dma_context *, u64 offset,
+                          const void *source, u64 bytes);
+int nv_rs_dma_paged_release(struct nv_rs_dma_context *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,
                   struct nv_rs_dma_mapping *);
 int nv_rs_dma_sync_device(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

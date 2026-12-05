@@ -756,22 +756,41 @@ pub struct RmAllocHeader {
 
 impl RmAllocHeader {
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        self.encode_for_abi(GspAbiVersion::R580, params, out)
+    }
+
+    /// Encodes an allocation for the active firmware ABI. The R620 SDK's
+    /// NVOS channel-group and context-share parameters extend the R580 prefixes.
+    pub fn encode_for_abi(
+        &self,
+        abi: GspAbiVersion,
+        params: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        use crate::rmapi::channel::{CLASS_GROUP, CLASS_SHARE, GROUP_PARAMS, SHARE_PARAMS};
+
+        let wire_size = match (abi, self.class, params.len()) {
+            (GspAbiVersion::R620, CLASS_GROUP, GROUP_PARAMS) => 32,
+            (GspAbiVersion::R620, CLASS_SHARE, SHARE_PARAMS) => 16,
+            _ => params.len(),
+        };
         let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
+            .checked_add(wire_size)
             .ok_or(Error::BadLength)?;
+        let wire_size = u32::try_from(wire_size).map_err(|_| Error::BadLength)?;
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_ALLOC_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
+        zero_slice(&mut out[..RM_ALLOC_HEADER_BYTES]);
         out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
         out[0x04..0x08].copy_from_slice(&self.parent.to_le_bytes());
         out[0x08..0x0c].copy_from_slice(&self.object.to_le_bytes());
         out[0x0c..0x10].copy_from_slice(&self.class.to_le_bytes());
         out[0x10..0x14].copy_from_slice(&self.status.to_le_bytes());
-        out[0x14..0x18].copy_from_slice(&self.params_size.to_le_bytes());
-        out[RM_ALLOC_HEADER_BYTES..total].copy_from_slice(params);
+        out[0x14..0x18].copy_from_slice(&wire_size.to_le_bytes());
+        let prefix_end = RM_ALLOC_HEADER_BYTES + params.len();
+        copy_slice(&mut out[RM_ALLOC_HEADER_BYTES..prefix_end], params);
+        zero_slice(&mut out[prefix_end..total]);
         Ok(total)
     }
 
@@ -1570,9 +1589,74 @@ impl ContinuationAssembler {
     }
 }
 
+/// Notification from `rpc_post_event_v17_00`, used by R620's `_kgspRpcPostEvent`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PostEvent<'a> {
+    pub client: u32,
+    pub event: u32,
+    pub notify_index: u32,
+    pub data: u32,
+    pub info: u16,
+    pub status: NvStatus,
+    pub notify_list: bool,
+    pub event_data: &'a [u8],
+}
+
+impl<'a> PostEvent<'a> {
+    pub fn decode(payload: &'a [u8]) -> Result<Self, Error> {
+        // The flexible member starts at 29, before the C struct's tail padding.
+        let tail = payload.get(29..).ok_or(Error::BufferTooSmall)?;
+        let data_size = rd_u32(payload, 24) as usize;
+        let event_data = tail.get(..data_size).ok_or(Error::BadLength)?;
+        Ok(Self {
+            client: rd_u32(payload, 0),
+            event: rd_u32(payload, 4),
+            notify_index: rd_u32(payload, 8),
+            data: rd_u32(payload, 12),
+            info: u16::from_le_bytes([payload[16], payload[17]]),
+            status: NvStatus(rd_u32(payload, 20)),
+            notify_list: payload[28] != 0,
+            event_data,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_event_decodes_list_flag_and_bounds_variable_data() {
+        let mut payload = [0xaa; 36];
+        for (offset, value) in [(0, 3), (4, 7), (8, 12), (12, 21), (20, 65), (24, 3)] {
+            wr_u32(&mut payload, offset, value);
+        }
+        payload[16..18].copy_from_slice(&123u16.to_le_bytes());
+        payload[28..32].copy_from_slice(&[1, 9, 8, 7]);
+        assert_eq!(
+            PostEvent::decode(&payload),
+            Ok(PostEvent {
+                client: 3,
+                event: 7,
+                notify_index: 12,
+                data: 21,
+                info: 123,
+                status: NvStatus(65),
+                notify_list: true,
+                event_data: &[9, 8, 7],
+            })
+        );
+        assert_eq!(
+            PostEvent::decode(&payload[..28]),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(PostEvent::decode(&payload[..31]), Err(Error::BadLength));
+        wr_u32(&mut payload, 24, 0);
+        payload[28] = 0;
+        let single = PostEvent::decode(&payload[..29]).unwrap();
+        assert!(!single.notify_list);
+        assert!(single.event_data.is_empty());
+    }
 
     #[test]
     fn rpc_header_matches_nv054965rm_layout() {
@@ -1673,6 +1757,52 @@ mod tests {
         phase = phase.advance(func::GSP_INIT_POST_OBJGPU).unwrap();
         assert_eq!(phase, BootPhase::Ready);
         assert_eq!(phase.next_outbound_rpc(), None);
+    }
+
+    #[test]
+    fn rm_alloc_extends_only_the_legacy_group_and_context_share_prefixes_on_r620() {
+        use crate::rmapi::channel::{CLASS_GROUP, CLASS_SHARE, GROUP_PARAMS, SHARE_PARAMS};
+
+        for (class, prefix_size, r620_size) in [
+            (CLASS_GROUP, GROUP_PARAMS, 32),
+            (CLASS_SHARE, SHARE_PARAMS, 16),
+        ] {
+            let params = [0x5a; 32];
+            for (abi, size, expected) in [
+                (GspAbiVersion::R580, prefix_size, prefix_size),
+                (GspAbiVersion::R620, prefix_size, r620_size),
+                (GspAbiVersion::R620, r620_size, r620_size),
+            ] {
+                let header = RmAllocHeader {
+                    client: 1,
+                    parent: 2,
+                    object: 3,
+                    class,
+                    status: 0,
+                    params_size: size as u32,
+                };
+                let mut out = [0xff; RM_ALLOC_HEADER_BYTES + 33];
+                let len = header
+                    .encode_for_abi(abi, &params[..size], &mut out)
+                    .unwrap();
+                assert_eq!(len, RM_ALLOC_HEADER_BYTES + expected);
+                let (decoded, body) = RmAllocHeader::decode(&out[..len]).unwrap();
+                assert_eq!(
+                    decoded,
+                    RmAllocHeader {
+                        params_size: expected as u32,
+                        ..header
+                    }
+                );
+                assert_eq!(&body[..size], &params[..size]);
+                assert!(body[size..].iter().all(|&byte| byte == 0));
+                assert_eq!(out[len], 0xff);
+                assert_eq!(
+                    header.encode_for_abi(abi, &params[..size], &mut out[..len - 1]),
+                    Err(Error::BufferTooSmall)
+                );
+            }
+        }
     }
 
     #[test]

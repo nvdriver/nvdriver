@@ -30,6 +30,7 @@ struct nv_rs_external_map_diagnostic {
 };
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
+#define NV_RS_WARN_NOTHING_TO_DO 0x00010006
 
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
@@ -596,7 +597,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         u32 rm_st = 0;
         if (nv_rs_uvm_route_status_offset(cmd, &status_off) == 0 && status_off + 4 <= size)
             memcpy(&rm_st, buf + status_off, sizeof(rm_st));
-        if (rc != 0 || rm_st != 0) {
+        /* MM initialization can succeed without creating an MM association. */
+        if (rc != 0 || (rm_st != 0 &&
+                       !(cmd == NV_RS_UVM_MM_INITIALIZE && rm_st == NV_RS_WARN_NOTHING_TO_DO))) {
             u64 a0 = 0, a1 = 0;
             if (size >= 8)
                 memcpy(&a0, buf, sizeof(a0));

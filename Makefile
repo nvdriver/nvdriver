@@ -1,15 +1,19 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
-.PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
+.PHONY: all modules marker-shims uvm-bridge modeset-bridge modules_install clean help
 all: modules
+# Opt in to the nvidia.ko/nvidia_uvm.ko sysfs presence markers (they collide with stock modules).
+NV_RS_BUILD_MARKER_SHIMS ?=
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=$(NV_RS_BUILD_MARKER_SHIMS) modules
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
+marker-shims:
+	$(MAKE) NV_RS_BUILD_MARKER_SHIMS=1 modules
 uvm-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(UVM_CONFORMANCE_ARGS)
@@ -21,14 +25,15 @@ modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
 	resolved=$$(python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$$stage") && \
 	test -n "$$stage" && test "$$resolved" != / || { echo "Set INSTALL_MOD_PATH to a staging directory" >&2; exit 2; }; \
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=$(NV_RS_BUILD_MARKER_SHIMS) INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
 clean:
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge clean
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge clean
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open clean
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open NV_RS_BUILD_MARKER_SHIMS=1 clean
 	$(MAKE) -C $(ROOT)/src/nvidia clean
 help:
-	@echo "make modules: build the nvidia_rs kernel module"
+	@echo "make modules: build the nvidia_rs kernel modules (no nvidia.ko/nvidia_uvm.ko)"
+	@echo "make marker-shims (or NV_RS_BUILD_MARKER_SHIMS=1 make modules): also build the nvidia.ko/nvidia_uvm.ko presence markers"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
 	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
 	@echo "make test: run the Rust workspace tests on the host"

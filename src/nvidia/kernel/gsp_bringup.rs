@@ -1469,21 +1469,22 @@ impl GspRpcEngine {
         class: u32,
         params: &mut [u8],
     ) -> Result<NvStatus, NvStatus> {
-        let total = RM_ALLOC_HEADER_BYTES
-            .checked_add(params.len())
-            .ok_or(NvStatus::INVALID_ARGUMENT)?;
-        if total > tx_buf.len() || total > rx_buf.len() {
+        let abi = gsp_abi();
+        let header = RmAllocHeader {
+            client,
+            parent,
+            object,
+            class,
+            status: 0,
+            params_size: u32::try_from(params.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?,
+        };
+        let total = header
+            .encode_for_abi(abi, params, tx_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        if total > rx_buf.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        zero_bytes_novec(&mut tx_buf[..RM_ALLOC_HEADER_BYTES]);
-        wr_u32_le(tx_buf, 0x00, client);
-        wr_u32_le(tx_buf, 0x04, parent);
-        wr_u32_le(tx_buf, 0x08, object);
-        wr_u32_le(tx_buf, 0x0c, class);
-        wr_u32_le(tx_buf, 0x10, 0);
-        wr_u32_le(tx_buf, 0x14, params.len() as u32);
-        copy_bytes_novec(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
-        let (st, rx_len) = self.rpc_call(
+        let (st, rx_len) = self.rpc_call_with_abi(
             host,
             cmdq,
             msgq,
@@ -1492,6 +1493,7 @@ impl GspRpcEngine {
             &tx_buf[..total],
             rx_buf,
             total,
+            abi,
         )?;
         if rx_len >= RM_ALLOC_HEADER_BYTES {
             if let Ok((_out_hdr, out_params)) = RmAllocHeader::decode(&rx_buf[..rx_len]) {

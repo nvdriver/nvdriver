@@ -878,46 +878,43 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu) {
+pub(crate) fn stop(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
     e.pending.store(0, Ordering::Release);
-    let mut closed = true;
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
-        let close_rc = unsafe { nv_rs_irq_close(irq) };
-        if close_rc != 0 {
-            // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
-            // a registered IRQ owner.
+        let error = unsafe { nv_rs_irq_close(irq) };
+        if error != 0 {
+            // close failed before freeing the handler; retain it for retry.
             e.irq.store(irq, Ordering::Release);
-            closed = false;
             ga10x_gsp::note(
                 g.pci,
                 b"events: irq close failed (rc, GPU)\0",
-                close_rc as u64,
+                error as u64,
                 u64::from(g.gpu_id),
                 0,
                 0,
             );
-        } else {
-            ga10x_gsp::note(
-                g.pci,
-                b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
-                e.irqs.load(Ordering::Relaxed),
-                e.seen[0].load(Ordering::Relaxed),
-                e.posts.load(Ordering::Relaxed),
-                e.busy.load(Ordering::Relaxed),
-            );
-            ga10x_gsp::note(
-                g.pci,
-                b"events: stopped (GSP seen, DISP seen, unhandled GSP, unhandled DISP)\0",
-                e.seen[SLOT_GSP].load(Ordering::Relaxed),
-                e.seen[SLOT_DISP].load(Ordering::Relaxed),
-                u64::from(e.unhandled_gsp.load(Ordering::Relaxed)),
-                u64::from(e.unhandled_disp.load(Ordering::Relaxed)),
-            );
+            return Err(error);
         }
+        ga10x_gsp::note(
+            g.pci,
+            b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
+            e.irqs.load(Ordering::Relaxed),
+            e.seen[0].load(Ordering::Relaxed),
+            e.posts.load(Ordering::Relaxed),
+            e.busy.load(Ordering::Relaxed),
+        );
+        ga10x_gsp::note(
+            g.pci,
+            b"events: stopped (GSP seen, DISP seen, unhandled GSP, unhandled DISP)\0",
+            e.seen[SLOT_GSP].load(Ordering::Relaxed),
+            e.seen[SLOT_DISP].load(Ordering::Relaxed),
+            u64::from(e.unhandled_gsp.load(Ordering::Relaxed)),
+            u64::from(e.unhandled_disp.load(Ordering::Relaxed)),
+        );
     }
     e.lock_kcb();
     let tail = e.kcb_tail.load(Ordering::Relaxed);
@@ -926,9 +923,8 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
     while e.kcb_draining.load(Ordering::Acquire) || e.kcb_exec_active.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    if closed {
-        e.armed.store(false, Ordering::Release);
-    }
+    e.armed.store(false, Ordering::Release);
+    Ok(())
 }
 
 /// Enables or disables hardware head VBLANK timing interrupts (`NV_PDISP_FE_EVT_EN_HEAD_TIMING`,

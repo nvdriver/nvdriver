@@ -35,6 +35,13 @@ struct nv_rs_rmapi_gpu_desc {
  * original's nodes as far as the implementation notes say; they do not use the original's
  * names or major number. Process context only. */
 int nv_rs_rmapi_node_init(void);
+bool nv_rs_uvm_uses_r620(void);
+bool nv_rs_ga10x_client_abi_supported(void);
+int nv_rs_rmapi_dmabuf_admit(struct pci_dev *pdev);
+int nv_rs_rmapi_external_get(struct pci_dev *pdev);
+void nv_rs_rmapi_external_put(struct pci_dev *pdev);
+struct attribute_group;
+extern const struct attribute_group *nv_rs_rmapi_device_groups[];
 void nv_rs_rmapi_node_exit(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
@@ -54,7 +61,10 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
                                        void (*release)(void *cookie), void *cookie);
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_retain_removed_gpu(struct pci_dev *pdev);
+int nv_rs_rmapi_owner_open_begin(struct nv_rs_gpu_owner *owner);
+void nv_rs_rmapi_owner_open_end(int minor);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);

@@ -127,6 +127,15 @@ impl GpuTable {
             .flatten()
             .find(|gpu| gpu.card.minor_number == minor)
     }
+    /// Open references held by userspace and in-kernel RM clients.
+    pub fn open_count(&self, minor: u32) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.minor_number == minor)
+            .map(|gpu| gpu.opens)
+    }
+
     /// The lowest number below 32 for which `used` is false.
     fn lowest_free(&self, used: impl Fn(&AttachedGpu) -> u32) -> Option<u32> {
         (0..MAX_GPUS as u32).find(|candidate| {

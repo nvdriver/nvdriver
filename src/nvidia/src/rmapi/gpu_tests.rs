@@ -3283,6 +3283,61 @@ fn status_code_escape_tracks_adapter_state() {
 }
 
 #[test]
+fn ecc_status_control_matches_stock_ad107_and_preserves_gv100() {
+    use nv_rs_abi::{RmControl, Wire};
+
+    // R580 AD107 CUDA capture: 0x5b8-byte request, NV_ERR_NOT_SUPPORTED.
+    for (boot0, device_id, ecc_enabled, expected) in [
+        (0x1970_00a1, 0x28a0, false, status::NOT_SUPPORTED),
+        (0x1400_00a1, 0x1db5, false, status::OK),
+        (0x1400_00a1, 0x1db5, true, status::OK),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = device_id;
+        let mut facts = GpuFacts::new(boot0, u32::from(device_id) << 16 | 0x10de, 0, boot0 as u8);
+        facts.ecc_enabled = ecc_enabled;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, status::OK.0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, status::OK.0);
+
+        let mut params = std::vec![0xa5; 0x5b8];
+        let mut top = [0; RmControl::SIZE];
+        RmControl {
+            h_client: client,
+            h_object: subdevice,
+            cmd: CMD_GPU_ECC_STATUS,
+            flags: 0,
+            params: 0x1000,
+            params_size: params.len() as u32,
+            status: 0,
+        }
+        .encode(&mut top)
+        .unwrap();
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(&mut node, &call, &top, &mut params);
+        assert_eq!(rc, 0);
+        assert_eq!(RmControl::decode(&top).unwrap().status, expected.0);
+        if expected == status::NOT_SUPPORTED {
+            assert!(params.iter().all(|&byte| byte == 0xa5));
+        } else {
+            assert_eq!(&params[..3], if ecc_enabled { &[1, 1, 1] } else { &[0; 3] });
+        }
+    }
+}
+
+#[test]
 fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     use crate::rmapi::nvml_ctrl;
 
@@ -4604,6 +4659,19 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         node.escape_target_gpu_id(0x57, &map_gv, &[]),
         Some(gv100_id)
     );
+}
+
+#[test]
+fn info_v2_short_buffers_are_rejected_without_panic() {
+    for len in [0usize, 1, 3, 4, 11] {
+        let mut storage = [0u8; 12];
+        let buffer = &mut storage[..len];
+        if len >= 4 {
+            buffer[0..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        assert_eq!(gpu_info_v2(buffer), status::INVALID_ARGUMENT);
+        assert_eq!(bus_info_v2(0, buffer), status::INVALID_ARGUMENT);
+    }
 }
 
 #[test]

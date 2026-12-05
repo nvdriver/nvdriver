@@ -72,6 +72,7 @@ static void nv_rs_rmapi_release(void *cookie)
 }
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+    enum nv_rs_gpu_open_mode open_mode = NV_RS_GPU_OPEN_RMAPI;
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
@@ -103,22 +104,22 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
     if (error) goto fail_lease;
-    error = nv_rs_gpu_owner_register_open(owner);
-    if (error) {
-        nv_rs_gpu_owner_remove(owner);
-        return error;
-    }
     pci_set_drvdata(pdev, owner);
-    /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
+    /* Publish diagnostics only once their RM admission mode is known. */
     error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
-    if (error < 0)
-        dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
-    else {
+    if (error < 0) {
+        /* Without an RM slot there is no firmware reload/retirement gate. */
+        open_mode = NV_RS_GPU_OPEN_INVENTORY;
+        dev_warn(&pdev->dev, "RM API registration failed (%d); diagnostics are read-only\n", error);
+    } else {
         if (nv_rs_pci_get(lease) &&
             nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_rmapi_read32, nv_rs_rmapi_release, lease))
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
+    error = nv_rs_gpu_owner_register_open(owner, open_mode);
+    if (error)
+        dev_warn(&pdev->dev, "failed to register the diagnostic node (%d)\n", error);
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev,
@@ -138,7 +139,14 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
     nv_rs_hwmon_unregister(pdev);
-    nv_rs_rmapi_node_gpu_remove(pdev);
+    if (nv_rs_rmapi_node_gpu_remove(pdev)) {
+        /* PCI remove cannot reject unbind. Preserve the entire driver owner
+         * when shutdown is unconfirmed; do not mark its PCI lease removed. */
+        dev_err(&pdev->dev, "remove retained GPU owner after incomplete shutdown\n");
+        pci_set_drvdata(pdev, NULL);
+        nv_rs_rmapi_node_retain_removed_gpu(pdev);
+        return;
+    }
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
 }
@@ -154,7 +162,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     void *gpu;
     u32 gpu_id = 0;
-    int decision;
+    int decision, error;
     bool lost;
 
     if (!owner)
@@ -174,14 +182,19 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
-        /* Wait for worker retirement before disabling PCI / entering D3hot:
-         * modeset suspend and USERD VMA revocation have already occurred, so
-         * entering D3hot with a live worker is unsafe and mid-teardown cannot
-         * be rolled back without first retiring the worker. */
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
+    if (!lost) {
+        error = nv_rs_gpu_owner_runtime_stop(owner);
+        if (error) {
+            dev_err(dev, "suspend aborted: runtime shutdown failed (%d)\n", error);
+            return error;
+        }
+    } else {
+        if (nv_rs_gpu_owner_runtime_active(owner)) {
+            dev_err(dev, "suspend aborted: GPU unavailable with runtime still owned\n");
+            return -EIO;
+        }
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -255,7 +268,7 @@ static int nv_rs_pmops_suspend(struct device *dev)
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
         nv_rs_pm_do_resume(dev);
     }
-    return error ? -EIO : 0;
+    return error;
 }
 
 static int nv_rs_pmops_resume(struct device *dev)
@@ -272,7 +285,7 @@ static int nv_rs_pmops_freeze(struct device *dev)
             nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
         nv_rs_pm_do_resume(dev);
     }
-    return error ? -EIO : 0;
+    return error;
 }
 
 static int nv_rs_pmops_thaw(struct device *dev)
@@ -296,18 +309,27 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    int decision;
+    void *gpu;
+    int decision, error;
 
     if (!owner)
         return 0;
-    decision = nv_rs_gpu_pm_runtime_suspend(nv_rs_gpu_owner_state(owner),
+    gpu = nv_rs_gpu_owner_state(owner);
+    decision = nv_rs_gpu_pm_runtime_suspend(gpu,
                                             nv_rs_gpu_owner_runtime_active(owner));
     if (decision == -EAGAIN)
         return -EAGAIN;
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        error = nv_rs_gpu_owner_runtime_stop(owner);
+        if (error) {
+            nv_rs_gpu_pm_suspend_rollback(gpu);
+            dev_err_ratelimited(dev, "runtime suspend aborted: engine shutdown failed (%d)\n",
+                                error);
+            /* Keep runtime PM active and allow a later retry after a timeout. */
+            return -EBUSY;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -442,6 +464,7 @@ static const struct pci_device_id nv_rs_ids[] = {
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
+    .dev_groups = nv_rs_rmapi_device_groups,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,

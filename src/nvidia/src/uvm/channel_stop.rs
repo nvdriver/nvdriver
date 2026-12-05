@@ -19,6 +19,7 @@
 //! show the channel stopped, keeping mappings and memory rather than freeing them is the
 //! fail-safe choice. This is a deliberate difference from stock.
 use super::ioctl::put32;
+use nv_rs_abi::NvStatus;
 
 /// What a channel stop established.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,16 +77,17 @@ pub struct GspStop {
 }
 
 impl GspStop {
-    /// GSP-RM answers in order (620.73.04 `kernel_gsp.c:3957-3961`), so an answer to
-    /// STOP_CHANNEL, or to the EVICT_CTX sent after it, means GSP-RM is done with the stop. A
-    /// stop it carries out takes the channel off its runlist, or RCs the channel when that
-    /// fails (580.178.04 `ctrla06fgpfifo.h:221-223`). An RM error is an answer too, and stock
-    /// carries on after one as well. With neither answered, nothing shows that GSP-RM is done.
-    pub fn outcome(&self) -> ChannelStop {
-        if self.stop.is_ok() || matches!(self.evict, Some(Ok(_))) {
-            ChannelStop::Stopped
-        } else {
-            ChannelStop::Unconfirmed
+    /// An explicit RM refusal keeps the channel attached. With no refusal, a successful
+    /// EVICT_CTX can confirm a stop whose reply timed out because GSP-RM answers in order
+    /// (620.73.04 `kernel_gsp.c:3957-3961`). With neither reply, UVM retains the GPU VA space.
+    pub fn outcome(&self) -> Result<ChannelStop, NvStatus> {
+        let stop_status = self.stop.ok();
+        let evict_status = self.evict.and_then(Result::ok);
+        match (stop_status, evict_status) {
+            (Some(status), _) if status != 0 => Err(NvStatus(status)),
+            (_, Some(status)) if status != 0 => Err(NvStatus(status)),
+            (Some(_), _) | (_, Some(_)) => Ok(ChannelStop::Stopped),
+            (None, None) => Ok(ChannelStop::Unconfirmed),
         }
     }
 }
@@ -179,21 +181,24 @@ mod tests {
                 evict: Some(TIMEOUT)
             }
         );
-        assert_eq!(result.outcome(), ChannelStop::Unconfirmed);
+        assert_eq!(result.outcome(), Ok(ChannelStop::Unconfirmed));
     }
 
     #[test]
-    fn any_answer_confirms_the_stop() {
+    fn successful_reply_confirms_stop_and_refusal_keeps_the_channel() {
         // EVICT_CTX answered after STOP_CHANNEL timed out: GSP-RM finished the stop first.
         let (result, _) = run([TIMEOUT, Ok(0)], 0x2080, true, false);
-        assert_eq!(result.outcome(), ChannelStop::Stopped);
-        // An RM error is still an answer: stock carries on after it too.
+        assert_eq!(result.outcome(), Ok(ChannelStop::Stopped));
         let (result, _) = run([TIMEOUT, Ok(0x1f)], 0x2080, true, false);
-        assert_eq!(result.outcome(), ChannelStop::Stopped);
+        assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
         let (result, _) = run([Ok(0x1f), TIMEOUT], 0x2080, true, false);
-        assert_eq!(result.outcome(), ChannelStop::Stopped);
+        assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
+        let (result, _) = run([Ok(0x1f), Ok(0)], 0x2080, true, false);
+        assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
+        let (result, _) = run([Ok(0x1f), Ok(0x40)], 0x2080, true, false);
+        assert_eq!(result.outcome(), Err(NvStatus(0x1f)));
         let (result, sent) = run([Ok(0), Ok(0)], 0x2080, true, true);
-        assert_eq!(result.outcome(), ChannelStop::Stopped);
+        assert_eq!(result.outcome(), Ok(ChannelStop::Stopped));
         assert_eq!(sent[0].2, [1]);
     }
 
@@ -205,9 +210,9 @@ mod tests {
             let (result, sent) = run([TIMEOUT, Ok(0)], subdevice, graphics, false);
             assert_eq!(sent.len(), 1);
             assert_eq!(result.evict, None);
-            assert_eq!(result.outcome(), ChannelStop::Unconfirmed);
+            assert_eq!(result.outcome(), Ok(ChannelStop::Unconfirmed));
             let (result, _) = run([Ok(0), Ok(0)], subdevice, graphics, false);
-            assert_eq!(result.outcome(), ChannelStop::Stopped);
+            assert_eq!(result.outcome(), Ok(ChannelStop::Stopped));
         }
     }
 }

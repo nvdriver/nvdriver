@@ -67,6 +67,10 @@ unsafe extern "C" {
         alignment: u64,
         result: *mut RawBacking,
     ) -> i32;
+    fn nv_rs_dma_paged_allocate(ctx: *mut c_void, bytes: u64) -> i32;
+    fn nv_rs_dma_paged_address(ctx: *mut c_void, offset: u64, address: *mut u64) -> i32;
+    fn nv_rs_dma_paged_write(ctx: *mut c_void, offset: u64, source: *const u8, bytes: u64) -> i32;
+    fn nv_rs_dma_paged_release(ctx: *mut c_void) -> i32;
     fn nv_rs_dma_map(ctx: *mut c_void, backing: *const RawBacking, result: *mut RawMapping) -> i32;
     fn nv_rs_dma_unmap(
         ctx: *mut c_void,
@@ -149,6 +153,35 @@ impl LinuxDma {
                 context: Some(NonNull::new(raw).ok_or(BackendError(-5))?),
             })
         }
+    }
+
+    pub fn allocate_paged(&mut self, bytes: u64) -> Result<(), BackendError> {
+        status(unsafe { nv_rs_dma_paged_allocate(self.context()?, bytes) })
+    }
+
+    pub fn paged_address(&mut self, offset: u64) -> Result<u64, BackendError> {
+        let mut address = 0;
+        status(unsafe { nv_rs_dma_paged_address(self.context()?, offset, &mut address) })?;
+        Ok(address)
+    }
+
+    /// # Safety
+    /// No device engine may touch the written range until the write completes.
+    pub unsafe fn write_paged(&mut self, offset: u64, source: &[u8]) -> Result<(), BackendError> {
+        status(unsafe {
+            nv_rs_dma_paged_write(
+                self.context()?,
+                offset,
+                source.as_ptr(),
+                source.len() as u64,
+            )
+        })
+    }
+
+    /// # Safety
+    /// The device must no longer be able to access the paged allocation.
+    pub unsafe fn release_paged(&mut self) -> Result<(), BackendError> {
+        status(unsafe { nv_rs_dma_paged_release(self.context()?) })
     }
     /// # Safety
     /// Caller must establish exclusive CPU ownership of the range or a verified

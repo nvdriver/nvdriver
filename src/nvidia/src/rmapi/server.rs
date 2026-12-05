@@ -202,6 +202,7 @@ struct Client {
     handle: u32,
     owner: u64,
     pid: u32,
+    process_start: u64,
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
@@ -580,6 +581,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+
+    /// Record the OS process identity when the userspace root allocation succeeds.
+    pub fn record_client_process_start(&mut self, handle: u32, start: u64) {
+        if let Some(client) = self
+            .client_slot(handle)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            client.process_start = start;
+        }
+    }
+
+    /// Host PID and start time. The pair distinguishes PID reuse and lets the OS
+    /// adapter translate the PID into the reporting process's namespace.
+    pub fn client_process(&self, handle: u32) -> Option<(u32, u64)> {
+        let client = self.clients[self.client_slot(handle)?]?;
+        (client.pid != 0 && client.process_start != 0).then_some((client.pid, client.process_start))
+    }
+
     /// The process a client was allocated by (`RmClient::ProcID`); 0 for a client the kernel made.
     pub fn client_pid(&self, handle: u32) -> Option<u32> {
         let slot = self.client_slot(handle)?;
@@ -1033,6 +1052,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             handle,
             owner: caller.owner,
             pid: caller.pid,
+            process_start: 0,
             generator: 0,
             share: ShareList::new(),
         });

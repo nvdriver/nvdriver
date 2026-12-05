@@ -57,9 +57,7 @@ unsafe extern "C" {
         dev: *mut u8,
         func: *mut u8,
     ) -> bool;
-    fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
-    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
-    fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
+    fn nv_rs_pci_raise_link_speed(pci: *mut core::ffi::c_void, requested: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1619,31 +1617,17 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
     global
 }
 
-/// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
-/// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
-/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+/// Applies the configured speed ceiling during bring-up, before GPU workloads.
 #[inline(never)]
-pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
-    pci: *mut core::ffi::c_void,
-    io: &mut R,
-    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    delay_us: impl FnMut(u32),
-) -> Option<(
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-)> {
-    let req_gen = effective_force_pcie_gen(pci);
-    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
-        req_gen,
-        device_max,
-        upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
-        io,
-        delay_us,
-    )
+pub(crate) fn apply_opt_in_pcie_gen_override(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    let requested = effective_force_pcie_gen(pci);
+    if (2..=5).contains(&requested) {
+        let status = unsafe { nv_rs_pci_raise_link_speed(pci, requested) };
+        if status != 0 {
+            return Err(status);
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -1658,17 +1642,9 @@ fn run_first_open_stages(
     }
     // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
     #[cfg(not(nv_rs_edu_guest))]
-    if level >= 1 {
-        let pci = lease.pci_token();
-        if effective_force_pcie_gen(pci) >= 2 {
-            let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
-                pci,
-                &mut guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
-        }
+    if level >= 1 && (2..=5).contains(&effective_force_pcie_gen(lease.pci_token())) {
+        let _guard = unsafe { lease.lock_register_io() }?;
+        apply_opt_in_pcie_gen_override(lease.pci_token())?;
     }
     // Level 5+ needs the firmware container. Request it while the register lock
     // is not held (`request_firmware` may sleep).
@@ -2310,12 +2286,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let vram_bytes =
         nv_rs_core::mmu::vram::clamp_vram_bytes(raw_vram_bytes, effective_vram_limit_mb(pci));
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
-        pci,
-        &mut guard,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    apply_opt_in_pcie_gen_override(pci)?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -2859,7 +2830,10 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+pub unsafe extern "C" fn nv_rs_gpu_first_open(
+    key: *const gpu_registry::Key,
+    inventory_only: bool,
+) -> i32 {
     unsafe {
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
@@ -2869,6 +2843,9 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         let result: Result<(), i32> = (|| {
             let lease = gpu_registry::acquire(key.read())?;
             lease.with_open_power(|| {
+                if inventory_only {
+                    return log_register_inventory(&lease);
+                }
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.

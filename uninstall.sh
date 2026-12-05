@@ -60,6 +60,7 @@ for f in \
   /etc/modprobe.d/nvdriver.conf \
   /etc/modules-load.d/nvdriver.conf \
   /etc/udev/rules.d/70-nvdriver.rules \
+  /usr/local/lib/udev/rules.d/62-nvdriver-dev.rules \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf; do

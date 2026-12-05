@@ -18,6 +18,7 @@
 //! created by `mmap` is tracked but never populated), tools, peer access, ATS.
 pub use super::channel_stop::{ChannelStop, TreeHold};
 use super::gpu_ops::Unavailable;
+use super::ioctl::ClientAbi;
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
 use super::status;
 use nv_rs_abi::NvStatus;
@@ -42,6 +43,7 @@ pub fn is_cpu_uuid(uuid: &[u8; 16]) -> bool {
 /// Properties of the running system the handlers depend on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Environment {
+    pub client_abi: ClientAbi,
     /// `uvm_va_space_mm_enabled_system()`: `UVM_CAN_USE_MMU_NOTIFIERS()` and the module
     /// parameter `uvm_enable_va_space_mm`.
     pub va_space_mm: bool,
@@ -57,6 +59,7 @@ impl Environment {
     /// The module of the proprietary package on x86-64 with four-level paging:
     /// `UVM_CAN_USE_MMU_NOTIFIERS()` is 0 in its `uvm_linux.h`.
     pub const PROPRIETARY_BUILD: Self = Self {
+        client_abi: ClientAbi::R580,
         va_space_mm: false,
         pageable_memory: false,
         cpu_va_bits: 48,
@@ -1163,10 +1166,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             else {
                 continue;
             };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.stop_channel_with_hold(backend, gpu, channel)?;
         }
         let keep = self.unstopped_gpus >> gpu & 1 != 0;
         for index in 0..C {
@@ -1337,9 +1337,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_free` -> `uvm_free`.
-    fn free(&mut self, backend: &mut impl Backend, block: &[u8]) -> Result<NvStatus, Unavailable> {
-        let (base, length) = (get64(block, 0), get64(block, 8));
-        if range_invalid(base, length, PAGE_SIZE_4K) {
+    fn free(
+        &mut self,
+        backend: &mut impl Backend,
+        base: u64,
+        requested_length: Option<u64>,
+    ) -> Result<NvStatus, Unavailable> {
+        if requested_length.is_some_and(|length| range_invalid(base, length, PAGE_SIZE_4K)) {
             return Ok(status::INVALID_ADDRESS);
         }
         let Some(index) = self.find(base) else {
@@ -1348,7 +1352,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some(range) = self.ranges[index] else {
             return Ok(status::INVALID_ADDRESS);
         };
-        if range.start != base || range.end != base + length - 1 {
+        let length = range.end - range.start + 1;
+        if range.start != base || requested_length.is_some_and(|requested| requested != length) {
             return Ok(status::INVALID_ADDRESS);
         }
         match range.kind {
@@ -1874,8 +1879,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
-    /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped
-    /// ([`ChannelStop::Unconfirmed`]), as soon as the stop returns: from then on the channels
+    fn stop_channel_with_hold(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        channel: u64,
+    ) -> Result<(), Unavailable> {
+        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate);
+        if !matches!(stop, Ok(ChannelStop::Stopped)) {
+            self.hold_unstopped(backend, gpu)?;
+        }
+        stop.map(|_| ())
+    }
+
+    /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped.
+    /// From then on the channels
     /// of that GPU VA space stay registered and mapped (`unregister_channel`), the backend
     /// frees no memory a mapping in it may reach (`Backend::hold_gpu_va_space`), and when it
     /// goes it is kept whole (`remove_gpu_va_space`). A channel is registered only in a
@@ -1939,8 +1957,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         &mut self,
         backend: &mut impl Backend,
         block: &[u8],
+        client_abi: ClientAbi,
     ) -> Result<NvStatus, Unavailable> {
-        let (client, object) = (get32(block, 0x10), get32(block, 0x14));
+        let offset = match client_abi {
+            ClientAbi::R580 => 0x10,
+            ClientAbi::R620 => 0,
+        };
+        let (client, object) = (get32(block, offset), get32(block, offset + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel
                 .as_ref()
@@ -1950,11 +1973,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.stop_channel_with_hold(backend, gpu, channel.token)?;
             if self.unstopped_gpus >> gpu & 1 != 0 {
                 // The channel, or another one in this GPU VA space, may still run: it stays
                 // registered and mapped until the GPU VA space goes (`remove_gpu_va_space`).
@@ -2355,33 +2374,48 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_va_space_destroy`.
     fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        let mut first_error = None;
         for gpu in 0..MAX_GPUS as u8 {
-            self.remove_gpu_va_space(backend, gpu)?;
+            if let Err(error) = self.remove_gpu_va_space(backend, gpu) {
+                first_error.get_or_insert(error);
+                if let Some(token) = self.gpu_va_space(gpu) {
+                    let _ = backend.keep_gpu_va_space(token);
+                }
+                if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
+                    entry.va_space = None;
+                }
+            }
         }
         for entry in self.ranges.iter_mut() {
-            match *entry {
+            let result = match *entry {
                 Some(Range {
                     start,
                     kind: RangeKind::SemaphorePool { .. },
                     ..
-                }) => {
-                    backend.semaphore_pool_free(start)?;
-                }
+                }) => backend.semaphore_pool_free(start),
                 Some(Range {
                     start,
                     kind: RangeKind::Managed { vma_base, .. },
                     ..
-                }) if start == vma_base => {
-                    backend.managed_unmap(vma_base)?;
-                }
-                _ => {}
+                }) if start == vma_base => backend.managed_unmap(vma_base),
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
             }
             *entry = None;
         }
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
-            if entry.take().is_some() {
-                backend.release_gpu(gpu as u8)?;
+            if entry.take().is_some()
+                && let Err(error) = backend.release_gpu(gpu as u8)
+            {
+                first_error.get_or_insert(error);
             }
+        }
+        for channel in &mut self.channels {
+            // Keep the address opaque so assigning None writes its discriminant
+            // without copying the large channel payload from a temporary.
+            *core::hint::black_box(channel) = None;
         }
         for map in self.maps.iter_mut() {
             *map = core::hint::black_box(None);
@@ -2408,7 +2442,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.tools_counter_mask = 0;
         self.tools_notification_threshold = 1;
         self.tools_tracker_initialized = false;
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -2562,7 +2596,7 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
-    /// `ioctl::route_of(command).size` bytes, and is copied back whatever the status.
+    /// The configured client ABI determines its size. It is copied back whatever the status.
     /// `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by the `uvmFd`
     /// word at offset 0). Returns what the system call returns: 0 or a negative errno.
     pub fn ioctl(
@@ -2577,7 +2611,7 @@ impl<const R: usize, const C: usize> File<R, C> {
             return Ok(0);
         }
         // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_for_abi(command, environment.client_abi) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2704,11 +2738,12 @@ impl<const R: usize, const C: usize> File<R, C> {
 
     /// `uvm_release`.
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
-        if let Self::VaSpace(va_space) = self {
-            va_space.destroy(backend)?;
-        }
+        let result = match self {
+            Self::VaSpace(va_space) => va_space.destroy(backend),
+            _ => Ok(()),
+        };
         *self = Self::Uninitialized;
-        Ok(())
+        result
     }
 }
 
@@ -2753,7 +2788,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_for_abi(command, environment.client_abi) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2917,11 +2952,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     }
 
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
-        if self.kind == 1 {
-            self.va_space.destroy(backend)?;
-        }
+        let result = if self.kind == 1 {
+            self.va_space.destroy(backend)
+        } else {
+            Ok(())
+        };
         self.kind = 0;
-        Ok(())
+        result
     }
 }
 
@@ -3086,13 +3123,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_UNREGISTER_GPU_VASPACE => self.unregister_gpu_va_space(backend, block)?,
             ioctl::UVM_REGISTER_CHANNEL => self.register_channel(backend, block)?,
-            ioctl::UVM_UNREGISTER_CHANNEL => self.unregister_channel(backend, block)?,
+            ioctl::UVM_UNREGISTER_CHANNEL => {
+                self.unregister_channel(backend, block, environment.client_abi)?
+            }
             ioctl::UVM_CREATE_EXTERNAL_RANGE => self.create_external_range(block),
             ioctl::UVM_MAP_EXTERNAL_ALLOCATION => {
                 self.map_external_allocation(environment, backend, block)?
             }
             ioctl::UVM_UNMAP_EXTERNAL => self.unmap_external(backend, block)?,
-            ioctl::UVM_FREE => self.free(backend, block)?,
+            ioctl::UVM_FREE => {
+                let length = (environment.client_abi == ClientAbi::R580).then(|| get64(block, 8));
+                self.free(backend, get64(block, 0), length)?
+            }
             ioctl::UVM_VALIDATE_VA_RANGE => self.validate_va_range(block),
             ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION => {
                 self.map_sked_reflected(environment, backend, block)?

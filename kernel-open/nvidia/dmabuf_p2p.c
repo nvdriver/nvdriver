@@ -28,6 +28,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include "dmabuf_p2p.h"
+#include "rmapi_node.h"
 
 #if defined(NV_RS_HAVE_MODULE_IMPORT_NS_STR) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("DMA_BUF");
@@ -389,12 +390,13 @@ static void nv_rs_dmabuf_unpin_work_fn(struct work_struct *work)
 
         spin_lock(&nv_rs_dmabuf_unpin_lock);
         priv = list_first_entry_or_null(&nv_rs_dmabuf_unpin_list, struct nv_rs_dmabuf_priv, list);
-        if (priv)
-            list_del_init(&priv->list);
         spin_unlock(&nv_rs_dmabuf_unpin_lock);
         if (!priv)
             break;
         nv_rs_dmabuf_unpin_pins(priv->pins, priv->filled_objects);
+        spin_lock(&nv_rs_dmabuf_unpin_lock);
+        list_del_init(&priv->list);
+        spin_unlock(&nv_rs_dmabuf_unpin_lock);
         nv_rs_dmabuf_free_priv(priv);
     }
 }
@@ -556,6 +558,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     struct nv_rs_dmabuf_priv *priv;
     struct dma_buf *dmabuf;
     u64 batch_size;
+    int error;
 
     if (!pins)
         num_pins = total_objects;
@@ -604,11 +607,12 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     /* Held from the removal check to the list insertion: a removal of this device either is
      * already registered (refused here) or registers later and finds the dma-buf listed. */
     mutex_lock(&nv_rs_dmabuf_list_lock);
-    if (nv_rs_dmabuf_removing_locked(pdev)) {
+    error = nv_rs_dmabuf_removing_locked(pdev) ? -ENODEV : nv_rs_rmapi_dmabuf_admit(pdev);
+    if (error) {
         mutex_unlock(&nv_rs_dmabuf_list_lock);
-        /* the pins go back to the caller */
+        /* The pins go back to the caller. */
         nv_rs_dmabuf_free_priv(priv);
-        return ERR_PTR(-ENODEV);
+        return ERR_PTR(error);
     }
     dmabuf = dma_buf_export(&exp_info);
     if (IS_ERR(dmabuf)) {
@@ -786,6 +790,34 @@ static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev, int *seq)
     return listed;
 }
 
+/* The caller holds the RM mutex and has already closed new export admission.
+ * A release either still has a live export or has queued its RM pins. Keep
+ * those pins visible until the worker has actually dropped them. */
+bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev)
+{
+    struct nv_rs_dmabuf_priv *priv;
+    bool busy = false;
+
+    mutex_lock(&nv_rs_dmabuf_list_lock);
+    list_for_each_entry(priv, &nv_rs_dmabuf_list, list) {
+        if (priv->pdev == pdev) {
+            busy = true;
+            goto out;
+        }
+    }
+    spin_lock(&nv_rs_dmabuf_unpin_lock);
+    list_for_each_entry(priv, &nv_rs_dmabuf_unpin_list, list) {
+        if (priv->pdev == pdev) {
+            busy = true;
+            break;
+        }
+    }
+    spin_unlock(&nv_rs_dmabuf_unpin_lock);
+out:
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    return busy;
+}
+
 /* Revokes every dma-buf over `pdev` in passes, so that one slow importer does not keep the
  * others reading: first mark them all revoked (attach, map and faults refuse from then on) and
  * zap their CPU mappings, then invalidate their importers (those whose reservation object is
@@ -942,6 +974,12 @@ int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *pdev,
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1_fd);
 
+/* Keep the public page-table layout unchanged; private lifetime data follows it. */
+struct nv_rs_p2p_owned_table {
+    struct nv_rs_p2p_page_table table;
+    struct pci_dev *pdev;
+};
+
 int nv_rs_p2p_get_pages(struct pci_dev *pdev,
                         u64 bar1_offset,
                         u64 length,
@@ -949,7 +987,9 @@ int nv_rs_p2p_get_pages(struct pci_dev *pdev,
 {
     resource_size_t bar1_start, bar1_len;
     struct nv_rs_p2p_page_table *pt;
+    struct nv_rs_p2p_owned_table *owned;
     u64 count, i;
+    int error;
 
     if (!pdev || !page_table || length == 0)
         return -EINVAL;
@@ -966,13 +1006,20 @@ int nv_rs_p2p_get_pages(struct pci_dev *pdev,
     if (count == 0 || count > (1ULL << 20))
         return -EINVAL;
 
-    pt = kzalloc(sizeof(*pt), GFP_KERNEL);
-    if (!pt)
+    owned = kzalloc(sizeof(*owned), GFP_KERNEL);
+    if (!owned)
         return -ENOMEM;
+    error = nv_rs_rmapi_external_get(pdev);
+    if (error) {
+        kfree(owned);
+        return error;
+    }
+    owned->pdev = pci_dev_get(pdev);
+    pt = &owned->table;
 
     pt->pages = kcalloc((size_t)count, sizeof(struct nv_rs_p2p_page *), GFP_KERNEL);
     if (!pt->pages) {
-        kfree(pt);
+        nv_rs_p2p_free_page_table(pt);
         return -ENOMEM;
     }
 
@@ -1007,7 +1054,13 @@ int nv_rs_p2p_free_page_table(struct nv_rs_p2p_page_table *page_table)
             kfree(page_table->pages[i]);
         kfree(page_table->pages);
     }
-    kfree(page_table);
+    {
+        struct nv_rs_p2p_owned_table *owned =
+            container_of(page_table, struct nv_rs_p2p_owned_table, table);
+        nv_rs_rmapi_external_put(owned->pdev);
+        pci_dev_put(owned->pdev);
+        kfree(owned);
+    }
     return 0;
 }
 EXPORT_SYMBOL(nv_rs_p2p_free_page_table);

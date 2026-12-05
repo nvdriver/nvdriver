@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Configure nvdriver and run the existing development tools."""
+
+import argparse
+from collections import Counter
+import fcntl
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+
+
+CONFIG = Path("/etc/modprobe.d/99-nvdriverctl.conf")
+DEV_MODE = Path("/etc/nvdriver/dev-mode")
+MODULE = Path("/sys/module/nvidia_rs")
+CONFIG_HEADER = "# Managed by nvdriverctl\n"
+PROFILES = {
+    "r580": dict(rm_api="580", driver_version="580.178.04", gsp_abi="580", ga10x_gsp="1"),
+    "r620": dict(rm_api="620", driver_version="620.73.04", gsp_abi="620", ga10x_gsp="0"),
+}
+BDF_PATTERN = r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]"
+
+
+def module_options(config):
+    for line in config.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3:
+            continue
+        command, module, options = fields
+        if command == "options" and module.replace("-", "_") == "nvidia_rs":
+            for option in shlex.split(options, comments=True):
+                key, _, value = option.partition("=")
+                key = key.replace("-", "_")
+                if key in PROFILES["r580"]:
+                    yield key, value
+
+
+def configured_options():
+    result = subprocess.run(
+        ["modprobe", "-c"], capture_output=True, text=True, check=True,
+    )
+    return list(module_options(result.stdout))
+
+
+def profile_options(profile):
+    return [f"{key}={value}" for key, value in PROFILES[profile].items()]
+
+
+def set_profile(profile):
+    directory = os.open(CONFIG.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        write_profile(profile)
+    finally:
+        os.close(directory)
+    print(f"Saved {profile} in {CONFIG} for the next module load through modprobe.")
+    print("Early boot uses the initramfs copy of modprobe configuration when present.")
+
+
+def write_profile(profile):
+    options = PROFILES[profile]
+    line = "options nvidia_rs " + " ".join(profile_options(profile)) + "\n"
+    content = CONFIG_HEADER + line
+    if CONFIG.is_symlink():
+        raise ValueError(f"{CONFIG} is a symbolic link")
+    try:
+        previous = CONFIG.read_text()
+    except FileNotFoundError:
+        previous = ""
+    else:
+        if previous not in {
+            CONFIG_HEADER + "options nvidia_rs " + " ".join(profile_options(name)) + "\n"
+            for name in PROFILES
+        }:
+            raise ValueError(f"{CONFIG} contains settings outside nvdriverctl's profiles")
+
+    # kmod combines options from several files. Keep the single managed line
+    # replaceable, and detect conflicting options supplied by another file.
+    other = Counter(configured_options()) - Counter(module_options(previous))
+    conflicts = [f"{key}={value}" for key, value in other if options[key] != value]
+    if conflicts:
+        raise ValueError("conflicting modprobe options: " + ", ".join(conflicts))
+
+    if previous != content:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=CONFIG.parent, prefix=".nvdriverctl-", delete=False,
+        ) as staged:
+            try:
+                staged.write(content)
+                staged.flush()
+                os.fchmod(staged.fileno(), 0o644)
+                os.replace(staged.name, CONFIG)
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
+
+
+def show_versions():
+    print("Profile  Userspace  UVM ABI  GSP ABI  Runtime")
+    for name, options in PROFILES.items():
+        print(f"{name:7}  {options['driver_version']:10}  {options['rm_api']:7}  "
+              f"{options['gsp_abi']:7}  "
+              f"{'Unified GSP' if name == 'r580' else 'Alternate GSP bring-up'}")
+    print("R620 GSP firmware: 620.70.06 (preferred), 620.73.04 (fallback).")
+    print("Maxwell, Pascal and Volta use the pre-GSP runtime.")
+    print("Profiles describe interface coverage. Hardware validation varies by GPU.")
+
+
+def show_status():
+    print(f"nvidia_rs: {'loaded' if MODULE.is_dir() else 'not loaded'}")
+    for name in PROFILES["r580"]:
+        path = MODULE / "parameters" / name
+        try:
+            value = path.read_text().strip()
+        except FileNotFoundError:
+            continue
+        print(f"  {name}={value if value not in {'', '(null)'} else '(module default)'}")
+    print(f"Development mode: {'on' if DEV_MODE.exists() else 'off'}")
+    options = configured_options()
+    print("Configured version options: " + (
+        ", ".join(f"{key}={value}" for key, value in options) or "(module defaults)"
+    ))
+
+
+def pci_address(value):
+    value = value.lower()
+    if not re.fullmatch(BDF_PATTERN, value):
+        raise argparse.ArgumentTypeError("expected a PCI address such as 0000:01:00.0")
+    return value
+
+
+def run_dev(args):
+    prefix = Path(__file__).resolve().parent.parent
+    # In a checkout the tool lives in tools/. An installed CLI lives in bin/.
+    if not (prefix / "tools" / "dev_mode.sh").is_file():
+        prefix = prefix / "share" / "nvdriver"
+    if args.action in {"on", "off", "status", "migrate"}:
+        script, command = "dev_mode.sh", [args.action]
+    elif args.action == "health":
+        script, command = "dev_health.sh", [args.phase]
+    elif args.action == "unload":
+        script, command = "dev_reload.sh", ["--unload-only"]
+    else:
+        script, command = "dev_reload.sh", ["--check"] if args.check else []
+        module = args.module or prefix / "kernel-open" / "nvidia_rs.ko"
+        if not module.is_file():
+            raise ValueError("pass --module with a built nvidia_rs.ko for the running kernel")
+        module = str(module.resolve())
+        if "=" in module:
+            raise ValueError("the existing reload script requires a module path without '='")
+        command.append(module)
+        if args.profile:
+            parameters = subprocess.run(
+                ["modinfo", "-p", module], capture_output=True, text=True, check=True,
+            )
+            available = {line.partition(":")[0] for line in parameters.stdout.splitlines()}
+            missing = PROFILES[args.profile].keys() - available
+            if missing:
+                raise ValueError(f"{module} lacks profile parameters: {', '.join(sorted(missing))}")
+            command.extend(profile_options(args.profile))
+
+    script_path = prefix / "tools" / script
+    if not script_path.is_file():
+        raise ValueError(f"development tool is missing: {script_path}")
+    env = os.environ.copy()
+    if hasattr(args, "bdf"):
+        env["NV_RS_DEV_RELOAD_BDF"] = args.bdf
+    if getattr(args, "libdir", None):
+        env["NV_RS_CUDA_LIBDIR"] = str(args.libdir.resolve())
+    result = subprocess.run(["sh", str(script_path), *command], cwd=prefix, env=env)
+    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="nvdriverctl", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="show loaded parameters and modprobe configuration")
+    commands.add_parser("versions", help="list the driver's version profiles")
+    version = commands.add_parser("set-version", help="save a version profile for modprobe")
+    version.add_argument("profile", choices=PROFILES)
+    dev = commands.add_parser("dev", help="run development-mode tools")
+    actions = dev.add_subparsers(dest="action", required=True)
+    actions.add_parser("on", help="enable root-only access for newly created device nodes")
+    actions.add_parser("off", help="restore normal access for newly created device nodes")
+    actions.add_parser("status", help="show the configured mode and current device permissions")
+    actions.add_parser("migrate", help="migrate the old development-mode rule if present")
+    health = actions.add_parser("health", help="run the existing health gate")
+    health.add_argument("phase", choices=("pre", "post"), default="pre", nargs="?")
+    health.add_argument("--libdir", type=Path, help="directory containing matched NVIDIA userspace")
+    reload = actions.add_parser("reload", help="reload a built module for one GPU")
+    reload.add_argument("--bdf", type=pci_address, required=True)
+    reload.add_argument("--module", type=Path, help="built nvidia_rs.ko (default in a checkout)")
+    reload.add_argument("--profile", choices=PROFILES, help="pass this profile to insmod")
+    reload.add_argument("--libdir", type=Path, help="directory containing matched NVIDIA userspace")
+    reload.add_argument("--check", action="store_true", help="check module compatibility and current device holders only")
+    unload = actions.add_parser("unload", help="unload the development module for one GPU")
+    unload.add_argument("--bdf", type=pci_address, required=True)
+    unload.add_argument("--libdir", type=Path, help="directory containing matched NVIDIA userspace")
+
+    args = parser.parse_args()
+    try:
+        if args.command == "dev":
+            return run_dev(args)
+        if args.command == "status":
+            show_status()
+        elif args.command == "versions":
+            show_versions()
+        else:
+            set_profile(args.profile)
+    except subprocess.CalledProcessError as error:
+        parser.exit(1, f"nvdriverctl: {(error.stderr or '').strip() or error}\n")
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"nvdriverctl: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

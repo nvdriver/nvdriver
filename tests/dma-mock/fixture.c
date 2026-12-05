@@ -1,6 +1,8 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #include <stdio.h>
+/* The capacity test also attempts an allocation after filling every slot. */
+_Static_assert(MOCK_DMA_RECORDS > NV_RS_DMA_SLOTS, "DMA mock must cover a full context");
 static unsigned assertions;
 #define CHECK(x) do{assertions++;if(!(x)){fprintf(stderr,"failed line%d: %s\n",__LINE__,#x);abort();}}while(0)
 static struct nv_rs_pci device;
@@ -53,4 +55,38 @@ static void atomic_compare_exchange_contract(void)
  CHECK(atomic64_cmpxchg(&value, INT64_MIN, INT64_MAX)==INT64_MIN);
  CHECK(atomic64_read(&value)==INT64_MAX);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+
+static void paged_fallback(void)
+{
+    struct nv_rs_dma_context *context = open_context();
+    static const unsigned char source[] = {1, 2, 3, 4};
+    u64 first, second;
+    unsigned int before = mock_live_allocations;
+
+    mock_max_allocation = PAGE_SIZE;
+    mock_alloc_fail_at = mock_alloc_calls + 3;
+    CHECK(nv_rs_dma_paged_allocate(context, 2 * PAGE_SIZE) == -ENOMEM);
+    CHECK(mock_live_allocations == before);
+    CHECK(nv_rs_dma_context_live(context) == 0);
+    mock_alloc_fail_at = 0;
+    CHECK(nv_rs_dma_paged_allocate(context, 2 * PAGE_SIZE) == 0);
+    CHECK(mock_live_allocations == before + 2);
+    CHECK(nv_rs_dma_context_live(context) == 1);
+    CHECK(nv_rs_dma_context_close(context) == -EBUSY);
+    CHECK(nv_rs_dma_paged_allocate(context, PAGE_SIZE) == -EBUSY);
+    CHECK(nv_rs_dma_paged_address(context, 0, &first) == 0);
+    CHECK(nv_rs_dma_paged_address(context, PAGE_SIZE, &second) == 0);
+    CHECK(second > first + PAGE_SIZE);
+    CHECK(nv_rs_dma_paged_address(context, 2 * PAGE_SIZE, &second) == -EINVAL);
+    CHECK(nv_rs_dma_paged_write(context, PAGE_SIZE - 2, source, sizeof(source)) == 0);
+    CHECK(!memcmp((unsigned char *)context->paged->extents[0].cpu + PAGE_SIZE - 2, source, 2));
+    CHECK(!memcmp(context->paged->extents[1].cpu, source + 2, 2));
+    CHECK(((unsigned char *)context->paged->extents[1].cpu)[2] == 0);
+    CHECK(nv_rs_dma_paged_release(context) == 0);
+    CHECK(nv_rs_dma_paged_release(context) == 0);
+    CHECK(nv_rs_dma_context_close(context) == 0);
+    CHECK(mock_live_allocations == before);
+    mock_max_allocation = SIZE_MAX;
+}
+
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();paged_fallback();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

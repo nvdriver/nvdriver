@@ -15,16 +15,9 @@
 #endif
 #include "dma_adapter.h"
 #define NV_RS_DMA_SLOTS 64
-/*
- * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
- * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
- * 580.178.04 TU10x container and the 30,469,792-byte `.fwimage` is requested in
- * 2 MiB runs whose addresses fill the level-2 PTEs, so the largest single request
- * on that path is one 2 MiB run. The cap is kept as a general upper sanity bound
- * for every caller of this adapter; the real limits remain the device DMA mask and
- * host fragmentation, which can still fail a request with -ENOMEM.
- */
 #define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
+#define NV_RS_DMA_PAGED_MAX_BYTES (128UL * 1024 * 1024)
+#define NV_RS_DMA_HUGE_BYTES (2UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
     size_t allocated;
@@ -32,11 +25,22 @@ struct nv_rs_dma_slot {
     dma_addr_t dma;
     bool mapped;
 };
+struct nv_rs_dma_extent {
+    void *cpu;
+    dma_addr_t dma;
+};
+struct nv_rs_dma_paged {
+    u64 bytes;
+    size_t extent_bytes;
+    unsigned int count;
+    struct nv_rs_dma_extent extents[];
+};
 struct nv_rs_dma_context {
     struct device *device;
     struct nv_rs_pci *pci;
     struct mutex lock;
     u64 mask;
+    struct nv_rs_dma_paged *paged;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
 };
 static atomic64_t nv_rs_dma_next_token = ATOMIC64_INIT(1);
@@ -87,6 +91,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     unsigned int i;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
+    if (ctx->paged) { mutex_unlock(&ctx->lock); return -EBUSY; }
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) { mutex_unlock(&ctx->lock); return -EBUSY; }
     mutex_unlock(&ctx->lock);
@@ -98,11 +103,26 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     kfree(ctx);
     return 0;
 }
+static void free_paged(struct nv_rs_dma_context *ctx, struct nv_rs_dma_paged *paged)
+{
+    while (paged->count) {
+        struct nv_rs_dma_extent *extent = &paged->extents[--paged->count];
+
+        dma_free_coherent(ctx->device, paged->extent_bytes, extent->cpu, extent->dma);
+    }
+    kvfree(paged);
+}
+
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
 {
     unsigned int i, count = 0;
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
+    if (ctx->paged) {
+        free_paged(ctx, ctx->paged);
+        ctx->paged = NULL;
+        ++count;
+    }
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
         struct nv_rs_dma_slot *s = &ctx->slots[i];
         if (!s->cpu) continue;
@@ -125,10 +145,134 @@ unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
     unsigned int i, count = 0;
     if (!ctx) return 0;
     mutex_lock(&ctx->lock);
+    if (ctx->paged) ++count;
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) ++count;
     mutex_unlock(&ctx->lock);
     return count;
+}
+
+static int allocate_paged(struct nv_rs_dma_context *ctx, u64 bytes,
+                          size_t extent_bytes, gfp_t flags)
+{
+    unsigned int count = (bytes + extent_bytes - 1) / extent_bytes;
+    struct nv_rs_dma_paged *paged;
+    int error;
+
+    paged = kvzalloc(sizeof(*paged) + count * sizeof(*paged->extents), GFP_KERNEL);
+    if (!paged)
+        return -ENOMEM;
+    paged->bytes = bytes;
+    paged->extent_bytes = extent_bytes;
+    while (paged->count < count) {
+        struct nv_rs_dma_extent *extent = &paged->extents[paged->count];
+        u64 last;
+
+        extent->cpu = dma_alloc_coherent(ctx->device, extent_bytes, &extent->dma, flags);
+        if (!extent->cpu) {
+            error = -ENOMEM;
+            goto failed;
+        }
+        ++paged->count;
+        if (nv_rs_pci_is_removed(ctx->pci)) {
+            error = -ENODEV;
+            goto failed;
+        }
+        if (((u64)extent->dma & (PAGE_SIZE - 1)) ||
+            check_add_overflow((u64)extent->dma, (u64)extent_bytes - 1, &last) ||
+            last > ctx->mask) {
+            error = -ERANGE;
+            goto failed;
+        }
+        memset(extent->cpu, 0, extent_bytes);
+    }
+    ctx->paged = paged;
+    return 0;
+
+failed:
+    free_paged(ctx, paged);
+    return error;
+}
+
+int nv_rs_dma_paged_allocate(struct nv_rs_dma_context *ctx, u64 bytes)
+{
+    int error;
+
+    if (!ctx || !bytes || bytes > NV_RS_DMA_PAGED_MAX_BYTES)
+        return -EINVAL;
+    mutex_lock(&ctx->lock);
+    if (nv_rs_pci_is_removed(ctx->pci)) {
+        error = -ENODEV;
+    } else if (ctx->paged) {
+        error = -EBUSY;
+    } else {
+        error = allocate_paged(ctx, bytes, NV_RS_DMA_HUGE_BYTES,
+                               GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+        if (error == -ENOMEM)
+            error = allocate_paged(ctx, bytes, PAGE_SIZE, GFP_KERNEL);
+    }
+    mutex_unlock(&ctx->lock);
+    return error;
+}
+
+int nv_rs_dma_paged_address(struct nv_rs_dma_context *ctx, u64 offset, u64 *address)
+{
+    struct nv_rs_dma_paged *paged;
+    int error = 0;
+
+    if (!ctx || !address)
+        return -EINVAL;
+    mutex_lock(&ctx->lock);
+    paged = ctx->paged;
+    if (!paged || offset >= paged->bytes)
+        error = -EINVAL;
+    else
+        *address = paged->extents[offset / paged->extent_bytes].dma +
+                   offset % paged->extent_bytes;
+    mutex_unlock(&ctx->lock);
+    return error;
+}
+
+int nv_rs_dma_paged_write(struct nv_rs_dma_context *ctx, u64 offset,
+                          const void *source, u64 bytes)
+{
+    struct nv_rs_dma_paged *paged;
+    const unsigned char *input = source;
+    u64 end;
+
+    if (!ctx || (!source && bytes) || check_add_overflow(offset, bytes, &end))
+        return -EINVAL;
+    mutex_lock(&ctx->lock);
+    paged = ctx->paged;
+    if (!paged || end > paged->bytes) {
+        mutex_unlock(&ctx->lock);
+        return -EINVAL;
+    }
+    while (offset < end) {
+        u64 index = offset / paged->extent_bytes;
+        u64 within = offset % paged->extent_bytes;
+        size_t chunk = min_t(u64, end - offset, paged->extent_bytes - within);
+
+        memcpy((unsigned char *)paged->extents[index].cpu + within, input, chunk);
+        input += chunk;
+        offset += chunk;
+    }
+    dma_wmb();
+    mutex_unlock(&ctx->lock);
+    return 0;
+}
+
+int nv_rs_dma_paged_release(struct nv_rs_dma_context *ctx)
+{
+    if (!ctx)
+        return -EINVAL;
+    mutex_lock(&ctx->lock);
+    if (ctx->paged) {
+        free_paged(ctx, ctx->paged);
+        ctx->paged = NULL;
+    }
+    mutex_unlock(&ctx->lock);
+    return 0;
 }
 void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
 {

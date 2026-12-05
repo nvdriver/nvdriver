@@ -83,7 +83,7 @@ pub const IMPLEMENTED: [u32; 20] = [
     CMD_SET_INHERITED_SHARE_POLICY,
 ];
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
 
 /// Strings the original returns for 0x13e and 0x101 (read from its replies under emulation).
 /// A driver that presents the 580.178.04 interface has to report this identity: the
@@ -153,6 +153,7 @@ pub struct VersionStore {
     /// An auto-mode `0xd2` negotiation has set the reported version at least once.
     auto_negotiated: AtomicBool,
     strict_check: AtomicBool,
+    client_abi: AtomicU16,
 }
 
 impl Default for VersionStore {
@@ -173,6 +174,7 @@ impl VersionStore {
             auto_mode: AtomicBool::new(false),
             auto_negotiated: AtomicBool::new(false),
             strict_check: AtomicBool::new(false),
+            client_abi: AtomicU16::new(0),
         }
     }
 
@@ -310,6 +312,11 @@ impl VersionStore {
         self.auto_mode.load(Ordering::Acquire)
     }
 
+    /// Bind version negotiation to the Linux UVM ioctl layout selected at module init.
+    pub fn set_client_abi(&self, abi: u16) {
+        self.client_abi.store(abi, Ordering::Release);
+    }
+
     pub fn set_strict_check(&self, strict: bool) {
         self.strict_check.store(strict, Ordering::Release);
     }
@@ -407,7 +414,14 @@ impl VersionStore {
         }
 
         if !strict && (exact || relaxed) {
-            if let Some(in_len) = parse_cstr_version(&request.version_string) {
+            let client_abi = self.client_abi.load(Ordering::Acquire);
+            let version = &request.version_string;
+            let compatible = match client_abi {
+                580 => version.starts_with(b"580."),
+                620 => version.starts_with(b"620."),
+                _ => true,
+            };
+            if let Some(in_len) = parse_cstr_version(version).filter(|_| compatible) {
                 let mut neg = [0u8; 64];
                 let mut i = 0usize;
                 while i < in_len {
@@ -443,17 +457,13 @@ impl VersionStore {
                 let cfg_len = self.copy_configured(&mut cfg_buf);
                 echoed_match = matches_cstr(&cfg_buf[..cfg_len]);
             }
-            if echoed_match {
-                if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
-                    return -22;
-                }
-                return 0;
+            if !echoed_match {
+                Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
             }
-            Self::rewrite_mismatch_reply(&mut request.version_string, active_ver);
             if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
                 return -22;
             }
-            return -22;
+            return if echoed_match { 0 } else { -22 };
         }
 
         let mut matched = false;
@@ -893,7 +903,7 @@ pub fn attach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` [A][O], 176 bytes).
+/// 0x127 `NV0000_CTRL_CMD_P2P_GET_CAPS_V2` (`_nv019707rm` `[A][O]`, 176 bytes).
 pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 176 {
         return status::INVALID_PARAM_STRUCT;
@@ -1986,6 +1996,50 @@ pub(crate) mod tests {
         }
         let unterminated = [b'5'; 64];
         assert_eq!(parse_cstr_version(&unterminated), None);
+    }
+
+    #[test]
+    fn version_negotiation_stays_on_the_selected_uvm_abi() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+
+        for (abi, version, matching, other) in [
+            (
+                580,
+                &b"580.178.04"[..],
+                &b"580.196.07"[..],
+                &b"620.73.04"[..],
+            ),
+            (
+                620,
+                &b"620.73.04"[..],
+                &b"620.70.06"[..],
+                &b"580.196.07"[..],
+            ),
+        ] {
+            for auto in [false, true] {
+                let store = VersionStore::new();
+                store.set_client_abi(abi);
+                store.set_auto_mode(auto);
+                store.set_configured(version);
+                store.set_override(version);
+
+                let mut wrong = make_version_ioctl(0, other);
+                assert_eq!(
+                    store.perform_version_check(&mut wrong, None, |_| {
+                        panic!("cross-ABI client must not negotiate")
+                    }),
+                    -22
+                );
+                let reply = RmApiVersion::decode(&wrong).unwrap();
+                assert_eq!(read_cstr(&reply.version_string), version);
+
+                let mut accepted = make_version_ioctl(0, matching);
+                assert_eq!(
+                    store.perform_version_check(&mut accepted, None, |value| value == matching),
+                    0
+                );
+            }
+        }
     }
 
     #[test]

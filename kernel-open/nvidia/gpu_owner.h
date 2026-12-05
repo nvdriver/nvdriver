@@ -15,8 +15,13 @@ int nv_rs_gpu_owner_queue_init(void);
 void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
-/* Exclusive probe owns a newly published owner through registration. */
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
+enum nv_rs_gpu_open_mode {
+    NV_RS_GPU_OPEN_RMAPI,
+    NV_RS_GPU_OPEN_INVENTORY,
+    NV_RS_GPU_OPEN_STANDALONE,
+};
+/* Exclusive probe selects the diagnostic mode before publishing the node. */
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *, enum nv_rs_gpu_open_mode);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
@@ -68,7 +73,7 @@ void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, 
 void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 state_a, u32 state_b);
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
@@ -91,9 +96,7 @@ size_t nv_rs_ga100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 u32 nv_rs_force_pcie_gen(void);
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
-u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
-int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
+int nv_rs_pci_raise_link_speed(struct nv_rs_pci *pci, u32 requested);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);

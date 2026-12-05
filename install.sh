@@ -172,6 +172,15 @@ if sb_enabled; then
   done
 fi
 
+sudo install -Dm0755 tools/nvdriverctl /usr/local/bin/nvdriverctl
+for script in dev_mode.sh dev_health.sh dev_reload.sh bind_dev_nodes.sh; do
+  sudo install -Dm0755 "tools/$script" "/usr/local/share/nvdriver/tools/$script"
+done
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  sudo install -Dm0644 packaging/arch/62-nvdriver-dev.rules \
+    /usr/local/lib/udev/rules.d/62-nvdriver-dev.rules
+  sudo sh tools/dev_mode.sh migrate || echo "WARNING: review the local development-mode override before switching modes." >&2
+fi
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -273,6 +282,7 @@ for ko in "${KO_FILES[@]}"; do
 done
 sudo depmod -a "$KREL"
 
+
 if [ "$CONFIGURE_MODPROBE" = "1" ]; then
   echo "== configure modprobe & autoload =="
   {
@@ -325,7 +335,7 @@ KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
 SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/nvdriver/dev-mode", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi

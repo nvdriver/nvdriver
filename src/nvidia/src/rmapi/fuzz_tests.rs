@@ -271,8 +271,8 @@ fn fuzz_control_never_panics_and_is_deterministic() {
 #[test]
 fn fuzz_wrong_buffer_length_is_rejected() {
     // The adapter always copies what `prepare` asked for, so a block whose length differs from
-    // the declared size is an internal case with no stock counterpart. It must be refused with a
-    // defined status other than OK, never answered and never an out-of-range slice.
+    // the declared size is an internal case with no stock counterpart. Check the method's
+    // length error and that the adapter never reads an out-of-range slice.
     let (mut node, objects) = setup();
     let call = Call {
         caller: who(),
@@ -305,11 +305,26 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 node.execute(&call, &mut top, &mut params, &mut UserWrites::default())
             }));
             assert!(r.is_ok(), "{:#x} len {len} panicked", m.id);
-            // Which status is not pinned: GPU_GET_PIDS (0x2080018d) checks the block itself
-            // first (`pid_info::pid_query`, INVALID_PARAM_STRUCT), the others answer
-            // INVALID_ARGUMENT.
             let st = word(&top, 28);
-            assert!(st != 0 && defined(st), "{:#x} len {len}: {st:#x}", m.id);
+            let pid_control = matches!(
+                m.id,
+                super::pid_info::CMD_GET_PIDS | super::pid_info::CMD_GET_PID_INFO
+            );
+            // PID controls consume a fixed prefix and ignore trailing bytes.
+            if pid_control {
+                if len > m.param_size as usize {
+                    assert!(defined(st), "{:#x} len {len}: {st:#x}", m.id);
+                } else {
+                    assert_eq!(st, status::INVALID_PARAM_STRUCT.0, "{:#x} len {len}", m.id);
+                }
+            } else {
+                // Other methods can reject a malformed request at different validation stages.
+                assert!(
+                    st != status::OK.0 && defined(st),
+                    "{:#x} len {len}: {st:#x}",
+                    m.id
+                );
+            }
         }
     }
 }

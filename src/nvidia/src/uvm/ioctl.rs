@@ -11,6 +11,13 @@
 //! overwrites `rmStatus`, runs the handler and copies the whole block back. The ioctl
 //! system call itself returns 0 whenever that copy succeeded.
 
+/// Userspace UVM ioctl layout, independent of the GSP firmware ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAbi {
+    R580,
+    R620,
+}
+
 /// One entry of the routing table of `uvm_ioctl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -344,6 +351,24 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
         .iter()
         .chain(EXT_ROUTES.iter())
         .find(|route| route.command == command)
+}
+
+pub fn route_for_abi(command: u32, abi: ClientAbi) -> Option<&'static Route> {
+    // 620.73.04 uvm_ioctl.h removed the leading channel GPU UUID and the free length.
+    static UNREGISTER_CHANNEL_R620: Route = route(
+        UVM_UNREGISTER_CHANNEL,
+        "UVM_UNREGISTER_CHANNEL",
+        0x0c,
+        0x08,
+        true,
+        false,
+    );
+    static FREE_R620: Route = route(UVM_FREE, "UVM_FREE", 0x10, 0x08, true, false);
+    match (abi, command) {
+        (ClientAbi::R620, UVM_UNREGISTER_CHANNEL) => Some(&UNREGISTER_CHANNEL_R620),
+        (ClientAbi::R620, UVM_FREE) => Some(&FREE_R620),
+        _ => route_of(command),
+    }
 }
 
 /// Linux error numbers the module returns from the system call itself.

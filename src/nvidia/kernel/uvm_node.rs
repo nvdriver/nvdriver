@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_void};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
-use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
@@ -17,6 +17,7 @@ use nv_rs_core::uvm::va_space::{
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
 unsafe extern "C" {
+    fn nv_rs_uvm_uses_r620() -> bool;
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
     fn nv_rs_uvm_alloc_pt_page_for_dev(
@@ -874,7 +875,7 @@ impl Backend for KernelUvmBackend {
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
         if st != status::OK {
-            return Ok(());
+            return self.keep_gpu_va_space(gpu_va_space);
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
@@ -1296,7 +1297,8 @@ impl Backend for KernelUvmBackend {
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
+        unsafe { rmapi_node::stop_channel_context(client, handle, immediate) }
+            .map_err(|_| Unavailable("GSP channel stop failed"))
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
@@ -1991,6 +1993,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     }
 }
 
+fn client_abi() -> ClientAbi {
+    if unsafe { nv_rs_uvm_uses_r620() } {
+        ClientAbi::R620
+    } else {
+        ClientAbi::R580
+    }
+}
+
 /// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
 /// or `-ENOSYS` for an unknown command.
 ///
@@ -2006,7 +2016,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for_abi(command, client_abi()) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -2047,7 +2057,10 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
+            &Environment {
+                client_abi: client_abi(),
+                ..Environment::PROPRIETARY_BUILD
+            },
             &mut backend,
             command,
             slice,
@@ -2101,7 +2114,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
         if offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for_abi(command, client_abi()) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
@@ -2175,8 +2188,10 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let mut backend = KernelUvmBackend::default();
         let _ = (&mut *file).release(&mut backend);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        let kept = keeps_memory(owner);
-        if kept {
+        if (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .any(|tree| tree.active && tree.owner == owner)
+        {
             // a held or kept page tree may still map them (`hold_gpu_va_space`, `keep_gpu_va_space`)
             pools.disown_all_for_owner(owner);
         } else {
@@ -2184,12 +2199,12 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         }
         // managed pages go only once unmapped from every tree of the file, a kept one included
         free_managed_ranges_for_owner(owner, true);
-        if kept {
-            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-            for tree in trees.iter_mut() {
-                if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
-                    tree.owner = KEPT_OWNER;
-                }
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        for tree in trees.iter_mut() {
+            if tree.active && tree.owner == owner {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                tree.owner = KEPT_OWNER;
             }
         }
         drain_deferred_tlb_and_frees(true);

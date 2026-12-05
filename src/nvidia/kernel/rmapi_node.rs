@@ -1688,13 +1688,13 @@ pub(crate) unsafe fn bind_channel_context(
 /// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
 /// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM. `Unconfirmed`
 /// only for a GSP-RM channel whose STOP_CHANNEL and EVICT_CTX both went unanswered (`ga10x_objects::stop_channel`);
-/// the GV100 path below evicts synchronously and is `Stopped`, as before.
+/// the GV100 path below evicts synchronously and propagates an eviction error.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
     handle: u32,
     immediate: bool,
-) -> nv_rs_core::uvm::channel_stop::ChannelStop {
+) -> Result<nv_rs_core::uvm::channel_stop::ChannelStop, nv_rs_abi::NvStatus> {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
@@ -1703,7 +1703,7 @@ pub(crate) unsafe fn stop_channel_context(
         }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return ChannelStop::Stopped;
+            return Ok(ChannelStop::Stopped);
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
@@ -1714,11 +1714,14 @@ pub(crate) unsafe fn stop_channel_context(
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     use nv_rs_core::rmapi::channel::Engine;
-                    let _ = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    let status = eng.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+                    if status != nv_rs_core::rmapi::status::OK {
+                        return Err(status);
+                    }
                 }
             }
         }
-        ChannelStop::Stopped
+        Ok(ChannelStop::Stopped)
     }
 }
 
@@ -2888,7 +2891,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            crate::ga10x::end(gpu_id);
+            if let Err(e) = crate::ga10x::end(gpu_id) {
+                return e;
+            }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
@@ -3852,6 +3857,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
+        if value == 0
+            && matches!(escape, nv_rs_core::rmapi::escape::RM_ALLOC | nv_rs_core::rmapi::escape::RM_ALLOC_OBJECT)
+        {
+            let word = |offset| nv_rs_core::gpu::ga10x_gsp::rd32(top, offset).unwrap_or(0);
+            let status_offset = nv_rs_core::rmapi::node::status_offset(escape, top.len());
+            if status_offset.is_some_and(|offset| word(offset) == 0)
+                && nv_rs_core::rmapi::escape::is_client_class(word(12))
+            {
+                unsafe extern "C" {
+                    fn nv_rs_os_process_start() -> u64;
+                }
+                (&mut *node)
+                    .server
+                    .record_client_process_start(word(8), nv_rs_os_process_start());
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
                 &mut *node,
@@ -4208,6 +4230,43 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
     }
 }
 
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_open_count(node: *mut Node, minor: u32) -> i32 {
+    if !valid(node) {
+        return EINVAL;
+    }
+    unsafe { (&*node).gpus.open_count(minor) }
+        .map(|n| n.min(i32::MAX as u32) as i32)
+        .unwrap_or(-19)
+}
+
+/// # Safety
+/// The caller holds the node mutex and excludes new opens/runtime starts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_prepare_reload(node: *mut Node, minor: u32) -> i32 {
+    match unsafe { nv_rs_rmapi_gpu_open_count(node, minor) } {
+        count if count < 0 => return count,
+        0 => {}
+        _ => return -16,
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let Some(gpu_id) = (unsafe { (&*node).gpus.gpu_id_of_minor(minor) }) else {
+            return -19;
+        };
+        if !crate::ga10x::gsp_enabled() {
+            return -95;
+        }
+        crate::ga10x::prepare_reload(gpu_id).err().unwrap_or(0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        -95
+    }
+}
+
 /// Number of BAR0 registers the first open of a GV100's device node reads
 /// (`node::ATTACH_REGISTERS`: the Jtag word 0x1373a0 and the display fuse word 0x21c04 of
 /// the original's attach-time presence check of the display engines, then the eleven
@@ -4356,20 +4415,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
-fn auto_default_version_for_abi() -> &'static [u8] {
-    #[cfg(not(nv_rs_edu_guest))]
-    {
-        match crate::gsp_bringup::gsp_abi() {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
-        }
-    }
-    #[cfg(nv_rs_edu_guest)]
-    {
-        b"580.178.04"
-    }
-}
-
 /// Configures strict stock `NV_ESC_CHECK_VERSION_STR` matching (`strict_version_check`
 /// module param; default `false`).
 #[unsafe(no_mangle)]
@@ -4405,14 +4450,17 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
     }
 }
 
-/// Sets an optional runtime override for the reported NVIDIA driver version string.
-/// Empty or `"auto"` enables auto-selection from `gsp_abi` (`620.73.04` / `580.178.04`)
-/// and adopts valid versions negotiated by userspace clients.
+/// Sets the reported driver version and the Linux client ABI used for negotiation.
 ///
 /// # Safety
 /// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
+pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(
+    ptr: *const u8,
+    len: usize,
+    client_abi: u16,
+    auto_version: bool,
+) {
     unsafe {
         let raw = if ptr.is_null() || len == 0 {
             &[][..]
@@ -4421,23 +4469,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
             let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
             &s[..end]
         };
-        let is_auto = raw.is_empty()
-            || (raw.len() == 4
-                && raw[0] == b'a'
-                && raw[1] == b'u'
-                && raw[2] == b't'
-                && raw[3] == b'o');
         let _ver_guard = VersionLockGuard::acquire();
-        if is_auto {
-            let default_ver = auto_default_version_for_abi();
-            nv_rs_core::rmapi::client::set_auto_driver_version(true);
-            nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
-            nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
-        } else {
-            nv_rs_core::rmapi::client::set_auto_driver_version(false);
-            nv_rs_core::rmapi::client::set_configured_driver_version(raw);
-            nv_rs_core::rmapi::client::set_driver_version_override(raw);
-        }
+        use nv_rs_core::rmapi::client;
+        client::global_version_store().set_client_abi(client_abi);
+        client::set_auto_driver_version(auto_version);
+        client::set_configured_driver_version(raw);
+        client::set_driver_version_override(raw);
     }
 }
 

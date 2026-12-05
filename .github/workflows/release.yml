@@ -1,0 +1,77 @@
+name: Arch Linux release assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag from this branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm git linux linux-headers python rustup kmod zstd pahole
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Record the source commit
+        id: source
+        run: printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build and stage modules
+        run: |
+          packaging/arch/build-release.sh "$TAG" dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: arch-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      SOURCE_COMMIT: ${{ needs.build.outputs.source_commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag on the default branch
+        run: |
+          tag_commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if [ "$tag_commit" != "$SOURCE_COMMIT" ] || ! git merge-base --is-ancestor "$tag_commit" HEAD; then
+            echo "Release tag $TAG must still point to the built commit on the default branch." >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: arch-linux-x86_64
+          path: dist
+      - name: Upload release assets
+        run: |
+          cd dist
+          sha256sum --check -- *.sha256
+          gh release upload --repo "$GITHUB_REPOSITORY" -- "$TAG" *.tar.zst *.sha256

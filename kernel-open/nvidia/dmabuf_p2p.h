@@ -115,6 +115,7 @@ struct nv_rs_dmabuf_removal {
  * the importers. Then, with the lock held and before the GPU leaves the RM, drop their pins
  * (nv_rs_dmabuf_drop_pdev_pins(), which never waits), and once the device is gone end the
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
+bool nv_rs_dmabuf_pdev_busy(struct pci_dev *pdev);
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);

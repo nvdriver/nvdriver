@@ -123,6 +123,13 @@ Notes:
 
 ## Quick Start
 
+### Arch Linux (AUR)
+
+```sh
+yay -S nvdriver-git
+```
+
+The AUR package currently targets NVIDIA R580 (`580.196.07`), with R620 support still in development.
 For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, NixOS, Secure Boot, troubleshooting, and rollback), see [docs/INSTALL.md](docs/INSTALL.md).
 
 ### Prerequisites
@@ -167,15 +174,16 @@ Key module parameters:
 - `live_pci_irq=1` *(default)*: Enables storm-guarded hardware MSI-X/PCI IRQ handling across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`0` to disable).
 - `enable_resizable_bar=1` *(default)*: Expands BAR1 to the largest supported ReBAR aperture automatically.
 - `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
-- `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.
+- `force_pcie_gen=0` *(module default; AUR sets `5`)* controls the PCIe link upgrade during bring-up. The driver selects a generation supported by both ends of the link and accepts per-GPU overrides via `force_pcie_gen_map`.
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
 - `gsp_abi=620` *(default)*: Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat).
-- `driver_version=auto` *(default)* & `strict_version_check=0` *(default)*: Automatically negotiates userspace NVML/`libcuda` version strings per open file (`driver_version=<ver>` pins a specific string; `strict_version_check=1` restores strict stock version matching).
+- `driver_version` defaults to the version selected by `rm_api`. Version negotiation stays within the selected ABI. Set `driver_version=auto` to also update the module's reported version when a compatible client connects, or set `strict_version_check=1` for strict stock version matching.
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
+- `rm_api=580` *(default)* — Selects the userspace UVM ioctl layout (`580` or `620`). The reported version defaults to `580.178.04` or `620.73.04` respectively. Set `driver_version` to override the reported string.
 
 ### Bare-Metal Setup (GV100 / Pre-GSP)
 1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
@@ -194,6 +202,52 @@ Key module parameters:
    install nvidia_uvm /bin/false
    ```
 3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` -> `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
+
+### Manage nvdriver with `nvdriverctl`
+
+Use `./tools/nvdriverctl` in a checkout or `nvdriverctl` after installing it.
+The CLI requires Python 3.
+
+```sh
+nvdriverctl versions
+nvdriverctl status
+sudo nvdriverctl set-version r580
+nvdriverctl dev status
+nvdriverctl dev on
+nvdriverctl dev health pre
+nvdriverctl dev reload --bdf 0000:01:00.0 --module /path/to/nvidia_rs.ko --profile r580 --libdir /path/to/r580-userspace
+nvdriverctl dev off
+```
+
+`set-version` writes `/etc/modprobe.d/99-nvdriverctl.conf` for the next load
+through modprobe. It reports conflicting version parameters from other
+modprobe files so they can be reconciled. If the module is loaded from an
+initramfs, regenerate that image with your distribution's tooling before
+booting. `status` shows the running module parameters and modprobe options
+separately.
+
+`r580` pairs 580.178.04 userspace with the unified R580 GSP runtime. `r620`
+selects the alternate GSP bring-up path with 620.73.04 userspace. Its GSP
+loader accepts firmware 620.70.06 and 620.73.04. The profiles describe
+interfaces, with physical validation tracked in [the handoff](HANDOFF.md).
+
+`dev on` creates `/etc/nvdriver/dev-mode`. The packaged udev rule gives newly
+created nvdriver device nodes root-only access while that file exists.
+`dev off` removes the marker, and `dev status` shows the configured mode and
+the current node permissions. Open file descriptors retain access until their
+owners close them. If nvdriver loads from the initramfs, rebuild that image
+after changing the marker so early device creation sees the new setting.
+`dev migrate` converts the old rule installed by nvdriver into the marker.
+Other rules in `/etc/udev/rules.d` remain under the administrator's control.
+
+`dev reload` and `dev unload --bdf BDF` use the existing single-GPU reload
+script and health checks. Reload uses `insmod`, so pass `--profile` to apply
+one of the version profiles to that invocation. The paired userspace selected
+with `--libdir` is used for both pre-unbind and post-load NVML checks. Keep it
+compatible with the loaded module and the candidate when doing a live reload.
+Add `--check` to `dev reload` to check the candidate module, the firmware
+shutdown interface and current NVIDIA device holders before attempting a reload.
+The check leaves services and the loaded module running.
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:

@@ -482,6 +482,11 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
     return error;
 }
 
+bool nv_rs_pci_permanently_disconnected(struct nv_rs_pci *p)
+{
+    return p && pci_dev_is_disconnected(p->pdev);
+}
+
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
 {
     /* Called under the same GPU operation lock that serializes removal. */

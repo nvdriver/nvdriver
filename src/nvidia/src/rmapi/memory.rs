@@ -383,24 +383,27 @@ pub struct Extent {
     pub last: u64,
 }
 
-/// In-place O(N log N) heapsort of `Extent`s by `base` (zero recursion, zero extra stack,
-/// zero `memcpy`/`memmove`).
 fn sort_extents_by_base(extents: &mut [Extent]) {
-    let n = extents.len();
+    heap_sort_by_key(extents, |extent| extent.base);
+}
+
+/// In-place O(N log N) heapsort without recursion or allocation.
+fn heap_sort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    let n = items.len();
     if n < 2 {
         return;
     }
-    let sift_down = |a: &mut [Extent], mut root: usize, end: usize| loop {
+    let sift_down = |a: &mut [T], mut root: usize, end: usize| loop {
         let left = root * 2 + 1;
         if left >= end {
             break;
         }
         let mut largest = root;
-        if a[left].base > a[largest].base {
+        if key(&a[left]) > key(&a[largest]) {
             largest = left;
         }
         let right = left + 1;
-        if right < end && a[right].base > a[largest].base {
+        if right < end && key(&a[right]) > key(&a[largest]) {
             largest = right;
         }
         if largest == root {
@@ -412,13 +415,13 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     let mut start = n / 2;
     while start > 0 {
         start -= 1;
-        sift_down(extents, start, n);
+        sift_down(items, start, n);
     }
     let mut end = n;
     while end > 1 {
         end -= 1;
-        extents.swap(0, end);
-        sift_down(extents, 0, end);
+        items.swap(0, end);
+        sift_down(items, 0, end);
     }
 }
 
@@ -2100,6 +2103,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
+    video_backing_scratch: DynVec<(u64, u64, u32), A>,
     scatter_id_scratch: DynVec<u32, A>,
     /// Cached sorted, disjoint, maximally-merged occupied video extents for `video_cache_gpu`.
     /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
@@ -2167,6 +2171,7 @@ impl<A: RmAlloc> Table<A> {
             export_pins: Slab::new(),
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
+            video_backing_scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             video_cache_gpu: 0,
             video_cache_valid: false,
@@ -3302,6 +3307,72 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+    /// Per-process VRAM accounting for a non-partitioned GPU. Like the stock
+    /// `_gpuCollectMemInfo`, classify each live memory handle by its backing's
+    /// duplicate count and whether the handle owns that backing.
+    pub fn process_video_usage(
+        &mut self,
+        gpu: u32,
+        mut matches_client: impl FnMut(u32) -> bool,
+    ) -> Result<[u64; 3], NvStatus> {
+        let mut totals = [0u64; 3];
+        self.visit_video_usage(
+            gpu,
+            &mut totals,
+            |_, client| matches_client(client).then_some(client),
+            |totals, _, bucket, bytes| totals[bucket] = totals[bucket].saturating_add(bytes),
+        )?;
+        Ok(totals)
+    }
+
+    /// Classifies each selected live video handle once, checking aliases
+    /// across all clients. The visitor receives its process key, bucket and size.
+    pub fn visit_video_usage<T>(
+        &mut self,
+        gpu: u32,
+        totals: &mut T,
+        mut select: impl FnMut(&T, u32) -> Option<u32>,
+        mut account: impl FnMut(&mut T, u32, usize, u64),
+    ) -> Result<(), NvStatus> {
+        // Same backing identity as backing_shares_resource, with the GPU prefiltered.
+        let video_key = |object: &Object| match object.backing {
+            Backing::Video {
+                offset,
+                bytes,
+                scatter_id,
+                ..
+            } if object.gpu == gpu && object.handle != 0 => Some((offset, bytes, scatter_id)),
+            _ => None,
+        };
+        self.video_backing_scratch.clear();
+        for key in self.objects.iter().flatten().filter_map(video_key) {
+            if key.1 != 0 && !self.video_backing_scratch.try_push(key) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        heap_sort_by_key(self.video_backing_scratch.as_mut_slice(), |key| *key);
+        let sorted = self.video_backing_scratch.as_slice();
+        for object in self.objects.iter().flatten() {
+            let Some(key) = video_key(object) else {
+                continue;
+            };
+            let Some(process) = select(totals, object.client) else {
+                continue;
+            };
+            let first = sorted.partition_point(|other| *other < key);
+            let shared = key.1 != 0 && sorted.get(first + 1) == Some(&key);
+            let bucket = if !shared {
+                0
+            } else if object.duped {
+                2
+            } else {
+                1
+            };
+            account(totals, process, bucket, object.size);
+        }
+        Ok(())
+    }
+
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
     /// still retained in the table.
     pub fn has_system_orphan(&self, pages: OsToken) -> bool {
@@ -4077,6 +4148,15 @@ mod tests {
                 duped: true,
             })
             .unwrap();
+        assert_eq!(
+            table.process_video_usage(7, |client| client == 1),
+            Ok([0, 0x1000_0000, 0])
+        );
+        assert_eq!(
+            table.process_video_usage(7, |client| client == 2),
+            Ok([0, 0, 0x1000_0000])
+        );
+        assert_eq!(table.process_video_usage(9, |_| true), Ok([0; 3]));
         assert_eq!(table.video_allocated_bytes(7), Ok(0x1000_0000));
         assert_eq!(
             table.video_heap_stats(7, region),
@@ -4634,6 +4714,36 @@ mod tests {
         // Must land at 0, below the merged extent [0x10_0000, 0x4f_ffff]; without merging,
         // the descending walk would hand out 0x0040_0000 inside the first extent.
         assert_eq!(granted.offset, 0);
+    }
+
+    #[test]
+    fn process_video_usage_distinguishes_scatter_chains_and_ignores_orphans() {
+        let mut table: Table = Table::new();
+        for (client, handle, gpu, scatter_id) in
+            [(1, 1, 7, 4), (2, 2, 7, 5), (3, 0, 7, 4), (4, 4, 8, 4)]
+        {
+            table
+                .insert(Object {
+                    client,
+                    handle,
+                    gpu,
+                    size: PAGE_4K,
+                    backing: Backing::Video {
+                        offset: PAGE_4K,
+                        bytes: PAGE_4K,
+                        page: PAGE_4K,
+                        pte_kind: 0,
+                        scatter_id,
+                    },
+                    p2p: 0,
+                    duped: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            table.process_video_usage(7, |_| true),
+            Ok([2 * PAGE_4K, 0, 0])
+        );
     }
 
     #[test]

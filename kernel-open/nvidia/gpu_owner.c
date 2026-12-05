@@ -16,12 +16,17 @@
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
+#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "rmapi_node.h"
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_ga10x_retry_runtime_stop(u32 gpu_id, int previous_error);
+#endif
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -31,6 +36,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
+    enum nv_rs_gpu_open_mode open_mode;
     bool registered,owns_pci;
     struct mutex runtime_lock;
     struct completion runtime_ready;
@@ -52,6 +58,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    int runtime_stop_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -374,7 +381,7 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s, 5=Gen5 32GT/s, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
@@ -393,58 +400,177 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
     kernel_param_unlock(THIS_MODULE);
     return n;
 }
-u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci)
+/* Serialize link changes requested by this driver, including rollback. */
+static DEFINE_MUTEX(nv_rs_pcie_speed_lock);
+
+static u32 nv_rs_pcie_supported_speeds(struct pci_dev *pdev)
+{
+    u32 caps;
+    u32 max_gen;
+
+    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP2, &caps) || caps == U32_MAX)
+        return 0;
+    if (caps & PCI_EXP_LNKCAP2_SLS)
+        return caps & PCI_EXP_LNKCAP2_SLS;
+
+    /* Older PCIe capabilities only advertise the highest supported speed. */
+    if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &caps) || caps == U32_MAX)
+        return 0;
+    max_gen = caps & PCI_EXP_LNKCAP_SLS;
+    return max_gen >= 1 && max_gen <= 2 ? GENMASK(max_gen, 1) : 0;
+}
+
+static int nv_rs_pcie_wait_link(struct pci_dev *port, u16 min_gen,
+                               u16 min_width, u16 *status)
+{
+    unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+
+    do {
+        if (pcie_capability_read_word(port, PCI_EXP_LNKSTA, status) ||
+            *status == U16_MAX)
+            return -EIO;
+        if (!(*status & PCI_EXP_LNKSTA_LT) &&
+            (*status & PCI_EXP_LNKSTA_CLS) >= min_gen &&
+            (*status & PCI_EXP_LNKSTA_NLW) >= min_width)
+            return 0;
+        usleep_range(1000, 2000);
+    } while (time_before(jiffies, deadline));
+
+    return -ETIMEDOUT;
+}
+
+static int nv_rs_pcie_retrain(struct pci_dev *port)
+{
+    int ret = pcie_capability_set_word(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
+
+    if (!ret && port->clear_retrain_link)
+        ret = pcie_capability_clear_word(port, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL);
+    return ret ? pcibios_err_to_errno(ret) : 0;
+}
+
+static int nv_rs_pcie_set_target(struct pci_dev *port, u16 target)
+{
+    u16 control;
+    int ret;
+
+    ret = pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
+                                             PCI_EXP_LNKCTL2_TLS, target);
+    if (ret)
+        return pcibios_err_to_errno(ret);
+    if (pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &control) ||
+        control == U16_MAX || (control & PCI_EXP_LNKCTL2_TLS) != target)
+        return -EIO;
+    return 0;
+}
+
+int nv_rs_pci_raise_link_speed(struct nv_rs_pci *pci, u32 requested)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0;
-    if (!device)
+    struct pci_dev *pdev, *port;
+    u32 port_speeds, gpu_speeds, speeds;
+    u16 original, before = 0, after = 0, target, width, current_gen, status;
+    int ret, restore = 0;
+
+    if (!device || requested < 2 || requested > 5)
         return 0;
     pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
+    port = pci_upstream_bridge(pdev);
+    if (!port || !pci_is_pcie(pdev) || !pci_is_pcie(port) ||
+        pci_physfn(pdev) != pdev || (pcie_caps_reg(port) & PCI_EXP_FLAGS_VERS) < 2) {
+        pci_info(pdev, "PCIe Gen%u request skipped: no usable PCIe upstream port\n", requested);
         return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
+    }
+    if (pci_pcie_type(port) != PCI_EXP_TYPE_ROOT_PORT &&
+        pci_pcie_type(port) != PCI_EXP_TYPE_DOWNSTREAM) {
+        pci_info(pdev, "PCIe Gen%u request skipped: upstream port type %#x\n",
+                 requested, pci_pcie_type(port));
         return 0;
-    return lnkcap & PCI_EXP_LNKCAP_SLS;
+    }
+
+    mutex_lock(&nv_rs_pcie_speed_lock);
+    port_speeds = nv_rs_pcie_supported_speeds(port);
+    gpu_speeds = nv_rs_pcie_supported_speeds(pdev);
+    speeds = port_speeds & gpu_speeds & GENMASK(requested, 1);
+    if (!speeds) {
+        pci_warn(pdev, "PCIe Gen%u request skipped: upstream speeds %#x, GPU speeds %#x\n",
+                 requested, port_speeds, gpu_speeds);
+        goto out;
+    }
+    target = fls(speeds) - 1;
+    ret = nv_rs_pcie_wait_link(port, 1, 1 << PCI_EXP_LNKSTA_NLW_SHIFT, &before);
+    if (ret) {
+        pci_warn(pdev, "PCIe Gen%u request skipped: initial link not ready (%d, status %#06x)\n",
+                 target, ret, before);
+        goto out;
+    }
+    if (pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &original) ||
+        original == U16_MAX) {
+        pci_warn(pdev, "PCIe Gen%u request skipped: upstream target is unreadable\n", target);
+        goto out;
+    }
+
+    width = before & PCI_EXP_LNKSTA_NLW;
+    current_gen = before & PCI_EXP_LNKSTA_CLS;
+    original &= PCI_EXP_LNKCTL2_TLS;
+    pci_info(pdev, "PCIe Gen%u request: upstream %s negotiated Gen%u x%u, target Gen%u, selected Gen%u\n",
+             requested, pci_name(port), current_gen, width >> PCI_EXP_LNKSTA_NLW_SHIFT,
+             original, target);
+    if (target < 2 || current_gen > target ||
+        (current_gen == target && original >= target))
+        goto out;
+
+    if (original != target) {
+        ret = nv_rs_pcie_set_target(port, target);
+        if (ret) {
+            restore = nv_rs_pcie_set_target(port, original);
+            pci_warn(pdev, "PCIe Gen%u upstream target update not confirmed (%d), restore status %d\n",
+                     target, ret, restore);
+            goto out;
+        }
+    }
+    if (current_gen == target) {
+        /* Firmware can train fast before leaving a lower target in LNKCTL2. */
+        ret = nv_rs_pcie_wait_link(port, target, width, &after);
+        if (!ret) {
+            pci_info(pdev, "PCIe upstream target raised to Gen%u on the existing x%u link\n",
+                     target, width >> PCI_EXP_LNKSTA_NLW_SHIFT);
+            goto out;
+        }
+        goto restore_target;
+    }
+
+    /* Training may have started while the target was being changed. */
+    ret = nv_rs_pcie_wait_link(port, 1, width, &status);
+    if (!ret)
+        ret = nv_rs_pcie_retrain(port);
+    if (!ret)
+        ret = nv_rs_pcie_wait_link(port, target, width, &after);
+    if (!ret) {
+        pci_info(pdev, "PCIe link raised from Gen%u x%u to Gen%u x%u\n",
+                 before & PCI_EXP_LNKSTA_CLS,
+                 width >> PCI_EXP_LNKSTA_NLW_SHIFT,
+                 after & PCI_EXP_LNKSTA_CLS,
+                 (after & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT);
+        goto out;
+    }
+
+restore_target:
+    restore = nv_rs_pcie_set_target(port, original);
+    if (!restore) {
+        restore = nv_rs_pcie_wait_link(port, 0, 0, &status);
+        if (!restore)
+            restore = nv_rs_pcie_retrain(port);
+        if (!restore)
+            restore = nv_rs_pcie_wait_link(port, before & PCI_EXP_LNKSTA_CLS,
+                                          width, &status);
+    }
+    pci_warn(pdev, "PCIe Gen%u training failed (%d, link status %#06x), restore status %d\n",
+             target, ret, after, restore);
+out:
+    mutex_unlock(&nv_rs_pcie_speed_lock);
+    return restore;
 }
-u32 nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
-{
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
-    u16 lnkctl2 = 0;
-    if (!device)
-        return 0;
-    pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    return lnkctl2 & PCI_EXP_LNKCTL2_TLS;
-}
-int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
-{
-    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
-    struct pci_dev *pdev, *bridge;
-    u32 lnkcap = 0, max_gen;
-    u16 lnkctl2 = 0;
-    if (!device || target_gen < 1 || target_gen > 5)
-        return -EINVAL;
-    pdev = to_pci_dev(device);
-    bridge = pci_upstream_bridge(pdev);
-    if (!bridge || !pci_is_pcie(bridge))
-        return 0;
-    if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &lnkcap) != 0)
-        return 0;
-    max_gen = lnkcap & PCI_EXP_LNKCAP_SLS;
-    if (max_gen == 0 || target_gen > max_gen)
-        return -EINVAL;
-    if (pcie_capability_read_word(bridge, PCI_EXP_LNKCTL2, &lnkctl2) != 0)
-        return 0;
-    lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
-    return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
-}
+
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
@@ -625,7 +751,7 @@ u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err = nv_rs_gpu_first_open(&owner->key, false);
     int i;
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
@@ -640,6 +766,7 @@ static int runtime_kthread_fn(void *data)
         }
     }
     mutex_unlock(&runtime_owner_lock);
+    owner->runtime_stop_error = err;
     complete(&owner->runtime_stopped);
     return 0;
 }
@@ -675,11 +802,12 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
-    wait_event_timeout(owner->runtime_wq,
-                       READ_ONCE(owner->runtime_stop_req) ||
-                           READ_ONCE(owner->runtime_gr_reset_req) ||
-                           READ_ONCE(owner->runtime_hshub_req),
-                       msecs_to_jiffies(1000));
+    /* A parked runtime worker owns a session but has no work until signaled. */
+    wait_event_idle_timeout(owner->runtime_wq,
+                            READ_ONCE(owner->runtime_stop_req) ||
+                                READ_ONCE(owner->runtime_gr_reset_req) ||
+                                READ_ONCE(owner->runtime_hshub_req),
+                            msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
@@ -777,18 +905,17 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
 {
     struct task_struct *task = READ_ONCE(owner->runtime_task);
 
-    if (!task && !smp_load_acquire(&owner->runtime_stopping))
-        return true;
+    if (!task)
+        return !owner->runtime_stopping;
     if (!try_wait_for_completion(&owner->runtime_stopped))
         return false;
-    if (task) {
-        kthread_stop(task);
-        put_task_struct(task);
-        WRITE_ONCE(owner->runtime_task, NULL);
-    }
+    kthread_stop(task);
+    put_task_struct(task);
+    WRITE_ONCE(owner->runtime_task, NULL);
     owner->runtime_parked = false;
-    smp_store_release(&owner->runtime_stopping, false);
-    return true;
+    if (!owner->runtime_stop_error)
+        smp_store_release(&owner->runtime_stopping, false);
+    return !owner->runtime_stop_error;
 }
 
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
@@ -812,7 +939,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
-    if (READ_ONCE(owner->runtime_started)) {
+    if (owner->runtime_started) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
@@ -835,12 +962,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
-    WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    owner->runtime_stop_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -886,6 +1013,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         kthread_stop(task);
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
+        owner->runtime_stop_error = 0;
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
@@ -907,14 +1035,15 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
            smp_load_acquire(&owner->runtime_stopping);
 }
 
-static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
+static int nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                                               unsigned int timeout_ms, bool wait_forever)
 {
     bool retired = true;
     unsigned long deadline = 0;
+    int error;
 
     if (!owner)
-        return true;
+        return 0;
     if (wait_forever) {
         mutex_lock(&owner->runtime_lock);
     } else {
@@ -924,11 +1053,19 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                 dev_warn(nv_rs_pci_device(owner->pci),
                          "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
                          timeout_ms);
-                return false;
+                return -ETIMEDOUT;
             }
             msleep(10);
         }
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    if (wait_forever && !owner->runtime_task && owner->runtime_stop_error) {
+        owner->runtime_stop_error =
+            nv_rs_ga10x_retry_runtime_stop(nv_rs_pci_gpu_id(owner->pci), owner->runtime_stop_error);
+        if (!owner->runtime_stop_error)
+            smp_store_release(&owner->runtime_stopping, false);
+    }
+#endif
     if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task)) {
         struct task_struct *task = READ_ONCE(owner->runtime_task);
 
@@ -969,21 +1106,23 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                 WRITE_ONCE(owner->runtime_task, NULL);
             }
             owner->runtime_parked = false;
-            smp_store_release(&owner->runtime_stopping, false);
+            if (!owner->runtime_stop_error)
+                smp_store_release(&owner->runtime_stopping, false);
         }
     }
+    error = retired ? owner->runtime_stop_error : -ETIMEDOUT;
     mutex_unlock(&owner->runtime_lock);
-    return retired;
+    return error;
 }
 
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
-    (void)nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true);
+    return nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true);
 }
 
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false);
+    return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false) == 0;
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
@@ -1164,10 +1303,19 @@ static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    int minor = -1, result;
 
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
+
+    /* Count this open against the same freeze gate as the RM device open.
+     * misc_open retains the registration until this callback returns. */
+    if (owner->open_mode == NV_RS_GPU_OPEN_RMAPI) {
+        minor = nv_rs_rmapi_owner_open_begin(owner);
+        if (minor < 0)
+            return minor;
+    }
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).
@@ -1175,22 +1323,22 @@ static int open_gpu(struct inode *inode, struct file *file)
      * instead of reporting false success or racing into first-open. Once a
      * stop and any AER recovery complete cleanly, allow first-open again. */
     if (smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
-        return -EBUSY;
-    if (smp_load_acquire(&owner->runtime_started)) {
-        if (smp_load_acquire(&owner->runtime_stopping) ||
-            smp_load_acquire(&owner->aer_recovering))
-            return -EBUSY;
-        return 0;
+        smp_load_acquire(&owner->aer_recovering)) {
+        result = -EBUSY;
+    } else if (smp_load_acquire(&owner->runtime_started)) {
+        result = smp_load_acquire(&owner->runtime_stopping) ||
+                 smp_load_acquire(&owner->aer_recovering) ? -EBUSY : 0;
+    } else if (READ_ONCE(owner->runtime_task) != NULL ||
+               smp_load_acquire(&owner->runtime_stopping) ||
+               smp_load_acquire(&owner->aer_recovering)) {
+        result = -EBUSY;
+    } else {
+        result = nv_rs_gpu_first_open(&owner->key,
+                                      owner->open_mode == NV_RS_GPU_OPEN_INVENTORY);
     }
-    if (READ_ONCE(owner->runtime_task) != NULL ||
-        smp_load_acquire(&owner->runtime_stopping) ||
-        smp_load_acquire(&owner->aer_recovering))
-        return -EBUSY;
-
-    /* misc_open holds its registration lock through this callback.
-     * Remove joins the callback before retiring and freeing the owner. */
-    return nv_rs_gpu_first_open(&owner->key);
+    if (minor >= 0)
+        nv_rs_rmapi_owner_open_end(minor);
+    return result;
 }
 
 static const struct file_operations gpu_open_operations = {
@@ -1199,7 +1347,7 @@ static const struct file_operations gpu_open_operations = {
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
-int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner, enum nv_rs_gpu_open_mode mode)
 {
     struct device *device;
     int error;
@@ -1218,6 +1366,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     owner->open_device.minor = MISC_DYNAMIC_MINOR;
     owner->open_device.mode = 0600;
     owner->open_device.fops = &gpu_open_operations;
+    owner->open_mode = mode;
     error = misc_register(&owner->open_device);
     if (!error) {
         owner->open_registered = true;

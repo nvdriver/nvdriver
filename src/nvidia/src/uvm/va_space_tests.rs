@@ -258,7 +258,10 @@ impl Backend for Mock {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
         // ioctl (uvm_user_channel.c:787-788): a stop with 1 shows up in the logs below
         let suffix = if immediate { " immediate" } else { "" };
-        self.log.push(format!("stop_channel {channel:x}{suffix}"));
+        let status = self.step("stop_channel", format!("stop_channel {channel:x}{suffix}"));
+        if status != status::OK {
+            return Err(Unavailable("channel stop rejected"));
+        }
         let Some(replies) = self.stop_replies else {
             return Ok(ChannelStop::Stopped);
         };
@@ -279,7 +282,8 @@ impl Backend for Mock {
             true,
             immediate,
         );
-        Ok(stop.outcome())
+        stop.outcome()
+            .map_err(|_| Unavailable("channel stop rejected"))
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_channel {channel:x}"));
@@ -403,7 +407,7 @@ fn call_in(
     command: u32,
     fill: &[(usize, &[u8])],
 ) -> (u32, Vec<u8>) {
-    let route = ioctl::route_of(command).unwrap();
+    let route = ioctl::route_for_abi(command, environment.client_abi).unwrap();
     let mut block = vec![0u8; route.size];
     // A stale status must be overwritten.
     put32(&mut block, route.status, 0xdead_beef);
@@ -549,6 +553,79 @@ fn unregister_channel(file: &mut TestFile, mock: &mut Mock, channel: u32) -> u32
         ],
     )
     .0
+}
+
+#[test]
+fn r620_unregister_channel_uses_compact_parameters() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        0
+    );
+    mock.taken();
+    let environment = Environment {
+        client_abi: ioctl::ClientAbi::R620,
+        ..ENV
+    };
+    let (result, block) = call_in(
+        &environment,
+        &mut file,
+        &mut mock,
+        ioctl::UVM_UNREGISTER_CHANNEL,
+        &[
+            (0, &0xc1d0_0001u32.to_le_bytes()),
+            (4, &0x60u32.to_le_bytes()),
+        ],
+    );
+    assert_eq!(block.len(), 12);
+    assert_eq!(ioctl::get32(&block, 8), 0);
+    assert_eq!(result, 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    let operations = mock.taken();
+    assert_eq!(operations[0], "stop_channel 9060");
+    assert_eq!(operations.last().unwrap(), "release_channel 9060");
+}
+
+#[test]
+fn r620_uvm_free_uses_the_full_range_at_base() {
+    let (mut file, mut mock) = ready();
+    let base = 0x200000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x2000
+        ),
+        0
+    );
+    let environment = Environment {
+        client_abi: ioctl::ClientAbi::R620,
+        ..ENV
+    };
+    let mut free = |address: u64| {
+        call_in(
+            &environment,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &address.to_le_bytes())],
+        )
+    };
+    assert_eq!(free(base + 0x1000).0, ADDRESS);
+    let (result, block) = free(base);
+    assert_eq!(block.len(), 16);
+    assert_eq!(ioctl::get32(&block, 8), 0);
+    assert_eq!(result, 0);
+    assert_eq!(free(base).0, ADDRESS);
 }
 
 /// An initialized file with GPU A registered together with its GPU VA space.
@@ -2186,6 +2263,41 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
         mock.taken(),
         ["pool_unmap_user 200000 102", "destroy_gpu_va_space 102"]
     );
+}
+
+#[test]
+fn release_keeps_the_gpu_va_space_after_a_channel_stop_error() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+    mock.fail = Some(("stop_channel", status::INVALID_STATE));
+    assert!(file.release(&mut mock).is_err());
+    let log = mock.taken();
+    assert_eq!(
+        &log[..3],
+        [
+            "stop_channel 9060",
+            "hold_gpu_va_space 101",
+            "keep_gpu_va_space 101"
+        ]
+    );
+    assert!(log.iter().any(|op| op == "destroy_gpu_va_space 102"));
+    assert!(log.iter().any(|op| op == "release_gpu 0"));
+    assert!(log.iter().any(|op| op == "release_gpu 1"));
 }
 
 /// The double timeout at `uvm_release` (`uvm_va_space_destroy`): the GPU VA space of the

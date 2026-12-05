@@ -11,6 +11,9 @@
 #define BUILD_BUG_ON(x) _Static_assert(!(x),"FFI layout mismatch")
 #define PAGE_SIZE 4096UL
 #define GFP_KERNEL 0
+#define __GFP_NORETRY 0
+#define __GFP_NOWARN 0
+typedef unsigned int gfp_t;
 #define U64_MAX UINT64_MAX
 #define S64_MAX INT64_MAX
 typedef struct { atomic_llong value; } atomic64_t;
@@ -19,6 +22,7 @@ static inline s64 atomic64_read(atomic64_t *a){return atomic_load(&a->value);}
 static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long long expected=old;atomic_compare_exchange_strong(&a->value,&expected,new_value);return (s64)expected;}
 #define DMA_BIT_MASK(n) ((n)==64?UINT64_MAX:((UINT64_C(1)<<(n))-1))
 #define max_t(t,a,b) ((t)(a)>(t)(b)?(t)(a):(t)(b))
+#define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
 #define check_add_overflow(a,b,p) __builtin_add_overflow(a,b,p)
 #define is_power_of_2(n) ((n)!=0 && (((n)&((n)-1))==0))
 typedef u64 dma_addr_t;
@@ -28,6 +32,8 @@ static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->va
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}
 static inline void *kzalloc(size_t n,int flags){(void)flags;return calloc(1,n);}
 static inline void kfree(void *p){free(p);}
+static inline void *kvzalloc(size_t n, int flags) { return kzalloc(n, flags); }
+static inline void kvfree(void *p) { free(p); }
 struct device {u64 *dma_mask,coherent_dma_mask;};
 struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed;};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
@@ -39,15 +45,17 @@ static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_user
 static unsigned mock_live_allocations,mock_alloc_calls,mock_free_calls,mock_device_barriers,mock_cpu_barriers;
 static bool mock_alloc_failure,mock_remove_during_allocate;
 static unsigned mock_alloc_fail_at;
+static size_t mock_max_allocation = SIZE_MAX;
 static bool mock_require_op_allocation,mock_op_allocation_held;
 static u64 mock_address;
 static void *mock_last_cpu;
 static size_t mock_last_bytes;
 static struct nv_rs_pci *mock_pci;
 struct mock_dma_record { void *cpu; size_t bytes; dma_addr_t address; };
-static struct mock_dma_record mock_dma_records[256];
-static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address?mock_address:(0x100000+((u64)mock_alloc_calls<<16));mock_live_allocations++;for(unsigned i=0;i<256;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i!=255);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
-static inline void dma_free_coherent(struct device*d,size_t n,void*p,dma_addr_t a){(void)d;(void)n;(void)a;assert(mock_live_allocations);mock_live_allocations--;mock_free_calls++;for(unsigned i=0;i<256;i++){if(mock_dma_records[i].cpu==p){mock_dma_records[i].cpu=NULL;break;}assert(i!=255);}free(p);}
+#define MOCK_DMA_RECORDS 2048
+static struct mock_dma_record mock_dma_records[MOCK_DMA_RECORDS];
+static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at || n>mock_max_allocation)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address?mock_address:(0x100000+((u64)mock_alloc_calls<<16));mock_live_allocations++;for(unsigned i=0;i<MOCK_DMA_RECORDS;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i + 1 < MOCK_DMA_RECORDS);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
+static inline void dma_free_coherent(struct device*d,size_t n,void*p,dma_addr_t a){(void)d;(void)n;(void)a;assert(mock_live_allocations);mock_live_allocations--;mock_free_calls++;for(unsigned i=0;i<MOCK_DMA_RECORDS;i++){if(mock_dma_records[i].cpu==p){mock_dma_records[i].cpu=NULL;break;}assert(i + 1 < MOCK_DMA_RECORDS);}free(p);}
 #define dma_wmb() do{atomic_thread_fence(memory_order_release);mock_device_barriers++;}while(0)
 static unsigned mock_full_barriers;
 static unsigned mock_leak_reports,mock_leak_reported_allocations;

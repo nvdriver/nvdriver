@@ -8,7 +8,7 @@
 //! memory, the object tables) runs under the RM API node's lock, or in the boot before the slot is published.
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::ga10x_events::Events;
 use crate::ga10x_gsp::{
@@ -24,7 +24,6 @@ use nv_rs_core::gpu::gsp_rpc::{
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
-    fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_runtime_park(pci: *mut c_void);
     fn nv_rs_rm_api_lock();
@@ -39,18 +38,11 @@ const FREE: u32 = 0;
 const BOOTING: u32 = 1;
 const ACTIVE: u32 = 2;
 const ENDING: u32 = 3;
-/// GSP-RM could not be confirmed stopped on teardown (its DMA buffers were retained).
-/// The slot stays reserved for `gpu_id` so no second GSP-RM instance can boot on top of it.
-const QUARANTINED: u32 = 4;
 
 struct Slot {
     state: AtomicU32,
     gpu_id: AtomicU32,
     gpu: AtomicPtr<Ga10xGpu>,
-    pci_token: AtomicUsize,
-    dsn: AtomicU64,
-    dma_leaked: AtomicBool,
-    pending_hbm_baseline: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -58,10 +50,6 @@ const EMPTY: Slot = Slot {
     state: AtomicU32::new(FREE),
     gpu_id: AtomicU32::new(0),
     gpu: AtomicPtr::new(ptr::null_mut()),
-    pci_token: AtomicUsize::new(0),
-    dsn: AtomicU64::new(0),
-    dma_leaked: AtomicBool::new(false),
-    pending_hbm_baseline: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 
@@ -109,6 +97,8 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    objects_released: bool,
+    teardown_done: bool,
     /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
     pub disp_instmem_pa: u64,
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
@@ -1331,59 +1321,43 @@ impl Ga10xGpu {
         }
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
-    /// Returns `(clean_teardown, pending_hbm_baseline)`: `clean_teardown` is `true` only when
-    /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
-    /// recoverable HBM baseline restore failures.
+    /// Preserve the complete GPU owner until firmware and both DMA contexts
+    /// have retired. An ENDING slot can resume this operation after a timeout.
     #[inline(never)]
-    fn teardown(&mut self) -> (bool, u32) {
-        crate::ga10x_events::stop(self);
-        crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+    fn teardown(&mut self) -> Result<(), i32> {
+        if self.teardown_done {
+            return Ok(());
         }
-        if self.disp_instmem_pa != 0 {
-            self.mem.free(self.disp_instmem_pa, 0x1_0000);
-            self.disp_instmem_pa = 0;
-        }
-        self.mem.fini();
-        let mut dma_leaked = false;
-        let mut pending_hbm_baseline = 0u32;
+        crate::ga10x_events::stop(self)?;
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
-            let fini = gsp.fini();
-            if fini.dma_closed {
-                // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
-                self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
-            } else {
-                dma_leaked = true;
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
-                    0,
-                    0,
-                    0,
-                    0,
-                );
+            gsp.fini()?;
+            if !gsp.dma_closed() {
+                return Err(EBUSY);
             }
-            if fini.pending_hbm_baseline != 0 {
-                pending_hbm_baseline = fini.pending_hbm_baseline;
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
-                    u64::from(fini.pending_hbm_baseline),
-                    0,
-                    0,
-                    0,
-                );
+        }
+        if !self.objects_released {
+            if self.disp_instmem_pa != 0 {
+                self.mem.free(self.disp_instmem_pa, 0x1_0000);
+                self.disp_instmem_pa = 0;
             }
+            crate::ga10x_objects::release_all(self);
+            for i in [3usize, 4, 5, 6, 10, 11] {
+                let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
+                self.mem.free(pa, sz);
+            }
+            self.objects_released = true;
+        }
+        self.sys.close()?;
+        self.mem.fini();
+        if !self.gsp.is_null() {
+            drop(unsafe { Heap::from_raw(self.gsp) });
             self.gsp = ptr::null_mut();
         }
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
-        (dma_leaked, pending_hbm_baseline)
+        self.teardown_done = true;
+        Ok(())
     }
 }
 
@@ -1448,73 +1422,7 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
 }
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
-    let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    // Check any quarantined slot for this `gpu_id`:
-    // - If DMA/falcons were not confirmed stopped (`dma_leaked`), refuse new boots until hardware reset.
-    // - If quarantined solely for an unrestored GA100 HBM baseline, retry the baseline restore when
-    //   bound to the same device (`pci_token` or matching non-zero PCIe DSN) and clear quarantine
-    //   only after verified readback.
-    for o in SLOTS.iter() {
-        if o.state.load(Ordering::Acquire) != QUARANTINED
-            || o.gpu_id.load(Ordering::Acquire) != gpu_id
-        {
-            continue;
-        }
-        if o.dma_leaked.load(Ordering::Acquire) {
-            ga10x_gsp::error(
-                pci,
-                b"GSP-RM slot quarantined after unconfirmed stop: hardware reset required (gpu_id)\0",
-                u64::from(gpu_id),
-                0,
-                0,
-                0,
-            );
-            return Err(EBUSY);
-        }
-        let pending = o.pending_hbm_baseline.load(Ordering::Acquire);
-        if pending == 0 {
-            continue;
-        }
-        let slot_pci = o.pci_token.load(Ordering::Acquire);
-        let slot_dsn = o.dsn.load(Ordering::Acquire);
-        let same_device =
-            (slot_pci != 0 && slot_pci == pci as usize) || (cur_dsn != 0 && slot_dsn == cur_dsn);
-        if o.state
-            .compare_exchange(QUARANTINED, ENDING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(EBUSY);
-        }
-        if same_device {
-            if ga10x_gsp::retry_ga100_hbm_baseline_restore(pci, pending) {
-                o.pending_hbm_baseline.store(0, Ordering::Relaxed);
-                o.pci_token.store(0, Ordering::Relaxed);
-                o.dsn.store(0, Ordering::Relaxed);
-                o.dma_leaked.store(false, Ordering::Relaxed);
-                o.state.store(FREE, Ordering::Release);
-            } else {
-                o.state.store(QUARANTINED, Ordering::Release);
-                ga10x_gsp::error(
-                    pci,
-                    b"GA100 HBM baseline restore retry failed: hardware reset required (gpu_id, coeff)\0",
-                    u64::from(gpu_id),
-                    u64::from(pending),
-                    0,
-                    0,
-                );
-                return Err(EBUSY);
-            }
-        } else {
-            // Different physical card (or unverifiable identity after removal): never write the
-            // removed card's HBM coefficient to a replacement GPU.
-            o.pending_hbm_baseline.store(0, Ordering::Relaxed);
-            o.pci_token.store(0, Ordering::Relaxed);
-            o.dsn.store(0, Ordering::Relaxed);
-            o.dma_leaked.store(false, Ordering::Relaxed);
-            o.state.store(FREE, Ordering::Release);
-        }
-    }
-    // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
+    // Reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
     let slot = SLOTS
         .iter()
         .find(|s| {
@@ -1525,7 +1433,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         .ok_or(-28)?;
     // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
     // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
-    // Also catches a concurrent transition to QUARANTINED (state != FREE).
+    // ENDING also reserves the slot while the existing owner retires.
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
         !ptr::eq(o, slot)
@@ -1536,56 +1444,53 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         slot.state.store(FREE, Ordering::Release);
         return Err(EBUSY);
     }
-    let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
+    let r = (|| -> Result<*mut Ga10xGpu, i32> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
-        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
+        let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or(ENOMEM)?;
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
-            return Err((ENOMEM, false, 0));
+            return Err(ENOMEM);
         }
-        g.gsp = ga10x_gsp::boot(pci)
-            .inspect_err(|_| ga10x_gsp::free(g.scratch))?
-            .into_raw();
+        match ga10x_gsp::boot(pci, &mut g.gsp) {
+            Ok(gsp) => g.gsp = gsp.into_raw(),
+            Err(e) => {
+                if g.gsp.is_null() {
+                    ga10x_gsp::free(g.scratch);
+                } else {
+                    slot.gpu.store(h.into_raw(), Ordering::Relaxed);
+                }
+                return Err(e);
+            }
+        }
         if let Err(e) = g.boot_rm() {
             ga10x_gsp::error(
                 pci,
-                b"kernel-side RM setup failed: GSP-RM unloaded (error)\0",
+                b"kernel-side RM setup failed: preparing GSP shutdown (error)\0",
                 e as u64,
                 0,
                 0,
                 0,
             );
-            let (dma_leaked, pending_hbm) = g.teardown();
-            return Err((e, dma_leaked, pending_hbm));
+            if g.teardown().is_err() {
+                slot.gpu.store(h.into_raw(), Ordering::Relaxed);
+            }
+            return Err(e);
         }
         Ok(h.into_raw())
     })();
     match r {
         Ok(p) => {
-            slot.pci_token.store(pci as usize, Ordering::Relaxed);
-            slot.dsn.store(cur_dsn, Ordering::Relaxed);
-            slot.dma_leaked.store(false, Ordering::Relaxed);
-            slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
             slot.gpu.store(p, Ordering::Relaxed);
             slot.state.store(ACTIVE, Ordering::Release);
             Ok(())
         }
-        Err((e, dma_leaked, pending_hbm)) => {
-            let quarantine = dma_leaked || pending_hbm != 0;
-            slot.pci_token
-                .store(if quarantine { pci as usize } else { 0 }, Ordering::Relaxed);
-            slot.dsn
-                .store(if quarantine { cur_dsn } else { 0 }, Ordering::Relaxed);
-            slot.dma_leaked.store(dma_leaked, Ordering::Relaxed);
-            slot.pending_hbm_baseline
-                .store(pending_hbm, Ordering::Relaxed);
-            slot.state.store(
-                if quarantine { QUARANTINED } else { FREE },
-                Ordering::Release,
-            );
+        Err(e) => {
+            let retained = !slot.gpu.load(Ordering::Relaxed).is_null();
+            slot.state
+                .store(if retained { ENDING } else { FREE }, Ordering::Release);
             Err(e)
         }
     }
@@ -1606,8 +1511,8 @@ fn publish_facts(gpu_id: u32) {
 
 /// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
 /// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
-/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
-/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
+/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), it attempts to unload
+/// GSP-RM. The slot and route state are cleared only after shutdown succeeds.
 #[inline(never)]
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
@@ -1625,101 +1530,81 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         // Must run outside `nv_rs_rm_api_lock` and under `nv_rs_rmapi_node_lock`
         // to match `nv_rs_rmapi_gpu_remove` and serialize against concurrent RM ioctls.
         unsafe { nv_rs_rmapi_node_lock() };
-        end(gpu_id);
-        crate::gsp_route::forget_gpu(gpu_id, None);
+        let shutdown = end(gpu_id);
+        if shutdown.is_ok() {
+            crate::gsp_route::forget_gpu(gpu_id, None);
+        }
         unsafe { nv_rs_rmapi_node_unlock() };
+        if let Err(e) = shutdown {
+            ga10x_gsp::error(pci, b"GSP-RM runtime shutdown failed\0", e as u64, 0, 0, 0);
+            return Err(e);
+        }
     }
     Ok(())
 }
 
-/// The GPU goes away (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
+/// Close runtime admission before stopping firmware while PCI remains bound.
+/// The caller holds the RM node mutex and has excluded open/start users.
 #[inline(never)]
-pub(crate) fn end(gpu_id: u32) {
+pub(crate) fn prepare_reload(gpu_id: u32) -> Result<(), i32> {
     for s in SLOTS.iter() {
-        if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
+        let state = s.state.load(Ordering::Acquire);
+        if state == FREE || s.gpu_id.load(Ordering::Relaxed) != gpu_id {
             continue;
         }
-        if s.state
-            .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
-            let mut dma_leaked = false;
-            let mut pending_hbm = 0u32;
-            let mut pci_raw = ptr::null_mut();
-            let mut dsn = 0u64;
-            if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-                pci_raw = h.get().pci;
-                dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
-                (dma_leaked, pending_hbm) = h.get().teardown();
-                drop(h);
-            }
-            if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
-                // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
-                if ga10x_gsp::retry_ga100_hbm_baseline_restore(pci_raw, pending_hbm) {
-                    pending_hbm = 0;
-                } else {
-                    ga10x_gsp::error(
-                        pci_raw,
-                        b"GA100 HBM baseline restore failed on teardown: hardware reset required (coeff)\0",
-                        u64::from(pending_hbm),
-                        0,
-                        0,
-                        0,
-                    );
-                }
-            }
-            let quarantine = dma_leaked || pending_hbm != 0;
-            // Clear `pci_token` since this `pci` may be freed on removal; retain `dsn` for same-card recovery.
-            s.pci_token.store(0, Ordering::Relaxed);
-            s.dsn
-                .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
-            s.dma_leaked.store(dma_leaked, Ordering::Relaxed);
-            s.pending_hbm_baseline.store(pending_hbm, Ordering::Relaxed);
-            s.state.store(
-                if quarantine { QUARANTINED } else { FREE },
-                Ordering::Release,
-            );
+        if state == BOOTING {
+            return Err(EBUSY);
+        }
+        if state != ACTIVE && state != ENDING {
             continue;
         }
-        // Also retry any previously quarantined HBM-only slot while `pci_token` is still live.
-        if !s.dma_leaked.load(Ordering::Acquire)
-            && s.pending_hbm_baseline.load(Ordering::Acquire) != 0
-            && s.state
-                .compare_exchange(QUARANTINED, ENDING, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            let pci_raw = s.pci_token.load(Ordering::Acquire) as *mut c_void;
-            let pending = s.pending_hbm_baseline.load(Ordering::Acquire);
-            if !pci_raw.is_null() && ga10x_gsp::retry_ga100_hbm_baseline_restore(pci_raw, pending) {
-                s.pending_hbm_baseline.store(0, Ordering::Relaxed);
-                s.pci_token.store(0, Ordering::Relaxed);
-                s.dsn.store(0, Ordering::Relaxed);
-                s.dma_leaked.store(false, Ordering::Relaxed);
-                s.state.store(FREE, Ordering::Release);
-            } else {
-                if !pci_raw.is_null() {
-                    ga10x_gsp::error(
-                        pci_raw,
-                        b"GA100 HBM baseline restore still failing on removal: hardware reset required (coeff)\0",
-                        u64::from(pending),
-                        0,
-                        0,
-                        0,
-                    );
-                }
-                s.pci_token.store(0, Ordering::Relaxed);
-                s.state.store(QUARANTINED, Ordering::Release);
-            }
+        s.state.store(ENDING, Ordering::Release);
+        let p = s.gpu.load(Ordering::Relaxed);
+        if !p.is_null() {
+            return unsafe { (&mut *p).teardown() };
         }
     }
+    // No runtime ever started, so there is no GSP DMA owner to stop.
+    Ok(())
 }
 
-/// Every GA10x GPU ends (module unload).
+/// PCI removal only drops a slot after preparation really completed.
+#[inline(never)]
+pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
+    prepare_reload(gpu_id)?;
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Relaxed) == gpu_id && s.state.load(Ordering::Acquire) == ENDING {
+            let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            drop(unsafe { Heap::from_raw(p) });
+            s.state.store(FREE, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+/// Retry only a GA10x teardown that still owns an ending slot.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_retry_runtime_stop(gpu_id: u32, previous_error: i32) -> i32 {
+    unsafe { nv_rs_rmapi_node_lock() };
+    let pending = SLOTS.iter().any(|slot| {
+        slot.state.load(Ordering::Acquire) == ENDING
+            && slot.gpu_id.load(Ordering::Relaxed) == gpu_id
+    });
+    let result = if pending {
+        end(gpu_id).err().unwrap_or(0)
+    } else {
+        previous_error
+    };
+    unsafe { nv_rs_rmapi_node_unlock() };
+    result
+}
+
+/// Every GA10x GPU ends (module unload). Failed owners remain pinned.
 pub(crate) fn end_all() {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
-            end(s.gpu_id.load(Ordering::Relaxed));
+        let state = s.state.load(Ordering::Acquire);
+        if state == ACTIVE || state == ENDING {
+            let _ = end(s.gpu_id.load(Ordering::Relaxed));
         }
     }
 }
