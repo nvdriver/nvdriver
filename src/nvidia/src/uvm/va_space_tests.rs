@@ -5363,6 +5363,13 @@ fn eviction_failure_still_finishes_same_gpu_unmaps_and_destroy() {
 }
 
 #[test]
+fn sysmem_pins_of_a_held_or_kept_tree_are_not_dropped_at_unload() {
+    assert!(TreeHold::Normal.may_drop_pins_at_unload());
+    assert!(!TreeHold::Unstopped.may_drop_pins_at_unload());
+    assert!(!TreeHold::Kept.may_drop_pins_at_unload());
+}
+
+#[test]
 fn semaphore_pool_backing_is_retained_while_eviction_is_pending() {
     assert!(!TreeHold::Normal.retains_memory(false));
     assert!(TreeHold::Normal.retains_memory(true));

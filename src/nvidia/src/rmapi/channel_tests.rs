@@ -5986,3 +5986,42 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .collect();
     assert_eq!(ids, vec![0, 1]);
 }
+
+/// The last release of a pinned backing (`uvm_unpin_sysmem`: `unpin_export`, then
+/// `GpuClasses::release_unreferenced`) frees its pages, except a GPU's RUSD buffer, which GSP-RM
+/// may still write and only `rusd_release` frees.
+#[test]
+fn unpin_release_spares_the_rusd_buffer() {
+    fn system(pages: OsToken) -> memory::Object {
+        memory::Object {
+            client: 1,
+            handle: 2,
+            gpu: 0x100,
+            size: 0x1000,
+            backing: Backing::System {
+                pages,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+                shared: false,
+            },
+            p2p: 0,
+            duped: false,
+        }
+    }
+    let mut classes: gpu::GpuClasses<0> = gpu::GpuClasses::new();
+    classes
+        .rusd
+        .add_buffer(0x100, 0x1000, false, false)
+        .unwrap();
+    let rusd = system(0x1000);
+    let plain = system(0x2000);
+    let mut os = TestOs::default();
+    for object in [&rusd, &plain] {
+        assert!(classes.memory.pin_export(object.gpu, object.backing));
+        classes.memory.unpin_export(object.gpu, object.backing);
+        classes.release_unreferenced(object, &mut os);
+    }
+    assert_eq!(os.freed, vec![0x2000]);
+}

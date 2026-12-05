@@ -59,6 +59,13 @@ impl TreeHold {
         self.keeps_memory() || pending_l2_eviction
     }
 
+    /// The sysmem pins of the tree may be dropped at module unload after one L2 eviction: only
+    /// when every channel stop was confirmed. A held or kept tree may still have live PTEs that
+    /// the GPU walks, so its pins stay (the pages leak) rather than go with a single flush.
+    pub fn may_drop_pins_at_unload(self) -> bool {
+        self == Self::Normal
+    }
+
     /// The tree gets the mappings made for every GPU VA space of the file at once (an eager
     /// managed mapping), and loses them again when that fails. A kept tree does neither:
     /// what the GPU may still walk there stays as it was kept.
