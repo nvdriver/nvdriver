@@ -8914,6 +8914,10 @@ fn fb_geometry_rejects_unposted_bad_pri_reads() {
     // GSP-RM arch (e.g. GA102 0x172) is excluded.
     let valid_p40: [u32; 11] = [6, 6, 0, 0, 0, 12, 4 << 28, (4 << 16) | 64, 0, 4, 0];
     assert!(FbGeometry::from_registers(0x1720_00a1, &valid_p40).is_none());
+    // PRI error on NV_FUSE_STATUS_OPT_HALF_FBPA (0x21c00) must return None rather than overstating bus width.
+    let mut bad_half_fbpa = valid_p40;
+    bad_half_fbpa[4] = 0xbadf_3000;
+    assert!(FbGeometry::from_registers(0x1320_00a1, &bad_half_fbpa).is_none());
 }
 
 #[test]

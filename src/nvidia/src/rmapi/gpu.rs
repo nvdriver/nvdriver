@@ -2535,7 +2535,10 @@ impl FbGeometry {
         if fbio_mask == 0 {
             return None;
         }
-        let opt_half_fbpa = if valid(words[4]) { words[4] } else { 0 };
+        if !valid(words[4]) {
+            return None;
+        }
+        let opt_half_fbpa = words[4];
         let mut active_subpartitions = 0u32;
         for i in 0..num_fbpas {
             if (fbio_mask & (1u32 << i)) != 0 {
