@@ -335,8 +335,14 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         let tid = prom_u8(&mut rd32, p);
         let tver = prom_u8(&mut rd32, p + 1);
         let tsize = u32::from(prom_u16(&mut rd32, p + 2));
-        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-        if dptr >= PROM_BYTES || tsize > PROM_BYTES - dptr {
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if tsize > PROM_BYTES - dptr {
             continue;
         }
         if tid == TOKEN_CLOCK && tver == 2 && tsize >= 12 {
