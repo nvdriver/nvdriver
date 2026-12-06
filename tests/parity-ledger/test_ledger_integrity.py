@@ -87,13 +87,14 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
                     e.get("oracle_test"),
                     f"PORTED entry {e.get('id')} missing oracle_test",
                 )
-                for p in FILE_PATH_RE.findall(str(e["rust_impl"])):
-                    if p not in checked_paths:
-                        self.assertTrue(
-                            (ROOT / p).exists(),
-                            f"PORTED entry {e.get('id')} references nonexistent path {p}",
-                        )
-                        checked_paths.add(p)
+                for field_val in (str(e["rust_impl"]), str(e["oracle_test"])):
+                    for p in FILE_PATH_RE.findall(field_val):
+                        if p not in checked_paths:
+                            self.assertTrue(
+                                (ROOT / p).exists(),
+                                f"PORTED entry {e.get('id')} references nonexistent path {p}",
+                            )
+                            checked_paths.add(p)
             elif e["status"] == "INTENTIONALLY_EXCLUDED":
                 self.assertTrue(
                     e.get("note") and len(str(e["note"]).strip()) >= 12,
@@ -101,13 +102,33 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
                 )
 
     def test_markdown_totals_and_ownership_map_in_sync(self) -> None:
-        totals = self.data["totals"]
-        self.assertEqual(totals.get("MISSING", 0), 0)
-        self.assertEqual(totals.get("PARTIAL", 0), 0)
+        # Recompute per-domain and overall counts directly from entries so cached
+        # summary/totals fields cannot drift from the actual entry list.
+        recomputed_summary: dict[str, dict[str, int]] = {}
+        recomputed_totals = {
+            "PORTED": 0,
+            "PARTIAL": 0,
+            "MISSING": 0,
+            "INTENTIONALLY_EXCLUDED": 0,
+        }
+        for e in self.entries:
+            dom = e["domain"]
+            st = e["status"]
+            dom_counts = recomputed_summary.setdefault(
+                dom,
+                {"PORTED": 0, "PARTIAL": 0, "MISSING": 0, "INTENTIONALLY_EXCLUDED": 0},
+            )
+            dom_counts[st] = dom_counts.get(st, 0) + 1
+            recomputed_totals[st] = recomputed_totals.get(st, 0) + 1
+
+        self.assertEqual(self.data["summary"], recomputed_summary)
+        self.assertEqual(self.data["totals"], recomputed_totals)
+        self.assertEqual(recomputed_totals["MISSING"], 0)
+        self.assertEqual(recomputed_totals["PARTIAL"], 0)
         self.assertIn("## Subsystem Ownership Map", self.md)
         for owner in ("morebrackets", "brauliobo", "ChrisMythos", "LIghtJUNction", "gdevenyi", "PiercingXX", "ehartford"):
             self.assertIn(owner, self.md, f"Ownership map missing @{owner}")
-        for dom, counts in self.data["summary"].items():
+        for dom, counts in recomputed_summary.items():
             row_pat = (
                 rf"\|\s*`{re.escape(dom)}`\s*\|\s*{counts['PORTED']}\s*\|\s*"
                 rf"{counts['PARTIAL']}\s*\|\s*{counts['MISSING']}\s*\|\s*"
@@ -118,6 +139,16 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
                 row_pat,
                 f"docs/PARITY_LEDGER.md domain row for {dom} out of sync with JSON",
             )
+        total_pat = (
+            rf"\|\s*\*\*TOTAL\*\*\s*\|\s*\*\*{recomputed_totals['PORTED']}\*\*\s*\|\s*"
+            rf"\*\*{recomputed_totals['PARTIAL']}\*\*\s*\|\s*\*\*{recomputed_totals['MISSING']}\*\*\s*\|\s*"
+            rf"\*\*{recomputed_totals['INTENTIONALLY_EXCLUDED']}\*\*\s*\|"
+        )
+        self.assertRegex(
+            self.md,
+            total_pat,
+            "docs/PARITY_LEDGER.md TOTAL row out of sync with JSON totals",
+        )
 
     def test_drm_and_nvkms_dispatch_tables_fully_mapped(self) -> None:
         # Every DRM_IOCTL_DEF_DRV(NVIDIA_*, ...) in nvidia_rs_drm.c must have a drm_ioctls entry.

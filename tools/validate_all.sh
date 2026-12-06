@@ -56,10 +56,11 @@ for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
-if [ -f target/stock-580-kmods/nvidia/nv-kernel.o_binary ]; then
+STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
     step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check
 else
-    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present)"
+    echo "SKIP parity_ledger_strict (stock 580.178.04 binaries not present in $STOCK_KMODS_DIR)"
 fi
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
 optional_step gp106_oracles bash tools/gp106/check.sh all
