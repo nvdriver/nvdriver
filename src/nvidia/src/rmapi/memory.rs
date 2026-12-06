@@ -2177,6 +2177,9 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
+    /// Revokes the file's mmap authorization for a BAR0 register mapping when
+    /// the RM object is unmapped or freed. Default: no file mapping context.
+    fn revoke_register(&mut self, _owner: u64) {}
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -2395,6 +2398,9 @@ pub enum VideoShare {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub client: u32,
+    /// Owner of the file that asked for the mapping. A user register mapping's
+    /// mmap authorization lives on that file until it is revoked.
+    pub owner: u64,
     pub memory: u32,
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,

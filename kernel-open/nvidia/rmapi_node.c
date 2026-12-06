@@ -1946,6 +1946,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
+void nv_rs_rmapi_os_unmap_register(u64 owner);
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
@@ -3888,6 +3889,15 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
 {
     if (address)
         iounmap((void *)(unsigned long)address);
+}
+
+/* Revokes the file's mmap authorization for a BAR0 register mapping when the RM
+ * object is unmapped or freed, so a retained file cannot mmap the released
+ * window again via the stale mapping context. */
+void nv_rs_rmapi_os_unmap_register(u64 owner)
+{
+    if (owner)
+        nv_rs_file_map_remove(owner);
 }
 
 /* Attaches a scatter-gather BAR1 video-memory IO mapping context (multi-segment

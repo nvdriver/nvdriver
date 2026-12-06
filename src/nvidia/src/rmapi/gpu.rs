@@ -7281,6 +7281,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 os.kernel_unmap_io(mapping.address);
                             } else {
                                 os.unmap_register(memory.gpu, mapping.address);
+                                os.revoke_register(mapping.owner);
                             }
                         }
                         _ => {}

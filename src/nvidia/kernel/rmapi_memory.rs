@@ -101,6 +101,7 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_unmap_video(address: u64);
+    fn nv_rs_rmapi_os_unmap_register(owner: u64);
     fn nv_rs_rmapi_os_kernel_video_phys(
         gpu_id: u32,
         offset: u64,
@@ -467,6 +468,11 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
+    fn revoke_register(&mut self, owner: u64) {
+        // SAFETY: drops the file's one IO mapping context; the RM record and the
+        // device-node mmap path both stop seeing it.
+        unsafe { nv_rs_rmapi_os_unmap_register(owner) }
+    }
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }

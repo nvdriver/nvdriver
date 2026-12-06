@@ -1152,6 +1152,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     set_word(top, 44, flags);
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
+                        owner: caller.owner,
                         memory: handle,
                         address,
                         video: false,
@@ -1199,6 +1200,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
+                    owner: caller.owner,
                     memory: handle,
                     address,
                     video: false,
@@ -1269,6 +1271,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
+                    owner: caller.owner,
                     memory: handle,
                     address,
                     video: true,
@@ -1326,6 +1329,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(top, 44, flags & !(7 << 23) | (6 << 23));
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
+                    owner: caller.owner,
                     memory: handle,
                     address,
                     video: false,
@@ -1380,6 +1384,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.kernel_unmap_io(mapping.address);
                 } else {
                     os.unmap_register(gpu, mapping.address);
+                    os.revoke_register(mapping.owner);
                 }
             }
             _ => {
@@ -2270,6 +2275,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             top[24..32].copy_from_slice(&address.to_le_bytes());
             let _ = self.classes.memory.add_mapping(memory::Mapping {
                 client: root,
+                owner: caller.owner,
                 memory: new,
                 address,
                 video: false,
@@ -2309,6 +2315,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.memory.add_mapping(memory::Mapping {
             client: root,
+            owner: caller.owner,
             memory: new,
             address,
             video: false,
