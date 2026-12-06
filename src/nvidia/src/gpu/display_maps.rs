@@ -121,22 +121,14 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
             map_len,
             object_len,
         };
-        let mut vacant = None;
-        for i in 0..SLOTS {
-            let m = self.maps[i];
-            if m.active
-                && m.owner == owner
-                && m.client == client
-                && m.memory == memory
-                && m.va == va
-            {
-                self.maps[i] = fresh;
-                return true;
-            }
-            if !m.active && vacant.is_none() {
-                vacant = Some(i);
-            }
+        let replace = self.maps.iter().position(|m| {
+            m.active && m.owner == owner && m.client == client && m.memory == memory && m.va == va
+        });
+        if let Some(i) = replace {
+            self.maps[i] = fresh;
+            return true;
         }
+        let vacant = self.maps.iter().position(|m| !m.active);
         match vacant {
             Some(i) => {
                 self.maps[i] = fresh;
