@@ -1910,7 +1910,7 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
-/// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
+/// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -1986,15 +1986,27 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            // On GP100 (Tesla P100), sample live HBM2 PLL COEFF at FBPA site 2
-            // (`0x901250 + 2 * 0x4000 = 0x909250`, 580.178.04 `_nv020152rm`).
+            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x0 {
-                let raw_coeff = rd(0x90_9250);
-                if let Some(khz) = nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(raw_coeff) {
-                    f.live_mclk_khz = khz;
-                    f.live_mclk_observed = true;
+            let profile = profile_for_arch_impl(
+                (boot_id.boot0_arch >> 4) as u8,
+                boot_id.boot0_impl as u8,
+            );
+            let live_mclk_khz = match profile.map(|p| p.id) {
+                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
+                    let mut v = 0;
+                    (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+                }),
+                Some(ChipId::Gp100) => {
+                    // GP100 HBM2 PLL coefficient at FBPA site 2.
+                    nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
+                _ => None,
+            };
+            if let Some(khz) = live_mclk_khz {
+                f.live_mclk_khz = khz;
+                f.live_mclk_observed = true;
             }
         }
         if let Some(uv) = hw_volt_uv {
