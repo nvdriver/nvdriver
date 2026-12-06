@@ -1094,7 +1094,10 @@ impl Ga10xGpu {
         self.device_info()?;
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
-        if let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000) {
+        // GA100 has no display (stock gpuFuseSupportsDisplay is false), and GSP-RM stops answering
+        // after this control there.
+        let display = self.gsp.is_null() || fw::has_display(unsafe { (*self.gsp).fw_family });
+        if let Some(pa) = display.then(|| self.mem.alloc(0x1_0000, 0x1_0000)).flatten() {
             let _ = self.mem.fill(pa, 0, 0x1_0000);
             let _ = self.mem.fb_flush();
             let mut p = [0u8; 24];

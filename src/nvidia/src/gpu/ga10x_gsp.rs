@@ -33,6 +33,60 @@ pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     )
 }
 
+/// GA100 boots GSP-RM like Turing: the open-gpu-kernel-modules HAL tables map GA100 to the TU102
+/// entries of `kgspExecuteHsFalcon`, `kflcnResetIntoRiscv`, `kflcnIsRiscvActive` and the LibOS2 heap
+/// carveout (`gsp_tu10x.bin`), and its VBIOS carries a `FALCON_UCODE_DESC_V2` FWSEC.
+pub const fn uses_tu_falcons(family: GspFirmwareChipFamily) -> bool {
+    is_turing(family) || matches!(family, GspFirmwareChipFamily::Ga100)
+}
+
+/// `kgspIsDebugModeEnabled_HAL`: `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 clear means GSP debug mode,
+/// which needs debug-signed Booters and FWSEC. The register is 0x2174c on Turing
+/// (`kgspIsDebugModeEnabled_TU102`) and 0x82074c on GA100 (`kgspIsDebugModeEnabled_GA100`). Gives the
+/// value and whether debug mode is on, or `None` for the families this driver does not check yet. On
+/// GA100 a PRI error is not a fuse value; Turing keeps the master rule (bit 0 clear is debug mode).
+pub fn gsp_debug_mode(
+    family: GspFirmwareChipFamily,
+    read: impl FnOnce(u32) -> u32,
+) -> Option<(u32, bool)> {
+    let (reg, pri_ok) = match family {
+        GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => (0x2_174c, false),
+        GspFirmwareChipFamily::Ga100 => (0x82_074c, true),
+        _ => return None,
+    };
+    let v = read(reg);
+    Some((
+        v,
+        v & 1 == 0 && !(pri_ok && crate::gpu::gr_golden::is_pri_error(v)),
+    ))
+}
+
+/// Whether the GPU can have a display engine, so the driver may send display controls such as
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`. Stock `kdispStatePreInitLocked` returns
+/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100 (and
+/// GH100) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE. The other families read
+/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`). GH100 is not changed here.
+pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
+    !matches!(family, GspFirmwareChipFamily::Ga100)
+}
+
+/// Whether display is absent, so `kgspPopulateWprMeta_TU102` does not read
+/// NV_PDISP_VGA_WORKSPACE_BASE (0x625f04) and the VGA workspace is the last MiB of FB.
+/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on Ampere and later; bit 0 set
+/// (and not a PRI error) is fused off. GA100 reads no fuse: stock `gpuFuseSupportsDisplay_d69453`.
+pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32) -> u32) -> bool {
+    if !has_display(family) {
+        return true;
+    }
+    let reg = if is_turing(family) {
+        crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
+    } else {
+        crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
+    };
+    let v = read(reg);
+    v >> 20 != 0xbad && v & 1 != 0
+}
+
 /// Why a firmware image, the VBIOS or a GSP-RM message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -252,25 +306,17 @@ pub fn find_fwsec_for_arch(rom: &[u8], want_v2: bool) -> Result<VbiosFwsec> {
 }
 
 /// Selects the FWSEC descriptor for `family`, returning `(vbios_fwsec, is_v2)`:
-/// - Turing (`Tu10x` / `Tu11x`): V2 only.
-/// - `Ga100` (A100 PCIe 40 GB `#584`): V3 if present, otherwise falls back to V2
-///   (matching stock `kern_vbios.c:1067-1082` + `kgspExecuteHsFalcon_TU102` for `GA100`).
+/// - Turing falcons (`Tu10x`, `Tu11x` and `Ga100`, [`uses_tu_falcons`]): V2 only. `kgspExecuteHsFalcon_TU102`
+///   (580.178.04 `kernel_gsp_falcon_tu102.c`), the entry of all three in the HAL table, starts a V2 ucode through
+///   the generic bootloader (`BOOT_WITH_LOADER`) and answers `NV_ERR_NOT_SUPPORTED` for a V3 one (`BOOT_FROM_HS`,
+///   `s_vbiosFillFlcnUcodeFromDescV3`). A V3 entry is skipped, so a PROM with only V3 gives `NotFound`.
 /// - GA10x / AD10x+: V3 only (never selects V2 when a dual-descriptor VBIOS carries both).
 pub fn find_fwsec_for_family(
     rom: &[u8],
     family: GspFirmwareChipFamily,
 ) -> Result<(VbiosFwsec, bool)> {
-    if is_turing(family) {
-        return find_fwsec_for_arch(rom, true).map(|v| (v, true));
-    }
-    if family == GspFirmwareChipFamily::Ga100 {
-        return match find_fwsec_for_arch(rom, false) {
-            Ok(v) => Ok((v, false)),
-            Err(Error::NotFound) => find_fwsec_for_arch(rom, true).map(|v| (v, true)),
-            Err(e) => Err(e),
-        };
-    }
-    find_fwsec_for_arch(rom, false).map(|v| (v, false))
+    let v2 = uses_tu_falcons(family);
+    find_fwsec_for_arch(rom, v2).map(|v| (v, v2))
 }
 
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
@@ -755,6 +801,22 @@ pub struct Booter {
     pub ns_size: u32,
 }
 
+impl Booter {
+    /// `s_patchBooterUcodeSignature` (kernel_gsp_booter.c): signature 0 when there is one, else
+    /// `numSigs - 1 - fuseVer`, refused when `fuseVer > numSigs - 1`. `fuseVer`
+    /// (`ksec2ReadUcodeFuseVersion_GA100`) is the fuse's highest set bit + 1, or 0. `fuse` reads the
+    /// fuse only when there is more than one signature; a PRI error is past the last one.
+    pub fn signature_index(&self, fuse: impl FnOnce() -> Result<u32>) -> Result<u32> {
+        let n = self.ucode.sig_count;
+        if n <= 1 {
+            return Ok(0);
+        }
+        (n - 1)
+            .checked_sub(32 - fuse()?.leading_zeros())
+            .ok_or(Error::NotFound)
+    }
+}
+
 pub fn parse_booter(blob: &[u8]) -> Result<Booter> {
     if rd32(blob, 0)? != 0x10de {
         return Err(Error::BadMagic);
@@ -894,7 +956,33 @@ pub fn fb_layout_for_family(
     })
 }
 
+/// GA100 `NV_PFB_PRI_MMU_LOCK_ADDR_LO`/`_HI` (0x1fa82c/0x1fa830, VAL 31:4 in 4 KiB units) under the PLM 0x1fa7c8
+/// (`READ_PROTECTION_LEVEL0`, bit 0): the bottom of the FB range the VBIOS locked, if the lock is readable and set.
+pub fn mmu_lock_lo(plm: u32, lo: u32, hi: u32) -> Option<u64> {
+    use crate::gpu::gr_golden::is_pri_error;
+    if is_pri_error(plm) || is_pri_error(lo) || is_pri_error(hi) || plm & 1 == 0 {
+        return None;
+    }
+    let (lo, hi) = (u64::from(lo >> 4) << 12, u64::from(hi >> 4) << 12);
+    (lo != 0 && hi >= lo).then_some(lo)
+}
+
 impl FbLayout {
+    /// The WPR2 end (`gsp_fw_wpr_end`): the top of FRTS.
+    pub const fn wpr2_end(&self) -> u64 {
+        self.frts_addr + self.frts_size
+    }
+
+    /// `kgspPopulateWprMeta_TU102`: the WPR2 end (and FRTS below it) stays under a VBIOS MMU lock below the VGA
+    /// workspace; the VGA workspace itself does not move. A lock too low for FRTS changes nothing.
+    pub fn cap_wpr_end(&mut self, lock_lo: u64) {
+        if lock_lo != 0 && lock_lo < self.vga_addr {
+            if let Some(a) = align_down(lock_lo, 0x2_0000).checked_sub(self.frts_size) {
+                self.frts_addr = a;
+            }
+        }
+    }
+
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
     /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
@@ -984,7 +1072,7 @@ impl FbLayout {
         m.boot_bin_offset = self.boot_addr;
         m.frts_offset = self.frts_addr;
         m.frts_size = self.frts_size;
-        m.gsp_fw_wpr_end = align_down(self.vga_addr, 0x2_0000);
+        m.gsp_fw_wpr_end = self.wpr2_end();
         m.fb_size = self.fb_size;
         m.vga_workspace_offset = self.vga_addr;
         m.vga_workspace_size = self.vga_size;
@@ -1938,6 +2026,64 @@ mod tests {
     use std::vec::Vec;
 
     #[test]
+    fn ga100_uses_the_turing_falcon_path() {
+        use GspFirmwareChipFamily::*;
+        for (f, tu) in [
+            (Tu10x, true),
+            (Tu11x, true),
+            (Ga100, true),
+            (Ga10x, false),
+            (Ad10x, false),
+        ] {
+            assert_eq!(uses_tu_falcons(f), tu, "{f:?}");
+        }
+        assert!(!is_turing(Ga100));
+    }
+
+    #[test]
+    fn ga100_has_no_display() {
+        use GspFirmwareChipFamily::*;
+        for (f, d) in [
+            (Tu10x, true),
+            (Tu11x, true),
+            (Ga100, false),
+            (Ga10x, true),
+            (Ad10x, true),
+            (Null, true),
+            (Gh100, true),
+            (Gb10x, true),
+            (Gb20x, true),
+            (Gb10y, true),
+            (Gb20y, true),
+        ] {
+            assert_eq!(has_display(f), d, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn display_fused_off_reads_no_fuse_on_ga100() {
+        use GspFirmwareChipFamily::*;
+        // stock gpuFuseSupportsDisplay_d69453: GA100 reads no fuse and has no display
+        assert!(display_fused_off(Ga100, |r| panic!("GA100 read {r:#x}")));
+        let fuse = |reg: u32, v: u32| {
+            move |r: u32| {
+                assert_eq!(r, reg);
+                v
+            }
+        };
+        assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0)));
+        assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0xbadf_1101)));
+        assert!(display_fused_off(Tu10x, fuse(0x2_1c04, 1)));
+        assert!(display_fused_off(Tu11x, fuse(0x2_1c04, 1)));
+        for f in [Ga10x, Ad10x, Gh100, Gb20x] {
+            assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{f:?}");
+            assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{f:?}");
+            // a PRI error with bit 0 set is not fused off
+            assert!(!display_fused_off(f, fuse(0x82_0c04, 0xbadf_1101)), "{f:?}");
+        }
+    }
+
+    #[test]
     fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
         // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
         let mut prom = vec![0u8; 0x1_0000];
@@ -2002,6 +2148,58 @@ mod tests {
             ),
             (0x4f00, 0x5000, 0x5010)
         );
+    }
+
+    #[test]
+    fn booter_signature_follows_s_patch_booter_ucode_signature() {
+        // one signature: index 0, and the fuse is not read
+        let mut b = parse_booter(include_bytes!("ucode/booter_load_ga100.bin")).unwrap();
+        assert_eq!(b.ucode.sig_count, 1);
+        assert_eq!(
+            b.signature_index(|| panic!("fuse read for one signature")),
+            Ok(0)
+        );
+        // more than one: numSigs - 1 - fuse version (highest set bit + 1), refused past the last
+        b.ucode.sig_count = 3;
+        assert_eq!(b.signature_index(|| Ok(0)), Ok(2));
+        assert_eq!(b.signature_index(|| Ok(1)), Ok(1));
+        assert_eq!(b.signature_index(|| Ok(0x3)), Ok(0));
+        assert!(b.signature_index(|| Ok(0x4)).is_err());
+        // a PRI error is past the last signature; a fuse register error is passed on
+        assert!(b.signature_index(|| Ok(0xbadf_1100)).is_err());
+        assert_eq!(
+            b.signature_index(|| Err(Error::BadLayout)),
+            Err(Error::BadLayout)
+        );
+    }
+
+    #[test]
+    fn gsp_debug_mode_reads_the_family_fuse() {
+        use GspFirmwareChipFamily::*;
+        // NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS: TU102 0x2174c, GA100 0x82074c; bit 0 clear is debug mode
+        let at = |want: u32, v: u32| {
+            move |r: u32| {
+                assert_eq!(r, want);
+                v
+            }
+        };
+        assert_eq!(gsp_debug_mode(Tu10x, at(0x2_174c, 1)), Some((1, false)));
+        assert_eq!(gsp_debug_mode(Tu11x, at(0x2_174c, 0)), Some((0, true)));
+        assert_eq!(gsp_debug_mode(Ga100, at(0x82_074c, 1)), Some((1, false)));
+        assert_eq!(gsp_debug_mode(Ga100, at(0x82_074c, 0)), Some((0, true)));
+        // on GA100 a PRI error is not a fuse value
+        assert_eq!(
+            gsp_debug_mode(Ga100, at(0x82_074c, 0xbadf_1100)),
+            Some((0xbadf_1100, false))
+        );
+        // Turing keeps the master rule: bit 0 clear, a PRI error included, is debug mode
+        assert_eq!(
+            gsp_debug_mode(Tu10x, at(0x2_174c, 0xbadf_1100)),
+            Some((0xbadf_1100, true))
+        );
+        for f in [Ga10x, Ad10x, Gh100, Gb10x, Gb20x] {
+            assert_eq!(gsp_debug_mode(f, |_| panic!("{f:?}")), None);
+        }
     }
 
     #[test]
@@ -2131,8 +2329,46 @@ mod tests {
         assert_eq!(find_fwsec(&rom).unwrap().desc, 0x400);
     }
 
+    /// A Turing-falcon family (Turing, GA100) starts FWSEC only through the generic bootloader, which needs a V2
+    /// descriptor: `kgspExecuteHsFalcon_TU102` answers `NV_ERR_NOT_SUPPORTED` for a V3 (`BOOT_FROM_HS`) ucode. So
+    /// these families never select a V3 descriptor: not when the PROM has only V3, and not when V3 comes first.
     #[test]
-    fn find_fwsec_for_family_falls_back_to_v2_on_ga100_only() {
+    fn find_fwsec_for_family_never_selects_v3_on_tu_falcons() {
+        // V3 only: nothing these falcons can start
+        let rom = rom_with_fwsec();
+        for family in [
+            GspFirmwareChipFamily::Tu10x,
+            GspFirmwareChipFamily::Tu11x,
+            GspFirmwareChipFamily::Ga100,
+        ] {
+            assert!(uses_tu_falcons(family));
+            assert_eq!(
+                find_fwsec_for_family(&rom, family),
+                Err(Error::NotFound),
+                "{family:?}"
+            );
+        }
+        // V3 first, V2 second: the V2 entry is the one selected
+        let mut rom = rom_with_fwsec();
+        rom[0x303] = 2;
+        rom[0x30a] = 0x05;
+        wr32(&mut rom, 0x30c, 0x500).unwrap();
+        for (i, v) in V2.iter().enumerate() {
+            wr32(&mut rom, 0x500 + 4 * i, *v).unwrap();
+        }
+        for family in [GspFirmwareChipFamily::Tu10x, GspFirmwareChipFamily::Ga100] {
+            let (v, is_v2) = find_fwsec_for_family(&rom, family).unwrap();
+            assert!(is_v2, "{family:?}");
+            assert_eq!(v.desc, 0x500, "{family:?}");
+        }
+        // GA10x keeps V3
+        let (v, is_v2) = find_fwsec_for_family(&rom, GspFirmwareChipFamily::Ga10x).unwrap();
+        assert!(!is_v2);
+        assert_eq!(v.desc, 0x400);
+    }
+
+    #[test]
+    fn find_fwsec_for_family_selects_v2_on_tu_falcons_only() {
         let mut rom = rom_with_fwsec();
         rom[0x304] = 0x05;
         for (i, v) in V2.iter().enumerate() {
@@ -2182,6 +2418,51 @@ mod tests {
         assert_eq!(local_memory_range_mb(1 << 30 | 1 << 4 | 14), 15360);
         assert_eq!(local_memory_range_mb(0xbadf_1100), 0);
         assert!(fb_layout(local_memory_range_mb(u32::MAX), 0).is_err());
+    }
+
+    #[test]
+    fn ga100_mmu_lock_decodes_and_caps_the_wpr2_end() {
+        // the A100 PCIe 40 GB VBIOS locks the top 20 MiB of FB (PLM, LO, HI read on the card)
+        assert_eq!(
+            mmu_lock_lo(0x4cb8f, 0x9fe_c000, 0x9ff_fff0),
+            Some(0x9_fec0_0000)
+        );
+        assert_eq!(mmu_lock_lo(0x4cb8e, 0x9fe_c000, 0x9ff_fff0), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0xbadf_1100, 0x9ff_fff0), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0x9fe_c000, 0xbadf_1100), None);
+        assert_eq!(mmu_lock_lo(0xbadf_1100, 0x9fe_c000, 0x9ff_fff0), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0x9ff_fff0, 0x9fe_c000), None);
+        assert_eq!(mmu_lock_lo(0x4cb8f, 0, 0), None);
+        // bus loss (all ones) is not a lock
+        assert_eq!(mmu_lock_lo(u32::MAX, 0x9fe_c000, 0x9ff_fff0), None);
+        let mut l = fb_layout_for_family(40960, 0xbadf_1100, false).unwrap();
+        l.cap_wpr_end(0x9_fec0_0000);
+        assert_eq!((l.frts_addr, l.frts_size), (0x9_fec0_0000, 0));
+        assert_eq!((l.vga_addr, l.vga_size), (0x9_fff0_0000, 0x10_0000));
+        l.place_wpr2(0x1000, 0x1d0_eea0, true).unwrap();
+        assert!(l.boot_addr + l.boot_size <= 0x9_fec0_0000);
+        // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
+        assert_eq!(l.heap_size, 108 << 20);
+        let mut m = GspFwWprMeta::zeroed();
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        assert_eq!(m.gsp_fw_wpr_end, 0x9_fec0_0000);
+        assert_eq!(l.wpr2_end(), m.gsp_fw_wpr_end);
+        assert_eq!(m.vga_workspace_offset, 0x9_fff0_0000);
+        // a lock above the VGA workspace or at 0 changes nothing
+        let mut l = fb_layout_for_family(40960, 0, false).unwrap();
+        let before = l;
+        l.cap_wpr_end(0xa_0000_0000);
+        l.cap_wpr_end(0);
+        assert_eq!(l, before);
+        // a lock under the FRTS size does not wrap: the layout stays as it is
+        let mut l = fb_layout_for_family(40960, 0, true).unwrap();
+        let before = l;
+        l.cap_wpr_end(0x8_0000);
+        assert_eq!(l, before);
+        // with no cap (Turing, GA10x) the WPR2 end is the old value, align_down(vga_addr, 128 KiB)
+        let mut m = GspFwWprMeta::zeroed();
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        assert_eq!(m.gsp_fw_wpr_end, align_down(l.vga_addr, 0x2_0000));
     }
 
     #[test]
