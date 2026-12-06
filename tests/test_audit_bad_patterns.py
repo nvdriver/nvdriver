@@ -90,7 +90,7 @@ class AuditBadPatternsTests(unittest.TestCase):
             "}",
         ]
         for fn in (abp.test_mask, reachability.test_mask):
-            mask = fn(lines)
+            mask = list(map(bool, fn(lines)))
             self.assertTrue(all(mask[:12]), mask)
             self.assertFalse(any(mask[12:]), mask)
 
@@ -108,7 +108,7 @@ class AuditBadPatternsTests(unittest.TestCase):
             "}",
         ]
         for fn in (abp.test_mask, reachability.test_mask):
-            mask = fn(lines)
+            mask = list(map(bool, fn(lines)))
             self.assertEqual(mask[:2], [True, True])
             self.assertEqual(mask[3:6], [False, False, False])
             self.assertEqual(mask[6:], [True, True, True, True])
@@ -312,8 +312,62 @@ class AuditBadPatternsTests(unittest.TestCase):
             "mod hidden {", '    panic!("test only");', "}",
             "#[cfg(any(unix, test))]", 'fn prod() { panic!("production"); }',
         ]
-        mask = abp.test_mask(lines)
+        mask = list(map(bool, abp.test_mask(lines)))
         self.assertEqual(mask, [True] * 7 + [False, False])
+
+    def test_same_line_test_spans_and_nested_cfg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                '#[cfg(any(test, all(test, unix)))] mod checks; fn prod() { panic!(); }\n'
+                '#[cfg(any(test, debug_assertions))] fn also_prod() { panic!(); }\n'
+                '#[cfg(test)] mod tests { include!("fixture.rs"); } include!("production.rs");\n'
+            )
+            for name in ("checks", "fixture", "production"):
+                (src / f"{name}.rs").write_text("pub fn probe() { panic!(); }\n")
+            _, hits, stats = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(Path(h[1]).name, h[2]) for h in hits if h[0] == "P"],
+                             [("lib.rs", 1), ("lib.rs", 2), ("production.rs", 1)])
+            self.assertEqual(stats["skipped_fixtures"], 2)
+            self.assertEqual(reachability.scan(root), [("probe", Path("src/nvidia/src/production.rs"), 1)])
+
+    def test_literal_module_path_precedes_conventional_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("mod wrapper;\n")
+            (src / "wrapper.rs").write_text(
+                '#[path = "custom.rs"] mod child;\n'
+                '#[cfg(test)] mod tests { include!("custom.rs"); include!("wrapper/child.rs"); }\n'
+            )
+            (src / "wrapper").mkdir()
+            (src / "wrapper/child.rs").write_text("fn wrong() { panic!(); }\n")
+            (src / "custom.rs").write_text("fn right() { panic!(); }\n")
+            _, hits, stats = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([Path(h[1]).name for h in hits if h[0] == "P"], ["custom.rs"])
+            self.assertEqual(stats["skipped_fixtures"], 1)
+
+    def test_mixed_statements_and_lint_attributes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "#![allow(unused_must_use)]\n#[allow(unused_must_use)]\nfn run() {\n"
+                "    let value = read().ok(); read().ok();\n"
+                "    if let Ok(_) = read() {} else {}\n"
+                "    while let Ok(_) = read() {}\n"
+                "    let Ok(value) = read()\n"
+                "        else { return; };\n"
+                "}\n"
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([h[2] for h in hits if h[0] == "L"], [7])
+            self.assertEqual([h[2] for h in hits if h[0] == "C"], [1, 2])
+            self.assertEqual([h[2] for h in hits if h[0] == "B" and h[4].startswith(r"\.ok")], [4])
 
     def test_module_declared_in_production_and_included_by_test_stays_visible(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +397,20 @@ class AuditBadPatternsTests(unittest.TestCase):
             )
             self.assertEqual([name for name, _, _ in reachability.scan(root)], ["multiline", "restricted"])
 
+    def test_reachability_counts_aliases_and_multiline_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "pub fn\nuncalled() {}\n"
+                "pub fn live() {}\npub fn reexported() {}\n"
+                "mod export { pub use crate::{live as call_live, reexported as unused};\n"
+                "    fn run() { call_live(); }\n}\n"
+            )
+            self.assertEqual([(name, line) for name, _, line in reachability.scan(root)],
+                             [("reexported", 4), ("uncalled", 2)])
+
     def test_cargo_checks_workspace_and_target_dependencies_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -354,6 +422,36 @@ class AuditBadPatternsTests(unittest.TestCase):
             )
             hits = abp.scan_cargo_manifest(manifest, root=root)
             self.assertEqual([hit[2] for hit in hits], [5, 7])
+
+    def test_cargo_resolves_quoted_and_dotted_dependency_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                '[dependencies]\nbare = "*"\n"quoted-name" = "*"\n'
+                '"wild.name".version = "*"\n'
+                'okay.git = "https://example.com/pinned.git"\n'
+                'other.git = "https://example.com/unpinned.git"\n'
+                'okay.rev = "1234567"\n'
+                '[dependencies.table]\n"version" = "*"\n'
+            )
+            hits = abp.scan_cargo_manifest(manifest, root=root)
+            self.assertEqual([(h[2], h[4]) for h in hits], [
+                (2, "wildcard"), (3, "wildcard"), (4, "wildcard"),
+                (6, "unpinned git"), (9, "wildcard"),
+            ])
+
+    def test_invalid_baseline_is_an_input_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / "baseline.json"
+            baseline.write_text("{truncated")
+            for path in (baseline, baseline.parent):
+                with self.subTest(path=path), mock.patch.object(abp, "scan", return_value=({}, [], {})), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as error:
+                    self.assertEqual(abp.main(["--production", "--baseline", "--strict",
+                                              "--baseline-file", str(path)]), 2)
+                    self.assertIn(str(path), error.getvalue())
+            self.assertEqual(baseline.read_text(), "{truncated")
 
     def test_baseline_multiset_counts_preserved_in_section_and_summary(self):
         hits = [

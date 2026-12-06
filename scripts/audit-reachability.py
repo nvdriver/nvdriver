@@ -21,32 +21,39 @@ Usage: scripts/audit-reachability.py [--list]
 """
 import re
 import sys
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audit_bad_patterns import (  # noqa: E402
-    production_exclusion, read_sources, test_fixtures, test_mask as _shared_test_mask,
+    line_offsets, mask_test_tokens, production_exclusion, read_sources, test_fixtures,
+    test_mask,
 )
 
-# `pub fn`, `pub(crate) fn`, `pub unsafe fn`, `pub async fn`, `pub const fn`,
-# `pub extern "C" fn`.
+ITEM_START = r"(?:^|(?<=[;{}]))[ \t]*"
+VISIBILITY = r"pub(?:\s*\([^)]*\))?\s+"
 DEF_RE = re.compile(
-    r'^\s*pub(?:\(crate\))?\s+(?:const\s+)?(?:unsafe\s+)?(?:async\s+)?'
-    r'(?:extern\s+"[^"]*"\s+)?fn\s+([a-z_][a-z0-9_]*)\s*[(<]'
+    ITEM_START + rf"(?P<visibility>{VISIBILITY})(?:(?:const|unsafe|async)\s+)*"
+    r'(?:extern\s+(?:"[^"\n]*"\s+)?)?fn\s+(?P<name>[A-Za-z_]\w*)\s*[(<]',
+    re.MULTILINE,
 )
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-IMPORT_RE = re.compile(r"^[ 	]*(?:pub(?:\s*\([^)]*\))?\s+)?use\b[^;]*;", re.MULTILINE)
+IMPORT_RE = re.compile(ITEM_START + rf"(?:{VISIBILITY})?use\b[^;]*;", re.MULTILINE)
+IMPORT_ALIAS_RE = re.compile(r"\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b")
 
 
-def omit_imports(lines):
-    return IMPORT_RE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), "\n".join(lines)).split("\n")
+def omit_imports(tokens):
+    aliases = defaultdict(set)
 
+    def strip_import(match):
+        for name, alias in IMPORT_ALIAS_RE.findall(match[0]):
+            if alias != "_":
+                aliases[alias].add(name)
+        return re.sub(r"[^\n]", " ", match[0])
 
-def test_mask(lines, structural=None):
-    """True for lines inside a `#[cfg(test)]` item, tracked by structural tokens."""
-    return _shared_test_mask(lines, structural)
+    return IMPORT_RE.sub(strip_import, tokens), aliases
 
 
 def scan(root: Path):
@@ -66,17 +73,26 @@ def scan(root: Path):
     for path, lines, uncommented, structural, mask in sources:
         if production_exclusion(path, lines, fixtures, root):
             continue
-        for i, tokens in enumerate(omit_imports(structural)):
-            stripped = tokens.strip()
-            if mask[i] or not stripped or stripped.startswith(("#!", "use ", "pub use")):
+        visible = "\n".join(mask_test_tokens(structural, mask))
+        tokens, aliases = omit_imports(visible)
+        without_definitions = list(tokens)
+        offsets = line_offsets(structural)
+        relative_path = path.relative_to(root)
+        # The ABI string is part of extern function syntax. Match it in the
+        # uncommented text and validate the adjacent tokens outside literals.
+        for match in DEF_RE.finditer("\n".join(mask_test_tokens(uncommented, mask))):
+            start, end = match.span("name")
+            if not tokens.startswith("pub", match.start("visibility")) or tokens[start:end] != match["name"]:
                 continue
-            # The ABI string is part of extern function syntax, so match the
-            # signature in uncommented text and confirm its name in the tokens.
-            m = DEF_RE.match(uncommented[i])
-            if m and tokens[m.start(1):m.end(1)] == m[1]:
-                defs.setdefault(m[1], []).append((path.relative_to(root), i + 1))
-                tokens = tokens[:m.start(1)] + tokens[m.end(1):]
-            refs.update(IDENT_RE.findall(tokens))
+            name = match["name"]
+            defs.setdefault(name, []).append((relative_path, bisect_right(offsets, start)))
+            without_definitions[start:end] = " " * len(name)
+        file_refs = Counter(IDENT_RE.findall("".join(without_definitions)))
+        refs.update(file_refs)
+        for alias, names in aliases.items():
+            if file_refs[alias]:
+                for name in names:
+                    refs[name] += file_refs[alias]
 
     return [(name, path, line) for name, sites in sorted(defs.items()) if not refs[name]
             for path, line in sites]

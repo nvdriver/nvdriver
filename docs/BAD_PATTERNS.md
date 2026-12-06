@@ -7,8 +7,8 @@ and lint suppression that `cargo clippy` does not flag uniformly across crates.
 ```bash
 scripts/audit-bad-patterns.sh                                  # raw report (tests included)
 scripts/audit-bad-patterns.sh --production                      # mask tests/fixtures/generated
-scripts/audit-bad-patterns.sh --production --strict             # fail on any hit
-scripts/audit-bad-patterns.sh --production --baseline --strict  # fail only on NEW hits
+scripts/audit-bad-patterns.sh --production --strict             # fail on any strict finding
+scripts/audit-bad-patterns.sh --production --baseline --strict  # fail on new strict findings
 scripts/audit-bad-patterns.sh --production --write-baseline     # accept the current tree
 scripts/audit-reachability.py --list                           # the [R] pass separately
 ```
@@ -27,8 +27,8 @@ tree.
   production file is masked the same way its `_tests.rs` file is);
 - files named `*_tests.rs`, `*_test.rs` or `tests.rs`;
 - generated files (an ABI codec marker in the first three lines);
-- files reached only through test code's literal `include!` paths, including
-  nested includes. The scanner recognizes parenthesis, bracket, and brace
+- files reached only through test-only module declarations or literal `include!`
+  paths, including nested includes. The scanner recognizes parenthesis, bracket, and brace
   delimiters across line breaks. Fixtures reached from production code
   (`clock_owned_templates.rs`) stay in scope;
 - `gpu/engine_live_support.rs`, which is source-tree test support whose only
@@ -62,27 +62,21 @@ in peregrine's form they flag this workspace's sanctioned error model:
 2. **`… .ok();` / `… .err();` as the tail of an assignment**
    (`self.memory = …ok();`) converts a `Result` into a used value.
 
-### Translations go through `note::`, not a `|_|` closure
+### Proposed status translation helpers
 
-`src/nvidia/src/note.rs` is the nvdriver equivalent of peregrine's
-`note_advisory_err`. Most of this driver returns `NvStatus` to userspace, and
-`NvStatus` cannot carry a Rust error type, so the translation sites have to drop
-the source error; the question is only whether the drop is silent. It is not:
+Status translations return `NvStatus` to userspace. A proposed follow-up would
+add `src/nvidia/src/note.rs` to record the source error and the translation site
+for offline diagnostics.
 
 ```rust
 // before
 .map_err(|_| NvStatus::INVALID_ARGUMENT)?
-// after
+// proposed
 .map_err(|source| crate::note::mapped("gpu/clock_inputs.rs:94", NvStatus::INVALID_ARGUMENT, source))?
 ```
 
-The site is named and the source error is bound and handed to a documented sink.
-In production and `nvidia_rs.ko` kernel builds, these helpers compile down to
-zero-cost `#[inline(always)]` pass-throughs with no global statics, no atomics,
-and no relocation or stack overhead. Enabling the `note-ring` Cargo feature (or
-running under `#[cfg(test)]`) activates a lock-free `(origin, status)` ring for
-offline diagnostics. `note::translated` covers the non-`NvStatus` error types;
-`note::dropped` covers optional-artifact presence checks and `match` arms that
+The proposed `note::translated` helper would cover other error types.
+`note::dropped` would cover optional-artifact checks and `match` arms that
 map an error to a concrete alternative.
 
 The remaining discards are the statement-level ones: MMIO writes whose failure

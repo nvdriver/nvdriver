@@ -20,6 +20,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -67,7 +68,7 @@ SECTIONS = {
         r"\bstatic[ \t]+mut\b", r"\bmem::forget\b", r"assume_init\(\)",
         r"unwrap_unchecked",
     ],
-    "C": [r"#\[allow\(", r"#\[ignore", r"#\[deny\("],
+    "C": [r"#!?\[allow\(", r"#!?\[ignore", r"#!?\[deny\("],
     "Q": [],
     "L": [r"\blet[ \t]+Ok\("],
     "I": [r"\bunsafe\b"],
@@ -245,14 +246,15 @@ def lex_rust_lines(lines) -> tuple[list[str], list[str]]:
 
 
 def cfg_requires_test(predicate):
-    """Return true if the predicate is test or has a test-only conjunct."""
+    """Return true when no alternative enables the item outside tests."""
     predicate = predicate.strip().rstrip(",").strip()
     if predicate == "test":
         return True
-    group = re.fullmatch(r"all\s*\((.*)\)", predicate, re.DOTALL)
+    group = re.fullmatch(r"(all|any)\s*\((.*)\)", predicate, re.DOTALL)
     if not group:
         return False
-    inner = group[1]
+    operator, inner = group.groups()
+    parts = []
     depth = start = 0
     for index, char in enumerate(inner):
         if char == "(":
@@ -260,17 +262,25 @@ def cfg_requires_test(predicate):
         elif char == ")":
             depth -= 1
         elif char == "," and depth == 0:
-            if cfg_requires_test(inner[start:index]):
-                return True
+            parts.append(inner[start:index])
             start = index + 1
-    return cfg_requires_test(inner[start:])
+    if inner[start:].strip():
+        parts.append(inner[start:])
+    return bool(parts) and (any if operator == "all" else all)(
+        cfg_requires_test(part) for part in parts
+    )
+
+
+def line_offsets(lines):
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    return offsets
 
 
 def test_attributes(structural):
     """Map required-test attribute starts to their ends, across lines."""
-    offsets = [0]
-    for line in structural:
-        offsets.append(offsets[-1] + len(line) + 1)
+    offsets = line_offsets(structural)
     positions = {}
     for attr in CFG_RE.finditer("\n".join(structural)):
         if cfg_requires_test(attr["predicate"]):
@@ -281,37 +291,35 @@ def test_attributes(structural):
 
 
 def test_mask(lines, structural=None):
-    """True for lines inside a #[cfg(test)] item, tracked by structural tokens.
-
-    Handles both brace-delimited items (`#[cfg(test)] mod tests { ... }`) and
-    semicolon-terminated items (`#[cfg(test)] mod tests;`) while ignoring braces
-    and semicolons inside comments and literals.
-    """
+    """Return per-line column ranges belonging to test-only Rust items."""
     if structural is None:
         _, structural = lex_rust_lines(lines)
-    mask = [False] * len(lines)
+    mask = [[] for _ in lines]
     brace_depth = 0
     group_depth = 0
     in_test = False
     test_depth = 0
-    pending = False
+    start = None
     attributes = test_attributes(structural)
     skip_line = skip_col = 0
 
+    def close_span(last_line, last_col):
+        first_line, first_col = start
+        for row in range(first_line, last_line + 1):
+            lo = first_col if row == first_line else 0
+            hi = last_col if row == last_line else len(structural[row])
+            mask[row].append((lo, hi))
+
     for i, sline in enumerate(structural):
         if i < skip_line:
-            mask[i] = True
             continue
-        line_masked = in_test or pending
         k = skip_col if i == skip_line else 0
         n = len(sline)
         while k < n:
-            if not in_test and not pending:
+            if start is None:
                 attr_end = attributes.get((i, k))
                 if attr_end:
-                    pending = True
-                    if not sline[:k].strip():
-                        line_masked = True
+                    start = (i, k)
                     skip_line, skip_col = attr_end
                     if i != skip_line:
                         break
@@ -323,44 +331,75 @@ def test_mask(lines, structural=None):
             elif ch in ")]":
                 group_depth = max(0, group_depth - 1)
             elif ch == "{":
-                if pending and group_depth == 0:
+                if start is not None and not in_test and group_depth == 0:
                     in_test = True
                     test_depth = brace_depth
-                    pending = False
-                    line_masked = True
                 brace_depth += 1
             elif ch == "}":
                 brace_depth = max(0, brace_depth - 1)
                 if in_test and brace_depth <= test_depth:
+                    close_span(i, k + 1)
+                    start = None
                     in_test = False
-            elif ch == ";" and pending and group_depth == 0:
-                line_masked = True
-                pending = False
+            elif ch == ";" and start is not None and not in_test and group_depth == 0:
+                close_span(i, k + 1)
+                start = None
             k += 1
-        mask[i] = line_masked
+    if start is not None:
+        close_span(len(structural) - 1, len(structural[-1]))
     return mask
 
 
-def statement_span(structural, i):
-    """`(first_line, last_line)` of the statement containing line index `i`.
+def mask_test_tokens(lines, mask):
+    masked = []
+    for line, spans in zip(lines, mask):
+        for start, end in spans:
+            line = line[:start] + " " * (end - start) + line[end:]
+        masked.append(line)
+    return masked
 
-    A statement may start several lines above the line the gate matched (a
-    multi-line assignment whose tail is `.ok();`), so scan backwards for the
-    previous statement boundary and forwards for this one.
-    """
-    start = i
-    while start > 0:
-        previous = structural[start - 1].rstrip()
-        if previous.endswith((";", "{", "}")) or not previous:
-            break
-        start -= 1
-    end = i
-    while end < len(structural) - 1:
-        text = structural[end].rstrip()
-        end += 1
-        if text.endswith((";", "{")):
-            break
-    return start, end - 1
+
+def in_test_span(spans, column):
+    return any(start <= column < end for start, end in spans)
+
+
+def statement_prefix(structural, row, column):
+    """Return the part of the enclosing statement preceding a token."""
+    end_row = row
+    fragments = []
+    depth = 0
+    while row >= 0:
+        line = structural[row][:column] if row == end_row else structural[row]
+        for index in range(len(line) - 1, -1, -1):
+            token = line[index]
+            if token in ")]":
+                depth += 1
+            elif token in "([" and depth:
+                depth -= 1
+            elif token in ";{}" and depth == 0:
+                fragments.append(line[index + 1:])
+                return "\n".join(reversed(fragments))
+        fragments.append(line)
+        row -= 1
+    return "\n".join(reversed(fragments))
+
+
+def is_let_else(structural, row, match):
+    if statement_prefix(structural, row, match.start()).strip():
+        return False
+    depth = 1  # The pattern ends at the opening parenthesis in Ok(.
+    for index in range(row, len(structural)):
+        tail = structural[index][match.end():] if index == row else structural[index]
+        for token in re.findall(r"\belse\b|[()\[\]{};]", tail):
+            if token == "else" and depth == 0:
+                return True
+            if token == ";" and depth == 0:
+                return False
+            if token in ("(", "[", "{"):
+                depth += 1
+            elif token in (")", "]", "}"):
+                depth -= 1
+    return False
 
 
 def statement_text(structural, start, until):
@@ -481,7 +520,7 @@ def read_sources(files, production: bool):
     for path in files:
         lines = path.read_text(encoding="utf-8").splitlines()
         uncommented, structural = lex_rust_lines(lines)
-        mask = test_mask(lines, structural) if production else [False] * len(lines)
+        mask = test_mask(lines, structural) if production else [()] * len(lines)
         records.append((path, lines, uncommented, structural, mask))
     return records
 
@@ -505,26 +544,43 @@ def follow_includes(edges, roots, *, include_test_edges):
 
 
 MODULE_EDGE_RE = re.compile(r"\bmod\s+([A-Za-z_]\w*)\s*([;{])|[{}]")
+MODULE_PATH_RE = re.compile(
+    r'#\s*\[\s*path\s*=\s*(?:"(?P<plain>[^"\\\n]+)"|r(?P<hashes>#{0,255})"'
+    r'(?P<raw>[^"\n]+)"(?P=hashes))\s*\](?:\s*#\s*\[[^\]]*\])*\s*'
+    r'(?:pub(?:\s*\([^)]*\))?\s+)?(?P<module>mod)\s+\w+\s*[;{]'
+)
 
 
-def module_edges(path, structural, mask):
-    """Resolve conventional Rust module paths, including inline parents."""
+def module_edges(path, uncommented, structural, mask):
+    """Resolve module paths and identify the declarations gated to tests."""
     directory = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
+    offsets = line_offsets(uncommented)
+    overrides = {}
+    for match in MODULE_PATH_RE.finditer("\n".join(uncommented)):
+        row = bisect_right(offsets, match.start()) - 1
+        if structural[row][match.start() - offsets[row]] == "#":
+            overrides[match.start("module")] = match["plain"] or match["raw"]
     depth = 0
     parents = []
     for index, line in enumerate(structural):
         for token in MODULE_EDGE_RE.finditer(line):
             name, delimiter = token.groups()
+            base = parents[-1][1] if parents else directory
+            override = overrides.get(offsets[index] + token.start())
             if delimiter == ";":
-                if not mask[index]:
-                    base = parents[-1][1] if parents else directory
-                    for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
-                        if candidate.is_file():
-                            yield candidate.resolve()
+                if override is not None:
+                    override_base = base if parents else path.parent
+                    candidates = (override_base / override,)
+                else:
+                    candidates = (base / f"{name}.rs", base / name / "mod.rs")
+                for candidate in candidates:
+                    if candidate.is_file():
+                        yield candidate.resolve(), in_test_span(mask[index], token.start())
             elif delimiter == "{":
                 depth += 1
-                base = parents[-1][1] if parents else directory
-                parents.append((depth, base / name))
+                override_base = base if parents else path.parent
+                subdirectory = override_base / override if override is not None else base / name
+                parents.append((depth, subdirectory))
             elif token[0] == "{":
                 depth += 1
             else:
@@ -534,9 +590,9 @@ def module_edges(path, structural, mask):
 
 
 def test_fixtures(sources, root: Path = ROOT):
-    """Return files included only from test code."""
+    """Return module and include files reached only from test code."""
     edges = defaultdict(list)
-    included = set()
+    referenced = set()
     production_sources = set()
     test_roots = set()
     for path, _lines, uncommented, structural, mask in sources:
@@ -544,31 +600,34 @@ def test_fixtures(sources, root: Path = ROOT):
         is_test = is_test_file(path) or source in TEST_SUPPORT
         if not is_test:
             production_sources.add(source)
-            for target in module_edges(path, structural, mask):
-                if target.is_relative_to(root):
-                    edges[source].append((target.relative_to(root).as_posix(), False))
+        for target, test_only in module_edges(path, uncommented, structural, mask):
+            if target.is_relative_to(root):
+                target_rel = target.relative_to(root).as_posix()
+                edges[source].append((target_rel, is_test or test_only))
+                referenced.add(target_rel)
+                if is_test or test_only:
+                    test_roots.add(target_rel)
         if not any("include" in tokens for tokens in structural):
             continue
 
-        offsets = [0]
-        for line in uncommented:
-            offsets.append(offsets[-1] + len(line) + 1)
+        offsets = line_offsets(uncommented)
         for m in INCLUDE_RE.finditer("\n".join(uncommented)):
             i = bisect_right(offsets, m.start()) - 1
-            if INCLUDE_DELIMITERS[m[1]] != m[5] or not structural[i].startswith("include", m.start() - offsets[i]):
+            col = m.start() - offsets[i]
+            if INCLUDE_DELIMITERS[m[1]] != m[5] or not structural[i].startswith("include", col):
                 continue
             target = (path.parent / (m[2] or m[4])).resolve()
             try:
                 target_rel = target.relative_to(root).as_posix()
             except ValueError:
                 continue
-            is_test_edge = is_test or mask[i]
+            is_test_edge = is_test or in_test_span(mask[i], col)
             edges[source].append((target_rel, is_test_edge))
-            included.add(target_rel)
+            referenced.add(target_rel)
             if is_test_edge:
                 test_roots.add(target_rel)
 
-    production = follow_includes(edges, production_sources - included, include_test_edges=False)
+    production = follow_includes(edges, production_sources - referenced, include_test_edges=False)
     return follow_includes(edges, test_roots, include_test_edges=True) - production
 
 
@@ -659,15 +718,30 @@ TOML_PIN_RE = re.compile(
 TOML_WILDCARD_INLINE_RE = re.compile(
     r"""(?:^|[,{\s])version[ \t]*=[ \t]*(?:"\*"|'\*')"""
 )
-TOML_WILDCARD_KV_RE = re.compile(
-    r"""^[ \t]*[A-Za-z0-9_-]+[ \t]*=[ \t]*(?:"\*"|'\*')[ \t]*$"""
-)
+TOML_STRING = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')"""
+TOML_KEY = rf"(?:[A-Za-z0-9_-]+|{TOML_STRING})"
+TOML_KEY_PATH = rf"{TOML_KEY}(?:\s*\.\s*{TOML_KEY})*"
+TOML_TABLE_RE = re.compile(rf"\s*\[\s*({TOML_KEY_PATH})\s*\]\s*")
+TOML_FIELD_RE = re.compile(rf"\s*({TOML_KEY_PATH})\s*=\s*(.*?)\s*$")
+TOML_DEPENDENCY_KINDS = {"dependencies", "build-dependencies", "dev-dependencies"}
 
 
-TOML_DEPENDENCY_SECTION = re.compile(
-    r"""^\s*\[\s*(?:(?:workspace|target\s*\.\s*(?:'[^']*'|"[^"]*"|[\w-]+))\s*\.\s*)?"""
-    r"""(?:dependencies|dev-dependencies|build-dependencies)(?:\s*\.\s*(?:'[^']+'|"[^"]+"|[\w-]+))?\s*\]\s*$"""
-)
+def toml_key_path(key):
+    document = tomllib.loads(f"{key} = 0")
+    parts = []
+    while isinstance(document, dict):
+        part, document = next(iter(document.items()))
+        parts.append(part)
+    return tuple(parts)
+
+
+def dependency_section(table):
+    parts = toml_key_path(table)
+    depth = {"workspace": 1, "target": 2}.get(parts[0], 0)
+    if len(parts) not in (depth + 1, depth + 2) or parts[depth] not in TOML_DEPENDENCY_KINDS:
+        return (), None
+    dependency = parts[-1] if len(parts) == depth + 2 else None
+    return parts[:depth + 1], dependency
 
 
 def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
@@ -678,54 +752,70 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
     clean_lines = [_strip_toml_comment(ln) for ln in raw_lines]
 
     q_hits = []
-    brace_depth = 0
-    in_dependencies = False
+    git_entries = defaultdict(list)
+    pinned = set()
+    section = ()
+    dependency = None
+    inline_dependency = None
     inline_entries: list[tuple[int, str, str]] = []
-    section_entries: list[tuple[int, str, str]] = []
-
-    def flush_section():
-        if not section_entries:
-            return
-        section_text = "\n".join(cl for _, cl, _ in section_entries)
-        has_pin = bool(TOML_PIN_RE.search(section_text))
-        for lineno, cl, raw in section_entries:
-            if TOML_WILDCARD_KV_RE.match(cl):
-                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
-            elif TOML_GIT_RE.search(cl) and not has_pin:
-                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "unpinned git"))
-        section_entries.clear()
+    brace_depth = 0
 
     def flush_inline():
-        if not inline_entries:
-            return
-        inline_text = "\n".join(cl for _, cl, _ in inline_entries)
-        has_pin = bool(TOML_PIN_RE.search(inline_text))
         for lineno, cl, raw in inline_entries:
+            if TOML_PIN_RE.search(cl):
+                pinned.add(inline_dependency)
             if TOML_WILDCARD_INLINE_RE.search(cl):
                 q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
-            if TOML_GIT_RE.search(cl) and not has_pin:
-                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "unpinned git"))
+            if TOML_GIT_RE.search(cl):
+                git_entries[inline_dependency].append(lineno)
         inline_entries.clear()
 
     for lineno, (raw, cl) in enumerate(zip(raw_lines, clean_lines), 1):
-        if brace_depth == 0 and cl.lstrip().startswith("["):
-            flush_section()
-            in_dependencies = bool(TOML_DEPENDENCY_SECTION.fullmatch(cl))
-            continue
-        if not in_dependencies:
-            continue
-        delta = _brace_delta_outside_toml_strings(cl)
-        if brace_depth == 0 and "{" not in cl:
-            section_entries.append((lineno, cl, raw))
-        else:
+        if brace_depth:
             inline_entries.append((lineno, cl, raw))
-            brace_depth += delta
-            if brace_depth <= 0:
-                brace_depth = 0
+            brace_depth = max(0, brace_depth + _brace_delta_outside_toml_strings(cl))
+            if not brace_depth:
                 flush_inline()
+            continue
+        if cl.lstrip().startswith("["):
+            match = TOML_TABLE_RE.fullmatch(cl)
+            section, dependency = dependency_section(match[1]) if match else ((), None)
+            continue
+        field_match = TOML_FIELD_RE.fullmatch(cl) if section else None
+        if not field_match:
+            continue
+        keys = toml_key_path(field_match[1])
+        value = field_match[2]
+        if dependency is None and len(keys) == 1 and value.startswith("{"):
+            inline_dependency = (*section, keys[0])
+            inline_entries.append((lineno, value, raw))
+            brace_depth = max(0, _brace_delta_outside_toml_strings(value))
+            if not brace_depth:
+                flush_inline()
+            continue
+        if dependency is None and len(keys) in (1, 2):
+            name = keys[0]
+            field = keys[1] if len(keys) == 2 else "version"
+        elif dependency is not None and len(keys) == 1:
+            name, field = dependency, keys[0]
+        else:
+            continue
+        if not re.fullmatch(TOML_STRING, value):
+            continue
+        decoded = tomllib.loads(f"value = {value}")["value"]
+        entry = (*section, name)
+        if field == "version" and decoded == "*":
+            q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
+        elif field == "git" and decoded:
+            git_entries[entry].append(lineno)
+        elif field in {"rev", "tag", "branch"} and decoded:
+            pinned.add(entry)
 
-    flush_inline()
-    flush_section()
+    if inline_entries:
+        flush_inline()
+    for entry in git_entries.keys() - pinned:
+        for lineno in git_entries[entry]:
+            q_hits.append(("Q", rel_posix, lineno, raw_lines[lineno - 1].strip(), "unpinned git"))
     q_hits.sort(key=lambda item: item[2])
     return q_hits
 
@@ -745,16 +835,20 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
             stats[reason] += 1
             continue
         stats["files"] += 1
-        scoped_files.append((path.relative_to(root).as_posix(), lines, uncommented, structural, mask))
+        scoped_files.append((path.relative_to(root).as_posix(), lines, uncommented,
+                             mask_test_tokens(structural, mask)))
 
-    for rel_posix, lines, uncommented, structural, mask in scoped_files:
+    for rel_posix, lines, uncommented, structural in scoped_files:
         for i, line in enumerate(lines):
             tokens = structural[i]
-            if mask[i] or not tokens.strip() or is_waived(line, uncommented[i]):
+            if not tokens.strip() or is_waived(line, uncommented[i]):
                 continue
             for section in SECTIONS:
                 for pat in COMPILED[section]:
-                    if not pat.search(tokens):
+                    matches = list(pat.finditer(tokens))
+                    if not matches:
+                        continue
+                    if section == "L" and not any(is_let_else(structural, i, match) for match in matches):
                         continue
                     # nvdriver delta: a statement whose discarded expression
                     # itself ends in `?` propagates the Err, so only the value
@@ -776,18 +870,17 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                             # `let x = f(\n …\n).ok();`) converts the Result into
                             # a value that is used; only a bare statement
                             # discards.
-                            first, last = statement_span(structural, i)
-                            stmt = "\n".join(structural[first : last + 1])
-                            if ASSIGNED_CONVERSION.search(stmt):
+                            if all(ASSIGNED_CONVERSION.search(statement_prefix(structural, i, m.start()))
+                                   for m in matches):
                                 continue
                     by_pattern[section][pat.pattern] += 1
                     hits.append((section, rel_posix, i + 1, line.strip(), pat.pattern))
 
     # Named `let _uned = ...` binding (excluding the RAII guard idiom).
-    for rel_posix, lines, uncommented, structural, mask in scoped_files:
+    for rel_posix, lines, uncommented, structural in scoped_files:
         for i, line in enumerate(lines):
             tokens = structural[i]
-            if mask[i] or not tokens.strip() or is_waived(line, uncommented[i]):
+            if not tokens.strip() or is_waived(line, uncommented[i]):
                 continue
             # The RAII keep-alive idiom: the named binding is the point, so
             # `let _g = some_guard()` / `let _guard = ClientGuard::lock()` is not
@@ -803,10 +896,10 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                 hits.append(("B", rel_posix, i + 1, line.strip(), label))
 
     # transmute is a strict footgun everywhere (no lifetime-erasure exemption).
-    for rel_posix, lines, uncommented, structural, mask in scoped_files:
+    for rel_posix, lines, uncommented, structural in scoped_files:
         for i, line in enumerate(lines):
             tokens = structural[i]
-            if mask[i] or not tokens.strip() or is_waived(line, uncommented[i]):
+            if not tokens.strip() or is_waived(line, uncommented[i]):
                 continue
             if re.search(r"\btransmute\b", tokens):
                 by_pattern["U"]["\\btransmute\\b"] += 1
@@ -833,6 +926,10 @@ def load_baseline(path: Path):
     data = json.loads(path.read_text())
     counts = Counter()
     for section, file, text, count in data["hits"]:
+        if not all(isinstance(value, str) for value in (section, file, text)):
+            raise ValueError("baseline entries must have a section, file and source text")
+        if type(count) is not int or count < 1:
+            raise ValueError("baseline counts must be positive integers")
         counts[(section, file, text)] = count
     return counts, data
 
@@ -959,7 +1056,11 @@ def main(argv=None) -> int:
             print(f"error: baseline not found: {args.baseline_file}", file=sys.stderr)
             print("run: scripts/audit-bad-patterns.sh --production --write-baseline", file=sys.stderr)
             return 2
-        baseline, meta = load_baseline(args.baseline_file)
+        try:
+            baseline, meta = load_baseline(args.baseline_file)
+        except (OSError, ValueError, TypeError, KeyError) as err:
+            print(f"error: could not read baseline {args.baseline_file}: {err}", file=sys.stderr)
+            return 2
         if meta.get("production") != args.production:
             print(
                 "error: baseline mode mismatch "
