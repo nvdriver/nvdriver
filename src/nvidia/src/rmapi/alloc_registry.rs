@@ -243,6 +243,42 @@ impl AllocLedger {
         true
     }
 
+    /// Reserves `count` driver pages beside their `map_pages` of fresh DMA-map metadata for a request that only fits the
+    /// budget once the retained pool has been trimmed, and returns the pool size to trim to
+    /// ([`AllocLedger::pool_trim_target`]), or `None` when no trim can admit it. The reservation is taken against the
+    /// trimmed pool, inside the caller's critical section and before the trim that runs with the allocation lock
+    /// released, so the headroom this request pays to release is already charged to it and another client cannot reserve
+    /// it in between - which would leave the eviction with Linux and the request with no token (CodeRabbit on #699). A
+    /// `Some` answer leaves the request admitted: the caller trims to the target and inserts.
+    pub fn reserve_for_trim(
+        &mut self,
+        count: u64,
+        map_pages: u64,
+        pool_reuse: bool,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> Option<u64> {
+        let target =
+            self.pool_trim_target(count, map_pages, pool_reuse, pool_pages, total_max, mem_max)?;
+        if !self.reserve(count, false, pool_reuse, target, total_max, mem_max) {
+            return None;
+        }
+        if !self.reserve_map(map_pages, false, target, total_max, mem_max) {
+            self.unreserve(count, false);
+            return None;
+        }
+        Some(target)
+    }
+
+    /// Whether [`AllocLedger::insert`] would find a free slot without the table growing: the same `free_hint` scan it
+    /// starts with, so a caller that has to know before it takes pages does not rescan the occupied prefix for every
+    /// allocation (CodeRabbit on #699).
+    pub fn has_free_slot(&self, slots: &[Option<AllocRecord>]) -> bool {
+        let start = self.free_hint.min(slots.len());
+        slots[start..].iter().any(|slot| slot.is_none())
+    }
+
     /// Whether any trim of the retained pool could still admit `count` driver pages beside their `map_pages` of fresh
     /// DMA-map metadata: they fit `mem_max` with the pool empty, and the footprint with the count and the map fits
     /// `total_max`. This is the guard [`AllocLedger::pool_trim_target`] applies before it computes a target, and a
@@ -1436,6 +1472,37 @@ mod tests {
         assert_eq!(ledger.pool_trim_target(5, 1, false, 44, 1000, 64), None);
         // the total ceiling is the other half of the guard: 59 + 3 + 1 = 63 against a ceiling of 62
         assert!(!ledger.admits_at_an_empty_pool(3, 1, 62, 1000));
+    }
+
+    /// CodeRabbit on #699 (round nineteen): the reservation for a pool trim is taken against the trimmed state, in the
+    /// same critical section as the target, so the headroom this request pays to release is charged to it before the
+    /// trim hands those pages back to Linux. A second admission for the same headroom is refused, which is what stops
+    /// the eviction from being spent on a request that then loses its reservation.
+    #[test]
+    fn a_reservation_for_a_trim_assigns_the_headroom_to_the_request_that_paid() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        ledger.insert(&mut slots, 0x1000, 40, 40, 0, false).unwrap();
+        // 40 charged, a 4-page run and its 1-page map against mem_max 64: the pool has to come down to 19 pages
+        assert!(!ledger.can_admit(4, false, false, 44, 1000, 64));
+        assert_eq!(ledger.pool_trim_target(4, 1, false, 44, 1000, 64), Some(19));
+        assert_eq!(ledger.reserve_for_trim(4, 1, false, 44, 1000, 64), Some(19));
+        // the charge is in place before the trim runs: the same request from another client no longer fits
+        assert!(!ledger.can_admit(4, false, false, 19, 1000, 64));
+        assert_eq!(ledger.reserved_pages(), 5);
+    }
+
+    /// The slot check a caller makes before it takes pages uses the ledger's free hint, the same scan `insert` starts
+    /// with, so it does not walk the occupied prefix for every allocation (CodeRabbit on #699).
+    #[test]
+    fn a_free_slot_is_found_from_the_hint_without_rescanning_the_prefix() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 3];
+        assert!(ledger.has_free_slot(&slots));
+        for key in [0x1000, 0x2000, 0x3000] {
+            ledger.insert(&mut slots, key, 1, 1, 0, false).unwrap();
+        }
+        assert!(!ledger.has_free_slot(&slots));
     }
 
     /// CodeRabbit on #566 (round 14, 4816098990): a contiguous run of more than one page comes from the page

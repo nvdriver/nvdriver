@@ -664,6 +664,11 @@ u64 nv_rs_alloc_reg_reserved_pages(void);
  * evicted for nothing. */
 bool nv_rs_alloc_reg_pool_trim_target(u64 count, u64 map_pages, bool pool_reuse, u64 pool_pages, u64 total_max,
                                       u64 mem_max, u64 *out_target);
+/* Admits the request for the state the retained pool will be trimmed to and returns that target
+ * (AllocLedger::reserve_for_trim): the charge is taken before the trim releases the lock, so the headroom this request
+ * pays to release cannot be reserved by another client while the trim runs. */
+bool nv_rs_alloc_reg_reserve_for_trim(u64 count, u64 map_pages, bool pool_reuse, u64 pool_pages, u64 total_max,
+                                      u64 mem_max, u64 *out_target);
 /* Whether any trim of the retained pool could admit the request (AllocLedger::admits_at_an_empty_pool): the guard
  * nv_rs_alloc_reg_pool_trim_target applies before it computes a target, asked before pages are taken or allocated.
  * Read under nv_rs_rmapi_alloc_lock. */
@@ -1861,37 +1866,6 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
 
     retain_pages = ((u64)(unsigned int)retain_mb << 20) >> PAGE_SHIFT;
     nv_rs_rmapi_trim_page_pools((unsigned long)retain_pages);
-}
-
-/* A pool that fills the driver's own cap leaves no room for the fresh pages an admission also needs - a record's DMA
- * map - and nothing else reclaims it: retained pages are a cache, and -1 retention never trims them on client close, so
- * every such admission would be refused until the module unloads. The pool is therefore trimmed to the target the
- * ledger computes (`AllocLedger::pool_trim_target`), which leaves room for the request's pages and map pages AND the
- * driver charges already live - a fixed `mem_max - map_pages` target is too high once those charges are counted - and
- * which refuses to trim when even an empty pool cannot admit the request (the charged driver pages alone leave no room,
- * so evicting the pool would only lose reuse). `pool_reuse` is the admission's own decision: a contiguous run of more
- * than one page comes from the page allocator, never from the pool, so the target must leave room for its pages as
- * well. Returns whether it trimmed, so a caller knows a retry can differ from the attempt that failed.
- *
- * The pool and the target are read in one critical section: the target is a function of the ledger state, which every
- * other path mutates under nv_rs_rmapi_alloc_lock, and the FFI contract says so (nv_rs_alloc_reg_pool_trim_target).
- * The trim itself takes that lock again page by page, so it runs with the lock released. */
-static bool nv_rs_rmapi_pool_fit_memory_max(u64 count, u64 map_pages, bool pool_reuse)
-{
-    u64 pool;
-    u64 target;
-    bool ok;
-
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    pool = nv_rs_sysmem_pool_len();
-    ok = nv_rs_alloc_reg_pool_trim_target(count, map_pages, pool_reuse, pool,
-                                          nv_rs_rmapi_total_max_pages(),
-                                          nv_rs_rmapi_memory_max_pages(), &target);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!ok || pool <= target)
-        return false;
-    nv_rs_rmapi_trim_page_pools((unsigned long)target);
-    return true;
 }
 
 /* The page-attribute changes of the original's nv_set_pages_array_type (580.178.04 nv-vm.c:106-128), which it has
@@ -3111,42 +3085,56 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
 #endif
 
 /* Admits `count` pages beside the first per-device DMA map's metadata (nv_rs_rmapi_dma_map_pages), taking the
- * reservation the record takes over, and trims the retained pool once when the first attempt is refused and a trim can
- * admit the request. `pool_reuse` is the admission's own decision (AllocLedger::can_admit): false for a contiguous run
- * of more than one page, which comes from the page allocator and claims no pool page, so the trim target has to leave
- * room for its pages too. Returns whether the pages are reserved; false leaves nothing reserved. */
+ * reservation the record takes over. `pool_reuse` is the admission's own decision (AllocLedger::can_admit): false for a
+ * contiguous run of more than one page, which comes from the page allocator and claims no pool page, so the trim target
+ * has to leave room for its pages too. Returns whether the pages are reserved; false leaves nothing reserved.
+ *
+ * A refusal at the current pool is answered by trimming the retained pool - retained pages are a cache, no shrinker is
+ * registered, and -1 retention never trims on client close, so nothing else reclaims it - and the reservation for the
+ * trimmed state is taken in the same critical section as the target
+ * (AllocLedger::reserve_for_trim), before the trim that runs with the lock released. The headroom this request pays to
+ * release is therefore already charged to it: another client cannot reserve it in between and leave the eviction with
+ * Linux and no token behind it, and a trim that cannot admit the request at all is refused before anything is evicted
+ * (CodeRabbit on #699). */
 static bool nv_rs_rmapi_alloc_pages_admit(u64 count, bool pool_reuse)
 {
-    int attempt;
+    u64 pool;
+    u64 target = 0;
+    bool trimmed = false;
+    bool ok;
 
-    for (attempt = 0;; attempt++) {
-        u64 pool;
-        bool ok;
-
-        mutex_lock(&nv_rs_rmapi_alloc_lock);
-        /* Reserved, not only checked: the pages are allocated with the lock released. The pool is read here, under
-         * this lock, for the same reason as the pop and the claim: a snapshot taken outside it can count a page twice
-         * or not at all (AllocLedger::unclaimed_pool). */
-        pool = nv_rs_sysmem_pool_len();
-        ok = nv_rs_alloc_reg_reserve(count, false, pool_reuse, pool,
-                                     nv_rs_rmapi_total_max_pages(),
-                                     nv_rs_rmapi_memory_max_pages());
-        if (ok && !nv_rs_alloc_reg_reserve_map(nv_rs_rmapi_dma_map_pages(count), false, pool,
-                                              nv_rs_rmapi_total_max_pages(),
-                                              nv_rs_rmapi_memory_max_pages())) {
-            /* The pages were admitted, their map was not: give the pages back and take neither. */
-            nv_rs_alloc_reg_unreserve(count, false);
-            ok = false;
-        }
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (ok)
-            return true;
-        /* Nothing else can be over the cap here except the retained pool (a GPU removed from under it, or -1
-         * retention that never trims): bring it down far enough to leave the map its room as well, and take the
-         * admission once more. The target takes the same reuse decision as the admission above. */
-        if (attempt || !nv_rs_rmapi_pool_fit_memory_max(count, nv_rs_rmapi_dma_map_pages(count), pool_reuse))
-            return false;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    /* Reserved, not only checked: the pages are allocated with the lock released. The pool is read here, under this
+     * lock, for the same reason as the pop and the claim: a snapshot taken outside it can count a page twice or not at
+     * all (AllocLedger::unclaimed_pool). */
+    pool = nv_rs_sysmem_pool_len();
+    ok = nv_rs_alloc_reg_reserve(count, false, pool_reuse, pool,
+                                 nv_rs_rmapi_total_max_pages(),
+                                 nv_rs_rmapi_memory_max_pages());
+    if (ok && !nv_rs_alloc_reg_reserve_map(nv_rs_rmapi_dma_map_pages(count), false, pool,
+                                          nv_rs_rmapi_total_max_pages(),
+                                          nv_rs_rmapi_memory_max_pages())) {
+        /* The pages were admitted, their map was not: give the pages back and take neither. */
+        nv_rs_alloc_reg_unreserve(count, false);
+        ok = false;
     }
+    if (!ok) {
+        /* Nothing else can be over the cap here except the retained pool (a GPU removed from under it, or -1 retention
+         * that never trims): bring it down far enough to leave the map its room as well, and take the admission for
+         * that state now. The target takes the same reuse decision as the admission above. */
+        ok = nv_rs_alloc_reg_reserve_for_trim(count, nv_rs_rmapi_dma_map_pages(count), pool_reuse, pool,
+                                              nv_rs_rmapi_total_max_pages(),
+                                              nv_rs_rmapi_memory_max_pages(), &target);
+        trimmed = ok;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!ok)
+        return false;
+    /* The trim takes the allocation lock again page by page, so it runs with the lock released. The pages it frees are
+     * already reserved for this request. */
+    if (trimmed)
+        nv_rs_rmapi_trim_page_pools((unsigned long)target);
+    return true;
 }
 
 /* Whether any trim of the retained pool could still admit the request (AllocLedger::admits_at_an_empty_pool). Asked
@@ -3253,7 +3241,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         /* Policy: the run is taken BEFORE the admission, and a refused run is retried once after the retained pool has
          * been given room, never the other way round.
          *
-         * The admission can trim the pool (nv_rs_rmapi_pool_fit_memory_max), and pages evicted on behalf of a run the
+         * The admission can trim the pool (nv_rs_rmapi_alloc_pages_admit), and pages evicted on behalf of a run the
          * allocator then cannot supply stay with Linux while the request returns no token, so no eviction is spent on
          * a run that never reached the allocator (CodeRabbit on #699, round sixteen). The other half is that the pool
          * is the only memory the driver can hand back and no shrinker is registered, so a run the retained pool blocks

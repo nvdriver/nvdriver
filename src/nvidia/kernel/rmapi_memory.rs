@@ -665,16 +665,49 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_admits_at_an_empty_pool(
 
 /// Makes sure the record table has a free slot, growing it by one when it does not, so the insert that publishes a
 /// token cannot fail for want of capacity after the retained pool has been trimmed for the request (CodeRabbit on
-/// #699). Returns `false` when the table cannot be grown, and the caller then takes no pages and trims nothing. A slot
-/// another client takes between this call and the insert makes the insert grow the table again, so this narrows the
-/// window rather than closing it: nothing can restore pages evicted for a record that is then refused.
+/// #699). The check uses the ledger's free hint, the same scan the insert starts with, so it does not walk the occupied
+/// prefix for every allocation (CodeRabbit on #699, round nineteen). Returns `false` when the table cannot be grown, and
+/// the caller then takes no pages and trims nothing. A slot another client takes between this call and the insert makes
+/// the insert grow the table again, so this narrows the window rather than closing it: nothing can restore pages
+/// evicted for a record that is then refused.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_reserve_slot() -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    if slots.as_slice().iter().any(|slot| slot.is_none()) {
+    if ledger.has_free_slot(slots.as_slice()) {
         return true;
     }
     slots.push(None).is_some()
+}
+
+/// Reserves the request for the state the retained pool will be trimmed to and returns that target
+/// (`AllocLedger::reserve_for_trim`). Called with `nv_rs_rmapi_alloc_lock` held, like the target it starts from, so the
+/// charge is in place before the trim releases the lock. `*out_target` is set only when the function returns `true`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve_for_trim(
+    count: u64,
+    map_pages: u64,
+    pool_reuse: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+    out_target: *mut u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let Some(target) = ledger.reserve_for_trim(
+        count,
+        map_pages,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    ) else {
+        return false;
+    };
+    if !out_target.is_null() {
+        unsafe { *out_target = target };
+    }
+    true
 }
 
 /// Admits and charges `pages` that no record carries: a shared-file extent's pages, a record's per-device DMA map.
