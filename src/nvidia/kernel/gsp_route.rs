@@ -5840,9 +5840,35 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
+/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1 (`Ga10xMem::bar1_take`). `None`: not a GA10x GPU.
+pub(crate) fn bar1_take(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+) -> Option<Result<u64, nv_rs_abi::NvStatus>> {
+    let g = ga10x::get(gpu)?;
+    Some(g.mem.bar1_take(phys, bytes).map_err(|e| match e {
+        crate::ga10x_gsp::ENOSPC => nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES,
+        crate::ga10x_gsp::EINVAL => nv_rs_core::rmapi::status::INVALID_ADDRESS,
+        _ => nv_rs_core::rmapi::status::NOT_READY,
+    }))
+}
+
+/// BAR1 `[offset, offset + bytes)` of `gpu`, from `bar1_take`, is not mapped any more.
+pub(crate) fn bar1_give(gpu: u32, offset: u64, bytes: u64) {
+    if let Some(g) = ga10x::get(gpu) {
+        g.mem.bar1_give(offset, bytes);
+    }
+}
+
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+}
+
+/// The bus address of a GA10x GPU's BAR1.
+pub(crate) fn bar1_phys(gpu: u32) -> Option<u64> {
+    ga10x::get(gpu).map(|g| g.mem.bar1_phys)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

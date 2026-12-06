@@ -491,6 +491,8 @@ extern int nv_rs_file_map_insert_io_scatter(u64 owner, void *scatter_ptr, u64 io
 extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
 extern bool nv_rs_file_map_take(u64 owner, struct nv_rs_file_map_record *out);
 extern void *nv_rs_file_map_remove(u64 owner);
+extern u32 nv_rs_rmapi_bar1_take(u32 gpu_id, u64 phys, u64 bytes, u64 *offset, u64 *io_phys);
+extern void nv_rs_rmapi_bar1_give(u32 gpu_id, u64 io_phys, u64 bytes);
 extern u32 nv_rs_gpu_slot_activate(u32 minor, u32 gpu_id, u64 bar0, u64 bar0_size,
                                    u64 bar1, u64 bar1_size);
 extern u32 nv_rs_gpu_slot_deactivate(u32 minor);
@@ -1939,10 +1941,10 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address);
+                             u64 *address, u64 *file);
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address);
+                                     s32 descriptor, u64 *address, u64 *file);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
@@ -3780,6 +3782,17 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
     return node->live && node->gpu_id == gpu_id;
 }
 
+/* Whether the file already has its one mapping. A request that will be refused for that must not move BAR1 first. */
+static bool nv_rs_rmapi_file_is_mapped(const struct nv_rs_rmapi_file *context)
+{
+    bool mapped;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    mapped = nv_rs_file_map_get(context->owner, NULL);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return mapped;
+}
+
 /* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
 static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
                               s32 descriptor, u64 *address)
@@ -3840,15 +3853,14 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
  * BAR1 physical offset to the caller. */
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                             u64 *address)
+                             u64 *address, u64 *file)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
-    u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
+    u64 aligned_len, taken = 0, io_phys = 0, user_addr = 0;
     u32 status = 0;
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    aligned_off = offset & PAGE_MASK;
     aligned_len = PAGE_ALIGN((offset & ~PAGE_MASK) + length);
     if (!aligned_len)
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -3859,27 +3871,39 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
         context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
+    } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id) ||
+               /* opened on a GPU that was replaced since */
+               !nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
         /* Do not create an identity-window mapping before or after BAR1 takeover. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
-    } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
-                                             aligned_off, aligned_len, offset,
-                                             &io_phys, &user_addr)) {
-        status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else if (nv_rs_rmapi_file_is_mapped(context)) {
+        status = NV_RS_STATUS_STATE_IN_USE;
     } else {
+        /* A BAR1 shorter than video memory is pointed there. It moves by 2 MiB: the place in the page stays. */
+        status = nv_rs_rmapi_bar1_take(gpu_id, offset, length, &offset, &taken);
+    }
+    if (!status && !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                                 offset & PAGE_MASK, aligned_len, offset,
+                                                 &io_phys, &user_addr))
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
+    if (!status) {
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (rc == 0)
+        if (rc == 0) {
             *address = user_addr;
-        else if (rc == 1)
+            *file = context->owner;
+        } else if (rc == 1) {
             status = NV_RS_STATUS_STATE_IN_USE;
-        else
+        } else {
             status = NV_RS_STATUS_NO_MEMORY;
+        }
     }
+    if (status && taken)
+        nv_rs_rmapi_bar1_give(gpu_id, taken, length);
     fput(target);
     return status;
 }
@@ -3895,7 +3919,7 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
  * segments contiguously into a single user VMA via per-segment remap_pfn_range(). */
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
-                                     s32 descriptor, u64 *address)
+                                     s32 descriptor, u64 *address, u64 *file)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
@@ -3911,9 +3935,15 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         return NV_RS_STATUS_INVALID_ARGUMENT;
     context = target->private_data;
     if (target->f_op != &nv_rs_rmapi_gpu_operations || !context || context->gpu < 0 ||
-        context->gpu >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
+        context->gpu >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_context_on_gpu(context, gpu_id) ||
+        /* opened on a GPU that was replaced since */
+        !nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (nv_rs_rmapi_file_is_mapped(context)) {
+        fput(target);
+        return NV_RS_STATUS_STATE_IN_USE;
     }
     sc = kvzalloc(struct_size(sc, segs, count), GFP_KERNEL);
     if (!sc) {
@@ -3924,7 +3954,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     for (i = 0; i < count; i++) {
         u64 base = extents[i].base;
         u64 last = extents[i].last;
-        u64 seg_len, raw_off, aligned_off, aligned_len, io_phys = 0, user_addr = 0;
+        u64 seg_len, raw_off, aligned_off, aligned_len, taken = 0, io_phys = 0, user_addr = 0;
         if (last < base || (base == 0 && last == U64_MAX)) {
             status = NV_RS_STATUS_INVALID_ARGUMENT;
             break;
@@ -3956,9 +3986,15 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
             status = NV_RS_STATUS_INVALID_ARGUMENT;
             break;
         }
+        /* A BAR1 shorter than video memory is pointed there. It moves by 2 MiB: the place in the page stays. */
+        status = nv_rs_rmapi_bar1_take(gpu_id, raw_off, seg_len, &raw_off, &taken);
+        if (status)
+            break;
+        aligned_off = raw_off & PAGE_MASK;
         if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                           aligned_off, aligned_len, raw_off,
                                           &io_phys, &user_addr)) {
+            nv_rs_rmapi_bar1_give(gpu_id, taken, seg_len);
             status = NV_RS_STATUS_INVALID_ARGUMENT;
             break;
         }
@@ -3975,6 +4011,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = first_user_addr;
+            *file = context->owner;
             sc = NULL; /* ownership transferred to FileMappingLedger */
         } else if (rc == 1) {
             status = NV_RS_STATUS_STATE_IN_USE;
@@ -3982,8 +4019,11 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
             status = NV_RS_STATUS_NO_MEMORY;
         }
     }
-    if (sc)
+    if (sc) {
+        while (i-- > 0)
+            nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
         kvfree(sc);
+    }
     fput(target);
     return status;
 }
@@ -4585,6 +4625,25 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
 
 static void nv_rs_rmapi_plat_io_release_file(struct file *file);
 
+/* The file is being released, so nothing is mapped through it any more: its part of BAR1 can show something else. */
+static void nv_rs_rmapi_give_bar1(struct nv_rs_rmapi_file *context)
+{
+    u32 gpu_id = nv_rs_rmapi_gpu_nodes[context->gpu].gpu_id;
+    struct nv_rs_file_map_record map;
+    u32 i;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (nv_rs_file_map_get(context->owner, &map) && map.is_io) {
+        const struct nv_rs_io_scatter *sc = map.alloc_ptr;
+
+        for (i = 0; sc && i < sc->count; i++)
+            nv_rs_rmapi_bar1_give(gpu_id, sc->segs[i].io_phys, sc->segs[i].io_bytes);
+        if (!sc)
+            nv_rs_rmapi_bar1_give(gpu_id, map.io_phys, map.io_bytes);
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
 static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -4594,8 +4653,10 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
     if (context->gpu >= 0 &&
-        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
+        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
+        nv_rs_rmapi_give_bar1(context);
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
+    }
     /* The final file reference implies no VMA, but a revoker may still be zapping. */
     mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
     mutex_lock(&nv_rs_rmapi_userd_lock);
