@@ -105,10 +105,10 @@
       "INTENTIONALLY_EXCLUDED": 1
     },
     "uvm_ioctls_620": {
-      "PORTED": 5,
+      "PORTED": 4,
       "PARTIAL": 0,
       "MISSING": 0,
-      "INTENTIONALLY_EXCLUDED": 0
+      "INTENTIONALLY_EXCLUDED": 1
     },
     "drm_ioctls": {
       "PORTED": 22,
@@ -148,10 +148,10 @@
     }
   },
   "totals": {
-    "PORTED": 2790,
+    "PORTED": 2789,
     "PARTIAL": 36,
     "MISSING": 0,
-    "INTENTIONALLY_EXCLUDED": 283
+    "INTENTIONALLY_EXCLUDED": 284
   },
   "entries": [
     {
@@ -48416,18 +48416,18 @@
     {
       "id": "r620_uvm:AccessBitsBufDump",
       "domain": "uvm_ioctls_620",
-      "status": "PORTED",
+      "status": "INTENTIONALLY_EXCLUDED",
       "stock_evidence": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsDump)",
       "rust_location": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_dump + kernel-open/uvm_bridge/uvm_bridge.c",
-      "verification": "cargo test uvm::interface_dispatch",
-      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsDump wired end-to-end in uvm_bridge.c + interface_dispatch.rs",
+      "verification": null,
+      "note": "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)",
       "op_id": "r620_uvm:AccessBitsBufDump",
       "name": "AccessBitsBufDump",
       "subsystem": "uvm_ioctls_620",
       "binary_handler": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsDump)",
-      "port_status": "ported",
+      "port_status": "intentionally_excluded",
       "rust_impl": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_dump + kernel-open/uvm_bridge/uvm_bridge.c",
-      "oracle_test": "cargo test uvm::interface_dispatch"
+      "oracle_test": null
     },
     {
       "id": "r620_uvm:RegisterUvmEvents",

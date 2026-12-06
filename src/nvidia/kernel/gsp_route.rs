@@ -5809,37 +5809,6 @@ pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
     ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_active_session(gpu)
 }
 
-/// Issues `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP` (`0xc763_0103`, 536-byte
-/// `NVC763_CTRL_VIDMEM_ACCESS_BIT_BUFFER_DUMP_PARAMS`) to GSP-RM on Ampere+ GSP GPUs and
-/// streams the 64 returned `accessBits` words (`+0x08..+0x208`) to `on_word`.
-/// Returns `None` on pre-GSP GPUs (e.g. GV100) where `NVC763` VAB hardware does not exist.
-#[inline(never)]
-pub(crate) fn ga10x_access_bits_dump(
-    gpu: u32,
-    client: u32,
-    handle: u32,
-    mode: u32,
-    mut on_word: impl FnMut(usize, u64),
-) -> Option<u32> {
-    let g = ga10x::get(gpu)?;
-    let buf = scratch(536);
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0u8);
-    }
-    wr(buf, 4, mode);
-    let r = g.rm_control(client, handle, 0xc763_0103, buf);
-    let st = status(r);
-    if st == 0 {
-        for i in 0..64 {
-            let off = 8 + i * 8;
-            let lo = rd(buf, off) as u64;
-            let hi = rd(buf, off + 4) as u64;
-            on_word(i, lo | (hi << 32));
-        }
-    }
-    Some(st)
-}
-
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
 /// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on in MMU format version 3.
 pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {

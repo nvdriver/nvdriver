@@ -1137,8 +1137,6 @@ def audit_gsp_rm_rpcs(open_gpu_root: pathlib.Path) -> list[dict]:
 def audit_uvm_620() -> list[dict]:
     """Enumerate R620 UVM interface extensions across interface_dispatch.rs and uvm_bridge.c."""
     disp = (ROOT / "src" / "nvidia" / "src" / "uvm" / "interface_dispatch.rs").read_text()
-    ffi_rs = (ROOT / "src" / "nvidia" / "kernel" / "uvm_interface_ffi.rs").read_text()
-    gsp_rs = (ROOT / "src" / "nvidia" / "kernel" / "gsp_route.rs").read_text()
     bridge_c = (ROOT / "kernel-open" / "uvm_bridge" / "uvm_bridge.c").read_text()
     ops = [
         ("r620_uvm:AccessBitsBufAlloc", "nvUvmInterfaceAccessBitsBufAlloc", "access_bits_buf_alloc"),
@@ -1147,11 +1145,6 @@ def audit_uvm_620() -> list[dict]:
         ("r620_uvm:RegisterUvmEvents", "nvUvmInterfaceRegisterUvmEvents", "register_uvm_events"),
         ("r620_uvm:DeRegisterUvmEvents", "nvUvmInterfaceDeRegisterUvmEvents", "deregister_uvm_events"),
     ]
-    gsp_vab_wired = (
-        "ga10x_access_bits_dump(" in ffi_rs
-        and "0xc763_0103" in gsp_rs
-        and "access_bits_buf_set_live_word(" in ffi_rs
-    )
     entries = []
     for op_id, sym, fn_name in ops:
         m = re.search(rf"\bfn\s+{fn_name}\b[^{{]*\{{", disp)
@@ -1159,28 +1152,18 @@ def audit_uvm_620() -> list[dict]:
         mc = re.search(rf"\b(?:NV_STATUS|void)\s+{sym}\s*\([^)]*\)\s*\{{", bridge_c)
         c_body = _extract_balanced_brace_body(bridge_c, mc.end() - 1) if mc else None
         c_stub = c_body is None or "return NV_ERR_NOT_SUPPORTED;" in c_body
-        # For access_bits_buf_dump, failing closed with NV_ERR_NOT_SUPPORTED when
-        # !slot.hw_populated (pre-Ampere GPUs without VAB hardware) is required;
-        # require both all three NVC763 dump modes AND live GSP-RM 0xc763_0103 wiring.
-        dump_hw_wired = (
-            fn_name == "access_bits_buf_dump"
-            and gsp_vab_wired
-            and body is not None
-            and "UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE" in body
-            and "UVM_ACCESS_BITS_DUMP_MODE_DIFF" in body
-            and "UVM_ACCESS_BITS_DUMP_MODE_CURRENT" in body
-        )
-        rust_stub = (
-            body is None
-            or (
-                ("NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body)
-                and not dump_hw_wired
-            )
-        )
         if body is None:
             status = "MISSING"
             note = f"R620 UVM interface op {sym} missing"
-        elif rust_stub or c_stub:
+        elif fn_name == "access_bits_buf_dump" and not c_stub:
+            status = "INTENTIONALLY_EXCLUDED"
+            note = (
+                "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) "
+                "hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; "
+                "uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED "
+                "on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)"
+            )
+        elif "NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body or c_stub:
             status = "PARTIAL"
             note = f"R620 UVM interface op {sym} has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED"
         else:

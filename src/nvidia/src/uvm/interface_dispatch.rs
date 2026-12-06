@@ -590,17 +590,6 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INVALID_OBJECT_HANDLE)
     }
 
-    /// Returns `(gpu_index, session_handle)` for a live UVM device handle (used by kernel
-    /// GSP-RM RPC bridges such as `NVC763_CTRL_CMD_VIDMEM_ACCESS_BIT_DUMP`).
-    pub fn device_gpu_and_session(&self, device: u64) -> Option<(u32, u32)> {
-        for d in self.devices.iter().flatten() {
-            if d.handle == device {
-                return Some((d.gpu_index as u32, d.session_handle as u32));
-            }
-        }
-        None
-    }
-
     /// `nvUvmInterfaceGetGpuInfo` (`nv_uvm_interface.c:655-672`).
     pub fn get_gpu_info(
         &self,

@@ -3122,23 +3122,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
 ) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        if mode <= nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_DUMP_MODE_CURRENT
-            && handle != 0
-            && handle <= u32::MAX as u64
-            && let Some((gpu, client)) = iface.device_gpu_and_session(device)
-            && crate::gsp_route::ga10x_gpu(gpu)
-        {
-            let _ = crate::gsp_route::ga10x_access_bits_dump(
-                gpu,
-                client,
-                handle as u32,
-                mode,
-                |idx, word| {
-                    let _ = iface.access_bits_buf_set_live_word(device, handle, idx, word);
-                },
-            );
-        }
         let out_opt = if current_bits_out.is_null() {
             None
         } else {
@@ -3147,7 +3130,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
                     as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
             )
         };
-        match iface.access_bits_buf_dump(device, handle, mode, out_opt) {
+        match iface_mut().access_bits_buf_dump(device, handle, mode, out_opt) {
             Ok(n) => {
                 if !count_out.is_null() {
                     *count_out = n;
