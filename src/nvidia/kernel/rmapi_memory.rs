@@ -143,12 +143,15 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             // The dedicated root has no general framebuffer identity mapping.
             return Err(status::NOT_SUPPORTED);
         }
-        // The BAR1 identity window maps video memory 1:1: the video offset is
-        // already the BAR1-relative offset the OS mapping helpers add to
-        // `pci_resource_start(bar1)`. `bar1_identity_base` is the *GPU virtual*
-        // base chosen by `mmu::bar1_setup` (a kernel/GPU VA), not a BAR1 offset;
-        // adding it makes ioremap() receive a virtual address.
-        let bar1_offset = offset;
+        // `mmu::bar1_setup` maps aperture `base + v` to VRAM `v`: the identity
+        // window starts at the base it returned (the instance-block/mailbox
+        // area below it is reserved), so a VRAM offset becomes the aperture
+        // offset `base + offset` before the OS helpers add
+        // `pci_resource_start(bar1)`. A guest/GSP path without a window has
+        // base 0 and keeps the plain offset.
+        let bar1_offset = offset
+            .checked_add(super::bar1_identity_base(gpu))
+            .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
             .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
         {
@@ -493,8 +496,7 @@ impl OsMemory for KernelOs {
     }
     fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;
-        // Same 1:1 BAR1 rule as kernel_map_video: the video offset is already
-        // BAR1-relative; bar1_identity_base is a GPU virtual address.
+        // Same identity-window rule as kernel_map_video.
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
         match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
             0 => Ok(phys),

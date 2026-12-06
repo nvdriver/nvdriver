@@ -32,6 +32,8 @@ pub const HDR_ADDR_SHIFT: u32 = 2;
 pub const HDR_COUNT_SHIFT: u32 = 18;
 pub const HDR_COUNT_MASK: u32 = 0x7ff;
 pub const HDR_ADDR_MASK: u32 = 0xffff;
+/// Header mode 0: each data word advances the method address by four bytes.
+pub const HDR_MODE_INCREMENT: u32 = 0;
 
 /// `NV_C67D_SET_OBJECT` rebinds a subchannel; observed at address 0 with the
 /// subchannel bits set (header `0x8000_0000`, subchannel 4) interleaved once
@@ -106,9 +108,10 @@ pub trait MethodSink {
     fn op(&mut self, op: SinkOp);
 }
 
-/// Decode and dispatch a push-buffer word stream. `limit` caps the operations
-/// handed to the sink (shape sampling); the scan still tallies every header, so
-/// a short `limit` never hides a stream change beyond the sample window.
+/// Decode and dispatch a push-buffer word stream. `limit` caps every operation
+/// handed to the sink, padding included (shape sampling); the scan still tallies
+/// every header, so a short `limit` never hides a stream change beyond the
+/// sample window.
 ///
 /// Header format is the standard NV host FIFO one-word header:
 /// count-minus-one at `[28:18]` (count 0 -> [`SinkOp::Pad`]), dword method
@@ -117,6 +120,7 @@ pub trait MethodSink {
 /// increment mode is decoded per spec and does not alter `Stats`).
 pub fn replay(stream: &[u32], sink: &mut dyn MethodSink, limit: u32) -> Result<Stats, Fault> {
     let mut stats = Stats::default();
+    let mut emitted = 0u32;
     let mut i = 0usize;
     while i < stream.len() {
         let hdr = stream[i];
@@ -127,9 +131,10 @@ pub fn replay(stream: &[u32], sink: &mut dyn MethodSink, limit: u32) -> Result<S
             // carry no data word; count them and move on.
             stats.headers = stats.headers.wrapping_add(1);
             stats.pads = stats.pads.wrapping_add(1);
-            if stats.pads <= limit {
+            if emitted < limit {
                 sink.op(SinkOp::Pad);
             }
+            emitted = emitted.wrapping_add(1);
             continue;
         }
         let count_field = (hdr >> HDR_COUNT_SHIFT) & HDR_COUNT_MASK;
@@ -137,7 +142,10 @@ pub fn replay(stream: &[u32], sink: &mut dyn MethodSink, limit: u32) -> Result<S
         stats.headers = stats.headers.wrapping_add(1);
         if count_field == 0 {
             stats.pads = stats.pads.wrapping_add(1);
-            sink.op(SinkOp::Pad);
+            if emitted < limit {
+                sink.op(SinkOp::Pad);
+            }
+            emitted = emitted.wrapping_add(1);
             continue;
         }
         let count = count_field;
@@ -148,6 +156,13 @@ pub fn replay(stream: &[u32], sink: &mut dyn MethodSink, limit: u32) -> Result<S
             let data = stream[i];
             i += 1;
             stats.data_words = stats.data_words.wrapping_add(1);
+            // Increment mode advances the method address per data word; fixed
+            // address mode keeps the header address for every word.
+            let word_addr = if mode == HDR_MODE_INCREMENT {
+                addr.wrapping_add(word_index.wrapping_mul(4))
+            } else {
+                addr
+            };
             let op = match addr {
                 NVC67D_SET_OBJECT => {
                     stats.set_object = stats.set_object.wrapping_add(1);
@@ -159,12 +174,13 @@ pub fn replay(stream: &[u32], sink: &mut dyn MethodSink, limit: u32) -> Result<S
                 }
                 _ => {
                     stats.other = stats.other.wrapping_add(1);
-                    SinkOp::Other(addr, (hdr >> 29) & 7, word_index, data)
+                    SinkOp::Other(word_addr, (hdr >> 29) & 7, word_index, data)
                 }
             };
-            if stats.data_words <= limit {
+            if emitted < limit {
                 sink.op(op);
             }
+            emitted = emitted.wrapping_add(1);
         }
     }
     Ok(stats)
@@ -388,6 +404,39 @@ mod tests {
         assert_eq!(stats.obs_2214, 2);
         assert_eq!(rec.ops[0], Some(SinkOp::Obs2214(0xaaaa_aaaa)));
         assert_eq!(rec.ops[1], Some(SinkOp::Obs2214(0xbbbb_bbbb)));
+    }
+
+    #[test]
+    fn limit_caps_every_emitted_operation() {
+        // A pad, a data word, and another pad: limit 0 emits nothing, limit 1
+        // emits only the first operation. Stats still describe the whole stream.
+        let pad_header: u32 = 0x8000_0000; // count 0 -> Pad
+        let data_header: u32 = (1 << HDR_COUNT_SHIFT) | ((0x0140 >> 2) << 2);
+        let stream = [data_header, 0x1111_2222, pad_header, pad_header];
+        let mut none = Recorder::<8>::new();
+        let stats = replay(&stream, &mut none, 0).expect("decodes");
+        assert_eq!(none.written, 0, "limit 0 emitted an operation");
+        assert_eq!((stats.headers, stats.pads, stats.data_words), (3, 2, 1));
+        let mut one = Recorder::<8>::new();
+        replay(&stream, &mut one, 1).expect("decodes");
+        assert_eq!(one.written, 1);
+        assert_eq!(one.ops[0], Some(SinkOp::Other(0x140, 0, 0, 0x1111_2222)));
+    }
+
+    #[test]
+    fn increment_mode_advances_the_method_address() {
+        // Mode 0 (increment), count 2, method 0x140: words report 0x140/0x144.
+        let inc: u32 = (2 << HDR_COUNT_SHIFT) | ((0x0140 >> 2) << 2) | HDR_MODE_INCREMENT;
+        let mut rec = Recorder::<8>::new();
+        replay(&[inc, 0xaaaa_0001, 0xbbbb_0002], &mut rec, u32::MAX).expect("increment run");
+        assert_eq!(rec.ops[0], Some(SinkOp::Other(0x140, 0, 0, 0xaaaa_0001)));
+        assert_eq!(rec.ops[1], Some(SinkOp::Other(0x144, 0, 1, 0xbbbb_0002)));
+        // Mode 1 (fixed) keeps the header address for both words.
+        let fixed: u32 = (2 << HDR_COUNT_SHIFT) | ((0x0140 >> 2) << 2) | 1;
+        let mut rec = Recorder::<8>::new();
+        replay(&[fixed, 0xaaaa_0001, 0xbbbb_0002], &mut rec, u32::MAX).expect("fixed run");
+        assert_eq!(rec.ops[0], Some(SinkOp::Other(0x140, 0, 0, 0xaaaa_0001)));
+        assert_eq!(rec.ops[1], Some(SinkOp::Other(0x140, 0, 1, 0xbbbb_0002)));
     }
 
     #[test]

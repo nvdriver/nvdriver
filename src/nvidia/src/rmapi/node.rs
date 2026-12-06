@@ -1157,6 +1157,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         video: false,
                         kernel: true,
                         phys_only: false,
+                        kernel_io: false,
                         userd_cookie: 0,
                     });
                     return status::OK;
@@ -1203,6 +1204,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     video: false,
                     kernel: false,
                     phys_only: false,
+                    kernel_io: false,
                     userd_cookie: 0,
                 });
                 status::OK
@@ -1272,6 +1274,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     video: true,
                     kernel: is_kernel,
                     phys_only,
+                    kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
                 }) {
                     if userd_cookie != 0 {
@@ -1285,8 +1288,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 offset: base,
                 write_only,
                 bar1,
+                compat_window,
                 ..
             } => {
+                // A non-admin class-0x3f client may allocate the register object for
+                // GL compatibility, but may only map the 64 KiB compatibility window;
+                // anything else would hand it the whole BAR0 read aperture.
+                if compat_window && !caller.admin {
+                    let Some(end) = offset.checked_add(length) else {
+                        return status::INVALID_BASE;
+                    };
+                    if end > memory::LOCAL_PRIVILEGED_COMPAT_BYTES {
+                        return status::INSUFFICIENT_PERMISSIONS;
+                    }
+                }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
                         Ok(address) => address,
@@ -1316,6 +1331,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     video: false,
                     kernel: is_kernel,
                     phys_only: false,
+                    kernel_io: false,
                     userd_cookie: 0,
                 });
                 status::OK
@@ -1326,13 +1342,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_UNMAP_MEMORY` (NVOS34): the mapping is named by the object and the
     /// address; the device handle and the flags of the request are not looked at.
-    fn unmap_memory(
-        &mut self,
-        os: &mut dyn OsMemory,
-        caller: &Caller,
-        top: &[u8],
-        kernel: bool,
-    ) -> NvStatus {
+    fn unmap_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &[u8]) -> NvStatus {
         let (client, handle, address) = (word(top, 0), word(top, 8), quad(top, 16));
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
@@ -1344,7 +1354,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             os.unmap_pascal_userd(mapping.userd_cookie);
             return status::OK;
         }
-        let is_kernel = kernel;
+        let is_kernel = mapping.kernel;
         match self
             .classes
             .memory
@@ -1372,7 +1382,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.unmap_register(gpu, mapping.address);
                 }
             }
-            _ => {}
+            _ => {
+                // A channel USERD mapping has no memory-table object: the mapping
+                // record is the only evidence that `kernel_map_video` ioremapped it.
+                if mapping.kernel_io {
+                    os.kernel_unmap_io(mapping.address);
+                }
+            }
         }
         status::OK
     }
@@ -2259,6 +2275,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 video: false,
                 kernel: true,
                 phys_only: false,
+                kernel_io: false,
                 userd_cookie: 0,
             });
             return status::OK;
@@ -2297,6 +2314,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             video: false,
             kernel: false,
             phys_only: false,
+            kernel_io: false,
             userd_cookie: 0,
         });
         status::OK
@@ -2734,7 +2752,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             escape::RM_DUP_OBJECT => self.dup_object(caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
             escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
-            escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top, kernel),
+            escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
             0x57 => self.map_memory_dma(engine, caller, top),
             0x58 => self.unmap_memory_dma(caller, top),
             escape::RM_UPDATE_DEVICE_MAPPING_INFO => self.update_mapping(caller, top),

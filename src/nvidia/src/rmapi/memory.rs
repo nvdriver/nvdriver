@@ -33,6 +33,10 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
+/// The only BAR0 window a non-admin `NV01_MEMORY_LOCAL_PRIVILEGED` client may map:
+/// the 64 KiB register-compatibility area the stock GL driver reads during
+/// `eglCreateContext`. The object itself still reports the full BAR0 limit.
+pub const LOCAL_PRIVILEGED_COMPAT_BYTES: u64 = 0x1_0000;
 pub const CLASS_SYSTEM: u32 = 0x3e;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
@@ -1586,7 +1590,8 @@ pub struct System {
 /// The attribute words a memory-class constructor derives from the request flags
 /// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
 /// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
-/// framebuffer), physicality from LOCATION_HINT (flags 17:20; 0 means contiguous), and
+/// framebuffer), physicality from LOCATION_HINT (flags 4:7; 0 means contiguous; REA
+/// of `_nv000741rm` in the stock 580.196.07 object reads `shr 4; and 0xf`), and
 /// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
 /// replaced, and the request flags (+0x08) are rewritten as the constructor does.
 ///
@@ -2327,6 +2332,9 @@ pub enum Backing {
         write_only: bool,
         /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
         bar1: bool,
+        /// `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): non-admin clients may only map
+        /// the 64 KiB register-compatibility window.
+        compat_window: bool,
     },
     /// Pages of the operating system.
     System {
@@ -2396,6 +2404,9 @@ pub struct Mapping {
     /// True for kernel `NVOS33_FLAGS_MEM_SPACE_USER` (`0x4000`) mappings that returned a raw
     /// BAR1 physical address without calling `ioremap_wc`.
     pub phys_only: bool,
+    /// True when the mapping is a kernel `ioremap` of a video/register aperture with no
+    /// object-table entry to look up at unmap (channel USERD through `kernel_map_video`).
+    pub kernel_io: bool,
     /// GPU file's unique USERD VMA key; zero for other mappings.
     pub userd_cookie: u64,
 }

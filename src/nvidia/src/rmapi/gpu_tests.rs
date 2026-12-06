@@ -5824,6 +5824,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -5852,6 +5853,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
+                compat_window: false,
             }
         );
     }
@@ -5895,6 +5897,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
         let (st, disp_caps) = alloc(&mut node, &who, disp, 0xc773, &[]);
@@ -5906,6 +5909,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
     }
@@ -5952,6 +5956,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
         // Blackwell CA DispCapabilities (0xca73) maps BAR0 0x640000 (4 KiB).
@@ -5964,6 +5969,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1000,
                 write_only: false,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -5977,6 +5983,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -6044,6 +6051,7 @@ fn desktop_usermode_zbc_mapper_and_fb_info_v1_match_stock_ga102() {
                 bytes: 0x1_0000,
                 write_only: true,
                 bar1: false,
+                compat_window: false,
             }
         );
 
@@ -6507,6 +6515,16 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         }
         fn kernel_unmap_io(&mut self, _: u64) {
             self.unmapped_io += 1;
+        }
+        fn map_register(
+            &mut self,
+            _: u32,
+            offset: u64,
+            _: u64,
+            _: bool,
+            _: i32,
+        ) -> Result<u64, NvStatus> {
+            Ok(0xffff_8880_0200_0000 + offset)
         }
         fn kernel_read_u64(&self, _: OsToken, offset: u64) -> Option<u64> {
             let off = offset as usize;
@@ -7100,6 +7118,64 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(unmap_top[24..28].try_into().unwrap()), 0);
     assert_eq!(os.unmapped_io, 0);
+
+    // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
+    // (the GL eglCreateContext path) but may only map the 64 KiB compatibility
+    // window, not the whole BAR0 aperture.
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            user,
+            uclient,
+            0x101,
+            0x207,
+            0x3f,
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+    let non_admin = caller(10, false, 1);
+    let mut reg_map = [0u8; 56];
+    reg_map[0..4].copy_from_slice(&uclient.to_le_bytes());
+    reg_map[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    reg_map[8..12].copy_from_slice(&0x207u32.to_le_bytes());
+    reg_map[16..24].copy_from_slice(&0u64.to_le_bytes());
+    reg_map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        non_admin,
+        escape::RM_MAP_MEMORY,
+        &mut reg_map,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(reg_map[40..44].try_into().unwrap()), 0);
+    // Anything past the 64 KiB window is refused for the non-admin client.
+    let mut reg_high = [0u8; 56];
+    reg_high[0..4].copy_from_slice(&uclient.to_le_bytes());
+    reg_high[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    reg_high[8..12].copy_from_slice(&0x207u32.to_le_bytes());
+    reg_high[16..24].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    reg_high[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        non_admin,
+        escape::RM_MAP_MEMORY,
+        &mut reg_high,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(reg_high[40..44].try_into().unwrap()),
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
 
     // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
     // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)

@@ -99,38 +99,39 @@ so a control-driven GET update would always lag one push. NVKMS then spins in
 to be published from an independent context, which is also what real hardware
 does (its engine fetches the push buffer and writes GET back on its own).
 
-## Emulation contract implemented here
+## Emulation contract in this change
 
-* `disp_engine_service()` (kernel layer) reads `page+0x00`'s PUT for every
-  channel with CPU-mapped backing and writes `GET = PUT` to `page+0x04`; the
-  model in `DisplayEngineState` records both (`engine_progress`,
-  `channel_put`, `engine_idle`, `engine_all_idle`, `backed_channel_handles`).
-  The page is allocated uncached (`nv_rs_rmapi_os_alloc_pages(cache=1)`), so the
-  word is coherent between NVKMS, this driver and the DMA mapping.
-* It runs (a) at the top of every `nv_rs_modeset_op`, (b) before answering the
-  `0xc3700104` idle query, and (c) from a 2 ms delayed work in
-  `nvidia_rs_modeset_bridge.ko` while any display channel is mapped (`0` →
-  back off to 200 ms; the module parameter `display_tick_ms` disables it for
-  A/B debugging).
-* The `0xc3700104` handler answers `status = 1` (engine idle) with `NV_OK`;
-  previously the control table returned `NOT_SUPPORTED`, so the HAL logged an
-  error and the 200 s idle wait never converged.
-* Everything above is an emulation of the engine's completion path, not a
-  hardware push-buffer execution: no method stream is decoded or executed.
+* `DisplayEngineState` records the channel PUT/GET words and answers the
+  engine queries the later bridge will use (`engine_progress`, `channel_put`,
+  `engine_idle`, `engine_all_idle`, `backed_channel_handles`). Part 1 supplies
+  these primitives; this part adds the push-buffer replay model.
+* `display_model::replay` decodes captured FIFO headers and data words into
+  `SinkOp`s and tallies them in `Stats`. It is a shape/decoding model only; it
+  does not execute methods against hardware.
+* The kernel progress path is **not in this revision**. There is no
+  `disp_engine_service()`, no 2 ms delayed work, and no `display_tick_ms`
+  switch yet; those arrive with the part-3 modeset bridge. The `0xc3700104`
+  idle control is still answered by the host dispatcher with `NOT_SUPPORTED`,
+  so the idle-wait blocker is pending, not resolved.
+* No hardware push-buffer execution is claimed: this change models and
+  replays the captured stream shape, it does not run an engine.
 
-## Boot-time `nvidia_rs_rt0` D state
+## Boot-time `nvidia_rs_rt0` TASK_IDLE
 
 `nv_rs_runtime_park_wait` (`kernel-open/nvidia/gpu_owner.c`) is the parked
 runtime owner, not a hang: it drops `nv_rs_rm_api_lock`, completes
 `runtime_ready` (the first-open latch the opener waits on) and then sleeps in
-`wait_event_timeout(..., 1 s)`, which is `TASK_UNINTERRUPTIBLE` and therefore
-shows as `D`. The 1 s timeout is a liveness re-check; the thread is expected to
-stay in D for the life of the session and only wakes on stop/reset requests.
+`wait_event_idle_timeout(..., 1 s)`. That state is `TASK_IDLE`
+(`TASK_UNINTERRUPTIBLE | TASK_NOLOAD`), not `D`, so the parked worker does not
+inflate the load average and an observed `D`-state task is **not** the
+expected owner. It wakes on `runtime_stop_req`, `runtime_gr_reset_req`, or
+`runtime_hshub_req`; the 1 s timeout is only a liveness re-check.
 
-The real hazard was next to it: level 9 (runtime) is also selected for a direct
-`/dev/nvidia-rs-<bdf>` open when no runtime thread exists yet, and
-`ga10x::open` used `level >= 9` as "I am the runtime thread". Such an opener
-booted GSP-RM, found `nv_rs_runtime_park_wait` returning immediately (its task
-is not `runtime_task`), and then ran `end()` — tearing down the session it had
-just booted, potentially under a concurrently starting runtime thread.
-`nv_rs_runtime_is_owner_thread()` now gates both the park and that teardown.
+The teardown hazard is **unresolved**: level 9 (runtime) is also selected for a
+direct `/dev/nvidia-rs-<bdf>` open when no runtime thread exists yet, and
+`ga10x::open` calls `nv_rs_runtime_park(pci)` and then `end(gpu_id)` without
+checking `nv_rs_runtime_is_owner_thread()`. Such an opener can boot GSP-RM,
+find the park returning immediately (its task is not `runtime_task`), and tear
+down the session it just booted, potentially under a concurrently starting
+runtime thread. The owner-thread helper exists but is not yet wired into that
+teardown.
