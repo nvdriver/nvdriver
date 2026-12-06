@@ -1496,9 +1496,18 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
                    p0_rc);
     }
     {
-        int vpr_rc = nv_rs_gpu_retry_vpr_recovery(owner->gpu);
+        unsigned int attempt;
+        int vpr_rc = 0;
+
+        for (attempt = 0; attempt < 3; attempt++) {
+            vpr_rc = nv_rs_gpu_retry_vpr_recovery(owner->gpu);
+            if (!vpr_rc || vpr_rc == -ENODEV)
+                break;
+            if (attempt + 1 < 3)
+                msleep(10);
+        }
         if (vpr_rc)
-            pr_err("nvidia_rs: GP10x VPR NVDEC stop failed (%d) during removal; retaining recovery record\n",
+            pr_err("nvidia_rs: GP10x VPR NVDEC stop unconfirmed (%d) during removal; releasing owner record for teardown\n",
                    vpr_rc);
     }
     nv_rs_pci_mark_removed(owner->pci);

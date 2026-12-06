@@ -36,6 +36,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 static LOCK: Mutex<()> = Mutex::new(());
+static PENDING_OWNERS: AtomicU32 = AtomicU32::new(0);
 unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(p: *mut c_void) -> i32;
@@ -76,6 +77,7 @@ unsafe extern "C" fn destroy(p: *mut c_void) {
         assert_eq!(fixture_pci_close(o.pci), 0);
         fixture_operation_destroy(o.operation);
         o.counts.destroyed.fetch_add(1, Ordering::AcqRel);
+        PENDING_OWNERS.fetch_sub(1, Ordering::AcqRel);
         drop(Box::from_raw(o.gpu));
     }
 }
@@ -131,6 +133,7 @@ unsafe fn make_at(bus: u32) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
             ),
             0
         );
+        PENDING_OWNERS.fetch_add(1, Ordering::AcqRel);
         // Identical PCI tuples deliberately do not collapse distinct storage owners.
         assert_eq!(
             gpu::nv_rs_gpu_set_probe_identity(raw.cast(), 0, bus, 0, 0, 0),
@@ -532,15 +535,16 @@ fn failed_vpr_stop_survives_reopen_but_not_same_bdf_replacement() {
         }
         for (lease, counts) in retired {
             drop(lease);
-            assert_eq!(counts.destroyed.load(Ordering::Acquire), 0);
-            assert_eq!(counts.retries.load(Ordering::Acquire), 1);
+            assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+            assert_eq!(counts.retries.load(Ordering::Acquire), 0);
         }
+        assert_eq!(PENDING_OWNERS.load(Ordering::Acquire), 0);
     }
     teardown();
 }
 
 #[test]
-fn vpr_recovery_retries_on_remove_and_retains_storage_when_stop_unconfirmed() {
+fn vpr_recovery_retries_before_pci_remove_and_completes_unload_when_unconfirmed() {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
 
     let _lock = LOCK.lock().unwrap();
@@ -565,22 +569,49 @@ fn vpr_recovery_retries_on_remove_and_retains_storage_when_stop_unconfirmed() {
         drop(ok_lease);
         assert_eq!(ok_counts.destroyed.load(Ordering::Acquire), 1);
         assert_eq!(ok_counts.retries.load(Ordering::Acquire), 0);
+        assert_eq!(PENDING_OWNERS.load(Ordering::Acquire), 0);
 
-        // Stop unconfirmed (PMC reset bit remains set): storage and recovery record are retained.
+        // Transient failure retains record while live, then succeeds on retry before removal.
+        let (retry_raw, retry_pci, retry_counts) = make();
+        let retry_lease = gpu::GpuLease::acquire_pinned(retry_raw).unwrap();
+        let mut retry_guard = retry_lease.lock_register_io().unwrap();
+        retry_guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
+        drop(retry_guard);
+        fixture_vpr_config(true, engine.reset | 1, true);
+        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(retry_raw), -110);
+        let retry_guard = retry_lease.lock_register_io().unwrap();
+        assert_eq!(retry_guard.vpr_recovery().pending_engine(), Some(engine));
+        drop(retry_guard);
+        fixture_vpr_config(true, engine.reset | 1, false);
+        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(retry_raw), 0);
+        remove(retry_raw, retry_pci);
+        drop(retry_lease);
+        assert_eq!(retry_counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(retry_counts.retries.load(Ordering::Acquire), 0);
+        assert_eq!(PENDING_OWNERS.load(Ordering::Acquire), 0);
+
+        // Persistent failure through removal: bounded retries run while BAR0 is still live,
+        // and once PCI is marked removed teardown releases the owner so pending_owners hits 0.
         let (fail_raw, fail_pci, fail_counts) = make();
+        assert_eq!(PENDING_OWNERS.load(Ordering::Acquire), 1);
         let fail_lease = gpu::GpuLease::acquire_pinned(fail_raw).unwrap();
         let mut fail_guard = fail_lease.lock_register_io().unwrap();
         fail_guard.store_vpr_recovery(Recovery::from_pending(Some(engine)));
         drop(fail_guard);
         fixture_vpr_config(true, engine.reset | 1, true);
-        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(fail_raw), -110);
-        let fail_guard = fail_lease.lock_register_io().unwrap();
-        assert_eq!(fail_guard.vpr_recovery().pending_engine(), Some(engine));
-        drop(fail_guard);
-        remove(fail_raw, fail_pci);
+        gpu::nv_rs_gpu_mark_removed(fail_raw);
+        for attempt in 1..=3 {
+            assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(fail_raw), -110);
+            assert!(fixture_vpr_pmc_reads() >= attempt * 2);
+        }
+        fixture_pci_remove(fail_pci);
+        assert_eq!(gpu::nv_rs_gpu_retry_vpr_recovery(fail_raw), -19);
+        gpu::nv_rs_gpu_release_driver(fail_raw);
+        assert_eq!(PENDING_OWNERS.load(Ordering::Acquire), 1);
         drop(fail_lease);
-        assert_eq!(fail_counts.destroyed.load(Ordering::Acquire), 0);
-        assert_eq!(fail_counts.retries.load(Ordering::Acquire), 1);
+        assert_eq!(fail_counts.destroyed.load(Ordering::Acquire), 1);
+        assert_eq!(fail_counts.retries.load(Ordering::Acquire), 0);
+        assert_eq!(PENDING_OWNERS.load(Ordering::Acquire), 0);
 
         fixture_vpr_config(false, 0, false);
     }
