@@ -2439,6 +2439,13 @@ mod tests {
             subvendor_id: 0x1462,
             revision_id: 0x02,
         };
+        let chipset = BusInfo {
+            device_id: 0x1c46,
+            vendor_id: 0x8086,
+            subdevice_id: 0x7d25,
+            subvendor_id: 0x1462,
+            revision_id: 0x05,
+        };
         let s = SystemInfo {
             bdf: (1u64 << 32) | (0xb3 << 8) | 2,
             pci_config_mirror_base: 0x09_2000,
@@ -2450,7 +2457,7 @@ mod tests {
             upstream_l1_unsupported: false,
             upstream_address_valid: true,
             fhb_bus_info: fhb,
-            chipset_id_info: fhb,
+            chipset_id_info: chipset,
             hypervisor_type: HYPERVISOR_KVM,
             is_passthru: true,
             link_cap: 0x0043_f104,
@@ -2473,8 +2480,9 @@ mod tests {
         assert_eq!(rd16(&buf, 0x8e).unwrap(), 0x7d25);
         assert_eq!(rd16(&buf, 0x90).unwrap(), 0x1462);
         assert_eq!(buf[0x92], 0x02);
-        assert_eq!(rd16(&buf, 0x94).unwrap(), 0x4668);
+        assert_eq!(rd16(&buf, 0x94).unwrap(), 0x1c46);
         assert_eq!(rd16(&buf, 0x96).unwrap(), 0x8086);
+        assert_eq!(buf[0x9c], 0x05);
         assert_eq!(rd32(&buf, 0x344).unwrap(), HYPERVISOR_KVM);
         assert_eq!(buf[0x34a], 1);
         assert_eq!(rd32(&buf, 0x384).unwrap(), 0x0043_f104);

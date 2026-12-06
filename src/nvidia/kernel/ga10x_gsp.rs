@@ -2478,7 +2478,7 @@ impl Ga10xGsp {
             upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
             upstream_address_valid: info.upstream_address_valid != 0,
             fhb_bus_info: fhb,
-            chipset_id_info: fhb,
+            chipset_id_info: fw::BusInfo::default(),
             hypervisor_type: info.hypervisor_type,
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,

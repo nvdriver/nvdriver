@@ -186,16 +186,22 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         out->flr_supported = (devcap & PCI_EXP_DEVCAP_FLR) ? 1u : 0u;
     out->bar0_64b = (pci_resource_flags(pdev, 0) & IORESOURCE_MEM_64) ? 1u : 0u;
     if (pdev->bus && pdev->bus->self) {
-        u32 up_lnkcap = 0;
+        struct pci_dev *bridge = pdev->bus->self;
+        bool intervening_bridge =
+            !pci_is_pcie(bridge) || (pci_pcie_type(bridge) != PCI_EXP_TYPE_ROOT_PORT);
         out->behind_bridge = 1u;
         out->upstream_address_valid = 1u;
-        /* Match chipset_pcie.c:1328-1356: bit 10 = L0s supported, bit 11 = L1 supported. */
-        if (pcie_capability_read_dword(pdev->bus->self, PCI_EXP_LNKCAP, &up_lnkcap) == 0) {
-            out->upstream_l0s_unsupported = (up_lnkcap & 0x400u) ? 0u : 1u;
-            out->upstream_l1_unsupported = (up_lnkcap & 0x800u) ? 0u : 1u;
-        } else {
-            out->upstream_l0s_unsupported = 1u;
-            out->upstream_l1_unsupported = 1u;
+        /* Match chipset_pcie.c:1313-1356: only derive upstream ASPM disable flags
+         * when an intervening bridge/switch separates the root port from the GPU. */
+        if (intervening_bridge) {
+            u32 up_lnkcap = 0;
+            if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &up_lnkcap) == 0) {
+                out->upstream_l0s_unsupported = (up_lnkcap & 0x400u) ? 0u : 1u;
+                out->upstream_l1_unsupported = (up_lnkcap & 0x800u) ? 0u : 1u;
+            } else {
+                out->upstream_l0s_unsupported = 1u;
+                out->upstream_l1_unsupported = 1u;
+            }
         }
     }
     fhb = pci_get_domain_bus_and_slot(pci_domain_nr(pdev->bus), 0, PCI_DEVFN(0, 0));
