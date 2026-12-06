@@ -29,6 +29,14 @@
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/scatterlist.h>
+/* the firmware's console as stock nv_get_screen_info reads it (screen_info), where this kernel exports it */
+#if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY)
+#include <linux/sysfb.h>
+#define NV_RS_FIRMWARE_SCREEN (&sysfb_primary_display.screen)
+#elif defined(NV_RS_HAVE_SCREEN_INFO)
+#include <linux/screen_info.h>
+#define NV_RS_FIRMWARE_SCREEN (&screen_info)
+#endif
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -120,6 +128,12 @@ extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
 extern void nv_rs_rmapi_set_driver_version(const char *version, size_t len);
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
+extern const char *nv_rs_ga10x_gsp_rm(void);
+#endif
+/* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
+static char nv_rs_profile_version[32];
 extern int nv_rs_rmapi_gpu_release(void *node, u32 minor);
 extern u32 nv_rs_rmapi_register_fd(bool caller_registered, bool target_control,
                                    bool target_registered, bool same_file);
@@ -1049,7 +1063,8 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
         mutex_unlock(&nv_rs_rmapi_lock);
     }
     if (len == 0 || ver[0] == '\0')
-        strscpy(ver, (gsp_abi == 580) ? "580.178.04" : "620.73.04", sizeof(ver));
+        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
+                sizeof(ver));
     seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
     seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
@@ -5744,6 +5759,60 @@ static struct miscdevice nv_rs_rmapi_device = {
     .fops = &nv_rs_rmapi_operations, .mode = 0666,
 };
 
+/* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
+static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
+{
+    return (pci_resource_len(pdev, 1) != 0 && addr == pci_resource_start(pdev, 1)) ||
+           (pci_resource_len(pdev, 3) != 0 && addr == pci_resource_start(pdev, 3) + 0x1000000);
+}
+
+/* Bit 0 of nv_rs_rmapi_gpu.reserved: the GPU is the primary device (PDB_PROP_GPU_PRIMARY_DEVICE, the BOOT_MASTER
+ * bit of NV0000_CTRL_GPU_ID_INFO). Stock sets it from nv->primary_vga (nv-pci.c: the ROM resource carries
+ * IORESOURCE_ROM_SHADOW, i.e. the boot VGA device on x86) or a firmware framebuffer console on the GPU
+ * (rm_get_uefi_console_status -> nv_get_screen_info). Of nv_get_screen_info, two of its three sources are taken:
+ * the firmware's screen_info where the kernel exports it (NV_CHECK_EXPORT_SYMBOL(screen_info); sysfb_primary_display
+ * .screen on kernels that no longer export screen_info itself, NV_RS_FIRMWARE_SCREEN: a framebuffer console,
+ * orig_video_isVGA > 1, whose base is NV_IS_CONSOLE_MAPPED on this GPU, whichever driver now owns it: efifb,
+ * simplefb or simpledrm), then the resource tree: a child resource of the FB or IMEM BAR at the console address
+ * whose name ends in "fb" (efifb, vesafb, BOOTFB of the simple-framebuffer device). The registered fbdev list
+ * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
+static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
+{
+    static const int bars[2] = { 1, 3 };
+    int i;
+    if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
+        return 1;
+#ifdef NV_RS_FIRMWARE_SCREEN
+    {
+        const struct screen_info *si = NV_RS_FIRMWARE_SCREEN;
+        if (si->orig_video_isVGA > 1) {
+            u64 base = si->lfb_base;
+#if defined(VIDEO_CAPABILITY_64BIT_BASE)
+            if (si->capabilities & VIDEO_CAPABILITY_64BIT_BASE)
+                base |= (u64)si->ext_lfb_base << 32;
+#endif
+            if (nv_rs_rmapi_console_mapped(pdev, base))
+                return 1;
+        }
+    }
+#endif
+    for (i = 0; i < 2; i++) {
+        struct resource *res;
+        resource_size_t want = pci_resource_start(pdev, bars[i]) + (bars[i] == 3 ? 0x1000000 : 0);
+        if (pci_resource_len(pdev, bars[i]) == 0)
+            continue;
+        for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {
+            size_t len;
+            if (res->start != want || !res->name)
+                continue;
+            len = strlen(res->name);
+            if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* Lists the GPU on the control node and creates its device node
  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
@@ -5758,6 +5827,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
+        .reserved = desc->primary,
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -5953,6 +6023,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .bar2 = pci_resource_start(pdev, 3),
         .bar2_size = pci_resource_len(pdev, 3),
         .boot0 = boot0,
+        .primary = nv_rs_rmapi_primary_device(pdev),
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
 }
@@ -6337,6 +6408,33 @@ int nv_rs_rmapi_node_init(void)
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
+        /* the interface first: with driver_version=auto the reported version follows it (the profile's release);
+         * the EDU guest build has no GA10x adapter and keeps the 580 interface */
+#ifndef NV_RS_PCI_TEST_EDU
+        {
+            const char *want = nv_rs_ga10x_gsp_rm();
+            u32 open_items = 0;
+            int sel = nv_rs_profile_select((const u8 *)want, strlen(want), (u8 *)nv_rs_profile_version,
+                                           sizeof(nv_rs_profile_version), &open_items);
+
+            if (sel == 1 || sel == 2)
+                pr_info("nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n", want, nv_rs_profile_version);
+            if (sel == 2)
+                pr_warn("nvidia_rs: driver profile %s: its firmware (nvidia/%s/gsp_ga10x.bin, ucodes_ga10x.bin) is not "
+                        "installed; the first open of an AD10x GPU fails until it is\n",
+                        nv_rs_profile_version, nv_rs_profile_version);
+            if ((sel == 1 || sel == 2) && open_items)
+                pr_warn("nvidia_rs: driver profile %s: %u item(s) of reports/driver-profiles/%s.md not ported yet\n",
+                        nv_rs_profile_version, open_items, nv_rs_profile_version);
+            else if (sel == -1)
+                pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; keeping 580.178.04. "
+                        "Add one with: python3 tools/driver_profile.py add --ogkm <open-gpu-kernel-modules@release> "
+                        "--run NVIDIA-Linux-x86_64-<release>.run (docs/DRIVER_PROFILES.md)\n", want);
+            else if (sel == -2)
+                pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
+                        "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); keeping 580.178.04\n");
+        }
+#endif
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
         nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
                                        driver_version ? strlen(driver_version) : 0);
