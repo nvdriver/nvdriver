@@ -2046,6 +2046,8 @@ pub struct DispChannelSlot {
     /// RM client (tests/internal). Scoped `_for` lookups never match it: the
     /// wildcard sentinel is an owner identity here, not a lookup wildcard.
     pub internal: bool,
+    /// GPU whose display engine owns this slot (0 for internal/test slots).
+    pub gpu: u32,
     pub h_object: u32,
     pub rm_class: u32,
     pub channel_num: u32,
@@ -2124,6 +2126,7 @@ impl DisplayEngineState {
                 active: false,
                 client: 0,
                 internal: false,
+                gpu: 0,
                 h_object: 0,
                 rm_class: 0,
                 channel_num: 0,
@@ -2410,6 +2413,7 @@ impl DisplayEngineState {
             active: true,
             client,
             internal,
+            gpu: 0,
             h_object,
             rm_class,
             channel_num: ch_num,
@@ -2634,6 +2638,19 @@ impl DisplayEngineState {
         ))
     }
 
+    /// Bring-up diagnostic: kernel VA and recorded backing size for active
+    /// slot `index`, so a bounded dump can never read past the allocation.
+    pub fn diag_channel_backing(&self, index: usize) -> Option<(u64, u32)> {
+        if index >= MAX_DISP_CHANNEL_SLOTS {
+            return None;
+        }
+        let slot = &self.channels[index];
+        if !slot.active || slot.mem_kva == 0 || slot.mem_size == 0 {
+            return None;
+        }
+        Some((slot.mem_kva, slot.mem_size))
+    }
+
     /// Bring-up diagnostic: kernel VA of the backing page for active slot `index`.
     pub fn diag_channel_kva(&self, index: usize) -> Option<u64> {
         if index >= MAX_DISP_CHANNEL_SLOTS {
@@ -2795,6 +2812,32 @@ impl DisplayEngineState {
             }
             i += 1;
         }
+    }
+
+    /// Records the display GPU that owns a live channel slot.
+    pub fn set_channel_gpu_for(&mut self, client: u32, h_object: u32, gpu: u32) -> bool {
+        let Some(index) = self.channel_index_from(client, h_object) else {
+            return false;
+        };
+        self.channels[index].gpu = gpu;
+        true
+    }
+
+    /// Chunked per-GPU teardown: clears at most `out.len()` live slots owned
+    /// by `gpu` and writes each backing token into `out`.
+    pub fn take_gpu_memory_chunk(&mut self, gpu: u32, out: &mut [u64]) -> usize {
+        let mut written = 0usize;
+        let mut i = 0usize;
+        while i < MAX_DISP_CHANNEL_SLOTS && written < out.len() {
+            let slot = &self.channels[i];
+            if slot.active && slot.gpu == gpu {
+                out[written] = slot.mem_alloc;
+                self.channels[i] = DispChannelSlot::default();
+                written += 1;
+            }
+            i += 1;
+        }
+        written
     }
 
     /// Chunked per-client teardown: clears at most `out.len()` live slots

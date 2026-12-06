@@ -183,6 +183,67 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
         }
     }
 
+    /// Visits exactly one confirmed notification surface owned by `client`.
+    /// The emulated engine has no channel-to-surface binding (that needs the
+    /// notifier method stream), so it must not write every qualifying surface.
+    pub fn publish_client(&self, client: u32, mut f: impl FnMut(u64)) {
+        if let Some(m) = self
+            .maps
+            .iter()
+            .find(|m| m.client == client && m.is_notify_surface())
+        {
+            f(m.va);
+        }
+    }
+
+    /// True when `(owner, client, memory)` names a confirmed notifier surface.
+    pub fn is_notifier_mapping(&self, owner: u64, client: u32, memory: u32) -> bool {
+        self.maps.iter().any(|m| {
+            m.active
+                && m.owner == owner
+                && m.client == client
+                && m.memory == memory
+                && m.is_notify_surface()
+        })
+    }
+
+    /// True when `(owner, client, memory, va)` names a confirmed notifier surface.
+    pub fn is_notifier_va(&self, owner: u64, client: u32, memory: u32, va: u64) -> bool {
+        self.maps.iter().any(|m| {
+            m.active
+                && m.owner == owner
+                && m.client == client
+                && m.memory == memory
+                && m.va == va
+                && m.is_notify_surface()
+        })
+    }
+
+    /// Retires every mapping created through `owner` (file lifetime).
+    pub fn retire_owner(&mut self, owner: u64) -> usize {
+        let mut retired = 0usize;
+        for m in self.maps.iter_mut() {
+            if m.active && m.owner == owner {
+                *m = KernelMap::EMPTY;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
+    /// Retires every mapping owned by `client` when its root is freed. Returns
+    /// the number of records dropped.
+    pub fn retire_client(&mut self, client: u32) -> usize {
+        let mut retired = 0usize;
+        for m in self.maps.iter_mut() {
+            if m.active && m.client == client {
+                *m = KernelMap::EMPTY;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Number of confirmed notification surfaces currently registered.
     pub fn notifier_count(&self) -> usize {
         self.maps.iter().filter(|m| m.is_notify_surface()).count()

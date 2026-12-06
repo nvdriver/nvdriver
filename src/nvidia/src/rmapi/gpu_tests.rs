@@ -6440,6 +6440,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: u64,
         sem_buf: [u8; 4096],
         unmapped_io: u32,
+        revoked: u32,
     }
     impl OsMemory for TestOs {
         fn alloc_pages(
@@ -6516,6 +6517,9 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         fn kernel_unmap_io(&mut self, _: u64) {
             self.unmapped_io += 1;
         }
+        fn revoke_register(&mut self, _: u64) {
+            self.revoked += 1;
+        }
         fn map_register(
             &mut self,
             _: u32,
@@ -6568,6 +6572,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: 0,
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
+        revoked: 0,
     };
     let mut engine = NoEngine;
     let mut writes = UserWrites::default();
@@ -7202,6 +7207,26 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         u32::from_le_bytes(reg_high[40..44].try_into().unwrap()),
         status::INSUFFICIENT_PERMISSIONS.0
     );
+    // Unmapping the window revokes the file's mmap authorization, so a retained
+    // file cannot re-map the released register object.
+    let reg_va = u64::from_le_bytes(reg_map[32..40].try_into().unwrap());
+    let mut reg_unmap = [0u8; 32];
+    reg_unmap[0..4].copy_from_slice(&uclient.to_le_bytes());
+    reg_unmap[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    reg_unmap[8..12].copy_from_slice(&0x207u32.to_le_bytes());
+    reg_unmap[16..24].copy_from_slice(&reg_va.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        non_admin,
+        escape::RM_UNMAP_MEMORY,
+        &mut reg_unmap,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(reg_unmap[24..28].try_into().unwrap()), 0);
+    assert_eq!(os.revoked, 1, "register unmap did not revoke mmap auth");
 
     // NVOS32_TYPE_DEPTH (kind=1): plain request with attr=0 is refused (0x1f), while
     // GNOME Shell's 4K Z24S8 depth buffer (attr=0x000a2004, DEPTH_32 + ZS_PACKING=1)

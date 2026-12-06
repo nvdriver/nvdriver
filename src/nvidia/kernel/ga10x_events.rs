@@ -96,6 +96,10 @@ pub(crate) struct PendingKernelCb {
     pub callback_arg: u64,
     pub ev_data: [u32; 2],
     pub ev_data_words: u8,
+    /// Display callback slot and generation; `slot == u32::MAX` for non-display
+    /// events. Dispatch skips a display callback whose slot was retired/reused.
+    pub slot: u32,
+    pub generation: u32,
 }
 
 const KERNEL_CB_RING: usize = 512;
@@ -442,6 +446,24 @@ impl Events {
                 self.lock_kcb();
                 if self.kcb_stopped.load(Ordering::Acquire) {
                     let tail = self.kcb_tail.load(Ordering::Relaxed);
+                    // Release display-event reservations for the entries this
+                    // teardown discards; otherwise BUSY slots leak forever.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        let mut idx = self.kcb_head.load(Ordering::Relaxed);
+                        while idx != tail {
+                            let cb = unsafe {
+                                *self.kcb_ring[(idx as usize) % KERNEL_CB_RING].get()
+                            };
+                            if cb.slot != u32::MAX {
+                                crate::modeset_ffi::disp_event_cb_done(
+                                    cb.slot,
+                                    cb.generation,
+                                );
+                            }
+                            idx = idx.wrapping_add(1);
+                        }
+                    }
                     self.kcb_head.store(tail, Ordering::Release);
                     self.unlock_kcb();
                     break;
@@ -456,12 +478,27 @@ impl Events {
                 self.kcb_head.store(head.wrapping_add(1), Ordering::Release);
                 if cb.callback_fn == 0 {
                     self.unlock_kcb();
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if cb.slot != u32::MAX {
+                        crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
+                    }
                     continue;
                 }
                 self.kcb_exec_client.store(cb.client, Ordering::Relaxed);
                 self.kcb_exec_handle.store(cb.h_event, Ordering::Relaxed);
                 self.kcb_exec_active.store(true, Ordering::Release);
                 self.unlock_kcb();
+                #[cfg(not(nv_rs_edu_guest))]
+                if cb.slot != u32::MAX
+                    && !crate::modeset_ffi::disp_event_cb_valid(cb.slot, cb.generation)
+                {
+                    // The channel/event (or its notifier mapping) was freed and
+                    // this queued callback was cancelled; never hand retired
+                    // context to the callee.
+                    self.kcb_exec_active.store(false, Ordering::Release);
+                    crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
+                    continue;
+                }
                 unsafe {
                     if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
                         let f: extern "C" fn(*mut c_void) =
@@ -484,6 +521,10 @@ impl Events {
                             cb.status,
                         );
                     }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if cb.slot != u32::MAX {
+                    crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
                 }
                 self.kcb_exec_active.store(false, Ordering::Release);
             }
@@ -921,6 +962,19 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
     }
     e.lock_kcb();
     let tail = e.kcb_tail.load(Ordering::Relaxed);
+    // Release display-event reservations for every queued entry teardown
+    // discards; otherwise BUSY slots leak across sessions.
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let mut idx = e.kcb_head.load(Ordering::Relaxed);
+        while idx != tail {
+            let cb = unsafe { *e.kcb_ring[(idx as usize) % KERNEL_CB_RING].get() };
+            if cb.slot != u32::MAX {
+                crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
+            }
+            idx = idx.wrapping_add(1);
+        }
+    }
     e.kcb_head.store(tail, Ordering::Release);
     e.unlock_kcb();
     while e.kcb_draining.load(Ordering::Acquire) || e.kcb_exec_active.load(Ordering::Acquire) {
