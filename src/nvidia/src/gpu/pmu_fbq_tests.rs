@@ -157,7 +157,7 @@ impl Io for Model {
         Ok(true)
     }
 
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    fn init_done(&mut self, _transport: &mut Transport) -> Result<(), NvStatus> {
         self.trace.push("n:2d".to_string());
         Ok(())
     }
@@ -538,7 +538,7 @@ impl Io for Flood {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         Ok(true)
     }
-    fn init_done(&mut self) -> Result<(), NvStatus> {
+    fn init_done(&mut self, _transport: &mut Transport) -> Result<(), NvStatus> {
         Ok(())
     }
     fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
@@ -639,8 +639,8 @@ impl Io for Broken {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         Err(NvStatus(0x999))
     }
-    fn init_done(&mut self) -> Result<(), NvStatus> {
-        self.0.init_done()
+    fn init_done(&mut self, transport: &mut Transport) -> Result<(), NvStatus> {
+        self.0.init_done(transport)
     }
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
         self.0.gpu_section(begin)
@@ -660,4 +660,248 @@ fn a_failed_wait_leaves_no_pending_request() {
         Err(NvStatus(0x999))
     );
     assert_eq!(transport.pending, None);
+    assert!(transport.failed);
+    // The failed flag stops the next command before it touches the PMU.
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(INVALID_STATE)
+    );
+}
+
+/// A transport with exactly one queued element, for the `receive_fail`
+/// reason codes. Reads only the message queue, so a refusal is isolated
+/// from posting.
+struct BadReply {
+    message: [u8; MESSAGE_ELEMENT as usize],
+    tail: u32,
+    refusals: Vec<(u8, u8, u8, u8, u32)>,
+}
+
+impl BadReply {
+    fn new(message: [u8; MESSAGE_ELEMENT as usize]) -> Self {
+        Self {
+            message,
+            tail: 0,
+            refusals: Vec::new(),
+        }
+    }
+}
+
+impl Io for BadReply {
+    type Timeout = ();
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        Ok(match offset {
+            MSGQ_HEAD => (self.tail + 1) % ELEMENTS,
+            MSGQ_TAIL => self.tail,
+            other => panic!("unexpected read {other:#x}"),
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        assert_eq!(offset, MSGQ_TAIL);
+        self.tail = value;
+        Ok(())
+    }
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        assert_eq!(offset, MSGQ_OFFSET + self.tail * MESSAGE_ELEMENT);
+        out.copy_from_slice(&self.message[..out.len()]);
+        Ok(())
+    }
+    fn surface_write(&mut self, _: u32, _: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+    fn init_done(&mut self, _transport: &mut Transport) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn falcon_lookup(&mut self, _: u32) -> Result<Option<bool>, NvStatus> {
+        Ok(None)
+    }
+    fn receive_fail(
+        &mut self,
+        reason: u8,
+        message: &[u8; MESSAGE_ELEMENT as usize],
+        want_sequence: u8,
+        _head: u32,
+        tail: u32,
+    ) {
+        self.refusals
+            .push((reason, message[0], message[0x14], want_sequence, tail));
+    }
+}
+
+fn refused(
+    reason: u8,
+    message: [u8; MESSAGE_ELEMENT as usize],
+    pending: Option<Pending>,
+) -> (u8, u8, u8, u8, u32) {
+    let mut model = BadReply::new(message);
+    let mut transport = Transport {
+        pending,
+        ..Transport::default()
+    };
+    let mut reply = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut reply),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(model.refusals.len(), 1);
+    assert_eq!(model.refusals[0].0, reason);
+    model.refusals[0]
+}
+
+#[test]
+fn receive_refusals_name_the_reason() {
+    let reply = |sequence| reply_message(sequence, (1, 1, 1, 0, 0, 0, 4));
+
+    let mut message = reply(1);
+    message[0] = 0;
+    let refusal = refused(RX_UNIT_ZERO, message, None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0, 1, 0));
+
+    let mut message = reply(1);
+    message[0xa] = 0;
+    message[0xb] = 0;
+    message[1] = 8;
+    let refusal = refused(RX_ZERO_LENGTH, message, None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 1, 0));
+
+    let mut message = reply(1);
+    message[1] = 4;
+    let refusal = refused(RX_LENGTH_MISMATCH, message, None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 1, 0));
+
+    let refusal = refused(
+        RX_SEQUENCE,
+        reply(5),
+        Some(Pending {
+            queue: Queue::Low,
+            sequence: 7,
+            index: 0,
+            heap_offset: 0,
+            bytes: 0x10,
+            done: false,
+        }),
+    );
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 7));
+
+    let refusal = refused(RX_NO_PENDING, reply(5), None);
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 0));
+
+    let refusal = refused(
+        RX_PENDING_DONE,
+        reply(5),
+        Some(Pending {
+            queue: Queue::Low,
+            sequence: 7,
+            index: 0,
+            heap_offset: 0,
+            bytes: 0x10,
+            done: true,
+        }),
+    );
+    assert_eq!((refusal.1, refusal.2, refusal.3), (0x0f, 5, 7));
+}
+
+#[test]
+fn scratch_data_is_copied_to_command_memory_and_element() {
+    // Disjoint command memory (0x4000) and LPQ (0x200), as on the board;
+    // the default fixture overlaps them.
+    let mut model = Model::new(0);
+    let fields = BTreeMap::from([
+        ("offset".to_string(), 0x4000u32),
+        ("size".to_string(), 0x200u32),
+    ]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    let mut transport = Transport::default();
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    model.trace.clear();
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = [0u8; 0x14];
+    request[1] = 0x0e;
+    request[2] = 0x00;
+    request[4] = STATUS_PRESET;
+    let request_before = request;
+    let scratch: [u8; 0x40] = core::array::from_fn(|i| (0x80 + i) as u8);
+    assert_eq!(
+        transport.execute_with_scratch_data(
+            &mut model,
+            Queue::Low,
+            &mut request,
+            Some(&scratch),
+            scratch.len(),
+        ),
+        Ok(NvStatus::OK)
+    );
+
+    // CommandMemory::new(0x4000, 0x200) -> base 0x4000, first allocation 0x4000.
+    let heap_request = 0x4000 + REQUEST_OFFSET as usize;
+    assert_eq!(
+        &model.surface[heap_request..heap_request + request_before.len()],
+        &request_before
+    );
+    let heap_scratch = heap_request + request_before.len();
+    assert_eq!(
+        &model.surface[heap_scratch..heap_scratch + scratch.len()],
+        &scratch
+    );
+
+    // The same scratch bytes follow the request in the 0x800-byte command
+    // element. The element's request is intentionally rewritten by the reply
+    // (status/flags), so only the scratch tail is checked here.
+    let element_request = LPQ_OFFSET as usize + REQUEST_OFFSET as usize;
+    let element_scratch = element_request + request_before.len();
+    assert_eq!(
+        &model.surface[element_scratch..element_scratch + scratch.len()],
+        &scratch
+    );
+}
+
+#[test]
+fn stock_raw_accepts_flag_byte_two() {
+    // The origin's Perf-range INIT command carries request[0] = 2; the
+    // generic path treats that as the callback form and refuses it. The
+    // stock-raw path must post the bytes unchanged and still take the reply.
+    let mut model = Model::new(0);
+    let fields = BTreeMap::from([
+        ("offset".to_string(), 0x4000u32),
+        ("size".to_string(), 0x200u32),
+    ]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    let mut transport = Transport::default();
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = [0u8; 0x14];
+    request[0] = 2;
+    request[1] = 0x11;
+    request[2] = 0x00;
+    request[4] = STATUS_PRESET;
+    assert_eq!(
+        transport.execute_stock_raw(&mut model, Queue::Low, &mut request),
+        Ok(NvStatus::OK)
+    );
+    let element = model.element(0);
+    assert_eq!(element[REQUEST_OFFSET as usize], 2);
+    assert_eq!(element[REQUEST_OFFSET as usize + 1], 0x11);
+    // The reply overwrites request[4]/[5]; request[0] keeps the posted flag.
+    assert_eq!(element[REQUEST_OFFSET as usize + 5], 0);
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
 }

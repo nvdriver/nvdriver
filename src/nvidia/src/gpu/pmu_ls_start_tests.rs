@@ -235,6 +235,18 @@ fn traced_argument_block_layout() {
 }
 
 #[test]
+fn dmem_read_control_matches_the_stock_trace() {
+    // The stock reads DMEM with AUTO_READ (1 << 25), not AUTO_WRITE:
+    // 0x2001b20 at trace line 147697, 0x2001ba0 at line 147715.
+    assert_eq!(read_control(0x1b20, false), 0x200_1b20);
+    assert_eq!(read_control(0x1ba0, false), 0x200_1ba0);
+    // The argument block (0xffd0) read back with the same mode.
+    assert_eq!(read_control(0xffd0, false), 0x200_ffd0);
+    // Above a zero boundary the protected bit is added (bit 28).
+    assert_eq!(read_control(0xffd0, true), 0x1200_ffd0);
+}
+
+#[test]
 fn unsupported_inputs_are_refused_before_any_access() {
     let mut model = Model::default();
     let mut inputs = Inputs::traced_v100();

@@ -1,14 +1,12 @@
-//! Full GV100 PMU Task Stack (`VFE` -> `THERM` -> `VOLT` -> `CLK` -> `PMGR` -> `PERF`).
+//! **Superseded (2026-12-04).** The 580.178.04 VFIO trace (issue #136)
+//! and the `_nv017931rm` class map show the real PMU units are `0x14`
+//! THERM, `0x0d` CLK, `0x13` PERF and `0x0e` VOLT. The `0x0b/0x08/0x0c`
+//! IDs below came from a speculative `rmpmucmdif.h` reading and do not
+//! match the binary; do not build RPCs from them. Use `pmu_therm_clk`
+//! and `pmu_volt` for the confirmed builders.
 //!
-//! Coordinates the exact `580.178.04` PMU prerequisite initialization order so that:
-//! 1. `VFE` (`RM_PMU_UNIT_PERF = 0x09`) evaluates silicon voltage/frequency equations,
-//! 2. `THERM` (`RM_PMU_UNIT_THERM = 0x0d`) activates hardware thermal channels & policies,
-//! 3. `VOLT` (`RM_PMU_UNIT_VOLT = 0x0e`) loads `VOLT_DEVICE` / `VOLT_RAIL` / `VOLT_POLICY`,
-//! 4. `CLK` (`RM_PMU_UNIT_CLK = 0x07`) loads `CLK_DOMAIN` / `CLK_PROG` / `CLK_VF_POINT`,
-//! 5. `PMGR` (`RM_PMU_UNIT_PMGR = 0x18`) loads `PWR_DEVICE` / `PWR_CHANNEL` / `PWR_POLICY`
-//!    for real hardware power-limit capping (`nvidia-smi -pl`),
-//! 6. `PERF` (`RM_PMU_UNIT_PERF = 0x09`) enables dynamic V/F boost up to `1530 MHz`
-//!    (`NDIV = 204`) with strict voltage-before-frequency ramping.
+//! Full GV100 PMU Task Stack scaffold (`VFE` -> `THERM` -> `VOLT` ->
+//! `CLK` -> `PMGR` -> `PERF`).
 
 use crate::gpu::pmu_pmgr::{FUNC_PMGR_LOAD, UNIT_PMGR};
 use crate::gpu::pmu_volt::{
@@ -17,10 +15,13 @@ use crate::gpu::pmu_volt::{
 };
 use nv_rs_abi::NvStatus;
 
-/// Stock `580.178.04` PMU unit IDs (`rmpmucmdif.h`).
-pub const UNIT_CLK: u8 = 0x07;
-pub const UNIT_PERF: u8 = 0x09;
-pub const UNIT_THERM: u8 = 0x0d;
+/// Old scaffold IDs from a speculative `rmpmucmdif.h` reading. The trace
+/// shows THERM `0x14` and CLK `0x0d`; these values are retained only for
+/// the unported scaffold and must not reach an RPC.
+pub const UNIT_CLK: u8 = 0x0c;
+pub const UNIT_PERF: u8 = 0x13;
+pub const UNIT_THERM: u8 = 0x08;
+pub const UNIT_VFE: u8 = 0x0b;
 
 /// Standard PMU RPC function IDs for task stack load.
 pub const FUNC_BOARDOBJ_GRP_CMD: u8 = 0x00;
@@ -29,10 +30,11 @@ pub const FUNC_THERM_LOAD: u8 = 0x02;
 pub const FUNC_CLK_LOAD: u8 = 0x02;
 pub const FUNC_PERF_LOAD: u8 = 0x04;
 
-/// GV100 Tesla V100-SXM2 hardware power limit bounds (milliwatts).
+/// Tesla V100-PCIE-32GB (250 W TDP, 100 W..250 W cap range).
+/// Voyager policy: 250 W is the committed cap for this host, not the SXM2 300 W value.
 pub const V100_MIN_POWER_LIMIT_MW: u32 = 100_000; // 100 W
-pub const V100_DEFAULT_POWER_LIMIT_MW: u32 = 300_000; // 300 W
-pub const V100_MAX_POWER_LIMIT_MW: u32 = 300_000; // 300 W
+pub const V100_DEFAULT_POWER_LIMIT_MW: u32 = 250_000; // 250 W (V100 PCIe)
+pub const V100_MAX_POWER_LIMIT_MW: u32 = 250_000; // 250 W (V100 PCIe)
 
 /// Ordered PMU initialization stages matching `580.178.04`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +60,8 @@ impl PmuTaskStage {
 
     pub const fn unit_id(self) -> u8 {
         match self {
-            Self::Vfe | Self::Perf => UNIT_PERF,
+            Self::Vfe => UNIT_VFE,
+            Self::Perf => UNIT_PERF,
             Self::Therm => UNIT_THERM,
             Self::Volt => UNIT_VOLT,
             Self::Clk => UNIT_CLK,
@@ -248,7 +251,7 @@ mod tests {
         assert_eq!(stack.set_power_limit_mw(250_000), NvStatus::OK);
         assert_eq!(stack.power_limit_mw, 250_000);
 
-        // Ramp UP from 172 (1290 MHz, 830 mV) to 204 (1530 MHz, 1015 mV):
+        // Ramp UP from 172 (1290 MHz, 718.75 mV) to 204 (1530 MHz, 850 mV):
         // voltage steps MUST precede SetGpcNdiv(204).
         let mut steps = [VfStep::SetGpcNdiv(0); 16];
         let count = stack.plan_vf_transition(204, &mut steps);
@@ -258,14 +261,24 @@ mod tests {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
 
-        // Commit 1530 MHz @ 1015 mV, then ramp DOWN to 172:
+        // Commit 1530 MHz @ 850 mV, then ramp DOWN to 172:
         // SetGpcNdiv(172) MUST precede voltage drops.
-        stack.commit_vf(204, 1_015_000);
+        stack.commit_vf(204, 850_000);
         let down = stack.plan_vf_transition(172, &mut steps);
         assert!(down >= 2);
         assert_eq!(steps[0], VfStep::SetGpcNdiv(172));
         for s in &steps[1..down] {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
+    }
+
+    #[test]
+    fn stage_units_match_the_vf_init_sequence() {
+        assert_eq!(PmuTaskStage::Vfe.unit_id(), 0x0b);
+        assert_eq!(PmuTaskStage::Therm.unit_id(), 0x08);
+        assert_eq!(PmuTaskStage::Volt.unit_id(), 0x0e);
+        assert_eq!(PmuTaskStage::Clk.unit_id(), 0x0c);
+        assert_eq!(PmuTaskStage::Pmgr.unit_id(), 0x18);
+        assert_eq!(PmuTaskStage::Perf.unit_id(), 0x13);
     }
 }

@@ -51,6 +51,8 @@ mod pci;
 mod pf_software;
 #[path = "../../src/nvidia/kernel/pmu_bringup.rs"]
 mod pmu_bringup;
+#[path = "../../src/nvidia/kernel/pmu_seed.rs"]
+mod pmu_seed;
 #[path = "../../src/nvidia/kernel/protocol.rs"]
 mod protocol;
 #[path = "../../src/nvidia/kernel/registry.rs"]

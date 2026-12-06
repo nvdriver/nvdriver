@@ -21,6 +21,8 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group {
     pub class: u8,
+    /// E32 `[0]/[1]` pair; the fresh stock-INIT capture shows it is per class.
+    pub header: (u8, u8),
     pub surface: u32,
     pub region: u32,
 }
@@ -29,50 +31,93 @@ pub struct Group {
 pub const GROUPS: [Group; 9] = [
     Group {
         class: 0x1c,
+        header: (0x01, 0x04),
         surface: 0x1d_1130,
         region: 0x8410,
     },
     Group {
         class: 0x1b,
+        header: (0x02, 0x03),
         surface: 0x1c_0200,
         region: 0x1_0f30,
     },
     Group {
         class: 0x19,
+        header: (0x02, 0xff),
         surface: 0x1a_23b0,
         region: 0x1_de50,
     },
     Group {
         class: 0x1a,
+        header: (0x05, 0xff),
         surface: 0x15_a2a0,
         region: 0x4_8110,
     },
     Group {
         class: 0x2a,
+        header: (0x01, 0xff),
         surface: 0x01_b6e0,
         region: 0x210,
     },
     Group {
         class: 0x26,
+        header: (0x01, 0xff),
         surface: 0x01_b0d0,
         region: 0x610,
     },
     Group {
         class: 0x27,
+        header: (0x01, 0xff),
         surface: 0x01_32b0,
         region: 0x7e20,
     },
     Group {
         class: 0x28,
+        header: (0x01, 0xff),
         surface: 0x02_03b0,
         region: 0x3240,
     },
     Group {
         class: 0x29,
+        header: (0x01, 0xff),
         surface: 0x01_bcf0,
         region: 0x46c0,
     },
 ];
+
+/// BIT 'P' slot (byte offset) 0x48: the fan-management table (`0x330f4` on
+/// 88.00.48.00.02: tag `0x10`, header 9, entry 5, count 32). This is **not**
+/// the class-0x25 table 0x12; that is the separate `0x1a5e0` pointer captured
+/// from the stock INIT (see `CLASS25_TABLE_12`).
+pub const P_FAN_MGMT_SLOT: usize = 0x48;
+
+/// The stock class-0x25 THERM group (580.178.04, 88.00.48.00.02
+/// V100-PCIE-32GB, captured at super-surface base `0x8000` in a host
+/// stock-INIT window). It is a single-entry header: E32 `0x0025ff01`, count 1,
+/// mask 1, the VBIOS table `0x12` pointer `0x1a5e0` at `+0x0c`; the 0x220
+/// primary and the 0x410 copy-out are otherwise zero. The pointer is the raw
+/// reader-ID-0x12 value, not P-slot 0x48 (`0x330f4`).
+pub const CLASS25_SURFACE: u32 = 0x3c8c0;
+pub const CLASS25_REGION: u32 = 0x220;
+pub const CLASS25_COPY_SURFACE: u32 = 0x41d20;
+pub const CLASS25_COPY_REGION: u32 = 0x410;
+pub const CLASS25_TABLE_12: u32 = 0x1a5e0;
+pub const CLASS25_HEADER: [u8; 20] = [
+    0x01, 0xff, 0x25, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xe0, 0xa5, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+];
+
+/// Fills the class-0x25 primary and copy-out regions with the captured stock
+/// bytes (zero-filled except the 20-byte header). `None` if a buffer is short.
+pub fn emit_class25(primary: &mut [u8], copy: &mut [u8]) -> Option<()> {
+    if primary.len() < CLASS25_REGION as usize || copy.len() < CLASS25_COPY_REGION as usize {
+        return None;
+    }
+    primary[..CLASS25_REGION as usize].fill(0);
+    copy[..CLASS25_COPY_REGION as usize].fill(0);
+    primary[..CLASS25_HEADER.len()].copy_from_slice(&CLASS25_HEADER);
+    Some(())
+}
 
 /// A VBIOS image with its BIT 'P' (v2) data located.
 #[derive(Clone, Copy)]
@@ -148,6 +193,11 @@ impl<'a> Vbios<'a> {
         }
         self.remap(self.u32(self.p + slot)?)
     }
+    /// Offset of the BIT 'P' slot `0x48` table (`0x330f4` on the
+    /// 88.00.48.00.02 image): fan management, not the class-0x25 table.
+    pub fn p_fan_mgmt_table(&self) -> Option<usize> {
+        self.table(P_FAN_MGMT_SLOT)
+    }
     fn dcb_i2c_devices(&self) -> Option<usize> {
         let dcb = usize::from(self.u16(0x36)?);
         Some(usize::from(self.u16(dcb + 0x12)?))
@@ -158,6 +208,7 @@ impl<'a> Vbios<'a> {
 struct Out<'s, S: FnMut(u32, u8)> {
     sink: &'s mut S,
     len: u32,
+    header: (u8, u8),
 }
 impl<S: FnMut(u32, u8)> Out<'_, S> {
     fn u8(&mut self, at: usize, v: u8) -> Option<()> {
@@ -196,7 +247,10 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         Some(())
     }
     fn e32_header(&mut self, class: u8, count: u16, mask: u32, byte6: u16) -> Option<()> {
-        self.u32(0, 0x01 | 0xff << 8 | u32::from(class) << 16)?;
+        self.u32(
+            0,
+            u32::from(self.header.0) | u32::from(self.header.1) << 8 | u32::from(class) << 16,
+        )?;
         self.u16(4, count)?;
         self.u16(6, byte6)?;
         self.u32(8, mask)
@@ -227,6 +281,7 @@ pub fn emit<S: FnMut(u32, u8)>(vb: &Vbios<'_>, index: usize, sink: &mut S) -> Op
     let mut o = Out {
         sink,
         len: g.region,
+        header: g.header,
     };
     match g.class {
         0x1c => pstate(vb, &mut o),
@@ -847,7 +902,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         i += 1;
     }
     // [O] The sub-group layout (one entry per input index) was matched on a board with a
-    // single type-2 device. A table with several (one PCIe board in #136 has four, sharing
+    // single type-2 device. A table with several (the PCIe board in #136 has four sharing
     // inputs) has no stock reference, and the PMU halted on it, so refuse it: no power
     // reading rather than a PMU fault.
     if derived > 1 {
@@ -862,6 +917,14 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         smask,
         top,
     })
+}
+
+/// `PWR_DEVICE` header slot count: highest set device bit + 1. The reference
+/// board's hard-coded 8 is bit 7 + 1; a table with a device above bit 7 must
+/// carry the larger count (mask `0x83ff` -> 16), or the PMU walks past the
+/// declared slots. [O] Cool3reeze, PCIe-board table shape.
+fn pwr_device_slots(mask: u32) -> u16 {
+    (32 - mask.leading_zeros()) as u16
 }
 
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -1052,6 +1115,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// (power mW at +0x1c, current mA +0x20, voltage uV +0x24 for device 0). [O]
 pub const COPY_OUT: Group = Group {
     class: 0x28,
+    header: (0x01, 0xff),
     surface: 0x3_8690,
     region: 0xe20,
 };
@@ -1095,11 +1159,54 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
     }
 }
 
-/// PWR_DEVICE group slot count: the highest device index + 1. [O] 8 on the reference board
-/// (mask 0x83); 16 for mask 0x83ff on a PCIe board in #136, where the hard-coded 8 made the
-/// PMU fault in the device walk and the derived count let the group SET return status 0.
-pub fn pwr_device_slots(mask: u32) -> u16 {
-    (32 - mask.leading_zeros()) as u16
+/// Board power envelope in mW from the BIT 'P' policy table (slot `0x2c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardPowerLimit {
+    pub min_mw: u32,
+    pub rated_mw: u32,
+    pub max_mw: u32,
+}
+
+/// The board power policy: the type-`0x01` entry of the slot-`0x2c` table
+/// (live `0x32a1d` on 88.00.48.00.02: 100,000 / 250,000 / 250,000 mW).
+///
+/// The `0x0a`/`0x04` entries are device rails (voltage supplies), not the
+/// board envelope; only `0x01` carries the min/rated/max triplet the stock
+/// class-`0x29` entry 2 shows at capture `0x1c158`. A table with several
+/// `0x01` entries is ambiguous and refused, as is a 300,001+ mW ceiling
+/// (300,000 is the generic GV100 maximum, not a board value).
+pub fn board_power_limit(vb: &Vbios<'_>) -> Option<BoardPowerLimit> {
+    let t = vb.table(0x2c)?;
+    let (hs, es, n) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+    );
+    if es < 14 || n == 0 || n > 32 {
+        return None;
+    }
+    let mut found: Option<BoardPowerLimit> = None;
+    for i in 0..n {
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        if vb.b(v)? != 0x01 {
+            continue;
+        }
+        let min_mw = vb.u32(v + 2)?;
+        let rated_mw = vb.u32(v + 6)?;
+        let max_mw = vb.u32(v + 10)?;
+        if min_mw == 0 || rated_mw < min_mw || max_mw < rated_mw {
+            return None;
+        }
+        if max_mw > 300_000 || found.is_some() {
+            return None;
+        }
+        found = Some(BoardPowerLimit {
+            min_mw,
+            rated_mw,
+            max_mw,
+        });
+    }
+    found
 }
 
 /// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type
@@ -1111,8 +1218,10 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
-/// `01 ff 28 00`, slots ([`pwr_device_slots`], as the SET group), mask; at 0xc10 (after 32 status
-/// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
+/// `01 ff 28 00`, then the same mask-derived slot count the SET group carries
+/// ([`pwr_device_slots`]; 8 on the reference card, 16 for a mask through bit 15),
+/// mask; at 0xc10 (after 32 status slots of 0x60) the sub-group header
+/// `01 ff ff 00`, count, mask 0; zero elsewhere.
 pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     const SUB: usize = 0x10 + 32 * 0x60;
     let m = mask.to_le_bytes();

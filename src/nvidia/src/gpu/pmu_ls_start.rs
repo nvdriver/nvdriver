@@ -93,7 +93,16 @@ pub const ARGUMENT_BYTES: usize = 0x30;
 /// Transfer index selecting the PMU address space in a memory descriptor.
 pub const DMA_INDEX_VIRTUAL: u32 = 1;
 const AUTO_WRITE: u32 = 1 << 24;
+const AUTO_READ: u32 = 1 << 25;
 const PROTECTED: u32 = 1 << 28;
+
+/// The DMEM port control word for a read of `offset`: AUTO_READ, plus the
+/// protected flag when the range is above the boundary. The stock trace reads
+/// DMEM with `0x2001b20` (AUTO_READ), never with AUTO_WRITE (lines 147697 and
+/// 147715); a read opened with AUTO_WRITE returns the port fill.
+pub const fn read_control(offset: u32, protected: bool) -> u32 {
+    (offset & 0xffff) | AUTO_READ | if protected { PROTECTED } else { 0 }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Memory {
@@ -137,6 +146,11 @@ pub trait Io {
     fn surface_store_address(&mut self, address: u64) -> Result<bool, NvStatus>;
     /// ClockManager+198 for clock domain 0x13, in kHz.
     fn clock_frequency_khz(&mut self) -> Result<Result<u32, NvStatus>, NvStatus>;
+    /// Diagnostic only: the DMEM control word `write_arguments` used. The
+    /// stock first open writes `0x100ffd0` (AUTO_WRITE, unprotected) because
+    /// its boundary is `0x100 << 8 = 0x10000`; a protected word here would
+    /// diverge from the trace. A default no-op keeps oracle mocks unchanged.
+    fn argument_control(&mut self, _control: u32) {}
     /// OBJFUSE+150: status and the byte it stores.
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus>;
     /// PMU vtable +508 with argument 1 after an idle wait that expired.
@@ -425,7 +439,9 @@ fn write_arguments<S: Io>(
     let boundary = io.read32(DMEM_BOUNDARY)? << 8;
     let protected = offset.wrapping_add(ARGUMENT_BYTES as u32) > boundary;
     let mode = if protected { PROTECTED } else { 0 };
-    io.write32(DMEMC, (offset & 0xffff) | AUTO_WRITE | mode)?;
+    let control = (offset & 0xffff) | AUTO_WRITE | mode;
+    io.argument_control(control);
+    io.write32(DMEMC, control)?;
     for word in bytes.as_chunks::<4>().0 {
         io.write32(DMEMD, u32::from_le_bytes(*word))?;
         if protected {

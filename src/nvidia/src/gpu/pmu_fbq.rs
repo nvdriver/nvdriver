@@ -81,6 +81,15 @@ pub const OUT_OF_RANGE: NvStatus = NvStatus(0x3b);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
 
+/// Why `Transport::receive` refused a reply-queue element. Reported through
+/// `Io::receive_fail`; the values are stable for the dmesg line.
+pub const RX_UNIT_ZERO: u8 = 1;
+pub const RX_ZERO_LENGTH: u8 = 2;
+pub const RX_LENGTH_MISMATCH: u8 = 3;
+pub const RX_SEQUENCE: u8 = 4;
+pub const RX_NO_PENDING: u8 = 5;
+pub const RX_PENDING_DONE: u8 = 6;
+
 pub const FALCON_PMU: u32 = 0;
 pub const FALCON_FECS: u32 = 2;
 pub const FALCON_GPCCS: u32 = 3;
@@ -151,7 +160,28 @@ pub trait Io {
     /// pending (the caller then runs the message function).
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus>;
     /// _nv053004rm(…, 0x2d) and the client notifications after INIT.
-    fn init_done(&mut self) -> Result<(), NvStatus>;
+    ///
+    /// `transport` is the transport whose `receive_init` is calling back. It is
+    /// passed explicitly so the INIT client work can post commands without a
+    /// second, aliasing reference to the transport field the caller holds.
+    fn init_done(&mut self, transport: &mut Transport) -> Result<(), NvStatus>;
+    /// A command-publication step failed. `step` is a small code and
+    /// `status` is the value the caller would get. The default is a no-op.
+    fn command_step(&mut self, _unit: u8, _function: u8, _step: u8, _status: NvStatus) {}
+    /// A reply-queue element was refused. `reason` is one of `RX_*`;
+    /// `message` is the raw 0x40-byte element, `want_sequence` is the
+    /// sequence the waiter held (0 when there was none). The default is a
+    /// no-op; the kernel provider logs it as `PMU RXFAIL` when the VOLT
+    /// override is active.
+    fn receive_fail(
+        &mut self,
+        _reason: u8,
+        _message: &[u8; MESSAGE_ELEMENT as usize],
+        _want_sequence: u8,
+        _head: u32,
+        _tail: u32,
+    ) {
+    }
     fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus>;
     /// The light-secure manager's Falcon lookup (_nv043198rm): `None` when the
     /// Falcon is unknown, else its byte +3ac.
@@ -397,6 +427,14 @@ impl Transport {
         self.failed
     }
 
+    /// `Some((blocks, largest_free_bytes))` when the INIT command-memory pool
+    /// exists; `None` when `CommandMemory::new` rejected the INIT region.
+    pub fn command_memory_state(&self) -> Option<(usize, u32)> {
+        self.memory
+            .as_ref()
+            .map(|memory| (memory.block_count(), memory.largest_free_bytes()))
+    }
+
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
     /// object's _nv051831rm): nothing is ready or pending afterwards.
     pub fn shut_down(&mut self) {
@@ -436,7 +474,7 @@ impl Transport {
         .ok();
         self.falcon_value = message.falcon_value;
         self.ready = true;
-        io.init_done()?;
+        io.init_done(self)?;
         Ok(NvStatus::OK)
     }
 
@@ -499,12 +537,14 @@ impl Transport {
                 return Ok(());
             }
             if message.unit == 0 {
+                io.receive_fail(RX_UNIT_ZERO, &element, 0, head, position);
                 return Err(NOT_SUPPORTED);
             }
             let taken = usize::from(message.bytes).max(4);
             if message.length == 0 && taken > 4 {
                 // The original is done with the element after the header
                 // and takes the body from the element that follows.
+                io.receive_fail(RX_ZERO_LENGTH, &element, 0, head, position);
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
@@ -516,6 +556,7 @@ impl Transport {
                 *kept = core::hint::black_box(*byte);
             }
             if usize::from(message.length) + 4 > taken {
+                io.receive_fail(RX_LENGTH_MISMATCH, &element, 0, head, position);
                 io.write32(MSGQ_TAIL, position)?;
                 return Err(NOT_SUPPORTED);
             }
@@ -533,7 +574,18 @@ impl Transport {
             let (sequence, flags) = (self.message[0x14], self.message[0x15]);
             let pending = match self.pending {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
-                _ => return Err(NOT_SUPPORTED),
+                Some(pending) if pending.done => {
+                    io.receive_fail(RX_PENDING_DONE, &element, pending.sequence, head, position);
+                    return Err(NOT_SUPPORTED);
+                }
+                Some(pending) => {
+                    io.receive_fail(RX_SEQUENCE, &element, pending.sequence, head, position);
+                    return Err(NOT_SUPPORTED);
+                }
+                None => {
+                    io.receive_fail(RX_NO_PENDING, &element, 0, head, position);
+                    return Err(NOT_SUPPORTED);
+                }
             };
             // With flags bit 1 the original copies 0x10 bytes into a buffer
             // of its own: the caller's request keeps what was posted.
@@ -626,6 +678,60 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_data(io, queue, request, None, scratch_bytes)
+    }
+
+    /// `_nv052461rm` with explicit scratch bytes and the data the PMU reads
+    /// from them. The original copies the request and the scratch into the
+    /// command memory and the 0x800-byte command element; the VOLT groups
+    /// are the first callers that need the data, not zeros.
+    pub fn execute_with_scratch_data<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch: Option<&[u8]>,
+        scratch_bytes: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_data_mode(io, queue, request, scratch, scratch_bytes, false)
+    }
+
+    /// `_nv052461rm` for a stock first-open client command. The original's
+    /// INIT client loop posts the Perf-range command with flag byte 2; the
+    /// generic path treats 2 as the callback form and refuses it before the
+    /// PMU can see it. This variant posts the bytes unchanged.
+    pub fn execute_stock_raw<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_stock_raw_scratch(io, queue, request, None, 0)
+    }
+
+    /// The same with the origin's request/scratch split. The first-open
+    /// client commands carry a scratch buffer after the request; sending the
+    /// scratch as request bytes makes the PMU read a malformed command.
+    pub fn execute_stock_raw_scratch<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch: Option<&[u8]>,
+        scratch_bytes: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        self.execute_with_scratch_data_mode(io, queue, request, scratch, scratch_bytes, true)
+    }
+
+    fn execute_with_scratch_data_mode<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch: Option<&[u8]>,
+        scratch_bytes: usize,
+        allow_flag2: bool,
+    ) -> Result<NvStatus, NvStatus> {
         if self.failed {
             return Err(INVALID_STATE);
         }
@@ -640,35 +746,125 @@ impl Transport {
         }
         request[0xc..0x10].fill(0);
         request[4] = STATUS_PRESET;
+        let unit = request[1];
+        let function = request[2];
         match request[0] & 3 {
             0 => {}
             1 => return Ok(NO_CALLBACK),
-            _ => return Err(NOT_SUPPORTED),
+            _ if allow_flag2 => {}
+            _ => {
+                io.command_step(unit, function, 1, NOT_SUPPORTED);
+                return Err(NOT_SUPPORTED);
+            }
         }
-        let mut timeout = io.timeout_start()?;
+        let mut timeout = match io.timeout_start() {
+            Ok(timeout) => timeout,
+            Err(status) => {
+                io.command_step(unit, function, 2, status);
+                return Err(status);
+            }
+        };
         let sequence = (self.last_sequence + 1) % SEQUENCES;
         let heap_bytes = (request.len().saturating_add(scratch_bytes) + 0x17) & !3;
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        let memory = match self.memory.as_mut() {
+            Some(memory) => memory,
+            None => {
+                io.command_step(unit, function, 3, NOT_SUPPORTED);
+                return Err(NOT_SUPPORTED);
+            }
+        };
         let heap_offset = match memory.allocate(heap_bytes as u16) {
-            Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
-            _ => return Err(NOT_SUPPORTED),
+            Allocation::Allocated { offset } => match u16::try_from(offset) {
+                Ok(offset) => offset,
+                Err(_) => {
+                    io.command_step(unit, function, 6, INVALID_STATE);
+                    return Err(INVALID_STATE);
+                }
+            },
+            // `_nv055426rm` reports 0x51 and asks the caller to poll again.
+            // Do not flatten this to NOT_SUPPORTED: that made the VOLT log
+            // read as a PMU rejection when the command was never posted.
+            Allocation::Pending => {
+                io.command_step(unit, function, 4, NvStatus(0x51));
+                return Err(NvStatus(0x51));
+            }
+            Allocation::Rejected(status) => {
+                io.command_step(unit, function, 5, status);
+                return Err(status);
+            }
         };
         self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let index = match io.read32(queue.head()) {
+            Ok(index) => index,
+            Err(status) => {
+                io.command_step(unit, function, 7, status);
+                return Err(status);
+            }
+        };
+        if let Err(status) = io.read32(queue.head()) {
+            io.command_step(unit, function, 8, status);
+            return Err(status);
+        }
+        if let Err(status) = io.read32(queue.head()) {
+            io.command_step(unit, function, 9, status);
+            return Err(status);
+        }
         if index >= ELEMENTS {
+            io.command_step(unit, function, 10, INVALID_STATE);
             return Err(INVALID_STATE);
         }
         let (header, _) =
-            command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+            match command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
+            {
+                Some(header) => header,
+                None => {
+                    io.command_step(unit, function, 11, INVALID_STATE);
+                    return Err(INVALID_STATE);
+                }
+            };
+        if let Err(status) =
+            io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)
+        {
+            io.command_step(unit, function, 12, status);
+            return Err(status);
+        }
+        if scratch.is_some_and(|data| data.len() != scratch_bytes) {
+            io.command_step(unit, function, 18, NvStatus::INVALID_ARGUMENT);
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        // The command header's +0x10 points at the request inside the
+        // firmware-provided command memory. The original copies the request
+        // there as well as into the element; a scratch caller's data follows
+        // it. Writing only the element left the PMU reading zeros.
+        let heap_at = u32::from(heap_offset) + REQUEST_OFFSET;
+        if let Err(status) = io.surface_write(heap_at, request) {
+            io.command_step(unit, function, 18, status);
+            return Err(status);
+        }
+        if let Some(data) = scratch {
+            let heap_scratch = heap_at + request.len() as u32;
+            if let Err(status) = io.surface_write(heap_scratch, data) {
+                io.command_step(unit, function, 19, status);
+                return Err(status);
+            }
+            let element_scratch =
+                queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET + request.len() as u32;
+            if let Err(status) = io.surface_write(element_scratch, data) {
+                io.command_step(unit, function, 20, status);
+                return Err(status);
+            }
+        }
+        if let Err(status) = io.bus_flush() {
+            io.command_step(unit, function, 13, status);
+            return Err(status);
+        }
+        if let Err(status) = io.write32(queue.head(), (index + 1) % ELEMENTS) {
+            io.command_step(unit, function, 14, status);
+            return Err(status);
+        }
         self.pending = Some(Pending {
             queue,
             sequence,
@@ -682,14 +878,28 @@ impl Transport {
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
         self.pending = None;
-        let status = waited?;
+        let status = match waited {
+            Ok(status) => status,
+            Err(status) => {
+                io.command_step(unit, function, 15, status);
+                // A wait that ends in an error (a PMU halt, a transport
+                // failure) leaves the PMU in an unknown state. Stop the
+                // transport instead of posting the next command into it.
+                self.failed = true;
+                return Err(status);
+            }
+        };
         if status != NvStatus::OK {
+            io.command_step(unit, function, 16, status);
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {
-            NvStatus(0x2a) => NOT_SUPPORTED,
+            NvStatus(0x2a) => {
+                io.command_step(unit, function, 17, NOT_SUPPORTED);
+                NOT_SUPPORTED
+            }
             status => status,
         })
     }

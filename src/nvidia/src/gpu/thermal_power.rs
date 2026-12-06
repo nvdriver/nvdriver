@@ -331,18 +331,19 @@ pub struct PowerPolicyState {
 }
 
 impl PowerPolicyState {
-    /// Tesla V100 SXM2-32GB (300W TDP, 100W..300W cap range).
+    /// Tesla V100-PCIE-32GB (250W TDP, 100W..250W cap range).
+    /// Voyager policy: 250 W is the committed cap for this host.
     pub const fn gv100_default() -> Self {
         Self {
             disabled: false,
             policy_mask: 0x0000_0001,
-            limit_words: [300_000, 300_000, 100_000, 300_000, 0, 0, 0, 0, 0, 0],
+            limit_words: [250_000, 250_000, 100_000, 250_000, 0, 0, 0, 0, 0, 0],
             policy_type: 1,
             target_flag: 0,
-            limit_mw: 300_000,
+            limit_mw: 250_000,
             min_limit_mw: 100_000,
-            default_limit_mw: 300_000,
-            max_limit_mw: 300_000,
+            default_limit_mw: 250_000,
+            max_limit_mw: 250_000,
         }
     }
 
@@ -406,6 +407,20 @@ impl PowerPolicyState {
         self.limit_mw = limit_mw;
         self.limit_words[0] = limit_mw;
         PmuRpcPacket::encode_pwr_policy(1, self.target_flag, limit_mw)
+    }
+}
+
+/// The governor's power ceiling: the board envelope parsed from the VBIOS,
+/// or the committed 250 W profile when it could not be parsed.
+///
+/// 300,000 mW is the generic GV100 maximum, not a board value. Using it here
+/// makes the open-loop path throttle at the board's own limit (with 250,000
+/// mW only 75% of the NAFLL span is allowed).
+pub const fn board_ceiling_mw(parsed_mw: u32) -> u32 {
+    if parsed_mw == 0 {
+        250_000
+    } else {
+        parsed_mw
     }
 }
 
@@ -724,6 +739,20 @@ mod tests {
         assert_eq!(FanPolicyState::decode_mode_0x20802608(1, 0, 0), Ok(1));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(2, 0, 1), Ok(0));
         assert_eq!(FanPolicyState::decode_mode_0x20802608(0, 0x56, 0), Ok(2));
+    }
+
+    #[test]
+    fn board_ceiling_and_the_open_loop_regression() {
+        assert_eq!(board_ceiling_mw(0), 250_000);
+        assert_eq!(board_ceiling_mw(250_000), 250_000);
+        assert_eq!(board_ceiling_mw(300_000), 300_000);
+
+        // A 300 W ceiling with a 250 W limit throttles the open-loop path.
+        let mut generic = PowerCapGovernor::new(300_000, 74, 172);
+        assert!(generic.tick(250_000, 172, None) < 172);
+        // The board's own ceiling leaves the target untouched at that limit.
+        let mut board = PowerCapGovernor::new(board_ceiling_mw(250_000), 74, 172);
+        assert_eq!(board.tick(250_000, 172, None), 172);
     }
 
     #[test]

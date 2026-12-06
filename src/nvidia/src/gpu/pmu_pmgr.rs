@@ -382,7 +382,11 @@ pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8,
         return;
     }
     buf[0] = 0x01; // RM_PMU_BOARDOBJGRP_TYPE_E32
-    buf[1] = 32; // E32 slot capacity (32)
+                   // Stock's populated super-surface has `01 ff <class> 00` in all 19 group
+                   // headers (issue #136 read-back; `e32_header` in PR #405 writes the same).
+                   // 0x20 ("slot capacity 32") was wrong and made every group header differ
+                   // from the stock bytes.
+    buf[1] = 0xff;
     buf[2] = class_id;
     buf[3] = 0x00;
     let slots16 = u16::from(obj_slots).to_le_bytes();

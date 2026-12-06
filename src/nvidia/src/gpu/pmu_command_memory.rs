@@ -50,6 +50,10 @@ impl CommandMemory {
         self.largest_run as u32 * BLOCK_BYTES
     }
 
+    pub fn block_count(&self) -> usize {
+        self.block_count
+    }
+
     /// Original _nv055426rm. The selected run must be retained until
     /// firmware consumption is confirmed or publication is proven absent.
     pub fn allocate(&mut self, bytes: u16) -> Allocation {

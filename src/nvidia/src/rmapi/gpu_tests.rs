@@ -2278,15 +2278,16 @@ fn nvml_complete_parity_controls() {
     );
 
     // 6. Power limits (0x2080a618 / 0x2080a61d / 0x2080a61f) & draw (0x2080a613)
+    // Voyager policy: V100-PCIE-32GB range is 100..250 W, not the SXM2 150..300 W.
     let mut ppol = std::vec![0u8; 8620];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_info(&mut ppol), status::OK);
     assert_eq!(
         u32::from_le_bytes(ppol[0x3f0..0x3f4].try_into().unwrap()),
-        150_000
+        100_000
     );
     assert_eq!(
         u32::from_le_bytes(ppol[0x3f4..0x3f8].try_into().unwrap()),
-        300_000
+        250_000
     );
     let mut plim_client = [0u8; 12];
     plim_client[1] = 0xfd;
@@ -2296,7 +2297,7 @@ fn nvml_complete_parity_controls() {
     );
     assert_eq!(
         u32::from_le_bytes(plim_client[4..8].try_into().unwrap()),
-        300_000
+        250_000
     );
     let mut plim_short = [0u8; 8];
     assert_eq!(
@@ -2305,7 +2306,7 @@ fn nvml_complete_parity_controls() {
     );
     let mut plim = [0u8; 8];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get(&mut plim), status::OK);
-    assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 300_000);
+    assert_eq!(u32::from_le_bytes(plim[4..8].try_into().unwrap()), 250_000);
 
     // 0x2080e61e (`_nv058597rm`): set power limit to 200 W, reject out-of-range, reset via 0xffffffff.
     let mut active_limit = nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW;

@@ -441,13 +441,27 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfile: Optional[str] = None) -> str:
-    """Constructs the QEMU `-device vfio-pci,...` argument."""
+def build_vfio_device_arg(
+    bdf: str,
+    bus: str,
+    *,
+    rombar_off: bool = False,
+    romfile: Optional[str] = None,
+    no_mmap: bool = False,
+) -> str:
+    """Constructs the QEMU `-device vfio-pci,...` argument.
+
+    ``no_mmap`` traps every MMIO access in QEMU so ``vfio_region_read/write``
+    trace events see the full BAR stream; without it the BARs are mmap'd and
+    individual accesses are invisible to the trace.
+    """
     parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
     if rombar_off:
         parts.append("rombar=0")
     if romfile:
         parts.append(f"romfile={romfile.replace(',', ',,')}")
+    if no_mmap:
+        parts.append("x-no-mmap=on")
     return ",".join(parts)
 
 
@@ -709,6 +723,7 @@ def build_qemu_cmd(
     cpu: str | None = None,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    no_mmap: bool = False,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -736,14 +751,14 @@ def build_qemu_cmd(
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile, no_mmap=no_mmap),
             ]
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile, no_mmap=no_mmap),
             ]
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
@@ -794,6 +809,11 @@ def run_self_check() -> int:
         build_vfio_device_arg("0000:01:00.0", "rp0", romfile="/tmp/gpu,backup.rom")
         == "vfio-pci,host=0000:01:00.0,bus=rp0,romfile=/tmp/gpu,,backup.rom",
         "comma-escaped romfile arg",
+    )
+    _check(
+        build_vfio_device_arg("0000:01:00.0", "rp0", no_mmap=True)
+        == "vfio-pci,host=0000:01:00.0,bus=rp0,x-no-mmap=on",
+        "no-mmap arg for MMIO tracing",
     )
 
     # 3. Clean unload verification across GV100, Maxwell/Pascal, GSP-RM, and shutdown/Oops errors.
@@ -929,6 +949,12 @@ def main() -> int:
     ap.add_argument("--modparams", default="", help="Extra kernel module parameters")
     ap.add_argument("--rombar-off", action="store_true", help="Pass rombar=0 to QEMU vfio-pci (recommended on Turing+ consumer cards)")
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
+    ap.add_argument(
+        "--trace-regions",
+        action="store_true",
+        help="Record every VFIO BAR read/write to reports/vfio-region-<tag>.trace "
+        "(forces x-no-mmap=on so MMIO is trapped; intended for first-open capture)",
+    )
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--cmd",
@@ -975,6 +1001,16 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
+    # QEMU VFIO region trace: the stock first open is an MMIO stream; record
+    # every BAR0/BAR2 read/write so the PMU queue posts can be decoded. The
+    # trace needs x-no-mmap=on or QEMU mmaps the BARs and the accesses vanish.
+    if args.trace_regions:
+        trace_events = out_dir / "trace-events"
+        trace_file = ROOT / f"reports/vfio-region-{tag}.trace"
+        trace_file.parent.mkdir(parents=True, exist_ok=True)
+        trace_events.write_text("vfio_region_write\nvfio_region_read\n")
+        extra_args += ["-trace", f"events={trace_events},file={trace_file}"]
+
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
@@ -991,6 +1027,7 @@ def main() -> int:
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
+        no_mmap=args.trace_regions,
     )
 
     t0 = time.monotonic()
