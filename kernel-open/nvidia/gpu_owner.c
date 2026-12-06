@@ -330,9 +330,9 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         break;
     }
 }
-static unsigned int v100_p0_gpc_ndiv = 190;
+static unsigned int v100_p0_gpc_ndiv = 0;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 0=boot 555MHz - safe all-bin default, no P0 boost; 172=1290MHz stock base, 190=1425MHz, 204=1530MHz need PMU VOLT V/F scaling; above the boot-voltage cap the request is clamped and reported). NOTE: on some V100-PCIE cards even 172/1290MHz at boot voltage is unstable (intermittent single-bit datapath corruption); keep 0 unless the LOGIC rail raise (v100_p0_volt_uv) is confirmed.");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
