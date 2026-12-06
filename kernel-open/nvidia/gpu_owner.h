@@ -74,6 +74,12 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
+/* debugfs park injection/inspection for the runtime hold loop: park_post
+ * takes "stop"|"gr"|"hshub" and posts the wake the RT kthread waits for;
+ * park_state prints per-slot park flags. Best-effort: absent when debugfs
+ * is not mounted. */
+void nv_rs_runtime_debugfs_init(void);
+void nv_rs_runtime_debugfs_exit(void);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci);
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4);

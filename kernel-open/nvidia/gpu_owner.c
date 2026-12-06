@@ -13,6 +13,8 @@
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/interrupt.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 #include <linux/preempt.h>
 #include <linux/spinlock.h>
 #include <linux/pci.h>
@@ -771,6 +773,147 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     if (left == 0)
         return -ETIMEDOUT;
     return owner->runtime_gr_reset_rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* debugfs park injection. The RT kthread parked in
+ * bar1_bringup::run_runtime_hold -> nv_rs_runtime_park_wait waits for
+ * stop/gr/hshub to be posted; the normal producer is the RM API path
+ * (rmapi_engine.rs: request_gr_reset / request_hshub_update). These nodes
+ * post that wake by hand and expose the park state, so the
+ * missing/lost-producer hypothesis can be tested on a live wedge without
+ * touching the bringup chain. */
+static struct dentry *nv_rs_park_dbg_dir;
+
+static ssize_t nv_rs_park_post_write(struct file *file, const char __user *ubuf,
+                                     size_t count, loff_t *ppos)
+{
+    char cmd[16];
+    struct nv_rs_gpu_owner *owner;
+    bool stop, gr, hshub;
+    int i, posted = 0;
+
+    if (count == 0)
+        return 0;
+    if (count >= sizeof(cmd))
+        count = sizeof(cmd) - 1;
+    if (copy_from_user(cmd, ubuf, count))
+        return -EFAULT;
+    cmd[count] = '\0';
+    while (count > 0 && (cmd[count - 1] == '\n' || cmd[count - 1] == ' ' ||
+                         cmd[count - 1] == '\r' || cmd[count - 1] == '\t'))
+        cmd[--count] = '\0';
+
+    stop = !strcmp(cmd, "stop");
+    gr = !strcmp(cmd, "gr");
+    hshub = !strcmp(cmd, "hshub");
+    if (!stop && !gr && !hshub)
+        return -EINVAL;
+
+    {
+        struct nv_rs_gpu_owner *stops[NV_RS_MAX_RUNTIME_OWNERS];
+        int nstops = 0;
+
+        mutex_lock(&runtime_owner_lock);
+        for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+            owner = nv_rs_runtime_owners[i];
+            if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+                continue;
+            if (stop && nstops < NV_RS_MAX_RUNTIME_OWNERS)
+                stops[nstops++] = owner;
+            if (gr)
+                WRITE_ONCE(owner->runtime_gr_reset_req, true);
+            if (hshub)
+                WRITE_ONCE(owner->runtime_hshub_req, true);
+            if (!stop)
+                wake_up(&owner->runtime_wq);
+            posted++;
+        }
+        mutex_unlock(&runtime_owner_lock);
+
+        /* stop routes through the production teardown instead of only
+         * setting stop_req: runtime_stop_impl clears runtime_started,
+         * joins the worker and retires the owner, so the next device
+         * open can restart the runtime. A flag-only stop left
+         * runtime_started stale and the gate in runtime_start() returned
+         * the dead session's error without spawning a new worker
+         * (observed 2026-12-06: engine open after an injected stop
+         * found no runtime, PCIe probe failed, engine exit 1). */
+        for (i = 0; i < nstops; i++)
+            nv_rs_gpu_owner_runtime_stop(stops[i]);
+    }
+    pr_info("nvidia_rs: park_post(%s) posted to %d parked owner(s)\n", cmd, posted);
+    *ppos += count;
+    return count;
+}
+
+static int nv_rs_park_state_show(struct seq_file *m, void *v)
+{
+    struct nv_rs_gpu_owner *owner;
+    int i;
+
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        owner = nv_rs_runtime_owners[i];
+        if (!owner)
+            continue;
+        seq_printf(m, "slot=%d", i);
+        {
+            u16 domain;
+            u8 bus, dev, func;
+            if (nv_rs_pci_bdf(owner->pci, &domain, &bus, &dev, &func))
+                seq_printf(m, " bdf=%04x:%02x:%02x.%d", domain, bus, dev, func);
+            else
+                seq_printf(m, " bdf=?");
+        }
+        seq_printf(m, " task=%d started=%d parked=%d stop_req=%d gr_req=%d hshub_req=%d error=%d\n",
+                   READ_ONCE(owner->runtime_task) ? READ_ONCE(owner->runtime_task)->pid : 0,
+                   READ_ONCE(owner->runtime_started) ? 1 : 0,
+                   owner->runtime_parked ? 1 : 0,
+                   READ_ONCE(owner->runtime_stop_req) ? 1 : 0,
+                   READ_ONCE(owner->runtime_gr_reset_req) ? 1 : 0,
+                   READ_ONCE(owner->runtime_hshub_req) ? 1 : 0,
+                   owner->runtime_error);
+    }
+    return 0;
+}
+
+static int nv_rs_park_state_open(struct inode *ino, struct file *file)
+{
+    return single_open(file, nv_rs_park_state_show, NULL);
+}
+
+static const struct file_operations nv_rs_park_post_fops = {
+    .open = simple_open,
+    .write = nv_rs_park_post_write,
+    .llseek = default_llseek,
+};
+
+static const struct file_operations nv_rs_park_state_fops = {
+    .open = nv_rs_park_state_open,
+    .read = seq_read,
+    .llseek = seq_lseek,
+    .release = single_release,
+};
+
+void nv_rs_runtime_debugfs_init(void)
+{
+    nv_rs_park_dbg_dir = debugfs_create_dir("nvidia_rs_park", NULL);
+    if (IS_ERR_OR_NULL(nv_rs_park_dbg_dir)) {
+        pr_warn("nvidia_rs: park debugfs dir unavailable (%pe), injection disabled\n",
+                nv_rs_park_dbg_dir);
+        nv_rs_park_dbg_dir = NULL;
+        return;
+    }
+    debugfs_create_file("park_post", 0200, nv_rs_park_dbg_dir, NULL,
+                        &nv_rs_park_post_fops);
+    debugfs_create_file("park_state", 0444, nv_rs_park_dbg_dir, NULL,
+                        &nv_rs_park_state_fops);
+}
+
+void nv_rs_runtime_debugfs_exit(void)
+{
+    debugfs_remove_recursive(nv_rs_park_dbg_dir);
+    nv_rs_park_dbg_dir = NULL;
 }
 
 /* Must be called with owner->runtime_lock held. If a previously timed-out
