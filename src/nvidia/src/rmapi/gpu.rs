@@ -5209,6 +5209,54 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
         self.remove(client, handle)
     }
+    pub fn release_client_smc_caps(&mut self, client: u32, os: &mut dyn OsMemory) {
+        if client == 0 {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            if let Some(mut entry) = self.entries[idx] {
+                if entry.client == client
+                    && entry.kind == Kind::SmcSession
+                    && entry.ctxdma_offset != 0
+                {
+                    let tok = entry.ctxdma_offset;
+                    entry.ctxdma_offset = 0;
+                    self.entries[idx] = Some(entry);
+                    os.release_rm_cap(tok);
+                }
+            }
+        }
+    }
+    pub fn release_gpu_smc_caps(&mut self, gpu_id: u32, os: &mut dyn OsMemory) {
+        if gpu_id == 0 {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            if let Some(mut entry) = self.entries[idx] {
+                if entry.gpu_id == gpu_id
+                    && entry.kind == Kind::SmcSession
+                    && entry.ctxdma_offset != 0
+                {
+                    let tok = entry.ctxdma_offset;
+                    entry.ctxdma_offset = 0;
+                    self.entries[idx] = Some(entry);
+                    os.release_rm_cap(tok);
+                }
+            }
+        }
+    }
+    pub fn release_all_smc_caps(&mut self, os: &mut dyn OsMemory) {
+        for idx in 0..self.entries.len() {
+            if let Some(mut entry) = self.entries[idx] {
+                if entry.kind == Kind::SmcSession && entry.ctxdma_offset != 0 {
+                    let tok = entry.ctxdma_offset;
+                    entry.ctxdma_offset = 0;
+                    self.entries[idx] = Some(entry);
+                    os.release_rm_cap(tok);
+                }
+            }
+        }
+    }
     pub fn remove_client(&mut self, client: u32) {
         if client == 0 {
             return;
@@ -7345,6 +7393,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
         }
         if object.client == object.handle {
+            self.classes.release_client_smc_caps(object.client, self.os);
             self.classes.remove_client(object.client);
             return;
         }

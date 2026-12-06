@@ -94,6 +94,7 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
                                struct nv_rs_rmapi_write *writes, u32 *write_count);
+extern void nv_rs_rmapi_drop_failed_alloc(void *node, u64 owner, u32 client, u32 object);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
@@ -4417,7 +4418,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
-    bool owner_resolved = false;
+    bool owner_resolved = false, executed = false;
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
     u32 gpu_access;
@@ -4593,6 +4594,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
+    executed = true;
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -4653,6 +4655,16 @@ copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
     if (copy_to_user(user, top, request.size)) {
+        if (executed && result == 0 && request.command == 0x2b && request.size >= 0x20) {
+            u32 hclass = *(u32 *)(top + 12);
+            u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
+            if (st == 0 && (hclass == 0xc639u || hclass == 0xc640u)) {
+                mutex_lock(&nv_rs_rmapi_lock);
+                nv_rs_rmapi_drop_failed_alloc(nv_rs_rmapi_state, owner,
+                                              *(u32 *)(top + 0), *(u32 *)(top + 8));
+                mutex_unlock(&nv_rs_rmapi_lock);
+            }
+        }
         result = -EFAULT;
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
     } else {

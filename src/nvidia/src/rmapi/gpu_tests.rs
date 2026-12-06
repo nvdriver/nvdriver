@@ -9181,9 +9181,15 @@ fn smc_session_cap_descriptor_validation_and_fallback() {
             Ok(tok)
         }
         fn release_rm_cap(&mut self, token: OsToken) {
-            if let Some(pos) = self.live_tokens.iter().position(|&t| t == token) {
-                self.live_tokens.swap_remove(pos);
-            }
+            let pos = self
+                .live_tokens
+                .iter()
+                .position(|&t| t == token)
+                .expect("double or invalid release_rm_cap");
+            self.live_tokens.swap_remove(pos);
+        }
+        fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+            (fd >= 100).then_some(0xfd00_0000 | (fd as u64))
         }
     }
 
@@ -9552,7 +9558,159 @@ fn smc_session_cap_descriptor_validation_and_fallback() {
             status::OK.0
         );
         assert_eq!(os.live_tokens.len(), 1);
+
+        // OS_UNIX export/import (0x3d05 / 0x3d06 / 0x3d0b) must reject SMC sessions so a
+        // capability token cannot be duplicated across handles and double-released.
+        let rm_ctrl = |node: &mut Node,
+                       os: &mut CapMockOs,
+                       c: &Caller,
+                       client_h: u32,
+                       cmd: u32,
+                       params: &mut [u8]|
+         -> u32 {
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&client_h.to_le_bytes());
+            top[4..8].copy_from_slice(&client_h.to_le_bytes());
+            top[8..12].copy_from_slice(&cmd.to_le_bytes());
+            top[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let mut eng = NoEngine;
+            let mut writes = UserWrites::default();
+            let call = Call {
+                caller: *c,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let rc = node.execute_full(os, &mut eng, &call, &mut top, params, &mut [], &mut writes);
+            assert_eq!(rc, 0);
+            word(&top, 28)
+        };
+
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                u_client,
+                u_client,
+                0x304,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                11
+            )
+            .0,
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 2);
+
+        for &(obj_h, fd) in &[(0x303u32, 100i32), (0x304u32, 101i32)] {
+            let mut exp_p = [0u8; 24];
+            exp_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // obj_type = 1
+            exp_p[4..8].copy_from_slice(&0u32.to_le_bytes()); // h_device = 0
+            exp_p[12..16].copy_from_slice(&obj_h.to_le_bytes());
+            exp_p[16..20].copy_from_slice(&fd.to_le_bytes());
+            assert_eq!(
+                rm_ctrl(&mut node, &mut os, &user, u_client, 0x3d05, &mut exp_p),
+                status::INVALID_ARGUMENT.0
+            );
+            let mut imp_p = [0u8; 20];
+            imp_p[0..4].copy_from_slice(&fd.to_le_bytes());
+            imp_p[4..8].copy_from_slice(&1u32.to_le_bytes()); // obj_type = 1
+            imp_p[12..16].copy_from_slice(&u_client.to_le_bytes());
+            assert_eq!(
+                rm_ctrl(&mut node, &mut os, &user, u_client, 0x3d06, &mut imp_p),
+                status::INVALID_PARAMETER.0
+            );
+        }
+        let mut batch_p = std::vec![0u8; 2128];
+        batch_p[0..4].copy_from_slice(&102i32.to_le_bytes());
+        batch_p[8..10].copy_from_slice(&1u16.to_le_bytes()); // maxObjects = 1
+        batch_p[0x4c..0x50].copy_from_slice(&0x303u32.to_le_bytes()); // objects[0]
+        batch_p[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes()); // numObjects = 1
+        assert_eq!(
+            rm_ctrl(&mut node, &mut os, &user, u_client, 0x3d0b, &mut batch_p),
+            status::INVALID_ARGUMENT.0
+        );
+
+        // Free 0x303 so u_client can allocate a driver-generated (hObjectNew=0) config session.
+        assert_eq!(
+            free_obj(&mut node, &mut os, &user, u_client, u_client, 0x303),
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 1);
+
+        // drop_failed_alloc on a driver-generated (hObjectNew=0) SMC session releases its token
+        // and frees the object so an immediate retry under the same parent succeeds.
+        let (st_gen, gen_h) = alloc_cap(
+            &mut node,
+            &mut os,
+            &user,
+            u_client,
+            u_client,
+            0,
+            CLASS_AMPERE_SMC_CONFIG_SESSION,
+            10,
+        );
+        assert_eq!(st_gen, status::OK.0);
+        assert_ne!(gen_h, 0);
+        assert_eq!(os.live_tokens.len(), 2);
+        node.drop_failed_alloc(&mut os, user.owner, u_client, gen_h);
+        assert_eq!(os.live_tokens.len(), 1);
+        let (st_retry, retry_h) = alloc_cap(
+            &mut node,
+            &mut os,
+            &user,
+            u_client,
+            u_client,
+            0,
+            CLASS_AMPERE_SMC_CONFIG_SESSION,
+            10,
+        );
+        assert_eq!(st_retry, status::OK.0);
+        assert_ne!(retry_h, 0);
+        assert_eq!(os.live_tokens.len(), 2);
+
+        // Forwarded GSP client cleanup releases that client's SMC session tokens immediately,
+        // while ordinary close_full cleans up sibling clients without double-releasing.
+        let mut top_c2 = [0u8; 0x30];
+        top_c2[12..16].copy_from_slice(&0u32.to_le_bytes());
         let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller: user,
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                },
+                &mut top_c2,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&top_c2, 40), status::OK.0);
+        let fwd_client = word(&top_c2, 8);
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                fwd_client,
+                fwd_client,
+                0x305,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                11
+            )
+            .0,
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 3);
+        node.on_forwarded_client_free(&mut os, fwd_client);
+        assert_eq!(os.live_tokens.len(), 2);
+
         node.close_full(&mut os, &mut eng, user.owner);
         assert!(os.live_tokens.is_empty());
     }

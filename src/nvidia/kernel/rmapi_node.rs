@@ -1339,8 +1339,7 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_client(client);
-            (&mut *ptr).classes.remove_client(client);
+            (&mut *ptr).on_forwarded_client_free(&mut KernelOs, client);
         }
     }
 }
@@ -1351,6 +1350,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
+            (&mut *ptr).classes.release_gpu_smc_caps(gpu_id, &mut KernelOs);
             (&mut *ptr).classes.remove_gpu(gpu_id);
         }
     }
@@ -4320,6 +4320,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     }
 }
 
+/// Drops a committed allocation on caller-side rollback (e.g. if ioctl copy-out faults).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_drop_failed_alloc(
+    node: *mut Node,
+    owner: u64,
+    client: u32,
+    object: u32,
+) {
+    unsafe {
+        if valid(node) {
+            (&mut *node).drop_failed_alloc(&mut KernelOs, owner, client, object);
+        }
+    }
+}
+
 /// A parameter or string copy faulted; see `ControlNode::copy_fault`.
 ///
 /// # Safety
@@ -4357,6 +4375,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
+            (&mut *node).classes.release_all_smc_caps(&mut KernelOs);
             ptr::drop_in_place(node);
             return 0;
         }
