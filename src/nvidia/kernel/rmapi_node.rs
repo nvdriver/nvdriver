@@ -3867,14 +3867,25 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 let len = ptr::read_unaligned(blk.add(0x18) as *const u64);
                 // The object's own allocation size decides whether this mapping can be a
                 // notification surface; the caller-supplied mapping length cannot.
-                let object_len = (&*node)
+                let (object_len, notifier) = (&*node)
                     .classes
                     .memory
                     .find(h_client, h_memory)
-                    .map_or(0, |o| o.size);
+                    .map_or((0, false), |o| {
+                        (
+                            o.size,
+                            matches!(
+                                o.backing,
+                                nv_rs_core::rmapi::memory::Backing::System {
+                                    kernel_mapped: true,
+                                    ..
+                                }
+                            ),
+                        )
+                    });
                 if va != 0 {
                     crate::modeset_ffi::note_kernel_mapping(
-                        owner, h_client, 0, h_memory, va, len, object_len,
+                        owner, h_client, 0, h_memory, va, len, object_len, notifier,
                     );
                 }
             } else if op == 0x22 || op == 0x2f || op == 0x00 {

@@ -712,10 +712,11 @@ pub(crate) unsafe fn note_kernel_mapping(
     va: u64,
     map_len: u64,
     object_len: u64,
+    notifier: bool,
 ) {
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
-        let _ = maps.register(owner, client, gpu, h_memory, va, map_len, object_len);
+        let _ = maps.register(owner, client, gpu, h_memory, va, map_len, object_len, notifier);
     }
 }
 
