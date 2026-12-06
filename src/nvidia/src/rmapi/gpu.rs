@@ -117,6 +117,16 @@ pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
 
+/// Returns `true` when `PMC_BOOT_0` identifies a Maxwell/Pascal chip that repurposes BAR1
+/// for dedicated channel USERD doorbells when runtime engines are enabled (`GM107`, `GM108`,
+/// `GM200`, `GM204`, `GM206`, `GP100`, `GP104`).
+pub const fn is_dedicated_userd_boot0(boot0: u32) -> bool {
+    matches!(
+        (boot0 >> 20) & 0x1ff,
+        0x117 | 0x118 | 0x120 | 0x124 | 0x126 | 0x130 | 0x134
+    )
+}
+
 pub const CMD_NUM_SUBDEVICES: u32 = 0x80_0280;
 pub const CMD_GPU_GET_SUBDEVICE_MASKS: u32 = 0x80_0281;
 pub const CMD_GPU_SET_DISPLAY_OWNER: u32 = 0x80_0282;
@@ -4647,16 +4657,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
-    /// same `space_id`, matching [`memory::Table::virtual_alloc_with_reserved`].
+    /// same `space_id` and any quarantined ranges on hardware root `(gpu, pdb)`, matching
+    /// [`memory::Table::virtual_alloc_with_reserved`].
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_dma_va(
         &mut self,
         client: u32,
         space: u32,
+        gpu: u32,
+        pdb: u64,
         dma: u32,
         memory: u32,
         size: u64,
         mapped_size: u64,
+        backing: Option<memory::DmaBackingRef>,
     ) -> Option<(u64, usize)> {
         let target_space_id = if space == 0 {
             None
@@ -4672,15 +4686,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             spaces,
             ..
         } = self;
-        mem_table.alloc_dma_va_in_space(client, space, dma, memory, size, mapped_size, |c, s| {
-            match target_space_id {
+        mem_table.alloc_dma_va_in_space(
+            client,
+            space,
+            gpu,
+            pdb,
+            dma,
+            memory,
+            size,
+            mapped_size,
+            backing,
+            |c, s| match target_space_id {
                 Some(id) => spaces
                     .iter()
                     .flatten()
                     .any(|e| e.client == c && e.handle == s && e.space_id == id),
                 None => c == client && s == 0,
-            }
-        })
+            },
+        )
     }
 
     /// Returns the number of `SEMSURF_STRIDE`-byte (32 B) slots in `rec`, matching
@@ -5961,6 +5984,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             None
         };
+        // Native `0x57` (`NV_ESC_RM_MAP_MEMORY_DMA`) installs hardware PTEs into the GPU's
+        // single RM default page directory (`rm_default_pdb`, keyed by `pdb = 0`), even for
+        // handles created in an externally owned `0x90f1` space. Key quarantine checks by that
+        // same root (`0`) so `CLASS_VIRTUAL` reservations never overlap ranges quarantined by
+        // unconfirmed native `0x57` mappings.
         let target_space_id = if handle == 0 {
             None
         } else {
@@ -5971,13 +5999,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .find(|e| e.client == object.client && e.handle == handle)
                 .map(|e| e.space_id)
         };
+        let target_pdb = 0u64;
         let GpuClasses { memory, spaces, .. } = &mut *self.classes;
-        let range = match memory.virtual_alloc_reserved_matching(
+        let range = match memory.virtual_alloc_reserved_matching_scoped(
             &mut reply,
             &heap,
             gsp_reserved,
             None,
             is_gsp_rm,
+            Some((device.gpu_id, target_pdb)),
             |c, _, s| match target_space_id {
                 Some(id) => spaces
                     .iter()
@@ -5985,6 +6015,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .any(|e| e.client == c && e.handle == s && e.space_id == id),
                 None => c == object.client && s == 0,
             },
+            |_| true,
         ) {
             Ok(range) => range,
             Err(status) => return status,
@@ -6290,6 +6321,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(device) => device,
             Err(status) => return status,
         };
+        if let Some(facts) = self.gpus.facts_mut(device.gpu_id) {
+            let [arch, impl_id, _] = facts.arch();
+            let expected = crate::gpu::chip_arch::profile_for(arch >> 4, impl_id)
+                .map(|p| u32::from(p.channel_class));
+            let is_maxwell_gpu = matches!(arch, 0x110 | 0x120);
+            if channel::is_maxwell_channel_class(object.class) {
+                if !is_maxwell_gpu || expected != Some(object.class) {
+                    return status::NOT_SUPPORTED;
+                }
+            } else if is_maxwell_gpu {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let allow_sysmem_userd = self
             .gpus
             .facts_mut(device.gpu_id)
@@ -7118,6 +7162,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
+            | channel::CLASS_CHANNEL_KEPLER_B
             | channel::CLASS_CHANNEL_MAXWELL
             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
             channel::CLASS_COMPUTE
@@ -7259,6 +7304,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .classes
             .channels
             .userd_released(object.client, object.handle);
+        // Tear down or quarantine any live hardware DMA mappings referencing this handle
+        // (as `dma`, direct `memory`, or `ContextDma` alias) BEFORE `memory.remove` drops
+        // handle references or frees the underlying object.
+        self.classes.memory.teardown_dma_mappings_for_handle(
+            object.client,
+            object.handle,
+            &mut *self.engine,
+            self.os,
+        );
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
             // The object's CPU mappings end with it, in the order they were made.
             let os = &mut *self.os;

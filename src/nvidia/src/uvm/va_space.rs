@@ -139,22 +139,27 @@ impl GpuProperties {
         }
     }
 
-    /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
+    /// Returns the streaming DMA address limit in bits (`40` for Maxwell MMU v1 and `GV11B`,
+    /// `47` otherwise).
     pub const fn dma_bits_for_arch(arch: u32) -> u8 {
         match arch {
-            0x150 => 40,
+            0x110 | 0x120 | 0x150 => 40,
             _ => 47,
         }
     }
 
     /// Architecture-aware UVM parent-GPU properties (`uvm_maxwell.c`, `uvm_pascal.c`,
     /// `uvm_volta.c`): Pascal (`0x130`) supports replayable faults without scoped atomics,
-    /// Maxwell (`0x110`/`0x120`) supports neither, and Volta+ (`0x140` GV100, `0x150`
-    /// GV11B Xavier, or unknown `0`) supports both.
+    /// Maxwell (`0x110`/`0x120`) uses 40-bit MMU v1 page tables without replayable faults or
+    /// scoped atomics, and Volta+ (`0x140` GV100, `0x150` GV11B Xavier, or unknown `0`)
+    /// supports both.
     pub const fn for_arch(id: u8, uuid: [u8; 16], arch: u32) -> Self {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
+                props.va_bits = 40;
+                props.max_channel_va = 1 << 40;
+                props.page_sizes = 0x1000 | 0x1_0000 | 0x2_0000;
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = false;
             }
@@ -342,6 +347,12 @@ pub trait Backend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable>;
+    /// Returns `true` when `gpu_va_space` has a bound RM channel whose stop/unbind could not
+    /// be confirmed, so channel resource mappings must remain intact until the GPU VA space
+    /// is torn down/quiesced.
+    fn gpu_va_space_keeps_channel_mappings(&self, _gpu_va_space: u64) -> bool {
+        false
+    }
     /// `uvm_parent_gpu_add_user_channel` and `bind_channel_resources`
     /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
     fn bind_channel(
@@ -507,6 +518,7 @@ pub enum RangeKind {
     Channel {
         gpu: u8,
         ref_count: u32,
+        retained_unstopped_refs: u32,
         runlist_id: u32,
         tsg: Option<u32>,
         descriptor: u64,
@@ -1379,6 +1391,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
+        self.release_retained_unstopped_channel_ranges(gpu);
         self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
@@ -1934,9 +1947,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             return Ok(status::OK);
         }
-        // Error paths: drop the range references taken above and the retained channel.
-        self.release_channel_ranges(backend, &channel)?;
-        backend.release_channel(info.token)?;
+        // Error paths: drop the range references taken above and the retained channel, unless
+        // a bound RM channel could not be confirmed stopped (keep its ranges/PTEs in place).
+        if backend.gpu_va_space_keeps_channel_mappings(token) {
+            self.retain_unstopped_channel_ranges(&channel);
+            self.hold_unstopped(backend, channel.gpu)?;
+        } else {
+            self.release_channel_ranges(backend, &channel)?;
+            backend.release_channel(info.token)?;
+        }
         Ok(result)
     }
 
@@ -1982,6 +2001,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     runlist_id,
                     tsg,
                     descriptor,
+                    ..
                 } = &mut range.kind
                 {
                     if *owner == gpu
@@ -2016,12 +2036,68 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let kind = RangeKind::Channel {
             gpu,
             ref_count: 1,
+            retained_unstopped_refs: 0,
             runlist_id: info.runlist_id,
             tsg: info.tsg,
             descriptor: resource.descriptor,
         };
         self.insert(start, start + resource.size - 1, kind)?;
         Ok((start, true))
+    }
+
+    /// Records range references retained by a failed `register_channel` whose RM channel
+    /// stop was unconfirmed (and therefore was not stored in `self.channels`) so
+    /// `remove_gpu_va_space` can release the `RangeKind::Channel` reservations without
+    /// unmapping the kept old page tree.
+    fn retain_unstopped_channel_ranges(&mut self, channel: &Channel) {
+        for &start in &channel.ranges[..channel.resource_count] {
+            let Some(index) = self.find(start) else {
+                continue;
+            };
+            let Some(mut range) = self.ranges[index] else {
+                continue;
+            };
+            let RangeKind::Channel {
+                retained_unstopped_refs,
+                ..
+            } = &mut range.kind
+            else {
+                continue;
+            };
+            *retained_unstopped_refs = retained_unstopped_refs.saturating_add(1);
+            self.ranges[index] = Some(range);
+        }
+    }
+
+    /// Releases `RangeKind::Channel` range references retained by failed channel registrations
+    /// on `gpu` when detaching its old GPU VA space, without calling `unmap_channel_resource`.
+    fn release_retained_unstopped_channel_ranges(&mut self, gpu: u8) {
+        let mut idx = self.range_count;
+        while idx > 0 {
+            idx -= 1;
+            let Some(mut range) = self.ranges[idx] else {
+                continue;
+            };
+            let RangeKind::Channel {
+                gpu: owner,
+                ref_count,
+                retained_unstopped_refs,
+                ..
+            } = &mut range.kind
+            else {
+                continue;
+            };
+            if *owner != gpu || *retained_unstopped_refs == 0 {
+                continue;
+            }
+            *ref_count = ref_count.saturating_sub(*retained_unstopped_refs);
+            *retained_unstopped_refs = 0;
+            if *ref_count == 0 {
+                self.remove_range(idx);
+            } else {
+                self.ranges[idx] = Some(range);
+            }
+        }
     }
 
     /// `destroy_va_ranges` of `uvm_user_channel_detach`.

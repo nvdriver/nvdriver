@@ -14,23 +14,31 @@ use nv_rs_core::uvm::va_space::{
     map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
     GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::gpu::legacy_hal::mmu_v1;
+use nv_rs_core::uvm::{mmu_v1 as uvm_mmu_v1, mmu_v2, mmu_v3};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
-    fn nv_rs_uvm_alloc_pt_page_for_dev(
+    fn nv_rs_uvm_alloc_pt_bytes_for_dev(
         dev_ptr: *mut c_void,
+        bytes: usize,
         dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
     ) -> i32;
-    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
+    fn nv_rs_uvm_free_pt_bytes_for_dev(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        bytes: usize,
+    );
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
+    fn nv_rs_uvm_write64_in(cpu_ptr: *mut c_void, limit: usize, offset: u32, val: u64);
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -69,6 +77,7 @@ const EOPNOTSUPP: i32 = -95;
 struct PtPage {
     phys: u64,
     cpu: *mut c_void,
+    bytes: usize,
     /// For a directory (levels 0-3): the index in `pages` of the table under each of its
     /// [`SysmemPageTree::child_slots`] slots, 0 for none (index 0 is the root, never a child).
     /// Stock's `uvm_page_directory_t::entries[]` (580.178.04 uvm_mmu.h:166-169), allocated
@@ -85,12 +94,19 @@ fn free_children(children: *mut u32) {
     }
 }
 
-/// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
-/// version 3 (`v3`) a PDE4 page is the root.
+/// Dynamically scaled GPU sysmem page-table tree:
+/// - Maxwell MMU v1 (`v1_big_shift` = 16 or 17): 2-level PDE -> 4K Small PT (40-bit VA).
+/// - Pascal/Volta MMU v2 (`v1_big_shift == 0 && !v3`): 5-level PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE.
+/// - Blackwell MMU v3 (`v3`): PDE4 root -> PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE.
 struct SysmemPageTree {
     active: bool,
     v3: bool,
+    /// Maxwell MMU v1 big-page shift (`16` = 64 KiB, `17` = 128 KiB), or `0` for MMU v2/v3.
+    v1_big_shift: u8,
     globals_mapped: bool,
+    /// `true` when a channel bound to this VA space failed TLB flush AND could not be
+    /// confirmed stopped/evicted in RM, so channel resource PTEs must stay mapped until teardown.
+    keep_channel_mappings: bool,
     /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
     /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
     /// loses no file-wide mapping (`TreeHold`).
@@ -110,7 +126,9 @@ impl SysmemPageTree {
         Self {
             active: false,
             v3: false,
+            v1_big_shift: 0,
             globals_mapped: false,
+            keep_channel_mappings: false,
             hold: TreeHold::Normal,
             token: 0,
             owner: 0,
@@ -118,6 +136,19 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+        }
+    }
+
+    fn table_bytes(&self, level: u8) -> usize {
+        if self.v1_big_shift != 0 {
+            let pde_shift = usize::from(self.v1_big_shift) + 10;
+            if level == 0 {
+                (1usize << (40 - pde_shift)) * 8
+            } else {
+                (1usize << (pde_shift - 12)) * 8
+            }
+        } else {
+            PAGE_4K as usize
         }
     }
 
@@ -129,6 +160,7 @@ impl SysmemPageTree {
             return None;
         }
         let slots = self.child_slots(level);
+        let bytes = self.table_bytes(level);
         let children = if slots == 0 {
             ptr::null_mut()
         } else {
@@ -141,17 +173,18 @@ impl SysmemPageTree {
         };
         let mut phys = 0u64;
         let mut cpu: *mut c_void = ptr::null_mut();
-        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+        if unsafe { nv_rs_uvm_alloc_pt_bytes_for_dev(self.dev, bytes, &mut phys, &mut cpu) } != 0 {
             free_children(children);
             return None;
         }
         let Some(idx) = self.pages.push(PtPage {
             phys,
             cpu,
+            bytes,
             children,
             level,
         }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+            unsafe { nv_rs_uvm_free_pt_bytes_for_dev(self.dev, cpu, phys, bytes) };
             free_children(children);
             return None;
         };
@@ -162,8 +195,13 @@ impl SysmemPageTree {
         if self.active && self.token == token {
             return true;
         }
+        let Ok(v1_shift) = v1_big_page_shift(gpu_id) else {
+            // Maxwell GPU without an active live engine: refuse to commit a non-v1 root.
+            return false;
+        };
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
+        self.v1_big_shift = v1_shift;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
@@ -176,6 +214,7 @@ impl SysmemPageTree {
                 unsafe { nv_rs_uvm_dev_put(self.dev) };
                 self.dev = ptr::null_mut();
             }
+            self.v1_big_shift = 0;
             false
         }
     }
@@ -198,9 +237,16 @@ impl SysmemPageTree {
         }
     }
 
-    /// [`mmu_v2::dir_child_slots`], with the 512 entries a version 3 PDE3 has. The PDE4 root is made as level 0 too.
+    /// [`mmu_v2::dir_child_slots`], with the 512 entries a version 3 PDE3 has, or the
+    /// 40-bit root PDE slot count for Maxwell MMU v1.
     fn child_slots(&self, level: u8) -> usize {
-        if self.v3 && level == 0 {
+        if self.v1_big_shift != 0 {
+            if level == 0 {
+                1usize << (40 - (usize::from(self.v1_big_shift) + 10))
+            } else {
+                0
+            }
+        } else if self.v3 && level == 0 {
             512
         } else {
             mmu_v2::dir_child_slots(level)
@@ -225,7 +271,7 @@ impl SysmemPageTree {
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
+                unsafe { nv_rs_uvm_free_pt_bytes_for_dev(dev, page.cpu, page.phys, page.bytes) };
             }
             free_children(page.children);
         }
@@ -237,8 +283,10 @@ impl SysmemPageTree {
         self.token = 0;
         self.gpu_id = 0;
         self.root_phys = 0;
+        self.v1_big_shift = 0;
         self.active = false;
         self.globals_mapped = false;
+        self.keep_channel_mappings = false;
         self.hold = TreeHold::Normal;
     }
 
@@ -315,6 +363,10 @@ impl SysmemPageTree {
         if !self.active {
             return HugeMapResult::NoMemory;
         }
+        if self.v1_big_shift != 0 {
+            // Maxwell MMU v1 has no 2 MiB huge pages; fall back to 4 KiB small-PT entries.
+            return HugeMapResult::HasSubtable;
+        }
         let (i3, i2, i1, i0, _) = self.indices(va);
         let Some(p3) = self.pde3_or_alloc(va) else {
             return HugeMapResult::NoMemory;
@@ -369,6 +421,49 @@ impl SysmemPageTree {
         true
     }
 
+    fn find_or_alloc_v1_small_pt(&mut self, pde_idx: u16) -> Option<usize> {
+        if let Some(i) = self.find_child(0, pde_idx) {
+            return Some(i);
+        }
+        if usize::from(pde_idx) >= self.children(0).len() {
+            return None;
+        }
+        let child = self.alloc_page(4)?;
+        if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, child) {
+            return None;
+        }
+        let slice = self.pages.as_slice();
+        let child_phys = slice[child].phys;
+        let root_cpu = slice[0].cpu;
+        let root_bytes = slice[0].bytes;
+        let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+            aperture_big: mmu_v1::PdeAperture::Invalid,
+            size: mmu_v1::PdeSize::Full,
+            addr_big: 0,
+            vol_big: false,
+            aperture_small: mmu_v1::PdeAperture::SysMemCoh,
+            vol_small: true,
+            addr_small: child_phys,
+        });
+        unsafe { nv_rs_uvm_write64_in(root_cpu, root_bytes, u32::from(pde_idx) * 8, pde) };
+        Some(child)
+    }
+
+    fn write_pte_4k_v1(&mut self, va: u64, pte: u64) -> bool {
+        if !self.active || self.v1_big_shift == 0 {
+            return false;
+        }
+        let Ok(walk) = mmu_v1::walk_va(va, self.v1_big_shift) else {
+            return false;
+        };
+        let Some(pt) = self.find_or_alloc_v1_small_pt(walk.pde_index as u16) else {
+            return false;
+        };
+        let page = &self.pages.as_slice()[pt];
+        unsafe { nv_rs_uvm_write64_in(page.cpu, page.bytes, walk.small_pte_index * 8, pte) };
+        true
+    }
+
     fn map_page_4k_kind(
         &mut self,
         va: u64,
@@ -378,6 +473,28 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        if self.v1_big_shift != 0 {
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: prot == Protection::ReadOnly,
+                encrypted: false,
+                phys_addr: phys,
+                peer_id: 0,
+                volatile: !cached,
+                aperture: if is_video {
+                    mmu_v1::PteAperture::VideoMemory
+                } else {
+                    mmu_v1::PteAperture::SysMemCoh
+                },
+                lock: false,
+                kind: kind as u8,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: prot == Protection::ReadOnly,
+            });
+            return self.write_pte_4k_v1(va, pte);
+        }
         self.write_pte_4k(
             va,
             mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind),
@@ -396,11 +513,25 @@ impl SysmemPageTree {
     }
 
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
+        if self.v1_big_shift != 0 {
+            return self.write_pte_4k_v1(va, uvm_mmu_v1::make_sked_reflected_pte());
+        }
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
     fn unmap_page_4k(&self, va: u64) {
         if !self.active {
+            return;
+        }
+        if self.v1_big_shift != 0 {
+            if let Ok(walk) = mmu_v1::walk_va(va, self.v1_big_shift) {
+                if let Some(pt) = self.find_child(0, walk.pde_index as u16) {
+                    let page = &self.pages.as_slice()[pt];
+                    unsafe {
+                        nv_rs_uvm_write64_in(page.cpu, page.bytes, walk.small_pte_index * 8, 0)
+                    };
+                }
+            }
             return;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -418,6 +549,14 @@ impl SysmemPageTree {
 
     fn unmap_range(&self, base: u64, length: u64) {
         if !self.active {
+            return;
+        }
+        if self.v1_big_shift != 0 {
+            let mut cur = 0u64;
+            while cur < length {
+                self.unmap_page_4k(base + cur);
+                cur += PAGE_4K;
+            }
             return;
         }
         let slice = self.pages.as_slice();
@@ -461,6 +600,15 @@ fn v3_tables(gpu_id: u32) -> bool {
 #[cfg(nv_rs_edu_guest)]
 fn v3_tables(_gpu_id: u32) -> bool {
     false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn v1_big_page_shift(gpu_id: u32) -> Result<u8, ()> {
+    rmapi_node::maxwell_mmu_v1_layout(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn v1_big_page_shift(_gpu_id: u32) -> Result<u8, ()> {
+    Ok(0)
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
@@ -522,7 +670,7 @@ fn map_peer_bar1(
     bus: u64,
     length: u64,
     attributes: &MappingAttributes,
-) -> NvStatus {
+) -> (NvStatus, bool) {
     let (p, _) =
         mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
     let p = if matches!(p, Protection::ReadWriteAtomic) {
@@ -550,28 +698,60 @@ fn map_peer_bar1(
                     continue;
                 }
                 HugeMapResult::NoMemory => {
-                    if cur > 0 {
+                    let rollback_ok = if cur > 0 {
                         tree.unmap_range(base, cur);
-                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                    }
-                    return status::NO_MEMORY;
+                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+                    } else {
+                        true
+                    };
+                    return (status::NO_MEMORY, rollback_ok);
                 }
                 HugeMapResult::HasSubtable => {}
             }
         }
-        let pte =
-            mmu_v2::make_pte_sys_non_coherent_4k_kind(bus + cur, p, false, mmu_v2::PTE_KIND_PITCH);
-        if !tree.write_pte_4k(base + cur, pte) {
-            if cur > 0 {
+        let mapped = if tree.v1_big_shift != 0 {
+            let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: p == Protection::ReadOnly,
+                encrypted: false,
+                phys_addr: bus + cur,
+                peer_id: 0,
+                volatile: true,
+                aperture: mmu_v1::PteAperture::SysMemNcoh,
+                lock: false,
+                kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: p == Protection::ReadOnly,
+            });
+            tree.write_pte_4k_v1(base + cur, pte)
+        } else {
+            let pte = mmu_v2::make_pte_sys_non_coherent_4k_kind(
+                bus + cur,
+                p,
+                false,
+                mmu_v2::PTE_KIND_PITCH,
+            );
+            tree.write_pte_4k(base + cur, pte)
+        };
+        if !mapped {
+            let rollback_ok = if cur > 0 {
                 tree.unmap_range(base, cur);
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            }
-            return status::NO_MEMORY;
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+            } else {
+                true
+            };
+            return (status::NO_MEMORY, rollback_ok);
         }
         cur += PAGE_4K;
     }
-    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-    status::OK
+    if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+        tree.unmap_range(base, length);
+        let rollback_ok = unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        return (NvStatus(0x65), rollback_ok);
+    }
+    (status::OK, true)
 }
 
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
@@ -608,21 +788,30 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
     true
 }
 
-fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
+fn alloc_tree(token: u64, gpu_id: u32) -> Result<&'static mut SysmemPageTree, NvStatus> {
+    let req_v1_shift = v1_big_page_shift(gpu_id).map_err(|()| status::INVALID_STATE)?;
+    let current_owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
-        return Some(&mut trees.as_mut_slice()[pos]);
+        let existing = &mut trees.as_mut_slice()[pos];
+        if existing.gpu_id != gpu_id
+            || existing.v1_big_shift != req_v1_shift
+            || (existing.owner != 0 && current_owner != 0 && existing.owner != current_owner)
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        return Ok(existing);
     }
     let pos = if let Some(pos) = trees.iter().position(|t| !t.active) {
         pos
     } else {
-        trees.push(SysmemPageTree::new())?
+        trees.push(SysmemPageTree::new()).ok_or(status::NO_MEMORY)?
     };
     let slice = trees.as_mut_slice();
     if slice[pos].init(token, gpu_id) {
-        Some(&mut slice[pos])
+        Ok(&mut slice[pos])
     } else {
-        None
+        Err(status::NO_MEMORY)
     }
 }
 
@@ -817,6 +1006,7 @@ pub struct ExternalMapDiagnostic {
 #[derive(Default)]
 struct KernelUvmBackend {
     diagnostic: ExternalMapDiagnostic,
+    tlb_invalidate_failed: bool,
 }
 
 impl Backend for KernelUvmBackend {
@@ -854,8 +1044,8 @@ impl Backend for KernelUvmBackend {
         }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
-        if alloc_tree(token, gpu_id).is_none() {
-            return Ok(Err(status::NO_MEMORY));
+        if let Err(st) = alloc_tree(token, gpu_id) {
+            return Ok(Err(st));
         }
         Ok(Ok(token))
     }
@@ -869,7 +1059,22 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
+        let entries = if tree.v1_big_shift == 16 {
+            16_384
+        } else if tree.v1_big_shift == 17 {
+            8_192
+        } else {
+            512
+        };
+        Ok(unsafe {
+            rmapi_node::set_vaspace_page_directory_full(
+                client,
+                handle,
+                Some(tree.root_phys),
+                entries,
+                true,
+            )
+        })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -883,7 +1088,11 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                return Ok(());
+            }
             tree.destroy();
         }
         Ok(())
@@ -1023,8 +1232,12 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = preflight {
                 return Ok(st);
             }
+            let Some(pin_res) = (unsafe { rmapi_node::reserve_uvm_quarantine_pin() }) else {
+                return Ok(status::NO_MEMORY);
+            };
             let mut wrote_non_bar1 = false;
             let mut mapped_bytes = 0u64;
+            let mut peer_bar1_rollback_unconfirmed = false;
             let map_res = unsafe {
                 rmapi_node::visit_video_range(
                     memory.client,
@@ -1042,11 +1255,15 @@ impl Backend for KernelUvmBackend {
                                 seg_phys,
                                 seg_len,
                             ) {
-                                let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
+                                let (st, rollback_ok) =
+                                    map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
                                 return if st == status::OK {
                                     mapped_bytes = mapped_bytes.saturating_add(seg_len);
                                     Ok(())
                                 } else {
+                                    if !rollback_ok {
+                                        peer_bar1_rollback_unconfirmed = true;
+                                    }
                                     Err(st)
                                 };
                             }
@@ -1081,9 +1298,28 @@ impl Backend for KernelUvmBackend {
                                 }
                             }
                             let mapped = if is_peer_vram {
-                                let pte =
-                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind);
-                                tree.write_pte_4k(va, pte)
+                                if tree.v1_big_shift != 0 {
+                                    let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                                        valid: true,
+                                        privilege: false,
+                                        read_only: prot == Protection::ReadOnly,
+                                        encrypted: false,
+                                        phys_addr: phys,
+                                        peer_id: pid,
+                                        volatile: !cached,
+                                        aperture: mmu_v1::PteAperture::Peer,
+                                        lock: false,
+                                        kind: kind as u8,
+                                        comptagline: 0,
+                                        read_disable: false,
+                                        write_disable: prot == Protection::ReadOnly,
+                                    });
+                                    tree.write_pte_4k_v1(va, pte)
+                                } else {
+                                    let pte =
+                                        mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind);
+                                    tree.write_pte_4k(va, pte)
+                                }
                             } else {
                                 tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
                             };
@@ -1098,15 +1334,52 @@ impl Backend for KernelUvmBackend {
                 )
             };
             if let Err(st) = map_res {
-                if mapped_bytes > 0 {
+                let rollback_ok = if mapped_bytes > 0 {
                     tree.unmap_range(base, mapped_bytes);
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    let flushed = unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    flushed && !peer_bar1_rollback_unconfirmed
+                } else {
+                    !peer_bar1_rollback_unconfirmed
+                };
+                if rollback_ok {
+                    unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
+                    return Ok(st);
                 }
-                return Ok(st);
+                unsafe {
+                    rmapi_node::commit_uvm_quarantine_pin(
+                        pin_res,
+                        tree.gpu_id,
+                        memory.client,
+                        memory.object,
+                    );
+                }
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                return Ok(NvStatus(0x65));
             }
-            if wrote_non_bar1 {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if wrote_non_bar1
+                && !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+            {
+                tree.unmap_range(base, length);
+                if unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                    unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
+                } else {
+                    unsafe {
+                        rmapi_node::commit_uvm_quarantine_pin(
+                            pin_res,
+                            tree.gpu_id,
+                            memory.client,
+                            memory.object,
+                        );
+                    }
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                }
+                return Ok(NvStatus(0x65));
             }
+            unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
             return Ok(status::OK);
         }
         if (base & (PAGE_4K - 1)) != 0
@@ -1115,6 +1388,9 @@ impl Backend for KernelUvmBackend {
         {
             return Ok(status::INVALID_ARGUMENT);
         }
+        let Some(pin_res) = (unsafe { rmapi_node::reserve_uvm_quarantine_pin() }) else {
+            return Ok(status::NO_MEMORY);
+        };
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
         let result = map_external_host_pages(
@@ -1131,19 +1407,52 @@ impl Backend for KernelUvmBackend {
             |bytes, dma| tree.map_page_4k_kind(base + bytes, dma, false, prot, cached, kind),
         );
         if let Err(failure) = result {
-            if failure.mapped_bytes > 0 {
-                tree.unmap_range(base, failure.mapped_bytes);
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            }
             self.diagnostic = ExternalMapDiagnostic {
                 stage: failure.stage.as_ptr(),
                 gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
                     .map_or(-1, |(minor, _)| i32::from(minor)),
                 mapped_bytes: failure.mapped_bytes,
             };
+            if failure.mapped_bytes > 0 {
+                tree.unmap_range(base, failure.mapped_bytes);
+                if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                    unsafe {
+                        rmapi_node::commit_uvm_quarantine_pin(
+                            pin_res,
+                            tree.gpu_id,
+                            memory.client,
+                            memory.object,
+                        );
+                    }
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                    return Ok(NvStatus(0x65));
+                }
+            }
+            unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
             return Ok(failure.status);
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+            tree.unmap_range(base, length);
+            if unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
+            } else {
+                unsafe {
+                    rmapi_node::commit_uvm_quarantine_pin(
+                        pin_res,
+                        tree.gpu_id,
+                        memory.client,
+                        memory.object,
+                    );
+                }
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+            }
+            return Ok(NvStatus(0x65));
+        }
+        unsafe { rmapi_node::release_uvm_quarantine_pin(pin_res) };
         Ok(status::OK)
     }
 
@@ -1153,9 +1462,15 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                self.tlb_invalidate_failed = true;
+                return Err(Unavailable("tlb-invalidate-failed"));
+            }
         }
         Ok(())
     }
@@ -1228,7 +1543,7 @@ impl Backend for KernelUvmBackend {
             resource.descriptor & !(1u64 << 63),
             resource.descriptor >> 63 == 0,
         );
-        let pages = resource.size / PAGE_4K;
+        let pages = resource.size.div_ceil(PAGE_4K);
         for i in 0..pages {
             if !tree.map_page_4k(
                 va + i * PAGE_4K,
@@ -1241,12 +1556,27 @@ impl Backend for KernelUvmBackend {
                     for j in 0..i {
                         tree.unmap_page_4k(va + j * PAGE_4K);
                     }
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        return Ok(NvStatus(0x65));
+                    }
                 }
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+            for j in 0..pages {
+                tree.unmap_page_4k(va + j * PAGE_4K);
+            }
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+                && tree.hold == TreeHold::Normal
+            {
+                tree.hold = TreeHold::Unstopped;
+            }
+            return Ok(NvStatus(0x65));
+        }
         Ok(status::OK)
     }
 
@@ -1257,11 +1587,18 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree(gpu_va_space) {
-            for i in 0..(size / PAGE_4K) {
+            if !tree.hold.takes_new_mappings() || tree.keep_channel_mappings {
+                return Ok(());
+            }
+            for i in 0..size.div_ceil(PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
         }
         Ok(())
+    }
+
+    fn gpu_va_space_keeps_channel_mappings(&self, gpu_va_space: u64) -> bool {
+        find_tree(gpu_va_space).is_some_and(|tree| tree.keep_channel_mappings)
     }
 
     fn bind_channel(
@@ -1288,7 +1625,12 @@ impl Backend for KernelUvmBackend {
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        return Ok(NvStatus(0x65));
+                    }
                     return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
@@ -1296,7 +1638,39 @@ impl Backend for KernelUvmBackend {
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            let flushed = unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if st == status::OK && !flushed {
+                // Stop and evict the newly bound RM channel context BEFORE returning `0x65`
+                // so `register_channel` rollback never unmaps resources still referenced by
+                // a live channel. If stopping cannot be confirmed, keep the resource mappings
+                // intact until GPU VA space teardown.
+                let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
+                if stop == ChannelStop::Unconfirmed {
+                    tree.keep_channel_mappings = true;
+                }
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                return Ok(NvStatus(0x65));
+            }
+        }
+        if st == status::OK {
+            // If an already-scheduled native channel was previously disabled by
+            // `stop_channel_context` during a failed flush rollback, re-enable it now
+            // that bind and TLB invalidation have succeeded.
+            let reenable_st = unsafe { rmapi_node::reenable_channel_if_needed(client, handle) };
+            if reenable_st != status::OK {
+                let stop = unsafe { rmapi_node::stop_channel_context(client, handle, true) };
+                if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+                    if stop == ChannelStop::Unconfirmed {
+                        tree.keep_channel_mappings = true;
+                    }
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                }
+                return Ok(reenable_st);
+            }
         }
         Ok(st)
     }
@@ -1338,16 +1712,36 @@ impl Backend for KernelUvmBackend {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
+        let pool_len = table.pools.as_slice()[pool_idx].length;
+        let mut mapped_any = false;
         for slot in table.pages.iter() {
             if slot.pool == pool_idx as u32 {
                 let va = base + u64::from(slot.index) * PAGE_4K;
                 let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, slot.cpu) };
                 if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
+                    if mapped_any {
+                        tree.unmap_range(base, pool_len);
+                        if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                            if tree.hold == TreeHold::Normal {
+                                tree.hold = TreeHold::Unstopped;
+                            }
+                            return Ok(NvStatus(0x65));
+                        }
+                    }
                     return Ok(status::NO_MEMORY);
                 }
+                mapped_any = true;
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+            tree.unmap_range(base, pool_len);
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+                && tree.hold == TreeHold::Normal
+            {
+                tree.hold = TreeHold::Unstopped;
+            }
+            return Ok(NvStatus(0x65));
+        }
         Ok(status::OK)
     }
 
@@ -1360,11 +1754,17 @@ impl Backend for KernelUvmBackend {
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let length = table.pools.as_slice()[pool_idx].length;
-            if let Some(tree) = find_tree(gpu_va_space) {
+            if let Some(tree) = find_tree_mut(gpu_va_space) {
                 for i in 0..(length / PAGE_4K) {
                     tree.unmap_page_4k(base + i * PAGE_4K);
                 }
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                    self.tlb_invalidate_failed = true;
+                    return Err(Unavailable("tlb-invalidate-failed"));
+                }
             }
         }
         Ok(())
@@ -1416,10 +1816,31 @@ impl Backend for KernelUvmBackend {
         let pages = length / PAGE_4K;
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
+                if i > 0 {
+                    for j in 0..i {
+                        tree.unmap_page_4k(base + j * PAGE_4K);
+                    }
+                    if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        return Ok(NvStatus(0x65));
+                    }
+                }
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+            for j in 0..pages {
+                tree.unmap_page_4k(base + j * PAGE_4K);
+            }
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+                && tree.hold == TreeHold::Normal
+            {
+                tree.hold = TreeHold::Unstopped;
+            }
+            return Ok(NvStatus(0x65));
+        }
         Ok(status::OK)
     }
 
@@ -1429,11 +1850,17 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                self.tlb_invalidate_failed = true;
+                return Err(Unavailable("tlb-invalidate-failed"));
+            }
         }
         Ok(())
     }
@@ -1443,11 +1870,27 @@ impl Backend for KernelUvmBackend {
         if length == 0 || !length.is_multiple_of(PAGE_4K) || length > MAX_MANAGED_BYTES {
             return Ok(status::NO_MEMORY);
         }
+        let Some(last_va) = base.checked_add(length - PAGE_4K) else {
+            return Ok(status::INVALID_ADDRESS);
+        };
         let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        // Decide GPU VA representability BEFORE allocating or inserting any CPU pages:
+        // managed ranges use a 1:1 CPU/GPU VA, so reject any span above Maxwell MMU v1's
+        // 40-bit VA limit with `INVALID_ADDRESS` while the VMA is still completely untouched.
+        for tree in trees.iter() {
+            if takes_owner_mappings(tree, owner)
+                && tree.v1_big_shift != 0
+                && (mmu_v1::walk_va(base, tree.v1_big_shift).is_err()
+                    || mmu_v1::walk_va(last_va, tree.v1_big_shift).is_err())
+            {
+                return Ok(status::INVALID_ADDRESS);
+            }
+        }
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.pending_free) {
             idx
@@ -1466,9 +1909,11 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         }
         let on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let mut allocated = 0usize;
         let mut failed = false;
+        // Phase 1: allocate all backing host pages and program GPU PTEs BEFORE inserting
+        // any page into the CPU VMA so any allocation or GPU-mapping failure leaves zero
+        // CPU PTEs in the VMA.
         for i in 0..pages {
             let mut phys = 0u64;
             let mut cpu: *mut c_void = ptr::null_mut();
@@ -1479,10 +1924,6 @@ impl Backend for KernelUvmBackend {
             unsafe { ptr::write(ptr_array.add(i), cpu) };
             allocated = i + 1;
             let va = base + (i as u64) * PAGE_4K;
-            if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
-                failed = true;
-                break;
-            }
             if !on_demand {
                 for tree in trees.iter_mut() {
                     if takes_owner_mappings(tree, owner) {
@@ -1500,41 +1941,69 @@ impl Backend for KernelUvmBackend {
                 break;
             }
         }
+        // Phase 2: insert pages into the CPU VMA. Returning an error from `.mmap` causes
+        // Linux's `mmap_region` error path to unmap any partial `vm_insert_page` entries
+        // and drop the VMA's page references; we unmap GPU PTEs and defer host-page frees
+        // until GPU TLB invalidation confirms.
+        if !failed {
+            for i in 0..pages {
+                let va = base + (i as u64) * PAGE_4K;
+                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+                if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
+                    failed = true;
+                    break;
+                }
+            }
+        }
         if failed {
-            for i in 0..allocated {
-                if !on_demand {
+            let mut all_flushed = true;
+            if !on_demand && allocated > 0 {
+                for i in 0..allocated {
                     for tree in trees.iter() {
                         if takes_owner_mappings(tree, owner) {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
                     }
                 }
-                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                if !cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                }
-            }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            if !on_demand {
                 for tree in trees.iter() {
-                    if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
-                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                        }
+                    if takes_owner_mappings(tree, owner)
+                        && !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+                    {
+                        all_flushed = false;
                     }
                 }
+            }
+            if all_flushed {
+                free_managed_backing_pages(allocated, ptr_array);
+            } else {
+                // Keep allocated pages alive in `table[slot_idx]` until GPU TLB invalidation
+                // confirms on the deferred drain worker (never free pages while GPU TLB may
+                // still cache translations to them).
+                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                table.as_mut_slice()[slot_idx] = ManagedRange {
+                    active: false,
+                    pending_free: true,
+                    owner: 0,
+                    base: 0,
+                    pages: allocated as u32,
+                    cpu_pages: ptr_array,
+                };
+                unsafe { nv_rs_uvm_schedule_deferred_drain() };
             }
             return Ok(status::NO_MEMORY);
         }
         if !on_demand {
+            let mut need_deferred = false;
             for tree in trees.iter() {
-                if takes_owner_mappings(tree, owner) {
-                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                    }
+                if takes_owner_mappings(tree, owner)
+                    && !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+                {
+                    need_deferred = true;
                 }
+            }
+            if need_deferred {
+                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                unsafe { nv_rs_uvm_schedule_deferred_drain() };
             }
         }
         table.as_mut_slice()[slot_idx] = ManagedRange {
@@ -1602,12 +2071,15 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ADDRESS);
         }
         let pages = length / PAGE_4K;
-        // Preflight range lookup and DMA translation before writing any PTE so
-        // an invalid tail page never leaves a partial prefix mapped.
+        // Preflight range lookup, MMU v1 VA bounds, and DMA translation before writing any PTE
+        // so an invalid tail page never leaves a partial prefix mapped.
         for i in 0..pages {
             let Some(va) = i.checked_mul(PAGE_4K).and_then(|d| base.checked_add(d)) else {
                 return Ok(status::INVALID_ADDRESS);
             };
+            if tree.v1_big_shift != 0 && mmu_v1::walk_va(va, tree.v1_big_shift).is_err() {
+                return Ok(status::INVALID_ADDRESS);
+            }
             let Some(range) = table.iter().find(|r| {
                 r.active
                     && (tree_owner == 0 || r.owner == tree_owner)
@@ -1644,12 +2116,26 @@ impl Backend for KernelUvmBackend {
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    tree.unmap_range(base, i * PAGE_4K);
+                    if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                        if tree.hold == TreeHold::Normal {
+                            tree.hold = TreeHold::Unstopped;
+                        }
+                        return Ok(NvStatus(0x65));
+                    }
                 }
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+            tree.unmap_range(base, length);
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+                && tree.hold == TreeHold::Normal
+            {
+                tree.hold = TreeHold::Unstopped;
+            }
+            return Ok(NvStatus(0x65));
+        }
         Ok(status::OK)
     }
 
@@ -1663,9 +2149,15 @@ impl Backend for KernelUvmBackend {
         if length == 0 {
             return Ok(());
         }
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                if tree.hold == TreeHold::Normal {
+                    tree.hold = TreeHold::Unstopped;
+                }
+                self.tlb_invalidate_failed = true;
+                return Err(Unavailable("tlb-invalidate-failed"));
+            }
         }
         Ok(())
     }
@@ -1710,20 +2202,22 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
-fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
+fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) -> bool {
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     let has_pending_free = ranges.iter().any(|s| s.pending_free);
     let need_flush =
         TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) || has_pending_free;
     if !need_flush {
-        return;
+        return false;
     }
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let mut all_flushed = true;
     for tree in trees.iter() {
         if tree.active {
             if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                    all_flushed = false;
+                }
             } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
                 all_flushed = false;
             }
@@ -1731,7 +2225,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     }
     if !all_flushed {
         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-        return;
+        return true;
     }
     TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
     for slot in ranges.iter_mut() {
@@ -1740,6 +2234,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             *slot = ManagedRange::empty();
         }
     }
+    false
 }
 
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
@@ -1763,7 +2258,9 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     for tree in trees.iter() {
         if tree.active && tree.owner == owner {
             if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                    all_flushed = false;
+                }
             } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
                 all_flushed = false;
             }
@@ -2063,6 +2560,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             other,
         ) {
             Ok(rc) => rc,
+            Err(_) if backend.tlb_invalidate_failed => -110, // ETIMEDOUT
             Err(_) => EOPNOTSUPP,
         };
         ptr::write(diagnostic, backend.diagnostic);
@@ -2192,10 +2690,25 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         }
         // managed pages go only once unmapped from every tree of the file, a kept one included
         free_managed_ranges_for_owner(owner, true);
-        if kept {
-            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-            for tree in trees.iter_mut() {
-                if tree.active && tree.hold == TreeHold::Kept && tree.owner == owner {
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        for tree in trees.iter_mut() {
+            if !tree.active || tree.owner != owner {
+                continue;
+            }
+            if tree.hold.keeps_memory() {
+                tree.token = 0;
+                tree.hold = TreeHold::Kept;
+                tree.owner = KEPT_OWNER;
+            } else {
+                let client = (tree.token >> 32) as u32;
+                let handle = tree.token as u32;
+                let unset_ok =
+                    rmapi_node::set_vaspace_page_directory(client, handle, None) == status::OK;
+                if unset_ok && rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) {
+                    tree.destroy();
+                } else {
+                    tree.token = 0;
+                    tree.hold = TreeHold::Kept;
                     tree.owner = KEPT_OWNER;
                 }
             }
@@ -2207,12 +2720,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
 
 /// Drains any pending GPU TLB flushes and deferred managed-range page frees
 /// scheduled when `vma_closed` contended on `nv_rs_rmapi_lock`.
+/// Returns `true` if `TLB_FLUSH_PENDING` remains set after a failed flush so
+/// the C worker can schedule a bounded delayed retry.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
-    drain_deferred_tlb_and_frees(true);
+pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
+    drain_deferred_tlb_and_frees(true)
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.

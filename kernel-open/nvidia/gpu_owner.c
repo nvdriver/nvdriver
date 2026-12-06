@@ -1242,10 +1242,12 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     return error;
 }
 
-void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma)
 {
+    int pci_quiesce = 0;
+
     if (!owner)
-        return;
+        return 0;
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
@@ -1257,7 +1259,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             /* A live slot may still reference this storage. Preserve its
              * driver base rather than releasing an inconsistent registration. */
             pr_err("nvidia_rs: retaining GPU after registry retirement error %d\n",error);
-            return;
+            return 0;
         }
         owner->registered=false;
     }
@@ -1272,7 +1274,19 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
     }
+    if (check_pci_dma && owner->pci) {
+        if (nv_rs_pci_is_disconnected(owner->pci))
+            pci_quiesce = 2;
+        else if (nv_rs_pci_quiesce_dma(owner->pci) == 0)
+            pci_quiesce = 1;
+    }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);
+    return pci_quiesce;
+}
+
+void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
+{
+    (void)nv_rs_gpu_owner_remove_quiesce(owner, false);
 }

@@ -6,17 +6,31 @@
  * standalone nvidia_rs_uvm_bridge.ko module to expose all 76 nvUvmInterface*
  * symbols with exact 580.178.04 C prototypes and modversions CRCs to stock
  * nvidia-uvm.ko. */
+#include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/types.h>
+#include <linux/vmalloc.h>
 
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
 extern void nv_rs_uvm_iface_unregister_gpu(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_gpu_is_quiesced(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_purge_quiesced_channels(const u8 *uuid);
+extern bool nv_rs_uvm_bridge_channel_is_retained(u64 channel);
+extern bool nv_rs_uvm_bridge_channel_is_live(u64 channel, u64 tsg);
+extern u64 nv_rs_uvm_bridge_pop_reclaimed_vas(void);
+extern u64 nv_rs_uvm_bridge_pop_unconfirmed_vas(void);
+extern bool nv_rs_uvm_bridge_vas_gpu_uuid(u64 va_space, u8 *uuid_out);
+extern bool nv_rs_uvm_bridge_tsg_gpu_uuid(u64 tsg, u8 *uuid_out);
 extern u32 nv_rs_uvm_iface_session_create(u64 *session_out, void *platform_out);
 extern u32 nv_rs_uvm_iface_session_destroy(u64 session);
 extern u32 nv_rs_uvm_iface_device_create(u64 session, const u8 *uuid, u64 *device_out);
-extern void nv_rs_uvm_iface_device_destroy(u64 device);
+extern u32 nv_rs_uvm_iface_device_destroy(u64 device);
 extern u32 nv_rs_uvm_iface_get_gpu_info(const u8 *uuid, const void *client_info, void *out_info);
 extern u32 nv_rs_uvm_iface_get_fb_info(u64 device, void *out_info);
 extern u32 nv_rs_uvm_iface_get_ecc_info(u64 device, void *out_info);
@@ -25,7 +39,7 @@ extern u32 nv_rs_uvm_iface_query_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_query_copy_engines_caps(u64 device, void *out_caps);
 extern u32 nv_rs_uvm_iface_memory_alloc_fb(u64 va_space, u64 length, u64 *gpu_va_out, void *alloc_info);
 extern u32 nv_rs_uvm_iface_memory_alloc_sys(u64 va_space, u64 length, const u64 *page_phys_list, u64 page_count, u64 *gpu_va_out, void *alloc_info);
-extern void nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
+extern u32 nv_rs_uvm_iface_memory_free(u64 va_space, u64 gpu_va);
 extern u32 nv_rs_uvm_iface_service_device_interrupts_rm(u64 device);
 extern u32 nv_rs_uvm_iface_own_page_fault_intr(u64 device, bool own);
 extern u32 nv_rs_uvm_iface_address_space_create(u64 device, u64 va_base, u64 va_size, bool enable_ats, u64 *va_space_out, void *info_out);
@@ -36,7 +50,7 @@ extern u32 nv_rs_uvm_iface_p2p_object_create(u64 dev1, u64 dev2, u32 *p2p_handle
 extern u32 nv_rs_uvm_iface_p2p_object_destroy(u64 session, u32 p2p_handle);
 extern u32 nv_rs_uvm_iface_tsg_allocate(u64 va_space, const void *params, u64 *tsg_out);
 extern u32 nv_rs_uvm_iface_tsg_destroy(u64 tsg);
-extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out);
+extern u32 nv_rs_uvm_iface_channel_allocate(u64 tsg, const void *params, u64 userd_phys, u64 gpfifo_phys, u64 gpfifo_bytes, u64 *channel_out, u32 *hw_runlist_out, u32 *hw_chid_out, u64 *bar0_vaddr_out, u32 *host_class_out);
 extern u32 nv_rs_uvm_iface_channel_destroy(u64 channel);
 extern u32 nv_rs_uvm_iface_paging_channel_allocate(u64 device, const void *params, u64 *channel_out);
 extern u32 nv_rs_uvm_iface_paging_channel_destroy(u64 channel);
@@ -100,6 +114,14 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_callbacks);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_ops);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);
 EXPORT_SYMBOL(nv_rs_uvm_iface_unregister_gpu);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_gpu_is_quiesced);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_purge_quiesced_channels);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_retained);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_channel_is_live);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_reclaimed_vas);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_pop_unconfirmed_vas);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_vas_gpu_uuid);
+EXPORT_SYMBOL(nv_rs_uvm_bridge_tsg_gpu_uuid);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_create);
 EXPORT_SYMBOL(nv_rs_uvm_iface_session_destroy);
 EXPORT_SYMBOL(nv_rs_uvm_iface_device_create);
@@ -178,3 +200,157 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);
+
+/* Quarantine handoff owner that survives nvidia_rs_uvm_bridge.ko unload: records are
+ * pre-allocated via nv_rs_uvm_retain_alloc() BEFORE host backing becomes GPU-visible,
+ * so nv_rs_uvm_retain_commit() performs zero allocation during unload and can never lose
+ * ownership under memory pressure. */
+struct nv_rs_retained_uvm_backing {
+	struct list_head node;
+	u8 uuid[16];
+	bool has_uuid;
+	void *cpu_ptr;
+	size_t alloc_size;
+	bool pages_exact;
+};
+
+typedef void (*nv_rs_uvm_quiesce_cb_t)(const u8 *uuid);
+
+static DEFINE_MUTEX(nv_rs_retained_uvm_lock);
+static LIST_HEAD(nv_rs_retained_uvm_list);
+static DEFINE_MUTEX(nv_rs_quiesce_cb_lock);
+static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_quiesce_cb;
+static nv_rs_uvm_quiesce_cb_t nv_rs_uvm_remove_cb;
+
+void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb);
+void nv_rs_uvm_bridge_register_quiesce_cb(nv_rs_uvm_quiesce_cb_t cb)
+{
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	nv_rs_uvm_quiesce_cb = cb;
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_bridge_register_quiesce_cb);
+
+void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb);
+void nv_rs_uvm_bridge_register_remove_cb(nv_rs_uvm_quiesce_cb_t cb)
+{
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	nv_rs_uvm_remove_cb = cb;
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
+EXPORT_SYMBOL(nv_rs_uvm_bridge_register_remove_cb);
+
+void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid)
+{
+	if (!uuid)
+		return;
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	if (nv_rs_uvm_remove_cb)
+		nv_rs_uvm_remove_cb(uuid);
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
+
+void *nv_rs_uvm_retain_alloc(void);
+void *nv_rs_uvm_retain_alloc(void)
+{
+	return kzalloc(sizeof(struct nv_rs_retained_uvm_backing), GFP_KERNEL);
+}
+EXPORT_SYMBOL(nv_rs_uvm_retain_alloc);
+
+void nv_rs_uvm_retain_free(void *handle);
+void nv_rs_uvm_retain_free(void *handle)
+{
+	kfree(handle);
+}
+EXPORT_SYMBOL(nv_rs_uvm_retain_free);
+
+static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
+{
+	LIST_HEAD(to_free);
+	struct nv_rs_retained_uvm_backing *entry, *tmp;
+
+	if (!uuid)
+		return;
+	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
+	 * stale teardown-failed channel purge, and list detach so no newly activated
+	 * runtime's record can be detached by an earlier quiescence notification. */
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
+		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+			if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
+				list_move_tail(&entry->node, &to_free);
+		}
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	list_for_each_entry_safe(entry, tmp, &to_free, node) {
+		void *ptr = entry->cpu_ptr;
+		size_t sz = entry->alloc_size;
+		bool exact = entry->pages_exact;
+
+		list_del(&entry->node);
+		kfree(entry);
+		if (ptr) {
+			if (exact)
+				free_pages_exact(ptr, sz);
+			else
+				kvfree(ptr);
+		}
+		module_put(THIS_MODULE);
+	}
+}
+
+void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid)
+{
+	if (!uuid)
+		return;
+	nv_rs_uvm_release_retained_list_uuid(uuid);
+	mutex_lock(&nv_rs_quiesce_cb_lock);
+	if (nv_rs_uvm_quiesce_cb)
+		nv_rs_uvm_quiesce_cb(uuid);
+	mutex_unlock(&nv_rs_quiesce_cb_lock);
+}
+
+void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
+			     bool pages_exact);
+void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t alloc_size,
+			     bool pages_exact)
+{
+	struct nv_rs_retained_uvm_backing *entry = handle;
+	bool quiesced = false;
+
+	if (!cpu_ptr) {
+		kfree(entry);
+		return;
+	}
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	if (uuid && nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
+		quiesced = true;
+	} else if (entry) {
+		if (uuid) {
+			memcpy(entry->uuid, uuid, sizeof(entry->uuid));
+			entry->has_uuid = true;
+		} else {
+			memset(entry->uuid, 0, sizeof(entry->uuid));
+			entry->has_uuid = false;
+		}
+		entry->cpu_ptr = cpu_ptr;
+		entry->alloc_size = alloc_size;
+		entry->pages_exact = pages_exact;
+		/* Pin nvidia_rs.ko while unconfirmed host DMA backing remains retained so
+		 * rmmod returns -EBUSY instead of unloading and leaking DMA-visible pages
+		 * before RM confirms quiescence or PCI disconnect/drain. */
+		__module_get(THIS_MODULE);
+		list_add_tail(&entry->node, &nv_rs_retained_uvm_list);
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	if (quiesced) {
+		if (pages_exact)
+			free_pages_exact(cpu_ptr, alloc_size);
+		else
+			kvfree(cpu_ptr);
+		kfree(entry);
+	}
+}
+EXPORT_SYMBOL(nv_rs_uvm_retain_commit);

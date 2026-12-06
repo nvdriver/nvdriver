@@ -4,6 +4,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
+#include <linux/notifier.h>
 #include <linux/pm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -25,12 +26,292 @@ extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
 extern int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags,
                                      u32 *out_gpu_id);
+extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
+extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected);
+extern int nv_rs_rmapi_retry_pending_teardown(struct nv_rs_pci *pci);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+
+/* Tracks GPUs unbound with unconfirmed PCI DMA drain or pending RMAPI teardown so a
+ * subsequent physical disconnect / hot-remove of the already-unbound pci_dev still
+ * confirms quiescence and releases any module-pinned UVM host backing. */
+#define NV_RS_MAX_UNBOUND_UVM_GPUS 32
+
+struct nv_rs_unbound_uvm_gpu {
+    bool used;
+    bool disconnected;
+    bool has_uuid;
+    bool pci_dma_quiesced;
+    struct pci_dev *pdev;
+    u32 gpu_id;
+    u8 uuid[16];
+};
+
+static DEFINE_MUTEX(nv_rs_unbound_uvm_work_lock);
+static DEFINE_MUTEX(nv_rs_unbound_uvm_lock);
+static struct nv_rs_unbound_uvm_gpu nv_rs_unbound_uvm_gpus[NV_RS_MAX_UNBOUND_UVM_GPUS];
+static bool nv_rs_pci_bus_nb_registered;
+
+static void nv_rs_unbound_uvm_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_unbound_uvm_work, nv_rs_unbound_uvm_work_fn);
+
+/* Requires permanent disconnection established by the PCI core so a transient
+ * config-space error or 0xffff read on a still-present GPU cannot discard
+ * pending teardown or release quarantined backing prematurely. */
+static bool nv_rs_pci_confirmed_disconnected(struct pci_dev *pdev)
+{
+    return pdev && pci_dev_is_disconnected(pdev);
+}
+
+static void nv_rs_unbound_uvm_work_fn(struct work_struct *work)
+{
+    bool retry_oom = false;
+    bool any_remaining = false;
+    int i;
+
+    (void)work;
+    mutex_lock(&nv_rs_unbound_uvm_work_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        struct pci_dev *pdev = NULL;
+        u32 gpu_id = U32_MAX;
+        u8 uuid[16];
+        bool has_uuid = false;
+        bool disc = false;
+        bool dma_quiesced = false;
+
+        mutex_lock(&nv_rs_unbound_uvm_lock);
+        if (nv_rs_unbound_uvm_gpus[i].used) {
+            pdev = pci_dev_get(nv_rs_unbound_uvm_gpus[i].pdev);
+            gpu_id = nv_rs_unbound_uvm_gpus[i].gpu_id;
+            has_uuid = nv_rs_unbound_uvm_gpus[i].has_uuid;
+            if (has_uuid)
+                memcpy(uuid, nv_rs_unbound_uvm_gpus[i].uuid, sizeof(uuid));
+            disc = nv_rs_unbound_uvm_gpus[i].disconnected;
+            dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
+        }
+        mutex_unlock(&nv_rs_unbound_uvm_lock);
+        if (!pdev)
+            continue;
+
+        if (!disc && nv_rs_pci_confirmed_disconnected(pdev)) {
+            disc = true;
+            mutex_lock(&nv_rs_unbound_uvm_lock);
+            if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == pdev)
+                nv_rs_unbound_uvm_gpus[i].disconnected = true;
+            mutex_unlock(&nv_rs_unbound_uvm_lock);
+        }
+
+        if (disc || dma_quiesced) {
+            if (nv_rs_rmapi_mark_gpu_quiesced(gpu_id, disc)) {
+                struct pci_dev *released = NULL;
+
+                if (has_uuid)
+                    nv_rs_uvm_release_retained_backing_uuid(uuid);
+                mutex_lock(&nv_rs_unbound_uvm_lock);
+                if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == pdev) {
+                    released = nv_rs_unbound_uvm_gpus[i].pdev;
+                    memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
+                }
+                mutex_unlock(&nv_rs_unbound_uvm_lock);
+                if (released)
+                    pci_dev_put(released);
+            } else {
+                retry_oom = true;
+            }
+        }
+        pci_dev_put(pdev);
+    }
+
+    mutex_lock(&nv_rs_unbound_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        if (nv_rs_unbound_uvm_gpus[i].used) {
+            any_remaining = true;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_lock);
+    mutex_unlock(&nv_rs_unbound_uvm_work_lock);
+
+    if (any_remaining)
+        schedule_delayed_work(&nv_rs_unbound_uvm_work,
+                              msecs_to_jiffies(retry_oom ? 100 : 1000));
+}
+
+static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+    struct device *dev = data;
+    bool matched = false;
+    int i;
+
+    (void)nb;
+    if (!dev || (action != BUS_NOTIFY_DEL_DEVICE && action != BUS_NOTIFY_REMOVED_DEVICE))
+        return NOTIFY_DONE;
+
+    mutex_lock(&nv_rs_unbound_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        if (nv_rs_unbound_uvm_gpus[i].used && &nv_rs_unbound_uvm_gpus[i].pdev->dev == dev) {
+            if (pci_dev_is_disconnected(nv_rs_unbound_uvm_gpus[i].pdev))
+                nv_rs_unbound_uvm_gpus[i].disconnected = true;
+            matched = true;
+        }
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_lock);
+    if (matched)
+        mod_delayed_work(system_wq, &nv_rs_unbound_uvm_work, 0);
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block nv_rs_pci_bus_nb = {
+    .notifier_call = nv_rs_pci_bus_notify,
+};
+
+static void nv_rs_unbound_uvm_track(struct pci_dev *pdev, u32 gpu_id, const u8 *uuid,
+                                    bool pci_dma_quiesced)
+{
+    int i, free_slot = -1;
+    bool tracked = false;
+    bool disc;
+
+    if (!pdev || gpu_id == U32_MAX)
+        return;
+    disc = nv_rs_pci_confirmed_disconnected(pdev);
+    mutex_lock(&nv_rs_unbound_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == pdev) {
+            nv_rs_unbound_uvm_gpus[i].gpu_id = gpu_id;
+            if (uuid) {
+                memcpy(nv_rs_unbound_uvm_gpus[i].uuid, uuid,
+                       sizeof(nv_rs_unbound_uvm_gpus[i].uuid));
+                nv_rs_unbound_uvm_gpus[i].has_uuid = true;
+            }
+            if (pci_dma_quiesced)
+                nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced = true;
+            if (disc)
+                nv_rs_unbound_uvm_gpus[i].disconnected = true;
+            disc = nv_rs_unbound_uvm_gpus[i].disconnected;
+            pci_dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
+            tracked = true;
+            break;
+        }
+        if (free_slot < 0 && !nv_rs_unbound_uvm_gpus[i].used)
+            free_slot = i;
+    }
+    if (!tracked && free_slot >= 0) {
+        nv_rs_unbound_uvm_gpus[free_slot].used = true;
+        nv_rs_unbound_uvm_gpus[free_slot].disconnected = disc;
+        nv_rs_unbound_uvm_gpus[free_slot].has_uuid = uuid != NULL;
+        nv_rs_unbound_uvm_gpus[free_slot].pci_dma_quiesced = pci_dma_quiesced;
+        nv_rs_unbound_uvm_gpus[free_slot].pdev = pci_dev_get(pdev);
+        nv_rs_unbound_uvm_gpus[free_slot].gpu_id = gpu_id;
+        if (uuid)
+            memcpy(nv_rs_unbound_uvm_gpus[free_slot].uuid, uuid,
+                   sizeof(nv_rs_unbound_uvm_gpus[free_slot].uuid));
+        else
+            memset(nv_rs_unbound_uvm_gpus[free_slot].uuid, 0,
+                   sizeof(nv_rs_unbound_uvm_gpus[free_slot].uuid));
+        tracked = true;
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_lock);
+    if (tracked)
+        mod_delayed_work(system_wq, &nv_rs_unbound_uvm_work,
+                         (disc || pci_dma_quiesced) ? 0 : msecs_to_jiffies(1000));
+}
+
+static void nv_rs_unbound_uvm_reconcile_on_probe(struct pci_dev *pdev, u32 gpu_id)
+{
+    int i;
+
+    if (!pdev || gpu_id == U32_MAX)
+        return;
+    mutex_lock(&nv_rs_unbound_uvm_work_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        struct pci_dev *old_pdev = NULL;
+        u32 old_gpu_id = U32_MAX;
+        u8 old_uuid[16];
+        bool old_has_uuid = false;
+        bool same_pdev = false;
+        bool old_disconnected = false;
+        bool old_dma_quiesced = false;
+
+        mutex_lock(&nv_rs_unbound_uvm_lock);
+        if (nv_rs_unbound_uvm_gpus[i].used) {
+            if (nv_rs_unbound_uvm_gpus[i].pdev == pdev) {
+                old_pdev = nv_rs_unbound_uvm_gpus[i].pdev;
+                memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
+                same_pdev = true;
+            } else if (nv_rs_unbound_uvm_gpus[i].gpu_id == gpu_id) {
+                old_pdev = pci_dev_get(nv_rs_unbound_uvm_gpus[i].pdev);
+                old_gpu_id = nv_rs_unbound_uvm_gpus[i].gpu_id;
+                old_has_uuid = nv_rs_unbound_uvm_gpus[i].has_uuid;
+                if (old_has_uuid)
+                    memcpy(old_uuid, nv_rs_unbound_uvm_gpus[i].uuid, sizeof(old_uuid));
+                old_disconnected = nv_rs_unbound_uvm_gpus[i].disconnected;
+                old_dma_quiesced = nv_rs_unbound_uvm_gpus[i].pci_dma_quiesced;
+            }
+        }
+        mutex_unlock(&nv_rs_unbound_uvm_lock);
+        if (same_pdev) {
+            pci_dev_put(old_pdev);
+            continue;
+        }
+        if (!old_pdev)
+            continue;
+        if (!old_disconnected && nv_rs_pci_confirmed_disconnected(old_pdev)) {
+            old_disconnected = true;
+            mutex_lock(&nv_rs_unbound_uvm_lock);
+            if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == old_pdev)
+                nv_rs_unbound_uvm_gpus[i].disconnected = true;
+            mutex_unlock(&nv_rs_unbound_uvm_lock);
+        }
+        if ((old_disconnected || old_dma_quiesced) &&
+            nv_rs_rmapi_mark_gpu_quiesced(old_gpu_id, old_disconnected)) {
+            struct pci_dev *released = NULL;
+
+            if (old_has_uuid)
+                nv_rs_uvm_release_retained_backing_uuid(old_uuid);
+            mutex_lock(&nv_rs_unbound_uvm_lock);
+            if (nv_rs_unbound_uvm_gpus[i].used && nv_rs_unbound_uvm_gpus[i].pdev == old_pdev) {
+                released = nv_rs_unbound_uvm_gpus[i].pdev;
+                memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
+            }
+            mutex_unlock(&nv_rs_unbound_uvm_lock);
+            if (released)
+                pci_dev_put(released);
+        }
+        pci_dev_put(old_pdev);
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_work_lock);
+}
+
+static void nv_rs_unbound_uvm_cleanup_all(void)
+{
+    int i;
+
+    if (nv_rs_pci_bus_nb_registered) {
+        bus_unregister_notifier(&pci_bus_type, &nv_rs_pci_bus_nb);
+        nv_rs_pci_bus_nb_registered = false;
+    }
+    cancel_delayed_work_sync(&nv_rs_unbound_uvm_work);
+    mutex_lock(&nv_rs_unbound_uvm_lock);
+    for (i = 0; i < NV_RS_MAX_UNBOUND_UVM_GPUS; i++) {
+        if (nv_rs_unbound_uvm_gpus[i].used) {
+            struct pci_dev *pdev = nv_rs_unbound_uvm_gpus[i].pdev;
+            memset(&nv_rs_unbound_uvm_gpus[i], 0, sizeof(nv_rs_unbound_uvm_gpus[i]));
+            pci_dev_put(pdev);
+        }
+    }
+    mutex_unlock(&nv_rs_unbound_uvm_lock);
+}
+#endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -182,6 +463,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     pci_set_drvdata(pdev, owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_unbound_uvm_reconcile_on_probe(pdev, nv_rs_pci_gpu_id(lease));
+#endif
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add(pdev, info.boot0);
     if (error < 0)
@@ -250,7 +534,23 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_pci *pci = NULL;
+    u32 gpu_id = U32_MAX;
+    u8 gpu_uuid[16];
+    bool has_uuid = false;
+    int pci_quiesce = 0;
+#endif
     if (!owner) return;
+#ifndef NV_RS_PCI_TEST_EDU
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (pci) {
+        gpu_id = nv_rs_pci_gpu_id(pci);
+        if (gpu_id != U32_MAX)
+            has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, gpu_uuid);
+        nv_rs_pci_put(pci);
+    }
+#endif
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
@@ -285,7 +585,25 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Stop and drain any bridge BAR0 poller targeting this GPU BEFORE
+     * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0. */
+    if (has_uuid)
+        nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
+    pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, gpu_id != U32_MAX);
+    if (gpu_id != U32_MAX) {
+        if (pci_quiesce > 0 &&
+            nv_rs_rmapi_mark_gpu_quiesced(gpu_id, pci_quiesce == 2)) {
+            if (has_uuid)
+                nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
+        } else {
+            nv_rs_unbound_uvm_track(pdev, gpu_id, has_uuid ? gpu_uuid : NULL,
+                                    pci_quiesce == 1);
+        }
+    }
+#else
     nv_rs_gpu_owner_remove(owner);
+#endif
     nv_rs_open_trace("remove-exit");
 }
 
@@ -357,8 +675,19 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
-        if (action == NV_RS_PM_ACTION_STANDBY)
+        if (action == NV_RS_PM_ACTION_STANDBY) {
+            pci_clear_master(pdev);
             pci_save_state(pdev);
+        }
+        return 0;
+    }
+    if (decision == 2) {
+        /* Prior system resume failed before recovery completed; do not count this as a
+         * nested suspension (suspend_count stays 0) so the next resume performs full
+         * BAR0 verification, pending teardown retry, and engine restart. */
+        pci_clear_master(pdev);
+        pci_save_state(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
         return 0;
     }
 
@@ -375,6 +704,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     else
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
 
+    /* Clear Bus Master BEFORE saving PCI state so pci_restore_state() on resume
+     * never transiently re-enables DMA before BAR0 liveness and pending teardown
+     * retry confirm hardware quiescence. */
+    pci_clear_master(pdev);
     pci_save_state(pdev);
     pci_disable_device(pdev);
     pci_set_power_state(pdev, PCI_D3hot);
@@ -401,20 +734,40 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
+    /* Defense-in-depth: keep Bus Master disabled across memory enable, BAR0
+     * liveness verification, and any pending teardown retry. */
+    pci_clear_master(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
-        nv_rs_gpu_pm_resume_finish(gpu);
+        nv_rs_gpu_pm_resume_fail(gpu);
         return -EIO;
     }
-    pci_set_master(pdev);
+    pci_clear_master(pdev);
 
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
-        nv_rs_gpu_pm_resume_finish(gpu);
+        pci_disable_device(pdev);
+        nv_rs_gpu_pm_resume_fail(gpu);
         return -EIO;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    {
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        error = lease ? nv_rs_rmapi_retry_pending_teardown(lease) : -ENODEV;
+        if (lease)
+            nv_rs_pci_put(lease);
+        if (error) {
+            dev_err(dev, "pending teardown retry failed on PM resume (%d); keeping bus master off\n",
+                    error);
+            pci_disable_device(pdev);
+            nv_rs_gpu_pm_resume_fail(gpu);
+            return -EIO;
+        }
+    }
+#endif
+    pci_set_master(pdev);
     nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
@@ -427,7 +780,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
         }
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
-            nv_rs_gpu_pm_resume_finish(gpu);
+            pci_clear_master(pdev);
+            pci_disable_device(pdev);
+            nv_rs_gpu_pm_resume_fail(gpu);
             return -EIO;
         }
     }
@@ -500,6 +855,9 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         return -EIO;
     if (decision == 1) {
         nv_rs_gpu_owner_runtime_stop(owner);
+        /* Clear Bus Master BEFORE saving PCI state so pci_restore_state() on
+         * runtime resume cannot transiently re-enable DMA before quiescence checks. */
+        pci_clear_master(pdev);
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -524,12 +882,31 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (decision == 1) {
         pci_set_power_state(pdev, PCI_D0);
         pci_restore_state(pdev);
+        pci_clear_master(pdev);
         error = pci_enable_device_mem(pdev);
         if (error)
             return -EIO;
-        pci_set_master(pdev);
-        if (nv_rs_gpu_pm_verify_alive(gpu))
+        pci_clear_master(pdev);
+        if (nv_rs_gpu_pm_verify_alive(gpu)) {
+            pci_disable_device(pdev);
             return -EIO;
+        }
+#ifndef NV_RS_PCI_TEST_EDU
+        {
+            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+            error = lease ? nv_rs_rmapi_retry_pending_teardown(lease) : -ENODEV;
+            if (lease)
+                nv_rs_pci_put(lease);
+            if (error) {
+                dev_err(dev,
+                        "pending teardown retry failed on runtime PM resume (%d); keeping bus master off\n",
+                        error);
+                pci_disable_device(pdev);
+                return -EIO;
+            }
+        }
+#endif
+        pci_set_master(pdev);
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
             if (lease)
@@ -539,9 +916,13 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pci_pm_resume_leave(lease);
                 nv_rs_pci_put(lease);
             }
-            if (error)
+            if (error) {
+                pci_clear_master(pdev);
+                pci_disable_device(pdev);
                 return -EIO;
+            }
         }
+        nv_rs_gpu_pm_runtime_resume_finish(gpu);
     }
     return 0;
 }
@@ -674,13 +1055,21 @@ int nv_rs_pci_driver_register(void)
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
         nv_rs_gpu_owner_queue_destroy();
+        return error;
     }
-    return error;
+#ifndef NV_RS_PCI_TEST_EDU
+    if (bus_register_notifier(&pci_bus_type, &nv_rs_pci_bus_nb) == 0)
+        nv_rs_pci_bus_nb_registered = true;
+#endif
+    return 0;
 }
 void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_unbound_uvm_cleanup_all();
+#endif
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
 #endif
