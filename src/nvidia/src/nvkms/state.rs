@@ -491,7 +491,6 @@ struct DeferredFifoEntry {
 }
 
 pub struct DeferredFifoRegistry {
-    next_handle: u32,
     entries: [DeferredFifoEntry; MAX_DEFERRED_FIFOS],
 }
 
@@ -504,7 +503,6 @@ impl Default for DeferredFifoRegistry {
 impl DeferredFifoRegistry {
     pub const fn new() -> Self {
         Self {
-            next_handle: 1,
             entries: [DeferredFifoEntry {
                 in_use: false,
                 file_id: 0,
@@ -524,22 +522,9 @@ impl DeferredFifoRegistry {
         if file_id == 0 || device_handle == 0 || surface_handle == 0 {
             return Err(EINVAL);
         }
-        let mut handle = self.next_handle;
-        if handle == 0 {
-            handle = 1;
-        }
-        for e in &mut self.entries {
-            if !e.in_use {
-                e.in_use = true;
-                e.file_id = file_id;
-                e.device_handle = device_handle;
-                e.surface_handle = surface_handle;
-                e.fifo_handle = handle;
-                self.next_handle = handle.wrapping_add(1).max(1);
-                return Ok(handle);
-            }
-        }
-        Err(ENOSPC)
+        // No deferred-request FIFO consumer is wired yet; validate inputs and report
+        // honest -EOPNOTSUPP without allocating an unusable handle.
+        Err(EOPNOTSUPP)
     }
 
     pub fn unregister(
@@ -1693,19 +1678,6 @@ pub fn decode_crc32_notifier(
     ))
 }
 
-/// Per-head committed display pipeline state (mode, cursor, LUT, base channel, flip, layer pos).
-#[derive(Debug, Clone, Copy, Default)]
-struct HeadPipelineState {
-    mode_disp_mask: u32,
-    cursor_surface: u32,
-    lut_surface: u32,
-    lut_notifier_ready: bool,
-    base_channel_idle_seq: u32,
-    flip_seq: u32,
-    layer_x: i16,
-    layer_y: i16,
-}
-
 pub struct DisplayControlState {
     dpy_attrs: [DpyAttrOverride; 64],
     disp_attrs: [DispAttrOverride; 32],
@@ -1715,10 +1687,7 @@ pub struct DisplayControlState {
     vblank_sems: [VblankSemEntry; MAX_VBLANK_SEM_CTRLS],
     fliplock_group: [[u32; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
     mux_state: [u32; MAX_RM_DEVICES as usize],
-    cmd63_values: [[u32; 4]; MAX_RM_DEVICES as usize],
     cmd64_marks: [[u8; 32]; MAX_RM_DEVICES as usize], // 256-bit bitmap per device
-    head_crc32: [[Crc32Snapshot; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
-    head_pipeline: [[HeadPipelineState; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
 }
 
 impl Default for DisplayControlState {
@@ -1765,24 +1734,7 @@ impl DisplayControlState {
             }; MAX_VBLANK_SEM_CTRLS],
             fliplock_group: [[0; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
             mux_state: [1; MAX_RM_DEVICES as usize], // 1 = discrete GPU active
-            cmd63_values: [[0; 4]; MAX_RM_DEVICES as usize],
             cmd64_marks: [[0; 32]; MAX_RM_DEVICES as usize],
-            head_crc32: [[Crc32Snapshot {
-                valid: false,
-                compositor_crc32: 0,
-                raster_generator_crc32: 0,
-                output_crc32: 0,
-            }; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
-            head_pipeline: [[HeadPipelineState {
-                mode_disp_mask: 0,
-                cursor_surface: 0,
-                lut_surface: 0,
-                lut_notifier_ready: true,
-                base_channel_idle_seq: 0,
-                flip_seq: 0,
-                layer_x: 0,
-                layer_y: 0,
-            }; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
         }
     }
 
@@ -1803,23 +1755,9 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        for e in &mut self.dpy_attrs {
-            if e.in_use && e.rm_device_id == rm_device_id && e.dpy_id == dpy_id && e.attr == attr {
-                e.value = value;
-                return Ok(());
-            }
-        }
-        for e in &mut self.dpy_attrs {
-            if !e.in_use {
-                e.in_use = true;
-                e.rm_device_id = rm_device_id;
-                e.dpy_id = dpy_id;
-                e.attr = attr;
-                e.value = value;
-                return Ok(());
-            }
-        }
-        Err(ENOSPC)
+        // No DPY attribute write is wired to display hardware yet; do not store fake
+        // readback overrides and report honest -EOPNOTSUPP.
+        Err(EOPNOTSUPP)
     }
 
     pub fn get_dpy_attr(&self, rm_device_id: u32, dpy_id: u32, attr: u32) -> Result<i64, i32> {
@@ -1852,27 +1790,9 @@ impl DisplayControlState {
         if value < spec.min_or_mask || value > spec.max_val {
             return Err(EINVAL);
         }
-        for e in &mut self.disp_attrs {
-            if e.in_use
-                && e.rm_device_id == rm_device_id
-                && e.disp_handle == disp_handle
-                && e.attr == attr
-            {
-                e.value = value;
-                return Ok(());
-            }
-        }
-        for e in &mut self.disp_attrs {
-            if !e.in_use {
-                e.in_use = true;
-                e.rm_device_id = rm_device_id;
-                e.disp_handle = disp_handle;
-                e.attr = attr;
-                e.value = value;
-                return Ok(());
-            }
-        }
-        Err(ENOSPC)
+        // No DISP attribute write is wired to display hardware yet; do not store fake
+        // readback overrides and report honest -EOPNOTSUPP.
+        Err(EOPNOTSUPP)
     }
 
     pub fn get_disp_attr(
@@ -2073,158 +1993,6 @@ impl DisplayControlState {
             return Err(EINVAL);
         }
         Ok(self.mux_state[rm_device_id as usize])
-    }
-
-    /// Stock 580 `cmd = 63`: stores per-device display control parameter slot (`slot < 4`).
-    pub fn set_cmd63_slot(&mut self, rm_device_id: u32, slot: u32, val: u32) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES || slot >= 4 {
-            return Err(EINVAL);
-        }
-        self.cmd63_values[rm_device_id as usize][slot as usize] = val;
-        Ok(())
-    }
-
-    /// Updates a head's hardware-decoded CRC32 notifier snapshot.
-    pub fn update_head_crc32(
-        &mut self,
-        rm_device_id: u32,
-        head: u32,
-        comp: u32,
-        rg: u32,
-        out_crc: u32,
-    ) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        self.head_crc32[rm_device_id as usize][head as usize] = Crc32Snapshot {
-            valid: true,
-            compositor_crc32: comp,
-            raster_generator_crc32: rg,
-            output_crc32: out_crc,
-        };
-        Ok(())
-    }
-
-    /// Queries a head's hardware-decoded CRC32 notifier snapshot; returns `Err(EOPNOTSUPP)`
-    /// if no CRC32 notifier readout has been armed/populated for that head.
-    pub fn query_head_crc32(&self, rm_device_id: u32, head: u32) -> Result<Crc32Snapshot, i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        let snap = self.head_crc32[rm_device_id as usize][head as usize];
-        if !snap.valid {
-            return Err(EOPNOTSUPP);
-        }
-        Ok(snap)
-    }
-
-    /// Records a committed `SET_MODE` disp mask for `rm_device_id`.
-    pub fn head_set_mode(&mut self, rm_device_id: u32, disp_mask: u32) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES {
-            return Err(EINVAL);
-        }
-        for st in &mut self.head_pipeline[rm_device_id as usize] {
-            st.mode_disp_mask = disp_mask;
-        }
-        Ok(())
-    }
-
-    /// Records a committed `SET_CURSOR_IMAGE` surface handle on `(rm_device_id, head)`.
-    pub fn head_set_cursor(
-        &mut self,
-        rm_device_id: u32,
-        head: u32,
-        surface_handle: u32,
-    ) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        self.head_pipeline[rm_device_id as usize][head as usize].cursor_surface = surface_handle;
-        Ok(())
-    }
-
-    /// Records a committed `SET_LUT` surface handle and marks the LUT notifier complete.
-    pub fn head_set_lut(
-        &mut self,
-        rm_device_id: u32,
-        head: u32,
-        lut_surface: u32,
-    ) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        let st = &mut self.head_pipeline[rm_device_id as usize][head as usize];
-        st.lut_surface = lut_surface;
-        st.lut_notifier_ready = true;
-        Ok(())
-    }
-
-    /// Returns whether the LUT notifier for `(rm_device_id, head)` is complete.
-    pub fn head_check_lut_notifier(&self, rm_device_id: u32, head: u32) -> Result<bool, i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        Ok(self.head_pipeline[rm_device_id as usize][head as usize].lut_notifier_ready)
-    }
-
-    /// Marks the base channel idle across all heads in `head_mask`, returning idle count.
-    pub fn head_idle_base_channel(
-        &mut self,
-        rm_device_id: u32,
-        head_mask: u32,
-    ) -> Result<u32, i32> {
-        if rm_device_id >= MAX_RM_DEVICES {
-            return Err(EINVAL);
-        }
-        let mut count = 0u32;
-        for (h, st) in self.head_pipeline[rm_device_id as usize]
-            .iter_mut()
-            .enumerate()
-        {
-            if (head_mask & (1u32 << h)) != 0 {
-                st.base_channel_idle_seq = st.base_channel_idle_seq.wrapping_add(1);
-                count += 1;
-            }
-        }
-        Ok(count)
-    }
-
-    /// Advances the flip sequence for `num_heads` on `rm_device_id` when `commit != 0`.
-    pub fn head_flip(
-        &mut self,
-        rm_device_id: u32,
-        num_heads: u32,
-        commit: bool,
-    ) -> Result<u32, i32> {
-        if rm_device_id >= MAX_RM_DEVICES || num_heads == 0 || num_heads > MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        if commit {
-            for st in self.head_pipeline[rm_device_id as usize]
-                .iter_mut()
-                .take(num_heads as usize)
-            {
-                st.flip_seq = st.flip_seq.wrapping_add(1);
-            }
-        }
-        Ok(self.head_pipeline[rm_device_id as usize][0].flip_seq)
-    }
-
-    /// Updates the window layer position `(x, y)` on `(rm_device_id, head)`.
-    pub fn head_set_layer_pos(
-        &mut self,
-        rm_device_id: u32,
-        head: u32,
-        x: i16,
-        y: i16,
-    ) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        let st = &mut self.head_pipeline[rm_device_id as usize][head as usize];
-        st.layer_x = x;
-        st.layer_y = y;
-        Ok(())
     }
 
     /// Stock 580 `cmd = 64` (`_nv003283kms`): sets `device.slot[index] = 1` for `index <= 255`.
@@ -2461,12 +2229,9 @@ mod tests {
     fn deferred_fifo_register_unregister_and_cleanup() {
         let mut reg = DeferredFifoRegistry::new();
         assert_eq!(reg.register(0, 1, 5), Err(EINVAL));
-        let h = reg.register(10, 1, 5).unwrap();
-        assert!(reg.exists(10, 1, h));
-        assert_eq!(reg.surface_for_fifo(10, 1, h), Some(5));
-        assert_eq!(reg.unregister(10, 1, h), Ok(()));
-        assert!(!reg.exists(10, 1, h));
-        assert_eq!(reg.unregister(10, 1, h), Err(EINVAL));
+        assert_eq!(reg.register(10, 1, 5), Err(EOPNOTSUPP));
+        assert!(!reg.exists(10, 1, 1));
+        assert_eq!(reg.unregister(10, 1, 1), Err(EINVAL));
     }
 
     #[test]
@@ -2515,20 +2280,20 @@ mod tests {
     #[test]
     fn display_attrs_vblank_mux_and_cmd64_state() {
         let mut st = DisplayControlState::new();
-        assert_eq!(st.set_dpy_attr(0, 1, 0, 50), Ok(())); // BacklightBrightness writable
-        assert_eq!(st.get_dpy_attr(0, 1, 0), Ok(50));
+        assert_eq!(st.set_dpy_attr(0, 1, 0, 50), Err(EOPNOTSUPP)); // BacklightBrightness unsupported
+        assert_eq!(st.get_dpy_attr(0, 1, 0), Ok(100)); // unchanged default
         assert_eq!(st.get_dpy_attr(0, 1, 17), Ok(0)); // CurrentColorRange
         assert_eq!(st.get_dpy_attr(0, 1, 19), Ok(2)); // DigitalSignal = DISPLAYPORT
         assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(0)); // DigitalVibrance default
-        assert_eq!(st.set_dpy_attr(0, 1, 10, 256), Ok(()));
-        assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(256));
+        assert_eq!(st.set_dpy_attr(0, 1, 10, 256), Err(EOPNOTSUPP));
+        assert_eq!(st.get_dpy_attr(0, 1, 10), Ok(0)); // unchanged default
         assert_eq!(st.set_dpy_attr(0, 1, 10, 5000), Err(EINVAL)); // out of range
         assert_eq!(st.set_dpy_attr(0, 1, 1, 10), Err(EPERM)); // Scanline read-only
         assert_eq!(st.get_dpy_attr(0, 1, 99), Err(EINVAL));
 
         assert_eq!(st.get_disp_attr(0, 1, 1), Ok(0));
-        assert_eq!(st.set_disp_attr(0, 1, 1, 42), Ok(()));
-        assert_eq!(st.get_disp_attr(0, 1, 1), Ok(42));
+        assert_eq!(st.set_disp_attr(0, 1, 1, 42), Err(EOPNOTSUPP));
+        assert_eq!(st.get_disp_attr(0, 1, 1), Ok(0)); // unchanged default
         assert_eq!(st.set_disp_attr(0, 1, 0, 1), Err(EPERM)); // Backlight read-only
         assert_eq!(st.set_disp_attr(0, 1, 1, -1), Err(EINVAL)); // out of range
 
@@ -2546,69 +2311,48 @@ mod tests {
         assert_eq!(st.get_mux_state(0), Ok(1));
         assert_eq!(st.switch_mux(0, 3), Err(EINVAL));
 
-        assert_eq!(st.set_cmd63_slot(0, 0, 0x1234), Ok(()));
-        assert_eq!(st.set_cmd63_slot(0, 4, 0), Err(EINVAL));
-
         assert!(!st.is_cmd64_marked(0, 5));
         assert_eq!(st.mark_cmd64_slot(0, 5), Ok(()));
         assert!(st.is_cmd64_marked(0, 5));
+    }
 
-        // CRC32 notifier readout: unarmed returns -EOPNOTSUPP; armed returns exact values.
-        assert_eq!(st.query_head_crc32(0, 0), Err(EOPNOTSUPP));
-        let notifier_words = [
-            0x0000_0001u32, // status: count=1, overflow=0
-            0x1122_3344u32, // compositor CRC32
-            0x5566_7788u32, // raster generator CRC32
-            0x99aa_bbccu32, // output CRC32
-        ];
-        let (cnt, snap) = decode_crc32_notifier(
-            &notifier_words,
-            4,
-            1,
-            0,
-            Crc32BitField {
-                word_offset: 0,
-                base_bit: 0,
-                extent_bit: 7,
-            },
-            Crc32BitField {
-                word_offset: 0,
-                base_bit: 8,
-                extent_bit: 8,
-            },
-            Crc32BitField {
-                word_offset: 1,
-                base_bit: 0,
-                extent_bit: 31,
-            },
-            Crc32BitField {
-                word_offset: 2,
-                base_bit: 0,
-                extent_bit: 31,
-            },
-            Crc32BitField {
-                word_offset: 3,
-                base_bit: 0,
-                extent_bit: 31,
-            },
-        )
-        .unwrap();
+    #[test]
+    fn crc32_notifier_decoder_matches_stock_580_nvkms_dma() {
+        let count_f = Crc32BitField {
+            word_offset: 0,
+            base_bit: 0,
+            extent_bit: 7,
+        };
+        let overflow_f = Crc32BitField {
+            word_offset: 0,
+            base_bit: 8,
+            extent_bit: 8,
+        };
+        let comp_f = Crc32BitField {
+            word_offset: 1,
+            base_bit: 0,
+            extent_bit: 31,
+        };
+        let rg_f = Crc32BitField {
+            word_offset: 2,
+            base_bit: 0,
+            extent_bit: 31,
+        };
+        let out_f = Crc32BitField {
+            word_offset: 3,
+            base_bit: 0,
+            extent_bit: 31,
+        };
+        let words = [0x0000_0001u32, 0x1122_3344, 0x5566_7788, 0x99aa_bbcc];
+        let (cnt, snap) =
+            decode_crc32_notifier(&words, 4, 1, 0, count_f, overflow_f, comp_f, rg_f, out_f)
+                .unwrap();
         assert_eq!(cnt, 1);
         let snap = snap.unwrap();
         assert_eq!(snap.compositor_crc32, 0x1122_3344);
         assert_eq!(snap.raster_generator_crc32, 0x5566_7788);
         assert_eq!(snap.output_crc32, 0x99aa_bbcc);
-        assert_eq!(
-            st.update_head_crc32(
-                0,
-                0,
-                snap.compositor_crc32,
-                snap.raster_generator_crc32,
-                snap.output_crc32
-            ),
-            Ok(())
-        );
-        assert_eq!(st.query_head_crc32(0, 0), Ok(snap));
+
         // Overflow flag aborts readout with count=0, matching nvkms-dma.c:428-438.
         let overflow_words = [0x0000_0102u32, 1, 2, 3];
         assert_eq!(
@@ -2617,42 +2361,13 @@ mod tests {
                 4,
                 1,
                 0,
-                Crc32BitField {
-                    word_offset: 0,
-                    base_bit: 0,
-                    extent_bit: 7
-                },
-                Crc32BitField {
-                    word_offset: 0,
-                    base_bit: 8,
-                    extent_bit: 8
-                },
-                Crc32BitField {
-                    word_offset: 1,
-                    base_bit: 0,
-                    extent_bit: 31
-                },
-                Crc32BitField {
-                    word_offset: 2,
-                    base_bit: 0,
-                    extent_bit: 31
-                },
-                Crc32BitField {
-                    word_offset: 3,
-                    base_bit: 0,
-                    extent_bit: 31
-                },
+                count_f,
+                overflow_f,
+                comp_f,
+                rg_f,
+                out_f,
             ),
             Ok((0, None))
         );
-
-        // Per-head display pipeline ops (mode, cursor, LUT, idle, flip, layer pos).
-        assert_eq!(st.head_set_mode(0, 0x1), Ok(()));
-        assert_eq!(st.head_set_cursor(0, 0, 7), Ok(()));
-        assert_eq!(st.head_set_lut(0, 0, 9), Ok(()));
-        assert_eq!(st.head_check_lut_notifier(0, 0), Ok(true));
-        assert_eq!(st.head_idle_base_channel(0, 0x1), Ok(1));
-        assert_eq!(st.head_flip(0, 1, true), Ok(1));
-        assert_eq!(st.head_set_layer_pos(0, 0, 100, 200), Ok(()));
     }
 }
