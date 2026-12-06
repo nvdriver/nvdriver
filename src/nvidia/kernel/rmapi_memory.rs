@@ -66,6 +66,16 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_map_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_map_register_owner(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        write_only: bool,
+        descriptor: i32,
+        address: *mut u64,
+        owner_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_map_doorbell(
         gpu: u32,
         offset: u64,
@@ -103,6 +113,7 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_unmap_video(address: u64);
+    fn nv_rs_rmapi_os_unmap_register(owner: u64);
     fn nv_rs_rmapi_os_kernel_video_phys(
         gpu_id: u32,
         offset: u64,
@@ -121,6 +132,15 @@ unsafe extern "C" {
         block: u32,
         address: *mut u64,
         cookie: *mut u64,
+        owner_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_map_doorbell_owner(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+        address: *mut u64,
+        owner_out: *mut u64,
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64);
@@ -422,11 +442,12 @@ impl OsMemory for KernelOs {
         descriptor: i32,
         owner: u64,
         block: u32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         let offset = super::pascal_userd_offset(gpu, address, length, block)
             .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
+        let mut owner_out = 0;
         // The RM node mutex protects the engine and caller's owner token.
         match unsafe {
             nv_rs_rmapi_os_map_pascal_userd(
@@ -438,9 +459,10 @@ impl OsMemory for KernelOs {
                 block,
                 &mut address,
                 &mut cookie,
+                &mut owner_out,
             )
         } {
-            0 => Ok((address, cookie)),
+            0 => Ok((address, cookie, owner_out)),
             error => Err(NvStatus(error)),
         }
     }
@@ -469,6 +491,31 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    fn map_register_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        write_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        let mut address = 0u64;
+        let mut owner = 0u64;
+        match unsafe {
+            nv_rs_rmapi_os_map_register_owner(
+                gpu,
+                offset,
+                length,
+                write_only,
+                descriptor,
+                &mut address,
+                &mut owner,
+            )
+        } {
+            0 => Ok((address, owner)),
+            error => Err(NvStatus(error)),
+        }
+    }
     #[cfg(not(nv_rs_edu_guest))]
     fn map_doorbell(
         &mut self,
@@ -487,7 +534,41 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn map_doorbell_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        let base = crate::gsp_route::bar1_doorbell(gpu).ok_or(status::NOT_SUPPORTED)?;
+        let mut address = 0u64;
+        let mut owner = 0u64;
+        match unsafe {
+            nv_rs_rmapi_os_map_doorbell_owner(
+                gpu,
+                base + offset,
+                length,
+                descriptor,
+                &mut address,
+                &mut owner,
+            )
+        } {
+            0 => Ok((address, owner)),
+            error => Err(NvStatus(error)),
+        }
+    }
     fn unmap_register(&mut self, _: u32, _: u64) {}
+    fn map_owner(&mut self, descriptor: i32) -> Option<u64> {
+        let owner = unsafe { nv_rs_rmapi_os_map_owner(descriptor) };
+        (owner != 0).then_some(owner)
+    }
+    fn revoke_register(&mut self, owner: u64) {
+        // SAFETY: drops the file's one IO mapping context; the RM record and the
+        // device-node mmap path both stop seeing it.
+        unsafe { nv_rs_rmapi_os_unmap_register(owner) }
+    }
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe {
             nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())

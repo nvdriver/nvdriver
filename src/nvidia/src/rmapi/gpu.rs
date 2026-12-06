@@ -5795,6 +5795,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu: device.gpu_id,
                 size: bytes,
+                logical_size: bytes,
                 backing: Backing::Register {
                     offset,
                     bytes,
@@ -5877,6 +5878,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu: device.gpu_id,
                 size: granted.size,
+                logical_size: granted.size,
                 backing: Backing::Video {
                     offset: granted.offset,
                     bytes: granted.size,
@@ -5958,6 +5960,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu: device.gpu_id,
                 size: request.size,
+                logical_size: request.logical_size,
                 backing: Backing::System {
                     pages,
                     contiguous: request.contiguous,
@@ -6070,6 +6073,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     handle: 0,
                     gpu: device.gpu_id,
                     size,
+                    logical_size: size,
                     backing: Backing::Virtual {
                         space: handle,
                         range: Some(range),
@@ -6108,6 +6112,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu: device.gpu_id,
                 size: quad(params, 64),
+                logical_size: quad(params, 64),
                 backing: Backing::Virtual {
                     space: handle,
                     range,
@@ -6163,6 +6168,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu: device.gpu_id,
                 size: count * 0x1000,
+                logical_size: count * 0x1000,
                 backing: Backing::UserPages {
                     lock,
                     pages,
@@ -7059,6 +7065,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         handle: object.handle,
                         gpu: device.gpu_id,
                         size: limit,
+                        logical_size: limit,
                         backing: Backing::Virtual {
                             space: h_vaspace,
                             range: None,
@@ -7352,6 +7359,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 os.kernel_unmap_io(mapping.address);
                             } else {
                                 os.unmap_register(memory.gpu, mapping.address);
+                                os.revoke_register(mapping.owner);
                             }
                         }
                         _ => {}

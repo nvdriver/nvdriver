@@ -1068,6 +1068,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let is_kernel = caller.is_kernel();
         let descriptor = if is_kernel { 0 } else { word(top, 48) as i32 };
+        // The mmap grant is created under the descriptor file's owner, which
+        // can differ from the RM client's controlling file.
+        let mut mapping_owner = if is_kernel {
+            caller.owner
+        } else {
+            os.map_owner(descriptor).unwrap_or(caller.owner)
+        };
         let sent = word(top, 44);
         // The dispatcher forces the caching type to the default before the call.
         set_word(top, 44, memory::map_flags_sent(sent));
@@ -1127,6 +1134,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     handle,
                     gpu: channel.gpu,
                     size,
+                    logical_size: size,
                     backing: Backing::Video {
                         offset: channel.userd & !0x1ff,
                         bytes: size,
@@ -1181,6 +1189,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     set_word(top, 44, flags);
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
+                        owner: mapping_owner,
                         memory: handle,
                         address,
                         video: false,
@@ -1228,6 +1237,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
+                    owner: mapping_owner,
                     memory: handle,
                     address,
                     video: false,
@@ -1244,7 +1254,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_BASE;
                 };
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
-                let (address, userd_cookie) = if seg_avail < length {
+                let (address, userd_cookie, userd_owner) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -1257,7 +1267,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     };
                     match os.map_video_scatter(object.gpu, extents, descriptor) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -1269,25 +1279,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok(values) => values,
+                        Ok((address, cookie, owner)) => (address, cookie, owner),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 } else {
                     match os.map_video(object.gpu, phys, length, descriptor) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 };
+                if userd_owner != 0 {
+                    mapping_owner = userd_owner;
+                }
                 top[32..40].copy_from_slice(&address.to_le_bytes());
                 if target.kind == Kind::Channel {
                     set_word(top, 44, flags);
@@ -1298,6 +1311,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
+                    owner: mapping_owner,
                     memory: handle,
                     address,
                     video: true,
@@ -1331,21 +1345,52 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return status::INSUFFICIENT_PERMISSIONS;
                     }
                 }
+                let mut mapping_owner = mapping_owner;
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
                         Ok(address) => address,
                         Err(status) => return status,
                     }
+                } else if bar1 {
+                    match os.map_doorbell_owner(object.gpu, offset, length, descriptor) {
+                        Ok((address, owner)) => {
+                            if owner != 0 {
+                                mapping_owner = owner;
+                            }
+                            address
+                        }
+                        Err(_) => {
+                            match os.map_register_owner(
+                                object.gpu,
+                                base + offset,
+                                length,
+                                write_only,
+                                descriptor,
+                            ) {
+                                Ok((address, owner)) => {
+                                    if owner != 0 {
+                                        mapping_owner = owner;
+                                    }
+                                    address
+                                }
+                                Err(status) => return status,
+                            }
+                        }
+                    }
                 } else {
-                    let in_bar1 = if bar1 {
-                        os.map_doorbell(object.gpu, offset, length, descriptor)
-                    } else {
-                        Err(status::NOT_SUPPORTED)
-                    };
-                    match in_bar1.or_else(|_| {
-                        os.map_register(object.gpu, base + offset, length, write_only, descriptor)
-                    }) {
-                        Ok(address) => address,
+                    match os.map_register_owner(
+                        object.gpu,
+                        base + offset,
+                        length,
+                        write_only,
+                        descriptor,
+                    ) {
+                        Ok((address, owner)) => {
+                            if owner != 0 {
+                                mapping_owner = owner;
+                            }
+                            address
+                        }
                         Err(status) => return status,
                     }
                 };
@@ -1355,6 +1400,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(top, 44, flags & !(7 << 23) | (6 << 23));
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
+                    owner: mapping_owner,
                     memory: handle,
                     address,
                     video: false,
@@ -1409,6 +1455,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.kernel_unmap_io(mapping.address);
                 } else {
                     os.unmap_register(gpu, mapping.address);
+                    os.revoke_register(mapping.owner);
                 }
             }
             _ => {
@@ -2299,6 +2346,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             top[24..32].copy_from_slice(&address.to_le_bytes());
             let _ = self.classes.memory.add_mapping(memory::Mapping {
                 client: root,
+                owner: caller.owner,
                 memory: new,
                 address,
                 video: false,
@@ -2338,6 +2386,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.memory.add_mapping(memory::Mapping {
             client: root,
+            owner: caller.owner,
             memory: new,
             address,
             video: false,
@@ -3687,6 +3736,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle: h,
                 gpu: gpu_id,
                 size: bytes,
+                logical_size: bytes,
                 backing: Backing::Video {
                     offset,
                     bytes,
@@ -3781,6 +3831,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle: h,
                 gpu: gpu_id,
                 size: bytes,
+                logical_size: bytes,
                 backing: Backing::UserPages {
                     lock: token,
                     pages: token,
@@ -4268,6 +4319,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.exports.purge_owner(owner);
+        // A GPU file's mmap grants die with it even when the client belongs to
+        // another file; keep no stale Mapping.owner that a later reuse could
+        // revoke against the wrong ledger entry.
+        let _ = self.classes.memory.retire_owner_mappings(owner, |mapping| {
+            if mapping.userd_cookie != 0 {
+                os.unmap_pascal_userd(mapping.userd_cookie);
+            }
+        });
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;

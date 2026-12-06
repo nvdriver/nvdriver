@@ -2046,7 +2046,13 @@ pub struct DispChannelSlot {
     /// RM client (tests/internal). Scoped `_for` lookups never match it: the
     /// wildcard sentinel is an owner identity here, not a lookup wildcard.
     pub internal: bool,
+    /// GPU whose display engine owns this slot (0 for internal/test slots).
+    pub gpu: u32,
     pub h_object: u32,
+    /// Monotonic allocation id for this slot lifetime. RM handles are per
+    /// client and may be recycled, so `(client, h_object)` alone does not
+    /// identify a channel instance; deferred completions key on this too.
+    pub alloc_seq: u64,
     pub rm_class: u32,
     pub channel_num: u32,
     pub user_area_offset: u32,
@@ -2092,6 +2098,8 @@ pub struct DisplayEngineState {
     pub edid_len: u16,
     pub edid_data: [u8; 256],
     pub channels: [DispChannelSlot; MAX_DISP_CHANNEL_SLOTS],
+    /// Next channel allocation id (zero is reserved for "no channel").
+    pub next_alloc_seq: u64,
     pub sor_seq_ctl: [u32; 4],
     pub head_ctrl: [u32; 4],
     pub raster_active: [u32; 4],
@@ -2120,11 +2128,14 @@ impl DisplayEngineState {
             connected_display_mask: 0,
             edid_len: 0,
             edid_data: [0; 256],
+            next_alloc_seq: 1,
             channels: [DispChannelSlot {
                 active: false,
                 client: 0,
                 internal: false,
+                gpu: 0,
                 h_object: 0,
+                alloc_seq: 0,
                 rm_class: 0,
                 channel_num: 0,
                 user_area_offset: 0,
@@ -2410,7 +2421,9 @@ impl DisplayEngineState {
             active: true,
             client,
             internal,
+            gpu: 0,
             h_object,
+            alloc_seq: self.next_alloc_seq,
             rm_class,
             channel_num: ch_num,
             user_area_offset: area.offset,
@@ -2427,6 +2440,7 @@ impl DisplayEngineState {
             mem_size: 0,
             mem_alloc: 0,
         };
+        self.next_alloc_seq = self.next_alloc_seq.wrapping_add(1).max(1);
         self.channels[free_idx] = slot;
         Ok(slot)
     }
@@ -2634,6 +2648,19 @@ impl DisplayEngineState {
         ))
     }
 
+    /// Bring-up diagnostic: kernel VA and recorded backing size for active
+    /// slot `index`, so a bounded dump can never read past the allocation.
+    pub fn diag_channel_backing(&self, index: usize) -> Option<(u64, u32)> {
+        if index >= MAX_DISP_CHANNEL_SLOTS {
+            return None;
+        }
+        let slot = &self.channels[index];
+        if !slot.active || slot.mem_kva == 0 || slot.mem_size == 0 {
+            return None;
+        }
+        Some((slot.mem_kva, slot.mem_size))
+    }
+
     /// Bring-up diagnostic: kernel VA of the backing page for active slot `index`.
     pub fn diag_channel_kva(&self, index: usize) -> Option<u64> {
         if index >= MAX_DISP_CHANNEL_SLOTS {
@@ -2795,6 +2822,32 @@ impl DisplayEngineState {
             }
             i += 1;
         }
+    }
+
+    /// Records the display GPU that owns a live channel slot.
+    pub fn set_channel_gpu_for(&mut self, client: u32, h_object: u32, gpu: u32) -> bool {
+        let Some(index) = self.channel_index_from(client, h_object) else {
+            return false;
+        };
+        self.channels[index].gpu = gpu;
+        true
+    }
+
+    /// Chunked per-GPU teardown: clears at most `out.len()` live slots owned
+    /// by `gpu` and writes each backing token into `out`.
+    pub fn take_gpu_memory_chunk(&mut self, gpu: u32, out: &mut [u64]) -> usize {
+        let mut written = 0usize;
+        let mut i = 0usize;
+        while i < MAX_DISP_CHANNEL_SLOTS && written < out.len() {
+            let slot = &self.channels[i];
+            if slot.active && slot.gpu == gpu {
+                out[written] = slot.mem_alloc;
+                self.channels[i] = DispChannelSlot::default();
+                written += 1;
+            }
+            i += 1;
+        }
+        written
     }
 
     /// Chunked per-client teardown: clears at most `out.len()` live slots
@@ -5119,6 +5172,17 @@ mod tests {
             Some(0x80)
         );
         assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn recycled_channel_handle_has_a_new_allocation_generation() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        let first = disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        disp.detach_object_for(7, 0x2001).unwrap();
+        let second = disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        assert_ne!(first.alloc_seq, 0);
+        assert_ne!(first.alloc_seq, second.alloc_seq);
     }
 
     #[test]

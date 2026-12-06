@@ -333,6 +333,7 @@ fn replay(path: &str, tally: &mut Tally) {
                 handle: 0,
                 gpu: bus << 8,
                 size: 0x40_0000,
+                logical_size: 0x40_0000,
                 backing: Backing::Video {
                     offset: 0,
                     bytes: 0x40_0000,

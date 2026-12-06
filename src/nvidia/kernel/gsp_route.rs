@@ -1141,6 +1141,8 @@ pub(crate) fn pre(
                         callback_arg: e.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
+                        slot: u32::MAX,
+                        generation: 0,
                     };
                     let _ = queue_or_defer_kcb(g, m.gpu, cb, &mut kcb_ring_full);
                 } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
@@ -4303,7 +4305,7 @@ fn is_disp_channel_class(class: u32) -> bool {
 }
 
 #[inline]
-fn is_disp_dma_channel_class(class: u32) -> bool {
+pub(crate) fn is_disp_dma_channel_class(class: u32) -> bool {
     matches!(
         class,
         0xc37d
@@ -4412,6 +4414,8 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
         callback_arg: 0,
         ev_data: [0, 0],
         ev_data_words: 0,
+        slot: u32::MAX,
+        generation: 0,
     },
 };
 
@@ -4546,6 +4550,33 @@ fn sysmem_contiguous_dma(
 }
 
 #[inline(never)]
+/// Hybrid bring-up entry (modeset emulator path): bind an emulator-allocated
+/// display DMA channel to the *real* display front end so the physical engine
+/// fetches and executes its push buffer. `pre()` does this implicitly on the
+/// gsp-native path; the emulator intercepted the alloc before `pre` could.
+/// Must be called under the RM API node's lock (RPC + table reads).
+pub(crate) fn bind_display_channel(
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    class: u32,
+    params: &[u8],
+) -> u32 {
+    if !is_disp_dma_channel_class(class) {
+        return 0;
+    }
+    let Some(g) = ga10x::get(gpu_id) else {
+        return 0x0000_0002;
+    };
+    let st = set_disp_channel_pushbuf(g, node, gpu_id, client, class, params);
+    if st == 0xffff {
+        // Not-yet-registered ctxdma: the emulator may map the buffer itself;
+        // absence of a real bind must never fail the alloc.
+        return 0;
+    }
+    st
+}
+
 fn set_disp_channel_pushbuf(
     g: &mut Ga10xGpu,
     node: &Node,
@@ -5411,6 +5442,8 @@ fn poll_semsurf_waiters_and_queue(node: &mut Node, gpu_filter: Option<u32>) -> (
                             callback_arg: f.callback_arg,
                             ev_data: [0, 0],
                             ev_data_words: 0,
+                            slot: u32::MAX,
+                            generation: 0,
                         });
                     }
                 } else if f.os_file != 0 {
@@ -5573,6 +5606,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                 callback_arg: e.callback_arg,
                                 ev_data: [pe.plug_mask, pe.unplug_mask],
                                 ev_data_words: ev_words,
+                                slot: u32::MAX,
+                                generation: 0,
                             };
                             if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                 crate::ga10x_gsp::error(
@@ -5649,6 +5684,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                     callback_arg: e.callback_arg,
                                     ev_data: [0, 0],
                                     ev_data_words: 0,
+                                    slot: u32::MAX,
+                                    generation: 0,
                                 };
                                 if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                     if win_hit {
@@ -5677,6 +5714,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                     callback_arg: e.callback_arg,
                                     ev_data: [win_sem, 0],
                                     ev_data_words: 1,
+                                    slot: u32::MAX,
+                                    generation: 0,
                                 };
                                 if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                     g.ev.requeue_win_sem(win_sem);
@@ -5708,6 +5747,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                                             callback_arg: e.callback_arg,
                                             ev_data: [head as u32, sem_idx],
                                             ev_data_words: 2,
+                                            slot: u32::MAX,
+                                            generation: 0,
                                         };
                                         if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                             g.ev.requeue_rg_sem(head, 1 << sem_idx);
@@ -5766,6 +5807,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
                         callback_arg: e.callback_arg,
                         ev_data: [0, 0],
                         ev_data_words: 0,
+                        slot: u32::MAX,
+                        generation: 0,
                     };
                     if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                         g.ev.requeue_pending(fired_bits);

@@ -1970,13 +1970,19 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie);
+                                   u64 owner, u32 block, u64 *address, u64 *cookie,
+                                   u64 *owner_out);
 void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
                                u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
+u32 nv_rs_rmapi_os_map_register_owner(u32 gpu_id, u64 offset, u64 length, bool write_only,
+                                      s32 descriptor, u64 *address, u64 *owner_out);
+u32 nv_rs_rmapi_os_map_doorbell_owner(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                      u64 *address, u64 *owner_out);
+u64 nv_rs_rmapi_os_map_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
@@ -1986,6 +1992,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address);
+void nv_rs_rmapi_os_unmap_register(u64 owner);
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
@@ -4193,13 +4200,26 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
 }
 
 /* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
+static u32 nv_rs_rmapi_map_io_owner(u32 gpu_id, bool bar1, u64 offset, u64 length,
+                                    bool write_only, s32 descriptor, u64 *address,
+                                    u64 *owner_out);
+
 static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
                               s32 descriptor, u64 *address)
+{
+    return nv_rs_rmapi_map_io_owner(gpu_id, bar1, offset, length, write_only, descriptor,
+                                    address, NULL);
+}
+
+static u32 nv_rs_rmapi_map_io_owner(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
+                                    s32 descriptor, u64 *address, u64 *owner_out)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
     u64 io_phys = 0, user_addr;
     u32 status = 0;
+    if (owner_out)
+        *owner_out = 0;
     if (!address || !length || ((offset | length) & ~PAGE_MASK))
         return NV_RS_STATUS_INVALID_ARGUMENT;
     target = fget(descriptor);
@@ -4218,6 +4238,8 @@ static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, boo
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         int rc;
+        if (owner_out)
+            *owner_out = context->owner;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, length,
                                       write_only ? 2 : 1, 6);
@@ -4241,10 +4263,42 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
     return nv_rs_rmapi_map_io(gpu_id, false, offset, length, write_only, descriptor, address);
 }
 
+u32 nv_rs_rmapi_os_map_register_owner(u32 gpu_id, u64 offset, u64 length, bool write_only,
+                                      s32 descriptor, u64 *address, u64 *owner_out)
+{
+    return nv_rs_rmapi_map_io_owner(gpu_id, false, offset, length, write_only, descriptor,
+                                    address, owner_out);
+}
+
+/* The owner of the GPU file named by a validated mapping descriptor. The mmap
+ * authorization is created under this owner, which can differ from the RM
+ * client's controlling file. */
+u64 nv_rs_rmapi_os_map_owner(s32 descriptor)
+{
+    struct file *target = fget(descriptor);
+    struct nv_rs_rmapi_file *context;
+    u64 owner = 0;
+
+    if (!target)
+        return 0;
+    context = target->private_data;
+    if (target->f_op == &nv_rs_rmapi_gpu_operations && context)
+        owner = context->owner;
+    fput(target);
+    return owner;
+}
+
 /* The same for the doorbell page in BAR1 (Hopper and later). */
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address)
 {
     return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
+}
+
+u32 nv_rs_rmapi_os_map_doorbell_owner(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                      u64 *address, u64 *owner_out)
+{
+    return nv_rs_rmapi_map_io_owner(gpu_id, true, offset, length, true, descriptor, address,
+                                    owner_out);
 }
 
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
@@ -4300,6 +4354,22 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
 {
     if (address)
         iounmap((void *)(unsigned long)address);
+}
+
+/* Revokes the file's mmap authorization for a BAR0 register mapping when the RM
+ * object is unmapped or freed, so a retained file cannot mmap the released
+ * window again via the stale mapping context. */
+void nv_rs_rmapi_os_unmap_register(u64 owner)
+{
+    void *alloc_ptr = NULL;
+
+    if (owner) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        alloc_ptr = nv_rs_file_map_remove(owner);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (alloc_ptr)
+            nv_rs_rmapi_alloc_put(alloc_ptr);
+    }
 }
 
 /* Attaches a scatter-gather BAR1 video-memory IO mapping context (multi-segment
@@ -4437,7 +4507,8 @@ static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, 
 }
 
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie)
+                                   u64 owner, u32 block, u64 *address, u64 *cookie,
+                                   u64 *owner_out)
 {
     struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_file *context;
@@ -4445,6 +4516,8 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
     u64 io_phys, user_addr;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
 
+    if (owner_out)
+        *owner_out = 0;
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
         (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
@@ -4465,6 +4538,8 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
         !IS_ALIGNED(io_phys, PAGE_SIZE))
         goto put;
 
+    if (owner_out)
+        *owner_out = context->owner;
     mutex_lock(&nv_rs_rmapi_userd_lock);
     if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id))
         goto unlock;
@@ -5952,6 +6027,11 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     has_map = nv_rs_file_map_get(context->owner, &mapping);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
+    /* A revoke can remove this record after the copy and before the VMA is
+     * linked; the window is limited to a mapping this file was already
+     * authorized to install, and the VMA stays tied to the file and GPU
+     * generation. Closing it fully needs an mm-wide serialization with the
+     * revoker; that is tracked separately from the grant-removal fix. */
     if (!has_map)
         return -EINVAL;
     if (mapping.is_io) {

@@ -1475,6 +1475,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    /// Whether `handle` is `ancestor` or a descendant of `ancestor` in the
+    /// parent tree. Walks the whole tree depth; cycles are bounded by the
+    /// resource slab size.
+    pub fn is_in_subtree_handle(&self, client: u32, ancestor: u32, handle: u32) -> bool {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return false;
+        };
+        let Some(root) = self.resource_slot(client, ancestor) else {
+            return false;
+        };
+        self.is_in_subtree(slot, root)
+    }
+
     /// Whether `slot` is `ancestor` or a descendant of `ancestor` in the parent tree.
     fn is_in_subtree(&self, slot: usize, ancestor: usize) -> bool {
         if slot == ancestor {
@@ -1484,7 +1497,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         let mut current = self.resources[slot];
-        for _ in 0..16 {
+        for _ in 0..self.resources.len() {
             let Some(res) = current else {
                 return false;
             };

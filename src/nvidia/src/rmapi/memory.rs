@@ -1569,7 +1569,10 @@ fn video_request<A: RmAlloc>(
 /// What a system memory request asks of the operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct System {
+    /// Granule-rounded backing size.
     pub size: u64,
+    /// Size the caller requested before rounding (notifier surfaces keep 0x4200).
+    pub logical_size: u64,
     /// Granule the pages are allocated in: 4 KiB, or 64 KiB or 2 MiB when the request
     /// names a big or huge page size.
     pub page: u64,
@@ -1654,6 +1657,8 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
 pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
+    // Capture the request before resources_for_arch rounds it to the granule.
+    let logical_size = params.size;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -1683,6 +1688,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     };
     let request = System {
         size: params.size,
+        logical_size,
         page,
         contiguous,
         cache,
@@ -2136,7 +2142,7 @@ pub trait OsMemory {
         _descriptor: i32,
         _owner: u64,
         _block: u32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     fn unmap_pascal_userd(&mut self, _cookie: u64) {}
@@ -2177,6 +2183,41 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
+    /// Owner of the GPU file named by `descriptor`, when the provider can
+    /// resolve one (the mmap grant is created under that file, not the RM
+    /// client's controlling file). Default: none.
+    fn map_owner(&mut self, _descriptor: i32) -> Option<u64> {
+        None
+    }
+    /// Register mapping that also returns the owner whose file mapping context
+    /// was created, so the mapping record and the grant share one lookup.
+    /// Default: the plain mapping with owner 0.
+    fn map_register_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        write_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.map_register(gpu, offset, length, write_only, descriptor)
+            .map(|address| (address, 0))
+    }
+    /// Doorbell mapping that also returns the owner of the descriptor's file
+    /// mapping context (same lookup that installs the grant).
+    fn map_doorbell_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.map_doorbell(gpu, offset, length, descriptor)
+            .map(|address| (address, 0))
+    }
+    /// Revokes the file's mmap authorization for a BAR0 register mapping when
+    /// the RM object is unmapped or freed. Default: no file mapping context.
+    fn revoke_register(&mut self, _owner: u64) {}
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -2371,8 +2412,11 @@ pub struct Object {
     pub client: u32,
     pub handle: u32,
     pub gpu: u32,
-    /// Bytes of the object (`Memory::Length`).
+    /// Bytes of the object (`Memory::Length`), including allocation rounding.
     pub size: u64,
+    /// Size the caller requested before page/granule rounding (notifier
+    /// surfaces keep their logical 0x4200 even when backed by 0x5000).
+    pub logical_size: u64,
     pub backing: Backing,
     /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
     pub p2p: u32,
@@ -2395,6 +2439,9 @@ pub enum VideoShare {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
     pub client: u32,
+    /// Owner of the file that asked for the mapping. A user register mapping's
+    /// mmap authorization lives on that file until it is revoked.
+    pub owner: u64,
     pub memory: u32,
     /// The address the request returned; `NV_ESC_RM_UNMAP_MEMORY` names the mapping by it.
     pub address: u64,
@@ -3994,6 +4041,23 @@ impl<A: RmAlloc> Table<A> {
             mapping.client == client && mapping.memory == memory && mapping.address == address
         })
     }
+    /// Drops every mapping whose mmap grant belongs to `owner` (a closing GPU
+    /// file). The objects may belong to another file's client and stay live;
+    /// only the stale mapping records go.
+    pub fn retire_owner_mappings(&mut self, owner: u64, mut ended: impl FnMut(&Mapping)) -> usize {
+        let mut retired = 0usize;
+        for slot in self.mappings.iter_mut() {
+            if let Some(mapping) = slot {
+                if mapping.owner == owner {
+                    ended(mapping);
+                    *slot = None;
+                    retired += 1;
+                }
+            }
+        }
+        retired
+    }
+
     /// Removes the mappings of an object that is going away, handing each to `ended`.
     pub fn drop_mappings(&mut self, client: u32, memory: u32, mut ended: impl FnMut(&Mapping)) {
         for slot in self.mappings.iter_mut() {
@@ -4275,6 +4339,7 @@ mod tests {
             handle,
             gpu: 2,
             size: PAGE_4K,
+            logical_size: PAGE_4K,
             backing: shared,
             p2p: 0,
             duped: false,
@@ -4329,6 +4394,7 @@ mod tests {
                 handle: 10,
                 gpu: 7,
                 size: 0x0400_0000,
+                logical_size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
                 duped: false,
@@ -4341,6 +4407,7 @@ mod tests {
                 handle: 20,
                 gpu: 7,
                 size: 0x0400_0000,
+                logical_size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
                 duped: true,
@@ -4353,6 +4420,7 @@ mod tests {
                 handle: 11,
                 gpu: 7,
                 size: 0x0100_0000,
+                logical_size: 0x0100_0000,
                 backing: backing_b,
                 p2p: 0,
                 duped: false,
@@ -4364,6 +4432,7 @@ mod tests {
                 handle: 30,
                 gpu: 8,
                 size: 0x0400_0000,
+                logical_size: 0x0400_0000,
                 backing: backing_a,
                 p2p: 0,
                 duped: false,
@@ -4380,6 +4449,7 @@ mod tests {
                 handle: 12,
                 gpu: 7,
                 size: 0x0080_0000,
+                logical_size: 0x0080_0000,
                 backing: Backing::Video {
                     offset: 0x0800_0000,
                     bytes: 0x0080_0000,
@@ -4397,6 +4467,7 @@ mod tests {
                 handle: 21,
                 gpu: 7,
                 size: 0x0100_0000,
+                logical_size: 0x0100_0000,
                 backing: Backing::Video {
                     offset: 0x1100_0000,
                     bytes: 0x0100_0000,
@@ -4450,6 +4521,7 @@ mod tests {
                 handle: 1,
                 gpu: 7,
                 size: 0x1000_0000,
+                logical_size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
                 duped: false,
@@ -4461,6 +4533,7 @@ mod tests {
                 handle: 2,
                 gpu: 7,
                 size: 0x1000_0000,
+                logical_size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
                 duped: true,
@@ -4478,6 +4551,7 @@ mod tests {
                 handle: 3,
                 gpu: 7,
                 size: 0x0400_0000,
+                logical_size: 0x0400_0000,
                 backing: Backing::Video {
                     offset: 0x1000_0000,
                     bytes: 0x0400_0000,
@@ -4501,6 +4575,7 @@ mod tests {
                 handle: 4,
                 gpu: 7,
                 size: 0x1000_0000,
+                logical_size: 0x1000_0000,
                 backing: Backing::Video {
                     offset: 0x3000_0000,
                     bytes: 0x1000_0000,
@@ -4661,6 +4736,7 @@ mod tests {
                 handle: 1,
                 gpu: 7,
                 size: 0x1000_0000,
+                logical_size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
                 duped: false,
@@ -4672,6 +4748,7 @@ mod tests {
                 handle: 2,
                 gpu: 7,
                 size: 0x1000_0000,
+                logical_size: 0x1000_0000,
                 backing: mid,
                 p2p: 0,
                 duped: true,
@@ -4688,6 +4765,7 @@ mod tests {
                 handle: 3,
                 gpu: 7,
                 size: 0x0400_0000,
+                logical_size: 0x0400_0000,
                 backing: Backing::Video {
                     offset: 0x1000_0000,
                     bytes: 0x0400_0000,
@@ -4731,6 +4809,7 @@ mod tests {
                 handle: 1,
                 gpu: 7,
                 size: 0x0040_0000,
+                logical_size: 0x0040_0000,
                 backing: Backing::Video {
                     offset: 0x0040_0000,
                     bytes: 0x0040_0000,
@@ -4778,6 +4857,7 @@ mod tests {
             handle: 2,
             gpu: 7,
             size: granted.size,
+            logical_size: granted.size,
             backing: Backing::Video {
                 offset: granted.offset,
                 bytes: granted.size,
@@ -4895,6 +4975,7 @@ mod tests {
                 handle: 1,
                 gpu: 3,
                 size: 0x0040_0000,
+                logical_size: 0x0040_0000,
                 backing: Backing::Video {
                     offset: 0x0040_0000,
                     bytes: 0x0040_0000,
@@ -4926,6 +5007,7 @@ mod tests {
             handle: 2,
             gpu: 3,
             size: g2.size,
+            logical_size: g2.size,
             backing: Backing::Video {
                 offset: g2.offset,
                 bytes: g2.size,
@@ -5000,6 +5082,7 @@ mod tests {
                 handle: 1,
                 gpu: 5,
                 size: 0x0040_0000,
+                logical_size: 0x0040_0000,
                 backing: Backing::Video {
                     offset: 0x0040_0000,
                     bytes: 0x0040_0000,
@@ -5028,6 +5111,7 @@ mod tests {
             handle: 2,
             gpu: 5,
             size: granted.size,
+            logical_size: granted.size,
             backing,
             p2p: 0,
             duped: false,
@@ -5096,6 +5180,7 @@ mod tests {
                 handle: 1,
                 gpu: 5,
                 size: 0x0040_0000,
+                logical_size: 0x0040_0000,
                 backing: Backing::Video {
                     offset: 0x0040_0000,
                     bytes: 0x0040_0000,
@@ -5123,6 +5208,7 @@ mod tests {
                 handle: 0,
                 gpu: 5,
                 size: granted.size,
+                logical_size: granted.size,
                 backing,
                 p2p: 0,
                 duped: false,
@@ -5192,6 +5278,7 @@ mod tests {
                 handle: 1,
                 gpu: 7,
                 size: 0x0040_0000,
+                logical_size: 0x0040_0000,
                 backing: Backing::Video {
                     offset: 0x0010_0000,
                     bytes: 0x0040_0000,
@@ -5209,6 +5296,7 @@ mod tests {
                 handle: 2,
                 gpu: 7,
                 size: 0x0010_0000,
+                logical_size: 0x0010_0000,
                 backing: Backing::Video {
                     offset: 0x0020_0000,
                     bytes: 0x0010_0000,
@@ -5250,6 +5338,10 @@ mod tests {
             handle,
             gpu,
             size: match backing {
+                Backing::Video { bytes, .. } => bytes,
+                _ => 0x1000,
+            },
+            logical_size: match backing {
                 Backing::Video { bytes, .. } => bytes,
                 _ => 0x1000,
             },
@@ -5448,6 +5540,7 @@ mod tests {
                 handle: 1,
                 gpu: 3,
                 size: 0x0040_0000,
+                logical_size: 0x0040_0000,
                 backing: Backing::Video {
                     offset: 0x0040_0000,
                     bytes: 0x0040_0000,
@@ -5477,6 +5570,7 @@ mod tests {
             handle,
             gpu,
             size: bytes,
+            logical_size: bytes,
             duped: false,
             p2p: 0,
             backing: Backing::Video {
@@ -5595,6 +5689,7 @@ mod tests {
             handle,
             gpu: 0,
             size,
+            logical_size: size,
             duped: false,
             p2p: 0,
             backing: Backing::Virtual {
