@@ -172,6 +172,11 @@ if sb_enabled; then
   done
 fi
 
+if [ "$EXTRACT_FIRMWARE" = "1" ]; then
+  source tools/stage_ad102_firmware.sh
+  stage_ad102_firmware /sys/bus/pci/devices /usr/src /lib/firmware "$MODPROBE_ARGS"
+fi
+
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
