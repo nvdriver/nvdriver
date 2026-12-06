@@ -1,4 +1,4 @@
-//! GV100 PMU command and message transport over queues in the PMU surface.
+//! Light-secure PMU command and message transport over framebuffer queues.
 //!
 //! After the light-secure start the PMU and the driver exchange fixed-size
 //! elements that live in the surface the driver allocated (framebuffer
@@ -9,6 +9,10 @@
 //! | HPQ   | 0       | head 0x10a800          | 16 x 0x800 | 0x200          |
 //! | LPQ   | 1       | head 0x10a804          | 16 x 0x800 | 0x8200         |
 //! | MSGQ  | 2       | head 0x10a4c8, tail 0x10a4cc | 16 x 0x40 | 0x10200  |
+//!
+//! The table gives the GV100 register offsets. NVIDIA's GP107 driver selects command
+//! heads 0x10a4a0 and 0x10a4a4 from Falcon queue information populated by
+//! _nv052061rm. Both chips use the same surface layout and message registers.
 //!
 //! Original functions reproduced: the transport's message function
 //! _nv052433rm (INIT branch with _nv051847rm and _nv052416rm; reply branch
@@ -55,6 +59,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
+const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -97,6 +103,7 @@ pub enum Queue {
 }
 
 impl Queue {
+    /// The default GV100 register. A live transport uses its selected layout.
     pub const fn head(self) -> u32 {
         match self {
             Self::High => HPQ_HEAD,
@@ -328,10 +335,14 @@ struct Pending {
     index: u32,
     heap_offset: u16,
     bytes: usize,
+    reply_short: Option<bool>,
+    reply_read: bool,
     done: bool,
 }
 
 pub struct Transport {
+    command_heads: [u32; 2],
+    minimum_command_memory: u32,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -360,7 +371,23 @@ pub struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
+    pub fn for_gp107() -> Self {
+        let mut transport = Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD]);
+        // Region registration and both bootstrap commands use an ACR-sized RPC.
+        transport.minimum_command_memory = ((ACR_REQUEST_BYTES + 0x17) & !3) as u32;
+        transport
+    }
+
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
+            command_heads,
+            minimum_command_memory: 0,
             memory: None,
             ready: false,
             failed: false,
@@ -378,9 +405,14 @@ impl Default for Transport {
             interrupt_entry: None,
         }
     }
-}
 
-impl Transport {
+    pub fn command_head(&self, queue: Queue) -> u32 {
+        match queue {
+            Queue::High => self.command_heads[0],
+            Queue::Low => self.command_heads[1],
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -397,12 +429,19 @@ impl Transport {
         self.failed
     }
 
+    /// Firmware replied, but the host has not confirmed command retirement.
+    pub fn has_unretired_reply(&self) -> bool {
+        self.pending
+            .is_some_and(|reply| reply.reply_read && !reply.done)
+    }
+
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
     /// object's _nv051831rm): nothing is ready or pending afterwards.
     pub fn shut_down(&mut self) {
         self.ready = false;
         self.pending = None;
         self.memory = None;
+        self.region_sent = false;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -434,6 +473,15 @@ impl Transport {
             u32::from(message.memory_bytes),
         )
         .ok();
+        if self
+            .memory
+            .as_ref()
+            .map_or(0, CommandMemory::largest_free_bytes)
+            < self.minimum_command_memory
+        {
+            self.failed = true;
+            return Err(NO_MEMORY);
+        }
         self.falcon_value = message.falcon_value;
         self.ready = true;
         io.init_done()?;
@@ -535,29 +583,55 @@ impl Transport {
                 Some(pending) if sequence == pending.sequence && !pending.done => pending,
                 _ => return Err(NOT_SUPPORTED),
             };
-            // With flags bit 1 the original copies 0x10 bytes into a buffer
-            // of its own: the caller's request keeps what was posted.
-            let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
-            if flags & 2 != 0 {
-                let mut short = [0u8; 0x10];
-                io.surface_read(source, &mut short)?;
-            } else {
-                // A caller's buffer shorter than the pending request is a
-                // refusal, never an index past its end.
-                let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
-                io.surface_read(source, target)?;
+            let short = flags & 2 != 0;
+            if !short && reply.len() < pending.bytes {
+                return Err(INVALID_STATE);
             }
-            io.read32(pending.queue.head())?;
-            if let Some(memory) = self.memory.as_mut() {
-                memory
-                    .release(u32::from(pending.heap_offset))
-                    .map_err(|_| INVALID_STATE)?;
-            }
-            self.pending = Some(Pending {
-                done: true,
+            let pending = Pending {
+                reply_short: Some(short),
                 ..pending
-            });
+            };
+            self.pending = Some(pending);
+            self.read_reply_payload(io, reply, pending)?;
         }
+    }
+
+    fn read_reply_payload<S: Io>(
+        &mut self,
+        io: &mut S,
+        reply: &mut [u8],
+        pending: Pending,
+    ) -> Result<(), NvStatus> {
+        // The message tail has advanced. The command still owns its
+        // request buffer until retire_reply releases the heap slot.
+        let source = pending.queue.offset() + pending.index * COMMAND_ELEMENT + REQUEST_OFFSET;
+        if pending.reply_short.ok_or(INVALID_STATE)? {
+            let mut short = [0u8; 0x10];
+            io.surface_read(source, &mut short)?;
+        } else {
+            let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
+            io.surface_read(source, target)?;
+        }
+        self.pending = Some(Pending {
+            reply_read: true,
+            ..pending
+        });
+        self.retire_reply(io, pending)
+    }
+
+    fn retire_reply<S: Io>(&mut self, io: &mut S, pending: Pending) -> Result<(), NvStatus> {
+        io.read32(self.command_head(pending.queue))?;
+        if let Some(memory) = self.memory.as_mut() {
+            memory
+                .release(u32::from(pending.heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+        }
+        self.pending = Some(Pending {
+            reply_read: true,
+            done: true,
+            ..pending
+        });
+        Ok(())
     }
 
     /// What a wait pass runs when the PMU interrupt was pending.
@@ -629,6 +703,13 @@ impl Transport {
         if self.failed {
             return Err(INVALID_STATE);
         }
+        if let Some(pending) = self.pending {
+            if !pending.reply_read || pending.done {
+                return Err(INVALID_STATE);
+            }
+            self.retire_reply(io, pending)?;
+            self.pending = None;
+        }
         if request.len() < 0x10 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -651,37 +732,65 @@ impl Transport {
         if heap_bytes >= COMMAND_ELEMENT as usize {
             return Ok(NO_MEMORY);
         }
+        let head = self.command_head(queue);
+        let index = io.read32(head)?;
+        io.read32(head)?;
+        io.read32(head)?;
+        if index >= ELEMENTS {
+            return Err(INVALID_STATE);
+        }
         let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
         let heap_offset = match memory.allocate(heap_bytes as u16) {
             Allocation::Allocated { offset } => u16::try_from(offset).map_err(|_| INVALID_STATE)?,
             _ => return Err(NOT_SUPPORTED),
         };
-        self.last_sequence = sequence;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        if index >= ELEMENTS {
-            return Err(INVALID_STATE);
-        }
-        let (header, _) =
+        let staged =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
-        io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+                .ok_or(INVALID_STATE)
+                .and_then(|(header, _)| {
+                    io.surface_write_command(
+                        queue.offset() + index * COMMAND_ELEMENT,
+                        &header,
+                        request,
+                    )?;
+                    io.bus_flush()
+                });
+        if let Err(error) = staged {
+            // The queue head still names the same slot. Firmware cannot
+            // consume a request that has not been published.
+            memory
+                .release(u32::from(heap_offset))
+                .map_err(|_| INVALID_STATE)?;
+            return Err(error);
+        }
+        self.last_sequence = sequence;
+        if let Err(error) = io.write32(head, (index + 1) % ELEMENTS) {
+            // The write may have reached the GPU despite the error.
+            self.failed = true;
+            return Err(error);
+        }
         self.pending = Some(Pending {
             queue,
             sequence,
             index,
             heap_offset,
             bytes: request.len(),
+            reply_short: None,
+            reply_read: false,
             done: false,
         });
-        // The pending record ends with this call on every exit: a provider
-        // failure inside the wait must not leave it for a later caller's
-        // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
-        self.pending = None;
+        let retired = self.pending.is_some_and(|pending| pending.done);
+        // A fully read reply needs only the queue-head check and heap
+        // release. Retrying those operations never touches a caller buffer.
+        if waited.is_ok()
+            || !self
+                .pending
+                .is_some_and(|pending| pending.reply_read && !pending.done)
+        {
+            self.pending = None;
+            self.failed |= waited.is_err() && !retired;
+        }
         let status = waited?;
         if status != NvStatus::OK {
             // The original cancels the sequence and keeps the PMU's memory.
@@ -703,22 +812,37 @@ impl Transport {
     ) -> Result<NvStatus, NvStatus> {
         let done = |transport: &Self| transport.pending.is_some_and(|pending| pending.done);
         loop {
-            if io.interrupt_pass()? {
-                self.pass(io, request)?;
-            }
+            self.reply_pass(io, request)?;
             if done(self) {
                 return Ok(NvStatus::OK);
             }
             let status = io.timeout_check(timeout, REPLY_CHECK_LINE)?;
             if status == TIMEOUT {
-                if io.interrupt_pass()? {
-                    self.pass(io, request)?;
-                }
+                self.reply_pass(io, request)?;
                 return Ok(if done(self) { NvStatus::OK } else { TIMEOUT });
             }
             if status != NvStatus::OK {
                 return Err(NOT_SUPPORTED);
             }
+        }
+    }
+
+    fn reply_pass<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> Result<(), NvStatus> {
+        let needs_payload =
+            |pending: &Pending| pending.reply_short.is_some() && !pending.reply_read;
+        let result = if let Some(pending) = self.pending.filter(needs_payload) {
+            self.read_reply_payload(io, request, pending)
+        } else if io.interrupt_pass()? {
+            self.pass(io, request)
+        } else {
+            Ok(())
+        };
+        if self.pending.as_ref().is_some_and(needs_payload) {
+            // Retry under execute's existing deadline while its reply buffer
+            // and the command's heap slot are still owned by this request.
+            Ok(())
+        } else {
+            result
         }
     }
 
@@ -735,6 +859,24 @@ impl Transport {
         let status = self.falcon_request_body(io, falcon, flags, region);
         io.gpu_section(false)?;
         status
+    }
+
+    /// Record WPR ownership only after the PMU acknowledges the region command.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if self.region_sent {
+            return Ok(NvStatus::OK);
+        }
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        self.region_sent = status == NvStatus::OK;
+        Ok(status)
     }
 
     fn falcon_request_body<S: Io>(
@@ -756,15 +898,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);

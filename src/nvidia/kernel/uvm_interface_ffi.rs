@@ -26,6 +26,10 @@ use nv_rs_core::uvm::interface_dispatch::{
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -51,6 +55,24 @@ impl Drop for LockGuard {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct NodeLockGuard;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl NodeLockGuard {
+    unsafe fn acquire() -> Self {
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for NodeLockGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
 
@@ -1158,28 +1180,38 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
         if retained_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         match iface.retain_channel(va_space, user_client, user_channel) {
             Ok(h) => {
                 *retained_out = h;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                let ch_lookup = match crate::rmapi_node::lookup_channel(
+                    user_client,
+                    user_channel,
+                    iface.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu),
+                    None,
+                ) {
                     Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
+                    // Only the missing native channel case uses the bridge's
+                    // synthetic context. A failed native context lookup must
+                    // release the reference and return the actual error.
+                    Err(st) if st == nv_rs_core::rmapi::status::INVALID_CHANNEL => None,
+                    Err(st) => {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
-                    Err(_) => None,
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -1196,10 +1228,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface
@@ -1229,7 +1261,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
         if count > 0 && (resource_ids.is_null() || resource_vas.is_null()) {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         let st = iface.bind_channel_resources(retained_channel, count);
         if st != NvStatus::OK {
@@ -1272,7 +1308,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
     immediate: bool,
 ) -> u32 {
     unsafe {
+        // The node lock serializes PRAMIN access. Acquire it after the RM
+        // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
         if let Some((_va_space, user_client, user_channel)) =
