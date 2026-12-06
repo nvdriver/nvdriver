@@ -731,6 +731,60 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return 0;
 #endif
 }
+int nv_rs_pci_bar1_copy_from_vram(struct nv_rs_pci *p, u64 offset, void *dst, u64 bytes)
+{
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    if (!p || !dst || !bytes || ((offset | bytes) & 3)) return -EINVAL;
+    return -ENODEV;
+#else
+    u64 done = 0;
+
+    if (!p || !dst || !bytes || ((offset | bytes) & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+        !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+        offset > pci_resource_len(p->pdev, 1) - bytes)
+        return -ENXIO;
+    while (done < bytes) {
+        u64 chunk = min_t(u64, bytes - done, 2ULL << 20);
+        void __iomem *va = ioremap_wc(pci_resource_start(p->pdev, 1) + offset + done, chunk);
+        if (!va) return -ENOMEM;
+        memcpy_fromio((u8 *)dst + done, va, chunk);
+        iounmap(va);
+        done += chunk;
+        cond_resched();
+    }
+    return 0;
+#endif
+}
+int nv_rs_pci_bar1_copy_to_vram(struct nv_rs_pci *p, u64 offset, const void *src, u64 bytes)
+{
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    if (!p || !src || !bytes || ((offset | bytes) & 3)) return -EINVAL;
+    return -ENODEV;
+#else
+    u64 done = 0;
+
+    if (!p || !src || !bytes || ((offset | bytes) & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+        !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+        offset > pci_resource_len(p->pdev, 1) - bytes)
+        return -ENXIO;
+    while (done < bytes) {
+        u64 chunk = min_t(u64, bytes - done, 2ULL << 20);
+        void __iomem *va = ioremap_wc(pci_resource_start(p->pdev, 1) + offset + done, chunk);
+        if (!va) return -ENOMEM;
+        memcpy_toio(va, (const u8 *)src + done, chunk);
+        nv_rs_pci_context_wc_flush();
+        (void)readl((const char __iomem *)va + chunk - 4);
+        iounmap(va);
+        done += chunk;
+        cond_resched();
+    }
+    return 0;
+#endif
+}
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
 #if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)

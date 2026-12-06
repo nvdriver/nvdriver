@@ -642,9 +642,15 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
             | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
                 Some((false, obj.gpu, pages, obj.size, 0))
             }
+            nv_rs_core::rmapi::memory::Backing::Gtt {
+                pages, pte_kind, ..
+            } => Some((false, obj.gpu, pages, obj.size, pte_kind)),
             nv_rs_core::rmapi::memory::Backing::Video {
                 offset, pte_kind, ..
-            } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
+            } => {
+                (&mut *ptr).classes.memory.set_pinned(client, handle, true);
+                Some((true, obj.gpu, offset, obj.size, pte_kind))
+            }
             _ => None,
         }
     }
@@ -4548,6 +4554,55 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
             return EINVAL;
         }
         (&mut *node).gpus.force_p2p = force_p2p;
+        0
+    }
+}
+
+/// Configures runtime GTT spillover (`gtt`) and LRU VRAM eviction (`vram_eviction`).
+///
+/// # Safety
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock` or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_gtt_policy(
+    node: *mut Node,
+    gtt: bool,
+    vram_eviction: bool,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).set_gtt_policy(gtt, vram_eviction);
+        0
+    }
+}
+
+/// Copies live GTT spillover and VRAM eviction statistics into `out`.
+///
+/// # Safety
+/// `node` was initialized, `out` is valid writable memory, and the caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_get_gtt_stats(
+    node: *mut Node,
+    out: *mut nv_rs_core::rmapi::memory::GttStats,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out.is_null() {
+            return EINVAL;
+        }
+        let s = (&*node).gtt_stats();
+        core::ptr::write(core::ptr::addr_of_mut!((*out).gtt_allocations), s.gtt_allocations);
+        core::ptr::write(core::ptr::addr_of_mut!((*out).gtt_bytes_current), s.gtt_bytes_current);
+        core::ptr::write(core::ptr::addr_of_mut!((*out).evictions), s.evictions);
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*out).evicted_bytes_current),
+            s.evicted_bytes_current,
+        );
+        core::ptr::write(core::ptr::addr_of_mut!((*out).promotions), s.promotions);
+        core::ptr::write(
+            core::ptr::addr_of_mut!((*out).migration_failures),
+            s.migration_failures,
+        );
         0
     }
 }

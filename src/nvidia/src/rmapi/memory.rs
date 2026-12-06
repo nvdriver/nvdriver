@@ -49,6 +49,25 @@ pub const CLASS_USERMODE: u32 = 0xc361;
 pub const CLASS_SUBDEVICE_MASTER: u32 = 0x90e6;
 /// `NV_MEMORY_ALLOCATION_PARAMS`.
 pub const PARAMS: usize = 128;
+
+/// Runtime opt-in policy for GTT spillover (`gtt=1`) and LRU VRAM eviction (`vram_eviction=1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GttPolicy {
+    pub gtt: bool,
+    pub vram_eviction: bool,
+}
+
+/// Live accounting counters for GTT spillover, VRAM eviction, and promotion.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GttStats {
+    pub gtt_allocations: u64,
+    pub gtt_bytes_current: u64,
+    pub evictions: u64,
+    pub evicted_bytes_current: u64,
+    pub promotions: u64,
+    pub migration_failures: u64,
+}
 /// `NV_OS_DESC_MEMORY_ALLOCATION_PARAMS`.
 pub const OS_DESCRIPTOR_PARAMS: usize = 40;
 /// 0xd01 `NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE` (12 bytes: handle, flags, type).
@@ -1371,6 +1390,105 @@ fn video_request<A: RmAlloc>(
     })
 }
 
+/// What a GTT spillover allocation of `0x40` (`NV01_MEMORY_LOCAL_USER`) grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GttGrant {
+    pub size: u64,
+    pub page: u64,
+    pub pte_kind: u8,
+}
+
+fn is_video_params_pinned_inner(params: &Params) -> bool {
+    if params.flags
+        & (FLAG_FIXED | FLAG_USE_BEGIN_END | FLAG_PROTECTED | FLAG_WPR1 | FLAG_WPR2 | FLAG_VIRTUAL)
+        != 0
+    {
+        return true;
+    }
+    if params.physicality() == 2 {
+        return true;
+    }
+    if matches!(params.kind, 1 | 3 | 5 | 8 | 13 | 16) {
+        return true;
+    }
+    if params.attr2 & 0x4_0000 != 0 {
+        return true;
+    }
+    if (params.attr >> 12) & 3 == 1 {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when a `0x40` allocation request carries pinning constraints (fixed offset,
+/// explicit contiguous physicality, display/ISO/depth/notifier surface, or required compression)
+/// that forbid GTT spillover or VRAM eviction.
+pub fn is_video_params_pinned(block: &[u8]) -> bool {
+    if block.len() < PARAMS {
+        return true;
+    }
+    let params = Params::read(block);
+    is_video_params_pinned_inner(&params)
+}
+
+/// Validates a `0x40` (`NV01_MEMORY_LOCAL_USER`) request for GTT system-memory spillover when
+/// `gtt=1` and VRAM cannot satisfy it. Non-relocatable requests return `Err(status::NO_MEMORY)`.
+pub fn gtt_video_fallback(block: &mut [u8]) -> Result<GttGrant, NvStatus> {
+    let mut params = Params::read(block);
+    validate(&mut params)?;
+    if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if params.attr2 >> 25 & 3 == 1 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if is_video_params_pinned_inner(&params) {
+        return Err(status::NO_MEMORY);
+    }
+    let (mut attr, mut attr2) = (params.attr, params.attr2);
+    let page = page_size(
+        Space::Framebuffer,
+        params.size,
+        params.format,
+        &mut attr,
+        &mut attr2,
+    );
+    if page == 0 {
+        return Err(status::INVALID_STATE);
+    }
+    let frame_page = page.max(FRAME);
+    let mut size = params.size;
+    let size_align = alignment(&mut size, requested_alignment(&params), params.flags, attr)?;
+    let align = size_align.max(frame_page);
+    if !align.is_power_of_two() || align > frame_page {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let pages = size.div_ceil(frame_page);
+    if pages == 0 || pages > u64::from(u32::MAX) {
+        return Err(status::NO_MEMORY);
+    }
+    let bytes = pages * frame_page;
+    params.set_physicality(1);
+    let (page, _) = resources(&mut params, Space::Framebuffer)?;
+    if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if params.attr2 >> 29 & 3 != 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if params.attr2 >> 8 & 3 == 2 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    params.offset = 0;
+    params.limit = params.size.wrapping_sub(1);
+    params.write(block);
+    Ok(GttGrant {
+        size: bytes,
+        page,
+        pte_kind: params.format as u8,
+    })
+}
+
 /// What a system memory request asks of the operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct System {
@@ -1750,6 +1868,21 @@ pub trait OsMemory {
     fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64>;
     /// `nv_add_mapping_context_to_file` on the control node's state.
     fn add_context(&mut self, context: &MappingContext) -> NvStatus;
+    /// Attaches a CPU mmap context for a `Backing::Gtt` `0x40` object, accepting either a
+    /// control-node fd or a device-node fd belonging to `gpu`.
+    fn add_gtt_context(&mut self, _gpu: u32, context: &MappingContext) -> NvStatus {
+        self.add_context(context)
+    }
+    /// Pre-validates / pre-maps DMA addresses for `count` 4 KiB pages on `gpu` so later
+    /// GPU PTE writes cannot fail partway through due to IOMMU/DMA mapping errors.
+    fn preflight_dma_pages(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _count: u64,
+    ) -> Result<(), NvStatus> {
+        Ok(())
+    }
     /// `os_lock_user_pages`.
     fn lock_user_pages(
         &mut self,
@@ -2014,6 +2147,14 @@ pub enum Backing {
         pages: OsToken,
         writable: bool,
     },
+    /// System-RAM pages backing a `0x40` (`NV01_MEMORY_LOCAL_USER`) allocation placed in
+    /// GTT (`gtt=1`) or evicted from VRAM (`vram_eviction=1`).
+    Gtt {
+        pages: OsToken,
+        page: u64,
+        pte_kind: u8,
+        evicted: bool,
+    },
 }
 
 /// One memory object (the resource server holds its handle).
@@ -2075,6 +2216,14 @@ pub struct DmaMapping {
     /// True when this dynamic DMA mapping owns/reserves VA space directly (e.g. un-ranged `0x70`
     /// `NV01_MEMORY_VIRTUAL`); false for sub-mappings inside an already-ranged `Backing::Virtual`.
     pub reserves_va: bool,
+    /// Device or subdevice handle passed to `NV_ESC_RM_MAP_MEMORY_DMA`.
+    pub device: u32,
+    /// Resolved memory handle (after `ContextDma` unwrapping) for in-place PTE migration.
+    pub mem_handle: u32,
+    /// Page-aligned byte offset within `mem_handle`.
+    pub mem_offset: u64,
+    /// Effective GPU PTE kind installed for this mapping.
+    pub pte_kind: u8,
 }
 
 pub const OBJECTS: usize = 2560;
@@ -2089,6 +2238,13 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
     dma_refs_disabled: bool,
+    /// Per-`objects`-slot pin flag (non-zero when ineligible for VRAM eviction).
+    obj_pinned: DynVec<u8, A>,
+    /// Per-`objects`-slot monotonic LRU tick for victim selection.
+    obj_lru: DynVec<u64, A>,
+    lru_clock: u64,
+    pub policy: GttPolicy,
+    pub gtt_stats: GttStats,
     pub mappings: Slab<Mapping, 0, A>,
     pub dma_mappings: Slab<DmaMapping, 0, A>,
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
@@ -2129,9 +2285,8 @@ impl<A: RmAlloc> Default for Table<A> {
 /// OS pages, pinned user range, or GPU VRAM extent.
 pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
     match (a, b) {
-        (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {
-            pa != 0 && pa == pb
-        }
+        (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. })
+        | (Backing::Gtt { pages: pa, .. }, Backing::Gtt { pages: pb, .. }) => pa != 0 && pa == pb,
         (Backing::UserPages { lock: la, .. }, Backing::UserPages { lock: lb, .. }) => {
             la != 0 && la == lb
         }
@@ -2160,6 +2315,21 @@ impl<A: RmAlloc> Table<A> {
             obj_index: HandleIndex::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
+            obj_pinned: DynVec::new(),
+            obj_lru: DynVec::new(),
+            lru_clock: 0,
+            policy: GttPolicy {
+                gtt: false,
+                vram_eviction: false,
+            },
+            gtt_stats: GttStats {
+                gtt_allocations: 0,
+                gtt_bytes_current: 0,
+                evictions: 0,
+                evicted_bytes_current: 0,
+                promotions: 0,
+                migration_failures: 0,
+            },
             mappings: Slab::new(),
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
@@ -2948,6 +3118,10 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va: true,
+            device: 0,
+            mem_handle: 0,
+            mem_offset: 0,
+            pte_kind: 0,
         })?;
         Some((base, slot))
     }
@@ -3020,6 +3194,10 @@ impl<A: RmAlloc> Table<A> {
             last,
             mapped_size,
             reserves_va,
+            device: 0,
+            mem_handle: 0,
+            mem_offset: 0,
+            pte_kind: 0,
         };
         match self.insert_dma_mapping(new_mapping) {
             Some(slot) => Some((slot, prev)),
@@ -3145,6 +3323,7 @@ impl<A: RmAlloc> Table<A> {
         let mut remaining = removed;
         remaining.base = new_base;
         remaining.mapped_size = mapped_size - aligned_req;
+        remaining.mem_offset = remaining.mem_offset.saturating_add(aligned_req);
         if self.insert_dma_mapping(remaining).is_none() {
             let _ = self.insert_dma_mapping(removed);
             return Err(status::INSUFFICIENT_RESOURCES);
@@ -3188,6 +3367,23 @@ impl<A: RmAlloc> Table<A> {
                 self.dma_refs[slot] = 0;
             }
         }
+        while self.obj_pinned.len() <= slot {
+            if !self.obj_pinned.try_push(0) {
+                break;
+            }
+        }
+        if slot < self.obj_pinned.len() {
+            self.obj_pinned[slot] = 0;
+        }
+        let tick = self.next_lru_tick();
+        while self.obj_lru.len() <= slot {
+            if !self.obj_lru.try_push(0) {
+                break;
+            }
+        }
+        if slot < self.obj_lru.len() {
+            self.obj_lru[slot] = tick;
+        }
         self.video_cache_on_add(object.gpu, object.backing);
         if let Backing::Virtual {
             space,
@@ -3220,6 +3416,12 @@ impl<A: RmAlloc> Table<A> {
         self.obj_index.remove(client, handle, slot);
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
+        }
+        if slot < self.obj_pinned.len() {
+            self.obj_pinned[slot] = 0;
+        }
+        if slot < self.obj_lru.len() {
+            self.obj_lru[slot] = 0;
         }
         self.video_cache_on_remove(removed.gpu, removed.backing);
         if let Backing::Virtual {
@@ -3559,6 +3761,239 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+
+    pub fn set_policy(&mut self, policy: GttPolicy) {
+        self.policy = policy;
+    }
+
+    pub fn policy(&self) -> GttPolicy {
+        self.policy
+    }
+
+    fn next_lru_tick(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
+    }
+
+    pub fn touch_lru(&mut self, client: u32, handle: u32) {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return;
+        };
+        let tick = self.next_lru_tick();
+        if slot < self.obj_lru.len() {
+            self.obj_lru[slot] = tick;
+        }
+    }
+
+    pub fn set_pinned(&mut self, client: u32, handle: u32, pinned: bool) {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return;
+        };
+        while self.obj_pinned.len() <= slot {
+            if !self.obj_pinned.try_push(0) {
+                return;
+            }
+        }
+        self.obj_pinned[slot] = u8::from(pinned);
+    }
+
+    fn is_pinned_slot(&self, slot: usize) -> bool {
+        self.obj_pinned.as_slice().get(slot).copied().unwrap_or(0) != 0
+    }
+
+    pub fn is_pinned(&self, client: u32, handle: u32) -> bool {
+        self.obj_slot(client, handle)
+            .is_some_and(|slot| self.is_pinned_slot(slot))
+    }
+
+    pub fn set_dma_mapping_target(
+        &mut self,
+        slot: usize,
+        device: u32,
+        mem_handle: u32,
+        mem_offset: u64,
+        pte_kind: u8,
+    ) {
+        if let Some(m) = self
+            .dma_mappings
+            .as_mut_slice()
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+        {
+            m.device = device;
+            m.mem_handle = mem_handle;
+            m.mem_offset = mem_offset;
+            m.pte_kind = pte_kind;
+        }
+    }
+
+    pub fn has_cpu_mapping(&self, client: u32, memory: u32) -> bool {
+        self.mappings
+            .iter()
+            .flatten()
+            .any(|m| m.client == client && m.memory == memory)
+    }
+
+    pub fn has_other_holder(&self, gpu: u32, client: u32, handle: u32, backing: Backing) -> bool {
+        self.objects.iter().flatten().any(|obj| {
+            (obj.client != client || obj.handle != handle)
+                && backing_shares_resource(obj.gpu, obj.backing, gpu, backing)
+        }) || self
+            .export_pins
+            .iter()
+            .flatten()
+            .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
+    }
+
+    /// Selects the coldest relocatable `Backing::Video` object on `gpu` for eviction.
+    pub fn select_eviction_victim(
+        &self,
+        gpu: u32,
+        exclude_pinned: impl Fn(u32, u32) -> bool,
+    ) -> Option<(u32, u32)> {
+        let mut best: Option<(u64, u32, u32)> = None;
+        for (slot, slot_opt) in self.objects.as_slice().iter().enumerate() {
+            let Some(obj) = slot_opt else {
+                continue;
+            };
+            if obj.gpu != gpu || obj.handle == 0 || obj.duped || obj.p2p != 0 {
+                continue;
+            }
+            let Backing::Video { offset, bytes, .. } = obj.backing else {
+                continue;
+            };
+            if bytes == 0 || (bytes & 0xfff) != 0 || (offset & 0xfff) != 0 {
+                continue;
+            }
+            if self.is_pinned_slot(slot)
+                || self.has_cpu_mapping(obj.client, obj.handle)
+                || self.has_other_holder(gpu, obj.client, obj.handle, obj.backing)
+                || exclude_pinned(obj.client, obj.handle)
+            {
+                continue;
+            }
+            let tick = self.obj_lru.as_slice().get(slot).copied().unwrap_or(0);
+            if best.is_none_or(|(best_tick, _, _)| tick < best_tick) {
+                best = Some((tick, obj.client, obj.handle));
+            }
+        }
+        best.map(|(_, client, handle)| (client, handle))
+    }
+
+    pub fn collect_dma_mapping_slots_for(
+        &self,
+        client: u32,
+        mem_handle: u32,
+        out: &mut DynVec<usize, A>,
+    ) -> Result<(), NvStatus> {
+        out.clear();
+        for (slot, m_opt) in self.dma_mappings.as_slice().iter().enumerate() {
+            let Some(m) = m_opt else {
+                continue;
+            };
+            if m.client == client
+                && (m.mem_handle == mem_handle || (m.mem_handle == 0 && m.memory == mem_handle))
+                && !out.try_push(slot)
+            {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit_evict_to_gtt(
+        &mut self,
+        client: u32,
+        handle: u32,
+        pages: OsToken,
+    ) -> Option<Backing> {
+        let slot = self.obj_slot(client, handle)?;
+        let obj = self.objects[slot]?;
+        let Backing::Video { page, pte_kind, .. } = obj.backing else {
+            return None;
+        };
+        let old = obj.backing;
+        if let Some(entry) = self.objects[slot].as_mut() {
+            entry.backing = Backing::Gtt {
+                pages,
+                page,
+                pte_kind,
+                evicted: true,
+            };
+        }
+        self.video_cache_on_remove(obj.gpu, old);
+        self.release_video_scatter(old);
+        self.gtt_stats.evictions = self.gtt_stats.evictions.saturating_add(1);
+        Some(old)
+    }
+
+    pub fn commit_promote_to_video(
+        &mut self,
+        client: u32,
+        handle: u32,
+        granted: Video,
+        pte_kind: u8,
+    ) -> Option<OsToken> {
+        let slot = self.obj_slot(client, handle)?;
+        let obj = self.objects[slot]?;
+        let Backing::Gtt { pages, .. } = obj.backing else {
+            return None;
+        };
+        let new_backing = Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind,
+            scatter_id: granted.scatter_id,
+        };
+        if let Some(entry) = self.objects[slot].as_mut() {
+            entry.backing = new_backing;
+            entry.size = granted.size;
+        }
+        self.video_cache_on_add(obj.gpu, new_backing);
+        let tick = self.next_lru_tick();
+        if slot < self.obj_lru.len() {
+            self.obj_lru[slot] = tick;
+        }
+        self.gtt_stats.promotions = self.gtt_stats.promotions.saturating_add(1);
+        Some(pages)
+    }
+
+    /// Returns a snapshot of GTT spillover / eviction statistics with deduplicated live byte gauges.
+    pub fn gtt_stats(&self) -> GttStats {
+        let mut gtt_bytes = 0u64;
+        let mut evicted_bytes = 0u64;
+        let objs = self.objects.as_slice();
+        for (i, slot) in objs.iter().enumerate() {
+            let Some(obj) = slot else {
+                continue;
+            };
+            let Backing::Gtt { pages, evicted, .. } = obj.backing else {
+                continue;
+            };
+            if pages == 0 {
+                continue;
+            }
+            let seen = objs[..i]
+                .iter()
+                .flatten()
+                .any(|prev| matches!(prev.backing, Backing::Gtt { pages: p, .. } if p == pages));
+            if !seen {
+                gtt_bytes = gtt_bytes.saturating_add(obj.size);
+                if evicted {
+                    evicted_bytes = evicted_bytes.saturating_add(obj.size);
+                }
+            }
+        }
+        GttStats {
+            gtt_allocations: self.gtt_stats.gtt_allocations,
+            gtt_bytes_current: gtt_bytes,
+            evictions: self.gtt_stats.evictions,
+            evicted_bytes_current: evicted_bytes,
+            promotions: self.gtt_stats.promotions,
+            migration_failures: self.gtt_stats.migration_failures,
+        }
+    }
 }
 
 /// Releases what an object holds, in the order the original calls the operating system.
@@ -3587,6 +4022,10 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
         } => {
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
+        }
+        Backing::Gtt { pages, .. } => {
+            os.flush_gpu_cache(object.gpu);
+            os.free_pages(object.gpu, pages, object.size / PAGE_4K, false, 0);
         }
     }
 }
@@ -4923,5 +5362,99 @@ mod tests {
         check(&mut table, 1, 0x10);
         table.drop_orphans(1, 0x10);
         check(&mut table, 1, 0x10);
+    }
+
+    #[test]
+    fn gtt_video_fallback_rejects_pinned_and_accepts_relocatable() {
+        let mut reloc = make_video_block(0x10_0000, 3, 0, 0);
+        let grant = gtt_video_fallback(&mut reloc).expect("ALLOW_NONCONTIGUOUS should spill");
+        assert_eq!(grant.size, 0x10_0000);
+        assert_eq!(grant.page, PAGE_64K);
+        assert_eq!(Params::read(&reloc).physicality(), 1);
+        assert_eq!(Params::read(&reloc).offset, 0);
+
+        let mut contig = make_video_block(0x10_0000, 2, 0, 0);
+        assert_eq!(gtt_video_fallback(&mut contig), Err(status::NO_MEMORY));
+
+        let mut fixed = make_video_block(0x10_0000, 3, FLAG_FIXED, 0);
+        assert_eq!(gtt_video_fallback(&mut fixed), Err(status::NO_MEMORY));
+
+        let mut iso = make_video_block(0x10_0000, 3, 0, 0);
+        put(&mut iso, 4, 8); // PRIMARY surface kind
+        assert_eq!(gtt_video_fallback(&mut iso), Err(status::NO_MEMORY));
+
+        let mut depth = make_video_block(0x10_0000, 3, 0, 0);
+        put(&mut depth, 4, 1); // DEPTH kind
+        put(&mut depth, 24, (3 << 27) | 4); // Z24S8
+        assert_eq!(gtt_video_fallback(&mut depth), Err(status::NO_MEMORY));
+    }
+
+    #[test]
+    fn table_lru_victim_selection_and_evict_promote_stats() {
+        let mut table: Table = Table::new();
+        let make_vid = |client: u32, handle: u32, offset: u64, bytes: u64| Object {
+            client,
+            handle,
+            gpu: 1,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_64K,
+                pte_kind: 0x06,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        table.insert(make_vid(1, 10, 0x10_0000, 0x10_0000)).unwrap();
+        table.insert(make_vid(1, 11, 0x20_0000, 0x10_0000)).unwrap();
+        table.insert(make_vid(1, 12, 0x30_0000, 0x10_0000)).unwrap();
+
+        // Pin 10, touch 11 so 12 becomes coldest eligible victim.
+        table.set_pinned(1, 10, true);
+        table.touch_lru(1, 11);
+        assert_eq!(table.select_eviction_victim(1, |_, _| false), Some((1, 12)));
+
+        // Adding a CPU mapping on 12 skips it and selects 11.
+        table
+            .add_mapping(Mapping {
+                client: 1,
+                memory: 12,
+                address: 0x1000,
+                video: true,
+                kernel: false,
+                phys_only: false,
+                userd_cookie: 0,
+            })
+            .unwrap();
+        assert_eq!(table.select_eviction_victim(1, |_, _| false), Some((1, 11)));
+
+        // Evict 11 -> Gtt and verify stats + promote back to Video.
+        assert!(table.commit_evict_to_gtt(1, 11, 0xfeed_0001).is_some());
+        let st = table.gtt_stats();
+        assert_eq!(st.evictions, 1);
+        assert_eq!(st.gtt_bytes_current, 0x10_0000);
+        assert_eq!(st.evicted_bytes_current, 0x10_0000);
+
+        let old_pages = table
+            .commit_promote_to_video(
+                1,
+                11,
+                Video {
+                    offset: 0x40_0000,
+                    size: 0x10_0000,
+                    page: PAGE_64K,
+                    pte_kind: 0x06,
+                    scatter_id: 0,
+                },
+                0x06,
+            )
+            .unwrap();
+        assert_eq!(old_pages, 0xfeed_0001);
+        let st2 = table.gtt_stats();
+        assert_eq!(st2.promotions, 1);
+        assert_eq!(st2.gtt_bytes_current, 0);
+        assert_eq!(st2.evicted_bytes_current, 0);
     }
 }

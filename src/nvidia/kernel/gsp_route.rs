@@ -2868,6 +2868,36 @@ fn map_dma_ga10x_no_flush(
             }
             r
         }
+        nv_rs_core::rmapi::memory::Backing::Gtt {
+            pages, pte_kind, ..
+        } => {
+            let kind = resolve_kind(pte_kind);
+            let start_pg = aligned_off >> 12;
+            let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
+            let mut r = Ok(());
+            while mapped_pages < pages_n {
+                let n = (pages_n - mapped_pages).min(64);
+                let ptr = batch.as_mut_ptr().cast::<u64>();
+                if unsafe {
+                    nv_rs_rmapi_os_page_dma_batch(mem.gpu, pages, start_pg + mapped_pages, n, ptr)
+                } != 0
+                {
+                    r = Err(ST_INVALID_STATE);
+                    break;
+                }
+                let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
+                attempted_pages = mapped_pages.saturating_add(n);
+                if g.mem
+                    .map4k_range_sysmem(root, va + (mapped_pages << 12), dmas, kind)
+                    .is_err()
+                {
+                    r = Err(ST_NO_MEMORY);
+                    break;
+                }
+                mapped_pages += n;
+            }
+            r
+        }
         _ => return Ok(None),
     };
     if let Err(st) = res {
@@ -3296,6 +3326,7 @@ fn exec_mm_op(
                 va,
             ) {
                 Ok(Some(root)) => {
+                    node.classes.memory.set_pinned(mm.client, resolved_phys, true);
                     if dirty_root.is_some_and(|r| r != root) {
                         flush_dirty_vas(g, dirty_root);
                     }
@@ -5843,6 +5874,169 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
 /// Zeroes newly allocated video memory of a GA10x GPU. `None`: not one.
 pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
+}
+
+pub(crate) fn ga10x_is_memory_pinned(gpu: u32, client: u32, handle: u32) -> bool {
+    let Some(g) = ga10x::get(gpu) else {
+        return false;
+    };
+    objs::channel_using_memory(g, client, handle).is_some()
+}
+
+#[inline(never)]
+pub(crate) fn ga10x_quiesce_client(gpu: u32, client: u32) -> Option<u32> {
+    let g = ga10x::get(gpu)?;
+    let mut tsgs = core::mem::MaybeUninit::<[u32; 32]>::uninit();
+    let mut n = 0usize;
+    let ptr = tsgs.as_mut_ptr().cast::<u32>();
+    for m in table()[..mirror_hi()].iter() {
+        if m.used && m.gpu == gpu && m.client == client && m.class == 0xa06c && n < 32 {
+            unsafe { ptr.add(n).write(m.object) };
+            n += 1;
+        }
+    }
+    let slice = unsafe { core::slice::from_raw_parts(ptr, n) };
+    for &tsg_handle in slice {
+        let mut pr = [0u8; 8];
+        pr[0] = 1; // bWait = NV_TRUE
+        pr[1] = 1; // bManualTimeout = NV_TRUE
+        wr(&mut pr, 4, 5_000);
+        if let Err((e, _)) = g.rm_control_staged(
+            client,
+            tsg_handle,
+            nv_rs_core::gpu_nice::CMD_TSG_PREEMPT,
+            &mut pr,
+        ) {
+            return Some(status(Err(e)));
+        }
+    }
+    if g.mem.fb_flush().is_err() {
+        return Some(0x65);
+    }
+    Some(0)
+}
+
+#[inline(never)]
+pub(crate) fn ga10x_copy_vram_to_sysmem(
+    gpu: u32,
+    vram_phys: u64,
+    pages: u64,
+    sys_offset: u64,
+    bytes: u64,
+) -> Option<u32> {
+    let g = ga10x::get(gpu)?;
+    if g.mem
+        .copy_vram_to_sysmem(vram_phys, pages, sys_offset, bytes)
+        .is_ok()
+    {
+        Some(0)
+    } else {
+        Some(ST_INVALID_STATE)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn ga10x_copy_sysmem_to_vram(
+    gpu: u32,
+    pages: u64,
+    sys_offset: u64,
+    vram_phys: u64,
+    bytes: u64,
+) -> Option<u32> {
+    let g = ga10x::get(gpu)?;
+    if g.mem
+        .copy_sysmem_to_vram(pages, sys_offset, vram_phys, bytes)
+        .is_ok()
+    {
+        Some(0)
+    } else {
+        Some(ST_INVALID_STATE)
+    }
+}
+
+fn ga10x_dma_root(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    dm: &nv_rs_core::rmapi::memory::DmaMapping,
+) -> Option<u64> {
+    if dm.space != 0 {
+        if let Some(root) = objs::vas_root(g, dm.client, dm.space) {
+            return Some(root);
+        }
+    }
+    let dev = if dm.device != 0 {
+        match find(dm.client, dm.device) {
+            Some(d) if d.class == 0x2080 => d.parent,
+            _ => dm.device,
+        }
+    } else {
+        device_of(dm.client, gpu).unwrap_or(0)
+    };
+    if dev != 0 {
+        objs::vas_root(g, dm.client, dev)
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+pub(crate) fn ga10x_remap_dma_to_sysmem(
+    gpu: u32,
+    dm: &nv_rs_core::rmapi::memory::DmaMapping,
+    pages: u64,
+) -> Option<u32> {
+    let g = ga10x::get(gpu)?;
+    let Some(root) = ga10x_dma_root(g, gpu, dm) else {
+        return Some(0);
+    };
+    let pages_n = dm.mapped_size >> 12;
+    let start_pg = dm.mem_offset >> 12;
+    let mut mapped_pages = 0u64;
+    let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
+    while mapped_pages < pages_n {
+        let n = (pages_n - mapped_pages).min(64);
+        let ptr = batch.as_mut_ptr().cast::<u64>();
+        if unsafe { nv_rs_rmapi_os_page_dma_batch(gpu, pages, start_pg + mapped_pages, n, ptr) }
+            != 0
+        {
+            return Some(ST_INVALID_STATE);
+        }
+        let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
+        if g.mem
+            .map4k_range_sysmem(root, dm.base + (mapped_pages << 12), dmas, dm.pte_kind)
+            .is_err()
+        {
+            return Some(ST_NO_MEMORY);
+        }
+        mapped_pages += n;
+    }
+    let _ = g.mem.fb_flush();
+    let _ = g.mem.tlb_invalidate(root);
+    Some(0)
+}
+
+#[inline(never)]
+pub(crate) fn ga10x_remap_dma_to_vram(
+    gpu: u32,
+    dm: &nv_rs_core::rmapi::memory::DmaMapping,
+    vram_phys: u64,
+    chunk: u64,
+    va_delta: u64,
+) -> Option<u32> {
+    let g = ga10x::get(gpu)?;
+    let Some(root) = ga10x_dma_root(g, gpu, dm) else {
+        return Some(0);
+    };
+    let pages_n = chunk >> 12;
+    if g.mem
+        .map4k_range_vram(root, dm.base + va_delta, vram_phys, pages_n, dm.pte_kind)
+        .is_err()
+    {
+        return Some(ST_NO_MEMORY);
+    }
+    let _ = g.mem.fb_flush();
+    let _ = g.mem.tlb_invalidate(root);
+    Some(0)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

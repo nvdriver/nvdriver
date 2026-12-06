@@ -5710,6 +5710,405 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
+    #[inline(never)]
+    fn is_memory_pinned_in_gpu(&self, gpu_id: u32, client: u32, handle: u32) -> bool {
+        if client == 0x5f4d_4453 {
+            return true;
+        }
+        if self.classes.channels.channels.iter().flatten().any(|ch| {
+            ch.client == client
+                && (ch.userd_memory == handle || ch.notifier.is_some_and(|n| n.memory == handle))
+        }) {
+            return true;
+        }
+        if self
+            .classes
+            .entries
+            .iter()
+            .flatten()
+            .any(|e| e.client == client && e.kind == Kind::ContextDma && e.instance == handle)
+        {
+            return true;
+        }
+        self.engine.is_memory_hw_pinned(gpu_id, client, handle)
+    }
+
+    #[inline(never)]
+    pub(crate) fn evict_video_object(
+        &mut self,
+        gpu_id: u32,
+        client: u32,
+        handle: u32,
+    ) -> Result<bool, NvStatus> {
+        let Some(obj) = self.classes.memory.find(client, handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        if obj.gpu != gpu_id || obj.handle == 0 || obj.duped || obj.p2p != 0 {
+            return Ok(false);
+        }
+        let Backing::Video { offset, bytes, .. } = obj.backing else {
+            return Ok(false);
+        };
+        if bytes == 0
+            || (bytes & 0xfff) != 0
+            || (offset & 0xfff) != 0
+            || self.classes.memory.is_pinned(client, handle)
+            || self.classes.memory.has_cpu_mapping(client, handle)
+            || self
+                .classes
+                .memory
+                .has_other_holder(gpu_id, client, handle, obj.backing)
+            || self.is_memory_pinned_in_gpu(gpu_id, client, handle)
+        {
+            return Ok(false);
+        }
+
+        let count = bytes / 0x1000;
+        let sys_pages = self.os.alloc_pages(gpu_id, count, 0x1000, false, 0, -1)?;
+        if let Err(st) = self.os.preflight_dma_pages(gpu_id, sys_pages, count) {
+            self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+            self.classes.memory.gtt_stats.migration_failures = self
+                .classes
+                .memory
+                .gtt_stats
+                .migration_failures
+                .saturating_add(1);
+            return Err(st);
+        }
+
+        let mut dma_slots: crate::rmapi::slab::DynVec<usize, A> = crate::rmapi::slab::DynVec::new();
+        if let Err(st) =
+            self.classes
+                .memory
+                .collect_dma_mapping_slots_for(client, handle, &mut dma_slots)
+        {
+            self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+            self.classes.memory.gtt_stats.migration_failures = self
+                .classes
+                .memory
+                .gtt_stats
+                .migration_failures
+                .saturating_add(1);
+            return Err(st);
+        }
+
+        let q_st = self.engine.quiesce_for_migration(gpu_id, client);
+        if q_st != status::OK {
+            self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+            self.classes.memory.gtt_stats.migration_failures = self
+                .classes
+                .memory
+                .gtt_stats
+                .migration_failures
+                .saturating_add(1);
+            return Err(q_st);
+        }
+
+        let mut logical_off = 0u64;
+        while logical_off < bytes {
+            let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&obj, logical_off)
+            else {
+                self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+                self.classes.memory.gtt_stats.migration_failures = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .migration_failures
+                    .saturating_add(1);
+                return Err(status::INVALID_STATE);
+            };
+            let chunk = seg_avail.min(bytes - logical_off);
+            let cp_st = self.engine.copy_vram_to_sysmem(
+                gpu_id,
+                phys,
+                sys_pages,
+                logical_off,
+                chunk,
+                self.os,
+            );
+            if cp_st != status::OK {
+                self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+                self.classes.memory.gtt_stats.migration_failures = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .migration_failures
+                    .saturating_add(1);
+                return Err(cp_st);
+            }
+            logical_off += chunk;
+        }
+
+        let slots_slice = dma_slots.as_slice();
+        let mut remapped = 0usize;
+        for &slot in slots_slice {
+            let Some(dm) = self.classes.memory.dma_mappings[slot] else {
+                continue;
+            };
+            let st = self.engine.remap_dma_to_sysmem(gpu_id, &dm, sys_pages);
+            if st != status::OK {
+                for &rb_slot in &slots_slice[..remapped] {
+                    let Some(rb_dm) = self.classes.memory.dma_mappings[rb_slot] else {
+                        continue;
+                    };
+                    let mut va_delta = 0u64;
+                    while va_delta < rb_dm.mapped_size {
+                        if let Some((phys, seg_avail)) = self
+                            .classes
+                            .memory
+                            .video_phys_at(&obj, rb_dm.mem_offset + va_delta)
+                        {
+                            let chunk = seg_avail.min(rb_dm.mapped_size - va_delta);
+                            let _ = self
+                                .engine
+                                .remap_dma_to_vram(gpu_id, &rb_dm, phys, chunk, va_delta);
+                            va_delta += chunk;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+                self.classes.memory.gtt_stats.migration_failures = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .migration_failures
+                    .saturating_add(1);
+                return Err(st);
+            }
+            remapped += 1;
+        }
+
+        if self
+            .classes
+            .memory
+            .commit_evict_to_gtt(client, handle, sys_pages)
+            .is_none()
+        {
+            self.os.free_pages(gpu_id, sys_pages, count, false, 0);
+            self.classes.memory.gtt_stats.migration_failures = self
+                .classes
+                .memory
+                .gtt_stats
+                .migration_failures
+                .saturating_add(1);
+            return Err(status::INVALID_STATE);
+        }
+        Ok(true)
+    }
+
+    #[inline(never)]
+    pub(crate) fn evict_one_victim(&mut self, gpu_id: u32) -> Result<bool, NvStatus> {
+        let Some((client, handle)) = self
+            .classes
+            .memory
+            .select_eviction_victim(gpu_id, |c, h| self.is_memory_pinned_in_gpu(gpu_id, c, h))
+        else {
+            return Ok(false);
+        };
+        self.evict_video_object(gpu_id, client, handle)
+    }
+
+    #[inline(never)]
+    pub(crate) fn promote_gtt_to_vram(
+        &mut self,
+        client: u32,
+        handle: u32,
+    ) -> Result<bool, NvStatus> {
+        let Some(obj) = self.classes.memory.find(client, handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        if obj.handle == 0 || obj.duped || obj.p2p != 0 {
+            return Ok(false);
+        }
+        let Backing::Gtt {
+            pages: sys_pages,
+            page,
+            pte_kind,
+            ..
+        } = obj.backing
+        else {
+            return Ok(false);
+        };
+        if self.classes.memory.is_pinned(client, handle)
+            || self.classes.memory.has_cpu_mapping(client, handle)
+            || self
+                .classes
+                .memory
+                .has_other_holder(obj.gpu, client, handle, obj.backing)
+        {
+            return Ok(false);
+        }
+        let region = match self.gpus.facts_mut(obj.gpu) {
+            Some(facts) if facts.boot0 != 0 => facts.video,
+            _ => None,
+        };
+        let Some(region) = region else {
+            return Ok(false);
+        };
+
+        let mut synth = [0u8; memory::PARAMS];
+        for b in &mut synth {
+            *b = core::hint::black_box(0);
+        }
+        let page_attr = match page {
+            0x1000 => 1u32,
+            0x20_0000 => 3u32,
+            _ => 2u32,
+        };
+        let attr = (3u32 << 27) | (page_attr << 23);
+        synth[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        synth[24..28].copy_from_slice(&attr.to_le_bytes());
+        synth[64..72].copy_from_slice(&obj.size.to_le_bytes());
+        let granted = match self
+            .classes
+            .memory
+            .video_alloc(obj.gpu, &mut synth, &region)
+        {
+            Ok(g) => g,
+            Err(_) => return Ok(false),
+        };
+
+        let mut dma_slots: crate::rmapi::slab::DynVec<usize, A> = crate::rmapi::slab::DynVec::new();
+        if let Err(st) =
+            self.classes
+                .memory
+                .collect_dma_mapping_slots_for(client, handle, &mut dma_slots)
+        {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
+            self.classes.memory.gtt_stats.migration_failures = self
+                .classes
+                .memory
+                .gtt_stats
+                .migration_failures
+                .saturating_add(1);
+            return Err(st);
+        }
+
+        let q_st = self.engine.quiesce_for_migration(obj.gpu, client);
+        if q_st != status::OK {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
+            self.classes.memory.gtt_stats.migration_failures = self
+                .classes
+                .memory
+                .gtt_stats
+                .migration_failures
+                .saturating_add(1);
+            return Err(q_st);
+        }
+
+        let temp_vid = memory::Object {
+            client,
+            handle,
+            gpu: obj.gpu,
+            size: granted.size,
+            backing: Backing::Video {
+                offset: granted.offset,
+                bytes: granted.size,
+                page: granted.page,
+                pte_kind,
+                scatter_id: granted.scatter_id,
+            },
+            p2p: 0,
+            duped: false,
+        };
+
+        let mut logical_off = 0u64;
+        while logical_off < obj.size {
+            let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&temp_vid, logical_off)
+            else {
+                self.classes.memory.free_scatter_id(granted.scatter_id);
+                self.classes.memory.gtt_stats.migration_failures = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .migration_failures
+                    .saturating_add(1);
+                return Err(status::INVALID_STATE);
+            };
+            let chunk = seg_avail.min(obj.size - logical_off);
+            let cp_st = self.engine.copy_sysmem_to_vram(
+                obj.gpu,
+                sys_pages,
+                logical_off,
+                phys,
+                chunk,
+                self.os,
+            );
+            if cp_st != status::OK {
+                self.classes.memory.free_scatter_id(granted.scatter_id);
+                self.classes.memory.gtt_stats.migration_failures = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .migration_failures
+                    .saturating_add(1);
+                return Err(cp_st);
+            }
+            logical_off += chunk;
+        }
+
+        let slots_slice = dma_slots.as_slice();
+        let mut remapped = 0usize;
+        for &slot in slots_slice {
+            let Some(dm) = self.classes.memory.dma_mappings[slot] else {
+                continue;
+            };
+            let mut va_delta = 0u64;
+            let mut remap_err = None;
+            while va_delta < dm.mapped_size {
+                let Some((phys, seg_avail)) = self
+                    .classes
+                    .memory
+                    .video_phys_at(&temp_vid, dm.mem_offset + va_delta)
+                else {
+                    remap_err = Some(status::INVALID_STATE);
+                    break;
+                };
+                let chunk = seg_avail.min(dm.mapped_size - va_delta);
+                let st = self
+                    .engine
+                    .remap_dma_to_vram(obj.gpu, &dm, phys, chunk, va_delta);
+                if st != status::OK {
+                    remap_err = Some(st);
+                    break;
+                }
+                va_delta += chunk;
+            }
+            if let Some(st) = remap_err {
+                let _ = self.engine.remap_dma_to_sysmem(obj.gpu, &dm, sys_pages);
+                for &rb_slot in &slots_slice[..remapped] {
+                    if let Some(rb_dm) = self.classes.memory.dma_mappings[rb_slot] {
+                        let _ = self.engine.remap_dma_to_sysmem(obj.gpu, &rb_dm, sys_pages);
+                    }
+                }
+                self.classes.memory.free_scatter_id(granted.scatter_id);
+                self.classes.memory.gtt_stats.migration_failures = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .migration_failures
+                    .saturating_add(1);
+                return Err(st);
+            }
+            remapped += 1;
+        }
+
+        let Some(old_pages) = self
+            .classes
+            .memory
+            .commit_promote_to_video(client, handle, granted, pte_kind)
+        else {
+            self.classes.memory.free_scatter_id(granted.scatter_id);
+            return Err(status::INVALID_STATE);
+        };
+        self.os.flush_gpu_cache(obj.gpu);
+        self.os
+            .free_pages(obj.gpu, old_pages, obj.size / 0x1000, false, 0);
+        Ok(true)
+    }
+
     /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
     fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
@@ -5726,13 +6125,91 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        let req_pinned = memory::is_video_params_pinned(&params[..memory::PARAMS]);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let granted = match self
+        let mut alloc_res = self
             .classes
             .memory
-            .video_alloc(device.gpu_id, &mut reply, &region)
-        {
+            .video_alloc(device.gpu_id, &mut reply, &region);
+        if alloc_res == Err(status::NO_MEMORY) && self.classes.memory.policy().vram_eviction {
+            for _ in 0..256 {
+                match self.evict_one_victim(device.gpu_id) {
+                    Ok(true) => {
+                        copy_block(&mut reply, &params[..memory::PARAMS]);
+                        alloc_res =
+                            self.classes
+                                .memory
+                                .video_alloc(device.gpu_id, &mut reply, &region);
+                        if alloc_res != Err(status::NO_MEMORY) {
+                            break;
+                        }
+                    }
+                    Ok(false) | Err(_) => break,
+                }
+            }
+        }
+        if alloc_res == Err(status::NO_MEMORY) && self.classes.memory.policy().gtt {
+            copy_block(&mut reply, &params[..memory::PARAMS]);
+            let grant = match memory::gtt_video_fallback(&mut reply) {
+                Ok(g) => g,
+                Err(st) => return st,
+            };
+            let count = grant.size / 0x1000;
+            let pages = match self
+                .os
+                .alloc_pages(device.gpu_id, count, 0x1000, false, 0, -1)
+            {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            if let Err(st) = self.os.preflight_dma_pages(device.gpu_id, pages, count) {
+                self.os.free_pages(device.gpu_id, pages, count, false, 0);
+                return st;
+            }
+            let mut pte_kind = grant.pte_kind;
+            if (pte_kind == 0 || pte_kind == 0xfe)
+                && self
+                    .gpus
+                    .facts_mut(device.gpu_id)
+                    .is_some_and(|f| f.uses_gsp_rm())
+            {
+                let alloc_kind = get(&reply, 4);
+                let out_attr = get(&reply, 24);
+                pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+                reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
+            }
+            let rc = self.memory_entry(
+                object,
+                memory::Object {
+                    client: object.client,
+                    handle: object.handle,
+                    gpu: device.gpu_id,
+                    size: grant.size,
+                    backing: Backing::Gtt {
+                        pages,
+                        page: grant.page,
+                        pte_kind,
+                        evicted: false,
+                    },
+                    p2p: 0,
+                    duped: false,
+                },
+            );
+            if rc == status::OK {
+                self.classes.memory.gtt_stats.gtt_allocations = self
+                    .classes
+                    .memory
+                    .gtt_stats
+                    .gtt_allocations
+                    .saturating_add(1);
+                copy_block(&mut params[..memory::PARAMS], &reply);
+            } else {
+                self.os.free_pages(device.gpu_id, pages, count, false, 0);
+            }
+            return rc;
+        }
+        let granted = match alloc_res {
             Ok(granted) => granted,
             Err(status) => return status,
         };
@@ -5791,6 +6268,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
         );
         if rc == status::OK {
+            if req_pinned {
+                self.classes
+                    .memory
+                    .set_pinned(object.client, object.handle, true);
+            }
             copy_block(&mut params[..memory::PARAMS], &reply);
         } else {
             self.classes.memory.free_scatter_id(granted.scatter_id);
@@ -6092,7 +6574,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             {
                 Some(Backing::Video { .. }) => memory::ADDR_SPACE_FBMEM,
                 Some(Backing::Register { .. }) => memory::ADDR_SPACE_REGMEM,
-                Some(Backing::System { .. } | Backing::UserPages { .. }) => {
+                Some(Backing::System { .. } | Backing::UserPages { .. } | Backing::Gtt { .. }) => {
                     memory::ADDR_SPACE_SYSMEM
                 }
                 Some(Backing::Virtual { .. }) => return status::INVALID_ARGUMENT,
@@ -7227,6 +7709,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .drop_mappings(object.client, object.handle, |mapping| {
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
+                        Backing::Gtt { pages, .. } => {
+                            if !mapping.kernel {
+                                os.user_unmap(pages, mapping.address);
+                            }
+                        }
                         Backing::Video { .. } => {
                             if mapping.phys_only {
                                 // Raw physical address: no CPU virtual mapping to release.
@@ -7523,7 +8010,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     8 => 0, // ATTRS2
                     9 => match mem.backing {
                         Backing::Video { .. } => 2, // ADDR_SPACE_FBMEM
-                        Backing::System { .. } | Backing::UserPages { .. } => 1, // ADDR_SPACE_SYSMEM
+                        Backing::System { .. }
+                        | Backing::UserPages { .. }
+                        | Backing::Gtt { .. } => 1, // ADDR_SPACE_SYSMEM
                         _ => 0,
                     },
                     _ => return status::INVALID_ARGUMENT,
