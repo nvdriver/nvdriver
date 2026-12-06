@@ -155,6 +155,13 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.report.stat().st_mode & 0o777, 0o640)
 
+        # A deliberately locked record stays locked rather than being republished
+        # world-readable, which would expose it to accounts that could not read it.
+        os.chmod(self.report, 0o000)
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.report.stat().st_mode & 0o777, 0o000)
+
         # A record published for the first time is not left owner-only either.
         self.report.unlink()
         rc, _ = self.run_oracle(oracle.EXPECTED_RUST)

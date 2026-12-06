@@ -58,8 +58,11 @@ def _publish_conformance_record(destination: Path, payload: str) -> None:
             f.write(payload)
         # mkstemp creates the temporary file 0600. Rename it into place with the mode the
         # record already has (or the usual 0644 for a new one), so publishing does not take
-        # read access away from other accounts on a shared checkout.
-        os.chmod(tmp, _record_mode(destination) or 0o644)
+        # read access away from other accounts on a shared checkout. Compare against None
+        # rather than testing the value: a deliberately locked 000 record must stay locked
+        # instead of being published world-readable.
+        mode = _record_mode(destination)
+        os.chmod(tmp, 0o644 if mode is None else mode)
         os.replace(tmp, destination)
     except OSError:
         tmp.unlink(missing_ok=True)
