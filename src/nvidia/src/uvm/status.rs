@@ -29,5 +29,6 @@ pub const OBJECT_NOT_FOUND: NvStatus = NvStatus(0x57);
 pub const OTHER_DEVICE_FOUND: NvStatus = NvStatus(0x5a);
 pub const OUT_OF_RANGE: NvStatus = NvStatus(0x5b);
 pub const PAGE_TABLE_NOT_AVAIL: NvStatus = NvStatus(0x5d);
+pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const UVM_ADDRESS_IN_USE: NvStatus = NvStatus(0x68);
 pub const WARN_NOTHING_TO_DO: NvStatus = NvStatus(0x0001_0006);

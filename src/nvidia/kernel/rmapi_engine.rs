@@ -1013,6 +1013,57 @@ impl LiveEngine {
         Some((pde3, pde0))
     }
 
+    #[inline(never)]
+    fn uvm_clear_ptes(
+        &mut self,
+        pde3: u64,
+        pde0: u64,
+        va_base: u64,
+        pages: u64,
+        maxwell: bool,
+    ) -> UvmMapError {
+        if pages == 0 {
+            return UvmMapError::RolledBack;
+        }
+        let mut cleared = 0u64;
+        while cleared < pages {
+            let va = va_base + cleared * 0x1000;
+            if maxwell {
+                if let Ok(walk) = mmu_v1::walk_va(va, 16) {
+                    let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                    let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                        | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                    let dec = mmu_v1::decode_pde_multi(raw_pde);
+                    if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0
+                    {
+                        self.pramin_write64(
+                            dec.addr_small + u64::from(walk.small_pte_index) * 8,
+                            0,
+                        );
+                    }
+                }
+                cleared += 1;
+            } else {
+                let slot = (va >> 21) & 0xff;
+                let pte_start = (va >> 12) & 0x1ff;
+                let chunk = (512 - pte_start).min(pages - cleared);
+                let pde0_entry_addr = pde0 + slot * 16 + 8;
+                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
+                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
+                if (existing & 0x3) == 2 {
+                    let pte4k = (existing >> 8) << 12;
+                    for i in 0..chunk {
+                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                    }
+                }
+                cleared += chunk;
+            }
+        }
+        // Publish the cleared entries and confirm both bus flush and TLB invalidate.
+        let bus_ok = self.flush_bus_checked();
+        uvm_rollback_flush_result(pages, || bus_ok, || self.flush_tlb(pde3))
+    }
+
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
     #[inline(never)]
@@ -1024,15 +1075,17 @@ impl LiveEngine {
         phys_base: u64,
         bytes: u64,
         is_video: bool,
-    ) -> Option<()> {
+    ) -> Result<(), UvmMapError> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || bytes == 0 {
-            return None;
+            return Err(UvmMapError::RolledBack);
         }
         if self.arch_mode.is_maxwell() {
             let total_pages = bytes.div_ceil(0x1000);
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16).ok()?;
+                let Ok(walk) = mmu_v1::walk_va(va, 16) else {
+                    return Err(self.uvm_clear_ptes(pde3, pde0, va_base, p, true));
+                };
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = u64::from(self.pramin_read32(pde_addr))
                     | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
@@ -1043,7 +1096,9 @@ impl LiveEngine {
                     dec.addr_small
                 } else {
                     // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+                    let Some(pt) = self.alloc_vram(0x2_0000, 0x1000) else {
+                        return Err(self.uvm_clear_ptes(pde3, pde0, va_base, p, true));
+                    };
                     self.pramin_zero(pt, 0x2_0000);
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
@@ -1073,11 +1128,10 @@ impl LiveEngine {
                 });
                 self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
             }
-            self.flush_bus();
-            if !self.flush_tlb(pde3) {
-                return None;
+            if !self.flush_bus_checked() || !self.flush_tlb(pde3) {
+                return Err(self.uvm_clear_ptes(pde3, pde0, va_base, total_pages, true));
             }
-            return Some(());
+            return Ok(());
         }
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
         let pte_flags: u64 = if is_video { 0x01 } else { 0x0d };
@@ -1094,7 +1148,9 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                    return Err(self.uvm_clear_ptes(pde3, pde0, va_base, mapped, false));
+                };
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1105,29 +1161,10 @@ impl LiveEngine {
             }
             mapped += chunk;
         }
-        self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
-            let mut cleared = 0u64;
-            while cleared < total_pages {
-                let va = va_base + cleared * 0x1000;
-                let slot = (va >> 21) & 0xff;
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(total_pages - cleared);
-                let pde0_entry_addr = pde0 + slot * 16 + 8;
-                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-                if (existing & 0x3) == 2 {
-                    let pte4k = (existing >> 8) << 12;
-                    for i in 0..chunk {
-                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
-                    }
-                }
-                cleared += chunk;
-            }
-            return None;
+        if !self.flush_bus_checked() || !self.flush_tlb(pde3) {
+            return Err(self.uvm_clear_ptes(pde3, pde0, va_base, total_pages, false));
         }
-        Some(())
+        Ok(())
     }
 
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
@@ -1139,9 +1176,9 @@ impl LiveEngine {
         pde0: u64,
         va_base: u64,
         page_phys: &[u64],
-    ) -> Option<()> {
+    ) -> Result<(), UvmMapError> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || page_phys.is_empty() {
-            return None;
+            return Err(UvmMapError::RolledBack);
         }
         // PTE flags: VALID=1 | SYS_COH=2<<1 | VOL=1<<3 = 0x0d.
         let pte_flags: u64 = 0x0d;
@@ -1158,7 +1195,9 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                    return Err(self.uvm_clear_ptes(pde3, pde0, va_base, mapped, false));
+                };
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1169,29 +1208,10 @@ impl LiveEngine {
             }
             mapped += chunk;
         }
-        self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
-            let mut cleared = 0u64;
-            while cleared < total_pages {
-                let va = va_base + cleared * 0x1000;
-                let slot = (va >> 21) & 0xff;
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(total_pages - cleared);
-                let pde0_entry_addr = pde0 + slot * 16 + 8;
-                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-                if (existing & 0x3) == 2 {
-                    let pte4k = (existing >> 8) << 12;
-                    for i in 0..chunk {
-                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
-                    }
-                }
-                cleared += chunk;
-            }
-            return None;
+        if !self.flush_bus_checked() || !self.flush_tlb(pde3) {
+            return Err(self.uvm_clear_ptes(pde3, pde0, va_base, total_pages, false));
         }
-        Some(())
+        Ok(())
     }
 
     /// Lazily allocates the GV100 MMU v2 `PDE3` root page directory for the RM-managed
@@ -1751,13 +1771,16 @@ impl LiveEngine {
     }
 
     fn flush_bus(&self) {
-        self.wr32(BUS_FLUSH_REG, 1);
-        for _ in 0..10_000 {
-            let v = self.rd32(BUS_FLUSH_REG);
-            if v == u32::MAX || v & 1 == 0 {
-                break;
-            }
-        }
+        let _ = self.flush_bus_checked();
+    }
+
+    /// [`Self::flush_bus`] that reports whether the flush completed: `false` on a
+    /// failed PCI access, lost bus (`0xffff_ffff` / `0xbad*` PRI error), or poll timeout.
+    fn flush_bus_checked(&self) -> bool {
+        flush_bus_poll(
+            || self.write_pci_checked(BUS_FLUSH_REG, 1),
+            || self.read_pci_checked(BUS_FLUSH_REG),
+        )
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -2844,15 +2867,15 @@ impl LiveEngine {
                 for op in ops {
                     if let MmioOp::Poll32 { mask, expect, .. } = op {
                         let v = self.exec_legacy_mmio(op);
-                        if v == u32::MAX || (v & mask) != expect {
+                        // A PRI error readback (`0xbad*`) can carry the FIFO-empty bit.
+                        if v == u32::MAX || v >> 20 == 0xbad || (v & mask) != expect {
                             return false;
                         }
                     } else {
                         self.exec_legacy_mmio(op);
                     }
                 }
-                self.flush_bus();
-                return true;
+                return self.flush_bus_checked();
             }
             EngineArchMode::Pascal(_) => {
                 let ops =
@@ -2869,15 +2892,15 @@ impl LiveEngine {
                 for op in ops {
                     if let MmioOp::Poll32 { mask, expect, .. } = op {
                         let v = self.exec_legacy_mmio(op);
-                        if v == u32::MAX || (v & mask) != expect {
+                        // A PRI error readback (`0xbad*`) can carry the FIFO-empty bit.
+                        if v == u32::MAX || v >> 20 == 0xbad || (v & mask) != expect {
                             return false;
                         }
                     } else {
                         self.exec_legacy_mmio(op);
                     }
                 }
-                self.flush_bus();
-                return true;
+                return self.flush_bus_checked();
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
         }
@@ -2933,7 +2956,7 @@ impl LiveEngine {
                 let mut v = 0u32;
                 for _ in 0..10_000 {
                     v = self.rd32(u64::from(reg));
-                    if v == u32::MAX || (v & mask) == expect {
+                    if v == u32::MAX || v >> 20 == 0xbad || (v & mask) == expect {
                         break;
                     }
                 }
@@ -3021,6 +3044,10 @@ impl LiveEngine {
         let mut value = 0;
         (!self.pci.is_null() && unsafe { nv_rs_pci_read32(self.pci, reg, &mut value) } == 0)
             .then_some(value)
+    }
+
+    fn write_pci_checked(&self, reg: u64, value: u32) -> bool {
+        !self.pci.is_null() && unsafe { nv_rs_pci_write32(self.pci, reg, value) } == 0
     }
 
     fn read_pascal_register(&self, reg: u32) -> Option<u32> {
@@ -3881,6 +3908,43 @@ impl RegisterIo for LiveEngine {
         self.wr32(u64::from(offset), value);
         Ok(())
     }
+}
+
+use crate::rmapi_node::UvmMapError;
+
+#[inline]
+fn uvm_rollback_flush_result(
+    pages: u64,
+    flush_bus: impl FnOnce() -> bool,
+    flush_tlb: impl FnOnce() -> bool,
+) -> UvmMapError {
+    if pages == 0 {
+        return UvmMapError::RolledBack;
+    }
+    if flush_bus() && flush_tlb() {
+        UvmMapError::RolledBack
+    } else {
+        UvmMapError::FlushPending
+    }
+}
+
+#[inline]
+fn flush_bus_poll(write: impl FnOnce() -> bool, mut read: impl FnMut() -> Option<u32>) -> bool {
+    if !write() {
+        return false;
+    }
+    for _ in 0..10_000 {
+        let Some(v) = read() else {
+            return false;
+        };
+        if v == u32::MAX || v >> 20 == 0xbad {
+            return false;
+        }
+        if v & 1 == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -6179,5 +6243,96 @@ mod tests {
         let mut timeout_sleeps = 0u32;
         assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn flush_bus_poll_rejects_pci_failures_pri_errors_and_timeout() {
+        let mut reads = 0u32;
+        assert!(!flush_bus_poll(
+            || false,
+            || {
+                reads += 1;
+                Some(0)
+            },
+        ));
+        assert_eq!(reads, 0);
+
+        let mut err_reads = 0u32;
+        assert!(!flush_bus_poll(
+            || true,
+            || {
+                err_reads += 1;
+                None
+            },
+        ));
+        assert_eq!(err_reads, 1);
+
+        assert!(!flush_bus_poll(|| true, || Some(u32::MAX)));
+        assert!(!flush_bus_poll(|| true, || Some(0xbad0_0000)));
+        assert!(!flush_bus_poll(|| true, || Some(0xbadf_0100)));
+
+        let mut ok_reads = 0u32;
+        assert!(flush_bus_poll(
+            || true,
+            || {
+                ok_reads += 1;
+                Some(if ok_reads < 3 { 1 } else { 0 })
+            },
+        ));
+        assert_eq!(ok_reads, 3);
+
+        let mut timeout_reads = 0u32;
+        assert!(!flush_bus_poll(
+            || true,
+            || {
+                timeout_reads += 1;
+                Some(1)
+            },
+        ));
+        assert_eq!(timeout_reads, 10_000);
+    }
+
+    #[test]
+    fn uvm_rollback_flush_result_requires_bus_and_tlb_confirmation() {
+        let mut bus_calls = 0u32;
+        let mut tlb_calls = 0u32;
+        assert_eq!(
+            uvm_rollback_flush_result(
+                0,
+                || {
+                    bus_calls += 1;
+                    false
+                },
+                || {
+                    tlb_calls += 1;
+                    false
+                },
+            ),
+            UvmMapError::RolledBack
+        );
+        assert_eq!(bus_calls, 0);
+        assert_eq!(tlb_calls, 0);
+
+        assert_eq!(
+            uvm_rollback_flush_result(
+                4,
+                || false,
+                || {
+                    tlb_calls += 1;
+                    true
+                },
+            ),
+            UvmMapError::FlushPending
+        );
+        assert_eq!(tlb_calls, 0);
+
+        assert_eq!(
+            uvm_rollback_flush_result(4, || true, || false),
+            UvmMapError::FlushPending
+        );
+        assert_eq!(
+            uvm_rollback_flush_result(4, || true, || true),
+            UvmMapError::RolledBack
+        );
     }
 }

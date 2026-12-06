@@ -102,6 +102,7 @@ typedef NvU32  NV_STATUS;
 #define NV_ERR_IN_USE            0x00000017U
 #define NV_ERR_INVALID_ARGUMENT  0x0000001fU
 #define NV_ERR_NOT_SUPPORTED     0x00000056U
+#define NV_ERR_TIMEOUT           0x00000065U
 
 #define NV_UUID_LEN 16
 typedef struct nv_uuid {

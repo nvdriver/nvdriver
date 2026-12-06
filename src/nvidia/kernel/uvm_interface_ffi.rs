@@ -428,6 +428,41 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
     }
 }
 
+#[inline]
+fn map_error_status(err: crate::rmapi_node::UvmMapError) -> NvStatus {
+    match err {
+        crate::rmapi_node::UvmMapError::RolledBack => nv_rs_core::uvm::status::INVALID_STATE,
+        crate::rmapi_node::UvmMapError::FlushPending => nv_rs_core::uvm::status::TIMEOUT,
+    }
+}
+
+#[inline]
+fn memory_alloc_sys_with_map(
+    iface: &mut UvmInterfaceRegistry,
+    va_space: u64,
+    length: u64,
+    pages: &[u64],
+    alloc_info: &mut UvmGpuAllocInfo,
+    map_pages: impl FnOnce(u32, u64, u64, u64, &[u64]) -> Result<(), crate::rmapi_node::UvmMapError>,
+) -> Result<u64, NvStatus> {
+    let orig_phys_handle = alloc_info.h_phys_handle;
+    let orig_phys_offset = alloc_info.gpu_phys_offset;
+    let va = iface.memory_alloc_sys(va_space, length, alloc_info)?;
+    if !pages.is_empty() {
+        if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
+            if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                if let Err(err) = map_pages(gpu_id, pde3, pde0, va, pages) {
+                    let _ = iface.memory_free(va_space, va);
+                    alloc_info.h_phys_handle = orig_phys_handle;
+                    alloc_info.gpu_phys_offset = orig_phys_offset;
+                    return Err(map_error_status(err));
+                }
+            }
+        }
+    }
+    Ok(va)
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
@@ -449,20 +484,24 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
             Ok(n) if n <= (isize::MAX as usize) / core::mem::size_of::<u64>() => n,
             _ => return NvStatus::INVALID_ARGUMENT.0,
         };
+        let pages = if !page_phys_list.is_null() && page_count_usize > 0 {
+            core::slice::from_raw_parts(page_phys_list, page_count_usize)
+        } else {
+            &[]
+        };
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        match iface.memory_alloc_sys(va_space, length, &mut *alloc_info) {
+        match memory_alloc_sys_with_map(
+            iface,
+            va_space,
+            length,
+            pages,
+            &mut *alloc_info,
+            |gpu_id, pde3, pde0, va, pages| {
+                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages)
+            },
+        ) {
             Ok(va) => {
-                if !page_phys_list.is_null() && page_count_usize > 0 {
-                    if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
-                        if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
-                            let pages =
-                                core::slice::from_raw_parts(page_phys_list, page_count_usize);
-                            let _ =
-                                crate::rmapi_node::uvm_hw_map_pages(gpu_id, pde3, pde0, va, pages);
-                        }
-                    }
-                }
                 *gpu_va_out = va;
                 NvStatus::OK.0
             }
@@ -722,6 +761,74 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_destroy(tsg: u64) -> u32 {
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn channel_allocate_with_hw(
+    iface: &mut UvmInterfaceRegistry,
+    tsg: u64,
+    params: UvmGpuChannelAllocParams,
+    userd_phys: u64,
+    gpfifo_phys: u64,
+    gpfifo_bytes: u64,
+    scratch: &mut [(u16, u16, u64, u64)],
+    map_range: impl FnOnce(
+        u32,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        bool,
+    ) -> Result<(), crate::rmapi_node::UvmMapError>,
+    bind_ce: impl FnOnce(u32, u32, u64, u64, u32, u64) -> Option<u64>,
+    submit_runlist: impl FnOnce(u32, u32, &[(u16, u16, u64, u64)]) -> NvStatus,
+) -> Result<(u64, u32, u32, u64), NvStatus> {
+    let h = iface.channel_allocate(tsg, params)?;
+    let mut out_runlist = 1u32;
+    let mut out_chid = (h & 0xfff) as u32;
+    let mut out_bar0 = 0u64;
+    if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 {
+        if let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) = iface.tsg_hw_info(tsg) {
+            if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                if let (Some(gpfifo_va), Some(hw_chid)) = (
+                    iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
+                    iface.channel_hw_chid(h),
+                ) {
+                    if let Err(err) = map_range(
+                        gpu_id,
+                        pde3,
+                        pde0,
+                        gpfifo_va,
+                        gpfifo_phys,
+                        gpfifo_bytes,
+                        false,
+                    ) {
+                        let _ = iface.channel_destroy(h);
+                        return Err(map_error_status(err));
+                    }
+                    if let Some(inst_phys) = bind_ce(
+                        gpu_id,
+                        u32::from(hw_chid),
+                        pde3,
+                        gpfifo_va,
+                        params.num_gp_fifo_entries,
+                        userd_phys,
+                    ) {
+                        let _ = iface
+                            .channel_set_hw(h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys);
+                        let n = iface.collect_runlist_channels(gpu_id, runlist, scratch);
+                        let _ = submit_runlist(gpu_id, runlist, &scratch[..n]);
+                        out_runlist = runlist;
+                        out_chid = u32::from(hw_chid);
+                        out_bar0 = bar0 as u64;
+                    }
+                }
+            }
+        }
+    }
+    Ok((h, out_runlist, out_chid, out_bar0))
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
@@ -746,57 +853,28 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let p = *params;
-        match iface.channel_allocate(tsg, p) {
-            Ok(h) => {
-                let mut out_runlist = 1u32;
-                let mut out_chid = (h & 0xfff) as u32;
-                let mut out_bar0 = 0u64;
-                if userd_phys != 0 && gpfifo_phys != 0 && gpfifo_bytes != 0 {
-                    if let Some((_vas, gpu_id, bar0, pde3, pde0, runlist, hw_tsg_id)) =
-                        iface.tsg_hw_info(tsg)
-                    {
-                        if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
-                            if let (Some(gpfifo_va), Some(hw_chid)) = (
-                                iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
-                                iface.channel_hw_chid(h),
-                            ) {
-                                let _ = crate::rmapi_node::uvm_hw_map_range(
-                                    gpu_id,
-                                    pde3,
-                                    pde0,
-                                    gpfifo_va,
-                                    gpfifo_phys,
-                                    gpfifo_bytes,
-                                    false,
-                                );
-                                if let Some(inst_phys) = crate::rmapi_node::uvm_hw_bind_ce_channel(
-                                    gpu_id,
-                                    u32::from(hw_chid),
-                                    pde3,
-                                    gpfifo_va,
-                                    p.num_gp_fifo_entries,
-                                    userd_phys,
-                                ) {
-                                    let _ = iface.channel_set_hw(
-                                        h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys,
-                                    );
-                                    let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
-                                    let n =
-                                        iface.collect_runlist_channels(gpu_id, runlist, scratch);
-                                    let _ = crate::rmapi_node::uvm_hw_submit_ce_runlist(
-                                        gpu_id,
-                                        runlist,
-                                        &scratch[..n],
-                                    );
-                                    out_runlist = runlist;
-                                    out_chid = u32::from(hw_chid);
-                                    out_bar0 = bar0 as u64;
-                                }
-                            }
-                        }
-                    }
-                }
+        let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+        match channel_allocate_with_hw(
+            iface,
+            tsg,
+            *params,
+            userd_phys,
+            gpfifo_phys,
+            gpfifo_bytes,
+            scratch,
+            |gpu_id, pde3, pde0, va, phys, bytes, is_video| {
+                crate::rmapi_node::uvm_hw_map_range(gpu_id, pde3, pde0, va, phys, bytes, is_video)
+            },
+            |gpu_id, hw_chid, pde3, gpfifo_va, entries, userd| {
+                crate::rmapi_node::uvm_hw_bind_ce_channel(
+                    gpu_id, hw_chid, pde3, gpfifo_va, entries, userd,
+                )
+            },
+            |gpu_id, runlist, entries| {
+                crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, runlist, entries)
+            },
+        ) {
+            Ok((h, out_runlist, out_chid, out_bar0)) => {
                 *channel_out = h;
                 *hw_runlist_out = out_runlist;
                 *hw_chid_out = out_chid;
@@ -3303,5 +3381,198 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
     unsafe {
         let _guard = LockGuard::acquire();
         iface_mut().deregister_uvm_events();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_rs_core::uvm::interface_dispatch::NV_ERR_INVALID_OBJECT_HANDLE;
+
+    fn setup_hw_registry() -> (UvmInterfaceRegistry, u64, u64) {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x42u8; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.gpu_id = 7;
+        desc.bar0_vaddr = 0xfeed_0000;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+        reg.set_vas_hw_pdb(vas, 0x2000_0000, 0x2001_0000);
+        let tsg = reg
+            .tsg_allocate(
+                vas,
+                UvmGpuTsgAllocParams {
+                    engine_type: 1,
+                    engine_index: 2,
+                },
+            )
+            .unwrap();
+        (reg, vas, tsg)
+    }
+
+    fn zero_alloc_info() -> UvmGpuAllocInfo {
+        UvmGpuAllocInfo {
+            gpu_phys_offset: 0,
+            page_size: 0x1000,
+            alignment: 0x1000,
+            b_contiguous_phys_alloc: 1,
+            b_mem_grows_down: 0,
+            b_persistent_vidmem: 0,
+            h_phys_handle: 0,
+            b_unprotected: 0,
+        }
+    }
+
+    #[test]
+    fn memory_alloc_sys_unwinds_and_errors_when_hw_map_fails() {
+        let (mut reg, vas, _) = setup_hw_registry();
+        let pages = [0x8000_1000u64, 0x8000_2000u64];
+        let mut info = zero_alloc_info();
+        let mut mapped_va = 0u64;
+
+        let err = memory_alloc_sys_with_map(
+            &mut reg,
+            vas,
+            0x2000,
+            &pages,
+            &mut info,
+            |gpu_id, pde3, pde0, va, passed_pages| {
+                assert_eq!(gpu_id, 7);
+                assert_eq!(pde3, 0x2000_0000);
+                assert_eq!(pde0, 0x2001_0000);
+                assert_eq!(passed_pages, &pages);
+                mapped_va = va;
+                Err(crate::rmapi_node::UvmMapError::RolledBack)
+            },
+        );
+        assert_eq!(err, Err(nv_rs_core::uvm::status::INVALID_STATE));
+        assert_ne!(mapped_va, 0);
+        assert_eq!(
+            reg.memory_free(vas, mapped_va),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(info.h_phys_handle, 0);
+        assert_eq!(info.gpu_phys_offset, 0);
+
+        let pending_err = memory_alloc_sys_with_map(
+            &mut reg,
+            vas,
+            0x2000,
+            &pages,
+            &mut info,
+            |_, _, _, va, _| {
+                mapped_va = va;
+                Err(crate::rmapi_node::UvmMapError::FlushPending)
+            },
+        );
+        assert_eq!(pending_err, Err(nv_rs_core::uvm::status::TIMEOUT));
+        assert_eq!(
+            reg.memory_free(vas, mapped_va),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+
+        let ok_va =
+            memory_alloc_sys_with_map(&mut reg, vas, 0x2000, &pages, &mut info, |_, _, _, _, _| {
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(info.h_phys_handle, 0);
+        assert_eq!(reg.memory_free(vas, ok_va), NvStatus::OK);
+    }
+
+    #[test]
+    fn channel_allocate_unwinds_before_bind_when_map_range_fails() {
+        let (mut reg, _, tsg) = setup_hw_registry();
+        let params = UvmGpuChannelAllocParams {
+            num_gp_fifo_entries: 1024,
+            gp_fifo_loc: 1,
+            gp_put_loc: 1,
+        };
+        let mut scratch = [(0u16, 0u16, 0u64, 0u64); 32];
+        let mut bound = false;
+        let mut submitted = false;
+
+        let err = channel_allocate_with_hw(
+            &mut reg,
+            tsg,
+            params,
+            0x9000_0000,
+            0x9001_0000,
+            0x2000,
+            &mut scratch,
+            |gpu_id, pde3, pde0, _va, phys, bytes, is_video| {
+                assert_eq!(gpu_id, 7);
+                assert_eq!(pde3, 0x2000_0000);
+                assert_eq!(pde0, 0x2001_0000);
+                assert_eq!(phys, 0x9001_0000);
+                assert_eq!(bytes, 0x2000);
+                assert!(!is_video);
+                Err(crate::rmapi_node::UvmMapError::RolledBack)
+            },
+            |_, _, _, _, _, _| {
+                bound = true;
+                Some(0x3000_0000)
+            },
+            |_, _, _| {
+                submitted = true;
+                NvStatus::OK
+            },
+        );
+        assert_eq!(err, Err(nv_rs_core::uvm::status::INVALID_STATE));
+        assert!(!bound);
+        assert!(!submitted);
+        assert_eq!(reg.next_channel_in_tsg(tsg), None);
+
+        let pending_err = channel_allocate_with_hw(
+            &mut reg,
+            tsg,
+            params,
+            0x9000_0000,
+            0x9001_0000,
+            0x2000,
+            &mut scratch,
+            |_, _, _, _, _, _, _| Err(crate::rmapi_node::UvmMapError::FlushPending),
+            |_, _, _, _, _, _| {
+                bound = true;
+                Some(0x3000_0000)
+            },
+            |_, _, _| {
+                submitted = true;
+                NvStatus::OK
+            },
+        );
+        assert_eq!(pending_err, Err(nv_rs_core::uvm::status::TIMEOUT));
+        assert!(!bound);
+        assert!(!submitted);
+        assert_eq!(reg.next_channel_in_tsg(tsg), None);
+
+        let (h, runlist, chid, bar0) = channel_allocate_with_hw(
+            &mut reg,
+            tsg,
+            params,
+            0x9000_0000,
+            0x9001_0000,
+            0x2000,
+            &mut scratch,
+            |_, _, _, _, _, _, _| Ok(()),
+            |_, _, _, _, _, _| {
+                bound = true;
+                Some(0x3000_0000)
+            },
+            |_, _, entries| {
+                submitted = true;
+                assert_eq!(entries.len(), 1);
+                NvStatus::OK
+            },
+        )
+        .unwrap();
+        assert!(bound);
+        assert!(submitted);
+        assert_eq!(runlist, 6);
+        assert_eq!(chid, 64);
+        assert_eq!(bar0, 0xfeed_0000);
+        assert_eq!(reg.channel_destroy(h), NvStatus::OK);
     }
 }
