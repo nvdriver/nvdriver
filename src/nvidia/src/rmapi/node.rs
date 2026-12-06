@@ -924,6 +924,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.server.free(&caller, client, object, &mut bound);
     }
 
+    /// Rolls back a committed SMC session only if `(client, object)` still belongs to
+    /// `owner` and carries the exact `expected_seq` stamped when that ioctl committed it,
+    /// leaving any same-handle replacement untouched.
+    pub fn rollback_smc_alloc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        owner: u64,
+        client: u32,
+        object: u32,
+        expected_seq: u64,
+    ) -> bool {
+        if expected_seq == 0
+            || self.server.client_owner(client) != Some(owner)
+            || self.classes.smc_session_seq(client, object) != Some(expected_seq)
+        {
+            return false;
+        }
+        self.drop_failed_alloc(os, owner, client, object);
+        true
+    }
+
     /// Runs the escape without an operating-system side for memory objects: system
     /// memory and user pages are unavailable.
     pub fn execute(
@@ -3449,7 +3470,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return;
             }
         }
-        let _ = self.classes.remove_entry(client, object);
+        if let Some(entry) = self.classes.remove_entry(client, object) {
+            if entry.kind == Kind::SmcSession && entry.ctxdma_offset != 0 {
+                os.release_rm_cap(entry.ctxdma_offset);
+            }
+        }
         if let Some(mem) = self.classes.memory.remove(client, object) {
             if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
                 self.classes.memory.release_video_scatter(mem.backing);
@@ -3689,6 +3714,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(entry) = self.classes.find(client, h_object) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if entry.kind == Kind::SmcSession
+            || matches!(
+                class,
+                super::gpu::CLASS_AMPERE_SMC_CONFIG_SESSION
+                    | super::gpu::CLASS_AMPERE_SMC_MONITOR_SESSION
+            )
+        {
+            return status::INVALID_ARGUMENT;
+        }
         let mem = if entry.kind == Kind::Memory {
             self.classes.memory.find(client, h_object)
         } else {
@@ -3749,6 +3783,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(exp) = self.exports.slots[slot_idx] else {
             return Err(status::INVALID_PARAMETER);
         };
+        if exp.entry.kind == Kind::SmcSession
+            || matches!(
+                exp.class,
+                super::gpu::CLASS_AMPERE_SMC_CONFIG_SESSION
+                    | super::gpu::CLASS_AMPERE_SMC_MONITOR_SESSION
+            )
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let st = self.ensure_server_device(caller, dst_client, dst_parent);
         if st != status::OK {
             return Err(st);
@@ -4270,6 +4313,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             freed += 1;
         }
+        self.classes.release_gpu_smc_caps(gpu_id, os);
         self.classes.remove_gpu(gpu_id);
         self.classes.channels.recover_retired_channels_with_memory(
             engine,
@@ -4278,6 +4322,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_id,
         );
         freed
+    }
+
+    /// Cleans up host-side state for a GSP-forwarded `RM_FREE(client)` after GSP succeeds,
+    /// releasing any remaining SMC session capability tokens before clearing `self.classes`.
+    pub fn on_forwarded_client_free(&mut self, os: &mut dyn OsMemory, client: u32) {
+        self.gpu_nice.remove_client(client);
+        self.classes.release_client_smc_caps(client, os);
+        self.classes.remove_client(client);
     }
 }
 

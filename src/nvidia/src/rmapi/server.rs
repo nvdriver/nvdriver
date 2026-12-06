@@ -699,6 +699,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        if matches!(src.class, 0xc639 | 0xc640) {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {

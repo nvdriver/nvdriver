@@ -76,6 +76,11 @@ case "$MODE" in
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
+                if [ "$minor" = "2" ]; then
+                    cap_mode=0444
+                else
+                    cap_mode=0400
+                fi
                 if [ -L "$cap_node" ] || { [ -e "$cap_node" ] && [ ! -c "$cap_node" ]; }; then
                     rm -f "$cap_node"
                 fi
@@ -87,8 +92,10 @@ case "$MODE" in
                     fi
                 fi
                 if [ ! -c "$cap_node" ]; then
-                    mknod -m 444 "$cap_node" c "$caps_major" "$minor"
+                    mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
                 fi
+                chown root:root "$cap_node"
+                chmod "$cap_mode" "$cap_node"
             done
         fi
         ;;

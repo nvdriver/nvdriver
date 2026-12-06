@@ -113,6 +113,8 @@ pub const CLASS_AMP_NVJPG: u32 = 0xc4d1;
 pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 pub const CLASS_SEMAPHORE_SURFACE: u32 = 0x00da;
+pub const CLASS_AMPERE_SMC_CONFIG_SESSION: u32 = 0xc639;
+pub const CLASS_AMPERE_SMC_MONITOR_SESSION: u32 = 0xc640;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -4262,6 +4264,9 @@ pub enum Kind {
     /// `instance` is the subdevice instance.
     Subdevice,
     BinaryApi,
+    /// 0xc639 / 0xc640 SMC session; `instance` holds the class ID and `ctxdma_offset` holds
+    /// the acquired capability token (0 when using the NOT_SUPPORTED admin fallback).
+    SmcSession,
     /// 0x2 (`NV01_CONTEXT_DMA`); `instance` holds the backing `hMemory` handle.
     ContextDma,
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
@@ -4442,6 +4447,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     next_waiter_order: u64,
     next_semsurf_id: u32,
+    next_smc_alloc_seq: u64,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -4472,6 +4478,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurf_waiters: Slab::new(),
             next_waiter_order: 0,
             next_semsurf_id: 1,
+            next_smc_alloc_seq: 0,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -5203,6 +5210,66 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
         self.remove(client, handle)
+    }
+    pub fn next_smc_alloc_seq(&mut self) -> u64 {
+        let mut seq = self.next_smc_alloc_seq.wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        self.next_smc_alloc_seq = seq;
+        seq
+    }
+    pub fn smc_session_seq(&self, client: u32, handle: u32) -> Option<u64> {
+        let entry = self.find(client, handle)?;
+        (entry.kind == Kind::SmcSession && entry.ctxdma_limit != 0).then_some(entry.ctxdma_limit)
+    }
+    pub fn release_client_smc_caps(&mut self, client: u32, os: &mut dyn OsMemory) {
+        if client == 0 {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            if let Some(mut entry) = self.entries[idx] {
+                if entry.client == client
+                    && entry.kind == Kind::SmcSession
+                    && entry.ctxdma_offset != 0
+                {
+                    let tok = entry.ctxdma_offset;
+                    entry.ctxdma_offset = 0;
+                    self.entries[idx] = Some(entry);
+                    os.release_rm_cap(tok);
+                }
+            }
+        }
+    }
+    pub fn release_gpu_smc_caps(&mut self, gpu_id: u32, os: &mut dyn OsMemory) {
+        if gpu_id == 0 {
+            return;
+        }
+        for idx in 0..self.entries.len() {
+            if let Some(mut entry) = self.entries[idx] {
+                if entry.gpu_id == gpu_id
+                    && entry.kind == Kind::SmcSession
+                    && entry.ctxdma_offset != 0
+                {
+                    let tok = entry.ctxdma_offset;
+                    entry.ctxdma_offset = 0;
+                    self.entries[idx] = Some(entry);
+                    os.release_rm_cap(tok);
+                }
+            }
+        }
+    }
+    pub fn release_all_smc_caps(&mut self, os: &mut dyn OsMemory) {
+        for idx in 0..self.entries.len() {
+            if let Some(mut entry) = self.entries[idx] {
+                if entry.kind == Kind::SmcSession && entry.ctxdma_offset != 0 {
+                    let tok = entry.ctxdma_offset;
+                    entry.ctxdma_offset = 0;
+                    self.entries[idx] = Some(entry);
+                    os.release_rm_cap(tok);
+                }
+            }
+        }
     }
     pub fn remove_client(&mut self, client: u32) {
         if client == 0 {
@@ -6583,6 +6650,61 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
+    fn construct_smc_session(
+        &mut self,
+        object: &ObjectRef,
+        params: &[u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if params.len() < 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let cap_desc = u64::from_le_bytes([
+            params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7],
+        ]);
+        let cap = if object.class == CLASS_AMPERE_SMC_CONFIG_SESSION {
+            memory::RmSysCap::SmcConfig
+        } else {
+            memory::RmSysCap::SmcMonitor
+        };
+        let cap_token = match self.os.acquire_rm_cap(cap, cap_desc) {
+            Ok(token) => token,
+            Err(st) if st == status::NOT_SUPPORTED => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                0
+            }
+            Err(st) => return st,
+        };
+        let gpu_id = self
+            .classes
+            .find(object.client, object.parent)
+            .map_or(0, |parent| parent.gpu_id);
+        let alloc_seq = self.classes.next_smc_alloc_seq();
+        let st = self.classes.insert(Entry {
+            client: object.client,
+            handle: object.handle,
+            parent: object.parent,
+            kind: Kind::SmcSession,
+            gpu_id,
+            instance: object.class,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctxdma_flags: 0,
+            ctxdma_offset: cap_token,
+            ctxdma_limit: alloc_seq,
+            is_notifier: false,
+        });
+        if st != status::OK && cap_token != 0 {
+            self.os.release_rm_cap(cap_token);
+        }
+        st
+    }
+
+    #[inline(never)]
     fn construct_semsurf(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let gpu_id = self
             .classes
@@ -6919,6 +7041,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) / `AMPERE_SMC_MONITOR_SESSION` (`0xc640`).
+            CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
+                self.construct_smc_session(object, params, scope)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -7106,19 +7232,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
-        match self
+        let found = self
             .classes
             .find(object.client, object.handle)
-            .map(|entry| entry.kind)
-        {
-            Some(Kind::Event) => {
+            .map(|entry| (entry.kind, entry.ctxdma_offset));
+        match found {
+            Some((Kind::SmcSession, cap_tok)) => {
+                if cap_tok != 0 {
+                    self.os.release_rm_cap(cap_tok);
+                }
+            }
+            Some((Kind::Event, _)) => {
                 if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
                     if ev.callback_fn != 0 {
                         self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
                     }
                 }
             }
-            Some(Kind::EngineObject) => {
+            Some((Kind::EngineObject, _)) => {
                 let classes = &mut *self.classes;
                 let view = View {
                     entries: &classes.entries,
@@ -7133,7 +7264,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.handle,
                 );
             }
-            Some(Kind::Channel) => {
+            Some((Kind::Channel, _)) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
                 if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
                     let os = &mut *self.os;
@@ -7169,16 +7300,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            Some(Kind::ContextShare) => self
+            Some((Kind::ContextShare, _)) => self
                 .classes
                 .channels
                 .share_free(object.client, object.handle),
-            Some(Kind::ChannelGroup) => {
+            Some((Kind::ChannelGroup, _)) => {
                 self.classes
                     .channels
                     .group_free(&mut *self.engine, object.client, object.handle)
             }
-            Some(Kind::P2p) => {
+            Some((Kind::P2p, _)) => {
                 if let Some(link) = self
                     .classes
                     .p2p_links
@@ -7277,6 +7408,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
         }
         if object.client == object.handle {
+            self.classes.release_client_smc_caps(object.client, self.os);
             self.classes.remove_client(object.client);
             return;
         }

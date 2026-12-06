@@ -18,7 +18,7 @@ use nv_rs_core::rmapi::alloc_registry::{
     PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
     UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
-use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
+use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken, RmSysCap};
 use nv_rs_core::rmapi::status;
 
 use crate::kernel_vec::KernelVec;
@@ -125,6 +125,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_acquire_cap(cap_kind: u32, cap_descriptor: u64, token_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
 }
@@ -257,6 +259,22 @@ impl OsMemory for KernelOs {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
+    }
+    fn acquire_rm_cap(&mut self, cap: RmSysCap, cap_descriptor: u64) -> Result<OsToken, NvStatus> {
+        let mut token = 0u64;
+        // SAFETY: node mutex held; token_out is valid stack storage.
+        let st = unsafe { nv_rs_rmapi_os_acquire_cap(cap as u32, cap_descriptor, &mut token) };
+        if st == status::OK.0 {
+            Ok(token)
+        } else {
+            Err(NvStatus(st))
+        }
+    }
+    fn release_rm_cap(&mut self, token: OsToken) {
+        if token != 0 {
+            // SAFETY: node mutex held; token came from nv_rs_rmapi_os_acquire_cap.
+            unsafe { nv_rs_rmapi_os_release_cap(token) };
+        }
     }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(
