@@ -94,7 +94,7 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
                                struct nv_rs_rmapi_write *writes, u32 *write_count);
-extern void nv_rs_rmapi_drop_failed_alloc(void *node, u64 owner, u32 client, u32 object);
+#define NV_RS_ESC_ROLLBACK_SMC_ALLOC 0xffffc639u
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
@@ -4418,7 +4418,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
-    bool owner_resolved = false, executed = false;
+    bool owner_resolved = false, copy_out_failed = false;
+    u64 smc_alloc_seq = 0;
+    u32 smc_alloc_client = 0, smc_alloc_object = 0;
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
     u32 gpu_access;
@@ -4591,10 +4593,21 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
-                                 gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count);
-    executed = true;
+    if (request.command == 0x2b && request.size >= 0x20 && !nested &&
+        (*(u32 *)(top + 12) == 0xc639u || *(u32 *)(top + 12) == 0xc640u)) {
+        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                     gpu_access, request.command, top, request.size, params, length,
+                                     (u8 *)&smc_alloc_seq, sizeof(smc_alloc_seq), writes,
+                                     &write_count);
+        if (result == 0 && smc_alloc_seq != 0) {
+            smc_alloc_client = *(u32 *)(top + 0);
+            smc_alloc_object = *(u32 *)(top + 8);
+        }
+    } else {
+        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                     gpu_access, request.command, top, request.size, params, length,
+                                     nested, nested_len, writes, &write_count);
+    }
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -4644,31 +4657,39 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (copy_to_user(u64_to_user_ptr(writes[index].address), src,
                          writes[index].length)) {
             nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+            copy_out_failed = true;
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len))
+    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
-    if (length && copy_to_user(u64_to_user_ptr(address), params, length))
+        copy_out_failed = true;
+    }
+    if (length && copy_to_user(u64_to_user_ptr(address), params, length)) {
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+        copy_out_failed = true;
+    }
 copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
     if (copy_to_user(user, top, request.size)) {
-        if (executed && result == 0 && request.command == 0x2b && request.size >= 0x20) {
-            u32 hclass = *(u32 *)(top + 12);
-            u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            if (st == 0 && (hclass == 0xc639u || hclass == 0xc640u)) {
-                mutex_lock(&nv_rs_rmapi_lock);
-                nv_rs_rmapi_drop_failed_alloc(nv_rs_rmapi_state, owner,
-                                              *(u32 *)(top + 0), *(u32 *)(top + 8));
-                mutex_unlock(&nv_rs_rmapi_lock);
-            }
-        }
+        copy_out_failed = true;
         result = -EFAULT;
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
     } else {
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
+    }
+    if (copy_out_failed && smc_alloc_seq != 0) {
+        u8 rb_top[16];
+        u32 rb_wc = 0;
+        memcpy(rb_top + 0, &smc_alloc_client, sizeof(smc_alloc_client));
+        memcpy(rb_top + 4, &smc_alloc_object, sizeof(smc_alloc_object));
+        memcpy(rb_top + 8, &smc_alloc_seq, sizeof(smc_alloc_seq));
+        mutex_lock(&nv_rs_rmapi_lock);
+        nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                            0u, NV_RS_ESC_ROLLBACK_SMC_ALLOC, rb_top, sizeof(rb_top),
+                            NULL, 0, NULL, 0, writes, &rb_wc);
+        mutex_unlock(&nv_rs_rmapi_lock);
     }
 out:
     kvfree(nested);

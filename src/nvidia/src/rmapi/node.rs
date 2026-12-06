@@ -924,6 +924,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.server.free(&caller, client, object, &mut bound);
     }
 
+    /// Rolls back a committed SMC session only if `(client, object)` still belongs to
+    /// `owner` and carries the exact `expected_seq` stamped when that ioctl committed it,
+    /// leaving any same-handle replacement untouched.
+    pub fn rollback_smc_alloc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        owner: u64,
+        client: u32,
+        object: u32,
+        expected_seq: u64,
+    ) -> bool {
+        if expected_seq == 0
+            || self.server.client_owner(client) != Some(owner)
+            || self.classes.smc_session_seq(client, object) != Some(expected_seq)
+        {
+            return false;
+        }
+        self.drop_failed_alloc(os, owner, client, object);
+        true
+    }
+
     /// Runs the escape without an operating-system side for memory objects: system
     /// memory and user pages are unavailable.
     pub fn execute(

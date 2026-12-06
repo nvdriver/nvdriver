@@ -9638,8 +9638,9 @@ fn smc_session_cap_descriptor_validation_and_fallback() {
         );
         assert_eq!(os.live_tokens.len(), 1);
 
-        // drop_failed_alloc on a driver-generated (hObjectNew=0) SMC session releases its token
-        // and frees the object so an immediate retry under the same parent succeeds.
+        // rollback_smc_alloc on a driver-generated (hObjectNew=0) SMC session releases its token
+        // even after copy_fault mutates the reply status to INVALID_ADDRESS, and allows an
+        // immediate retry under the same parent.
         let (st_gen, gen_h) = alloc_cap(
             &mut node,
             &mut os,
@@ -9653,21 +9654,60 @@ fn smc_session_cap_descriptor_validation_and_fallback() {
         assert_eq!(st_gen, status::OK.0);
         assert_ne!(gen_h, 0);
         assert_eq!(os.live_tokens.len(), 2);
-        node.drop_failed_alloc(&mut os, user.owner, u_client, gen_h);
+        let gen_seq = node.classes.smc_session_seq(u_client, gen_h).unwrap();
+        let mut fault_top = [0u8; 0x30];
+        fault_top[0..4].copy_from_slice(&u_client.to_le_bytes());
+        fault_top[8..12].copy_from_slice(&gen_h.to_le_bytes());
+        fault_top[12..16].copy_from_slice(&CLASS_AMPERE_SMC_CONFIG_SESSION.to_le_bytes());
+        assert_eq!(Node::copy_fault(escape::RM_ALLOC, &mut fault_top, true), 0);
+        assert_eq!(word(&fault_top, 40), status::INVALID_ADDRESS.0);
+        assert!(!node.rollback_smc_alloc(&mut os, admin.owner, u_client, gen_h, gen_seq));
+        assert_eq!(os.live_tokens.len(), 2);
+        assert!(node.rollback_smc_alloc(&mut os, user.owner, u_client, gen_h, gen_seq));
         assert_eq!(os.live_tokens.len(), 1);
+
         let (st_retry, retry_h) = alloc_cap(
             &mut node,
             &mut os,
             &user,
             u_client,
             u_client,
-            0,
+            0x306,
             CLASS_AMPERE_SMC_CONFIG_SESSION,
             10,
         );
         assert_eq!(st_retry, status::OK.0);
-        assert_ne!(retry_h, 0);
+        assert_eq!(retry_h, 0x306);
         assert_eq!(os.live_tokens.len(), 2);
+
+        // Stale rollback for an explicit handle that was freed and reused by a newer SMC session
+        // must not remove the replacement session or release its token.
+        let seq_old = node.classes.smc_session_seq(u_client, 0x306).unwrap();
+        assert_eq!(
+            free_obj(&mut node, &mut os, &user, u_client, u_client, 0x306),
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 1);
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                u_client,
+                u_client,
+                0x306,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                10,
+            )
+            .0,
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 2);
+        let seq_new = node.classes.smc_session_seq(u_client, 0x306).unwrap();
+        assert_ne!(seq_old, seq_new);
+        assert!(!node.rollback_smc_alloc(&mut os, user.owner, u_client, 0x306, seq_old));
+        assert_eq!(os.live_tokens.len(), 2);
+        assert_eq!(node.classes.smc_session_seq(u_client, 0x306), Some(seq_new));
 
         // Forwarded GSP client cleanup releases that client's SMC session tokens immediately,
         // while ordinary close_full cleans up sibling clients without double-releasing.

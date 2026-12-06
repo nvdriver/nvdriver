@@ -4447,6 +4447,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     next_waiter_order: u64,
     next_semsurf_id: u32,
+    next_smc_alloc_seq: u64,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -4477,6 +4478,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             semsurf_waiters: Slab::new(),
             next_waiter_order: 0,
             next_semsurf_id: 1,
+            next_smc_alloc_seq: 0,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -5208,6 +5210,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
         self.remove(client, handle)
+    }
+    pub fn next_smc_alloc_seq(&mut self) -> u64 {
+        let mut seq = self.next_smc_alloc_seq.wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        self.next_smc_alloc_seq = seq;
+        seq
+    }
+    pub fn smc_session_seq(&self, client: u32, handle: u32) -> Option<u64> {
+        let entry = self.find(client, handle)?;
+        (entry.kind == Kind::SmcSession && entry.ctxdma_limit != 0).then_some(entry.ctxdma_limit)
     }
     pub fn release_client_smc_caps(&mut self, client: u32, os: &mut dyn OsMemory) {
         if client == 0 {
@@ -6667,6 +6681,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .classes
             .find(object.client, object.parent)
             .map_or(0, |parent| parent.gpu_id);
+        let alloc_seq = self.classes.next_smc_alloc_seq();
         let st = self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -6680,7 +6695,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_plain: false,
             ctxdma_flags: 0,
             ctxdma_offset: cap_token,
-            ctxdma_limit: 0,
+            ctxdma_limit: alloc_seq,
             is_notifier: false,
         });
         if st != status::OK && cap_token != 0 {
