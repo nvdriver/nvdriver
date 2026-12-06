@@ -22,6 +22,7 @@ class GspOracleTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name) / "header tree"
+        self.report = Path(scratch.name) / "gsp-620-release-conformance.json"
         self.headers = [
             "src/nvidia/arch/nvalloc/common/inc/mctp_format.h",
             "src/nvidia/arch/nvalloc/common/inc/nvdm_format.h",
@@ -42,7 +43,7 @@ class GspOracleTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_oracle(self, c_values=None):
+    def run_oracle(self, c_values=None, report=None):
         output = io.StringIO()
         with (
             patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
@@ -50,7 +51,8 @@ class GspOracleTests(unittest.TestCase):
             patch.object(oracle.subprocess, "check_output", return_value=json.dumps(c_values)),
             contextlib.redirect_stdout(output),
         ):
-            rc = oracle.main()
+            # Never let a synthetic run touch the repository's conformance record.
+            rc = oracle.main(report_path=self.report if report is None else report)
         return rc, json.loads(output.getvalue())
 
     def test_missing_headers_are_reported_as_unavailable(self):
@@ -80,9 +82,9 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(result["header_sha256"], expected)
         self.assertEqual(result["diffs"][0]["field"], "sizeof_gmcapi_header")
 
-    def test_both_620_patch_releases_pass_the_gate(self):
+    def test_all_620_patch_releases_pass_the_gate(self):
         self.write_tree()
-        for version in ("620.70.06", "620.73.04"):
+        for version in oracle.EXPECTED_SOURCE_VERSIONS:
             (self.root / "version.mk").write_text(
                 f"NVIDIA_VERSION = {version}\n", encoding="utf-8"
             )
@@ -90,6 +92,48 @@ class GspOracleTests(unittest.TestCase):
             self.assertEqual(rc, 0, result)
             self.assertEqual(result["status"], "passed")
             self.assertEqual(result["source_version"], version)
+
+    def test_passing_run_records_the_verified_release(self):
+        self.write_tree()
+        rc, result = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(
+            json.loads(self.report.read_text(encoding="utf-8")),
+            {
+                "verified_against": result["source_version"],
+                "source_tree": result["source_tree"],
+                "checked_fields": result["checked_fields"],
+                "status": "passed",
+            },
+        )
+
+    def test_failing_run_leaves_the_conformance_record_untouched(self):
+        self.write_tree()
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        before = self.report.read_text(encoding="utf-8")
+
+        different = dict(oracle.EXPECTED_RUST, sizeof_gmcapi_header=0)
+        rc, result = self.run_oracle(different)
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(self.report.read_text(encoding="utf-8"), before)
+
+    def test_unwritable_report_destination_fails_the_run(self):
+        self.write_tree()
+        # A directory as the destination makes write_text fail regardless of privileges.
+        rc, result = self.run_oracle(oracle.EXPECTED_RUST, report=self.root)
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("cannot record conformance result", result["error"])
+        self.assertFalse(result["passed"])
+
+    def test_default_report_destination_is_the_repository_record(self):
+        # Real runs (and no report_path) must still target the repository-level file.
+        self.assertEqual(
+            oracle.CONFORMANCE_REPORT,
+            ORACLE.resolve().parent.parent / "reports" / "gsp-620-release-conformance.json",
+        )
 
     def test_unsupported_release_is_skipped(self):
         self.write_tree()
@@ -100,7 +144,10 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(result["status"], "skipped")
         self.assertEqual(result["source_version"], "619.99.99")
-        self.assertIn("expected NVIDIA_VERSION 620.70.06 or 620.73.04", result["error"])
+        self.assertIn(
+            f"expected NVIDIA_VERSION {' or '.join(oracle.EXPECTED_SOURCE_VERSIONS)}",
+            result["error"],
+        )
 
 
 if __name__ == "__main__":
