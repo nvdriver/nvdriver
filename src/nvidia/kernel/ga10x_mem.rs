@@ -320,6 +320,13 @@ impl Ga10xMem {
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
     pub fn fill(&self, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
+        if (fb & 3) != 0 || (bytes & 3) != 0 {
+            return Err(EINVAL);
+        }
+        let end = fb.checked_add(bytes).ok_or(EINVAL)?;
+        if bytes > 0 && ((end - 1) >> 16) > 0x00ff_ffff {
+            return Err(EINVAL);
+        }
         if bytes > 0 && bytes <= u64::from(u32::MAX) * 4 {
             if let Some(rel) = self.pt_wc_off(fb, bytes) {
                 if unsafe { nv_rs_pci_bar1_wc_fill32(self.regs.0, rel, v, (bytes / 4) as u32) } == 0
@@ -761,18 +768,20 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
-    /// rely on it being zero. Only what the 1:1 window shows: the BAR0 window is too slow for the rest of a large block.
+    /// Zeroes newly allocated video memory (4-byte aligned, typically 4 KiB granular): it may hold
+    /// what another process left there, and programs rely on it being zero. Uses the fast 1:1 BAR1
+    /// window for the prefix below `bar1_mapped` and falls back to the verified BAR0/PRAMIN window
+    /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
-        while let Some(len) = fw::bar1_zero_len(at, end, self.bar1_mapped) {
-            if unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } != 0 {
-                self.fill(at, 0, len)?;
-            }
-            at += len;
-        }
-        Ok(())
+        fw::zero_vram_range(
+            phys,
+            bytes,
+            self.bar1_mapped,
+            EINVAL,
+            |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
+            |at, len| self.fill(at, 0, len),
+        )
     }
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
@@ -1156,6 +1165,7 @@ impl Ga10xMem {
     /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
     /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
     /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_vram(
         &mut self,
@@ -1165,7 +1175,30 @@ impl Ga10xMem {
         pages_n: u64,
         kind: u8,
     ) -> Result<(), i32> {
-        let flags = 1u64 | (u64::from(kind) << 56);
+        self.map4k_range_vram_flags(root, va, phys_start, pages_n, kind, false, false)
+    }
+
+    /// Variant of [`Self::map4k_range_vram`] programming explicit MMU v2 `read_only` (bit 6)
+    /// and `volatile` (bit 3) PTE attributes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_vram_flags(
+        &mut self,
+        root: u64,
+        va: u64,
+        phys_start: u64,
+        pages_n: u64,
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        let mut flags = 1u64 | (u64::from(kind) << 56);
+        if volatile {
+            flags |= 1 << 3;
+        }
+        if read_only {
+            flags |= 1 << 6;
+        }
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
@@ -1240,6 +1273,7 @@ impl Ga10xMem {
     /// Maps a slice of 4 KiB coherent system-memory DMA addresses starting at `va` with MMU v2
     /// PTE `kind` (bits 63:56), demoting any overlapping 2 MiB / 64 KiB entries and writing PTEs
     /// via BAR1 WC (or BAR0 fallback).
+    #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_sysmem(
         &mut self,
@@ -1248,7 +1282,28 @@ impl Ga10xMem {
         dmas: &[u64],
         kind: u8,
     ) -> Result<(), i32> {
-        let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
+        self.map4k_range_sysmem_flags(root, va, dmas, kind, false, true)
+    }
+
+    /// Variant of [`Self::map4k_range_sysmem`] programming explicit MMU v2 `read_only` (bit 6)
+    /// and `volatile` (bit 3) PTE attributes.
+    #[inline(never)]
+    pub fn map4k_range_sysmem_flags(
+        &mut self,
+        root: u64,
+        va: u64,
+        dmas: &[u64],
+        kind: u8,
+        read_only: bool,
+        volatile: bool,
+    ) -> Result<(), i32> {
+        let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
+        if volatile {
+            flags |= 1 << 3;
+        }
+        if read_only {
+            flags |= 1 << 6;
+        }
         let total = dmas.len() as u64;
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
