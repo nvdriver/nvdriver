@@ -955,10 +955,16 @@ impl KernelGpu {
                 return Err(-5);
             }
         }
+        if self.vpr_recovery.load(Ordering::Acquire) != 0 {
+            self.retry_vpr_recovery()?;
+        }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
         }
         self.close_dma()?;
+        if self.vpr_recovery.load(Ordering::Acquire) != 0 {
+            self.retry_vpr_recovery()?;
+        }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.finish)(owner.allocation)? };
             *self.software.get_mut() = None;
@@ -984,6 +990,27 @@ impl KernelGpu {
                 Err(failure.error.0)
             }
         }
+    }
+    fn retry_vpr_recovery(&self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Error, Recovery};
+        let raw = self.vpr_recovery.load(Ordering::Acquire);
+        if raw == 0 {
+            return Ok(());
+        }
+        let mut recovery = Recovery::from_pending(Some(Engine {
+            base: raw as u32,
+            reset: (raw >> 32) as u32,
+        }));
+        let mut io = DirectPciRegIo(self.pci.as_ptr());
+        let result = recovery.recover(&mut io);
+        let next = recovery.pending_engine().map_or(0, |engine| {
+            u64::from(engine.base) | (u64::from(engine.reset) << 32)
+        });
+        self.vpr_recovery.store(next, Ordering::Release);
+        result.map_err(|err| match err {
+            Error::Timeout => -110,
+            _ => -5,
+        })
     }
     pub const fn hardware_ready(&self) -> bool {
         false
@@ -1275,6 +1302,12 @@ impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
     }
 }
 
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for DirectPciRegIo {
+    fn delay_us(&mut self, microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
 struct RetainedGp100Baseline {
     bdf_key: AtomicU64,
     dsn: AtomicU64,
@@ -1439,6 +1472,26 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
                     retain_gp100_baseline_for_identity(id, dsn, (*storage).boot.boot0, baseline);
             }
             -5
+        }
+    }
+}
+
+/// Retries stopping any pending GP10x NVDEC VPR scrubber engine during device teardown
+/// while the PCI operation mutex is held and BAR0 is still mapped.
+/// Returns `0` when no stop was pending or PMC readback confirmed reset, `-110` on
+/// unconfirmed readback, or `-5` on register I/O error (preserving the pending record).
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_vpr_recovery(storage: *mut KernelGpu) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        match (&*storage).retry_vpr_recovery() {
+            Ok(()) => 0,
+            Err(err) => err,
         }
     }
 }
