@@ -604,6 +604,18 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
+/* GV100GL board bin: V100-PCIE-16GB (0x1db4) / 32GB (0x1db6) need the PCIE P0
+ * calibration; SXM2 (0x1db1/0x1db5) uses the SXM2 targets. Stock-captured on IH103. */
+u32 nv_rs_v100_p0_is_pcie(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    return (pdev->device == 0x1db4 || pdev->device == 0x1db6) ? 1u : 0u;
+}
+
 bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
