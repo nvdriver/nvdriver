@@ -2189,6 +2189,20 @@ pub trait OsMemory {
     fn map_owner(&mut self, _descriptor: i32) -> Option<u64> {
         None
     }
+    /// Register mapping that also returns the owner whose file mapping context
+    /// was created, so the mapping record and the grant share one lookup.
+    /// Default: the plain mapping with owner 0.
+    fn map_register_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        write_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.map_register(gpu, offset, length, write_only, descriptor)
+            .map(|address| (address, 0))
+    }
     /// Revokes the file's mmap authorization for a BAR0 register mapping when
     /// the RM object is unmapped or freed. Default: no file mapping context.
     fn revoke_register(&mut self, _owner: u64) {}
@@ -4018,12 +4032,15 @@ impl<A: RmAlloc> Table<A> {
     /// Drops every mapping whose mmap grant belongs to `owner` (a closing GPU
     /// file). The objects may belong to another file's client and stay live;
     /// only the stale mapping records go.
-    pub fn retire_owner_mappings(&mut self, owner: u64) -> usize {
+    pub fn retire_owner_mappings(&mut self, owner: u64, mut ended: impl FnMut(&Mapping)) -> usize {
         let mut retired = 0usize;
         for slot in self.mappings.iter_mut() {
-            if slot.is_some_and(|mapping| mapping.owner == owner) {
-                *slot = None;
-                retired += 1;
+            if let Some(mapping) = slot {
+                if mapping.owner == owner {
+                    ended(mapping);
+                    *slot = None;
+                    retired += 1;
+                }
             }
         }
         retired

@@ -5,7 +5,7 @@
 //! can coexist with stock `nvidia.ko` during side-by-side Dual-GPU Parity runs without
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
@@ -507,46 +507,41 @@ unsafe fn post_display_completion_events() {
                     continue;
                 };
                 // The armed window lives in the client's notification surface
-                // at the slot this channel completed. Resolve it from the live
-                // kernel mapping; if the surface is not mapped yet, keep the
-                // edge pending for a later tick rather than posting address 0.
-                let mut armed = cb.armed_va;
-                if armed == 0 {
-                    let mut slot_index = None;
-                    let mut si = 0usize;
-                    while si
-                        < nv_rs_core::gpu::display::display_channels::MAX_DISP_CHANNEL_SLOTS
+                // at the slot this channel completed. Resolve it from a live
+                // mapping on every attempt, so a cached address cannot outlive
+                // an unmap; if the surface is not mapped yet, keep the edge
+                // pending and service other clients.
+                let mut slot_index = None;
+                let mut si = 0usize;
+                while si < nv_rs_core::gpu::display::display_channels::MAX_DISP_CHANNEL_SLOTS {
+                    if disp_mut().backed_channel_client_at(si) == client
+                        && disp_mut().backed_channel_handle_at(si) == Some(handle)
                     {
-                        if disp_mut().backed_channel_client_at(si) == client
-                            && disp_mut().backed_channel_handle_at(si) == Some(handle)
-                        {
-                            slot_index = Some(si);
-                            break;
-                        }
-                        si += 1;
-                    }
-                    let Some(si) = slot_index else {
-                        drop_pending_completion(i);
-                        continue;
-                    };
-                    let mut surface = None;
-                    (&*ptr::addr_of!(KERNEL_MAPS)).publish_client(client, |va| {
-                        if surface.is_none() {
-                            surface = Some(va);
-                        }
-                    });
-                    let Some(surface_va) = surface else {
-                        // No live notifier surface yet: retry next tick.
+                        slot_index = Some(si);
                         break;
-                    };
-                    armed = surface_va
-                        + (si as u64 + 1)
-                            * nv_rs_core::gpu::display_maps::NOTIFY_SLOT_STRIDE;
-                    ptr::write_volatile(
-                        ptr::addr_of_mut!((*base.add(slot)).armed_va),
-                        armed,
-                    );
+                    }
+                    si += 1;
                 }
+                let Some(si) = slot_index else {
+                    drop_pending_completion(i);
+                    continue;
+                };
+                let mut surface = None;
+                (&*ptr::addr_of!(KERNEL_MAPS)).publish_client(client, |va| {
+                    if surface.is_none() {
+                        surface = Some(va);
+                    }
+                });
+                let Some(surface_va) = surface else {
+                    // No live notifier surface yet: keep this edge for a later
+                    // tick, but do not block other clients behind it.
+                    i += 1;
+                    continue;
+                };
+                let armed = surface_va
+                    + (si as u64 + 1)
+                        * nv_rs_core::gpu::display_maps::NOTIFY_SLOT_STRIDE;
+                ptr::write_volatile(ptr::addr_of_mut!((*base.add(slot)).armed_va), armed);
                 let pending = crate::ga10x_events::PendingKernelCb {
                     client,
                     class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
@@ -555,8 +550,10 @@ unsafe fn post_display_completion_events() {
                     status: NV_OK,
                     callback_fn: cb.func,
                     callback_arg: cb.arg,
-                    ev_data: [cb.armed_va as u32, (cb.armed_va >> 32) as u32],
+                    ev_data: [armed as u32, (armed >> 32) as u32],
                     ev_data_words: 2,
+                    slot: slot as u32,
+                    generation: cb.generation,
                 };
                 if !g.ev.queue_kernel_cb(pending) {
                     // Shared ring is full: keep the edge pending and retry on
@@ -1850,10 +1847,12 @@ struct DispEventCb {
     handle: u32,
     func: u64,
     arg: u64,
-    /// Host VA of the consumed submission's armed notification window. Zero
-    /// until the method stream is decoded; a zero registration is never marked
-    /// complete (posting 0 would match no window).
+    /// Host VA of the consumed submission's armed notification window. Resolved
+    /// from the live notifier surface when a completion is posted.
     armed_va: u64,
+    /// Monotonic generation; a queued callback is cancelled if this no longer
+    /// matches the slot's live generation.
+    generation: u32,
 }
 
 /// Display-channel completion callbacks. The stock RM calls these from its
@@ -1869,7 +1868,25 @@ static mut DISP_EVENT_CBS: [DispEventCb; DISP_EVENT_CBS_LEN] = [DispEventCb {
     func: 0,
     arg: 0,
     armed_va: 0,
+    generation: 0,
 }; 8];
+
+/// Lock-free cancellation state for callbacks the GPU ring already owns.
+static DISP_EVENT_GEN: AtomicU32 = AtomicU32::new(1);
+static DISP_EVENT_ACTIVE: [AtomicBool; DISP_EVENT_CBS_LEN] =
+    [const { AtomicBool::new(false) }; DISP_EVENT_CBS_LEN];
+static DISP_EVENT_SLOT_GEN: [AtomicU32; DISP_EVENT_CBS_LEN] =
+    [const { AtomicU32::new(0) }; DISP_EVENT_CBS_LEN];
+
+/// True while storage slot `slot` still owns generation `generation`.
+pub(crate) fn disp_event_cb_valid(slot: u32, generation: u32) -> bool {
+    let index = slot as usize;
+    if index >= DISP_EVENT_CBS_LEN || generation == 0 {
+        return false;
+    }
+    DISP_EVENT_ACTIVE[index].load(Ordering::Acquire)
+        && DISP_EVENT_SLOT_GEN[index].load(Ordering::Acquire) == generation
+}
 
 /// Records an `NV0005_ALLOC_PARAMETERS` kernel-callback-event allocation whose
 /// parent is a display channel. `data` (+0x10 in the params) points at
@@ -1900,6 +1917,7 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
             return Some(NV_ERR_INVALID_ARGUMENT);
         }
         let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
+        let generation = DISP_EVENT_GEN.fetch_add(1, Ordering::AcqRel) | 1;
         let fresh = DispEventCb {
             active: true,
             fired: false,
@@ -1909,10 +1927,13 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
             func,
             arg,
             armed_va: 0,
+            generation,
         };
         let mut i = 0usize;
         while i < DISP_EVENT_CBS_LEN {
             if !ptr::read(base.add(i)).active {
+                DISP_EVENT_SLOT_GEN[i].store(generation, Ordering::Release);
+                DISP_EVENT_ACTIVE[i].store(true, Ordering::Release);
                 ptr::write(base.add(i), fresh);
                 return Some(NV_OK);
             }
@@ -1926,6 +1947,8 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
         i = 0;
         while i < DISP_EVENT_CBS_LEN {
             if ptr::read(base.add(i)).fired {
+                DISP_EVENT_SLOT_GEN[i].store(generation, Ordering::Release);
+                DISP_EVENT_ACTIVE[i].store(true, Ordering::Release);
                 ptr::write(base.add(i), fresh);
                 return Some(NV_OK);
             }
@@ -2122,6 +2145,7 @@ unsafe fn retire_disp_event_cbs(client: u32, handle: u32, all_for_client: bool) 
                 && cb.client == client
                 && (all_for_client || cb.handle == handle || cb.source == handle)
             {
+                DISP_EVENT_ACTIVE[i].store(false, Ordering::Release);
                 let mut empty = ptr::read(base.add(i));
                 empty.active = false;
                 empty.fired = false;
@@ -2213,7 +2237,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
                 | ArchFamily::Blackwell2
                 | ArchFamily::Rubin
         );
-        // Turing+ desktop GOB page kind is 0x06 (gen 2, sector_layout 1); Maxwell–Volta is 0xfe (gen 0).
+        // Turing+ desktop GOB page kind is 0x06 (generation 2, sector_layout 1); Maxwell–Volta is 0xfe (generation 0).
         let (generic_page_kind, page_kind_generation) = if is_turing_plus {
             (0x06u8, 2u8)
         } else {

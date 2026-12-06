@@ -96,6 +96,10 @@ pub(crate) struct PendingKernelCb {
     pub callback_arg: u64,
     pub ev_data: [u32; 2],
     pub ev_data_words: u8,
+    /// Display callback slot and generation; `slot == u32::MAX` for non-display
+    /// events. Dispatch skips a display callback whose slot was retired/reused.
+    pub slot: u32,
+    pub generation: u32,
 }
 
 const KERNEL_CB_RING: usize = 512;
@@ -462,6 +466,14 @@ impl Events {
                 self.kcb_exec_handle.store(cb.h_event, Ordering::Relaxed);
                 self.kcb_exec_active.store(true, Ordering::Release);
                 self.unlock_kcb();
+                #[cfg(not(nv_rs_edu_guest))]
+                if cb.slot != u32::MAX
+                    && !crate::modeset_ffi::disp_event_cb_valid(cb.slot, cb.generation)
+                {
+                    // The channel/event was freed and this queued callback was
+                    // cancelled; never hand retired context to the callee.
+                    continue;
+                }
                 unsafe {
                     if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK {
                         let f: extern "C" fn(*mut c_void) =

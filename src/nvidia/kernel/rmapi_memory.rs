@@ -65,6 +65,15 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_map_register_owner(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        write_only: bool,
+        descriptor: i32,
+        address: *mut u64,
+        owner_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_map_doorbell(
         gpu: u32,
         offset: u64,
@@ -447,6 +456,31 @@ impl OsMemory for KernelOs {
             nv_rs_rmapi_os_map_register(gpu, offset, length, write_only, descriptor, &mut address)
         } {
             0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn map_register_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        write_only: bool,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        let mut address = 0u64;
+        let mut owner = 0u64;
+        match unsafe {
+            nv_rs_rmapi_os_map_register_owner(
+                gpu,
+                offset,
+                length,
+                write_only,
+                descriptor,
+                &mut address,
+                &mut owner,
+            )
+        } {
+            0 => Ok((address, owner)),
             error => Err(NvStatus(error)),
         }
     }

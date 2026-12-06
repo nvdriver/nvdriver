@@ -1313,21 +1313,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return status::INSUFFICIENT_PERMISSIONS;
                     }
                 }
+                let mut mapping_owner = mapping_owner;
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
                         Ok(address) => address,
                         Err(status) => return status,
                     }
-                } else {
-                    let in_bar1 = if bar1 {
-                        os.map_doorbell(object.gpu, offset, length, descriptor)
-                    } else {
-                        Err(status::NOT_SUPPORTED)
-                    };
-                    match in_bar1.or_else(|_| {
-                        os.map_register(object.gpu, base + offset, length, write_only, descriptor)
-                    }) {
+                } else if bar1 {
+                    match os.map_doorbell(object.gpu, offset, length, descriptor) {
                         Ok(address) => address,
+                        Err(_) => {
+                            match os.map_register_owner(
+                                object.gpu,
+                                base + offset,
+                                length,
+                                write_only,
+                                descriptor,
+                            ) {
+                                Ok((address, owner)) => {
+                                    if owner != 0 {
+                                        mapping_owner = owner;
+                                    }
+                                    address
+                                }
+                                Err(status) => return status,
+                            }
+                        }
+                    }
+                } else {
+                    match os.map_register_owner(
+                        object.gpu,
+                        base + offset,
+                        length,
+                        write_only,
+                        descriptor,
+                    ) {
+                        Ok((address, owner)) => {
+                            if owner != 0 {
+                                mapping_owner = owner;
+                            }
+                            address
+                        }
                         Err(status) => return status,
                     }
                 };
@@ -4214,7 +4240,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // A GPU file's mmap grants die with it even when the client belongs to
         // another file; keep no stale Mapping.owner that a later reuse could
         // revoke against the wrong ledger entry.
-        let _ = self.classes.memory.retire_owner_mappings(owner);
+        let _ = self.classes.memory.retire_owner_mappings(owner, |mapping| {
+            if mapping.userd_cookie != 0 {
+                os.unmap_pascal_userd(mapping.userd_cookie);
+            }
+        });
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
