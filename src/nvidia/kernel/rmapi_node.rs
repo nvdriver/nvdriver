@@ -2322,6 +2322,12 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UvmMapError {
+    RolledBack,
+    FlushPending,
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_range(
     gpu_id: u32,
@@ -2331,11 +2337,12 @@ pub(crate) unsafe fn uvm_hw_map_range(
     phys_base: u64,
     bytes: u64,
     is_video: bool,
-) -> Option<()> {
+) -> Result<(), UvmMapError> {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
+        let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            return Err(UvmMapError::RolledBack);
+        };
+        engine.uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
     }
 }
 
@@ -2348,8 +2355,8 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _phys_base: u64,
     _bytes: u64,
     _is_video: bool,
-) -> Option<()> {
-    None
+) -> Result<(), UvmMapError> {
+    Err(UvmMapError::RolledBack)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2359,11 +2366,12 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     pde0: u64,
     va_base: u64,
     page_phys: &[u64],
-) -> Option<()> {
+) -> Result<(), UvmMapError> {
     unsafe {
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
-            .uvm_map_pages(pde3, pde0, va_base, page_phys)
+        let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            return Err(UvmMapError::RolledBack);
+        };
+        engine.uvm_map_pages(pde3, pde0, va_base, page_phys)
     }
 }
 
@@ -2374,8 +2382,8 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     _pde0: u64,
     _va_base: u64,
     _page_phys: &[u64],
-) -> Option<()> {
-    None
+) -> Result<(), UvmMapError> {
+    Err(UvmMapError::RolledBack)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

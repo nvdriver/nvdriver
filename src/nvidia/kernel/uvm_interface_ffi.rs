@@ -429,28 +429,34 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
 }
 
 #[inline]
+fn map_error_status(err: crate::rmapi_node::UvmMapError) -> NvStatus {
+    match err {
+        crate::rmapi_node::UvmMapError::RolledBack => nv_rs_core::uvm::status::INVALID_STATE,
+        crate::rmapi_node::UvmMapError::FlushPending => nv_rs_core::uvm::status::TIMEOUT,
+    }
+}
+
+#[inline]
 fn memory_alloc_sys_with_map(
     iface: &mut UvmInterfaceRegistry,
     va_space: u64,
     length: u64,
     pages: &[u64],
     alloc_info: &mut UvmGpuAllocInfo,
-    map_pages: impl FnOnce(u32, u64, u64, u64, &[u64]) -> Option<()>,
+    map_pages: impl FnOnce(u32, u64, u64, u64, &[u64]) -> Result<(), crate::rmapi_node::UvmMapError>,
 ) -> Result<u64, NvStatus> {
     let orig_phys_handle = alloc_info.h_phys_handle;
     let orig_phys_offset = alloc_info.gpu_phys_offset;
     let va = iface.memory_alloc_sys(va_space, length, alloc_info)?;
     if !pages.is_empty() {
         if let Some((gpu_id, _bar0, pde3, pde0)) = iface.vas_hw_info(va_space) {
-            if gpu_id != 0
-                && pde3 != 0
-                && pde0 != 0
-                && map_pages(gpu_id, pde3, pde0, va, pages).is_none()
-            {
-                let _ = iface.memory_free(va_space, va);
-                alloc_info.h_phys_handle = orig_phys_handle;
-                alloc_info.gpu_phys_offset = orig_phys_offset;
-                return Err(nv_rs_core::uvm::status::INVALID_STATE);
+            if gpu_id != 0 && pde3 != 0 && pde0 != 0 {
+                if let Err(err) = map_pages(gpu_id, pde3, pde0, va, pages) {
+                    let _ = iface.memory_free(va_space, va);
+                    alloc_info.h_phys_handle = orig_phys_handle;
+                    alloc_info.gpu_phys_offset = orig_phys_offset;
+                    return Err(map_error_status(err));
+                }
             }
         }
     }
@@ -765,7 +771,15 @@ fn channel_allocate_with_hw(
     gpfifo_phys: u64,
     gpfifo_bytes: u64,
     scratch: &mut [(u16, u16, u64, u64)],
-    map_range: impl FnOnce(u32, u64, u64, u64, u64, u64, bool) -> Option<()>,
+    map_range: impl FnOnce(
+        u32,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        bool,
+    ) -> Result<(), crate::rmapi_node::UvmMapError>,
     bind_ce: impl FnOnce(u32, u32, u64, u64, u32, u64) -> Option<u64>,
     submit_runlist: impl FnOnce(u32, u32, &[(u16, u16, u64, u64)]) -> NvStatus,
 ) -> Result<(u64, u32, u32, u64), NvStatus> {
@@ -780,7 +794,7 @@ fn channel_allocate_with_hw(
                     iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000),
                     iface.channel_hw_chid(h),
                 ) {
-                    if map_range(
+                    if let Err(err) = map_range(
                         gpu_id,
                         pde3,
                         pde0,
@@ -788,11 +802,9 @@ fn channel_allocate_with_hw(
                         gpfifo_phys,
                         gpfifo_bytes,
                         false,
-                    )
-                    .is_none()
-                    {
+                    ) {
                         let _ = iface.channel_destroy(h);
-                        return Err(nv_rs_core::uvm::status::INVALID_STATE);
+                        return Err(map_error_status(err));
                     }
                     if let Some(inst_phys) = bind_ce(
                         gpu_id,
@@ -3432,7 +3444,7 @@ mod tests {
                 assert_eq!(pde0, 0x2001_0000);
                 assert_eq!(passed_pages, &pages);
                 mapped_va = va;
-                None
+                Err(crate::rmapi_node::UvmMapError::RolledBack)
             },
         );
         assert_eq!(err, Err(nv_rs_core::uvm::status::INVALID_STATE));
@@ -3444,9 +3456,26 @@ mod tests {
         assert_eq!(info.h_phys_handle, 0);
         assert_eq!(info.gpu_phys_offset, 0);
 
+        let pending_err = memory_alloc_sys_with_map(
+            &mut reg,
+            vas,
+            0x2000,
+            &pages,
+            &mut info,
+            |_, _, _, va, _| {
+                mapped_va = va;
+                Err(crate::rmapi_node::UvmMapError::FlushPending)
+            },
+        );
+        assert_eq!(pending_err, Err(nv_rs_core::uvm::status::TIMEOUT));
+        assert_eq!(
+            reg.memory_free(vas, mapped_va),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+
         let ok_va =
             memory_alloc_sys_with_map(&mut reg, vas, 0x2000, &pages, &mut info, |_, _, _, _, _| {
-                Some(())
+                Ok(())
             })
             .unwrap();
         assert_ne!(info.h_phys_handle, 0);
@@ -3480,7 +3509,7 @@ mod tests {
                 assert_eq!(phys, 0x9001_0000);
                 assert_eq!(bytes, 0x2000);
                 assert!(!is_video);
-                None
+                Err(crate::rmapi_node::UvmMapError::RolledBack)
             },
             |_, _, _, _, _, _| {
                 bound = true;
@@ -3496,6 +3525,29 @@ mod tests {
         assert!(!submitted);
         assert_eq!(reg.next_channel_in_tsg(tsg), None);
 
+        let pending_err = channel_allocate_with_hw(
+            &mut reg,
+            tsg,
+            params,
+            0x9000_0000,
+            0x9001_0000,
+            0x2000,
+            &mut scratch,
+            |_, _, _, _, _, _, _| Err(crate::rmapi_node::UvmMapError::FlushPending),
+            |_, _, _, _, _, _| {
+                bound = true;
+                Some(0x3000_0000)
+            },
+            |_, _, _| {
+                submitted = true;
+                NvStatus::OK
+            },
+        );
+        assert_eq!(pending_err, Err(nv_rs_core::uvm::status::TIMEOUT));
+        assert!(!bound);
+        assert!(!submitted);
+        assert_eq!(reg.next_channel_in_tsg(tsg), None);
+
         let (h, runlist, chid, bar0) = channel_allocate_with_hw(
             &mut reg,
             tsg,
@@ -3504,7 +3556,7 @@ mod tests {
             0x9001_0000,
             0x2000,
             &mut scratch,
-            |_, _, _, _, _, _, _| Some(()),
+            |_, _, _, _, _, _, _| Ok(()),
             |_, _, _, _, _, _| {
                 bound = true;
                 Some(0x3000_0000)
