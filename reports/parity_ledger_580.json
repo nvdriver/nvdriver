@@ -105,8 +105,8 @@
       "INTENTIONALLY_EXCLUDED": 1
     },
     "uvm_ioctls_620": {
-      "PORTED": 2,
-      "PARTIAL": 3,
+      "PORTED": 5,
+      "PARTIAL": 0,
       "MISSING": 0,
       "INTENTIONALLY_EXCLUDED": 0
     },
@@ -148,8 +148,8 @@
     }
   },
   "totals": {
-    "PORTED": 2787,
-    "PARTIAL": 39,
+    "PORTED": 2790,
+    "PARTIAL": 36,
     "MISSING": 0,
     "INTENTIONALLY_EXCLUDED": 283
   },
@@ -48384,50 +48384,50 @@
     {
       "id": "r620_uvm:AccessBitsBufAlloc",
       "domain": "uvm_ioctls_620",
-      "status": "PARTIAL",
+      "status": "PORTED",
       "stock_evidence": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsBufAlloc)",
       "rust_location": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_alloc + kernel-open/uvm_bridge/uvm_bridge.c",
-      "verification": null,
-      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsBufAlloc has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED",
+      "verification": "cargo test uvm::interface_dispatch",
+      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsBufAlloc wired end-to-end in uvm_bridge.c + interface_dispatch.rs",
       "op_id": "r620_uvm:AccessBitsBufAlloc",
       "name": "AccessBitsBufAlloc",
       "subsystem": "uvm_ioctls_620",
       "binary_handler": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsBufAlloc)",
-      "port_status": "partial",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_alloc + kernel-open/uvm_bridge/uvm_bridge.c",
-      "oracle_test": null
+      "oracle_test": "cargo test uvm::interface_dispatch"
     },
     {
       "id": "r620_uvm:AccessBitsBufFree",
       "domain": "uvm_ioctls_620",
-      "status": "PARTIAL",
+      "status": "PORTED",
       "stock_evidence": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsBufFree)",
       "rust_location": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_free + kernel-open/uvm_bridge/uvm_bridge.c",
-      "verification": null,
-      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsBufFree has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED",
+      "verification": "cargo test uvm::interface_dispatch",
+      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsBufFree wired end-to-end in uvm_bridge.c + interface_dispatch.rs",
       "op_id": "r620_uvm:AccessBitsBufFree",
       "name": "AccessBitsBufFree",
       "subsystem": "uvm_ioctls_620",
       "binary_handler": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsBufFree)",
-      "port_status": "partial",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_free + kernel-open/uvm_bridge/uvm_bridge.c",
-      "oracle_test": null
+      "oracle_test": "cargo test uvm::interface_dispatch"
     },
     {
       "id": "r620_uvm:AccessBitsBufDump",
       "domain": "uvm_ioctls_620",
-      "status": "PARTIAL",
+      "status": "PORTED",
       "stock_evidence": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsDump)",
       "rust_location": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_dump + kernel-open/uvm_bridge/uvm_bridge.c",
-      "verification": null,
-      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsDump has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED",
+      "verification": "cargo test uvm::interface_dispatch",
+      "note": "R620 UVM interface op nvUvmInterfaceAccessBitsDump wired end-to-end in uvm_bridge.c + interface_dispatch.rs",
       "op_id": "r620_uvm:AccessBitsBufDump",
       "name": "AccessBitsBufDump",
       "subsystem": "uvm_ioctls_620",
       "binary_handler": "R620 nvidia-uvm.ko interface (nvUvmInterfaceAccessBitsDump)",
-      "port_status": "partial",
+      "port_status": "ported",
       "rust_impl": "src/nvidia/src/uvm/interface_dispatch.rs::access_bits_buf_dump + kernel-open/uvm_bridge/uvm_bridge.c",
-      "oracle_test": null
+      "oracle_test": "cargo test uvm::interface_dispatch"
     },
     {
       "id": "r620_uvm:RegisterUvmEvents",
