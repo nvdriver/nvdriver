@@ -538,6 +538,17 @@ unsafe fn post_display_completion_events() {
                     i += 1;
                     continue;
                 };
+                // The completion may have been consumed before this surface
+                // was mapped. Write the consumed slot now, before handing the
+                // callback address to NVKMS, so the word and the callback
+                // describe the same completion.
+                let family = disp_mut().family;
+                let surface = slice::from_raw_parts_mut(
+                    surface_va as *mut u32,
+                    (nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES / 4) as usize,
+                );
+                let mask = 1u32.checked_shl(si as u32 + 1).unwrap_or(0);
+                disp_notify_publish(surface, family, mask);
                 let armed = surface_va
                     + (si as u64 + 1)
                         * nv_rs_core::gpu::display_maps::NOTIFY_SLOT_STRIDE;
