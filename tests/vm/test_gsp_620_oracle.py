@@ -84,8 +84,14 @@ class GspOracleTests(unittest.TestCase):
         self.assertEqual(result["diffs"][0]["field"], "sizeof_gmcapi_header")
 
     def test_all_620_patch_releases_pass_the_gate(self):
+        # Spelled out rather than derived from EXPECTED_SOURCE_VERSIONS: shrinking that
+        # tuple must not silently drop a supported release from the gate this test asserts.
+        self.assertEqual(
+            set(oracle.EXPECTED_SOURCE_VERSIONS),
+            {"620.70.06", "620.73.04", "620.85.02"},
+        )
         self.write_tree()
-        for version in oracle.EXPECTED_SOURCE_VERSIONS:
+        for version in ("620.70.06", "620.73.04", "620.85.02"):
             (self.root / "version.mk").write_text(
                 f"NVIDIA_VERSION = {version}\n", encoding="utf-8"
             )
