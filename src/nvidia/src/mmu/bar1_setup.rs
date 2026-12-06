@@ -69,8 +69,9 @@
 //! `(page >> 12) << 8 | 1`, with bit 6 for a read-only mapping; a sparse
 //! entry is 8.
 //!
-//! Refused here: an aperture above 256 GiB or not a multiple of 512 MiB
-//! (the original then makes a lowest directory for the last part [E]), a GPU
+//! Refused here: an aperture above 256 GiB or not a multiple of 2 MiB (`SLOT`;
+//! apertures that end inside a 512 MiB directory allocate a lowest directory
+//! with sparse entries for the slots inside the aperture), a GPU
 //! marked lost or in reset (GPU+917, +918, +926: the original then skips the
 //! bind wait [A] and its flushes and invalidates change too [E]), more than `DIRECTORIES` lowest directories, `TABLES` slots with
 //! tables, `MAPPINGS` mappings or sixteen tables of 64 KiB pages; memory
@@ -531,7 +532,7 @@ impl Space {
     fn check_inputs(&self) -> Result<(), NvStatus> {
         let inputs = self.inputs;
         let reserved = if inputs.mailbox { MAILBOX_BYTES } else { 0 };
-        if inputs.aperture & (DIRECTORY - 1) != 0
+        if inputs.aperture & (SLOT - 1) != 0
             || inputs.instance_block & (PAGE - 1) != 0
             || inputs.aperture > APERTURE_LIMIT
             || inputs.aperture < reserved + GROUP + PAGE
@@ -701,8 +702,48 @@ impl Space {
             )?;
         }
         let lowest = self.upper_level(2)?;
-        let entries = self.inputs.aperture.div_ceil(DIRECTORY) as usize;
-        Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), entries)?;
+        let full = (self.inputs.aperture / DIRECTORY) as usize;
+        let partial_slots = ((self.inputs.aperture % DIRECTORY) / SLOT) as usize;
+        if full != 0 {
+            Self::copy_run(io, plan, lowest.bar2, &SPARSE.to_le_bytes(), full)?;
+        }
+        if partial_slots != 0 {
+            // An aperture ending inside a 512 MiB PDE1 entry (e.g. 256 MiB BAR1 on
+            // Quadro GV100 / TITAN V) allocates one lowest directory (PDE0) and marks
+            // only its slots inside `[0, aperture)` sparse, leaving slots above it zero.
+            let level = match Self::level(io, plan)? {
+                Ok(level) => level,
+                Err(status) => {
+                    if full != 0 {
+                        Self::fill_run(io, plan, lowest.bar2, (full * 8) as u32)?;
+                    }
+                    self.unwind_create(io, plan)?;
+                    return Ok(status);
+                }
+            };
+            Self::copy_run(
+                io,
+                plan,
+                lowest.bar2 + (full * 8) as u32,
+                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+                1,
+            )?;
+            {
+                let directory = &mut self.directories[0];
+                directory.present = true;
+                directory.index = full as u16;
+                directory.level = level;
+                for word in 0..4 {
+                    directory.sparse[word] = 0;
+                    directory.huge[word] = 0;
+                    directory.tabled[word] = 0;
+                }
+            }
+            Self::copy_run(io, plan, level.bar2, &wide(SPARSE), partial_slots)?;
+            for slot in 0..partial_slots {
+                self.set_slot(0, slot, true, false, false);
+            }
+        }
         self.created = true;
         if self.inputs.mailbox {
             let limit = self.heap_limit().min(MAILBOX_LIMIT - 1);

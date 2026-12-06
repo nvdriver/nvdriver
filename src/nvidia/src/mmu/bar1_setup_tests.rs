@@ -269,10 +269,9 @@ fn replay_row(name: &str, script: &str, statuses: &str, events: &str, plan: &Pla
     let mut space = Space::new(inputs(false));
     // Not implemented either: a GPU marked lost or in reset.
     let lost = steps.iter().any(|step| step.starts_with("E:9"));
-    if lost || !inputs(false).aperture.is_multiple_of(1 << 29) {
-        // Not implemented: an aperture that ends inside a 512 MiB entry (the
-        // original makes a lowest directory for the part). Refused before
-        // any access.
+    if lost || !inputs(false).aperture.is_multiple_of(1 << 21) {
+        // Not implemented: an aperture that is not a multiple of 2 MiB (SLOT).
+        // Refused before any access.
         if !lost {
             let mut none = Replay::new(name, "", plan);
             assert_eq!(space.init(&mut none, plan), Err(NvStatus::NOT_SUPPORTED));
@@ -876,4 +875,88 @@ fn the_space_fits_kernel_storage() {
         Ok(Ok(0x20_0000)),
         "2 GiB huge-page BAR1 identity map: {res:?}"
     );
+}
+
+#[test]
+fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
+    let plan = v100_plan();
+    let inputs = Inputs {
+        aperture: 256 << 20, // 0x1000_0000 (Quadro GV100 / TITAN V PCI BAR1)
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+    let (_, heap) = heap_at_post_load();
+    let mut io = Recorder {
+        heap,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+    };
+    let mut space = Space::new(inputs);
+    space.instance_block_zero(&mut io, &plan).unwrap();
+    assert_eq!(space.init(&mut io, &plan), Ok(NvStatus::OK));
+    assert!(space.is_bound());
+    assert!(space.root().is_some());
+
+    // 4 KiB proof mapping (bringup_bar1 path)
+    let small_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0x7_fdf6_0000,
+                bytes: 0x1000,
+                page: PageSize::Small,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(small_va, 0x8_0000);
+    assert_eq!(space.unmap(&mut io, &plan, small_va), Ok(NvStatus::OK));
+
+    // 252 MiB huge-page 1:1 identity map (run_runtime_hold path on 256 MiB BAR1)
+    let huge_va = space
+        .map(
+            &mut io,
+            &plan,
+            Mapping {
+                address: 0,
+                bytes: 0x0fc0_0000,
+                page: PageSize::Huge,
+                downward: false,
+                read_only: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(huge_va, 0x20_0000);
+    assert_eq!(space.unmap(&mut io, &plan, huge_va), Ok(NvStatus::OK));
+
+    // Clean teardown returns every allocated page-table level to the heap.
+    space.destroy(&mut io, &plan).unwrap();
+    unbind(&mut io).unwrap();
+    space.unbound();
+    let (_, untouched) = heap_at_post_load();
+    assert_eq!(io.heap.free_ranges(), untouched.free_ranges());
+
+    // Sub-2MiB apertures are still refused cleanly before any register access.
+    let mut bad_io = Recorder {
+        heap: untouched,
+        bar0: Vec::new(),
+        bar2: Vec::new(),
+        levels: Vec::new(),
+        next_bar2: 0,
+    };
+    assert_eq!(
+        Space::new(Inputs {
+            aperture: 0x10_0000,
+            ..inputs
+        })
+        .init(&mut bad_io, &plan),
+        Err(NvStatus::NOT_SUPPORTED)
+    );
+    assert!(bad_io.bar0.is_empty() && bad_io.bar2.is_empty());
 }

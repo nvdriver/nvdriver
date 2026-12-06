@@ -172,6 +172,21 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (info.boot0 == U32_MAX || info.boot42 == U32_MAX) {
         error = -ENODEV; goto fail_lease;
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Volta (GV100, chip 0x140): disable PCIe ASPM L0s/L1/CLKPM on workstation/display
+     * SKUs (Quadro GV100 / TITAN V) that advertise ASPM capability, matching 580.178.04
+     * OBJBIF/OBJCL behind non-POR chipsets and PLX switches. Headless Tesla V100 does
+     * not advertise ASPM support so this is a no-op there. */
+    if (((info.boot0 >> 20) & 0x1ffu) == 0x140u) {
+        int aspm_rc = pci_disable_link_state(
+            pdev,
+            PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM);
+        if (aspm_rc && aspm_rc != -EOPNOTSUPP)
+            dev_info(&pdev->dev,
+                     "pci_disable_link_state(ASPM L0s/L1/CLKPM) returned %d\n",
+                     aspm_rc);
+    }
+#endif
     info.vendor = pdev->vendor; info.device = pdev->device;
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);

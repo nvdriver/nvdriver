@@ -628,10 +628,15 @@ fn placement_error_code(error: placement::Error) -> u32 {
 /// bit 30 set as _nv040937rm does. Those two registers are written back
 /// afterwards if that changed them.
 ///
-/// Refused, with the reason noted: a board that is not a PCI 3D controller
-/// (a display engine or a console framebuffer adds reserved memory and
-/// regions this path does not compute), a register word with the PRI error
-/// signature, and every input for which the original asserts or fails.
+/// Refused, with the reason noted: a board whose PCI base/sub-class is neither
+/// 3D controller (`0x030200`, headless Tesla V100) nor VGA controller
+/// (`0x030000`, display-equipped Quadro GV100 / TITAN V), a register word with
+/// the PRI error signature, and every input for which the original asserts or
+/// fails. On `0x030000` boards with display not fused off (`0x21c04` bit 0 == 0),
+/// `first_open_with_display` adds the 64 KiB `DisplayInstanceMemory` prefix
+/// (`_nv037477rm`), any active `VGA_WORKSPACE_BASE` (`0x625f04`) reservation
+/// (`_nv060370rm` / `_nv044084rm`), and the 4-head ISO internal-heap
+/// reservation (`_nv043815rm`).
 /// Assumed and not checked here: no registry override of the original
 /// (RMBug1848110War, RMBar2ApertureSizeMB, RMSetMmuDummyPageSize,
 /// OverrideFbSize, instance-location overrides), the GV100 defaults of the
@@ -649,9 +654,28 @@ fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placem
     };
     let class = guard.read(PCI_CLASS_REGISTER)?;
     note(NOTE_PLACEMENT_CLASS, class);
-    if class >> 8 != 0x03_0200 {
+    let base_class = class >> 8;
+    if base_class != 0x03_0200 && base_class != 0x03_0000 {
         return refuse(REFUSAL_NOT_3D_CONTROLLER, class);
     }
+    // VGA-class GV100 SKUs (e.g. Quadro GV100 0x1dba, TITAN V 0x1d81) carry an
+    // NvDisplay v03_00 engine unless fused off in NV_FUSE_STATUS_OPT_DISPLAY
+    // (0x21c04 bit 0). Headless 3D controllers (0x030200, Tesla V100) take the
+    // exact original path without reading display registers.
+    let (display, vga_workspace) = if base_class == 0x03_0000 {
+        let opt_display = guard.read(placement::DISPLAY_FUSE)?;
+        if opt_display >> 20 == 0xbad {
+            return refuse(REFUSAL_REGISTER_WORD, placement::DISPLAY_FUSE);
+        }
+        if opt_display & 1 == 0 {
+            let vga = guard.read(placement::VGA_WORKSPACE_BASE)?;
+            (Some(placement::DisplayReservation::GV100), Some(vga))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     let mut io = PlacementIo {
         registers: guard,
         first: [None; 8],
@@ -690,15 +714,19 @@ fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placem
         return refuse(REFUSAL_REGISTER_WORD, register);
     }
     let computed = hidden.and_then(|hidden_bytes| {
-        placement::first_open(placement::Inputs {
-            framebuffer_range,
-            hidden_bytes,
-            ltc_geometry,
-            ltc_count,
-            workaround: false,
-            attribute_bytes: 0,
-            other_heap_bytes: 0,
-        })
+        placement::first_open_with_display(
+            placement::Inputs {
+                framebuffer_range,
+                hidden_bytes,
+                ltc_geometry,
+                ltc_count,
+                workaround: false,
+                attribute_bytes: 0,
+                other_heap_bytes: 0,
+            },
+            display,
+            vga_workspace,
+        )
     });
     let computed = match computed {
         Ok(computed) => computed,
@@ -975,7 +1003,11 @@ fn bar2_bringup(
         hidden_base: computed.ranges.hidden_base,
         hidden_limit: computed.ranges.hidden_limit,
         rm_aperture_limit: placement::DEFAULT_RM_APERTURE_LIMIT,
-        reserved_base: computed.reserved_base,
+        // `bar2_setup::Plan` places [BAR1_inst, BAR2_inst, PD, PT] starting at
+        // `reserved_base`. On display-enabled GV100 SKUs, DisplayInstanceMemory
+        // precedes BAR1_inst inside `[computed.reserved_base .. bar1_instance_block())`;
+        // on headless Tesla V100 `layout.bar1_instance == 0` so this is identical.
+        reserved_base: computed.bar1_instance_block(),
         // _nv039600rm: MemoryManager+830 megabytes less 1 MiB.
         default_window: (computed.megabytes << 20) - 0x10_0000,
         flush_page: computed.flush_page,
@@ -1083,6 +1115,7 @@ struct StageOwner<'a> {
     bar1_option: bool,
     pci_token: *mut core::ffi::c_void,
     probed_gpu: stage::ProbedGpu,
+    gpu_1f70_190a: Option<bool>,
     gpu_52fc: bool,
     gpu_6d29: bool,
     gpu_e01: bool,
@@ -1126,6 +1159,7 @@ impl<'a> StageOwner<'a> {
                 init_attempted: false,
                 init_status: NvStatus::OK,
             },
+            gpu_1f70_190a: None,
             gpu_52fc: false,
             gpu_6d29: false,
             gpu_e01: false,
@@ -1210,6 +1244,16 @@ impl<'a> StageOwner<'a> {
         self.gpu_e01 = gpu_e01;
         self.gpu_4de7_and_52f9 = gpu_4de7_and_52f9;
         self.probed_gpu.gpu_id = gpu_id;
+        // On VGA-class GV100 boards with display not fused off (`0x21c04` bit 0 == 0),
+        // stock 580.178.04 instantiates OBJDISP (`gpu+0x1f70`) with `+0x190a == 0`,
+        // keeping `PMC_ENABLE` bit 30 (`PDISP`) enabled across `mc_reset` and `mc_load`.
+        let pci_class = guard.read(PCI_CLASS_REGISTER).unwrap_or(0);
+        self.gpu_1f70_190a = if pci_class >> 8 == 0x03_0000 {
+            let opt_disp = guard.read(placement::DISPLAY_FUSE).unwrap_or(1);
+            ((opt_disp >> 20) != 0xbad && (opt_disp & 1) == 0).then_some(false)
+        } else {
+            None
+        };
         let saved = match guard.read(mc_load::PMC_ENABLE) {
             Ok(v) => v,
             Err(errno) => {
@@ -1243,7 +1287,7 @@ impl<'a> StageOwner<'a> {
             let reset = mc_reset::reset_engines(
                 &mut McReset(guard),
                 mc_reset::Inputs {
-                    gpu_1f70_190a: None,
+                    gpu_1f70_190a: self.gpu_1f70_190a,
                     gpu_52fc,
                     gpu_6d29,
                     gpu_2328_7f9: None,
@@ -1268,7 +1312,7 @@ impl<'a> StageOwner<'a> {
             None | Some(Ok(NvStatus::OK)) => mc_load::load(
                 &mut McRegisters(guard),
                 mc_load::Inputs {
-                    gpu_1f70_190a: None,
+                    gpu_1f70_190a: self.gpu_1f70_190a,
                     gpu_52fc: self.gpu_52fc,
                     gpu_6d29: self.gpu_6d29,
                 },
@@ -1658,6 +1702,26 @@ fn run_first_open_stages(
 ) -> Result<(), i32> {
     if inventory {
         log_inventory(lease)?;
+    }
+    // GV100 OBJBIF ASPM CYA guard (gv100_load.rs:160,200): keep XVE L0s/L1 CYAs
+    // disabled (`NV_XVE_PRIV_XV_0` bits 7 and 8 = 1) matching 580.178.04 on non-POR
+    // chipsets / PLX switches, alongside Linux `pci_disable_link_state` at probe.
+    #[cfg(not(nv_rs_edu_guest))]
+    if level >= 1 {
+        if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+            const XVE_PRIV_XV_0: u32 = nv_rs_core::gpu::pcie_bif::NV_XVE_PRIV_XV_0;
+            const CYA_ASPM_DIS: u32 = 0x180; // CYA_L0S_ENABLE_DISABLED | CYA_L1_ENABLE_DISABLED
+            if let Ok(v) = nv_rs_core::gpu::registers::RegisterIo::read32(&mut guard, XVE_PRIV_XV_0)
+            {
+                if v != u32::MAX && (v & CYA_ASPM_DIS) != CYA_ASPM_DIS {
+                    let _ = nv_rs_core::gpu::registers::RegisterIo::write32(
+                        &mut guard,
+                        XVE_PRIV_XV_0,
+                        v | CYA_ASPM_DIS,
+                    );
+                }
+            }
+        }
     }
     // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
     #[cfg(not(nv_rs_edu_guest))]
