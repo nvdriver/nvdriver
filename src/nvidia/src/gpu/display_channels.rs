@@ -1967,6 +1967,20 @@ pub const DISP_NOTIFY_EVO_WORD0_OFFSET: u32 = DISP_NOTIFY_SURFACE_OFFSET;
 /// EVO notification word index 4 (`_nv000197kms`): `surface + 4*4`.
 pub const DISP_NOTIFY_EVO_WORD4_OFFSET: u32 = DISP_NOTIFY_SURFACE_OFFSET + 4 * 4;
 
+/// Forward distance from `from` to `to` on the push-buffer ring, or `None`
+/// when either offset is outside the ring. Computed without subtracting first,
+/// so a span that crosses zero keeps its true length.
+pub fn ring_forward(from: u32, to: u32) -> Option<u32> {
+    if from >= DISP_CHANNEL_PB_SIZE || to >= DISP_CHANNEL_PB_SIZE {
+        return None;
+    }
+    Some(if to >= from {
+        to - from
+    } else {
+        DISP_CHANNEL_PB_SIZE - (from - to)
+    })
+}
+
 /// Completion value the display engine posts to a notification slot for
 /// `family`.
 pub const fn disp_notify_complete_value(family: ArchFamily) -> u32 {
@@ -2463,39 +2477,94 @@ impl DisplayEngineState {
     /// completion only advances GET and leaves the pending PUT untouched.
     pub fn engine_progress(&mut self, h_object: u32, put: u32) -> Option<u32> {
         let index = self.unique_channel_index(h_object)?;
-        self.engine_progress_at(index, put)
+        let seq = self.channels[index].kick_seq;
+        self.engine_progress_at(index, put, seq)
     }
 
     /// [`Self::engine_progress`] scoped to one RM client.
     pub fn engine_progress_for(&mut self, client: u32, h_object: u32, put: u32) -> Option<u32> {
         let index = self.channel_index_from(client, h_object)?;
-        self.engine_progress_at(index, put)
+        // A caller that just read the page completes the current sample.
+        let seq = self.channels[index].kick_seq;
+        self.engine_progress_at(index, put, seq)
     }
 
-    fn engine_progress_at(&mut self, index: usize, put: u32) -> Option<u32> {
+    /// [`Self::engine_progress`] for a sample captured with a specific kick
+    /// generation (see [`Self::kick_generation`]). A retained sample from an
+    /// earlier ring lap is rejected even when its offset matches the current
+    /// PUT, while the current kick at that offset still completes.
+    pub fn engine_progress_sampled(
+        &mut self,
+        h_object: u32,
+        put: u32,
+        sample_seq: u64,
+    ) -> Option<u32> {
+        let index = self.unique_channel_index(h_object)?;
+        self.engine_progress_at(index, put, sample_seq)
+    }
+
+    /// [`Self::engine_progress_sampled`] scoped to one RM client.
+    pub fn engine_progress_sampled_for(
+        &mut self,
+        client: u32,
+        h_object: u32,
+        put: u32,
+        sample_seq: u64,
+    ) -> Option<u32> {
+        let index = self.channel_index_from(client, h_object)?;
+        self.engine_progress_at(index, put, sample_seq)
+    }
+
+    /// Current kick generation of a live channel, captured together with a
+    /// page PUT sample and passed back to [`Self::engine_progress_sampled`].
+    pub fn kick_generation(&self, h_object: u32) -> Option<u64> {
+        let index = self.unique_channel_index(h_object)?;
+        Some(self.channels[index].kick_seq)
+    }
+
+    /// [`Self::kick_generation`] scoped to one RM client.
+    pub fn kick_generation_for(&self, client: u32, h_object: u32) -> Option<u64> {
+        let index = self.channel_index_from(client, h_object)?;
+        Some(self.channels[index].kick_seq)
+    }
+
+    fn engine_progress_at(&mut self, index: usize, put: u32, sample_seq: u64) -> Option<u32> {
         let slot = &mut self.channels[index];
         if slot.mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
+        // A PUT is a byte offset inside the push-buffer ring; ignore a sample
+        // outside it instead of corrupting the offsets.
+        if put >= DISP_CHANNEL_PB_SIZE {
+            return Some(slot.get_offset);
+        }
         if slot.get_offset == slot.put_offset {
-            // Idle: a completion only represents new work when a CPU kick was
-            // recorded since the last idle completion. This is what separates a
-            // late sample (0x100 completed, then a stale 0x080 arrives) from a
-            // genuine new kick after idle, including a wraparound
-            // (0xfc8 -> 0); offset comparison alone cannot tell them apart.
-            if slot.kick_seq != slot.completed_seq {
+            // Idle: a completion only represents new work when it was captured
+            // for the kick recorded since the last idle completion. This
+            // separates a late sample from a genuine new kick after idle,
+            // including a wraparound (0xfc8 -> 0); offset comparison alone
+            // cannot tell them apart.
+            if sample_seq == slot.kick_seq && slot.kick_seq != slot.completed_seq {
                 slot.put_offset = put;
                 slot.get_offset = put;
                 slot.completed_seq = slot.kick_seq;
             }
             return Some(slot.get_offset);
         }
+        // A sample from an earlier lap (at or before the last completed kick)
+        // is stale even if its offset falls inside the current pending span.
+        if sample_seq <= slot.completed_seq {
+            return Some(slot.get_offset);
+        }
         // A push is outstanding: a completion may only advance GET within the
-        // pending [GET, PUT] span. A sample outside that span is stale and must
-        // not move GET (or the pending PUT) backward.
-        let ring = DISP_CHANNEL_PB_SIZE;
-        let to_sample = put.wrapping_sub(slot.get_offset) % ring;
-        let to_put = slot.put_offset.wrapping_sub(slot.get_offset) % ring;
+        // pending [GET, PUT] span, measured on the ring itself (no 32-bit
+        // wrap before the modulus).
+        let Some(to_sample) = ring_forward(slot.get_offset, put) else {
+            return Some(slot.get_offset);
+        };
+        let Some(to_put) = ring_forward(slot.get_offset, slot.put_offset) else {
+            return Some(slot.get_offset);
+        };
         if to_sample <= to_put {
             slot.get_offset = put;
             if slot.get_offset == slot.put_offset {
@@ -2514,19 +2583,25 @@ impl DisplayEngineState {
         if self.channels[index].mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
-        self.record_kick(index, put);
+        if !self.record_kick(index, put) {
+            return None;
+        }
         Some(put)
     }
 
     /// Records a PUT and bumps the kick generation only when the offset
     /// actually advances (a repeated tick with the same page value is not new
-    /// work).
-    fn record_kick(&mut self, index: usize, put: u32) {
+    /// work). Returns false for a value outside the push-buffer ring.
+    fn record_kick(&mut self, index: usize, put: u32) -> bool {
+        if put >= DISP_CHANNEL_PB_SIZE {
+            return false;
+        }
         let slot = &mut self.channels[index];
         if slot.put_offset != put {
             slot.put_offset = put;
             slot.kick_seq = slot.kick_seq.wrapping_add(1);
         }
+        true
     }
 
     /// [`Self::channel_put`] scoped to one RM client, so a handle allocated by
@@ -2536,7 +2611,9 @@ impl DisplayEngineState {
         if self.channels[index].mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
-        self.record_kick(index, put);
+        if !self.record_kick(index, put) {
+            return None;
+        }
         Some(put)
     }
 
@@ -2718,6 +2795,25 @@ impl DisplayEngineState {
             }
             i += 1;
         }
+    }
+
+    /// Chunked per-client teardown: clears at most `out.len()` live slots
+    /// owned by exact `client` and writes each backing token into `out`.
+    /// Callers loop until it returns 0. Used when the RM client root is freed:
+    /// `kms_close_device` frees the root, not each local display child.
+    pub fn take_client_memory_chunk(&mut self, client: u32, out: &mut [u64]) -> usize {
+        let mut written = 0usize;
+        let mut i = 0usize;
+        while i < MAX_DISP_CHANNEL_SLOTS && written < out.len() {
+            let slot = &self.channels[i];
+            if slot.active && !slot.internal && slot.client == client {
+                out[written] = slot.mem_alloc;
+                self.channels[i] = DispChannelSlot::default();
+                written += 1;
+            }
+            i += 1;
+        }
+        written
     }
 
     /// Chunked variant of [`Self::take_all_channel_memory`]: clears at most
@@ -3072,7 +3168,9 @@ impl DisplayEngineState {
                 // the routing map cannot represent instead of echoing the
                 // request. Every represented display routes to head 0.
                 let requested = rd_u32(params, 4);
-                wr_u32(params, 4, requested & self.connected_display_mask);
+                // The routing word has four bits per display for displays
+                // 0..=7 only; higher IDs have no field to route.
+                wr_u32(params, 4, requested & self.connected_display_mask & 0xff);
                 wr_u32(params, 0x10, 0);
                 Some(NV_OK)
             }
@@ -4892,6 +4990,9 @@ mod tests {
         assert_eq!((slot.put_offset, slot.get_offset), (0xfc8, 0xfc8));
         assert_eq!(disp.engine_idle(0x2001), Some(true));
         assert!(disp.engine_all_idle());
+        // A PUT outside the push-buffer ring is not a valid kick.
+        assert_eq!(disp.channel_put(0x2001, DISP_CHANNEL_PB_SIZE), None);
+        assert_eq!(disp.channel_put(0x2001, 0xffff_ffff), None);
         // Channels without a page cannot record a CPU PUT either.
         disp.alloc_object(0x2003, 0xc37d, 0, 0).unwrap();
         assert_eq!(disp.channel_put(0x2003, 0x10), None);
@@ -4976,6 +5077,66 @@ mod tests {
         assert_eq!(disp.channel_put(0x2001, 0), Some(0));
         assert_eq!(disp.engine_progress(0x2001, 0), Some(0));
         assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn intermediate_completion_within_a_zero_crossing_span() {
+        let mut disp = turing_core_channel();
+        assert_eq!(disp.channel_put(0x2001, 0xc00), Some(0xc00));
+        assert_eq!(disp.engine_progress(0x2001, 0xc00), Some(0xc00));
+        // The CPU wraps: the pending span 0xc00 -> 0x100 is 0x2d0 bytes.
+        assert_eq!(disp.channel_put(0x2001, 0x100), Some(0x100));
+        // An intermediate completion 0x80 into the span must advance GET; a
+        // 32-bit subtraction before the modulus would measure only 0x30.
+        assert_eq!(disp.engine_progress(0x2001, 0xc80), Some(0xc80));
+        assert_eq!(disp.engine_idle(0x2001), Some(false));
+        assert_eq!(disp.engine_progress(0x2001, 0x100), Some(0x100));
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn retained_sample_from_an_earlier_lap_is_rejected() {
+        let mut disp = turing_core_channel();
+        assert_eq!(disp.channel_put(0x2001, 0x80), Some(0x80));
+        let old_seq = disp.kick_generation(0x2001).unwrap();
+        assert_eq!(
+            disp.engine_progress_sampled(0x2001, 0x80, old_seq),
+            Some(0x80)
+        );
+        // Complete a full lap: 0xfc8, then 0.
+        assert_eq!(disp.channel_put(0x2001, 0xfc8), Some(0xfc8));
+        assert_eq!(disp.engine_progress(0x2001, 0xfc8), Some(0xfc8));
+        assert_eq!(disp.channel_put(0x2001, 0), Some(0));
+        assert_eq!(disp.engine_progress(0x2001, 0), Some(0));
+        // Kick to the same offset again; the retained sample matches by offset
+        // but belongs to the previous lap.
+        assert_eq!(disp.channel_put(0x2001, 0x80), Some(0x80));
+        assert_eq!(disp.engine_progress_sampled(0x2001, 0x80, old_seq), Some(0));
+        assert_eq!(disp.engine_idle(0x2001), Some(false));
+        let current = disp.kick_generation(0x2001).unwrap();
+        assert_eq!(
+            disp.engine_progress_sampled(0x2001, 0x80, current),
+            Some(0x80)
+        );
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn client_teardown_retires_only_that_clients_slots() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        for (client, handle) in [(1u32, 0x10u32), (1, 0x11), (2, 0x10)] {
+            disp.alloc_object_for(client, handle, 0xc67d, 0, 0).unwrap();
+        }
+        disp.attach_channel_memory_for(1, 0x10, 0x1000, 0x2000, DISP_CHANNEL_MEM_SIZE, 7)
+            .unwrap();
+        let mut tokens = [0u64; 8];
+        assert_eq!(disp.take_client_memory_chunk(1, &mut tokens), 2);
+        assert_eq!(&tokens[..2], &[7, 0]);
+        assert!(!disp.owns_channel_object_for(1, 0x10));
+        assert!(!disp.owns_channel_object_for(1, 0x11));
+        assert!(disp.owns_channel_object_for(2, 0x10));
+        assert_eq!(disp.take_client_memory_chunk(1, &mut tokens), 0);
     }
 
     #[test]
@@ -5282,6 +5443,20 @@ mod tests {
         // displayMask. Display 0 stays routed to head 0.
         assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 0x01);
         assert_eq!(u32::from_le_bytes(params[16..20].try_into().unwrap()), 0);
+        // Display 8 is connected in this profile but has no routing field.
+        let mut high = DisplayEngineState::new_headless();
+        high.configure_display(ArchFamily::Turing, 1, 0xff, 0x101, &[]);
+        let mut p = [0u8; 20];
+        p[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        assert_eq!(
+            high.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP,
+                &mut p,
+                &mut DispIrqRegistry::new(),
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(u32::from_le_bytes(p[4..8].try_into().unwrap()), 0x01);
     }
 
     #[test]
