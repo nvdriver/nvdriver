@@ -7812,7 +7812,7 @@ static int nv_rs_rmapi_flush_one_gpu(struct nv_rs_rmapi_gpu_node *node, u32 op_m
         /* Fast spin first (~6 us typical on silicon), then 1 us paced up to ~100 ms. */
         for (poll = 0; poll < 101000u; poll++) {
             err = node->read32(node->cookie, steps[s].reg, &val);
-            if (err || val == U32_MAX) {
+            if (err || val == U32_MAX || (val >> 20) == 0xbad) {
                 pr_err_ratelimited("nvidia_rs: GPU 0x%x L2 flush lost on BAR0 0x%x (err=%d val=0x%x)\n",
                                    node->gpu_id, steps[s].reg, err, val);
                 return -ENODEV;

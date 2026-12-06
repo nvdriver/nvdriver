@@ -19170,6 +19170,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         duped: false,
         backing: memory::Backing::System {
             pages: 0x999,
+            shared: false,
             contiguous: false,
             cache: 0,
             gpu_cacheable: true,
@@ -19195,6 +19196,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     let non_cacheable = memory::Object {
         backing: memory::Backing::System {
             pages: 0xaaa,
+            shared: false,
             contiguous: false,
             cache: 0,
             gpu_cacheable: false,
