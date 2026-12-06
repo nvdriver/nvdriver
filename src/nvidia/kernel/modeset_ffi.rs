@@ -407,9 +407,16 @@ unsafe fn disp_engine_service() -> bool {
             let put = ptr::read_volatile(slot.mem_kva as *const u32);
             // Record the CPU kick before completing it: while a push is
             // outstanding, a completion only advances GET and must not move
-            // the pending PUT (engine_progress_for's contract).
+            // the pending PUT. Capture the generation with the sample so a
+            // retained page value from an earlier lap cannot complete a new
+            // kick at the same offset.
             let _ = disp_mut().channel_put_for(client, h_object, put);
-            let Some(get) = disp_mut().engine_progress_for(client, h_object, put) else {
+            let Some(seq) = disp_mut().kick_generation_for(client, h_object) else {
+                continue;
+            };
+            let Some(get) =
+                disp_mut().engine_progress_sampled_for(client, h_object, put, seq)
+            else {
                 continue;
             };
             let get_ptr = (slot.mem_kva + u64::from(DISP_CHANNEL_GET_OFFSET)) as *mut u32;
@@ -1836,7 +1843,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
             crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
         };
         if duplicate {
-            return Some(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0);
+            return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
         }
         let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
         let instance = if alloc_parms.is_null() {
@@ -2103,6 +2110,9 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             return;
         }
         let _guard = guard;
+        // Set when this op frees the RM client root; the client's local display
+        // slots must be retired after the generic free succeeds.
+        let mut retire_client = 0u32;
         // The display engine runs independently of the RM. Publish any PUT the
         // CPU has written into a channel page before this operation inspects or
         // reports engine state.
@@ -2182,6 +2192,30 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                         *(nvos21.add(0x28) as *mut u32) = status;
                         return;
                     }
+                    // The generic allocator only sees its own table. A generic
+                    // allocation to a handle a display object already owns
+                    // would create a second object under one handle; answer
+                    // the same way the generic duplicate check does.
+                    let h_client = *(nvos21 as *const u32);
+                    let h_object_new = *(nvos21.add(0x08) as *const u32);
+                    if disp_mut().owns_channel_object_for(h_client, h_object_new) {
+                        *(nvos21.add(0x28) as *mut u32) =
+                            nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                        return;
+                    }
+                }
+                Some(RmKernelOp::DupObject) => {
+                    // NVOS55_PARAMETERS at ops_cmd + 8:
+                    // +0x00 hClient, +0x08 hObject, +0x18 status. A duplicate
+                    // into a handle a display object owns is the same collision.
+                    let nvos55 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos55 as *const u32);
+                    let h_object = *(nvos55.add(0x08) as *const u32);
+                    if disp_mut().owns_channel_object_for(h_client, h_object) {
+                        *(nvos55.add(0x18) as *mut u32) =
+                            nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+                        return;
+                    }
                 }
                 Some(RmKernelOp::Free) => {
                     // NVOS00_PARAMETERS at ops_cmd + 8:
@@ -2189,6 +2223,12 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     let nvos00 = (ops_cmd as *mut u8).add(8);
                     let h_client = *(nvos00 as *const u32);
                     let h_object_old = *(nvos00.add(0x08) as *const u32);
+                    // `kms_close_device` frees the client root (hOld == hClient),
+                    // not each display child. Remember the teardown so the
+                    // client's slots do not leak after a successful free.
+                    if h_client != 0 && h_object_old == h_client {
+                        retire_client = h_client;
+                    }
                     if let Some(slot) = disp_mut().detach_object_for(h_client, h_object_old) {
                         if slot.mem_alloc != 0 {
                             // The backing made in `try_handle_disp_alloc`; nothing else
@@ -2224,6 +2264,28 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        drop(_node_guard);
+        if retire_client != 0
+            && ptr::read_unaligned((ops_cmd as *const u8).add(0x14) as *const u32) == NV_OK
+        {
+            // The client root is gone: retire its local display slots. Return
+            // any backing token to the release owner (chunked to keep the
+            // frame small).
+            let mut tokens = [0u64; 8];
+            loop {
+                let n = disp_mut().take_client_memory_chunk(retire_client, &mut tokens);
+                if n == 0 {
+                    break;
+                }
+                let mut i = 0usize;
+                while i < n {
+                    if tokens[i] != 0 {
+                        nv_rs_rmapi_os_free_pages(tokens[i]);
+                    }
+                    i += 1;
+                }
+            }
+        }
     }
 }
 
