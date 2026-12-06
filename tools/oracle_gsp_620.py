@@ -35,6 +35,26 @@ CONFORMANCE_REPORT = (
 )
 
 
+def _publish_conformance_record(destination: Path, payload: str) -> None:
+    """Publish `payload` at `destination` without ever exposing a truncated record.
+
+    The complete payload is written to a temporary file in the destination directory and
+    then renamed into place, so a failure leaves any existing record untouched and a
+    concurrent reader sees either the old record or the new one, never a partial write.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(destination.parent), prefix=f".{destination.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, destination)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _read_source_version(tree: str) -> str | None:
     try:
         m = re.search(
@@ -414,20 +434,20 @@ def main(report_path: str | os.PathLike[str] | None = None) -> int:
     # clean pass, so the write failure is reported and the exit status stays nonzero.
     if not diffs:
         destination = Path(report_path) if report_path is not None else CONFORMANCE_REPORT
-        try:
-            destination.write_text(
-                json.dumps(
-                    {
-                        "verified_against": result["source_version"],
-                        "source_tree": result["source_tree"],
-                        "checked_fields": result["checked_fields"],
-                        "status": "passed",
-                    },
-                    indent=1,
-                )
-                + "\n",
-                encoding="utf-8",
+        payload = (
+            json.dumps(
+                {
+                    "verified_against": result["source_version"],
+                    "source_tree": result["source_tree"],
+                    "checked_fields": result["checked_fields"],
+                    "status": "passed",
+                },
+                indent=1,
             )
+            + "\n"
+        )
+        try:
+            _publish_conformance_record(destination, payload)
         except OSError as exc:
             print(
                 json.dumps(

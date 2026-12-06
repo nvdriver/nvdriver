@@ -121,12 +121,28 @@ class GspOracleTests(unittest.TestCase):
 
     def test_unwritable_report_destination_fails_the_run(self):
         self.write_tree()
-        # A directory as the destination makes write_text fail regardless of privileges.
+        # A directory as the destination makes the publish fail regardless of privileges.
         rc, result = self.run_oracle(oracle.EXPECTED_RUST, report=self.root)
         self.assertEqual(rc, 1)
         self.assertEqual(result["status"], "failed")
         self.assertIn("cannot record conformance result", result["error"])
         self.assertFalse(result["passed"])
+
+    def test_failed_publish_preserves_the_previous_record(self):
+        self.write_tree()
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        before = self.report.read_text(encoding="utf-8")
+
+        # A rename that fails mid-publish must leave the old record intact and take the
+        # temporary file with it, so no reader sees an empty or partial record.
+        with patch.object(oracle.os, "replace", side_effect=OSError("cross-device link")):
+            rc, result = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("cannot record conformance result", result["error"])
+        self.assertEqual(self.report.read_text(encoding="utf-8"), before)
+        self.assertEqual(list(self.report.parent.glob(".gsp-620-release-conformance.json*")), [])
 
     def test_default_report_destination_is_the_repository_record(self):
         # Real runs (and no report_path) must still target the repository-level file.
