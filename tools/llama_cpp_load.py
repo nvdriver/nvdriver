@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -29,7 +30,8 @@ CUDA_WEIGHTS = re.compile(r"\b(CUDA\d+)\s+model buffer size\s*=\s*([0-9.]+)\s*Mi
 LOAD_MS = re.compile(r"\bload time\s*=\s*([0-9.]+)\s*ms")
 TOKEN_RATE = re.compile(
     r"(?m)^[^\r\n:]+:\s*(prompt eval|eval) time\s*=[^\r\n]*?/\s*(\d+)\s+(?:tokens|runs)"
-    r"[^\r\n]*?,\s*([0-9]+(?:\.[0-9]+)?)\s*tokens per second\)"
+    r"[^\r\n]*?,\s*([+-]?(?:[0-9]+(?:\.[0-9]+)?|(?i:inf(?:inity)?|nan)))"
+    r"\s*tokens per second\)"
 )
 
 
@@ -275,8 +277,14 @@ def run_profile(cmd, timeout, options, generate):
         "errors": errors, "stderr_tail": result.stderr[-2000:] if errors else None,
     }
     if generate:
-        rates = {stage: {"count": int(count), "tokens_per_second": float(rate)}
-                 for stage, count, rate in TOKEN_RATE.findall(result.stderr)}
+        rates = {}
+        for stage, count, rate in TOKEN_RATE.findall(result.stderr):
+            tokens_per_second = float(rate)
+            if math.isfinite(tokens_per_second):
+                rates[stage] = {"count": int(count), "tokens_per_second": tokens_per_second}
+            else:
+                # llama.cpp can print a clamped count for a fully cached prompt.
+                rates[stage] = {"count": None, "reported_count": int(count), "tokens_per_second": None}
         report.update(prompt_eval=rates.get("prompt eval"), decode_eval=rates.get("eval"),
                       output_text=result.stdout.strip())
     return report

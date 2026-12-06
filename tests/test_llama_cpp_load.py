@@ -67,8 +67,12 @@ assert '--no-warmup' in sys.argv
 if '--file' in sys.argv:
     assert int(sys.argv[sys.argv.index('-n') + 1]) > 0
     print('synthetic output')
-    print('llama_perf_context_print: prompt eval time = 5 ms / 3 tokens (1.67 ms per token, 600.00 tokens per second)', file=sys.stderr)
-    print('llama_perf_context_print:        eval time = 10 ms / 2 runs (5 ms per token, 200.00 tokens per second)', file=sys.stderr)
+    if '--prompt-cache-ro' in sys.argv:
+        print('llama_perf_context_print: prompt eval time = 0 ms / 1 tokens (0 ms per token, inf tokens per second)', file=sys.stderr)
+        print('llama_perf_context_print:        eval time = 0 ms / 2 runs (0 ms per token, nan tokens per second)', file=sys.stderr)
+    else:
+        print('llama_perf_context_print: prompt eval time = 5 ms / 3 tokens (1.67 ms per token, 600.00 tokens per second)', file=sys.stderr)
+        print('llama_perf_context_print:        eval time = 10 ms / 2 runs (5 ms per token, 200.00 tokens per second)', file=sys.stderr)
 else:
     assert sys.argv[sys.argv.index('-n') + 1] == '0'
     assert sys.argv[sys.argv.index('-p') + 1].strip()
@@ -185,6 +189,8 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         second = json.loads(self.invoke(*arguments).stdout)
         self.assertTrue(second["passed"], second)
         self.assertEqual(second["prompt_cache"], "provided")
+        self.assertEqual(second["prompt_eval"], {"count": None, "reported_count": 1, "tokens_per_second": None})
+        self.assertEqual(second["decode_eval"], {"count": None, "reported_count": 2, "tokens_per_second": None})
         prompt.write_text("two prompt")
         third = json.loads(self.invoke(*arguments).stdout)
         self.assertTrue(third["passed"], third)
