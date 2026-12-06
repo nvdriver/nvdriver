@@ -2306,6 +2306,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
     } else {
+        if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108 {
+            crate::devinit_bringup::gm108_probe_bit_i(&mut guard);
+        }
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {

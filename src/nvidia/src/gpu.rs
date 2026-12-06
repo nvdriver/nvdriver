@@ -188,6 +188,7 @@ pub mod thermal_power;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
+pub mod maxwell1_devinit;
 pub mod vbios_devinit;
 pub mod video_falcon;
 pub mod vrr_gsync;

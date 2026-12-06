@@ -849,3 +849,78 @@ pub(crate) fn gp104_runtime_vram(
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }
+
+/// Read ACPI `_ROM` and log `GM108` `BIT 'I'` table pointers for Maxwell 1 devinit.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) {
+    let pci = guard.pci_token();
+    let Some(mut rom) = HeapBuf::alloc(0x1_0000) else {
+        return;
+    };
+    unsafe extern "C" {
+        fn nv_rs_rom_acpi_read(
+            pci: *mut core::ffi::c_void,
+            offset: u32,
+            bytes: u32,
+            destination: *mut core::ffi::c_void,
+            status: *mut u32,
+        ) -> i32;
+    }
+    let buf = rom.as_mut_slice();
+    for pg in (0..0x1_0000usize).step_by(4096) {
+        let mut st = 0xffffu32;
+        let rc = unsafe {
+            nv_rs_rom_acpi_read(
+                pci,
+                pg as u32,
+                4096,
+                buf[pg..pg + 4096].as_mut_ptr().cast(),
+                &mut st,
+            )
+        };
+        if rc != 0 || st != 0 {
+            break;
+        }
+    }
+    let rom_slice = rom.as_slice();
+    let fb_before = guard.read(0x0010_f20c).unwrap_or(0xdead_beef);
+    let devinit_done = (guard.read(0x0002_240c).unwrap_or(0) & 0x2) != 0;
+    if !devinit_done || (fb_before >> 20) == 0xbad || fb_before == u32::MAX || fb_before == 0 {
+        struct GuardIo<'a> {
+            guard: &'a mut LockedGpuRegisters,
+        }
+        impl nv_rs_core::gpu::maxwell1_devinit::Io for GuardIo<'_> {
+            fn read32(&mut self, reg: u32) -> u32 {
+                self.guard.read(reg).unwrap_or(0)
+            }
+            fn write32(&mut self, reg: u32, val: u32) {
+                let _ = self.guard.write(reg, val);
+            }
+            fn delay_us(&mut self, us: u32) {
+                if us > 0 {
+                    unsafe { nv_rs_os_busy_us(us) };
+                }
+            }
+        }
+        let mut io = GuardIo { guard };
+        let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
+        let code = match res {
+            Ok(steps) => steps as u32,
+            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnknownOpcode { opcode, offset }) => {
+                0x8000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+            }
+            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::Truncated(off)) => {
+                0x9000_0000 | u32::from(off)
+            }
+            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::DepthExceeded(off)) => {
+                0xa000_0000 | u32::from(off)
+            }
+            Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::MissingBitI) => 0xb000_0000,
+        };
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4d31_0000, code);
+            nv_rs_bringup_note(pci, 0x4d31_0001, guard.read(0x0010_f20c).unwrap_or(0xdead_beef));
+        }
+    }
+}
