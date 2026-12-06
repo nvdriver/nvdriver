@@ -2480,6 +2480,12 @@ pub struct GpuFacts {
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
     pub ce: CeState,
+    /// GV100: the LCEs whose reset pulse a #500 phase-2 CE map switch could not confirm, bit
+    /// `i` = LCE `i`. Every CE map read into `ce` (at attach or after a switch) hides them.
+    pub ce_unconfirmed: u16,
+    /// GV100: a re-read of the CE map after a #500 phase-2 switch failed and left `ce`
+    /// `Unknown`; the next phase-2 pass reads it again even if the map did not change.
+    pub ce_reread_pending: bool,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -2733,6 +2739,8 @@ impl GpuFacts {
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
+            ce_unconfirmed: 0,
+            ce_reread_pending: false,
             video: None,
             vram_total_bytes: 0,
             bars: None,

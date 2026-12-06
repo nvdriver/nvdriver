@@ -279,7 +279,8 @@ const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 /// #500 phase 2, per GPU and training pass: bits `[7:0]` the selected record, `[15:8]` the
 /// record the cache matched (0xff none), `[23:16]` 0 unchanged / 1 switched / 2 preempt
 /// timeout / 3 no reset bit / 4 unreadable / 5 map written but a pulse unconfirmed (the
-/// next pass repeats the switch), bit 24 whether the key matched a record exactly.
+/// next pass repeats the pulse) / 6 not switched because the unconfirmed set could not be
+/// kept, bit 24 whether the key matched a record exactly.
 const NOTE_CE_PEER_UPDATE: u32 = 0x4345_0002;
 /// Follows a non-zero status: the pulsed-LCE mask, the stuck runlist, the LCE without a
 /// reset bit, or (status 5) unconfirmed LCEs `[31:16]` and pulsed LCEs `[15:0]`.
@@ -4750,23 +4751,24 @@ impl RegisterIo for CheckedIo {
     }
 }
 
-/// GPUs whose CE map a #500 phase-2 update changed, each with the LCEs whose reset pulse was
-/// not confirmed (to be hidden from its CE facts; 0 after a confirmed switch).
+/// One #500 phase-2 pass's outcome per GPU it updated: the GPU, whether its CE map changed,
+/// and the LCEs whose reset pulse is still unconfirmed (to be hidden from its CE facts). The
+/// caller hands each to `ControlNode::gpu_ce_map_pass`, which re-reads the facts when needed.
 #[derive(Default)]
 pub struct CeMapChanges {
-    ids: [(u32, u16); MAX_LIVE_GPUS],
+    ids: [(u32, bool, u16); MAX_LIVE_GPUS],
     len: usize,
 }
 
 impl CeMapChanges {
-    fn push(&mut self, gpu_id: u32, unconfirmed: u16) {
+    fn push(&mut self, gpu_id: u32, changed: bool, unconfirmed: u16) {
         if let Some(slot) = self.ids.get_mut(self.len) {
-            *slot = (gpu_id, unconfirmed);
+            *slot = (gpu_id, changed, unconfirmed);
             self.len += 1;
         }
     }
 
-    pub fn ids(&self) -> &[(u32, u16)] {
+    pub fn ids(&self) -> &[(u32, bool, u16)] {
         &self.ids[..self.len]
     }
 }
@@ -5341,11 +5343,12 @@ impl LiveEnginePool {
     }
 
     /// #500 phase 2 on every active, MINION-ready GV100: builds the topology key from the
-    /// links that are up to GPUs that are still active, selects the CE auto-config record
-    /// against the GPU's cache entry, and switches the live map to it only when it differs
+    /// links that are up now (the saved table re-checked against the DLPL state) to GPUs that
+    /// are still active, selects the CE auto-config record against the GPU's cache entry, and
+    /// switches the live map to it only when it differs or an earlier pulse is unconfirmed
     /// ([`nv_rs_core::gpu::nvlink_gv100::switch_gv100_ce_pce2lce`]: runlists preempted, never
-    /// torn down; aborted if a preempt times out). Returns the GPUs whose map changed; their
-    /// CE facts must be refreshed.
+    /// torn down; aborted if a preempt times out). Returns every GPU it updated, whether its
+    /// map changed and its unconfirmed LCEs, for the CE facts.
     ///
     /// The caller must hold `nv_rs_rmapi_node_lock`, which serializes every client runlist
     /// submit and preempt and the internal scrubber, on every GPU this touches. Run it after
@@ -5364,13 +5367,15 @@ impl LiveEnginePool {
             if !(eng.active && eng.nvlink_ready) {
                 continue;
             }
-            let key = nvl::Gv100CeTopology::from_live_links(&eng.nvlink_links, |gpu| {
-                gpu != eng.gpu_id && live.contains(&gpu)
-            });
             let mut io = CheckedIo(eng.pci);
             if !nvl::gv100_ce_autoconfig_applies(&mut io, true) {
                 continue;
             }
+            let key = nvl::Gv100CeTopology::from_live_links(
+                &eng.nvlink_links,
+                |gpu| gpu != eng.gpu_id && live.contains(&gpu),
+                |link| nvl::link_is_active(&mut io, link),
+            );
             let engines = nvl::Gv100CeEngines::from_device_info(
                 (0..64u32).map(|i| io.read32(nvl::PTOP_DEVICE_INFO + 4 * i).unwrap_or(u32::MAX)),
             );
@@ -5391,6 +5396,7 @@ impl LiveEnginePool {
                 nvl::Gv100CeSwitch::PulseUnverified { pulsed, unverified } => {
                     (5, u32::from(unverified) << 16 | u32::from(pulsed))
                 }
+                nvl::Gv100CeSwitch::Untracked => (6, 0),
             };
             unsafe {
                 nv_rs_bringup_note(
@@ -5405,13 +5411,7 @@ impl LiveEnginePool {
                     nv_rs_bringup_note(eng.pci, NOTE_CE_PEER_DETAIL, detail);
                 }
             }
-            if update.changed() {
-                let unconfirmed = match update.switch {
-                    nvl::Gv100CeSwitch::PulseUnverified { unverified, .. } => unverified,
-                    _ => 0,
-                };
-                changes.push(eng.gpu_id, unconfirmed);
-            }
+            changes.push(eng.gpu_id, update.changed(), update.unconfirmed);
         }
         changes
     }

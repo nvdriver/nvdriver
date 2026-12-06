@@ -1855,11 +1855,12 @@ pub(crate) unsafe fn activate_runtime(
             // under the node lock that serializes their submits and preempts (this thread
             // holds nv_rs_rm_api_lock, the documented outer lock). GPUs it moved to another
             // CE auto-config record get their attach-time CE facts re-read, or a client would
-            // be given an LCE without PCEs.
+            // be given an LCE without PCEs; so does a GPU whose last re-read failed or whose
+            // unconfirmed LCEs changed (no runlist is touched for that).
             nv_rs_rmapi_node_lock();
             let ce_changes = engines.update_ce_maps();
-            for &(gid, unconfirmed) in ce_changes.ids() {
-                refresh_ce_facts(node, engines, gid, unconfirmed);
+            for &(gid, changed, unconfirmed) in ce_changes.ids() {
+                node.gpu_ce_map_pass(gid, changed, unconfirmed, || engines.read_ce_map(gid));
             }
             nv_rs_rmapi_node_unlock();
         }
@@ -1917,34 +1918,6 @@ pub(crate) unsafe fn activate_runtime(
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
-    }
-}
-
-/// Re-reads `gpu_id`'s CE map into its `facts.ce` after a #500 phase-2 switch and flushes
-/// the GPU's cached RM answers. LCEs in `unconfirmed` (their reset pulse was not confirmed)
-/// are hidden until a later switch confirms them. A GPU whose CE facts are not loaded yet
-/// reads the current registers at attach. An unreadable map makes the facts `Unknown`
-/// rather than stale.
-fn refresh_ce_facts(node: &mut Node, engines: &LiveEnginePool, gpu_id: u32, unconfirmed: u16) {
-    use nv_rs_core::rmapi::gpu::CeState;
-    use nv_rs_core::rmapi::providers::kernel_ce::CeMapping;
-    let words = engines.read_ce_map(gpu_id).map(|mut words| {
-        nv_rs_core::gpu::nvlink_gv100::mask_unconfirmed_lces(&mut words, unconfirmed);
-        words
-    });
-    let Some(facts) = node.gpus.facts_mut(gpu_id) else {
-        return;
-    };
-    if facts.ce == CeState::NotLoaded {
-        return;
-    }
-    let arch = facts.arch();
-    facts.ce = match words.and_then(|w| CeMapping::from_registers_for_arch(arch, &w)) {
-        Some(mapping) => CeState::Loaded(mapping),
-        None => CeState::Unknown,
-    };
-    if let Some(instance) = node.gpus.instance_of(gpu_id) {
-        node.cache.flush(instance as u8);
     }
 }
 

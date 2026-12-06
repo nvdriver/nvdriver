@@ -4107,6 +4107,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
+        if facts.arch()[0] == 0x140 {
+            // LCEs a #500 phase-2 switch left unconfirmed stay hidden until confirmed.
+            crate::gpu::nvlink_gv100::mask_unconfirmed_lces(&mut words, facts.ce_unconfirmed);
+        }
         let mut fs_words = [0u32; 9];
         fs_words.copy_from_slice(&values[13..22]);
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
@@ -4146,6 +4150,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.gpu_initialized = true;
         Ok(())
+    }
+
+    /// #500 phase 2 for `gpu_id` after one CE map update: `changed` when the update rewrote
+    /// the map, `unconfirmed` the LCEs whose reset pulse is still unconfirmed, `read` the
+    /// current map in `kernel_ce::REGISTERS` order. Never touches the hardware beyond `read`.
+    ///
+    /// The CE facts are re-read, with the unconfirmed LCEs hidden, when the map changed, when
+    /// the unconfirmed set changed, or when an earlier re-read failed (it left them `Unknown`).
+    /// Facts not loaded yet keep the set, and the attach that reads the registers hides it.
+    pub fn gpu_ce_map_pass(
+        &mut self,
+        gpu_id: u32,
+        changed: bool,
+        unconfirmed: u16,
+        read: impl FnOnce() -> Option<[u32; kernel_ce::REGISTERS.len()]>,
+    ) {
+        let Some(facts) = self.gpus.facts_mut(gpu_id) else {
+            return;
+        };
+        let reread = changed || facts.ce_reread_pending || facts.ce_unconfirmed != unconfirmed;
+        facts.ce_unconfirmed = unconfirmed;
+        if !reread {
+            return;
+        }
+        if matches!(facts.ce, CeState::NotLoaded) {
+            facts.ce_reread_pending = false;
+            return;
+        }
+        let words = read().map(|mut words| {
+            crate::gpu::nvlink_gv100::mask_unconfirmed_lces(&mut words, unconfirmed);
+            words
+        });
+        let arch = facts.arch();
+        facts.ce = match words.and_then(|w| CeMapping::from_registers_for_arch(arch, &w)) {
+            Some(mapping) => CeState::Loaded(mapping),
+            None => CeState::Unknown,
+        };
+        facts.ce_reread_pending = matches!(facts.ce, CeState::Unknown);
+        if let Some(instance) = self.gpus.instance_of(gpu_id) {
+            self.cache.flush(instance as u8);
+        }
     }
 
     /// A file of the device node was released. With the last one the GPU is detached and

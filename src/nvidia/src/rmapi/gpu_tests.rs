@@ -8677,3 +8677,66 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
         assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
     }
 }
+
+/// GV100 attach values with the CE map `ce` (`kernel_ce::REGISTERS` order).
+fn gv100_attach_values(ce: [u32; 11]) -> [u32; super::node::ATTACH_REGISTERS.len()] {
+    let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+    values[1] = 1; // display fused off
+    values[2..13].copy_from_slice(&ce);
+    values
+}
+
+/// The LCEs a GPU's CE facts offer (not stubbed), or `None` when they are not loaded.
+fn offered_lces(node: &Node) -> Option<u32> {
+    match node.gpus.facts(0xb300).unwrap().ce {
+        CeState::Loaded(mapping) => Some(!mapping.stubbed() & 0x1ff),
+        _ => None,
+    }
+}
+
+/// Record 5 (two GPUs, two links): PCE 0..5 -> LCE 2, 3, 4, 4, 0, 1; no GRCE shared.
+const GV100_RECORD_5: [u32; 11] = [2, 3, 4, 4, 0, 1, 0xf, 0xf, 0xf, 0, 0];
+
+#[test]
+fn gv100_ce_map_reread_failure_is_retried_on_an_unchanged_pass() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_attach_registers(0, &gv100_attach_values(GV100_RECORD_5))
+        .unwrap();
+    assert_eq!(offered_lces(&node), Some(0x1f));
+    // A switch whose map re-read fails: the facts become Unknown, never stale.
+    node.gpu_ce_map_pass(0xb300, true, 0, || None);
+    assert_eq!(offered_lces(&node), None);
+    // The next pass changes nothing in the hardware, but the facts are read again.
+    node.gpu_ce_map_pass(0xb300, false, 0, || Some(GV100_RECORD_5));
+    assert_eq!(offered_lces(&node), Some(0x1f));
+    // Once they are, an unchanged pass reads nothing.
+    let mut read = false;
+    node.gpu_ce_map_pass(0xb300, false, 0, || {
+        read = true;
+        None
+    });
+    assert!(!read);
+    assert_eq!(offered_lces(&node), Some(0x1f));
+}
+
+#[test]
+fn gv100_unconfirmed_lce_is_hidden_from_the_first_attach() {
+    // The switch ran before the device node was first opened (facts not loaded) and left
+    // LCE 2's pulse unconfirmed: the attach that reads the registers must hide it.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_ce_map_pass(0xb300, true, 1 << 2, || Some(GV100_RECORD_5));
+    assert_eq!(node.gpus.facts(0xb300).unwrap().ce, CeState::NotLoaded);
+    node.gpu_open(0).unwrap();
+    node.gpu_attach_registers(0, &gv100_attach_values(GV100_RECORD_5))
+        .unwrap();
+    assert_eq!(offered_lces(&node), Some(0x1f & !(1 << 2)));
+    // A later pass confirms it: the map did not change, but LCE 2 is offered again.
+    node.gpu_ce_map_pass(0xb300, false, 0, || Some(GV100_RECORD_5));
+    assert_eq!(offered_lces(&node), Some(0x1f));
+    // And a pass that leaves it unconfirmed again hides it without a map change.
+    node.gpu_ce_map_pass(0xb300, false, 1 << 2, || Some(GV100_RECORD_5));
+    assert_eq!(offered_lces(&node), Some(0x1f & !(1 << 2)));
+}
