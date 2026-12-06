@@ -31,6 +31,12 @@ extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+#endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -250,7 +256,23 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_pci *pci = NULL;
+    u32 gpu_id = U32_MAX;
+    u8 gpu_uuid[16];
+    bool has_uuid = false;
+    int pci_quiesce = 0;
+#endif
     if (!owner) return;
+#ifndef NV_RS_PCI_TEST_EDU
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (pci) {
+        gpu_id = nv_rs_pci_gpu_id(pci);
+        if (gpu_id != U32_MAX)
+            has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, gpu_uuid);
+        nv_rs_pci_put(pci);
+    }
+#endif
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
@@ -285,7 +307,18 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Stop and drain any bridge BAR0 poller targeting this GPU BEFORE
+     * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0. */
+    if (has_uuid)
+        nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
+    pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, true, &gpu_id, gpu_uuid, &has_uuid);
+    if (pci_quiesce > 0 && has_uuid && gpu_id != U32_MAX &&
+        nv_rs_rmapi_mark_gpu_quiesced(gpu_id, pci_quiesce == 2))
+        nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
+#else
     nv_rs_gpu_owner_remove(owner);
+#endif
     nv_rs_open_trace("remove-exit");
 }
 

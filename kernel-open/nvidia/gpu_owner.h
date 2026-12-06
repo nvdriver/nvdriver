@@ -24,6 +24,13 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
+/* Variant of nv_rs_gpu_owner_remove() that retries any incomplete teardown and
+ * optionally verifies PCI disconnect or DMA quiescence while still holding the
+ * operation lock, then runs a final UVM remove notification before releasing
+ * the PCI lease/BAR0 mapping: returns 2 when permanently disconnected, 1 when
+ * Bus Master DMA drained cleanly while present, or 0 otherwise. */
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *, bool check_pci_dma,
+                                   u32 *gpu_id_inout, u8 *uuid_inout, bool *has_uuid_inout);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);

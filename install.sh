@@ -231,6 +231,19 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
         break
       fi
     done
+  elif ! python3 tools/extract_gv100_firmware.py --has-descriptor target/firmware/nvidia-rs/580.178.04/gm20x.fw 0x1147e08; then
+    for cand in \
+      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+      if [ -r "$cand" ]; then
+        echo "Refreshing stale gm20x.fw (missing GM107 netlist 0x1147e08) from $cand ..."
+        if python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family gm20x; then
+          break
+        fi
+        echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
+      fi
+    done
   fi
 fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes

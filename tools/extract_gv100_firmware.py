@@ -42,6 +42,8 @@ DEFAULT_OBJECT = next(
 )
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
+GM107_NETLIST_DESCRIPTOR = 0x1147E08
+GM107_NETLIST_MAX_BYTES = 0x14000
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
 BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
@@ -96,6 +98,13 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+}
+
+# Direct (non-bundled) firmware descriptors required per legacy family:
+#   GM107 (`gm20x.fw`): netlist image `0x1147e08` (71,624 B decoded, 32 regions:
+#     FECS/GPCCS non-secure DMEM/IMEM + sw_bundle_init + sw_ctx_load + sw_non_ctx_load + sw_method_init).
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x1147e08,),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -182,6 +191,54 @@ def pack_container(recs):
             + bytes(tbl) + bytes(pay))
 
 
+def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 48 or data[:8] != MAGIC:
+        return False
+    version, count = struct.unpack_from("<II", data, 8)
+    if version != 1 or count == 0 or count > 4096 or data[16:48] != bytes.fromhex(DIGEST):
+        return False
+    table_end = 48 + 64 * count
+    if table_end > len(data):
+        return False
+    seen = set()
+    target_valid = False
+    for index in range(count):
+        base = 48 + 64 * index
+        desc, _bundle, _tag, decoded_size, stored_bytes, flags, offset, _rsvd = (
+            struct.unpack_from("<8I", data, base)
+        )
+        if desc in seen:
+            return False
+        seen.add(desc)
+        if offset < table_end or offset + stored_bytes > len(data):
+            return False
+        if (flags & 1) == 0 and decoded_size != stored_bytes:
+            return False
+        if desc == target_descriptor:
+            if target_descriptor == GM107_NETLIST_DESCRIPTOR and not (
+                0 < decoded_size <= GM107_NETLIST_MAX_BYTES
+            ):
+                return False
+            stored = data[offset:offset + stored_bytes]
+            expected_sha = data[base + 32:base + 64]
+            if hashlib.sha256(stored).digest() != expected_sha:
+                return False
+            if target_descriptor == GM107_NETLIST_DESCRIPTOR and (flags & 1) != 0:
+                inflater = zlib.decompressobj(-15)
+                try:
+                    decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
+                except zlib.error:
+                    return False
+                if not inflater.eof or inflater.unconsumed_tail or len(decoded) != decoded_size:
+                    return False
+            target_valid = True
+    return target_valid
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
@@ -195,11 +252,20 @@ def parse_args(argv=None):
                         default=ROOT / "reports/gv100-firmware-pack.json")
     parser.add_argument("--check", action="store_true",
                         help="fail if the existing container or manifest would change")
+    parser.add_argument("--has-descriptor", nargs=2, metavar=("PACK", "DESCRIPTOR"),
+                        help="exit 0 if PACK is a valid container holding DESCRIPTOR (hex or decimal), else 1")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    if arguments.has_descriptor is not None:
+        pack_path = Path(arguments.has_descriptor[0])
+        try:
+            desc_id = int(arguments.has_descriptor[1], 0)
+        except ValueError:
+            return 1
+        return 0 if pack_has_descriptor(pack_path, desc_id) else 1
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
@@ -334,6 +400,12 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr in fam_seen:
+                continue
+            rec = descriptor(desc_addr)
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
