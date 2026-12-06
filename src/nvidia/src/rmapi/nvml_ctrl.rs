@@ -76,11 +76,7 @@ impl<'a> CachedPromPage<'a> {
     }
 
     /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`.
-    pub fn read32(
-        &mut self,
-        addr: u64,
-        mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
-    ) -> u32 {
+    pub fn read32(&mut self, addr: u64, mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool) -> u32 {
         let Some(off) = addr.checked_sub(PROM_BASE) else {
             return 0;
         };
@@ -2637,7 +2633,13 @@ mod tests {
         let mut calls = 0u32;
 
         // Out-of-range reads do not invoke fetch_page.
-        assert_eq!(cache.read32(PROM_BASE - 4, |_, _| { calls += 1; true }), 0);
+        assert_eq!(
+            cache.read32(PROM_BASE - 4, |_, _| {
+                calls += 1;
+                true
+            }),
+            0
+        );
         assert_eq!(
             cache.read32(PROM_BASE + u64::from(PROM_BYTES), |_, _| {
                 calls += 1;
