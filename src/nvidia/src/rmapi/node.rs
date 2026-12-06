@@ -4193,6 +4193,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// After a GV100 bring-up (#500 phase 1) of `gpu_id` at PCI `address`: brings its CE facts
+    /// in line with the unconfirmed set `cache` now holds for it, whether or not a phase-2
+    /// pass follows for the GPU.
+    ///
+    /// The bring-up clears the set once its CE reset reads back, and only phase 2 updates the
+    /// facts otherwise; a GPU that phase 2 then skips (not NVLink-ready) would keep hiding the
+    /// LCEs. Nothing is read when the facts already match the cache.
+    pub fn gpu_ce_after_bringup(
+        &mut self,
+        gpu_id: u32,
+        cache: &crate::gpu::nvlink_gv100::Gv100CeTopologyCache,
+        address: Option<u32>,
+        read: impl FnOnce() -> Option<[u32; kernel_ce::REGISTERS.len()]>,
+    ) {
+        let unconfirmed = address.map_or(0, |a| cache.unconfirmed_lces(a));
+        self.gpu_ce_map_pass(gpu_id, false, unconfirmed, read);
+    }
+
     /// A file of the device node was released. With the last one the GPU is detached and
     /// every device bound to it is freed, whichever client owns it (the public
     /// `RmShutdownAdapter` deletes the devices of all clients before detaching the GPU).

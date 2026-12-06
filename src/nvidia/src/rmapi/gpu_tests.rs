@@ -8740,3 +8740,28 @@ fn gv100_unconfirmed_lce_is_hidden_from_the_first_attach() {
     node.gpu_ce_map_pass(0xb300, false, 1 << 2, || Some(GV100_RECORD_5));
     assert_eq!(offered_lces(&node), Some(0x1f & !(1 << 2)));
 }
+
+#[test]
+fn gv100_bringup_that_confirms_the_ce_reset_offers_the_lce_again() {
+    use crate::gpu::nvlink_gv100::Gv100CeTopologyCache;
+    const ADDR: u32 = 0x00b3_0000;
+    // A phase-2 pass left LCE 2 unconfirmed: the facts hide it.
+    let cache = Gv100CeTopologyCache::new();
+    assert!(cache.set_unconfirmed_lces(ADDR, 1 << 2));
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_attach_registers(0, &gv100_attach_values(GV100_RECORD_5))
+        .unwrap();
+    node.gpu_ce_map_pass(0xb300, false, 1 << 2, || Some(GV100_RECORD_5));
+    assert_eq!(offered_lces(&node), Some(0x1f & !(1 << 2)));
+    // The GPU is brought up again; its CE reset reads back, so the bring-up clears the set.
+    // No phase-2 pass follows (not NVLink-ready), but the facts must follow the cache.
+    cache.set_unconfirmed_lces(ADDR, 0);
+    node.gpu_ce_after_bringup(0xb300, &cache, Some(ADDR), || Some(GV100_RECORD_5));
+    assert_eq!(offered_lces(&node), Some(0x1f));
+    // A set the bring-up could not clear stays hidden.
+    cache.set_unconfirmed_lces(ADDR, 1 << 2);
+    node.gpu_ce_after_bringup(0xb300, &cache, Some(ADDR), || Some(GV100_RECORD_5));
+    assert_eq!(offered_lces(&node), Some(0x1f & !(1 << 2)));
+}

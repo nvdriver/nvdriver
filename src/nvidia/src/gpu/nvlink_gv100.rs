@@ -1906,22 +1906,29 @@ pub fn switch_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
         return Gv100CeSwitch::Unreadable;
     }
     let mut missing = None;
-    let mut pulse_mask = 0u32;
+    let (mut pulse_mask, mut ours) = (0u32, 0u32);
     for_each_pulse(&old, record, unconfirmed, |lce| {
         match engines.reset_bits.get(lce as usize).copied().flatten() {
-            Some(bit) => pulse_mask |= 1 << (bit & 0x1f),
+            Some(bit) => {
+                pulse_mask |= 1 << (bit & 0x1f);
+                if unconfirmed & (1 << lce) != 0 {
+                    ours |= 1 << (bit & 0x1f);
+                }
+            }
             None => missing = missing.or(Some(lce)),
         }
     });
     if let Some(lce) = missing {
         return Gv100CeSwitch::NoResetBit { lce };
     }
-    // Every engine to pulse must be running (a pulse turns its bit back on), and a bogus
-    // NV_PMC_ENABLE or PFIFO_SCHED_DISABLE read (failed, all ones, PRI error) must never be
-    // written back, even on a transition that needs no pulse.
+    // Every engine to pulse must be running (a pulse turns its bit back on), unless it is an
+    // unconfirmed LCE of ours: an earlier pulse's "on" write may have been lost with its flush
+    // read, and this pulse turns it back on. A bogus NV_PMC_ENABLE or PFIFO_SCHED_DISABLE read
+    // (failed, all ones, PRI error) must never be written back, even on a transition that
+    // needs no pulse.
     let pmc = rd(regs, PMC_ENABLE);
     let prior = rd(regs, PFIFO_SCHED_DISABLE);
-    if is_pri_error(pmc) || pmc & pulse_mask != pulse_mask || is_pri_error(prior) {
+    if is_pri_error(pmc) || pulse_mask & !pmc & !ours != 0 || is_pri_error(prior) {
         return Gv100CeSwitch::Unreadable;
     }
     let mut set_here = 0u32;
@@ -1952,17 +1959,20 @@ pub fn switch_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     }
     write_gv100_ce_map(regs, record);
     let (mut pulsed, mut unverified) = (0u16, 0u16);
-    // Each pulse starts from the NV_PMC_ENABLE value validated before the bracket, not a
-    // fresh read: nothing else writes it while the caller holds the RM lock, and a failed
-    // read must not skip the write that turns the engine back on. A failed flush read is
-    // recorded instead: the pulse may not have reached the engine.
+    // Each pulse starts from the NV_PMC_ENABLE value validated before the bracket (plus the
+    // engines this bracket turned back on), not a fresh read: nothing else writes it while
+    // the caller holds the RM lock, and a failed read must not skip the write that turns the
+    // engine back on. A failed write or flush read is recorded instead: the pulse may not
+    // have reached the engine, or the engine may still be off.
+    let mut on = pmc;
     for_each_pulse(&old, record, unconfirmed, |lce| {
         if let Some(bit) = engines.reset_bits.get(lce as usize).copied().flatten() {
             let mask = 1u32 << (bit & 0x1f);
-            wr(regs, PMC_ENABLE, pmc & !mask);
-            let off_ok = flush_ok(regs, PMC_ENABLE);
-            wr(regs, PMC_ENABLE, pmc);
-            let on_ok = flush_ok(regs, PMC_ENABLE);
+            let off_ok = regs.write32(PMC_ENABLE, on & !mask).is_ok();
+            let off_ok = flush_ok(regs, PMC_ENABLE) && off_ok;
+            on |= mask;
+            let on_ok = regs.write32(PMC_ENABLE, on).is_ok();
+            let on_ok = flush_ok(regs, PMC_ENABLE) && on_ok;
             pulsed |= 1 << lce;
             if !(off_ok && on_ok) {
                 unverified |= 1 << lce;
@@ -3232,7 +3242,8 @@ mod tests {
         let out =
             switch_gv100_ce_pce2lce(&mut hw, &GV100_CE_AUTOCONFIG[13], 1 << 6, &engines, |_| {});
         assert_eq!((out, hw.n), (Gv100CeSwitch::NoResetBit { lce: 6 }, 0));
-        // Its engine (CE6, bit 9) is held in reset by someone else: refused too.
+        // Its engine (CE6, bit 9) is off: an earlier pulse of ours whose "on" write was lost,
+        // so the bracket turns it back on rather than refusing forever.
         let mut hw = CeHw::sxm2(map_of(13));
         hw.pmc = PMC_RUNNING & !(1 << 9);
         let out = switch_gv100_ce_pce2lce(
@@ -3242,7 +3253,130 @@ mod tests {
             &v100_engines(),
             |_| {},
         );
+        assert_eq!(out, Gv100CeSwitch::Switched { pulsed: 1 << 6 });
+        assert_eq!(hw.pmc, PMC_RUNNING);
+        // An engine off outside the set is left alone (CE7, bit 10: nothing pulses it).
+        let mut hw = CeHw::sxm2(map_of(13));
+        hw.pmc = PMC_RUNNING & !(1 << 10);
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            1 << 6,
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(out, Gv100CeSwitch::Switched { pulsed: 1 << 6 });
+        assert_eq!(hw.pmc, PMC_RUNNING & !(1 << 10));
+        // An engine to pulse that is off but not in the set (0 -> 13 pulses LCE 2, CE2 bit 21)
+        // is someone else's: refused before any write.
+        let mut hw = CeHw::sxm2(map_of(0));
+        hw.pmc = PMC_RUNNING & !(1 << 21);
+        let out = switch_gv100_ce_pce2lce(
+            &mut hw,
+            &GV100_CE_AUTOCONFIG[13],
+            1 << 6,
+            &v100_engines(),
+            |_| {},
+        );
         assert_eq!((out, hw.n), (Gv100CeSwitch::Unreadable, 0));
+    }
+
+    /// [`CeHw`] that, while `armed`, fails `NV_PMC_ENABLE` reads once a pulse was written and
+    /// drops (with an error) every `NV_PMC_ENABLE` write that would turn a CE bit back on.
+    struct LostOnWrite {
+        hw: CeHw,
+        armed: bool,
+    }
+
+    impl RegisterIo for LostOnWrite {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == PMC_ENABLE && self.armed && self.hw.pmc_writes() > 0 {
+                return Err(NvStatus(0x40));
+            }
+            self.hw.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == PMC_ENABLE && self.armed && value & !self.hw.pmc & PMC_ENABLE_ALL_CE != 0 {
+                return Err(NvStatus(0x40));
+            }
+            self.hw.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn failed_engine_on_write_is_not_a_confirmed_pulse() {
+        // The "on" write of LCE 2's pulse fails although every flush read works: the engine is
+        // still off, so the pulse is not confirmed.
+        struct OnWriteFails(CeHw);
+        impl RegisterIo for OnWriteFails {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PMC_ENABLE && value & !self.0.pmc & PMC_ENABLE_ALL_CE != 0 {
+                    return Err(NvStatus(0x40));
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let mut io = OnWriteFails(CeHw::sxm2(map_of(0)));
+        let out = switch_gv100_ce_pce2lce(
+            &mut io,
+            &GV100_CE_AUTOCONFIG[13],
+            0,
+            &v100_engines(),
+            |_| {},
+        );
+        match out {
+            Gv100CeSwitch::PulseUnverified { unverified, .. } => {
+                assert_ne!(unverified & (1 << 2), 0, "{out:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn lost_engine_on_write_is_recovered_by_the_next_pass() {
+        let cache = Gv100CeTopologyCache::new();
+        cache.store(ADDR, &Gv100CeTopology::EMPTY);
+        let mut io = LostOnWrite {
+            hw: CeHw::sxm2(map_of(0)),
+            armed: true,
+        };
+        let update = gv100_ce_peer_update(
+            &mut io,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert!(matches!(
+            update.switch,
+            Gv100CeSwitch::PulseUnverified { .. }
+        ));
+        assert_ne!(io.hw.pmc, PMC_RUNNING, "an engine was left off");
+        // Healthy again: the next pass re-pulses the unconfirmed LCEs, turns every engine of
+        // theirs back on and completes.
+        io.armed = false;
+        io.hw.n = 0;
+        let update = gv100_ce_peer_update(
+            &mut io,
+            &cache,
+            Some(ADDR),
+            &mesh_key(),
+            &v100_engines(),
+            |_| {},
+        );
+        assert_eq!(
+            update.switch,
+            Gv100CeSwitch::Switched {
+                pulsed: 0b1110_0110
+            }
+        );
+        assert_eq!(io.hw.pmc, PMC_RUNNING);
+        assert_eq!(update.unconfirmed, 0);
+        assert_eq!(cache.lookup(ADDR), Some(GV100_CE_AUTOCONFIG[13].key()));
     }
 
     #[test]

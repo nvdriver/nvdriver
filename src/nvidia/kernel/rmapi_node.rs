@@ -1840,6 +1840,17 @@ pub(crate) unsafe fn activate_runtime(
             golden,
             &node.classes.channels,
         );
+        {
+            // #500: bring-up may have cleared this GPU's unconfirmed CE pulses (its CE reset
+            // read back). Phase 2 below may skip the GPU, so the facts follow the cache here.
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            node.gpu_ce_after_bringup(
+                gpu_id,
+                &nv_rs_core::gpu::nvlink_gv100::GV100_CE_TOPOLOGY_CACHE,
+                crate::pmu_bringup::gv100_ce_cache_address(pci),
+                || engines.read_ce_map(gpu_id),
+            );
+        }
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id);
