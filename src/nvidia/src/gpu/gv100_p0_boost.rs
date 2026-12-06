@@ -542,27 +542,59 @@ fn boost_gv100_p0_inner<R: RegisterIo, D: FnMut(u32)>(
         pcie,
     };
 
-    // Step 1: Raise core voltage rail FIRST and wait for VR settling.
-    match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
-        VidWriteResult::Applied => {}
-        VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
-        VidWriteResult::PostWriteAmbiguous => {
-            // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
-            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
-        }
-    }
-    delay_us(VR_SETTLE_US);
-
-    // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
-    wr(regs, LDIV_0, P0_LDIV_VAL);
-    wr(regs, LDIV_1, P0_LDIV_VAL);
-
-    // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
+    // Order voltage/clock writes by transition direction so the core is never
+    // undervolted at a higher frequency (#689 review):
+    //   upward (raising duty)  -> raise voltage FIRST, then ramp clocks up;
+    //   downward (lower duty)  -> ramp clocks DOWN first, then lower voltage.
+    let cur_duty = vid_pwm1 & 0x0fff;
+    let downward = duty < cur_duty;
     let targets = [fabric[0], fabric[1], fabric[2], target_gpc_ndiv];
-    if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
-        restore_gv100_p0(regs, saved, &mut delay_us);
-        return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+
+    if downward {
+        // Set derived SYS/HUB LDIV to div-2.0 before moving fabric clocks.
+        wr(regs, LDIV_0, P0_LDIV_VAL);
+        wr(regs, LDIV_1, P0_LDIV_VAL);
+        // Downclock FIRST; apply the reduced duty only after the clocks are down.
+        if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
+            // Duty is still at the higher cur_duty, so restoring clocks is safe.
+            restore_gv100_p0(regs, saved, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+        }
+        match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+            VidWriteResult::Applied => {}
+            VidWriteResult::PreWriteFailed => {
+                // Duty unchanged (high); restoring clocks up at high duty is safe.
+                restore_gv100_p0(regs, saved, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+            VidWriteResult::PostWriteAmbiguous => {
+                // Restore the higher original duty BEFORE raising clocks back.
+                let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+                restore_gv100_p0(regs, saved, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+        }
+        delay_us(VR_SETTLE_US);
+    } else {
+        // Upward: raise core voltage rail FIRST and wait for VR settling.
+        match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+            VidWriteResult::Applied => {}
+            VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
+            VidWriteResult::PostWriteAmbiguous => {
+                // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
+                let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+        }
+        delay_us(VR_SETTLE_US);
+        // Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
+        wr(regs, LDIV_0, P0_LDIV_VAL);
+        wr(regs, LDIV_1, P0_LDIV_VAL);
+        // Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs up to P0 targets.
+        if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
+            restore_gv100_p0(regs, saved, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+        }
     }
 
     P0BoostStatus::Boosted {
@@ -716,6 +748,33 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         i += 1;
     }
 
+    // Direction-aware restore (#689): if the saved duty is HIGHER than the live
+    // duty, raise voltage FIRST so the clock ramp-up never runs undervolted.
+    // Otherwise (lowering/same) keep the clock-first teardown below.
+    let live_vid1 = rd(regs, VID0_PWM_1);
+    let live_duty = if is_bus_error(live_vid1) { 0 } else { live_vid1 & 0x0fff };
+    let saved_duty = saved.vid_pwm1 & 0x0fff;
+    let raise_voltage = !is_bus_error(saved.vid_pwm1) && saved_duty > live_duty;
+    let mut duty_done = false;
+    if raise_voltage {
+        if write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
+            == VidWriteResult::Applied
+        {
+            delay_us(VR_SETTLE_US);
+            duty_done = true;
+        } else {
+            // Could not raise voltage: do not raise clocks undervolted. Restore
+            // LDIV only and leave clocks at their current (safe) setting.
+            if !is_bus_error(saved.ldiv0) {
+                wr(regs, LDIV_0, saved.ldiv0);
+            }
+            if !is_bus_error(saved.ldiv1) {
+                wr(regs, LDIV_1, saved.ldiv1);
+            }
+            return;
+        }
+    }
+
     // Lower clocks FIRST before lowering voltage; continue ramping readable
     // domains even if one NAFLL domain hits a bus error so partial clock/LDIV
     // teardown still completes while keeping the voltage-drop guard intact.
@@ -769,7 +828,8 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     if !is_bus_error(saved.ldiv1) {
         wr(regs, LDIV_1, saved.ldiv1);
     }
-    if !failed[0]
+    if !duty_done
+        && !failed[0]
         && !failed[1]
         && !failed[2]
         && !failed[3]
