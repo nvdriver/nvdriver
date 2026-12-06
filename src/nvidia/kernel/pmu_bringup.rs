@@ -158,6 +158,7 @@ unsafe extern "C" {
         cmd0_phy: u32,
     );
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_v100_p0_is_pcie(pci: *mut c_void) -> u32;
 }
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
@@ -2681,14 +2682,29 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new();
                                 let mut p0_restore = None;
                                 let mut p0_boost_khz = None;
+                                let is_pcie_board =
+                                    unsafe { nv_rs_v100_p0_is_pcie(io.registers.pci_token()) } != 0;
+                                let req_gpc = if is_pcie_board {
+                                    nv_rs_core::gpu::gv100_p0_boost::P0_GPC_NDIV_PCIE
+                                } else {
+                                    req_gpc
+                                };
                                 let gpc_step = {
                                     let registers = &mut *io.registers;
                                     gpc_clamp_notice.retune(req_gpc, volt_raised, 0, false, |ndiv| {
-                                        match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                            registers,
-                                            ndiv,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        ) {
+                                        let boost_status = if is_pcie_board {
+                                            nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_pcie(
+                                                registers,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            )
+                                        } else {
+                                            nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                registers,
+                                                ndiv,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            )
+                                        };
+                                        match boost_status {
                                             nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                                 saved,
                                                 gpc_from_khz,

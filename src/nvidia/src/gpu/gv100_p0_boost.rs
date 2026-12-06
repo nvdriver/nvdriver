@@ -56,6 +56,42 @@ pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boo
 /// not a stock 580.178.04 value.
 pub const BOOT_VOLT_MAX_GPC_NDIV: u16 = 172; // 1290.0 MHz
 
+/// V100-PCIE-16GB/32GB (GV100GL, PCI device `0x1db4`/`0x1db6`) P0 calibration, captured
+/// from stock 580.196.07 on a real V100-PCIE-16GB under load (IH103, 2026-12-06; see
+/// `STOCK-PCIE-VF-CAPTURE.md`). The SXM2 targets above overclock the PCIE fabric ~200 MHz
+/// and undervolt the core (SXM2 duty 62-71 vs PCIE boot duty 67 / P0 duty 78), which
+/// corrupts the PCIE datapath at elevated clocks. Stock runs the PCIE NAFLLs in auto/AVFS
+/// mode at GPC request 167 (~1245 MHz actual) with these fabric NDIVs and core duty 78.
+pub const P0_XBAR_NDIV_PCIE: u16 = 159; // 1192.5 MHz
+pub const P0_NVD_NDIV_PCIE: u16 = 151; // 1132.5 MHz
+pub const P0_SYS_NDIV_PCIE: u16 = 155; // 1162.5 MHz
+pub const P0_GPC_NDIV_PCIE: u16 = 167; // 1252.5 MHz request (stock AVFS ~1245)
+pub const P0_VID_DUTY_PCIE: u32 = 78; // stock PCIE P0 core duty (period 160)
+
+/// PCIE-bin core VID duty from the two stock-captured points (boot NDIV 74 -> duty 67,
+/// P0 NDIV 167 -> duty 78), linear between them. Never below the PCIE boot duty (67),
+/// so a thermal step-down can never undervolt the PCIE bin below its boot rail.
+#[inline]
+pub const fn vid_duty_for_ndiv_pcie(ndiv: u16) -> u32 {
+    if ndiv <= 74 {
+        return 67;
+    }
+    if ndiv >= 167 {
+        return 78;
+    }
+    67 + ((ndiv as u32 - 74) * 11) / 93
+}
+
+/// Board-aware P0 core VID duty selector.
+#[inline]
+pub const fn p0_vid_duty(ndiv: u16, pcie: bool) -> u32 {
+    if pcie {
+        vid_duty_for_ndiv_pcie(ndiv)
+    } else {
+        vid_duty_for_ndiv(ndiv)
+    }
+}
+
 /// Thermal guard thresholds (deg C) with 4-5 C hysteresis (V100 TjMax throttle = 83 C).
 pub const TEMP_WARM_ENTER_C: u32 = 75;
 pub const TEMP_WARM_EXIT_C: u32 = 71;
@@ -236,6 +272,7 @@ pub struct SavedP0State {
     pub cur_gpc_ndiv: u16,
     pub cur_vid_duty: u32,
     pub tier: ThermalTier,
+    pub pcie: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,10 +402,48 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
 ///
 /// Pass `target_gpc_ndiv == 0` to leave clocks at VBIOS boot defaults.
+/// SXM2-32GB P0 boost (the original calibration, validated on 8x V100-SXM2-32GB).
 #[inline(never)]
 pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_inner(
+        regs,
+        target_gpc_ndiv,
+        [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV],
+        vid_duty_for_ndiv(target_gpc_ndiv),
+        false,
+        delay_us,
+    )
+}
+
+/// V100-PCIE-16GB/32GB P0 boost to the stock-captured PCIE P0 point (~1245 MHz).
+/// Uses the PCIE fabric NDIVs + core duty instead of the SXM2 calibration, which
+/// overclocks/undervolts the PCIE bin and corrupts its datapath at elevated clocks.
+#[inline(never)]
+pub fn boost_gv100_p0_pcie<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_inner(
+        regs,
+        P0_GPC_NDIV_PCIE,
+        [P0_XBAR_NDIV_PCIE, P0_NVD_NDIV_PCIE, P0_SYS_NDIV_PCIE],
+        P0_VID_DUTY_PCIE,
+        true,
+        delay_us,
+    )
+}
+
+#[inline(never)]
+fn boost_gv100_p0_inner<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    fabric: [u16; 3],
+    duty: u32,
+    pcie: bool,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
@@ -415,7 +490,6 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         return P0BoostStatus::NafllNotReady(LDIV_1);
     }
 
-    let duty = vid_duty_for_ndiv(target_gpc_ndiv);
     let saved = SavedP0State {
         vid_pwm0,
         vid_pwm1,
@@ -426,6 +500,7 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         cur_gpc_ndiv: target_gpc_ndiv,
         cur_vid_duty: duty,
         tier: ThermalTier::Full,
+        pcie,
     };
 
     // Step 1: Raise core voltage rail FIRST and wait for VR settling.
@@ -445,7 +520,7 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     wr(regs, LDIV_1, P0_LDIV_VAL);
 
     // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
-    let targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv];
+    let targets = [fabric[0], fabric[1], fabric[2], target_gpc_ndiv];
     if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
         restore_gv100_p0(regs, saved, &mut delay_us);
         return P0BoostStatus::NafllNotReady(NAFLL_GPC);
@@ -455,7 +530,7 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         saved,
         gpc_from_khz: ndiv_to_khz(orig_ndiv[3]),
         gpc_to_khz: ndiv_to_khz(target_gpc_ndiv),
-        xbar_to_khz: ndiv_to_khz(P0_XBAR_NDIV),
+        xbar_to_khz: ndiv_to_khz(fabric[0]),
     }
 }
 
@@ -508,7 +583,7 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
         ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
     };
-    let next_duty = vid_duty_for_ndiv(next_ndiv);
+    let next_duty = p0_vid_duty(next_ndiv, state.pcie);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
     if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
