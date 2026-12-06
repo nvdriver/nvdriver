@@ -91,6 +91,8 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out,
 extern u32 nv_rs_uvm_iface_access_bits_buf_free(u64 device, u64 handle);
 extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 mode,
 						u64 *current_bits_out, u32 *count_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_push_hw_word(u64 device, u64 handle,
+							u32 word_idx, u64 bits);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
@@ -173,5 +175,6 @@ EXPORT_SYMBOL(nv_rs_uvm_iface_csl_sign);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_alloc);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_free);
 EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_dump);
+EXPORT_SYMBOL(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 EXPORT_SYMBOL(nv_rs_uvm_iface_register_uvm_events);
 EXPORT_SYMBOL(nv_rs_uvm_iface_deregister_uvm_events);

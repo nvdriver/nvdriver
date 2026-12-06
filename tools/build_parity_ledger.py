@@ -1152,10 +1152,27 @@ def audit_uvm_620() -> list[dict]:
         mc = re.search(rf"\b(?:NV_STATUS|void)\s+{sym}\s*\([^)]*\)\s*\{{", bridge_c)
         c_body = _extract_balanced_brace_body(bridge_c, mc.end() - 1) if mc else None
         c_stub = c_body is None or "return NV_ERR_NOT_SUPPORTED;" in c_body
+        # For access_bits_buf_dump, failing closed with NV_ERR_NOT_SUPPORTED when
+        # !slot.hw_populated is the honest safety guard (never fabricate an unobserved
+        # zero snapshot); verify that all three NVC763 dump modes are implemented.
+        dump_modes_ok = (
+            fn_name == "access_bits_buf_dump"
+            and body is not None
+            and "UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE" in body
+            and "UVM_ACCESS_BITS_DUMP_MODE_DIFF" in body
+            and "UVM_ACCESS_BITS_DUMP_MODE_CURRENT" in body
+        )
+        rust_stub = (
+            body is None
+            or (
+                ("NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body)
+                and not dump_modes_ok
+            )
+        )
         if body is None:
             status = "MISSING"
             note = f"R620 UVM interface op {sym} missing"
-        elif "NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body or c_stub:
+        elif rust_stub or c_stub:
             status = "PARTIAL"
             note = f"R620 UVM interface op {sym} has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED"
         else:

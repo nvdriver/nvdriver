@@ -3144,6 +3144,22 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_push_hw_word(
+    device: u64,
+    handle: u64,
+    word_idx: u32,
+    bits: u64,
+) -> u32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        iface_mut()
+            .access_bits_buf_set_live_word(device, handle, word_idx as usize, bits)
+            .0
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_events(cookie: usize) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();

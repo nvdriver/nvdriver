@@ -244,6 +244,7 @@ struct AccessCntrSlot {
 #[derive(Clone, Copy)]
 struct AccessBitsBufSlot {
     in_use: bool,
+    hw_populated: bool,
     handle: u64,
     device_handle: u64,
     dirty_bits: bool,
@@ -257,6 +258,7 @@ struct AccessBitsBufSlot {
 impl AccessBitsBufSlot {
     const EMPTY: Self = Self {
         in_use: false,
+        hw_populated: false,
         handle: 0,
         device_handle: 0,
         dirty_bits: false,
@@ -2286,6 +2288,7 @@ impl UvmInterfaceRegistry {
         for slot in self.access_bits_bufs.iter_mut() {
             if !slot.in_use {
                 slot.in_use = true;
+                slot.hw_populated = false;
                 slot.handle = handle;
                 slot.device_handle = device;
                 slot.dirty_bits = false;
@@ -2357,6 +2360,7 @@ impl UvmInterfaceRegistry {
         for slot in self.access_bits_bufs.iter_mut() {
             if slot.in_use && slot.handle == handle && slot.device_handle == device {
                 slot.live_bits[word_idx] = bits;
+                slot.hw_populated = true;
                 return NvStatus::OK;
             }
         }
@@ -2398,12 +2402,16 @@ impl UvmInterfaceRegistry {
         let _ = self.device_gpu(device)?;
         for slot in self.access_bits_bufs.iter_mut() {
             if slot.in_use && slot.handle == handle && slot.device_handle == device {
+                if !slot.hw_populated {
+                    return Err(NV_ERR_NOT_SUPPORTED);
+                }
                 let mut total_set_bits: u32 = 0;
                 for i in 0..UVM_ACCESS_BITS_WORDS {
                     let masked = slot.live_bits[i] & slot.enabled_mask[i];
                     let word = match mode {
                         UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE => {
                             slot.accumulated_bits[i] |= masked;
+                            slot.prev_bits[i] = masked;
                             slot.accumulated_bits[i]
                         }
                         UVM_ACCESS_BITS_DUMP_MODE_DIFF => {
@@ -2933,11 +2941,11 @@ mod tests {
         // R620 5 new nvUvmInterface* symbols: AccessBitsBuf* + Register/DeRegisterUvmEvents.
         let ab = reg.access_bits_buf_alloc(h32).unwrap();
         assert_ne!(ab, 0);
-        // Dump supports AGGREGATE (0), DIFF (1), CURRENT (2) and rejects invalid modes.
+        // Unobserved slots fail closed with NV_ERR_NOT_SUPPORTED (never fabricate an empty snapshot).
         let mut bits = [0u64; UVM_ACCESS_BITS_WORDS];
         assert_eq!(
             reg.access_bits_buf_dump(h32, ab, UVM_ACCESS_BITS_DUMP_MODE_CURRENT, Some(&mut bits)),
-            Ok(0)
+            Err(NV_ERR_NOT_SUPPORTED)
         );
         assert_eq!(
             reg.access_bits_buf_dump(h32, ab, 3, Some(&mut bits)),
@@ -3004,7 +3012,7 @@ mod tests {
         let h = reg.access_bits_buf_alloc(dev3).unwrap();
         assert_eq!(
             reg.access_bits_buf_dump(dev3, h, UVM_ACCESS_BITS_DUMP_MODE_CURRENT, None),
-            Ok(0)
+            Err(NV_ERR_NOT_SUPPORTED)
         );
         assert_eq!(reg.access_bits_buf_free(dev3, h), NvStatus::OK);
     }
@@ -3054,7 +3062,19 @@ mod tests {
         assert_eq!(gran, 0);
         assert_eq!(mask[0], u64::MAX);
 
-        // Set word 0 = 0b0101 and word 1 = 0b1000; AGGREGATE ORs across dumps.
+        // Unobserved slot fails closed before any hardware word is recorded.
+        let mut out = [0u64; UVM_ACCESS_BITS_WORDS];
+        assert_eq!(
+            reg.access_bits_buf_dump(
+                dev,
+                handle,
+                UVM_ACCESS_BITS_DUMP_MODE_CURRENT,
+                Some(&mut out)
+            ),
+            Err(NV_ERR_NOT_SUPPORTED)
+        );
+
+        // Set word 0 = 0b0101 and word 1 = 0b1000; AGGREGATE ORs across dumps and advances DIFF baseline.
         assert_eq!(
             reg.access_bits_buf_set_live_word(dev, handle, 0, 0b0101),
             NvStatus::OK
@@ -3063,7 +3083,6 @@ mod tests {
             reg.access_bits_buf_set_live_word(dev, handle, 1, 0b1000),
             NvStatus::OK
         );
-        let mut out = [0u64; UVM_ACCESS_BITS_WORDS];
         assert_eq!(
             reg.access_bits_buf_dump(
                 dev,
@@ -3075,6 +3094,14 @@ mod tests {
         );
         assert_eq!(out[0], 0b0101);
         assert_eq!(out[1], 0b1000);
+
+        // Unchanged DIFF immediately after AGGREGATE reports 0 new transitions.
+        assert_eq!(
+            reg.access_bits_buf_dump(dev, handle, UVM_ACCESS_BITS_DUMP_MODE_DIFF, Some(&mut out)),
+            Ok(0)
+        );
+        assert_eq!(out[0], 0);
+        assert_eq!(out[1], 0);
 
         // Next live state changes word 0 to 0b0010 (bits 0 and 2 cleared, bit 1 set).
         // AGGREGATE preserves prior bits via bitwise OR -> 0b0111.
