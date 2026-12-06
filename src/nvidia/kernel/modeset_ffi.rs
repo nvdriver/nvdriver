@@ -867,7 +867,12 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
                     let nvos00 = (ops_cmd as *mut u8).add(8);
                     let h_object_old = *(nvos00.add(0x08) as *const u32);
-                    if disp_mut().free_object(h_object_old) {
+                    // detach_object retires both memoryless and backed slots.
+                    // A backed slot's allocation token stays with the model's
+                    // close_gpu cleanup; the memory object itself is freed by
+                    // its own RM handle. free_object stays the strict API for
+                    // callers that must receive the token.
+                    if disp_mut().detach_object(h_object_old).is_some() {
                         *(nvos00.add(0x0c) as *mut u32) = NV_OK;
                         return;
                     }

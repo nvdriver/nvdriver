@@ -2424,14 +2424,18 @@ impl DisplayEngineState {
             return None;
         }
         // A completion may be based on a sample taken before a newer
-        // `channel_put`: never let it move the recorded PUT backward. GET
-        // catches up only to the sample, so the newer PUT keeps the channel
-        // busy until its own completion arrives.
-        if put > slot.put_offset {
+        // `channel_put`: never let it move the recorded PUT backward. The
+        // comparison is ring-aware so a real wraparound (0xfc8 -> 0) counts as
+        // forward progress; GET catches up only to the sample, so a newer PUT
+        // keeps the channel busy until its own completion arrives.
+        let ring = DISP_CHANNEL_PB_SIZE;
+        let forward =
+            put > slot.put_offset || (put < slot.put_offset && slot.put_offset - put > ring / 2);
+        if forward {
             slot.put_offset = put;
         }
-        slot.get_offset = put.min(slot.put_offset);
-        Some(slot.get_offset)
+        slot.get_offset = put;
+        Some(put)
     }
 
     /// Records the PUT word the CPU wrote into `page+0x00` without running the
@@ -3021,12 +3025,20 @@ impl DisplayEngineState {
                 // every headForWindow entry INVALID, so the per-head layer
                 // channels stay NULL and the GC6 power-down walk dereferences
                 // NULL. Assign the windows we expose to head 0.
+                // Same effective mask the allocator derives at lines above:
+                // a zero window_mask means the profile default 0xff, not
+                // "no windows".
+                let effective_windows = if self.window_mask != 0 {
+                    self.window_mask
+                } else {
+                    0xff
+                };
                 let mut win = 0;
                 while win < WINDOWS_PER_DISP {
-                    // Report only windows the allocator can actually grant
-                    // (`window_mask`), so a caller cannot pick a window that
+                    // Report only windows the allocator can actually grant, so
+                    // a caller cannot pick a window that
                     // `nvdisp_v0300_channel_num` then refuses.
-                    params[4 + win] = if (self.window_mask >> win) & 1 != 0 {
+                    params[4 + win] = if (effective_windows >> win) & 1 != 0 {
                         1 // head 0
                     } else {
                         0
@@ -4662,6 +4674,8 @@ mod tests {
         // down (GET is a byte offset in the same buffer, not a monotonic count).
         assert_eq!(disp.engine_progress(0x2001, 0), Some(0));
         assert_eq!(disp.channel_object(0x2001).unwrap().get_offset, 0);
+        assert_eq!(disp.channel_object(0x2001).unwrap().put_offset, 0);
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
     }
 
     #[test]
@@ -4975,6 +4989,33 @@ mod tests {
             ),
             Some(NV_ERR_NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn zero_window_mask_uses_the_allocator_default() {
+        // Allocation treats window_mask == 0 as the profile default 0xff;
+        // the assignment reply must agree or every window reads INVALID.
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Ampere, 1, 0, 0x01, &[]);
+        let mut params = [0xa5u8; 36];
+        params[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT,
+                &mut params,
+                &mut DispIrqRegistry::new(),
+            ),
+            Some(NV_OK)
+        );
+        let mut win = 0;
+        while win < 8 {
+            assert_eq!(
+                params[4 + win],
+                1,
+                "window {win} not assigned under 0xff fallback"
+            );
+            win += 1;
+        }
     }
 
     #[test]
