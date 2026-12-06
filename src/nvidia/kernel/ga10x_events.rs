@@ -446,6 +446,24 @@ impl Events {
                 self.lock_kcb();
                 if self.kcb_stopped.load(Ordering::Acquire) {
                     let tail = self.kcb_tail.load(Ordering::Relaxed);
+                    // Release display-event reservations for the entries this
+                    // teardown discards; otherwise BUSY slots leak forever.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        let mut idx = self.kcb_head.load(Ordering::Relaxed);
+                        while idx != tail {
+                            let cb = unsafe {
+                                *self.kcb_ring[(idx as usize) % KERNEL_CB_RING].get()
+                            };
+                            if cb.slot != u32::MAX {
+                                crate::modeset_ffi::disp_event_cb_done(
+                                    cb.slot,
+                                    cb.generation,
+                                );
+                            }
+                            idx = idx.wrapping_add(1);
+                        }
+                    }
                     self.kcb_head.store(tail, Ordering::Release);
                     self.unlock_kcb();
                     break;

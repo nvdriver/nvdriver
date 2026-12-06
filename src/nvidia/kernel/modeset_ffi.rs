@@ -593,7 +593,10 @@ pub unsafe extern "C" fn nv_rs_modeset_native_tick() {
         if gpu_id == 0 {
             return;
         }
+        // `engine_events` takes the RM API lock itself; the node lock then
+        // keeps the GPU/event object alive across lookup and dispatch.
         nv_rs_rmapi_engine_events(gpu_id, 1u32 << crate::ga10x_events::SLOT_GSP);
+        let _node_guard = RmapiNodeLockGuard::acquire();
         if let Some(g) = crate::ga10x::get(gpu_id) {
             g.ev.dispatch_kernel_cbs();
         }
@@ -806,6 +809,11 @@ pub(crate) unsafe fn note_kernel_mapping(
     object_len: u64,
     notifier: bool,
 ) {
+    if !notifier {
+        // The registry exists for completion publication; ordinary kernel
+        // mappings must not consume its slots.
+        return;
+    }
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
         let _ = maps.register(owner, client, gpu, h_memory, va, map_len, object_len, notifier);
@@ -840,18 +848,24 @@ pub(crate) unsafe fn forget_kernel_mapping_va(
 ) {
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let notifier = maps.is_notifier_va(owner, client, h_memory, va);
         let _ = maps.retire_va(owner, client, h_memory, va);
-        retire_disp_event_cbs(client, 0, true);
+        if notifier {
+            retire_disp_event_cbs(client, 0, true);
+        }
     }
 }
 
 pub(crate) unsafe fn forget_kernel_mapping(owner: u64, client: u32, h_memory: u32) {
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let notifier = maps.is_notifier_mapping(owner, client, h_memory);
         let _ = maps.retire(owner, client, h_memory);
-        // A queued completion can no longer be delivered to a mapped surface;
-        // retire the client's registrations so dispatch drops the entry.
-        retire_disp_event_cbs(client, 0, true);
+        if notifier {
+            // A queued completion can no longer be delivered to a mapped
+            // surface; retire this client's dependent registrations.
+            retire_disp_event_cbs(client, 0, true);
+        }
     }
 }
 

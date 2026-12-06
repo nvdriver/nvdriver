@@ -193,6 +193,29 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
         }
     }
 
+    /// True when `(owner, client, memory)` names a confirmed notifier surface.
+    pub fn is_notifier_mapping(&self, owner: u64, client: u32, memory: u32) -> bool {
+        self.maps.iter().any(|m| {
+            m.active
+                && m.owner == owner
+                && m.client == client
+                && m.memory == memory
+                && m.is_notify_surface()
+        })
+    }
+
+    /// True when `(owner, client, memory, va)` names a confirmed notifier surface.
+    pub fn is_notifier_va(&self, owner: u64, client: u32, memory: u32, va: u64) -> bool {
+        self.maps.iter().any(|m| {
+            m.active
+                && m.owner == owner
+                && m.client == client
+                && m.memory == memory
+                && m.va == va
+                && m.is_notify_surface()
+        })
+    }
+
     /// Retires every mapping created through `owner` (file lifetime).
     pub fn retire_owner(&mut self, owner: u64) -> usize {
         let mut retired = 0usize;
