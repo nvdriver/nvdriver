@@ -29,6 +29,14 @@
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/scatterlist.h>
+/* the firmware's console as stock nv_get_screen_info reads it (screen_info), where this kernel exports it */
+#if defined(NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY)
+#include <linux/sysfb.h>
+#define NV_RS_FIRMWARE_SCREEN (&sysfb_primary_display.screen)
+#elif defined(NV_RS_HAVE_SCREEN_INFO)
+#include <linux/screen_info.h>
+#define NV_RS_FIRMWARE_SCREEN (&screen_info)
+#endif
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -5744,6 +5752,60 @@ static struct miscdevice nv_rs_rmapi_device = {
     .fops = &nv_rs_rmapi_operations, .mode = 0666,
 };
 
+/* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
+static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
+{
+    return (pci_resource_len(pdev, 1) != 0 && addr == pci_resource_start(pdev, 1)) ||
+           (pci_resource_len(pdev, 3) != 0 && addr == pci_resource_start(pdev, 3) + 0x1000000);
+}
+
+/* Bit 0 of nv_rs_rmapi_gpu.reserved: the GPU is the primary device (PDB_PROP_GPU_PRIMARY_DEVICE, the BOOT_MASTER
+ * bit of NV0000_CTRL_GPU_ID_INFO). Stock sets it from nv->primary_vga (nv-pci.c: the ROM resource carries
+ * IORESOURCE_ROM_SHADOW, i.e. the boot VGA device on x86) or a firmware framebuffer console on the GPU
+ * (rm_get_uefi_console_status -> nv_get_screen_info). Of nv_get_screen_info, two of its three sources are taken:
+ * the firmware's screen_info where the kernel exports it (NV_CHECK_EXPORT_SYMBOL(screen_info); sysfb_primary_display
+ * .screen on kernels that no longer export screen_info itself, NV_RS_FIRMWARE_SCREEN: a framebuffer console,
+ * orig_video_isVGA > 1, whose base is NV_IS_CONSOLE_MAPPED on this GPU, whichever driver now owns it: efifb,
+ * simplefb or simpledrm), then the resource tree: a child resource of the FB or IMEM BAR at the console address
+ * whose name ends in "fb" (efifb, vesafb, BOOTFB of the simple-framebuffer device). The registered fbdev list
+ * (num_registered_fb, CONFIG_FB) that stock reads first is not. */
+static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
+{
+    static const int bars[2] = { 1, 3 };
+    int i;
+    if ((pci_resource_flags(pdev, PCI_ROM_RESOURCE) & IORESOURCE_ROM_SHADOW) == IORESOURCE_ROM_SHADOW)
+        return 1;
+#ifdef NV_RS_FIRMWARE_SCREEN
+    {
+        const struct screen_info *si = NV_RS_FIRMWARE_SCREEN;
+        if (si->orig_video_isVGA > 1) {
+            u64 base = si->lfb_base;
+#if defined(VIDEO_CAPABILITY_64BIT_BASE)
+            if (si->capabilities & VIDEO_CAPABILITY_64BIT_BASE)
+                base |= (u64)si->ext_lfb_base << 32;
+#endif
+            if (nv_rs_rmapi_console_mapped(pdev, base))
+                return 1;
+        }
+    }
+#endif
+    for (i = 0; i < 2; i++) {
+        struct resource *res;
+        resource_size_t want = pci_resource_start(pdev, bars[i]) + (bars[i] == 3 ? 0x1000000 : 0);
+        if (pci_resource_len(pdev, bars[i]) == 0)
+            continue;
+        for (res = pdev->resource[bars[i]].child; res; res = res->sibling) {
+            size_t len;
+            if (res->start != want || !res->name)
+                continue;
+            len = strlen(res->name);
+            if (len > 2 && !strcasecmp(res->name + len - 2, "fb"))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* Lists the GPU on the control node and creates its device node
  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
@@ -5758,6 +5820,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
+        .reserved = desc->primary,
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -5953,6 +6016,7 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
         .bar2 = pci_resource_start(pdev, 3),
         .bar2_size = pci_resource_len(pdev, 3),
         .boot0 = boot0,
+        .primary = nv_rs_rmapi_primary_device(pdev),
     };
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
 }

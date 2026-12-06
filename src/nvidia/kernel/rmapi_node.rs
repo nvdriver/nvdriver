@@ -2821,6 +2821,7 @@ pub struct RmapiGpu {
     pub bus: u8,
     pub slot: u8,
     pub function: u8,
+    /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -2939,6 +2940,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
                     gpu.revision,
                 );
+                facts.primary_device = gpu.reserved & 1 != 0;
                 facts.pci_class = gpu.pci_class;
                 facts.bars = Some(PciBars {
                     bar0: gpu.bar0,
@@ -2988,6 +2990,10 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
 /// build version (0x101) before any 0xd2 negotiation, so 620.73.04 fails it with 803.
 #[inline(never)]
 fn prefer_pre_gsp_auto_version(boot0: u32) {
+    // a driver profile is the userspace ABI of every GPU (`auto_default_version_for_abi`): its version stays
+    if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
+        return;
+    }
     let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
     if matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
         let _ver_guard = VersionLockGuard::acquire();
@@ -3020,6 +3026,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
+        // and the control files' attachments of it, which a GPU added later at this address would inherit
+        (&mut *node).forget_attachments(gpu_id);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
@@ -4629,6 +4637,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
 }
 
 fn auto_default_version_for_abi() -> &'static [u8] {
+    // A driver profile (`ga10x_gsp_rm`) is that release's userspace ABI, whatever `gsp_abi` says.
+    if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
+        return nv_rs_core::rmapi::abi::identity(nv_rs_core::rmapi::abi::Abi::Gmc).driver_version;
+    }
     #[cfg(not(nv_rs_edu_guest))]
     {
         match crate::gsp_bringup::gsp_abi() {
@@ -4678,7 +4690,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
 }
 
 /// Sets an optional runtime override for the reported NVIDIA driver version string.
-/// Empty or `"auto"` enables auto-selection from `gsp_abi` (`620.73.04` / `580.178.04`)
+/// Empty or `"auto"` enables auto-selection: 615.71.09 under the 615 interface, else from `gsp_abi`
+/// (`620.73.04` / `580.178.04`)
 /// and adopts valid versions negotiated by userspace clients.
 ///
 /// # Safety
