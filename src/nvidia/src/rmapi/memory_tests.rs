@@ -840,7 +840,7 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
         "{}",
         mapped[1]
     );
-    // the zero-page object maps as asked: the rule is the buffer's
+    // the object with pages of its own maps read-only as well (every 0xde object, #702)
     map[8..12].copy_from_slice(&own.to_le_bytes());
     os.events.clear();
     let (result, top) = run(
@@ -854,7 +854,7 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
     assert!(os
         .events
         .iter()
-        .any(|e| e.starts_with(&format!("os user-map {own_pages:x} 0 0 c70 3 ="))));
+        .any(|e| e.starts_with(&format!("os user-map {own_pages:x} 0 0 c70 1 ="))));
     // freeing every object keeps the buffer; the per-object pages go
     os.events.clear();
     for handle in [first, second, own] {
