@@ -437,6 +437,39 @@ pub fn boost_gv100_p0_pcie<R: RegisterIo, D: FnMut(u32)>(
     )
 }
 
+/// Board-aware P0 (re)boost for the runtime clock writers (live sysfs retune, idle
+/// governor, power-cap governor). Selects the PCIE fabric NDIVs + PCIE V/F duty curve
+/// on PCIE boards so a runtime retune never re-applies the SXM2 calibration that
+/// overclocks/undervolts the PCIE bin (PR #689 review). The GPC target may vary (idle
+/// floor, power-cap step, thermal); the fabric stays at the board's stock P0 clocks.
+#[inline(never)]
+pub fn boost_gv100_p0_board<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    pcie: bool,
+    delay_us: D,
+) -> P0BoostStatus {
+    if pcie {
+        boost_gv100_p0_inner(
+            regs,
+            target_gpc_ndiv,
+            [P0_XBAR_NDIV_PCIE, P0_NVD_NDIV_PCIE, P0_SYS_NDIV_PCIE],
+            vid_duty_for_ndiv_pcie(target_gpc_ndiv),
+            true,
+            delay_us,
+        )
+    } else {
+        boost_gv100_p0_inner(
+            regs,
+            target_gpc_ndiv,
+            [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV],
+            vid_duty_for_ndiv(target_gpc_ndiv),
+            false,
+            delay_us,
+        )
+    }
+}
+
 #[inline(never)]
 fn boost_gv100_p0_inner<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
