@@ -1,0 +1,227 @@
+#!/bin/sh
+set -eu
+TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$TASK_ROOT"
+TASK_OUT="$TASK_ROOT/target/xp-recovery"
+mkdir -p "$TASK_OUT"
+RUSTC=${RUSTC:-rustc}
+"$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
+"$RUSTC" --edition=2024 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
+python3 - "$TASK_OUT/fixture.rs" <<'PY'
+from pathlib import Path
+import sys
+source = Path('src/nvidia/kernel/adapter_start.rs').read_text()
+recovery = source[source.index('struct RetainedXpLinks('):source.index('#[inline(never)]\nfn run_first_open_stages(')]
+tables = source[source.index('struct RetainedGddr5xBaseline {'):source.index('enum Gddr5xApplyOutcome {')]
+# Register guard acquisition is kernel-specific; table/replay/apply code stays verbatim.
+a = recovery.index('fn restore_xp_pcie_after_unlock(')
+b = recovery.index('#[cfg(test)]', a)
+recovery = recovery[:a] + recovery[b:]
+stubs = '''#![allow(dead_code)]
+use nv_rs_abi::NvStatus;
+use core::ffi::c_void;
+mod gpu_registry { pub const MAX_GPUS: usize = 32; }
+struct PascalFlushOwnerStore;
+impl PascalFlushOwnerStore { fn lock() -> usize { 0 } fn unlock(_: usize) {} }
+static REQUEST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+fn effective_force_pcie_gen(_: *mut c_void) -> u32 { REQUEST.load(core::sync::atomic::Ordering::Relaxed) }
+unsafe fn nv_rs_pci_upstream_max_gen(_: *mut c_void) -> u32 { 3 }
+static TLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
+unsafe fn nv_rs_pci_upstream_get_target_gen(_: *mut c_void) -> u32 { TLS.load(core::sync::atomic::Ordering::Relaxed) }
+unsafe fn nv_rs_pci_upstream_set_target_gen(_: *mut c_void, value: u32) -> i32 { TLS.store(value, core::sync::atomic::Ordering::Relaxed); 0 }
+unsafe fn nv_rs_bringup_note(_: *mut c_void, _: u32, _: u32) {}
+unsafe fn nv_rs_os_busy_us(_: u32) {}
+fn status_errno(_: NvStatus) -> i32 { -5 }
+const NOTE_LEGACY_PCIE_SWITCH: u32 = 0;
+const NOTE_LEGACY_PCIE_RESTORE: u32 = 1;
+'''
+extra = '''
+#[test]
+fn no_touch_blocks_new_retraining_but_allows_cleanup() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    struct ForbiddenIo;
+    impl nv_rs_core::gpu::registers::RegisterIo for ForbiddenIo {
+        fn read32(&mut self, _: u32) -> Result<u32, NvStatus> { panic!("no-touch read"); }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { panic!("no-touch write"); }
+    }
+    use nv_rs_core::gpu::pcie_bif::{PcieSpeed, XpLinkSwitchOutcome, PCIE_GEN_NO_TOUCH};
+    let slot = xp_link_slot(9010).unwrap();
+    save_xp_link(slot, Some(XpLinkSwitchOutcome { before: PcieSpeed::Gen1,
+        target: PcieSpeed::Gen3, after: PcieSpeed::Gen2, width: 16, before_width: 16, changed: true,
+        saved_upstream_tls: Some(1), saved_registers: Some([0; 3]) }));
+    REQUEST.store(PCIE_GEN_NO_TOUCH, core::sync::atomic::Ordering::Relaxed);
+    let pci = core::ptr::null_mut();
+    assert_eq!(apply_xp_pcie_gen_override(pci, &mut ForbiddenIo, PcieSpeed::Gen3, true, slot), Ok(()));
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    assert_eq!(restore_xp_pcie_link(pci, &mut regs, PcieSpeed::Gen3, slot), Ok(()));
+    assert!(saved_xp_link(slot).is_none());
+    REQUEST.store(0, core::sync::atomic::Ordering::Relaxed);
+    unsafe { nv_rs_retire_link_recovery(9010); }
+}
+'''
+core = Path('src/nvidia/src/gpu/pcie_bif.rs').read_text()
+mock = core[core.index('    struct MockXpRegs {'):core.index('    #[test]\n    fn xp_auto_switches_gp102_gen1_to_gen3_and_restores_controls_and_link')]
+extra += r'''
+#[test]
+fn auto_pending_directive_without_baseline_fails_closed() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    REQUEST.store(0, core::sync::atomic::Ordering::Relaxed);
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    regs.link_cfg0 |= XP_LINK_CONFIG_DIRECTIVE_CHANGE_SPEED;
+    let slot = xp_link_slot(9022).unwrap();
+    assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs, PcieSpeed::Gen3, true, slot), Err(-5));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!(regs.writes, 0);
+    unsafe { nv_rs_retire_link_recovery(9022); }
+}
+
+#[test]
+fn apply_failure_rolls_back_before_auto_continue_or_explicit_error() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    for (request, auto_max, expected) in [(0, true, Ok(())), (3, false, Err(-5))] {
+        REQUEST.store(request, Relaxed);
+        TLS.store(if request == 0 { 3 } else { 1 }, Relaxed);
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        let original = (regs.link_cfg0, regs.xv0, regs.b8c0);
+        regs.train_to = Some(1);
+        let slot = xp_link_slot(9020).unwrap();
+        assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, auto_max, slot), expected);
+        assert_eq!(regs.triggers, 11);
+        assert_eq!((regs.link_cfg0, regs.xv0, regs.b8c0), original);
+        assert_eq!((regs.lcs >> 16) & 0xf, 1);
+        assert!(saved_xp_link(slot).is_none());
+        assert_eq!(TLS.load(Relaxed), if request == 0 { 3 } else { 1 });
+        drop(XpLinkReservation(slot));
+    }
+    REQUEST.store(0, Relaxed);
+}
+
+#[test]
+fn apply_failure_keeps_pending_directive_recovery_and_returns_error() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    REQUEST.store(0, Relaxed);
+    TLS.store(3, Relaxed);
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    regs.stuck_directive = true;
+    let slot = xp_link_slot(9021).unwrap();
+    assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs,
+        PcieSpeed::Gen3, true, slot), Err(-5));
+    assert!(saved_xp_link(slot).is_some());
+    assert_ne!(regs.link_cfg0 & XP_LINK_CONFIG_DIRECTIVE_MASK, 0);
+    unsafe { nv_rs_retire_link_recovery(9021); }
+}
+
+#[test]
+fn narrower_link_retains_recovery_until_original_width_returns() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    for already_at_baseline_speed in [false, true] {
+        REQUEST.store(0, Relaxed);
+        TLS.store(3, Relaxed);
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        regs.train_width = Some(8);
+        let slot = xp_link_slot(9022).unwrap();
+        assert_eq!(apply_xp_pcie_gen_override(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, true, slot), Ok(()));
+        let saved = saved_xp_link(slot).unwrap();
+        assert_eq!(saved.before_width, 16);
+        assert_eq!(saved.width, 8);
+        if already_at_baseline_speed {
+            regs.lcs = (regs.lcs & !(0xf << 16)) | (1 << 16);
+        }
+        assert_eq!(restore_xp_pcie_link(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, slot), Err(-5));
+        drop(XpLinkReservation(slot));
+        assert_eq!(saved_xp_link(slot), Some(saved));
+        regs.lcs = (regs.lcs & !(0x3f << 20)) | (16 << 20);
+        assert_eq!(restore_xp_pcie_link(core::ptr::null_mut(), &mut regs,
+            PcieSpeed::Gen3, slot), Ok(()));
+        assert!(saved_xp_link(slot).is_none());
+        drop(XpLinkReservation(slot));
+    }
+}
+
+#[test]
+fn volta_prepare_restores_pending_baseline_before_stages_even_with_no_touch() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    struct ForbiddenIo;
+    impl RegisterIo for ForbiddenIo {
+        fn read32(&mut self, _: u32) -> Result<u32, NvStatus> { panic!("no-touch read"); }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { panic!("no-touch write"); }
+    }
+    let pci = core::ptr::null_mut();
+    REQUEST.store(PCIE_GEN_NO_TOUCH, Relaxed);
+    TLS.store(3, Relaxed);
+
+    // No pending restore: =0 touches nothing.
+    let clean_slot = xp_link_slot(9030).unwrap();
+    assert_eq!(prepare_volta_xp_link(pci, &mut ForbiddenIo, 9, clean_slot), Ok(()));
+    drop(XpLinkReservation(clean_slot));
+
+    // Pending restore + =0: fails before stages if restore fails; clears and skips new retraining if restore succeeds.
+    let slot = xp_link_slot(9031).unwrap();
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    let saved = XpLinkSwitchOutcome {
+        before: PcieSpeed::Gen1,
+        target: PcieSpeed::Gen3,
+        after: PcieSpeed::Gen3,
+        width: 16,
+        before_width: 16,
+        changed: true,
+        saved_upstream_tls: Some(1),
+        saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+    };
+    save_xp_link(slot, Some(saved));
+    regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
+    regs.stuck_directive = true;
+    assert_eq!(prepare_volta_xp_link(pci, &mut regs, 9, slot), Err(-5));
+    assert_eq!(saved_xp_link(slot), Some(saved));
+
+    regs.stuck_directive = false;
+    regs.link_cfg0 &= !XP_LINK_CONFIG_DIRECTIVE_MASK;
+    assert_eq!(prepare_volta_xp_link(pci, &mut regs, 9, slot), Ok(()));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!((regs.lcs >> 16) & 0xf, 1);
+    assert_eq!(TLS.load(Relaxed), 1);
+    drop(XpLinkReservation(slot));
+    REQUEST.store(0, Relaxed);
+}
+
+#[test]
+fn orderly_unbind_retry_restores_pending_xp_and_bridge_tls() {
+    let _guard = xp_recovery_tests::RECOVERY_TEST_LOCK.lock().unwrap();
+    use core::sync::atomic::Ordering::Relaxed;
+    let pci = core::ptr::null_mut();
+    TLS.store(3, Relaxed);
+    let slot = xp_link_slot(9032).unwrap();
+    let mut regs = MockXpRegs::gp102_gen1_x16();
+    let saved = XpLinkSwitchOutcome {
+        before: PcieSpeed::Gen1,
+        target: PcieSpeed::Gen3,
+        after: PcieSpeed::Gen3,
+        width: 16,
+        before_width: 16,
+        changed: true,
+        saved_upstream_tls: Some(1),
+        saved_registers: Some([regs.link_cfg0, regs.xv0, regs.b8c0]),
+    };
+    save_xp_link(slot, Some(saved));
+    regs.lcs = (regs.lcs & !(0xf << 16)) | (3 << 16);
+    assert_eq!(retry_xp_link_recovery_with_io(9032, pci, &mut regs), Ok(()));
+    assert!(saved_xp_link(slot).is_none());
+    assert_eq!(TLS.load(Relaxed), 1);
+    assert_eq!((regs.lcs >> 16) & 0xf, 1);
+    // Retrying with nothing pending is a no-op.
+    assert_eq!(retry_xp_link_recovery_with_io(9032, pci, &mut regs), Ok(()));
+    unsafe { nv_rs_retire_link_recovery(9032); }
+}
+'''
+imports = 'use nv_rs_core::gpu::{pcie_bif::*, registers::RegisterIo};\n'
+Path(sys.argv[1]).write_text(stubs + imports + recovery + tables + mock + extra)
+PY
+"$RUSTC" --edition=2024 --test "$TASK_OUT/fixture.rs" --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -o "$TASK_OUT/fixture"
+"$TASK_OUT/fixture" --test-threads=32
