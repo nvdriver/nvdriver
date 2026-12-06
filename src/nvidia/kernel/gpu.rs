@@ -1283,14 +1283,20 @@ impl KernelGpu {
                 pending_pcie,
             );
         }
+        let removed = self.lifetime.load(Ordering::Acquire) & REMOVED != 0;
         if self.vpr_recovery.load(Ordering::Acquire) != 0 {
-            self.retry_vpr_recovery()?;
+            if removed {
+                let _ = self.retry_vpr_recovery();
+                self.vpr_recovery.store(0, Ordering::Release);
+            } else {
+                self.retry_vpr_recovery()?;
+            }
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
         }
         self.close_dma()?;
-        if self.vpr_recovery.load(Ordering::Acquire) != 0 {
+        if !removed && self.vpr_recovery.load(Ordering::Acquire) != 0 {
             self.retry_vpr_recovery()?;
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
@@ -1329,7 +1335,7 @@ impl KernelGpu {
             base: raw as u32,
             reset: (raw >> 32) as u32,
         }));
-        let mut io = DirectPciRegIo(self.pci.as_ptr());
+        let mut io = DirectPciRegIo::new(self.pci.as_ptr());
         let result = recovery.recover(&mut io);
         let next = recovery.pending_engine().map_or(0, |engine| {
             u64::from(engine.base) | (u64::from(engine.reset) << 32)
@@ -1337,6 +1343,7 @@ impl KernelGpu {
         self.vpr_recovery.store(next, Ordering::Release);
         result.map_err(|err| match err {
             Error::Timeout => -110,
+            Error::Register(_) if io.last_error == -19 => -19,
             _ => -5,
         })
     }
@@ -1684,21 +1691,34 @@ pub(crate) unsafe fn with_pci_registers<T>(
     pci: *mut c_void,
     op: impl FnOnce(&mut DirectPciRegIo) -> T,
 ) -> T {
-    op(&mut DirectPciRegIo(pci))
+    op(&mut DirectPciRegIo::new(pci))
 }
 
-pub(crate) struct DirectPciRegIo(*mut c_void);
+pub(crate) struct DirectPciRegIo {
+    pci: *mut c_void,
+    last_error: i32,
+}
+
+impl DirectPciRegIo {
+    fn new(pci: *mut c_void) -> Self {
+        Self { pci, last_error: 0 }
+    }
+}
 
 impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         let mut value = 0u32;
-        if unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0 {
+        let rc = unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut value) };
+        if rc != 0 {
+            self.last_error = rc;
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        if unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) } != 0 {
+        let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) };
+        if rc != 0 {
+            self.last_error = rc;
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(())
@@ -2351,7 +2371,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             return -22;
         }
         if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
-            let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+            let mut io = DirectPciRegIo::new((*storage).pci.as_ptr());
             if nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                 &mut io,
                 saved_p0,
@@ -2362,7 +2382,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             }
         }
         if let Some(orig_speed) = (*storage).retained_gv100_idle_pcie_gen.get() {
-            let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+            let mut io = DirectPciRegIo::new((*storage).pci.as_ptr());
             let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
             );
@@ -2417,7 +2437,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         if baseline == 0 {
             return 0;
         }
-        let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+        let mut io = DirectPciRegIo::new((*storage).pci.as_ptr());
         if nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
             &mut io,
             &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
