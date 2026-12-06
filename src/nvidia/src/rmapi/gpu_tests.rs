@@ -1851,6 +1851,18 @@ fn ecc_status_not_supported_when_vbios_ecc_gate_is_clear() {
 /// Where the gate is unset (`None`, e.g. GV100, which does not read it here), set with bit 0
 /// (`Some(true)`), or the GPU is virtual, the prior reply is kept.
 #[test]
+fn ecc_status_not_supported_when_ecc_is_disabled() {
+    // GA102 consumer board: ECC not enabled and the VBIOS gate is not a
+    // positive capability. Stock answers 0x56, not an all-zero OK.
+    let (st, reply) = ecc_status_reply(0x1720_00a1, 0x2204, |f| {
+        f.ecc_enabled = false;
+        f.vbios_ecc_capable = None;
+    });
+    assert_eq!(st, 0x56);
+    assert!(reply.iter().all(|&b| b == 0));
+}
+
+#[test]
 fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     let units = [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
     // GV100 with ECC on: six unit records `0x00010101`.
