@@ -1819,7 +1819,7 @@ pub const fn disp_is_caps_class(rm_class: u32) -> bool {
 /// values or every capability reads as zero. In particular
 /// `NVC373_SOR_CLK_CAP_TMDS_MAX` (bits 23:16) drives
 /// `nvDpyProbeMaxPixelClock()`: a zero answer caps validation at 0 MHz.
-pub fn init_display_caps_page(rm_class: u32, page: &mut [u8]) -> bool {
+pub fn init_display_caps_page(rm_class: u32, window_mask: u32, page: &mut [u8]) -> bool {
     if !disp_is_caps_class(rm_class) || page.len() < DISP_CAPS_PAGE_SIZE as usize {
         return false;
     }
@@ -1838,8 +1838,14 @@ pub fn init_display_caps_page(rm_class: u32, page: &mut [u8]) -> bool {
     // more makes NVKMS walk per-head channel slots that were never allocated
     // (`_nv003215kms` power-down path) and dereference NULL.
     wr(page, 0x000, 0x0000_0101); // head 0 + SOR 0
-                                  // SYS_CAPB: windows 0..7 exist.
-    wr(page, 0x004, 0x0000_00ff);
+                                  // SYS_CAPB: the same windows the allocator
+                                  // accepts and the NV0073 assignment reply
+                                  // exposes; zero means the default 0xff.
+    wr(
+        page,
+        0x004,
+        if window_mask != 0 { window_mask } else { 0xff },
+    );
 
     // Ampere and newer expose HDMI FRL through SOR_CAP bit 28.
     let hdmi_frl = matches!(rm_class, 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73);
@@ -1988,8 +1994,13 @@ pub const fn disp_notify_slot_offset(slot: u32) -> u32 {
 /// consumed (bit per slot); every other slot is left untouched.
 pub fn disp_notify_publish(surface: &mut [u32], family: ArchFamily, completed_slots: u32) {
     if disp_notify_complete_value(family) == DISP_NOTIFY_EVO_DONE {
-        if completed_slots & 1 != 0 && surface.len() > 4 {
+        // The two EVO waiters poll independent words: `_nv000393kms` waits on
+        // word 0 (slot bit 0) and `_nv000197kms` on word 4 (slot bit 1).
+        // Completing both from bit 0 would wake the word-4 waiter early.
+        if completed_slots & 1 != 0 && !surface.is_empty() {
             surface[0] = DISP_NOTIFY_EVO_DONE;
+        }
+        if completed_slots & 2 != 0 && surface.len() > 4 {
             surface[4] = DISP_NOTIFY_EVO_DONE;
         }
         return;
@@ -2017,6 +2028,10 @@ pub struct DispChannelSlot {
     /// RM client that owns this handle. RM handles are per-client, so the same
     /// numeric handle in two clients names two different objects.
     pub client: u32,
+    /// True when the slot was allocated through the handle-only API without an
+    /// RM client (tests/internal). Scoped `_for` lookups never match it: the
+    /// wildcard sentinel is an owner identity here, not a lookup wildcard.
+    pub internal: bool,
     pub h_object: u32,
     pub rm_class: u32,
     pub channel_num: u32,
@@ -2024,6 +2039,11 @@ pub struct DispChannelSlot {
     pub user_area_size: u32,
     pub put_offset: u32,
     pub get_offset: u32,
+    /// Monotonic count of PUTs recorded by CPU kicks (`channel_put*`).
+    pub kick_seq: u64,
+    /// `kick_seq` value of the last completion observed while the engine was
+    /// idle. A late sample after that point is stale, not a new kick.
+    pub completed_seq: u64,
     pub active_surface_handle: u32,
     pub commit_count: u32,
     pub page_flip_count: u32,
@@ -2045,8 +2065,9 @@ pub struct DisplayEngineState {
     pub family: ArchFamily,
     pub num_heads: u32,
     pub active_head_mask: u32,
-    /// Displays driven by a completed modeset (bit per display index). Head N
-    /// drives display N on this profile; zero until the first modeset.
+    /// Displays driven by a completed modeset (bit per display index), taken
+    /// from the routing map (every connected display routes to head 0 on the
+    /// emulated one-head SKU); zero until the first modeset.
     pub active_display_mask: u32,
     /// True once this model has applied a modeset (`modeset_head`). Until then
     /// SYSTEM_GET_ACTIVE has no basis to answer authoritatively and reports
@@ -2088,6 +2109,7 @@ impl DisplayEngineState {
             channels: [DispChannelSlot {
                 active: false,
                 client: 0,
+                internal: false,
                 h_object: 0,
                 rm_class: 0,
                 channel_num: 0,
@@ -2095,6 +2117,8 @@ impl DisplayEngineState {
                 user_area_size: 0,
                 put_offset: 0,
                 get_offset: 0,
+                kick_seq: 0,
+                completed_seq: 0,
                 active_surface_handle: 0,
                 commit_count: 0,
                 page_flip_count: 0,
@@ -2277,10 +2301,11 @@ impl DisplayEngineState {
         instance: u32,
         initial_put: u32,
     ) -> Result<DispChannelSlot, u32> {
-        self.alloc_object_for(Self::ANY_CLIENT, h_object, rm_class, instance, initial_put)
+        self.alloc_object_owned(None, h_object, rm_class, instance, initial_put)
     }
 
-    /// Handle space wildcard for callers that do not know the RM client (tests).
+    /// Internal owner identity for handle-only allocations. This is never a
+    /// lookup wildcard: exact `_for` lookups compare real client IDs only.
     pub const ANY_CLIENT: u32 = u32::MAX;
 
     /// [`Self::alloc_object`] scoped to one RM client: RM handles are per-client,
@@ -2293,15 +2318,29 @@ impl DisplayEngineState {
         instance: u32,
         initial_put: u32,
     ) -> Result<DispChannelSlot, u32> {
+        self.alloc_object_owned(Some(client), h_object, rm_class, instance, initial_put)
+    }
+
+    fn alloc_object_owned(
+        &mut self,
+        owner: Option<u32>,
+        h_object: u32,
+        rm_class: u32,
+        instance: u32,
+        initial_put: u32,
+    ) -> Result<DispChannelSlot, u32> {
         if h_object == 0 {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
+        let internal = owner.is_none();
+        let client = owner.unwrap_or(Self::ANY_CLIENT);
         let mut free_idx = MAX_DISP_CHANNEL_SLOTS;
         let mut i = 0;
         while i < MAX_DISP_CHANNEL_SLOTS {
             if self.channels[i].active
                 && self.channels[i].h_object == h_object
-                && Self::client_matches(self.channels[i].client, client)
+                && self.channels[i].internal == internal
+                && self.channels[i].client == client
             {
                 return Err(NV_ERR_INVALID_STATE);
             }
@@ -2356,6 +2395,7 @@ impl DisplayEngineState {
         let slot = DispChannelSlot {
             active: true,
             client,
+            internal,
             h_object,
             rm_class,
             channel_num: ch_num,
@@ -2363,6 +2403,8 @@ impl DisplayEngineState {
             user_area_size: area.size,
             put_offset: initial_put,
             get_offset: initial_put,
+            kick_seq: 0,
+            completed_seq: 0,
             active_surface_handle: 0,
             commit_count: 0,
             page_flip_count: 0,
@@ -2383,22 +2425,22 @@ impl DisplayEngineState {
         new_put_offset: u32,
         surface_handle: u32,
     ) -> Result<DispChannelSlot, u32> {
-        let mut i = 0;
-        while i < MAX_DISP_CHANNEL_SLOTS {
-            if self.channels[i].active && self.channels[i].h_object == h_object {
-                self.channels[i].put_offset = new_put_offset;
-                self.channels[i].get_offset = new_put_offset;
-                self.channels[i].commit_count = self.channels[i].commit_count.wrapping_add(1);
-                if surface_handle != 0 {
-                    self.channels[i].active_surface_handle = surface_handle;
-                    self.channels[i].page_flip_count =
-                        self.channels[i].page_flip_count.wrapping_add(1);
-                }
-                return Ok(self.channels[i]);
-            }
-            i += 1;
+        let Some(index) = self.unique_channel_index(h_object) else {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        };
+        let slot = &mut self.channels[index];
+        slot.put_offset = new_put_offset;
+        slot.get_offset = new_put_offset;
+        // A commit is a kick the engine has already executed: mark it
+        // completed so a later late sample cannot be mistaken for new work.
+        slot.kick_seq = slot.kick_seq.wrapping_add(1);
+        slot.completed_seq = slot.kick_seq;
+        slot.commit_count = slot.commit_count.wrapping_add(1);
+        if surface_handle != 0 {
+            slot.active_surface_handle = surface_handle;
+            slot.page_flip_count = slot.page_flip_count.wrapping_add(1);
         }
-        Err(NV_ERR_INVALID_ARGUMENT)
+        Ok(*slot)
     }
 
     /// Publishes the display engine's completion progress for `h_object`.
@@ -2420,27 +2462,47 @@ impl DisplayEngineState {
     /// it first (the display tick does): while a push is outstanding, a
     /// completion only advances GET and leaves the pending PUT untouched.
     pub fn engine_progress(&mut self, h_object: u32, put: u32) -> Option<u32> {
-        self.engine_progress_for(Self::ANY_CLIENT, h_object, put)
+        let index = self.unique_channel_index(h_object)?;
+        self.engine_progress_at(index, put)
     }
 
     /// [`Self::engine_progress`] scoped to one RM client.
     pub fn engine_progress_for(&mut self, client: u32, h_object: u32, put: u32) -> Option<u32> {
         let index = self.channel_index_from(client, h_object)?;
+        self.engine_progress_at(index, put)
+    }
+
+    fn engine_progress_at(&mut self, index: usize, put: u32) -> Option<u32> {
         let slot = &mut self.channels[index];
         if slot.mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
-        // Pending PUT and completion samples are tracked separately. While a
-        // push is outstanding (GET != PUT), a completion based on an older
-        // sample only advances GET: it can neither replace the newer pending
-        // PUT nor make the channel look idle. When the engine is idle there is
-        // no outstanding push to protect, so the sample is itself the new kick
-        // (covers a fresh channel and a real wraparound, 0xfc8 -> 0).
         if slot.get_offset == slot.put_offset {
-            slot.put_offset = put;
+            // Idle: a completion only represents new work when a CPU kick was
+            // recorded since the last idle completion. This is what separates a
+            // late sample (0x100 completed, then a stale 0x080 arrives) from a
+            // genuine new kick after idle, including a wraparound
+            // (0xfc8 -> 0); offset comparison alone cannot tell them apart.
+            if slot.kick_seq != slot.completed_seq {
+                slot.put_offset = put;
+                slot.get_offset = put;
+                slot.completed_seq = slot.kick_seq;
+            }
+            return Some(slot.get_offset);
         }
-        slot.get_offset = put;
-        Some(put)
+        // A push is outstanding: a completion may only advance GET within the
+        // pending [GET, PUT] span. A sample outside that span is stale and must
+        // not move GET (or the pending PUT) backward.
+        let ring = DISP_CHANNEL_PB_SIZE;
+        let to_sample = put.wrapping_sub(slot.get_offset) % ring;
+        let to_put = slot.put_offset.wrapping_sub(slot.get_offset) % ring;
+        if to_sample <= to_put {
+            slot.get_offset = put;
+            if slot.get_offset == slot.put_offset {
+                slot.completed_seq = slot.kick_seq;
+            }
+        }
+        Some(slot.get_offset)
     }
 
     /// Records the PUT word the CPU wrote into `page+0x00` without running the
@@ -2452,8 +2514,19 @@ impl DisplayEngineState {
         if self.channels[index].mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
-        self.channels[index].put_offset = put;
+        self.record_kick(index, put);
         Some(put)
+    }
+
+    /// Records a PUT and bumps the kick generation only when the offset
+    /// actually advances (a repeated tick with the same page value is not new
+    /// work).
+    fn record_kick(&mut self, index: usize, put: u32) {
+        let slot = &mut self.channels[index];
+        if slot.put_offset != put {
+            slot.put_offset = put;
+            slot.kick_seq = slot.kick_seq.wrapping_add(1);
+        }
     }
 
     /// [`Self::channel_put`] scoped to one RM client, so a handle allocated by
@@ -2463,7 +2536,7 @@ impl DisplayEngineState {
         if self.channels[index].mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
-        self.channels[index].put_offset = put;
+        self.record_kick(index, put);
         Some(put)
     }
 
@@ -2607,41 +2680,30 @@ impl DisplayEngineState {
     /// token back so the caller can release it. Discarding it here would leak
     /// the allocation on every teardown path that forgot to detach.
     pub fn free_object(&mut self, h_object: u32) -> bool {
-        let mut i = 0;
-        while i < MAX_DISP_CHANNEL_SLOTS {
-            let slot = &self.channels[i];
-            if slot.active && slot.h_object == h_object {
-                if slot.mem_alloc != 0 {
-                    return false;
-                }
-                self.channels[i] = DispChannelSlot::default();
-                return true;
-            }
-            i += 1;
+        let Some(index) = self.unique_channel_index(h_object) else {
+            return false;
+        };
+        if self.channels[index].mem_alloc != 0 {
+            return false;
         }
-        false
+        self.channels[index] = DispChannelSlot::default();
+        true
     }
     /// Removes the slot for `h_object` and returns it, so the caller can release
     /// the backing named by [`DispChannelSlot::mem_alloc`].
     pub fn detach_object(&mut self, h_object: u32) -> Option<DispChannelSlot> {
-        self.detach_object_for(Self::ANY_CLIENT, h_object)
+        let index = self.unique_channel_index(h_object)?;
+        let slot = self.channels[index];
+        self.channels[index] = DispChannelSlot::default();
+        Some(slot)
     }
 
     /// [`Self::detach_object`] scoped to one RM client.
     pub fn detach_object_for(&mut self, client: u32, h_object: u32) -> Option<DispChannelSlot> {
-        let mut i = 0;
-        while i < MAX_DISP_CHANNEL_SLOTS {
-            if self.channels[i].active
-                && self.channels[i].h_object == h_object
-                && Self::client_matches(self.channels[i].client, client)
-            {
-                let slot = self.channels[i];
-                self.channels[i] = DispChannelSlot::default();
-                return Some(slot);
-            }
-            i += 1;
-        }
-        None
+        let index = self.channel_index_from(client, h_object)?;
+        let slot = self.channels[index];
+        self.channels[index] = DispChannelSlot::default();
+        Some(slot)
     }
 
     /// Removes every channel object and writes the allocation owner of each one
@@ -2683,7 +2745,7 @@ impl DisplayEngineState {
     /// an `NV_ESC_RM_MAP_MEMORY`/`FREE` belongs to the display engine (the object is
     /// in `channels`, not in the RM's object table) or to the RM.
     pub fn owns_channel_object(&self, h_object: u32) -> bool {
-        self.owns_channel_object_for(Self::ANY_CLIENT, h_object)
+        self.unique_channel_index(h_object).is_some()
     }
 
     /// [`Self::owns_channel_object`] scoped to one RM client.
@@ -2691,17 +2753,14 @@ impl DisplayEngineState {
         self.channel_index_from(client, h_object).is_some()
     }
 
-    fn client_matches(slot_client: u32, client: u32) -> bool {
-        client == Self::ANY_CLIENT || slot_client == Self::ANY_CLIENT || slot_client == client
-    }
-
+    /// Exact client lookup. Handles are per-client: a scoped request never
+    /// matches another client's slot, and `ANY_CLIENT` is only the internal
+    /// owner identity, never a wildcard.
     fn channel_index_from(&self, client: u32, h_object: u32) -> Option<usize> {
         let mut i = 0;
         while i < MAX_DISP_CHANNEL_SLOTS {
-            if self.channels[i].active
-                && self.channels[i].h_object == h_object
-                && Self::client_matches(self.channels[i].client, client)
-            {
+            let slot = &self.channels[i];
+            if slot.active && !slot.internal && slot.client == client && slot.h_object == h_object {
                 return Some(i);
             }
             i += 1;
@@ -2742,7 +2801,10 @@ impl DisplayEngineState {
         size: u32,
         alloc_owner: u64,
     ) -> Result<(), u32> {
-        self.attach_channel_memory_for(Self::ANY_CLIENT, h_object, kva, bus, size, alloc_owner)
+        let Some(i) = self.unique_channel_index(h_object) else {
+            return Err(NV_ERR_OBJECT_NOT_FOUND);
+        };
+        self.attach_channel_memory_at(i, kva, bus, size, alloc_owner)
     }
 
     /// [`Self::attach_channel_memory`] scoped to one RM client.
@@ -2758,6 +2820,17 @@ impl DisplayEngineState {
         let Some(i) = self.channel_index_from(client, h_object) else {
             return Err(NV_ERR_OBJECT_NOT_FOUND);
         };
+        self.attach_channel_memory_at(i, kva, bus, size, alloc_owner)
+    }
+
+    fn attach_channel_memory_at(
+        &mut self,
+        i: usize,
+        kva: u64,
+        bus: u64,
+        size: u32,
+        alloc_owner: u64,
+    ) -> Result<(), u32> {
         if disp_channel_mem_size(self.channels[i].rm_class) == 0 {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
@@ -2776,7 +2849,8 @@ impl DisplayEngineState {
 
     /// The channel slot for `h_object`, if it is live (backing included).
     pub fn channel_object(&self, h_object: u32) -> Option<DispChannelSlot> {
-        self.channel_object_for(Self::ANY_CLIENT, h_object)
+        self.unique_channel_index(h_object)
+            .map(|i| self.channels[i])
     }
 
     /// [`Self::channel_object`] scoped to one RM client.
@@ -2795,7 +2869,10 @@ impl DisplayEngineState {
     /// stock `NV_ESC_RM_MAP_MEMORY` ones (`INVALID_BASE` for an offset at or past
     /// the end, `INVALID_LIMIT` for an empty or overrunning length).
     pub fn map_channel_memory(&self, h_object: u32, offset: u64, length: u64) -> Result<u64, u32> {
-        self.map_channel_memory_for(Self::ANY_CLIENT, h_object, offset, length)
+        let Some(index) = self.unique_channel_index(h_object) else {
+            return Err(NV_ERR_OBJECT_NOT_FOUND);
+        };
+        self.map_channel_memory_at(index, offset, length)
     }
 
     /// [`Self::map_channel_memory`] scoped to one RM client.
@@ -2806,9 +2883,14 @@ impl DisplayEngineState {
         offset: u64,
         length: u64,
     ) -> Result<u64, u32> {
-        let Some(slot) = self.channel_object_for(client, h_object) else {
+        let Some(index) = self.channel_index_from(client, h_object) else {
             return Err(NV_ERR_OBJECT_NOT_FOUND);
         };
+        self.map_channel_memory_at(index, offset, length)
+    }
+
+    fn map_channel_memory_at(&self, index: usize, offset: u64, length: u64) -> Result<u64, u32> {
+        let slot = &self.channels[index];
         if slot.mem_size == 0 {
             // A display object with no CPU-mappable region (e.g. DispCommon).
             return Err(NV_ERR_INVALID_STATE);
@@ -2842,9 +2924,13 @@ impl DisplayEngineState {
         let (_, next_hc) = head_ctrl_rmw(self.head_ctrl[h], 0);
         self.head_ctrl[h] = next_hc;
         self.active_head_mask |= 1u32 << head;
-        // One SOR per display and head N drives display N; record the driven
-        // display so SYSTEM_GET_ACTIVE answers with activity, not connectivity.
-        self.active_display_mask |= 1u32 << head;
+        // Record the display IDs the routing map sends to this head, not the
+        // head index. The emulated one-head SKU routes every connected display
+        // to head 0 (SYSTEM_GET_HEAD_ROUTING_MAP replies all zeros), so a
+        // profile exposing display 2 must report display 2 from GET_ACTIVE.
+        if head == 0 {
+            self.active_display_mask |= self.connected_display_mask & 0xff;
+        }
         self.modeset_seen = true;
         if head >= self.num_heads {
             self.num_heads = head + 1;
@@ -2963,13 +3049,14 @@ impl DisplayEngineState {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 // No production caller applies modesets to this model in the
-                // reviewed tree, so before the first recorded modeset the
-                // authoritative answer is "not supported" (the generic RM path
-                // can answer), not an invented "no displays". Once a modeset
-                // has been recorded, report it (never the connected mask: a
-                // connected display can be inactive).
+                // reviewed tree, so before the first recorded modeset there is
+                // no authoritative local answer. Return `None` so the caller
+                // falls through to the generic RM path (base behavior) instead
+                // of an invented "no displays"; once a modeset has been
+                // recorded, report it (never the connected mask: a connected
+                // display can be inactive).
                 if !self.modeset_seen {
-                    return Some(NV_ERR_NOT_SUPPORTED);
+                    return None;
                 }
                 wr_u32(params, 0x0c, self.active_display_mask);
                 Some(NV_OK)
@@ -2981,6 +3068,11 @@ impl DisplayEngineState {
                 if params.len() < 20 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
+                // The reply owns both words it reports: clear every display bit
+                // the routing map cannot represent instead of echoing the
+                // request. Every represented display routes to head 0.
+                let requested = rd_u32(params, 4);
+                wr_u32(params, 4, requested & self.connected_display_mask);
                 wr_u32(params, 0x10, 0);
                 Some(NV_OK)
             }
@@ -3037,7 +3129,9 @@ impl DisplayEngineState {
                 // struct NV0073_CTRL_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT_PARAMS:
                 // u32 subDeviceInstance; u8 windowHeadMask[32] (36 bytes).
                 const WINDOW_ASSIGN_PARAMS_SIZE: usize = 36;
-                const WINDOWS_PER_DISP: usize = 8;
+                // The reply carries 32 head masks (four-byte subdevice word +
+                // 32 bytes); window_mask is a full 32-bit allocator mask.
+                const WINDOWS_PER_DISP: usize = 32;
                 if params.len() < WINDOW_ASSIGN_PARAMS_SIZE {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
@@ -3118,6 +3212,13 @@ impl DisplayEngineState {
                 }
                 let sub_device = rd_u32(params, 0);
                 let display_id = rd_u32(params, 4);
+                // The OR control names the output resource for the requested
+                // display; a display without a connector in this profile has no
+                // SOR to report (display_id is the single-bit display mask the
+                // DFP/connector probes already use).
+                if display_id == 0 || (self.connected_display_mask & display_id) == 0 {
+                    return Some(NV_ERR_NOT_SUPPORTED);
+                }
                 // The caller zeroes all 56 bytes; reproduce that so no stale
                 // stack data crosses back. black_box keeps LLVM from turning
                 // the loop into a memset call (banned in the kernel module).
@@ -4026,6 +4127,18 @@ mod tests {
             ),
             Some(NV_ERR_INVALID_ARGUMENT)
         );
+        // Display bit 1 has no connector in the 0x05 profile: report no OR
+        // instead of a default SOR/TMDS resource.
+        let mut s = [0u8; 56];
+        s[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO,
+                &mut s,
+                &mut irqs,
+            ),
+            Some(NV_ERR_NOT_SUPPORTED)
+        );
 
         // DFP_GET_INFO (0x731140): HDMI capable, single TMDS link.
         let mut f = [0xa5u8; 16];
@@ -4682,6 +4795,7 @@ mod tests {
         // NVKMS wrote 0x400 bytes of methods and kicked; the engine executes
         // them and publishes GET = PUT, which is exactly what `_nv002887kms`
         // reads from page+4.
+        assert_eq!(disp.channel_put(0x2001, 0x400), Some(0x400));
         assert_eq!(disp.engine_progress(0x2001, 0x400), Some(0x400));
         assert_eq!(disp.channel_object(0x2001).unwrap().get_offset, 0x400);
         assert_eq!(disp.channel_object(0x2001).unwrap().put_offset, 0x400);
@@ -4697,10 +4811,12 @@ mod tests {
         let mut disp = turing_core_channel();
         let full = DISP_CHANNEL_PB_SIZE - 8;
         assert_eq!(full, 4040);
+        assert_eq!(disp.channel_put(0x2001, full), Some(full));
         assert_eq!(disp.engine_progress(0x2001, full), Some(full));
         assert_eq!(disp.engine_idle(0x2001), Some(true));
         // After the wrap NVKMS kicks with PUT = 0; the engine follows it back
         // down (GET is a byte offset in the same buffer, not a monotonic count).
+        assert_eq!(disp.channel_put(0x2001, 0), Some(0));
         assert_eq!(disp.engine_progress(0x2001, 0), Some(0));
         assert_eq!(disp.channel_object(0x2001).unwrap().get_offset, 0);
         assert_eq!(disp.channel_object(0x2001).unwrap().put_offset, 0);
@@ -4824,33 +4940,109 @@ mod tests {
         assert_eq!(surface[4] & 0xc000_0000, 0x8000_0000);
 
         let mut evo = [0u32; 8];
+        // Word 0 completes only for slot 0; word 4 is a separate waiter.
         disp_notify_publish(&mut evo, ArchFamily::Maxwell2, 1);
         assert_eq!(evo[0], DISP_NOTIFY_EVO_DONE);
-        assert_eq!(evo[4], DISP_NOTIFY_EVO_DONE);
+        assert_eq!(evo[4], 0);
         assert_eq!(evo[1], 0);
+        let mut evo = [0u32; 8];
+        // Slot 1 completes word 4 only.
+        disp_notify_publish(&mut evo, ArchFamily::Maxwell2, 2);
+        assert_eq!(evo[0], 0);
+        assert_eq!(evo[4], DISP_NOTIFY_EVO_DONE);
+        let mut evo = [0u32; 8];
+        disp_notify_publish(&mut evo, ArchFamily::Maxwell2, 3);
+        assert_eq!(evo[0], DISP_NOTIFY_EVO_DONE);
+        assert_eq!(evo[4], DISP_NOTIFY_EVO_DONE);
+        let mut evo = [0u32; 8];
+        disp_notify_publish(&mut evo, ArchFamily::Maxwell2, 0);
+        assert_eq!(evo, [0u32; 8]);
+    }
+
+    #[test]
+    fn late_completion_after_idle_keeps_get_monotonic() {
+        let mut disp = turing_core_channel();
+        assert_eq!(disp.channel_put(0x2001, 0x80), Some(0x80));
+        assert_eq!(disp.channel_put(0x2001, 0x100), Some(0x100));
+        // The newer push completes and the channel goes idle.
+        assert_eq!(disp.engine_progress(0x2001, 0x100), Some(0x100));
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
+        // A retained older sample must not be mistaken for a new kick.
+        assert_eq!(disp.engine_progress(0x2001, 0x80), Some(0x100));
+        let slot = disp.channel_object(0x2001).unwrap();
+        assert_eq!((slot.put_offset, slot.get_offset), (0x100, 0x100));
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
+        // A genuine kick that wraps still completes.
+        assert_eq!(disp.channel_put(0x2001, 0), Some(0));
+        assert_eq!(disp.engine_progress(0x2001, 0), Some(0));
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn ambiguous_handle_operations_reject_rather_than_guess() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        for client in [1u32, 2] {
+            disp.alloc_object_for(client, 0x2001, 0xc67d, 0, 0).unwrap();
+            disp.attach_channel_memory_for(
+                client,
+                0x2001,
+                0xffff_8880_0000_1000,
+                0x1_2345_6000,
+                DISP_CHANNEL_MEM_SIZE,
+                9,
+            )
+            .unwrap();
+        }
+        // Handle-only operations cannot pick a client and must not move the
+        // first slot they find.
+        assert_eq!(disp.engine_progress(0x2001, 0x80), None);
+        assert!(disp.channel_object(0x2001).is_none());
+        assert!(disp.detach_object(0x2001).is_none());
+        assert!(!disp.free_object(0x2001));
+        assert!(!disp.owns_channel_object(0x2001));
+        assert_eq!(
+            disp.map_channel_memory(0x2001, 0, 4),
+            Err(NV_ERR_OBJECT_NOT_FOUND)
+        );
+        assert_eq!(disp.engine_idle_for(1, 0x2001), Some(true));
+        assert_eq!(disp.engine_idle_for(2, 0x2001), Some(true));
     }
     #[test]
     fn display_caps_page_initializes_sor_and_head_limits() {
         let mut page = [0u8; super::DISP_CAPS_PAGE_SIZE as usize];
-        assert!(super::init_display_caps_page(0xc673, &mut page));
+        assert!(super::init_display_caps_page(0xc673, 0xff, &mut page));
         let rd = |o: usize| u32::from_le_bytes([page[o], page[o + 1], page[o + 2], page[o + 3]]);
         assert_eq!(rd(0x000) & 0x0f, 0x01); // head 0
         assert_eq!(rd(0x000) & 0xf00, 0x100); // SOR 0
         assert_eq!(rd(0x004) & 0xff, 0xff); // windows 0..7
+                                            // The capability page advertises exactly the allocator mask.
+        let mut narrow = [0u8; super::DISP_CAPS_PAGE_SIZE as usize];
+        assert!(super::init_display_caps_page(0xc673, 0x01, &mut narrow));
+        assert_eq!(
+            u32::from_le_bytes([narrow[4], narrow[5], narrow[6], narrow[7]]),
+            0x01
+        );
+        let mut fallback = [0u8; super::DISP_CAPS_PAGE_SIZE as usize];
+        assert!(super::init_display_caps_page(0xc673, 0, &mut fallback));
+        assert_eq!(
+            u32::from_le_bytes([fallback[4], fallback[5], fallback[6], fallback[7]]),
+            0xff
+        );
         assert_eq!(rd(0x5e8), 0x85); // head pclk max 1.33 GHz
         assert_eq!(rd(0x144) & (1 << 8), 1 << 8); // single-link TMDS
         assert_eq!(rd(0x144) & (1 << 28), 1 << 28); // HDMI FRL on Ampere
         assert_eq!((rd(0x608) >> 16) & 0xff, 0x3c); // 600 MHz TMDS
         assert_eq!(rd(0x608) & 0xff, 0x36); // 540 MHz DP
         let mut turing = [0u8; super::DISP_CAPS_PAGE_SIZE as usize];
-        assert!(super::init_display_caps_page(0xc573, &mut turing));
+        assert!(super::init_display_caps_page(0xc573, 0xff, &mut turing));
         assert_eq!(
             u32::from_le_bytes([turing[0x144], turing[0x145], turing[0x146], turing[0x147]])
                 & (1 << 28),
             0
         );
         let mut channel = [0u8; super::DISP_CAPS_PAGE_SIZE as usize];
-        assert!(!super::init_display_caps_page(0xc67d, &mut channel));
+        assert!(!super::init_display_caps_page(0xc67d, 0xff, &mut channel));
     }
 
     #[test]
@@ -5033,7 +5225,7 @@ mod tests {
                 &mut params,
                 &mut irqs,
             ),
-            Some(NV_ERR_NOT_SUPPORTED)
+            None
         );
         disp.modeset_head(0, 0, 5, 3840, 2160).unwrap();
         assert_eq!(
@@ -5045,6 +5237,17 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(u32::from_le_bytes(params[12..16].try_into().unwrap()), 1);
+        // A profile that exposes display 2 routes it to head 0; GET_ACTIVE
+        // must report display 2, not head 0's bit.
+        let mut routed = DisplayEngineState::new_headless();
+        routed.configure_display(ArchFamily::Turing, 1, 0xff, 0x04, &[]);
+        routed.modeset_head(0, 0, 5, 1920, 1080).unwrap();
+        let mut p = [0u8; 16];
+        assert_eq!(
+            routed.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE, &mut p, &mut irqs,),
+            Some(NV_OK)
+        );
+        assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0x04);
     }
 
     #[test]
@@ -5059,6 +5262,26 @@ mod tests {
             ),
             Some(NV_ERR_NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn head_routing_reply_clears_what_it_cannot_route() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 1, 0xff, 0x0f, &[]);
+        let mut params = [0u8; 20];
+        params[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP,
+                &mut params,
+                &mut DispIrqRegistry::new(),
+            ),
+            Some(NV_OK)
+        );
+        // Display 4 cannot be routed by this profile; it must not survive in
+        // displayMask. Display 0 stays routed to head 0.
+        assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 0x01);
+        assert_eq!(u32::from_le_bytes(params[16..20].try_into().unwrap()), 0);
     }
 
     #[test]
@@ -5083,6 +5306,32 @@ mod tests {
                 params[4 + win],
                 1,
                 "window {win} not assigned under 0xff fallback"
+            );
+            win += 1;
+        }
+    }
+
+    #[test]
+    fn window_assignment_covers_the_full_allocator_mask() {
+        // Ampere allocates window 8 when window_mask = 0x100; the reply must
+        // expose it or NVKMS sees an accepted window with no head assignment.
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Ampere, 1, 0x100, 0x01, &[]);
+        let mut params = [0u8; 36];
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_VALID_HEAD_WINDOW_ASSIGNMENT,
+                &mut params,
+                &mut DispIrqRegistry::new(),
+            ),
+            Some(NV_OK)
+        );
+        let mut win = 0;
+        while win < 32 {
+            assert_eq!(
+                params[4 + win],
+                if win == 8 { 1 } else { 0 },
+                "window {win} assignment"
             );
             win += 1;
         }

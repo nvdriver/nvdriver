@@ -688,6 +688,19 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         if !DisplayProfile::is_display_rm_class(h_class) {
             return None;
         }
+        // RM handles are per-client across the whole object namespace. The
+        // local display allocator only knows display slots, so reject a
+        // display ALLOC whose handle the same client already owns in the
+        // generic RM table; otherwise the client would hold two objects under
+        // one handle and a later FREE would retire only the display one.
+        // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
+        let duplicate = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
+        };
+        if duplicate {
+            return Some(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0);
+        }
         let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
         let instance = if alloc_parms.is_null() {
             0
@@ -869,11 +882,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     let nvos00 = (ops_cmd as *mut u8).add(8);
                     let h_client = *(nvos00 as *const u32);
                     let h_object_old = *(nvos00.add(0x08) as *const u32);
-                    // Scope the free to the requesting client: a handle owned
-                    // by another client must take the RM path, not be refused
-                    // here. `ANY_CLIENT` (0xffffffff) remains the explicit
-                    // kernel-internal wildcard.
-                    // free_object_for retires memoryless slots. A backed slot
+                    // Scope the free to the requesting client exactly: a
+                    // handle owned by another client must take the RM path,
+                    // not be refused here, and the internal handle-only owner
+                    // sentinel never matches a real client. free_object_for
+                    // retires memoryless slots. A backed slot
                     // is refused: this head has no token-release path, and
                     // detaching it would discard the only record of its
                     // backing. Leave it in place for the owner (RM memory
