@@ -1013,6 +1013,50 @@ impl LiveEngine {
         Some((pde3, pde0))
     }
 
+    #[inline(never)]
+    fn uvm_clear_ptes(&mut self, pde3: u64, pde0: u64, va_base: u64, pages: u64, maxwell: bool) {
+        if pages == 0 {
+            return;
+        }
+        let mut cleared = 0u64;
+        while cleared < pages {
+            let va = va_base + cleared * 0x1000;
+            if maxwell {
+                if let Ok(walk) = mmu_v1::walk_va(va, 16) {
+                    let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                    let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                        | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                    let dec = mmu_v1::decode_pde_multi(raw_pde);
+                    if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0
+                    {
+                        self.pramin_write64(
+                            dec.addr_small + u64::from(walk.small_pte_index) * 8,
+                            0,
+                        );
+                    }
+                }
+                cleared += 1;
+            } else {
+                let slot = (va >> 21) & 0xff;
+                let pte_start = (va >> 12) & 0x1ff;
+                let chunk = (512 - pte_start).min(pages - cleared);
+                let pde0_entry_addr = pde0 + slot * 16 + 8;
+                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
+                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
+                if (existing & 0x3) == 2 {
+                    let pte4k = (existing >> 8) << 12;
+                    for i in 0..chunk {
+                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
+                    }
+                }
+                cleared += chunk;
+            }
+        }
+        // Publish the cleared entries before retrying the failed invalidate.
+        self.flush_bus();
+        let _ = self.flush_tlb(pde3);
+    }
+
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
     #[inline(never)]
@@ -1032,7 +1076,10 @@ impl LiveEngine {
             let total_pages = bytes.div_ceil(0x1000);
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16).ok()?;
+                let Ok(walk) = mmu_v1::walk_va(va, 16) else {
+                    self.uvm_clear_ptes(pde3, pde0, va_base, p, true);
+                    return None;
+                };
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = u64::from(self.pramin_read32(pde_addr))
                     | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
@@ -1043,7 +1090,10 @@ impl LiveEngine {
                     dec.addr_small
                 } else {
                     // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+                    let Some(pt) = self.alloc_vram(0x2_0000, 0x1000) else {
+                        self.uvm_clear_ptes(pde3, pde0, va_base, p, true);
+                        return None;
+                    };
                     self.pramin_zero(pt, 0x2_0000);
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
@@ -1075,6 +1125,7 @@ impl LiveEngine {
             }
             self.flush_bus();
             if !self.flush_tlb(pde3) {
+                self.uvm_clear_ptes(pde3, pde0, va_base, total_pages, true);
                 return None;
             }
             return Some(());
@@ -1094,7 +1145,10 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                    self.uvm_clear_ptes(pde3, pde0, va_base, mapped, false);
+                    return None;
+                };
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1107,24 +1161,7 @@ impl LiveEngine {
         }
         self.flush_bus();
         if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
-            let mut cleared = 0u64;
-            while cleared < total_pages {
-                let va = va_base + cleared * 0x1000;
-                let slot = (va >> 21) & 0xff;
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(total_pages - cleared);
-                let pde0_entry_addr = pde0 + slot * 16 + 8;
-                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-                if (existing & 0x3) == 2 {
-                    let pte4k = (existing >> 8) << 12;
-                    for i in 0..chunk {
-                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
-                    }
-                }
-                cleared += chunk;
-            }
+            self.uvm_clear_ptes(pde3, pde0, va_base, total_pages, false);
             return None;
         }
         Some(())
@@ -1158,7 +1195,10 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let Some(page) = self.alloc_vram(0x1000, 0x1000) else {
+                    self.uvm_clear_ptes(pde3, pde0, va_base, mapped, false);
+                    return None;
+                };
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1171,24 +1211,7 @@ impl LiveEngine {
         }
         self.flush_bus();
         if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
-            let mut cleared = 0u64;
-            while cleared < total_pages {
-                let va = va_base + cleared * 0x1000;
-                let slot = (va >> 21) & 0xff;
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(total_pages - cleared);
-                let pde0_entry_addr = pde0 + slot * 16 + 8;
-                let existing = u64::from(self.pramin_read32(pde0_entry_addr))
-                    | (u64::from(self.pramin_read32(pde0_entry_addr + 4)) << 32);
-                if (existing & 0x3) == 2 {
-                    let pte4k = (existing >> 8) << 12;
-                    for i in 0..chunk {
-                        self.pramin_write64(pte4k + (pte_start + i) * 8, 0);
-                    }
-                }
-                cleared += chunk;
-            }
+            self.uvm_clear_ptes(pde3, pde0, va_base, total_pages, false);
             return None;
         }
         Some(())
