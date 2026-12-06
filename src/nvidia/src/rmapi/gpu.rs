@@ -5839,6 +5839,28 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(request) => request,
             Err(status) => return status,
         };
+        // The refusal the parser recorded is answered before the pages are taken, not after: `alloc_pages` can
+        // reclaim retained pool pages beside the budget and every page it takes is work the shared pool pays for, so a
+        // request that ends NOT_SUPPORTED or INVALID_STATE must not cost either - the pages would only be handed back
+        // (CodeRabbit on #699). Only the NISO display exception lets such a request through.
+        //
+        // EXCEPTION TO THE PARITY RULE, recorded deliberately (AGENTS.md: reproduce the original's error ordering):
+        // the original allocates before it answers this refusal, so a refused request that also ran out of pages
+        // reported NO_MEMORY. Here the refusal wins, because a request that is refused by policy is refused whatever
+        // the page state, and the ordering keeps a refused request from trimming the retained pool and taking pages it
+        // hands straight back. The visible difference is a status code on that combination only; the memory state is
+        // identical (nothing is allocated, nothing is charged), and the NISO display exception below still allocates.
+        // Restoring the original precedence is a reordering of these two blocks, not a behaviour change anywhere else
+        // (CodeRabbit on #699, rounds sixteen and nineteen).
+        if let Some(refused) = request.refused {
+            let allow_niso_display = refused == status::INVALID_STATE
+                && self.gpus.facts_mut(device.gpu_id).is_some_and(|f| {
+                    !f.is_gv100() && f.display_fuse.is_none_or(|fuse| fuse.display_present())
+                });
+            if !allow_niso_display {
+                return refused;
+            }
+        }
         let count = request.size / 0x1000;
         let pages = match self.os.alloc_pages(
             device.gpu_id,
@@ -5851,22 +5873,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(pages) => pages,
             Err(status) => return status,
         };
-        if let Some(refused) = request.refused {
-            let allow_niso_display = refused == status::INVALID_STATE
-                && self.gpus.facts_mut(device.gpu_id).is_some_and(|f| {
-                    !f.is_gv100() && f.display_fuse.is_none_or(|fuse| fuse.display_present())
-                });
-            if !allow_niso_display {
-                self.os.free_pages(
-                    device.gpu_id,
-                    pages,
-                    count,
-                    request.contiguous,
-                    request.cache,
-                );
-                return refused;
-            }
-        }
         if request.kernel_mapping {
             if let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size) {
                 self.os.free_pages(

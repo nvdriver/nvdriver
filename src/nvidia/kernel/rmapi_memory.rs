@@ -622,20 +622,86 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_reserved_pages() -> u64 {
 }
 
 /// The pool size the driver should trim to before retrying a failed admission, or `false` when no trim can help
-/// (`AllocLedger::pool_trim_target`). Called with `nv_rs_rmapi_alloc_lock` held: the target is a function of the
-/// ledger state and the current pool, which the caller read under the same lock. `*out_target` is set only when the
-/// function returns `true`.
+/// (`AllocLedger::pool_trim_target`). `pool_reuse` is the admission's own decision: `false` for a request that cannot
+/// take its pages out of the pool (a contiguous run), whose pages the target must leave room for. Called with
+/// `nv_rs_rmapi_alloc_lock` held: the target is a function of the ledger state and the current pool, which the caller
+/// read under the same lock. `*out_target` is set only when the function returns `true`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     count: u64,
     map_pages: u64,
+    pool_reuse: bool,
     pool_pages: u64,
     total_max: u64,
     mem_max: u64,
     out_target: *mut u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max) else {
+    let Some(target) =
+        ledger.pool_trim_target(count, map_pages, pool_reuse, pool_pages, total_max, mem_max)
+    else {
+        return false;
+    };
+    if !out_target.is_null() {
+        unsafe { *out_target = target };
+    }
+    true
+}
+
+/// Whether any trim of the retained pool could admit `count` driver pages beside their `map_pages`
+/// (`AllocLedger::admits_at_an_empty_pool`): the guard `nv_rs_alloc_reg_pool_trim_target` applies before it computes a
+/// target, asked by a caller that is about to take pages or do sleepable work it cannot take back. Read under
+/// `nv_rs_rmapi_alloc_lock`, like the target it guards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_admits_at_an_empty_pool(
+    count: u64,
+    map_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.admits_at_an_empty_pool(count, map_pages, total_max, mem_max)
+}
+
+/// Makes sure the record table has a free slot, growing it by one when it does not, so the insert that publishes a
+/// token cannot fail for want of capacity after the retained pool has been trimmed for the request (CodeRabbit on
+/// #699). The check uses the ledger's free hint, the same scan the insert starts with, so it does not walk the occupied
+/// prefix for every allocation (CodeRabbit on #699, round nineteen). Returns `false` when the table cannot be grown, and
+/// the caller then takes no pages and trims nothing. A slot another client takes between this call and the insert makes
+/// the insert grow the table again, so this narrows the window rather than closing it: nothing can restore pages
+/// evicted for a record that is then refused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve_slot() -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    if ledger.has_free_slot(slots.as_slice()) {
+        return true;
+    }
+    slots.push(None).is_some()
+}
+
+/// Reserves the request for the state the retained pool will be trimmed to and returns that target
+/// (`AllocLedger::reserve_for_trim`). Called with `nv_rs_rmapi_alloc_lock` held, like the target it starts from, so the
+/// charge is in place before the trim releases the lock. `*out_target` is set only when the function returns `true`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve_for_trim(
+    count: u64,
+    map_pages: u64,
+    pool_reuse: bool,
+    pool_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+    out_target: *mut u64,
+) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let Some(target) = ledger.reserve_for_trim(
+        count,
+        map_pages,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    ) else {
         return false;
     };
     if !out_target.is_null() {
@@ -957,6 +1023,10 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
 }
 
 /// Removes the map registered for `(alloc_ptr, gpu_id, dev_ptr)`, for a map this call created and mapped no page.
+/// The growth counter follows the pop functions (`nv_rs_dma_reg_pop_for_alloc`, `nv_rs_dma_reg_pop_for_dev`): a map
+/// that leaves the table must stop doubling it. A lookup whose `dma_map_page` fails - an exhausted IOMMU address
+/// space, for one - removes the map it created on every attempt, so a counter that never came down would grow the
+/// table without bound while the module stays loaded.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     alloc_ptr: *mut c_void,
@@ -964,12 +1034,14 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    DmaMapLedger::remove(
+    let dm = DmaMapLedger::remove(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         gpu_id,
         dev_ptr as usize,
-    ) as *mut c_void
+    );
+    unsafe { DMA_MAP_COUNT -= usize::from(dm != 0) };
+    dm as *mut c_void
 }
 
 #[unsafe(no_mangle)]
