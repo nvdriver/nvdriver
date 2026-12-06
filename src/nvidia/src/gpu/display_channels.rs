@@ -2048,6 +2048,10 @@ pub struct DisplayEngineState {
     /// Displays driven by a completed modeset (bit per display index). Head N
     /// drives display N on this profile; zero until the first modeset.
     pub active_display_mask: u32,
+    /// True once this model has applied a modeset (`modeset_head`). Until then
+    /// SYSTEM_GET_ACTIVE has no basis to answer authoritatively and reports
+    /// NOT_SUPPORTED instead of an invented "no displays".
+    pub modeset_seen: bool,
     pub window_mask: u32,
     pub connected_display_mask: u32,
     pub edid_len: u16,
@@ -2076,6 +2080,7 @@ impl DisplayEngineState {
             num_heads: 0,
             active_head_mask: 0,
             active_display_mask: 0,
+            modeset_seen: false,
             window_mask: 0,
             connected_display_mask: 0,
             edid_len: 0,
@@ -2823,6 +2828,7 @@ impl DisplayEngineState {
         // One SOR per display and head N drives display N; record the driven
         // display so SYSTEM_GET_ACTIVE answers with activity, not connectivity.
         self.active_display_mask |= 1u32 << head;
+        self.modeset_seen = true;
         if head >= self.num_heads {
             self.num_heads = head + 1;
         }
@@ -2939,9 +2945,15 @@ impl DisplayEngineState {
                 if params.len() < 16 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                // Zero before the first modeset; afterwards the displays the
-                // modeset recorded (never the connected mask: a connected
-                // display can be inactive).
+                // No production caller applies modesets to this model in the
+                // reviewed tree, so before the first recorded modeset the
+                // authoritative answer is "not supported" (the generic RM path
+                // can answer), not an invented "no displays". Once a modeset
+                // has been recorded, report it (never the connected mask: a
+                // connected display can be inactive).
+                if !self.modeset_seen {
+                    return Some(NV_ERR_NOT_SUPPORTED);
+                }
                 wr_u32(params, 0x0c, self.active_display_mask);
                 Some(NV_OK)
             }
@@ -4962,9 +4974,8 @@ mod tests {
                 &mut params,
                 &mut irqs,
             ),
-            Some(NV_OK)
+            Some(NV_ERR_NOT_SUPPORTED)
         );
-        assert_eq!(u32::from_le_bytes(params[12..16].try_into().unwrap()), 0);
         disp.modeset_head(0, 0, 5, 3840, 2160).unwrap();
         assert_eq!(
             disp.handle_nv0073_ctrl(
