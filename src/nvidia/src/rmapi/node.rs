@@ -1326,7 +1326,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_UNMAP_MEMORY` (NVOS34): the mapping is named by the object and the
     /// address; the device handle and the flags of the request are not looked at.
-    fn unmap_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn unmap_memory(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        top: &[u8],
+        kernel: bool,
+    ) -> NvStatus {
         let (client, handle, address) = (word(top, 0), word(top, 8), quad(top, 16));
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
@@ -1338,7 +1344,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             os.unmap_pascal_userd(mapping.userd_cookie);
             return status::OK;
         }
-        let is_kernel = caller.is_kernel();
+        let is_kernel = kernel;
         match self
             .classes
             .memory
@@ -2451,6 +2457,53 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> i32 {
+        self.execute_full_impl(
+            os, engine, call, file_owner, top, params, nested, writes, false,
+        )
+    }
+
+    /// [`Self::execute_full`] for an `rm_kernel_rmapi_op` command of `nvidia-modeset.ko`
+    /// (`nv-kernel.o_binary` `rm_kernel_rmapi_op`). The kernel client has no file
+    /// descriptor, so `NV_ESC_RM_MAP_MEMORY` produces a kernel mapping instead of a user
+    /// mapping context (`rm_create_mmap_context`), as the original's kernel thunk
+    /// (`_nv014202rm`) does through its own OS mapping entry point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_full_kernel(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        self.execute_full_impl(
+            os,
+            engine,
+            call,
+            call.caller.owner,
+            top,
+            params,
+            nested,
+            writes,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_full_impl(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        file_owner: u64,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+        kernel: bool,
+    ) -> i32 {
         let Call {
             caller,
             escape,
@@ -2543,6 +2596,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
+                // A memory class allocated through NV_ESC_RM_ALLOC carries
+                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
+                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
+                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
+                // leaves display-engine values there, so translate them the way the
+                // constructor does before `system_memory`/`video_memory` read the block.
+                let derived = if kernel
+                    && !legacy
+                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
+                {
+                    memory::derive_attrs(params, class, word(params, 8))
+                } else {
+                    Ok(())
+                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -2557,17 +2624,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = if is_event(class) {
-                    event::fixup(
+                let fixed = match derived {
+                    Err(st) => st,
+                    Ok(()) if is_event(class) => event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    )
-                } else {
-                    status::OK
+                    ),
+                    Ok(()) => status::OK,
                 };
+
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
@@ -2666,7 +2734,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             escape::RM_DUP_OBJECT => self.dup_object(caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
             escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
-            escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
+            escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top, kernel),
             0x57 => self.map_memory_dma(engine, caller, top),
             0x58 => self.unmap_memory_dma(caller, top),
             escape::RM_UPDATE_DEVICE_MAPPING_INFO => self.update_mapping(caller, top),

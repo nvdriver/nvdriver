@@ -6990,11 +6990,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             // `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`, `regmemConstruct_IMPL`): BAR0 register space.
-            // Matches `regmemConstruct_IMPL` admin check so unprivileged clients cannot map BAR0.
+            // NOT admin-gated: the stock userspace GL driver issues exactly this
+            // allocation (RM_ALLOC_MEMORY class 0x3f, 0x10000 bytes) inside
+            // eglCreateContext for every unprivileged client, and stock RM allows it
+            // ([O] ioctl trace, round 38: root status 0x0, uid-1000 status 0x1b here
+            // caused EGL_BAD_ALLOC). Denying it breaks all non-root GL.
             0x3f => {
-                if !scope.caller.admin {
-                    return status::INSUFFICIENT_PERMISSIONS;
-                }
                 let bar0_size = self
                     .device_above(object)
                     .and_then(|d| self.gpus.facts_mut(d.gpu_id))

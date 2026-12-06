@@ -45,6 +45,8 @@ pub mod crashcat;
 pub mod ctxsw_dump;
 pub mod display;
 pub mod display_kms;
+pub mod display_maps;
+pub mod display_model;
 pub mod display_outputs;
 pub mod dp_aux;
 pub mod drm_peermem;

@@ -4126,14 +4126,18 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         status::OK.0
     );
 
-    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f) rejects non-admin callers and succeeds for admin.
+    // 6. NV01_MEMORY_LOCAL_PRIVILEGED (0x3f): the BAR0 register window, allowed for
+    //    unprivileged callers too. The stock userspace GL driver issues exactly this
+    //    RM_ALLOC_MEMORY (class 0x3f, 0x10000 B) inside eglCreateContext as a normal
+    //    user, and stock RM permits it ([O] ioctl trace, round 38: root status 0x0;
+    //    uid-1000 got 0x1b here and eglCreateContext failed with EGL_BAD_ALLOC).
     assert_eq!(
         alloc_obj(&mut node, c, cl, dev, 0x5000_003f, 0x3f, &[]),
-        status::INSUFFICIENT_PERMISSIONS.0
+        status::OK.0
     );
     let admin = caller(0x9001, true, 1);
     assert_eq!(
-        alloc_obj(&mut node, admin, cl, dev, 0x5000_003f, 0x3f, &[]),
+        alloc_obj(&mut node, admin, cl, dev, 0x5000_0040, 0x3f, &[]),
         status::OK.0
     );
 

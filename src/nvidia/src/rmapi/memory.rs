@@ -1583,6 +1583,64 @@ pub struct System {
     pub refused: Option<NvStatus>,
 }
 
+/// The attribute words a memory-class constructor derives from the request flags
+/// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
+/// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
+/// framebuffer), physicality from LOCATION_HINT (flags 17:20; 0 means contiguous), and
+/// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
+/// replaced, and the request flags (+0x08) are rewritten as the constructor does.
+///
+/// User clients reach this through `NV_ESC_RM_ALLOC_MEMORY`, whose handler already builds
+/// the attribute words; a memory class allocated through `NV_ESC_RM_ALLOC` carries the
+/// block untouched, so the constructor rule has to run before the class sees it.
+pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvStatus> {
+    let location = if class == CLASS_SYSTEM { 1u32 << 25 } else { 0 };
+    let physicality = if (flags >> 4) & 0xf == 0 {
+        2u32 << 27
+    } else {
+        1u32 << 27
+    };
+    let coherency = match (flags >> 12) & 0xf {
+        0 => 0u32,
+        1 => 1u32 << 29,
+        2 => 2u32 << 29,
+        3 => 3u32 << 29,
+        4 => 4u32 << 29,
+        5 => 5u32 << 29,
+        _ => return Err(status::INVALID_FLAGS),
+    };
+    put(block, 24, location | physicality | coherency);
+    let mut attr2 = if (flags & 0x4_0000) == 0 { 8u32 } else { 4u32 };
+    if (flags & 0x10_0000) != 0 {
+        attr2 |= 0x1_0000;
+    }
+    if (flags & 0x20_0000) != 0 {
+        attr2 |= 0x40_0000;
+    }
+    if (flags & 0x40_0000) != 0 {
+        attr2 |= 0x80_0000;
+    }
+    if (flags & 0x800_0000) != 0 {
+        attr2 |= 0x8000_0000;
+    }
+    match (flags >> 25) & 3 {
+        1 => attr2 |= 0x200_0000,
+        2 => attr2 |= 0x400_0000,
+        _ => {}
+    }
+    put(block, 28, attr2);
+    put(
+        block,
+        8,
+        if (flags & 0x8_0000) != 0 {
+            0x200_0000
+        } else {
+            0
+        },
+    );
+    Ok(())
+}
+
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
@@ -1988,6 +2046,11 @@ pub trait OsMemory {
     fn release_shared_pages(&mut self, _pages: OsToken) {}
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
     fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus>;
+    /// The address of the kernel mapping [`Self::kernel_map`] made. A provider that does
+    /// not track one answers NOT_SUPPORTED (the default).
+    fn kernel_address(&mut self, _pages: OsToken) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// `nv_free_kernel_mapping`.
     fn kernel_unmap(&mut self, gpu: u32, pages: OsToken);
     /// `nv_alloc_user_mapping`: the address `NV_ESC_RM_MAP_MEMORY` returns (in the open
@@ -2073,6 +2136,15 @@ pub trait OsMemory {
     }
     fn unmap_pascal_userd(&mut self, _cookie: u64) {}
     fn unmap_video(&mut self, gpu: u32, address: u64);
+    /// Hardware: a *kernel* CPU mapping of video memory through BAR1, for a kernel client
+    /// with no device-node file (`nvidia-modeset`). The address is a kernel virtual
+    /// address, unlike [`Self::map_video`], which returns the BAR1 physical address for a
+    /// user `mmap`. A provider without one answers NOT_SUPPORTED (the default).
+    fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Hardware: the end of a kernel BAR1 mapping made by [`Self::kernel_map_video`].
+    fn kernel_unmap_video(&mut self, _gpu: u32, _address: u64) {}
     /// Hardware: a CPU mapping of a BAR0 register window (`0xc361` usermode doorbell or
     /// `0x90e6` PMC page); returns the physical address (`BAR0 + offset`) and attaches an
     /// IO mapping context to `descriptor` (the device-node file).
@@ -2142,10 +2214,6 @@ pub trait OsMemory {
         _offset: u64,
         _length: u64,
     ) -> Result<u64, NvStatus> {
-        Err(status::NOT_SUPPORTED)
-    }
-    /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR1 video memory: `ioremap_wc` and return kernel VA.
-    fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `flags & 0x4000` `MEM_SPACE_USER`): return raw BAR1 CPU physical address.

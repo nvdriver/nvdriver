@@ -1949,6 +1949,8 @@ u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *add
 u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *phys_out);
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
+void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
+void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
@@ -3270,9 +3272,7 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
     return rc;
 }
 
-#ifdef NV_RS_PCI_TEST_EDU
-/* EDU guest test only (tests/vm/edu_adapter_test.c): the kernel mapping of an allocation, NULL before one is made,
- * so the test can read the cache mode of its page-table entries. */
+/* The kernel mapping of an allocation, NULL before one is made (nv_alloc_kernel_mapping). */
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 void *nv_rs_rmapi_os_kernel_address(u64 token)
 {
@@ -3287,6 +3287,7 @@ void *nv_rs_rmapi_os_kernel_address(u64 token)
     return kernel;
 }
 
+#ifdef NV_RS_PCI_TEST_EDU
 /* EDU guest test only: how many entries the list of allocations the pinned record `token` holds has (`sources`,
  * nv_rs_rmapi_pin_scan), and in `*of_source` how many of them are the allocation `source`. U64_MAX for a token that
  * is no pinned record. */
@@ -3881,6 +3882,12 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     }
     fput(target);
     return status;
+}
+
+void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
+{
+    if (address)
+        iounmap((void *)(unsigned long)address);
 }
 
 /* Attaches a scatter-gather BAR1 video-memory IO mapping context (multi-segment
