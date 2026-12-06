@@ -257,8 +257,8 @@ static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
 /// Modeset-emu hybrid scanout: bind an emulator-allocated display DMA channel
 /// on the real display front end. The caller holds `nv_rs_rm_api_lock`; this
-/// takes only the node's own lock-free table reads plus one GSP RPC (same
-/// context as `execute_kernel_rmapi_op -> gsp_route::pre`).
+/// takes the node lock (outer lock -> node lock) across the table reads and
+/// the GSP RPC, matching every other node user.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn modeset_bind_display_channel(
     gpu_id: u32,
@@ -267,6 +267,7 @@ pub(crate) unsafe fn modeset_bind_display_channel(
     params: &[u8],
 ) -> u32 {
     unsafe {
+        let _node_guard = crate::modeset_ffi::RmapiNodeLockGuard::acquire();
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return 0x0000_0003;
@@ -3468,6 +3469,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
                 handle,
                 gpu: gpu_id,
                 size: granted.size,
+                logical_size: granted.size,
                 backing: nv_rs_core::rmapi::memory::Backing::Video {
                     offset: granted.offset,
                     bytes: granted.size,
@@ -3792,6 +3794,22 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     {
                         if escape == 0x29 {
                             crate::gsp_route::post_forwarded_free(target_gpu, top);
+                            let status = u32::from_le_bytes([
+                                top[12], top[13], top[14], top[15],
+                            ]);
+                            if status == 0 {
+                                let h_client = u32::from_le_bytes([
+                                    top[0], top[1], top[2], top[3],
+                                ]);
+                                let h_mem = u32::from_le_bytes([
+                                    top[8], top[9], top[10], top[11],
+                                ]);
+                                crate::modeset_ffi::forget_kernel_mapping(
+                                    MODESET_OWNER,
+                                    h_client,
+                                    h_mem,
+                                );
+                            }
                         }
                         return;
                     }
@@ -3873,7 +3891,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .find(h_client, h_memory)
                     .map_or((0, false), |o| {
                         (
-                            o.size,
+                            if o.logical_size != 0 {
+                                o.logical_size
+                            } else {
+                                o.size
+                            },
                             matches!(
                                 o.backing,
                                 nv_rs_core::rmapi::memory::Backing::System {
@@ -3883,13 +3905,20 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                             ),
                         )
                     });
-                if va != 0 {
+                if value == 0 && va != 0 {
                     crate::modeset_ffi::note_kernel_mapping(
                         owner, h_client, 0, h_memory, va, len, object_len, notifier,
                     );
                 }
-            } else if op == 0x22 || op == 0x2f || op == 0x00 {
-                crate::modeset_ffi::forget_kernel_mapping(owner, h_client, h_memory);
+            } else if value == 0 && (op == 0x22 || op == 0x2f || op == 0x00) {
+                if op == 0x22 {
+                    let address = ptr::read_unaligned(blk.add(0x10) as *const u64);
+                    crate::modeset_ffi::forget_kernel_mapping_va(
+                        owner, h_client, h_memory, address,
+                    );
+                } else {
+                    crate::modeset_ffi::forget_kernel_mapping(owner, h_client, h_memory);
+                }
             }
         }
     }
@@ -4543,8 +4572,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
-            (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
-                as i32
+            {
+                let rc = (&mut *node).close_full(
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    owner,
+                ) as i32;
+                crate::modeset_ffi::forget_owner_kernel_mappings(owner);
+                rc
+            }
         }
         #[cfg(nv_rs_edu_guest)]
         {

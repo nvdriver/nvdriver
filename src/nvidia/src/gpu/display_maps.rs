@@ -183,6 +183,41 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
         }
     }
 
+    /// Visits only the confirmed notification surfaces owned by `client`, so a
+    /// completed channel publishes into its own client's surface.
+    pub fn publish_client(&self, client: u32, mut f: impl FnMut(u64)) {
+        for m in self.maps.iter() {
+            if m.client == client && m.is_notify_surface() {
+                f(m.va);
+            }
+        }
+    }
+
+    /// Retires every mapping created through `owner` (file lifetime).
+    pub fn retire_owner(&mut self, owner: u64) -> usize {
+        let mut retired = 0usize;
+        for m in self.maps.iter_mut() {
+            if m.active && m.owner == owner {
+                *m = KernelMap::EMPTY;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
+    /// Retires every mapping owned by `client` when its root is freed. Returns
+    /// the number of records dropped.
+    pub fn retire_client(&mut self, client: u32) -> usize {
+        let mut retired = 0usize;
+        for m in self.maps.iter_mut() {
+            if m.active && m.client == client {
+                *m = KernelMap::EMPTY;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Number of confirmed notification surfaces currently registered.
     pub fn notifier_count(&self) -> usize {
         self.maps.iter().filter(|m| m.is_notify_surface()).count()

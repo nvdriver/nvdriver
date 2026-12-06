@@ -44,7 +44,7 @@ MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored 
  * bookkeeping only, and a completed flip on it is not evidence of physical
  * scanout. disp_emu=1 opts into it explicitly. */
 static bool disp_emu = false;
-module_param(disp_emu, bool, 0644);
+module_param(disp_emu, bool, 0444);
 MODULE_PARM_DESC(disp_emu, "Diagnostic: use the emulated NVKMS display path even with GSP-RM up (default: 0)");
 
 bool nv_rs_ga10x_gsp_enabled(void);

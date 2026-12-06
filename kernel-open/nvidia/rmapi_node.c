@@ -1937,6 +1937,7 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
                                u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
+u64 nv_rs_rmapi_os_map_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
@@ -3830,6 +3831,24 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
     return nv_rs_rmapi_map_io(gpu_id, false, offset, length, write_only, descriptor, address);
 }
 
+/* The owner of the GPU file named by a validated mapping descriptor. The mmap
+ * authorization is created under this owner, which can differ from the RM
+ * client's controlling file. */
+u64 nv_rs_rmapi_os_map_owner(s32 descriptor)
+{
+    struct file *target = fget(descriptor);
+    struct nv_rs_rmapi_file *context;
+    u64 owner = 0;
+
+    if (!target)
+        return 0;
+    context = target->private_data;
+    if (target->f_op == &nv_rs_rmapi_gpu_operations && context)
+        owner = context->owner;
+    fput(target);
+    return owner;
+}
+
 /* The same for the doorbell page in BAR1 (Hopper and later). */
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address)
 {
@@ -3896,8 +3915,11 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
  * window again via the stale mapping context. */
 void nv_rs_rmapi_os_unmap_register(u64 owner)
 {
-    if (owner)
+    if (owner) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
         nv_rs_file_map_remove(owner);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    }
 }
 
 /* Attaches a scatter-gather BAR1 video-memory IO mapping context (multi-segment

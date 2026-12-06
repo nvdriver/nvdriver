@@ -15,6 +15,7 @@
  */
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,20 @@ static void flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec, void
 }
 
 int main(int argc, char **argv) {
-    int want = argc > 1 ? atoi(argv[1]) : 60;
+    int want = 60;
+    if (argc > 1) {
+        char *end = NULL;
+        long parsed;
+        errno = 0;
+        parsed = strtol(argv[1], &end, 10);
+        if (errno != 0 || end == argv[1] || *end != '\0' || parsed <= 0 ||
+            parsed > 1000000) {
+            fprintf(stderr, "fliptest: flip count must be 1..1000000, got '%s'\n",
+                    argv[1]);
+            return 2;
+        }
+        want = (int)parsed;
+    }
     int fd = -1; char path[32];
     for (int i = 0; i < 4 && fd < 0; i++) {
         snprintf(path, sizeof path, "/dev/dri/card%d", i);

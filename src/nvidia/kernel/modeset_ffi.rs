@@ -205,11 +205,11 @@ impl Drop for LockGuard {
 /// Strict lock order: `nv_rs_rm_api_lock` (`LockGuard`) -> `nv_rs_rmapi_lock`
 /// (`RmapiNodeLockGuard`), NEVER reverse. Never call `nv_rs_modeset_dispatch_irq`
 /// or external callbacks while holding `RmapiNodeLockGuard`.
-struct RmapiNodeLockGuard;
+pub(crate) struct RmapiNodeLockGuard;
 
 impl RmapiNodeLockGuard {
     #[inline(always)]
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rmapi_node_lock();
             Self
@@ -383,16 +383,6 @@ unsafe fn disp_engine_service() -> bool {
     unsafe {
         let family = disp_mut().family;
         let mut completed = false;
-        nv_rs_core::gpu::display_maps::KernelMaps::publish(&*ptr::addr_of!(KERNEL_MAPS), |va| {
-            let mut slot = 0u64;
-            while slot <= nv_rs_core::gpu::display_maps::NOTIFY_SLOT_MAX {
-                ptr::write_volatile(
-                    (va + slot * nv_rs_core::gpu::display_maps::NOTIFY_SLOT_STRIDE) as *mut u32,
-                    nv_rs_core::gpu::display_maps::NOTIFY_DONE,
-                );
-                slot += 1;
-            }
-        });
         let mut i = 0usize;
         while i < MAX_DISP_CHANNEL_SLOTS {
             let client = disp_mut().backed_channel_client_at(i);
@@ -405,6 +395,9 @@ unsafe fn disp_engine_service() -> bool {
                 continue;
             };
             let put = ptr::read_volatile(slot.mem_kva as *const u32);
+            if put >= nv_rs_core::gpu::display::display_channels::DISP_CHANNEL_PB_SIZE {
+                continue;
+            }
             // Record the CPU kick before completing it: while a push is
             // outstanding, a completion only advances GET and must not move
             // the pending PUT. Capture the generation with the sample so a
@@ -424,19 +417,30 @@ unsafe fn disp_engine_service() -> bool {
             if put != old_get {
                 completed = true;
                 method_log_record(client, h_object, slot.mem_kva, old_get, put);
+                // One completion edge per consumed channel; the tick retries it
+                // until the callback ring accepts it.
+                note_pending_completion(client, h_object);
+                let channel_slot = i.saturating_sub(1) as u32;
+                let mask = 1u32.checked_shl(channel_slot + 1).unwrap_or(0);
                 if slot.mem_size >= DISP_NOTIFY_SURFACE_OFFSET + DISP_NOTIFY_SURFACE_SIZE {
                     let surface = slice::from_raw_parts_mut(
                         (slot.mem_kva + u64::from(DISP_NOTIFY_SURFACE_OFFSET)) as *mut u32,
                         (DISP_NOTIFY_SURFACE_SIZE / 4) as usize,
                     );
-                    // Publish only for work consumed by this pass. The emulated
-                    // engine consumes channels in tick-slot order; slot 1 is the
-                    // first notification word NVKMS arms (subdev 0, window 0),
-                    // so tick channel N maps to notification slot N + 1.
-                    let channel_slot = i.saturating_sub(1) as u32;
-                    let mask = 1u32.checked_shl(channel_slot + 1).unwrap_or(0);
+                    // Publish only the slot this pass consumed.
                     disp_notify_publish(surface, family, mask);
                 }
+                // The kernel notifier object is a different mapping from the
+                // channel page; publish the same consumed slot into the
+                // surfaces of the client that owns the channel.
+                let maps = &*ptr::addr_of!(KERNEL_MAPS);
+                maps.publish_client(client, |va| {
+                    let surface = slice::from_raw_parts_mut(
+                        va as *mut u32,
+                        (nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES / 4) as usize,
+                    );
+                    disp_notify_publish(surface, family, mask);
+                });
             }
             if old_get != get {
                 ptr::write_volatile(get_ptr, get);
@@ -467,50 +471,77 @@ unsafe fn disp_engine_service() -> bool {
 #[inline(never)]
 unsafe fn post_display_completion_events() {
     unsafe {
+        let mut gpu_id = 0u32;
         let mut posted = 0usize;
         {
             let _guard = LockGuard::acquire();
-            let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+            gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
             let Some(g) = crate::ga10x::get(gpu_id) else {
                 return;
             };
             let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
             let mut i = 0usize;
-            while i < DISP_EVENT_CBS_LEN {
-                let cb = ptr::read(base.add(i));
-                if cb.fired {
-                    i += 1;
+            while i < PENDING_COUNT {
+                let client = PENDING_CLIENT[i];
+                let handle = PENDING_HANDLE[i];
+                // Match the registration to the channel whose submission this
+                // pass actually consumed; an active callback on another
+                // channel is not this completion.
+                let mut matched = None;
+                let mut j = 0usize;
+                while j < DISP_EVENT_CBS_LEN {
+                    let cb = ptr::read(base.add(j));
+                    if cb.active
+                        && !cb.fired
+                        && cb.client == client
+                        && cb.source == handle
+                    {
+                        matched = Some((j, cb));
+                        break;
+                    }
+                    j += 1;
+                }
+                let Some((slot, cb)) = matched else {
+                    // No registration is waiting for this edge.
+                    drop_pending_completion(i);
+                    continue;
+                };
+                if cb.armed_va == 0 {
+                    // The armed notification window was never decoded; posting
+                    // address 0 would not complete the flip (and would falsely
+                    // mark the registration fired). Retire the edge, leave the
+                    // registration for its event free.
+                    drop_pending_completion(i);
                     continue;
                 }
-                if cb.active && disp_mut().owns_channel_object_for(cb.client, cb.source) {
-                    let pending = crate::ga10x_events::PendingKernelCb {
-                        client: cb.client,
-                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                        h_event: cb.handle,
-                        data: 0,
-                        status: NV_OK,
-                        callback_fn: cb.func,
-                        callback_arg: cb.arg,
-                        ev_data: [0, 0],
-                        ev_data_words: 2,
-                    };
-                    if g.ev.queue_kernel_cb(pending) {
-                        // One event per registration: the flip this callback
-                        // was allocated for is complete; later engine edges
-                        // belong to later flips (new registrations).
-                        ptr::write_volatile(ptr::addr_of_mut!((*base.add(i)).fired), true);
-                        posted += 1;
-                        ptr::write_volatile(
-                            ptr::addr_of_mut!(EVENT_POSTS),
-                            ptr::read_volatile(ptr::addr_of!(EVENT_POSTS)).wrapping_add(1),
-                        );
-                    }
+                let pending = crate::ga10x_events::PendingKernelCb {
+                    client,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                    h_event: cb.handle,
+                    data: 0,
+                    status: NV_OK,
+                    callback_fn: cb.func,
+                    callback_arg: cb.arg,
+                    ev_data: [cb.armed_va as u32, (cb.armed_va >> 32) as u32],
+                    ev_data_words: 2,
+                };
+                if !g.ev.queue_kernel_cb(pending) {
+                    // Shared ring is full: keep the edge pending and retry on
+                    // the next tick. Do not mark the registration fired.
+                    break;
                 }
-                i += 1;
+                ptr::write_volatile(ptr::addr_of_mut!((*base.add(slot)).fired), true);
+                posted += 1;
+                ptr::write_volatile(
+                    ptr::addr_of_mut!(EVENT_POSTS),
+                    ptr::read_volatile(ptr::addr_of!(EVENT_POSTS)).wrapping_add(1),
+                );
+                drop_pending_completion(i);
             }
         }
         if posted > 0 {
-            let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+            // Use the GPU id snapshotted under the lock; do not re-read a
+            // global that another open/close may have changed.
             if let Some(g) = crate::ga10x::get(gpu_id) {
                 g.ev.dispatch_kernel_cbs();
             }
@@ -618,6 +649,9 @@ pub unsafe extern "C" fn nv_rs_modeset_peek_bar0(off: u32, value: *mut u32) -> u
         if value.is_null() {
             return 1;
         }
+        // Hold the node lock so the GPU/PCI object cannot be freed between the
+        // lookup and the register read.
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
         let Some(g) = crate::ga10x::get(gpu_id) else {
             return 2;
@@ -633,6 +667,7 @@ pub unsafe extern "C" fn nv_rs_modeset_peek_bar0(off: u32, value: *mut u32) -> u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_poke_bar0(off: u32, value: u32) -> u32 {
     unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
         let Some(g) = crate::ga10x::get(gpu_id) else {
             return 2;
@@ -672,9 +707,15 @@ pub unsafe extern "C" fn nv_rs_modeset_diag_page(slot_idx: u32, off: u32, out: *
         if out.is_null() {
             return 1;
         }
-        let Some(kva) = disp_mut().diag_channel_kva(slot_idx as usize) else {
+        // Serialize with the channel FREE path (which holds the RM API lock)
+        // and bound the read by the slot's recorded backing size.
+        let _guard = LockGuard::acquire();
+        let Some((kva, size)) = disp_mut().diag_channel_backing(slot_idx as usize) else {
             return 2;
         };
+        if off % 4 != 0 || u64::from(off) + 128 > u64::from(size) {
+            return 3;
+        }
         let mut i = 0usize;
         while i < 32 {
             ptr::write_volatile(
@@ -723,6 +764,35 @@ pub(crate) unsafe fn note_kernel_mapping(
 /// Drops the tracking entries for one object `(owner, client, h_memory)` once the client
 /// unmaps or frees it, so the engine tick can never write into an address that is no
 /// longer mapped. Equal handle values in other clients are untouched.
+/// Drops every kernel mapping created through a file owner when that client
+/// session is torn down.
+pub(crate) unsafe fn forget_owner_kernel_mappings(owner: u64) {
+    unsafe {
+        let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let _ = maps.retire_owner(owner);
+    }
+}
+
+/// Drops every kernel mapping owned by a client root.
+pub(crate) unsafe fn forget_client_kernel_mappings(client: u32) {
+    unsafe {
+        let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let _ = maps.retire_client(client);
+    }
+}
+
+pub(crate) unsafe fn forget_kernel_mapping_va(
+    owner: u64,
+    client: u32,
+    h_memory: u32,
+    va: u64,
+) {
+    unsafe {
+        let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
+        let _ = maps.retire_va(owner, client, h_memory, va);
+    }
+}
+
 pub(crate) unsafe fn forget_kernel_mapping(owner: u64, client: u32, h_memory: u32) {
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
@@ -785,10 +855,13 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
              * NVKMS asks NV0073_GET_NUM_HEADS. Give desktop NvDisplay SKUs the
              * 4 heads / 1 connector layout here so the KMS device is created.
              */
-            if disp_mut().num_heads == 0 {
+            let display_fused_off = crate::ga10x::get(gpu_id)
+                .is_some_and(|g| g.display_fused_off());
+            if disp_mut().num_heads == 0 && !display_fused_off {
                 use nv_rs_core::gpu::chip_arch::ArchFamily;
                 // DIAG: same temporary 1080p60 EDID as the attach path; without it
-                // NVKMS creates the connector but no modes or CRTCs.
+                // NVKMS creates the connector but no modes or CRTCs. A fused-off
+                // display engine must stay headless even on this fallback.
                 disp_mut().configure_display(ArchFamily::Ampere, 4, 0xff, 0x0f, &DIAG_EDID);
             }
             let probe_fn = if ok && !existed {
@@ -1155,7 +1228,7 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
         // Completion notifications ride the EDGE (`completed`), not the vblank
         // cadence: NVKMS pushes and then polls without re-entering the RM, so a
         // post deferred to the next 8th tick could miss the waiter's window.
-        if completed {
+        if completed || unsafe { PENDING_COUNT } != 0 {
             post_display_completion_events();
         }
         listeners
@@ -1255,11 +1328,11 @@ pub(crate) static mut IDLE_FALSE: u64 = 0;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ffi::c_void) {
     unsafe {
-        let was_open = {
+        let remaining = {
             let _guard = LockGuard::acquire();
-            reg_mut().close_gpu(gpu_id).is_ok()
+            reg_mut().close_gpu(gpu_id)
         };
-        if was_open {
+        if matches!(remaining, Ok(0)) {
             // NVKMS frees its display objects before closing; release anything it
             // left behind so a reload does not leak the channel backing pages.
             // Chunked so the frame stays small (a 64-slot array is 512 B and makes
@@ -1268,7 +1341,7 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
             loop {
                 let n = {
                     let _guard = LockGuard::acquire();
-                    disp_mut().take_channel_memory_chunk(&mut tokens)
+                    disp_mut().take_gpu_memory_chunk(gpu_id, &mut tokens)
                 };
                 if n == 0 {
                     break;
@@ -1546,7 +1619,7 @@ unsafe fn try_handle_base_display_class(
         ptr::write_volatile(params_ptr.add(i), core::hint::black_box(0u8));
         i += 1;
     }
-    ptr::write_volatile(params_ptr.add(0x14), core::hint::black_box(8u8));
+    ptr::write_volatile(params_ptr.add(0x14), core::hint::black_box(4u8));
     Some(0)
 }
 
@@ -1738,6 +1811,10 @@ struct DispEventCb {
     handle: u32,
     func: u64,
     arg: u64,
+    /// Host VA of the consumed submission's armed notification window. Zero
+    /// until the method stream is decoded; a zero registration is never marked
+    /// complete (posting 0 would match no window).
+    armed_va: u64,
 }
 
 /// Display-channel completion callbacks. The stock RM calls these from its
@@ -1752,6 +1829,7 @@ static mut DISP_EVENT_CBS: [DispEventCb; DISP_EVENT_CBS_LEN] = [DispEventCb {
     handle: 0,
     func: 0,
     arg: 0,
+    armed_va: 0,
 }; 8];
 
 /// Records an `NV0005_ALLOC_PARAMETERS` kernel-callback-event allocation whose
@@ -1791,6 +1869,7 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
             handle,
             func,
             arg,
+            armed_va: 0,
         };
         let mut i = 0usize;
         while i < DISP_EVENT_CBS_LEN {
@@ -1856,6 +1935,8 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0)
         {
             Ok(_) => {
+                let gpu = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+                let _ = disp_mut().set_channel_gpu_for(h_client, h_object_new, gpu);
                 use nv_rs_core::gpu::display::display_channels::disp_channel_mem_size;
                 if disp_channel_mem_size(h_class) == 0 {
                     NV_OK
@@ -1871,40 +1952,12 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                                 token,
                             ) {
                                 Ok(()) => {
-                                    // Hybrid scanout: tell the real display front
-                                    // end about this channel (via GSP), so the
-                                    // physical engine fetches and executes the
-                                    // push buffer NVKMS kicks (measured engine
-                                    // execution on the gsp-native path,
-                                    // NV_PDISP CORE PUT/GET advancing). A bind
-                                    // failure never fails the alloc: the fake
-                                    // engine still services completions.
-                                    if crate::gsp_route::is_disp_dma_channel_class(h_class)
-                                        && !alloc_parms.is_null()
-                                    {
-                                        let mut pb = [0u8; 0x28];
-                                        let mut i = 0usize;
-                                        while i < pb.len() {
-                                            pb[i] = ptr::read_volatile(
-                                                (alloc_parms as *const u8).add(i),
-                                            );
-                                            i += 1;
-                                        }
-                                        let gpu =
-                                            ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
-                                        let bs = crate::rmapi_node::modeset_bind_display_channel(
-                                            gpu, h_client, h_class, &pb,
-                                        );
-                                        ptr::write_volatile(
-                                            ptr::addr_of_mut!(DISP_BINDS),
-                                            ptr::read_volatile(ptr::addr_of!(DISP_BINDS))
-                                                .wrapping_add(1),
-                                        );
-                                        ptr::write_volatile(
-                                            ptr::addr_of_mut!(DISP_BIND_ST),
-                                            bs,
-                                        );
-                                    }
+                                    // The emulated path never binds the push buffer in
+                                    // GSP-RM: the firmware is not the engine that fetches
+                                    // it, so there is no firmware reference to release
+                                    // when this slot is freed. The production display
+                                    // path is GSP-native and does not create local slots.
+                                    let _ = alloc_parms;
                                     NV_OK
                                 }
                                 Err(error) => {
@@ -1973,6 +2026,62 @@ unsafe fn try_handle_disp_map(ops_cmd: *mut u8) -> Option<u32> {
         };
         *(nvos33.add(0x28) as *mut u32) = status;
         Some(status)
+    }
+}
+
+/// Completion edges consumed by `disp_engine_service`, kept until the
+/// callback ring accepts the matching event or the registration is freed.
+const PENDING_COMPLETIONS_LEN: usize = 64;
+static mut PENDING_CLIENT: [u32; PENDING_COMPLETIONS_LEN] = [0; PENDING_COMPLETIONS_LEN];
+static mut PENDING_HANDLE: [u32; PENDING_COMPLETIONS_LEN] = [0; PENDING_COMPLETIONS_LEN];
+static mut PENDING_COUNT: usize = 0;
+
+unsafe fn note_pending_completion(client: u32, handle: u32) {
+    unsafe {
+        let n = PENDING_COUNT;
+        let mut i = 0usize;
+        while i < n {
+            if PENDING_CLIENT[i] == client && PENDING_HANDLE[i] == handle {
+                return;
+            }
+            i += 1;
+        }
+        if n < PENDING_COMPLETIONS_LEN {
+            PENDING_CLIENT[n] = client;
+            PENDING_HANDLE[n] = handle;
+            PENDING_COUNT = n + 1;
+        }
+    }
+}
+
+unsafe fn drop_pending_completion(index: usize) {
+    unsafe {
+        let last = PENDING_COUNT - 1;
+        PENDING_CLIENT[index] = PENDING_CLIENT[last];
+        PENDING_HANDLE[index] = PENDING_HANDLE[last];
+        PENDING_COUNT = last;
+    }
+}
+
+/// Retires callback registrations on event free, parent-channel free or
+/// client-root teardown.
+unsafe fn retire_disp_event_cbs(client: u32, handle: u32, all_for_client: bool) {
+    unsafe {
+        let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
+        let mut i = 0usize;
+        while i < DISP_EVENT_CBS_LEN {
+            let cb = ptr::read(base.add(i));
+            if cb.active
+                && cb.client == client
+                && (all_for_client || cb.handle == handle || cb.source == handle)
+            {
+                let mut empty = ptr::read(base.add(i));
+                empty.active = false;
+                empty.fired = false;
+                ptr::write(base.add(i), empty);
+            }
+            i += 1;
+        }
     }
 }
 
@@ -2230,6 +2339,10 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     if h_client != 0 && h_object_old == h_client {
                         retire_client = h_client;
                     }
+                    // Event free, or the parent channel free, retires its
+                    // registrations; the completion queue no longer has a
+                    // target for them.
+                    retire_disp_event_cbs(h_client, h_object_old, false);
                     if let Some(slot) = disp_mut().detach_object_for(h_client, h_object_old) {
                         if slot.mem_alloc != 0 {
                             // The backing made in `try_handle_disp_alloc`; nothing else
@@ -2272,6 +2385,8 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             // The client root is gone: retire its local display slots. Return
             // any backing token to the release owner (chunked to keep the
             // frame small).
+            retire_disp_event_cbs(retire_client, 0, true);
+            forget_client_kernel_mappings(retire_client);
             let mut tokens = [0u64; 8];
             loop {
                 let n = disp_mut().take_client_memory_chunk(retire_client, &mut tokens);
@@ -2608,18 +2723,9 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             caller_len += 1;
         }
         // The R580 branch keeps the same `nvidia_modeset_rm_ops_t` layout across patch
-        // releases, so match the version this module was configured with
-        // (`driver_version=`) instead of pinning the 580.178.04 reference build.
-        // Anything outside R580 still has the incompatible 610+/620+ callback ABI.
-        let mut ver_buf = [0u8; 64];
-        let ver_len =
-            crate::rmapi_node::nv_rs_rmapi_get_driver_version(ver_buf.as_mut_ptr(), ver_buf.len());
-        let expected: &[u8] =
-            if ver_len > 0 && ver_len < ver_buf.len() && ver_buf.starts_with(b"580.") {
-                &ver_buf[..ver_len]
-            } else {
-                NV_MODESET_VERSION_STRING.as_bytes()
-            };
+        // releases. The authoritative version is the module-configured
+        // `driver_version=` value; only a configured 580.x version is accepted, so
+        // incompatible 610+/620+ `open_gpu` ABIs remain rejected.
         let _guard = LockGuard::acquire();
         // Honor the module-configured 580.x driver_version (e.g. `driver_version=580.196.07`
         // for Ubuntu 580-open stock `nvidia-modeset.ko`), while strictly enforcing the 580.x

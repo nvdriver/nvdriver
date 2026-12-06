@@ -1039,6 +1039,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
         let is_kernel = caller.is_kernel();
         let descriptor = if is_kernel { 0 } else { word(top, 48) as i32 };
+        // The mmap grant is created under the descriptor file's owner, which
+        // can differ from the RM client's controlling file.
+        let mapping_owner = if is_kernel {
+            caller.owner
+        } else {
+            os.map_owner(descriptor).unwrap_or(caller.owner)
+        };
         let sent = word(top, 44);
         // The dispatcher forces the caching type to the default before the call.
         set_word(top, 44, memory::map_flags_sent(sent));
@@ -1098,6 +1105,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     handle,
                     gpu: channel.gpu,
                     size,
+                    logical_size: size,
                     backing: Backing::Video {
                         offset: channel.userd & !0x1ff,
                         bytes: size,
@@ -1152,7 +1160,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     set_word(top, 44, flags);
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
-                        owner: caller.owner,
+                        owner: mapping_owner,
                         memory: handle,
                         address,
                         video: false,
@@ -1200,7 +1208,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
-                    owner: caller.owner,
+                    owner: mapping_owner,
                     memory: handle,
                     address,
                     video: false,
@@ -1271,7 +1279,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
                     client,
-                    owner: caller.owner,
+                    owner: mapping_owner,
                     memory: handle,
                     address,
                     video: true,
@@ -1329,7 +1337,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(top, 44, flags & !(7 << 23) | (6 << 23));
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
-                    owner: caller.owner,
+                    owner: mapping_owner,
                     memory: handle,
                     address,
                     video: false,
@@ -3621,6 +3629,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle: h,
                 gpu: gpu_id,
                 size: bytes,
+                logical_size: bytes,
                 backing: Backing::Video {
                     offset,
                     bytes,
@@ -3715,6 +3724,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle: h,
                 gpu: gpu_id,
                 size: bytes,
+                logical_size: bytes,
                 backing: Backing::UserPages {
                     lock: token,
                     pages: token,

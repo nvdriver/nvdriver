@@ -346,9 +346,11 @@ EXPORT_SYMBOL(nvidia_get_rm_ops);
 static int __init nv_rs_modeset_bridge_init(void)
 {
 	pr_info("nvidia_rs_modeset_bridge: loaded (580.178.04 RM<->Modeset bridge)\n");
-	if (display_tick_ms)
-		schedule_delayed_work(&display_tick_work,
-				      msecs_to_jiffies(display_tick_ms));
+	/* Always arm the poll: display_tick_ms == 0 backs off to 200 ms inside
+	 * display_tick_fn, so diag_dump is still processed and a later parameter
+	 * write can re-enable the fast cadence without a module reload. */
+	schedule_delayed_work(&display_tick_work,
+			      msecs_to_jiffies(display_tick_ms ? display_tick_ms : 200));
 	return 0;
 }
 

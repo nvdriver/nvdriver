@@ -64,6 +64,7 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_map_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_map_doorbell(
         gpu: u32,
         offset: u64,
@@ -468,6 +469,10 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
+    fn map_owner(&mut self, descriptor: i32) -> Option<u64> {
+        let owner = unsafe { nv_rs_rmapi_os_map_owner(descriptor) };
+        (owner != 0).then_some(owner)
+    }
     fn revoke_register(&mut self, owner: u64) {
         // SAFETY: drops the file's one IO mapping context; the RM record and the
         // device-node mmap path both stop seeing it.
