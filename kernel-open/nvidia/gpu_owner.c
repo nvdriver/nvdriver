@@ -1294,6 +1294,11 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+    if (!nv_rs_pci_is_removed(owner->pci)) {
+        int xp_rc = nv_rs_retry_xp_link_recovery(owner->key.generation, owner->pci);
+        if (xp_rc)
+            pr_err("nvidia_rs: PCIe XP link recovery failed (%d) during removal\n", xp_rc);
+    }
     nv_rs_retire_link_recovery(owner->key.generation);
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
