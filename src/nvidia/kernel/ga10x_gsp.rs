@@ -255,6 +255,25 @@ impl Regs {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
 
+    pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
+        let mut v = u32::MAX;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };
+        if rc != 0 {
+            Err(rc)
+        } else {
+            Ok(v)
+        }
+    }
+
+    pub fn wr_checked(&self, a: u32, v: u32) -> Result<(), i32> {
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
+        if rc != 0 {
+            Err(rc)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn mask(&self, a: u32, m: u32, v: u32) -> u32 {
         let o = self.rd(a);
         self.wr(a, (o & !m) | v);

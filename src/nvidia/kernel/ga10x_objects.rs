@@ -109,6 +109,8 @@ struct Tsg {
     ctx_map_len: [u64; 3],
     /// The 64 subcontext ids in use.
     subctx: u64,
+    pub(crate) scheduled: bool,
+    pub(crate) mig_paused: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +155,8 @@ struct Chan {
     err_mem: u32,
     /// True when allocated with `NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE` (root/kernel).
     privileged: bool,
+    pub(crate) scheduled: bool,
+    pub(crate) mig_paused: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2319,4 +2323,168 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
+}
+
+pub(crate) fn note_schedule_cmd(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+) {
+    if cmd == 0xa06c_0101 {
+        if let Some(t) = g.objs.tsg(client, object) {
+            g.objs.tsg[t].scheduled = params.first().copied().unwrap_or(1) != 0;
+        }
+    } else if cmd == 0xa06f_0103 {
+        if let Some(c) = g.objs.chan(client, object) {
+            g.objs.chan[c].scheduled = params.first().copied().unwrap_or(1) != 0;
+        }
+    }
+}
+
+pub(crate) fn has_tsg_or_chan(g: &mut Ga10xGpu, client: u32, class: u32, handle: u32) -> bool {
+    if class == 0xa06c {
+        g.objs.tsg(client, handle).is_some()
+    } else {
+        g.objs.chan(client, handle).is_some()
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resume_client_channels(g: &mut Ga10xGpu, client: u32) {
+    for t in 0..MAX_TSG {
+        if !g.objs.tsg[t].implicit
+            && g.objs.tsg[t].handle != 0
+            && g.objs.tsg[t].client == client
+            && g.objs.tsg[t].mig_paused
+        {
+            g.objs.tsg[t].mig_paused = false;
+            if g.objs.tsg[t].scheduled {
+                let handle = g.objs.tsg[t].handle;
+                let mut p = [1u8, 0, 0, 0];
+                let _ = g.rm_control_staged(client, handle, 0xa06c_0101, &mut p);
+            }
+        }
+    }
+    for c in 0..MAX_CHAN {
+        if g.objs.chan[c].handle != 0
+            && g.objs.chan[c].client == client
+            && g.objs.chan[c].mig_paused
+        {
+            g.objs.chan[c].mig_paused = false;
+            if g.objs.chan[c].scheduled {
+                let handle = g.objs.chan[c].handle;
+                let mut p = [1u8, 0, 0, 0];
+                let _ = g.rm_control_staged(client, handle, 0xa06f_0103, &mut p);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn quiesce_client_channels(g: &mut Ga10xGpu, client: u32) -> u32 {
+    let mut pr = [0u8; 8];
+    pr[0] = 1; // bWait = NV_TRUE
+    pr[1] = 1; // bManualTimeout = NV_TRUE
+    let _ = fw::wr32(&mut pr, 4, 5_000);
+
+    for t in 0..MAX_TSG {
+        if g.objs.tsg[t].implicit
+            || g.objs.tsg[t].handle == 0
+            || g.objs.tsg[t].client != client
+        {
+            continue;
+        }
+        let handle = g.objs.tsg[t].handle;
+        if g.objs.tsg[t].scheduled {
+            let mut sched = [0u8; 4];
+            match g.rm_control_staged(client, handle, 0xa06c_0101, &mut sched) {
+                Ok(0) => g.objs.tsg[t].mig_paused = true,
+                Ok(st) => {
+                    resume_client_channels(g, client);
+                    return st;
+                }
+                Err(e) => {
+                    resume_client_channels(g, client);
+                    return crate::gsp_route::status_from_err(e.0);
+                }
+            }
+        }
+        let mut p = pr;
+        match g.rm_control_staged(client, handle, nv_rs_core::gpu_nice::CMD_TSG_PREEMPT, &mut p) {
+            Ok(0) => {}
+            Ok(st) => {
+                resume_client_channels(g, client);
+                return st;
+            }
+            Err(e) => {
+                resume_client_channels(g, client);
+                return crate::gsp_route::status_from_err(e.0);
+            }
+        }
+    }
+
+    for c in 0..MAX_CHAN {
+        if g.objs.chan[c].handle == 0 || g.objs.chan[c].client != client {
+            continue;
+        }
+        let tsg = g.objs.chan[c].tsg;
+        let internal_slot = g.objs.chan[c].internal_tsg_slot;
+        if tsg != 0 && internal_slot == 0 {
+            continue;
+        }
+        let handle = g.objs.chan[c].handle;
+        if g.objs.chan[c].scheduled {
+            let mut sched = [0u8; 4];
+            match g.rm_control_staged(client, handle, 0xa06f_0103, &mut sched) {
+                Ok(0) => g.objs.chan[c].mig_paused = true,
+                Ok(st) => {
+                    resume_client_channels(g, client);
+                    return st;
+                }
+                Err(e) => {
+                    resume_client_channels(g, client);
+                    return crate::gsp_route::status_from_err(e.0);
+                }
+            }
+        }
+        if internal_slot != 0 {
+            let ts = (internal_slot - 1) as usize;
+            if ts < MAX_TSG && g.objs.tsg[ts].handle != 0 && g.objs.tsg[ts].client == client {
+                let tsg_handle = g.objs.tsg[ts].handle;
+                let mut p = pr;
+                match g.rm_control_staged(
+                    client,
+                    tsg_handle,
+                    nv_rs_core::gpu_nice::CMD_TSG_PREEMPT,
+                    &mut p,
+                ) {
+                    Ok(0) => {}
+                    Ok(st) => {
+                        resume_client_channels(g, client);
+                        return st;
+                    }
+                    Err(e) => {
+                        resume_client_channels(g, client);
+                        return crate::gsp_route::status_from_err(e.0);
+                    }
+                }
+            }
+        } else {
+            let mut cp = [1u8, 0, 0, 0];
+            match g.rm_control_staged(client, handle, 0xa06f_0115, &mut cp) {
+                Ok(0) | Ok(0x56) => {}
+                Ok(st) => {
+                    resume_client_channels(g, client);
+                    return st;
+                }
+                Err(e) => {
+                    resume_client_channels(g, client);
+                    return crate::gsp_route::status_from_err(e.0);
+                }
+            }
+        }
+    }
+    0
 }

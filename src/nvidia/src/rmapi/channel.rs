@@ -645,6 +645,97 @@ pub trait Engine {
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
     /// (used to roll back partial scatter DMA mappings when a later segment fails).
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
+
+    /// Returns `true` when `(client, handle)` is actively pinned by hardware-owned engine state
+    /// (for example a live GSP-RM channel USERD or error notifier).
+    fn is_memory_hw_pinned(&self, _gpu: u32, _client: u32, _handle: u32) -> bool {
+        false
+    }
+
+    /// Quiesces active GPU channels/groups belonging to `client` on `gpu` before migrating
+    /// memory or rewriting GPU page tables.
+    fn quiesce_for_migration(&mut self, _gpu: u32, _client: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Resumes GPU channels/groups paused by [`Self::quiesce_for_migration`].
+    fn resume_after_migration(&mut self, _gpu: u32, _client: u32) {}
+
+    /// Flushes GPU caches and invalidates MMU TLBs after migration PTE updates or rollback.
+    fn flush_migration(&mut self, _gpu: u32) -> NvStatus {
+        status::OK
+    }
+
+    /// Copies `bytes` from local VRAM `[vram_phys, vram_phys + bytes)` into system-RAM `pages`
+    /// starting at `sys_offset`.
+    fn copy_vram_to_sysmem(
+        &mut self,
+        _gpu: u32,
+        _vram_phys: u64,
+        _pages: u64,
+        _sys_offset: u64,
+        _bytes: u64,
+        _os: &mut dyn super::memory::OsMemory,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Copies `bytes` from system-RAM `pages` starting at `sys_offset` into local VRAM
+    /// `[vram_phys, vram_phys + bytes)`.
+    fn copy_sysmem_to_vram(
+        &mut self,
+        _gpu: u32,
+        _pages: u64,
+        _sys_offset: u64,
+        _vram_phys: u64,
+        _bytes: u64,
+        _os: &mut dyn super::memory::OsMemory,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Maps `page_count` 4 KiB pages of `os_token` at `va` with explicit `pte_kind`.
+    fn map_default_sysmem_kind(
+        &mut self,
+        gpu: u32,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        _pte_kind: u8,
+    ) -> NvStatus {
+        self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+    }
+
+    /// Rewrites an existing `DmaMapping` in-place to point at `pages` in system RAM.
+    fn remap_dma_to_sysmem(
+        &mut self,
+        gpu: u32,
+        dm: &super::memory::DmaMapping,
+        pages: u64,
+    ) -> NvStatus {
+        self.map_default_sysmem_kind(
+            gpu,
+            dm.base,
+            pages,
+            dm.mem_offset / 0x1000,
+            dm.mapped_size / 0x1000,
+            dm.pte_kind,
+        )
+    }
+
+    /// Rewrites a sub-range `[va_delta, va_delta + chunk)` of an existing `DmaMapping` in-place
+    /// to point at local VRAM `[vram_phys, vram_phys + chunk)`.
+    fn remap_dma_to_vram(
+        &mut self,
+        gpu: u32,
+        dm: &super::memory::DmaMapping,
+        vram_phys: u64,
+        chunk: u64,
+        va_delta: u64,
+    ) -> NvStatus {
+        self.map_default_vram(gpu, dm.base + va_delta, vram_phys, chunk, dm.pte_kind)
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -1505,7 +1596,7 @@ impl<A: RmAlloc> Table<A> {
     /// a Memory object. A handle that names no usable memory leaves the channel without
     /// a notifier (the original only asserts), except non-contiguous scattered video memory
     /// which is explicitly rejected so notifications are never silently dropped.
-    fn notifier(
+    pub(crate) fn notifier(
         resolver: &dyn Resolver,
         client: u32,
         handle: u32,
@@ -1536,6 +1627,13 @@ impl<A: RmAlloc> Table<A> {
                 memory: handle,
                 pages: 0,
                 video: Some(offset),
+                size: memory.size,
+                kernel_mapped: false,
+            })),
+            Backing::Gtt { pages, .. } => Ok(Some(Notifier {
+                memory: handle,
+                pages,
+                video: None,
                 size: memory.size,
                 kernel_mapped: false,
             })),
@@ -5962,6 +6060,7 @@ mod unit_tests {
                 size: 0x1000,
                 p2p: 0,
                 duped: false,
+                pinned: false,
                 backing: Backing::System {
                     pages: 0x77,
                     contiguous: false,
@@ -5980,6 +6079,7 @@ mod unit_tests {
                 size: 0x1000,
                 p2p: 0,
                 duped: false,
+                pinned: false,
                 backing: Backing::Video {
                     offset: 0x88_0000,
                     bytes: 0x1000,

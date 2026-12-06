@@ -253,6 +253,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
         let mut ab_bufs = [core::mem::MaybeUninit::<(u32, u32)>::uninit();
             nv_rs_core::uvm::interface_dispatch::MAX_UVM_ACCESS_BITS_BUFS];
         let ab_count = {
+            #[cfg(not(nv_rs_edu_guest))]
+            let _node_guard = RmapiNodeLockGuard::acquire();
             let _guard = LockGuard::acquire();
             let iface = iface_mut();
             while let Some(ch) = iface.next_channel_in_device(device) {
@@ -262,6 +264,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_device_destroy(device: u64) {
             }
             while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
                 teardown_p2p_devices(iface, dev1, dev2);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            while let Some((gpu, backing)) = iface.take_duped_retained_backing(device) {
+                crate::rmapi_node::release_uvm_memory_locked(gpu, backing);
             }
             let ab_count = iface.collect_access_bits_bufs_for_device(device, &mut ab_bufs);
             iface.device_destroy(device);
@@ -1028,6 +1034,30 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_allocation(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct RmapiNodeLockGuard;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RmapiNodeLockGuard {
+    unsafe fn acquire() -> Self {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for RmapiNodeLockGuard {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
@@ -1048,15 +1078,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
         if duped_handle_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         #[cfg(not(nv_rs_edu_guest))]
-        let mem_lookup = crate::rmapi_node::lookup_memory(user_client, user_memory);
+        let mem_lookup = crate::rmapi_node::peek_memory_locked(user_client, user_memory);
         #[cfg(nv_rs_edu_guest)]
         let mem_lookup: Option<(bool, u32, u64, u64, u8)> = None;
 
         match iface.dup_memory(device, user_client, user_memory) {
             Ok(h) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(retained) =
+                    crate::rmapi_node::retain_uvm_memory_locked(user_client, user_memory)
+                {
+                    iface.set_duped_retained_backing(device, h, retained);
+                }
                 *duped_handle_out = h;
                 let (kind, sysmem, dev_desc, contig, page_size, phys_addr, size, uuid) =
                     if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind)) = mem_lookup {
@@ -1125,8 +1163,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_free_duped_handle(device: u64, duped_handle: u32) -> u32 {
     unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
-        iface_mut().free_duped_handle(device, duped_handle).0
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((gpu, backing)) = iface.take_duped_retained_backing_for_handle(device, duped_handle)
+        {
+            crate::rmapi_node::release_uvm_memory_locked(gpu, backing);
+        }
+        iface.free_duped_handle(device, duped_handle).0
     }
 }
 
@@ -1510,6 +1556,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         if num_written_out.is_null() || num_remaining_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         if let Err(st) = iface.get_external_alloc_ptes(va_space, duped_handle, offset, size) {
@@ -1533,7 +1581,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
                 if let Some((is_video, mem_gpu_id, token_or_vram, total_sz, obj_kind)) =
-                    crate::rmapi_node::lookup_memory(user_client, user_obj)
+                    crate::rmapi_node::peek_memory_locked(user_client, user_obj)
                 {
                     if total_sz > 0 {
                         let Some(req_end) = offset.checked_add(size) else {
@@ -1684,6 +1732,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
         if num_written_out.is_null() || num_remaining_out.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let _node_guard = RmapiNodeLockGuard::acquire();
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         if let Err(st) = iface.get_external_alloc_phys_addrs(va_space, duped_handle, offset, size) {
@@ -1706,7 +1756,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
                 if let Some((is_video, _mem_gpu_id, token_or_vram, total_sz, _kind)) =
-                    crate::rmapi_node::lookup_memory(user_client, user_obj)
+                    crate::rmapi_node::peek_memory_locked(user_client, user_obj)
                 {
                     if total_sz > 0 {
                         let Some(req_end) = offset.checked_add(size) else {

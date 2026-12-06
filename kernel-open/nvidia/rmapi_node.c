@@ -116,6 +116,62 @@ struct nv_rs_rmapi_cpu_info {
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+struct nv_rs_gtt_stats {
+    u64 gtt_allocations;
+    u64 gtt_bytes_current;
+    u64 evictions;
+    u64 evicted_bytes_current;
+    u64 promotions;
+    u64 migration_failures;
+};
+extern u32 nv_rs_alloc_reg_refcount(u64 token);
+
+static u64 nv_rs_read_le64(const u8 *p)
+{
+    return (u64)p[0] | ((u64)p[1] << 8) | ((u64)p[2] << 16) | ((u64)p[3] << 24) |
+           ((u64)p[4] << 32) | ((u64)p[5] << 40) | ((u64)p[6] << 48) | ((u64)p[7] << 56);
+}
+
+static void nv_rs_set_gtt_policy_locked(void *state, bool gtt_on, bool evict_on)
+{
+    u8 buf[2] = { gtt_on ? 1 : 0, evict_on ? 1 : 0 };
+    struct nv_rs_rmapi_write writes_dummy;
+    u32 write_count = 0;
+
+    if (!state)
+        return;
+    (void)nv_rs_rmapi_execute(state, ~0ULL - 1ULL, 0, true, false, 0,
+                              0xffffc618u, buf, sizeof(buf), NULL, 0, NULL, 0,
+                              &writes_dummy, &write_count);
+}
+
+static bool nv_rs_get_gtt_stats_locked(void *state, bool *gtt_out, bool *evict_out,
+                                       struct nv_rs_gtt_stats *out)
+{
+    u8 buf[64] = { 0 };
+    struct nv_rs_rmapi_write writes_dummy;
+    u32 write_count = 0;
+
+    if (!state)
+        return false;
+    if (nv_rs_rmapi_execute(state, ~0ULL - 1ULL, 0, true, false, 0,
+                            0xffffc619u, buf, sizeof(buf), NULL, 0, NULL, 0,
+                            &writes_dummy, &write_count) != 0)
+        return false;
+    if (gtt_out)
+        *gtt_out = nv_rs_read_le64(buf + 0) != 0;
+    if (evict_out)
+        *evict_out = nv_rs_read_le64(buf + 8) != 0;
+    if (out) {
+        out->gtt_allocations = nv_rs_read_le64(buf + 16);
+        out->gtt_bytes_current = nv_rs_read_le64(buf + 24);
+        out->evictions = nv_rs_read_le64(buf + 32);
+        out->evicted_bytes_current = nv_rs_read_le64(buf + 40);
+        out->promotions = nv_rs_read_le64(buf + 48);
+        out->migration_failures = nv_rs_read_le64(buf + 56);
+    }
+    return true;
+}
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -822,6 +878,47 @@ MODULE_PARM_DESC(force_p2p,
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
 
 /*
+ * Opt-in GPU-accessible system memory (GTT) spillover and LRU VRAM eviction
+ * for 0x40 allocations (#618). Both default off to preserve stock behavior.
+ */
+static bool gtt;
+static bool vram_eviction;
+
+static int nv_rs_gtt_param_set(const char *val, const struct kernel_param *kp)
+{
+    bool parsed = false;
+    struct kernel_param tmp = *kp;
+    int rc;
+
+    tmp.arg = &parsed;
+    rc = param_set_bool(val, &tmp);
+    if (rc)
+        return rc;
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+        return -ERESTARTSYS;
+    WRITE_ONCE(*(bool *)kp->arg, parsed);
+    if (nv_rs_rmapi_state)
+        nv_rs_set_gtt_policy_locked(nv_rs_rmapi_state, READ_ONCE(gtt), READ_ONCE(vram_eviction));
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_gtt_param_ops = {
+    .set = nv_rs_gtt_param_set,
+    .get = param_get_bool,
+};
+
+module_param_cb(gtt, &nv_rs_gtt_param_ops, &gtt, 0644);
+MODULE_PARM_DESC(gtt,
+                 "Allow relocatable 0x40 allocations to spill into DMA-mapped system RAM when VRAM is full (default 0)");
+module_param_cb(NVreg_EnableGTT, &nv_rs_gtt_param_ops, &gtt, 0644);
+
+module_param_cb(vram_eviction, &nv_rs_gtt_param_ops, &vram_eviction, 0644);
+MODULE_PARM_DESC(vram_eviction,
+                 "Evict cold relocatable 0x40 allocations from VRAM to system RAM under memory pressure (default 0)");
+module_param_cb(NVreg_EnableVramEviction, &nv_rs_gtt_param_ops, &vram_eviction, 0644);
+
+/*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
  *   620 (default) = 620.70.06 MCTP+NVDM+GMCAPI framing & firmware paths
  *   580           = 580.178.04 legacy 0x30 XOR-checksum framing & firmware paths
@@ -1014,6 +1111,8 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                "EnableGpuFirmwareLogs: 2\n"
                "OpenRmEnableUnsupportedGpus: 1\n"
                "DmaRemapPeerMmio: 1\n"
+               "EnableGTT: %u\n"
+               "EnableVramEviction: %u\n"
                "CoherentGPUMemoryMode: \"\"\n"
                "RegistryDwords: \"%s\"\n"
                "RegistryDwordsPerDevice: \"%s\"\n"
@@ -1024,8 +1123,42 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
                enable_msi,
                nv_rs_unpriv_profiling() ? 0u : 1u,
                enable_gpu_fw,
+               READ_ONCE(gtt) ? 1u : 0u,
+               READ_ONCE(vram_eviction) ? 1u : 0u,
                reg_dwords ? reg_dwords : "",
                reg_dwords_per_dev ? reg_dwords_per_dev : "");
+    return 0;
+}
+
+static int nv_rs_proc_vram_oversub_show(struct seq_file *m, void *v)
+{
+    struct nv_rs_gtt_stats stats = { 0 };
+    bool gtt_on = READ_ONCE(gtt);
+    bool evict_on = gtt_on && READ_ONCE(vram_eviction);
+
+    (void)v;
+    if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
+        return -ERESTARTSYS;
+    if (nv_rs_rmapi_state)
+        (void)nv_rs_get_gtt_stats_locked(nv_rs_rmapi_state, &gtt_on, &evict_on, &stats);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    seq_printf(m,
+               "gtt: %u\n"
+               "vram_eviction: %u\n"
+               "gtt_allocations: %llu\n"
+               "gtt_bytes_current: %llu\n"
+               "evictions: %llu\n"
+               "evicted_bytes_current: %llu\n"
+               "promotions: %llu\n"
+               "migration_failures: %llu\n",
+               gtt_on ? 1u : 0u,
+               evict_on ? 1u : 0u,
+               (unsigned long long)stats.gtt_allocations,
+               (unsigned long long)stats.gtt_bytes_current,
+               (unsigned long long)stats.evictions,
+               (unsigned long long)stats.evicted_bytes_current,
+               (unsigned long long)stats.promotions,
+               (unsigned long long)stats.migration_failures);
     return 0;
 }
 
@@ -1727,6 +1860,7 @@ static void nv_rs_proc_init(void)
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
     proc_create_single("registry", 0444, nv_rs_proc_nvidia, nv_rs_proc_registry_show);
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
+    proc_create_single("vram-oversub", 0444, nv_rs_proc_nvidia, nv_rs_proc_vram_oversub_show);
     proc_create("gpu-prio", 0666, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
     if (kern_path("/proc/driver/nvidia-caps", LOOKUP_FOLLOW, &existing) == 0) {
@@ -1935,6 +2069,8 @@ void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
                                u32 caching);
+u32 nv_rs_rmapi_os_add_gtt_context(u32 gpu_id, s32 descriptor, u32 protection, u64 token,
+                                   u64 page_index, u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
@@ -1952,6 +2088,7 @@ void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
 void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
+u32 nv_rs_rmapi_os_kernel_read(u64 token, u64 offset, u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
@@ -3367,6 +3504,37 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
     return rc;
 }
 
+/* Kernel read from a system-memory / GTT allocation (used when promoting GTT back to VRAM). */
+u32 nv_rs_rmapi_os_kernel_read(u64 token, u64 offset, u8 *bytes, size_t length)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 total;
+    u32 rc = 0;
+
+    if (!bytes)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        total = alloc->count << PAGE_SHIFT;
+        if (offset > total || length > total - offset) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            if (!alloc->kernel) {
+                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+                if (!alloc->kernel)
+                    rc = NV_RS_STATUS_NO_MEMORY;
+            }
+            if (!rc)
+                memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
 /* Resolves the physical address of one 4 KiB page of a 0x3e system-memory allocation. */
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
 {
@@ -3765,6 +3933,59 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
     return status;
 }
 
+static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u32 gpu_id);
+
+/* Attaches a CPU mmap context for a Backing::Gtt 0x40 object, accepting either /dev/nvidiactl
+ * or the /dev/nvidia<N> device node matching `gpu_id`. */
+u32 nv_rs_rmapi_os_add_gtt_context(u32 gpu_id, s32 descriptor, u32 protection, u64 token,
+                                   u64 page_index, u32 caching)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_rmapi_file *context;
+    struct file *target = fget(descriptor);
+    u32 status = 0;
+
+    if (!target)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    context = target->private_data;
+    if (!context ||
+        !(target->f_op == &nv_rs_rmapi_operations ||
+          (target->f_op == &nv_rs_rmapi_gpu_operations &&
+           nv_rs_rmapi_context_on_gpu(context, gpu_id) &&
+           nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)))) {
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        struct nv_rs_rmapi_alloc *retained = NULL;
+        int rc = 0;
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        alloc = nv_rs_rmapi_alloc_find(token);
+        if (!alloc || alloc->external_dma || page_index >= alloc->count) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            retained = nv_rs_alloc_reg_retain(token);
+            if (!retained) {
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                status = NV_RS_STATUS_INVALID_ARGUMENT;
+            } else {
+                rc = nv_rs_file_map_insert_alloc(context->owner, retained, page_index,
+                                                 protection, caching);
+                mutex_unlock(&nv_rs_rmapi_alloc_lock);
+                if (rc == 1) {
+                    nv_rs_rmapi_alloc_put(retained);
+                    status = NV_RS_STATUS_STATE_IN_USE;
+                } else if (rc < 0) {
+                    nv_rs_rmapi_alloc_put(retained);
+                    status = NV_RS_STATUS_NO_MEMORY;
+                }
+            }
+        }
+    }
+    fput(target);
+    return status;
+}
+
 /* The offsets the map functions below receive are relative to the BARs of the GPU that
  * owns the object (`gpu_id`), but they are checked against and mapped from the BARs of the
  * device node the descriptor names. The open layer's nvidia_mmap checks an absolute
@@ -3777,7 +3998,33 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
     if (context->gpu < 0 || context->gpu >= NV_RS_RMAPI_MAX_GPUS)
         return false;
     node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-    return node->live && node->gpu_id == gpu_id;
+    return node->live && node->generation == context->generation && node->gpu_id == gpu_id;
+}
+
+bool nv_rs_rmapi_os_has_external_refs(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    bool busy = false;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || nv_rs_alloc_reg_refcount(token) > 1) {
+        busy = true;
+    }
+#ifndef NV_RS_PCI_TEST_EDU
+    else if (!alloc->external_dma && alloc->pages) {
+        u64 i;
+        for (i = 0; i < alloc->count; i++) {
+            struct page *pg = alloc->pages[i];
+            if (pg && (page_mapcount(pg) > 0 || page_count(pg) > 1)) {
+                busy = true;
+                break;
+            }
+        }
+    }
+#endif
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return busy;
 }
 
 /* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
@@ -6334,6 +6581,7 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_set_gtt_policy_locked(state, READ_ONCE(gtt), READ_ONCE(vram_eviction));
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);

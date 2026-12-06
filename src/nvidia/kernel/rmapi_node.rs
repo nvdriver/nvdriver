@@ -627,10 +627,14 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     }
 }
 
-/// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
+/// Cross-node read-only lookup of a `0x3e`, `0x40`, or `0x71` memory object for `/dev/nvidia-rs-uvm`.
+/// Caller must hold `nv_rs_rmapi_lock`.
 /// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u32, u64, u64, u8)> {
+pub(crate) unsafe fn peek_memory_locked(
+    client: u32,
+    handle: u32,
+) -> Option<(bool, u32, u64, u64, u8)> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -642,10 +646,73 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
             | nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
                 Some((false, obj.gpu, pages, obj.size, 0))
             }
+            nv_rs_core::rmapi::memory::Backing::Gtt {
+                pages, pte_kind, ..
+            } => Some((false, obj.gpu, pages, obj.size, pte_kind)),
             nv_rs_core::rmapi::memory::Backing::Video {
                 offset, pte_kind, ..
             } => Some((true, obj.gpu, offset, obj.size, pte_kind)),
             _ => None,
+        }
+    }
+}
+
+/// Retains an export pin on `(client, handle)`'s backing for `/dev/nvidia-rs-uvm` so VRAM eviction,
+/// GTT promotion, and premature backing release are blocked until [`release_uvm_memory_locked`].
+/// Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retain_uvm_memory_locked(
+    client: u32,
+    handle: u32,
+) -> Option<(u32, nv_rs_core::rmapi::memory::Backing)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &mut *ptr;
+        let obj = node.classes.memory.find(client, handle)?;
+        if !matches!(
+            obj.backing,
+            nv_rs_core::rmapi::memory::Backing::System { .. }
+                | nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                | nv_rs_core::rmapi::memory::Backing::Gtt { .. }
+                | nv_rs_core::rmapi::memory::Backing::Video { .. }
+        ) {
+            return None;
+        }
+        node.classes.memory.pin_export(obj.gpu, obj.backing);
+        Some((obj.gpu, obj.backing))
+    }
+}
+
+/// Releases an export pin retained via [`retain_uvm_memory_locked`] and frees orphaned backing if
+/// no other references remain. Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_uvm_memory_locked(
+    gpu: u32,
+    backing: nv_rs_core::rmapi::memory::Backing,
+) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        node.classes.memory.unpin_export(gpu, backing);
+        if !node.classes.memory.has_backing_ref(gpu, backing) {
+            node.classes.memory.release_video_scatter(backing);
+            let dummy = nv_rs_core::rmapi::memory::Object {
+                client: 0,
+                handle: 0,
+                gpu,
+                size: 0,
+                duped: false,
+                p2p: 0,
+                pinned: false,
+                backing,
+            };
+            nv_rs_core::rmapi::memory::release(&dummy, &mut memory_os::KernelOs);
         }
     }
 }
@@ -3455,6 +3522,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
                 },
                 p2p: 0,
                 duped: false,
+                pinned: false,
             })
             .is_err()
         {
@@ -3880,6 +3948,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             gpu_access,
             pinned: false,
         };
+        if owner == u64::MAX - 1 && admin && !control_node {
+            if escape == 0xffff_c618 {
+                if top.len() < 2 {
+                    return EINVAL;
+                }
+                (&mut *node).set_gtt_policy(top[0] != 0, top[1] != 0);
+                return 0;
+            }
+            if escape == 0xffff_c619 {
+                if top.len() < 64 {
+                    return EINVAL;
+                }
+                let p = (&*node).classes.memory.policy();
+                let s = (&*node).gtt_stats();
+                top[0..8].copy_from_slice(&(u64::from(p.gtt)).to_le_bytes());
+                top[8..16].copy_from_slice(&(u64::from(p.vram_eviction)).to_le_bytes());
+                top[16..24].copy_from_slice(&s.gtt_allocations.to_le_bytes());
+                top[24..32].copy_from_slice(&s.gtt_bytes_current.to_le_bytes());
+                top[32..40].copy_from_slice(&s.evictions.to_le_bytes());
+                top[40..48].copy_from_slice(&s.evicted_bytes_current.to_le_bytes());
+                top[48..56].copy_from_slice(&s.promotions.to_le_bytes());
+                top[56..64].copy_from_slice(&s.migration_failures.to_le_bytes());
+                return 0;
+            }
+        }
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {

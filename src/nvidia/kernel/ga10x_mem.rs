@@ -45,6 +45,21 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_copy_from_vram(
+        pci: *mut c_void,
+        offset: u64,
+        dst: *mut u8,
+        bytes: u64,
+    ) -> i32;
+    fn nv_rs_pci_bar1_copy_to_vram(
+        pci: *mut c_void,
+        offset: u64,
+        src: *const u8,
+        bytes: u64,
+    ) -> i32;
+    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
+        -> u32;
+    fn nv_rs_rmapi_os_kernel_read(token: u64, offset: u64, bytes: *mut u8, length: usize) -> u32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
@@ -244,6 +259,20 @@ impl Ga10xMem {
         PRAMIN + (fb & 0xffff) as u32
     }
 
+    fn window_checked(&self, fb: u64) -> Result<u32, i32> {
+        let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
+        let reg = if self.v3 {
+            XAL_EP_BAR0_WINDOW
+        } else {
+            PBUS_BAR0_WINDOW
+        };
+        if self.regs.rd_checked(reg)? != want {
+            self.regs.wr_checked(reg, want)?;
+            let _ = self.regs.rd_checked(reg)?;
+        }
+        Ok(PRAMIN + (fb & 0xffff) as u32)
+    }
+
     pub fn rd32(&self, fb: u64) -> u32 {
         let a = self.window(fb);
         self.regs.rd(a)
@@ -252,6 +281,16 @@ impl Ga10xMem {
     pub fn wr32(&self, fb: u64, v: u32) {
         let a = self.window(fb);
         self.regs.wr(a, v);
+    }
+
+    pub fn rd32_checked(&self, fb: u64) -> Result<u32, i32> {
+        let a = self.window_checked(fb)?;
+        self.regs.rd_checked(a)
+    }
+
+    pub fn wr32_checked(&self, fb: u64, v: u32) -> Result<(), i32> {
+        let a = self.window_checked(fb)?;
+        self.regs.wr_checked(a, v)
     }
 
     /// Writes `words` sequentially within a single 64 KiB BAR0 window (or via BAR1 WC when in kernel pool).
@@ -280,11 +319,13 @@ impl Ga10xMem {
     pub fn fb_flush(&self) -> Result<(), i32> {
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            if unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) } != 0 {
+                return Err(EIO);
+            }
         }
-        self.regs.wr(0x7_0000, 1);
+        self.regs.wr_checked(0x7_0000, 1)?;
         for _ in 0..1000 {
-            if self.regs.rd(0x7_0000) & 3 == 0 {
+            if self.regs.rd_checked(0x7_0000)? & 3 == 0 {
                 return Ok(());
             }
         }
@@ -775,6 +816,121 @@ impl Ga10xMem {
         Ok(())
     }
 
+    #[inline(never)]
+    pub fn copy_vram_to_sysmem(
+        &self,
+        mut vram_phys: u64,
+        token: u64,
+        mut sys_off: u64,
+        mut bytes: u64,
+    ) -> Result<(), i32> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let buf = crate::ga10x_gsp::alloc_zeroed(0x1000);
+        if buf.is_null() {
+            return Err(ENOMEM);
+        }
+        let mut res = Ok(());
+        while bytes > 0 {
+            let chunk = bytes.min(0x1000);
+            let bar1_ok = vram_phys
+                .checked_add(chunk)
+                .is_some_and(|end| end <= self.bar1_mapped)
+                && (chunk & 3) == 0
+                && (vram_phys & 3) == 0
+                && unsafe { nv_rs_pci_bar1_copy_from_vram(self.regs.0, vram_phys, buf, chunk) }
+                    == 0;
+            if !bar1_ok {
+                let mut off = 0u64;
+                while off < chunk {
+                    let w = match self.rd32_checked(vram_phys + off) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    };
+                    let le = w.to_le_bytes();
+                    let rem = (chunk - off).min(4) as usize;
+                    for (j, &b) in le.iter().take(rem).enumerate() {
+                        unsafe { *buf.add(off as usize + j) = b };
+                    }
+                    off += rem as u64;
+                }
+                if res.is_err() {
+                    break;
+                }
+            }
+            if unsafe { nv_rs_rmapi_os_kernel_write(token, sys_off, buf, chunk as usize) } != 0 {
+                res = Err(EIO);
+                break;
+            }
+            vram_phys += chunk;
+            sys_off += chunk;
+            bytes -= chunk;
+        }
+        crate::ga10x_gsp::free(buf);
+        res
+    }
+
+    #[inline(never)]
+    pub fn copy_sysmem_to_vram(
+        &self,
+        token: u64,
+        mut sys_off: u64,
+        mut vram_phys: u64,
+        mut bytes: u64,
+    ) -> Result<(), i32> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let buf = crate::ga10x_gsp::alloc_zeroed(0x1000);
+        if buf.is_null() {
+            return Err(ENOMEM);
+        }
+        let mut res = Ok(());
+        while bytes > 0 {
+            let chunk = bytes.min(0x1000);
+            if unsafe { nv_rs_rmapi_os_kernel_read(token, sys_off, buf, chunk as usize) } != 0 {
+                res = Err(EIO);
+                break;
+            }
+            let bar1_ok = vram_phys
+                .checked_add(chunk)
+                .is_some_and(|end| end <= self.bar1_mapped)
+                && (chunk & 3) == 0
+                && (vram_phys & 3) == 0
+                && unsafe { nv_rs_pci_bar1_copy_to_vram(self.regs.0, vram_phys, buf, chunk) } == 0;
+            if !bar1_ok {
+                let mut off = 0u64;
+                while off < chunk {
+                    let mut le = [0u8; 4];
+                    let rem = (chunk - off).min(4) as usize;
+                    for (j, b) in le.iter_mut().take(rem).enumerate() {
+                        *b = unsafe { *buf.add(off as usize + j) };
+                    }
+                    if let Err(e) = self.wr32_checked(vram_phys + off, u32::from_le_bytes(le)) {
+                        res = Err(e);
+                        break;
+                    }
+                    off += rem as u64;
+                }
+                if res.is_err() {
+                    break;
+                }
+            }
+            vram_phys += chunk;
+            sys_off += chunk;
+            bytes -= chunk;
+        }
+        crate::ga10x_gsp::free(buf);
+        if res.is_ok() {
+            res = self.fb_flush();
+        }
+        res
+    }
+
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
     fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
@@ -786,17 +942,24 @@ impl Ga10xMem {
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
         }
-        self.wr32(va, 0x6a10_2b1a);
-        let (mut got, mut flush) = (0u32, 0u32);
-        unsafe {
-            nv_rs_pci_bar1_read32(pci, 0, &mut got);
-            nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1);
-            nv_rs_pci_bar1_read32(pci, 4, &mut flush);
-            nv_rs_pci_bar1_unmap(pci);
+        let mut got = 0u32;
+        let mut flush = 0u32;
+        let mut io_res = self.wr32_checked(va, 0x6a10_2b1a);
+        if io_res.is_ok() {
+            unsafe {
+                if nv_rs_pci_bar1_read32(pci, 0, &mut got) != 0
+                    || nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1) != 0
+                    || nv_rs_pci_bar1_read32(pci, 4, &mut flush) != 0
+                {
+                    io_res = Err(EIO);
+                }
+            }
         }
-        let back = self.rd32(va + 4);
-        self.wr32(va, 0);
-        self.wr32(va + 4, 0);
+        unsafe { nv_rs_pci_bar1_unmap(pci) };
+        io_res?;
+        let back = self.rd32_checked(va + 4)?;
+        self.wr32_checked(va, 0)?;
+        self.wr32_checked(va + 4, 0)?;
         crate::ga10x_gsp::note(
             pci,
             b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
@@ -1165,6 +1328,12 @@ impl Ga10xMem {
         pages_n: u64,
         kind: u8,
     ) -> Result<(), i32> {
+        if self.v3 {
+            for i in 0..pages_n {
+                self.map4k_kind(root, va + (i << 12), phys_start + (i << 12), false, kind)?;
+            }
+            return Ok(());
+        }
         let flags = 1u64 | (u64::from(kind) << 56);
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
@@ -1248,6 +1417,12 @@ impl Ga10xMem {
         dmas: &[u64],
         kind: u8,
     ) -> Result<(), i32> {
+        if self.v3 {
+            for (i, &dma) in dmas.iter().enumerate() {
+                self.map4k_kind(root, va + ((i as u64) << 12), dma, true, kind)?;
+            }
+            return Ok(());
+        }
         let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
         let total = dmas.len() as u64;
         let mut done = 0u64;
@@ -1449,6 +1624,30 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        if self.v3 {
+            let fill_val = if restore_sparse { 0x8u64 } else { 0u64 }; // mmu_v3::make_sparse_pte()
+            for i in 0..pages_n {
+                let cur_va = va + (i << 12);
+                if fill_val == 0 {
+                    self.unmap4k(root, cur_va);
+                } else {
+                    let (dirs, n) = self.dirs(cur_va);
+                    let mut pt = root;
+                    let mut found = true;
+                    for &off in &dirs[..n] {
+                        let Some(child) = self.pde_target(self.rd64(pt + off)) else {
+                            found = false;
+                            break;
+                        };
+                        pt = child;
+                    }
+                    if found {
+                        self.wr64(pt + ((cur_va >> 12) & 0x1ff) * 8, fill_val);
+                    }
+                }
+            }
+            return Ok(());
+        }
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;

@@ -324,6 +324,7 @@ struct DupedHandleSlot {
     device_handle: u64,
     user_client: u32,
     user_object: u32,
+    retained_backing: Option<(u32, crate::rmapi::memory::Backing)>,
 }
 
 #[allow(dead_code)]
@@ -1575,11 +1576,53 @@ impl UvmInterfaceRegistry {
                     device_handle: device,
                     user_client,
                     user_object: user_memory,
+                    retained_backing: None,
                 });
                 return Ok(handle);
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    pub fn set_duped_retained_backing(
+        &mut self,
+        device: u64,
+        duped_handle: u32,
+        retained: (u32, crate::rmapi::memory::Backing),
+    ) {
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.device_handle == device && slot.handle == duped_handle {
+                slot.retained_backing = Some(retained);
+                return;
+            }
+        }
+    }
+
+    pub fn take_duped_retained_backing_for_handle(
+        &mut self,
+        device: u64,
+        duped_handle: u32,
+    ) -> Option<(u32, crate::rmapi::memory::Backing)> {
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.device_handle == device && slot.handle == duped_handle {
+                return slot.retained_backing.take();
+            }
+        }
+        None
+    }
+
+    pub fn take_duped_retained_backing(
+        &mut self,
+        device: u64,
+    ) -> Option<(u32, crate::rmapi::memory::Backing)> {
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.device_handle == device {
+                if let Some(b) = slot.retained_backing.take() {
+                    return Some(b);
+                }
+            }
+        }
+        None
     }
 
     /// `nvUvmInterfaceFreeDupedHandle` (`nv_uvm_interface.c:779-792`).

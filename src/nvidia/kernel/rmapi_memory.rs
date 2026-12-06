@@ -56,6 +56,15 @@ unsafe extern "C" {
         page_index: u64,
         caching: u32,
     ) -> u32;
+    fn nv_rs_rmapi_os_add_gtt_context(
+        gpu_id: u32,
+        descriptor: i32,
+        protection: u32,
+        token: u64,
+        page_index: u64,
+        caching: u32,
+    ) -> u32;
+    fn nv_rs_rmapi_os_has_external_refs(token: u64) -> bool;
     fn nv_rs_rmapi_os_map_register(
         gpu_id: u32,
         offset: u64,
@@ -125,6 +134,13 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
@@ -254,6 +270,47 @@ impl OsMemory for KernelOs {
                 context.caching,
             )
         })
+    }
+    fn add_gtt_context(&mut self, gpu: u32, context: &MappingContext) -> NvStatus {
+        NvStatus(unsafe {
+            nv_rs_rmapi_os_add_gtt_context(
+                gpu,
+                context.descriptor,
+                context.protection,
+                context.pages,
+                context.page_index,
+                context.caching,
+            )
+        })
+    }
+    fn preflight_dma_pages(
+        &mut self,
+        gpu: u32,
+        pages: OsToken,
+        count: u64,
+    ) -> Result<(), NvStatus> {
+        let mut done = 0u64;
+        let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
+        while done < count {
+            let n = (count - done).min(64);
+            let st = unsafe {
+                nv_rs_rmapi_os_page_dma_batch(
+                    gpu,
+                    pages,
+                    done,
+                    n,
+                    batch.as_mut_ptr().cast::<u64>(),
+                )
+            };
+            if st != 0 {
+                return Err(NvStatus(st));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    fn has_external_alloc_refs(&self, pages: OsToken) -> bool {
+        unsafe { nv_rs_rmapi_os_has_external_refs(pages) }
     }
     /// Pins user-space pages for class 0x71 (`NV01_MEMORY_SYSTEM_OS_DESCRIPTOR`).
     fn lock_user_pages(
@@ -862,6 +919,16 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_for_each(
 pub unsafe extern "C" fn nv_rs_alloc_reg_total_pages() -> u64 {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
     ledger.total_pages()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_refcount(token: u64) -> u32 {
+    let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
+    let idx = (token & 0xffff_ffff) as usize;
+    match slots.as_slice().get(idx) {
+        Some(Some(rec)) if rec.token == token => rec.users,
+        _ => 0,
+    }
 }
 
 #[unsafe(no_mangle)]

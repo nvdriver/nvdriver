@@ -472,6 +472,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.version_store().copy_version(out)
     }
 
+    pub fn set_gtt_policy(&mut self, gtt: bool, vram_eviction: bool) {
+        self.classes
+            .memory
+            .set_policy(memory::GttPolicy { gtt, vram_eviction });
+    }
+
+    pub fn gtt_stats(&self) -> memory::GttStats {
+        self.classes.memory.gtt_stats()
+    }
+
+    pub fn evict_video_object(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+    ) -> NvStatus {
+        let Some(obj) = self.classes.memory.find(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        match bound.evict_video_object(obj.gpu, client, handle) {
+            Ok(true) => status::OK,
+            Ok(false) => status::STATE_IN_USE,
+            Err(st) => st,
+        }
+    }
+
+    pub fn promote_gtt_object(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+    ) -> NvStatus {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        match bound.promote_gtt_to_vram(client, handle) {
+            Ok(true) => status::OK,
+            Ok(false) => status::NO_MEMORY,
+            Err(st) => st,
+        }
+    }
+
     fn copy_negotiated_version(&self, owner: u64, out: &mut [u8; 64]) -> usize {
         for entry in self.negotiated_versions.iter().flatten() {
             if entry.owner == owner {
@@ -1107,6 +1162,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     },
                     p2p: 0,
                     duped: false,
+                    pinned: false,
                 }
             }
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
@@ -1137,8 +1193,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if !self.classes.memory.mapping_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.memory.touch_lru(client, handle);
         match object.backing {
-            Backing::System { pages, .. } => {
+            Backing::System { pages, .. } | Backing::Gtt { pages, .. } => {
+                let is_gtt = matches!(object.backing, Backing::Gtt { .. });
                 let flags = match memory::map_direct(flags) {
                     Ok(flags) => flags,
                     Err(status) => return status,
@@ -1181,7 +1239,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os.user_unmap(pages, address);
                     return status::OBJECT_NOT_FOUND;
                 };
-                let result = os.add_context(&MappingContext {
+                let ctx = MappingContext {
                     descriptor,
                     protection: memory::map_protection(flags),
                     pages,
@@ -1192,7 +1250,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     area_base: base,
                     area_size: ((address & 0xfff) + length).div_ceil(0x1000) * 0x1000,
                     caching: flags >> 23 & 7,
-                });
+                };
+                let result = if is_gtt {
+                    os.add_gtt_context(object.gpu, &ctx)
+                } else {
+                    os.add_context(&ctx)
+                };
                 if result != status::OK {
                     os.user_unmap(pages, address);
                     return result;
@@ -1355,13 +1418,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::OK;
         }
         let is_kernel = mapping.kernel;
+        self.classes.memory.touch_lru(client, handle);
         match self
             .classes
             .memory
             .find(client, handle)
             .map(|object| (object.gpu, object.backing))
         {
-            Some((_, Backing::System { pages, .. })) => {
+            Some((_, Backing::System { pages, .. } | Backing::Gtt { pages, .. })) => {
                 if !is_kernel {
                     os.user_unmap(pages, mapping.address);
                 }
@@ -1419,6 +1483,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `dmaOffset` is at `+0x30`, `status` is at `+0x38`.
     fn map_memory_dma(
         &mut self,
+        os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
         caller: &Caller,
         top: &mut [u8],
@@ -1447,10 +1512,103 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
         };
-        let dma_backing = self.classes.memory.find(client, dma).map(|m| m.backing);
-        let mem_info = self.classes.memory.find(client, mem_h);
+        self.classes.memory.touch_lru(client, mem_h);
         let page_off = eff_offset & 0xfff;
         let aligned_off = eff_offset & !0xfff;
+        // Match 580.196.07 `virtmemMapTo_IMPL` (0x2ffd00..0x30026d):
+        // bit 19 (`NVOS46_FLAGS_PTE_KIND_OVERRIDE`) and bit 3 (use `hDma` virtual PTE kind)
+        // are mutually exclusive.
+        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x8;
+        if (flags & (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND))
+            == (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let dma_backing_pre = self.classes.memory.find(client, dma).map(|m| m.backing);
+        let mem_pre = self.classes.memory.find(client, mem_h);
+        let (space_pre, dma_pte_kind_pre, dma_range_pre) = match dma_backing_pre {
+            Some(Backing::Virtual {
+                space,
+                pte_kind,
+                range,
+                ..
+            }) => (space, pte_kind, range),
+            _ => (0, 0, None),
+        };
+        let fixed_va_pre = if let Some(range) = dma_range_pre {
+            let resolved = if (flags & FLAG_DMA_OFFSET_FIXED) != 0
+                || (in_va >= range.base && in_va <= range.last)
+            {
+                in_va
+            } else {
+                range.base.wrapping_add(in_va)
+            };
+            Some(resolved)
+        } else if (flags & FLAG_DMA_OFFSET_FIXED) != 0 && in_va != 0 {
+            Some(in_va)
+        } else {
+            None
+        };
+        if let Some(va) = fixed_va_pre {
+            if (va & 0xfff) != 0 && (va & 0xfff) != page_off {
+                return status::INVALID_ARGUMENT;
+            }
+        }
+        let fixed_reply_va_pre = fixed_va_pre.map(|va| (va & !0xfff) | page_off);
+        if let Some(mem) = mem_pre {
+            if eff_offset > mem.size {
+                return status::INVALID_ARGUMENT;
+            }
+            let avail = mem.size - eff_offset;
+            if let Some(range) = dma_range_pre {
+                let va = fixed_reply_va_pre.unwrap_or(0);
+                if va < range.base || va > range.last {
+                    return status::INVALID_ARGUMENT;
+                }
+                let range_avail = range.last.saturating_sub(va).saturating_add(1);
+                if req_len != 0 && req_len.min(avail) > range_avail {
+                    return status::INVALID_ARGUMENT;
+                }
+            }
+        }
+        let _ = space_pre;
+        if let Some(mem) = mem_pre {
+            if let Backing::Video { pte_kind, .. } | Backing::Gtt { pte_kind, .. } = mem.backing {
+                let is_turing_plus = self
+                    .gpus
+                    .facts(mem.gpu)
+                    .is_some_and(|f| f.uses_gsp_rm() || f.arch()[0] >= 0x160);
+                let is_sysmem = matches!(mem.backing, Backing::Gtt { .. })
+                    && !self.classes.memory.policy().vram_eviction;
+                if let Err(st) = memory::resolve_mapping_pte_kind(
+                    is_turing_plus,
+                    flags,
+                    kind_override,
+                    is_sysmem,
+                    pte_kind,
+                    dma_pte_kind_pre,
+                ) {
+                    return st;
+                }
+            }
+        }
+        if self.classes.memory.policy().vram_eviction
+            && matches!(
+                mem_pre.map(|m| m.backing),
+                Some(Backing::Gtt { evicted: true, .. })
+            )
+        {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            let _ = bound.promote_gtt_to_vram(client, mem_h);
+        }
+        let dma_backing = self.classes.memory.find(client, dma).map(|m| m.backing);
+        let mem_info = self.classes.memory.find(client, mem_h);
         let map_len_for_va = if let Some(mem) = mem_info {
             let avail = mem.size.saturating_sub(eff_offset);
             let raw_len = if req_len != 0 {
@@ -1469,15 +1627,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .saturating_mul(0x1000)
         }
         .max(0x1000);
-        // Match 580.196.07 `virtmemMapTo_IMPL` (0x2ffd00..0x30026d):
-        // bit 19 (`NVOS46_FLAGS_PTE_KIND_OVERRIDE`) and bit 3 (use `hDma` virtual PTE kind)
-        // are mutually exclusive.
-        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x8;
-        if (flags & (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND))
-            == (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND)
-        {
-            return status::INVALID_ARGUMENT;
-        }
         let (space, dma_pte_kind, dma_range) = match dma_backing {
             Some(Backing::Virtual {
                 space,
@@ -1571,33 +1720,146 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 0
             };
-            let (aligned_va, reply_va, dma_slot, prev_dma) = if let Some(va) = fixed_reply_va {
+            let eff_kind = match backing {
+                Backing::Video { .. } => video_eff_kind,
+                Backing::Gtt { pte_kind, .. } => match memory::resolve_mapping_pte_kind(
+                    is_turing_plus,
+                    flags,
+                    kind_override,
+                    true,
+                    pte_kind,
+                    dma_pte_kind,
+                ) {
+                    Ok(k) => k,
+                    Err(st) => return st,
+                },
+                _ => 0,
+            };
+            let target_space_id = if space == 0 {
+                None
+            } else {
+                self.classes
+                    .spaces
+                    .iter()
+                    .flatten()
+                    .find(|e| e.client == client && e.handle == space)
+                    .map(|e| e.space_id)
+            };
+            if let Some(va) = fixed_reply_va {
                 let aligned_va = va & !0xfff;
+                let span = map_len_for_va.max(aligned_len).max(0x1000);
+                let Some(last) = aligned_va.checked_add(span - 1) else {
+                    return status::NO_MEMORY;
+                };
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
                     && aligned_va.checked_add(aligned_len - 1).is_none()
                 {
                     return status::NO_MEMORY;
                 }
-                let Some((slot, prev)) = self.classes.memory.record_dma_va_transactional(
-                    client,
-                    space,
-                    dma,
-                    handle,
+                let spaces = &self.classes.spaces;
+                if !self.classes.memory.reserve_fixed_dma_slots(
+                    |c, s| match target_space_id {
+                        Some(id) => spaces
+                            .iter()
+                            .flatten()
+                            .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                        None => c == client && s == 0,
+                    },
                     aligned_va,
                     map_len_for_va,
                     aligned_len,
-                    dma_range.is_none(),
-                ) else {
+                ) {
                     return status::NO_MEMORY;
+                }
+                let st = match backing {
+                    Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
+                        .map_default_sysmem(
+                            gpu,
+                            aligned_va,
+                            pages,
+                            aligned_off / 0x1000,
+                            aligned_len / 0x1000,
+                        ),
+                    Backing::Gtt { pages, .. } => engine.map_default_sysmem_kind(
+                        gpu,
+                        aligned_va,
+                        pages,
+                        aligned_off / 0x1000,
+                        aligned_len / 0x1000,
+                        eff_kind,
+                    ),
+                    Backing::Video { .. } => {
+                        let mut mapped_bytes = 0u64;
+                        match self.classes.memory.visit_video_range(
+                            &mem,
+                            aligned_off,
+                            aligned_len,
+                            |cur, phys, chunk| {
+                                let dst_va =
+                                    aligned_va.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                                let st =
+                                    engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind);
+                                if st == status::OK {
+                                    mapped_bytes = mapped_bytes.saturating_add(chunk);
+                                    Ok(())
+                                } else {
+                                    Err(st)
+                                }
+                            },
+                        ) {
+                            Ok(()) => status::OK,
+                            Err(st) => {
+                                if mapped_bytes > 0 {
+                                    engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
+                                }
+                                st
+                            }
+                        }
+                    }
+                    _ => status::OK,
                 };
-                (aligned_va, va, slot, prev)
+                if st != status::OK {
+                    return st;
+                }
+                let spaces = &self.classes.spaces;
+                if self
+                    .classes
+                    .memory
+                    .commit_fixed_dma_mapping(
+                        crate::rmapi::memory::DmaMapping {
+                            client,
+                            space,
+                            dma,
+                            memory: handle,
+                            base: aligned_va,
+                            last,
+                            mapped_size: aligned_len,
+                            reserves_va: dma_range.is_none(),
+                            device: word(top, 4),
+                            mem_handle: mem_h,
+                            mem_offset: aligned_off,
+                            pte_kind: eff_kind,
+                        },
+                        |c, s| match target_space_id {
+                            Some(id) => spaces
+                                .iter()
+                                .flatten()
+                                .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                            None => c == client && s == 0,
+                        },
+                    )
+                    .is_none()
+                {
+                    return status::NO_MEMORY;
+                }
+                top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
             } else {
                 // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
                 // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
                 // uninitialized stack bytes), so always allocate a fresh non-overlapping VA
                 // above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range.
-                let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
+                let Some((aligned_va, dma_slot)) = self.classes.alloc_dma_va(
                     client,
                     space,
                     dma,
@@ -1609,70 +1871,129 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 if matches!(backing, Backing::Video { .. })
                     && aligned_len != 0
-                    && alloc_va.checked_add(aligned_len - 1).is_none()
+                    && aligned_va.checked_add(aligned_len - 1).is_none()
                 {
-                    self.classes.memory.rollback_dma_va(slot, None);
+                    self.classes.memory.rollback_dma_va(dma_slot, None);
                     return status::NO_MEMORY;
                 }
-                (alloc_va, alloc_va | page_off, slot, None)
-            };
-            let st = match backing {
-                Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
-                    .map_default_sysmem(
+                let reply_va = aligned_va | page_off;
+                let st = match backing {
+                    Backing::System { pages, .. } | Backing::UserPages { pages, .. } => engine
+                        .map_default_sysmem(
+                            gpu,
+                            aligned_va,
+                            pages,
+                            aligned_off / 0x1000,
+                            aligned_len / 0x1000,
+                        ),
+                    Backing::Gtt { pages, .. } => engine.map_default_sysmem_kind(
                         gpu,
                         aligned_va,
                         pages,
                         aligned_off / 0x1000,
                         aligned_len / 0x1000,
+                        eff_kind,
                     ),
-                Backing::Video { .. } => {
-                    let eff_kind = video_eff_kind;
-                    let mut mapped_bytes = 0u64;
-                    match self.classes.memory.visit_video_range(
-                        &mem,
-                        aligned_off,
-                        aligned_len,
-                        |cur, phys, chunk| {
-                            let dst_va = aligned_va.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                            let st = engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind);
-                            if st == status::OK {
-                                mapped_bytes = mapped_bytes.saturating_add(chunk);
-                                Ok(())
-                            } else {
-                                Err(st)
+                    Backing::Video { .. } => {
+                        let mut mapped_bytes = 0u64;
+                        match self.classes.memory.visit_video_range(
+                            &mem,
+                            aligned_off,
+                            aligned_len,
+                            |cur, phys, chunk| {
+                                let dst_va =
+                                    aligned_va.checked_add(cur).ok_or(status::NO_MEMORY)?;
+                                let st =
+                                    engine.map_default_vram(gpu, dst_va, phys, chunk, eff_kind);
+                                if st == status::OK {
+                                    mapped_bytes = mapped_bytes.saturating_add(chunk);
+                                    Ok(())
+                                } else {
+                                    Err(st)
+                                }
+                            },
+                        ) {
+                            Ok(()) => status::OK,
+                            Err(st) => {
+                                if mapped_bytes > 0 {
+                                    engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
+                                }
+                                st
                             }
-                        },
-                    ) {
-                        Ok(()) => status::OK,
-                        Err(st) => {
-                            if mapped_bytes > 0 {
-                                engine.unmap_default_vram(gpu, aligned_va, mapped_bytes);
-                            }
-                            st
                         }
                     }
+                    _ => status::OK,
+                };
+                if st != status::OK {
+                    self.classes.memory.rollback_dma_va(dma_slot, None);
+                    return st;
                 }
-                _ => status::OK,
-            };
-            if st != status::OK {
-                self.classes.memory.rollback_dma_va(dma_slot, prev_dma);
-                return st;
+                self.classes.memory.set_dma_mapping_target(
+                    dma_slot,
+                    word(top, 4),
+                    mem_h,
+                    aligned_off,
+                    eff_kind,
+                );
+                top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
             }
-            top[0x30..0x38].copy_from_slice(&reply_va.to_le_bytes());
         } else {
             let reply_va = if let Some(va) = fixed_reply_va {
+                let aligned_va = va & !0xfff;
+                let Some(last) = aligned_va.checked_add(map_len_for_va.saturating_sub(1)) else {
+                    return status::NO_MEMORY;
+                };
+                let target_space_id = if space == 0 {
+                    None
+                } else {
+                    self.classes
+                        .spaces
+                        .iter()
+                        .flatten()
+                        .find(|e| e.client == client && e.handle == space)
+                        .map(|e| e.space_id)
+                };
+                let spaces = &self.classes.spaces;
+                if !self.classes.memory.reserve_fixed_dma_slots(
+                    |c, s| match target_space_id {
+                        Some(id) => spaces
+                            .iter()
+                            .flatten()
+                            .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                        None => c == client && s == 0,
+                    },
+                    aligned_va,
+                    map_len_for_va,
+                    map_len_for_va,
+                ) {
+                    return status::NO_MEMORY;
+                }
+                let spaces = &self.classes.spaces;
                 if self
                     .classes
                     .memory
-                    .record_dma_va_transactional(
-                        client,
-                        space,
-                        dma,
-                        handle,
-                        va & !0xfff,
-                        map_len_for_va,
-                        map_len_for_va,
-                        dma_range.is_none(),
+                    .commit_fixed_dma_mapping(
+                        crate::rmapi::memory::DmaMapping {
+                            client,
+                            space,
+                            dma,
+                            memory: handle,
+                            base: aligned_va,
+                            last,
+                            mapped_size: map_len_for_va,
+                            reserves_va: dma_range.is_none(),
+                            device: word(top, 4),
+                            mem_handle: 0,
+                            mem_offset: 0,
+                            pte_kind: 0,
+                        },
+                        |c, s| match target_space_id {
+                            Some(id) => spaces
+                                .iter()
+                                .flatten()
+                                .any(|e| e.client == c && e.handle == s && e.space_id == id),
+                            None => c == client && s == 0,
+                        },
                     )
                     .is_none()
                 {
@@ -1895,7 +2216,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if let Some(obj) = self.classes.memory.find_mut(h_root, req.new) {
                             match &mut obj.backing {
                                 Backing::Video { pte_kind, .. }
-                                | Backing::Virtual { pte_kind, .. } => {
+                                | Backing::Virtual { pte_kind, .. }
+                                | Backing::Gtt { pte_kind, .. } => {
                                     *pte_kind = chosen as u8;
                                 }
                                 _ => {}
@@ -2760,7 +3082,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             escape::RM_SHARE => self.share_object(caller, top),
             escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
             escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
-            0x57 => self.map_memory_dma(engine, caller, top),
+            0x57 => self.map_memory_dma(os, engine, caller, top),
             0x58 => self.unmap_memory_dma(caller, top),
             escape::RM_UPDATE_DEVICE_MAPPING_INFO => self.update_mapping(caller, top),
             escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_OS_DESCRIPTOR => {
@@ -3179,7 +3501,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let class_for = |b: Backing| match b {
             Backing::System { .. } => memory::CLASS_SYSTEM,
-            Backing::Video { .. } => memory::CLASS_VIDEO,
+            Backing::Video { .. } | Backing::Gtt { .. } => memory::CLASS_VIDEO,
             Backing::UserPages { .. } => memory::CLASS_OS_DESCRIPTOR,
             Backing::Virtual { .. } => memory::CLASS_VIRTUAL,
             Backing::Register { .. } => 0x3f,
@@ -3623,12 +3945,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 },
                 p2p: 0,
                 duped: true,
+                pinned: false,
             })
             .is_err()
         {
             self.server.remove_resource(client, h);
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.memory.set_pinned(client, h, true);
         if self
             .classes
             .insert_entry(crate::rmapi::gpu::Entry {
@@ -3715,12 +4039,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 },
                 p2p: 0,
                 duped: false,
+                pinned: false,
             })
             .is_err()
         {
             self.server.remove_resource(client, h);
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.memory.set_pinned(client, h, true);
         if self
             .classes
             .insert_entry(crate::rmapi::gpu::Entry {
@@ -3882,7 +4208,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(mut mem) = exp.mem {
             obj_type = match mem.backing {
                 Backing::Video { .. } => 1,
-                Backing::System { .. } | Backing::UserPages { .. } => 2,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Gtt { .. } => 2,
                 _ => 1,
             };
             mem.client = obj.client;
@@ -4209,7 +4535,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let freed = self.server.close_owner(owner, &mut bound);
+        if owner == u64::MAX {
+            self.classes.memory.drain_quarantined_gtt(None, os);
+        }
+        freed
     }
 
     /// A file of the device node with this minor number was opened. The first open
@@ -4384,6 +4714,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             os,
             gpu_id,
         );
+        self.classes.memory.drain_quarantined_gtt(Some(gpu_id), os);
         freed
     }
 }

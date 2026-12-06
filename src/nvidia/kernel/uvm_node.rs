@@ -886,6 +886,7 @@ impl Backend for KernelUvmBackend {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             tree.destroy();
         }
+        release_ext_pins_for_vas(gpu_va_space);
         Ok(())
     }
 
@@ -936,10 +937,16 @@ impl Backend for KernelUvmBackend {
             return Ok(st);
         }
         let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
-            (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
+            (unsafe { rmapi_node::peek_memory_locked(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
         };
+        let Some(retained_backing) =
+            (unsafe { rmapi_node::retain_uvm_memory_locked(memory.client, memory.object) })
+        else {
+            return Ok(status::INVALID_ARGUMENT);
+        };
+        let mut pin_guard = ExtPinGuard(Some(retained_backing));
         if offset.checked_add(length).is_none_or(|end| end > size) {
             return Ok(status::INVALID_ARGUMENT);
         }
@@ -1107,6 +1114,9 @@ impl Backend for KernelUvmBackend {
             if wrote_non_bar1 {
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             }
+            if let Some((gpu, backing)) = pin_guard.0.take() {
+                record_ext_pin(gpu_va_space, base, length, gpu, backing);
+            }
             return Ok(status::OK);
         }
         if (base & (PAGE_4K - 1)) != 0
@@ -1143,6 +1153,9 @@ impl Backend for KernelUvmBackend {
             };
             return Ok(failure.status);
         }
+        if let Some((gpu, backing)) = pin_guard.0.take() {
+            record_ext_pin(gpu_va_space, base, length, gpu, backing);
+        }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         Ok(status::OK)
     }
@@ -1157,6 +1170,7 @@ impl Backend for KernelUvmBackend {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
+        release_ext_pin_for_range(gpu_va_space, base, length);
         Ok(())
     }
 
@@ -2020,6 +2034,86 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
                 0
             }
             None => ENOSYS,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UvmExtPin {
+    used: bool,
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
+    gpu: u32,
+    backing: Option<nv_rs_core::rmapi::memory::Backing>,
+}
+
+struct ExtPinGuard(Option<(u32, nv_rs_core::rmapi::memory::Backing)>);
+
+impl Drop for ExtPinGuard {
+    fn drop(&mut self) {
+        if let Some((gpu, backing)) = self.0.take() {
+            unsafe { rmapi_node::release_uvm_memory_locked(gpu, backing) };
+        }
+    }
+}
+
+const MAX_UVM_EXT_PINS: usize = 256;
+static mut UVM_EXT_PINS: [UvmExtPin; MAX_UVM_EXT_PINS] = [UvmExtPin {
+    used: false,
+    gpu_va_space: 0,
+    base: 0,
+    length: 0,
+    gpu: 0,
+    backing: None,
+}; MAX_UVM_EXT_PINS];
+
+fn record_ext_pin(
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
+    gpu: u32,
+    backing: nv_rs_core::rmapi::memory::Backing,
+) {
+    let pins = unsafe { &mut *ptr::addr_of_mut!(UVM_EXT_PINS) };
+    for slot in pins.iter_mut() {
+        if !slot.used {
+            *slot = UvmExtPin {
+                used: true,
+                gpu_va_space,
+                base,
+                length,
+                gpu,
+                backing: Some(backing),
+            };
+            return;
+        }
+    }
+}
+
+fn release_ext_pin_for_range(gpu_va_space: u64, base: u64, length: u64) {
+    let pins = unsafe { &mut *ptr::addr_of_mut!(UVM_EXT_PINS) };
+    for slot in pins.iter_mut() {
+        if slot.used && slot.gpu_va_space == gpu_va_space && slot.base == base && slot.length == length
+        {
+            let (gpu, backing) = (slot.gpu, slot.backing.take());
+            slot.used = false;
+            if let Some(b) = backing {
+                unsafe { rmapi_node::release_uvm_memory_locked(gpu, b) };
+            }
+        }
+    }
+}
+
+fn release_ext_pins_for_vas(gpu_va_space: u64) {
+    let pins = unsafe { &mut *ptr::addr_of_mut!(UVM_EXT_PINS) };
+    for slot in pins.iter_mut() {
+        if slot.used && slot.gpu_va_space == gpu_va_space {
+            let (gpu, backing) = (slot.gpu, slot.backing.take());
+            slot.used = false;
+            if let Some(b) = backing {
+                unsafe { rmapi_node::release_uvm_memory_locked(gpu, b) };
+            }
         }
     }
 }
