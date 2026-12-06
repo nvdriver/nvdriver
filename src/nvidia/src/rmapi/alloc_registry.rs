@@ -256,9 +256,10 @@ impl AllocLedger {
     ///
     /// The count and the map are charged one after the other against the same ledger, so the target has to leave room
     /// for both: with a reusing request the count's pages cancel against the unclaimed pool beside them - the driver
-    /// side after both admissions is `non_pool_driver + T + map_pages` - and with a fresh one they do not, so it is
-    /// `non_pool_driver + count + T + map_pages`. At an empty pool the count is fresh either way, which is what the
-    /// guard below tests.
+    /// side after both admissions is `empty_pool_driver + T + map_pages` - and with a fresh one they do not, so it is
+    /// `empty_pool_driver + count + T + map_pages`. At an empty pool the count is fresh either way, which is what the
+    /// guard below tests. `empty_pool_driver` counts the pages in-flight reservations have claimed: those are already
+    /// reserved, and trimming the pool frees the page from the pool, not the reservation.
     pub const fn pool_trim_target(
         &self,
         count: u64,
@@ -274,18 +275,16 @@ impl AllocLedger {
         let user = self
             .user_pinned_pages
             .saturating_add(self.reserved_user_pinned_pages);
-        // The driver side that is not pool: every charged or reserved page that is not a pinned user page, minus the
-        // pool pages in-flight reservations will still take. This is what an empty pool leaves, and what the count's
-        // `mem_max` check reduces to once the pool pages cancel.
-        let non_pool_driver = self
-            .footprint()
-            .saturating_sub(user)
-            .saturating_sub(self.pool_claim);
+        // The driver side with an empty pool: every charged or reserved page that is not a pinned user page. The pool
+        // claim is deliberately not subtracted - a claim's pages are already inside `reserved_pages`, and trimming
+        // takes the page out of the pool without releasing the reservation, so they stay charged. Subtracting it
+        // would let a target through that the retry still cannot use (CodeRabbit on #699).
+        let empty_pool_driver = self.footprint().saturating_sub(user);
         // Quick win: even an empty pool cannot admit the request - trimming would not help, only lose reuse. The
         // count's pages and the map are charged one after the other, so both have to fit together, and at an empty
         // pool the count is fresh whatever `pool_reuse` says (there is nothing pooled to take): that is the lowest
         // the driver side can go.
-        if non_pool_driver
+        if empty_pool_driver
             .saturating_add(count)
             .saturating_add(map_pages)
             > mem_max
@@ -301,11 +300,11 @@ impl AllocLedger {
         // fresh one's stay beside it.
         let count_beside = if pool_reuse { 0 } else { count };
         // The largest pool at which the request still fits `mem_max`: after the trim the driver side is
-        // `non_pool_driver + count_beside + unclaimed_pool(T) + map_pages`, and unclaimed_pool(T) is T here.
+        // `empty_pool_driver + count_beside + unclaimed_pool(T) + map_pages`, and unclaimed_pool(T) is T here.
         let for_mem = mem_max
             .saturating_sub(count_beside)
             .saturating_sub(map_pages)
-            .saturating_sub(non_pool_driver);
+            .saturating_sub(empty_pool_driver);
         // The same for `total_max`: footprint + count_beside + unclaimed_pool(T) + map_pages <= total_max.
         let for_total = total_max
             .saturating_sub(self.footprint())
@@ -1360,6 +1359,27 @@ mod tests {
         empty.insert(&mut slots, 0x1000, 62, 62, 0, false).unwrap();
         assert!(empty.reserve(2, false, true, 0, 1000, 64));
         assert!(!empty.reserve_map(2, false, 0, 1000, 64));
+    }
+
+    /// CodeRabbit on #699 (round fifteen, in the thread of 4816098985): the empty-pool guard must not subtract an
+    /// in-flight pool claim. A claim's pages are already inside `reserved_pages`, and trimming the pool frees the page
+    /// from the pool without releasing the reservation, so they stay charged. With 59 charged driver pages, an
+    /// in-flight one-page allocation and its one-page map (claim one of three pooled pages) and `mem_max` 64, the
+    /// driver side with an empty pool is 61: a two-page allocation and its two-page map need 65, so no trim admits
+    /// them - while subtracting the claim would return a target of two and evict the pool for nothing.
+    #[test]
+    fn no_trim_target_while_an_in_flight_claim_keeps_the_pages_charged() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        ledger.insert(&mut slots, 0x1000, 59, 59, 0, false).unwrap();
+        // one page of allocation and one of map are in flight: the claim is on one of the three pooled pages
+        assert!(ledger.reserve(1, false, true, 3, 1000, 64));
+        assert!(ledger.reserve_map(1, false, 3, 1000, 64));
+        assert_eq!(ledger.pool_claim(), 1);
+        // 59 charged + 2 reserved + 2 + 2 = 65 against mem_max 64: trimming cannot help
+        assert_eq!(ledger.pool_trim_target(2, 2, true, 3, 1000, 64), None);
+        // a request that does fit still gets a target, so the guard is not simply refusing everything
+        assert_eq!(ledger.pool_trim_target(1, 1, true, 3, 1000, 64), Some(2));
     }
 
     /// CodeRabbit on #566 (round 14, 4816098990): a contiguous run of more than one page comes from the page

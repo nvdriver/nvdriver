@@ -3117,6 +3117,20 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE)
         return NV_RS_STATUS_NOT_SUPPORTED;
+    /* The order limit comes before the admission, not after it: a contiguous run the kernel cannot allocate must not
+     * trim the retained pool first. The trim is the last thing that can admit a request, so evicting cached pages for
+     * a range whose order the page allocator does not support takes reuse from every other client of the pool and
+     * delivers nothing (CodeRabbit on #699). The check is the same one the allocation below relies on. */
+    if (contiguous && count > 1) {
+        unsigned int order = get_order(count << PAGE_SHIFT);
+
+#if defined(MAX_PAGE_ORDER)
+        if (order > MAX_PAGE_ORDER)
+#else
+        if (order >= MAX_ORDER)
+#endif
+            return NV_RS_STATUS_NO_MEMORY;
+    }
     for (attempt = 0;; attempt++) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         /* Reserved, not only checked: the pages below are allocated with the lock released. The pool is read here,
@@ -3153,19 +3167,12 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         return NV_RS_STATUS_NO_MEMORY;
     }
     if (contiguous && count > 1) {
+        /* The order was checked before the admission (see the top of this function), so the allocator is given only
+         * an order it supports. */
         unsigned int order = get_order(count << PAGE_SHIFT);
         struct page *head;
         u64 total_order_pages;
 
-#if defined(MAX_PAGE_ORDER)
-        if (order > MAX_PAGE_ORDER) {
-#else
-        if (order >= MAX_ORDER) {
-#endif
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_record(count, count, false);
-            return NV_RS_STATUS_NO_MEMORY;
-        }
         head = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
         if (!head) {
             kvfree(alloc);
