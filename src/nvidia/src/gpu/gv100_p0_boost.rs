@@ -450,11 +450,17 @@ pub fn boost_gv100_p0_board<R: RegisterIo, D: FnMut(u32)>(
     delay_us: D,
 ) -> P0BoostStatus {
     if pcie {
+        // The PCIE V/F calibration is captured only up to the stock P0 point (NDIV 167,
+        // duty 78). A runtime target above it — e.g. idle_gpc_ndiv_for_khz caps at
+        // IDLE_PSTATE_MAX_NDIV (172) — would run a higher clock at the saturated
+        // 167-point duty and could undervolt/corrupt the PCIE bin. Clamp every PCIE
+        // runtime target to the calibrated point; we have no stock duty above 167 (#689).
+        let target = target_gpc_ndiv.min(P0_GPC_NDIV_PCIE);
         boost_gv100_p0_inner(
             regs,
-            target_gpc_ndiv,
+            target,
             [P0_XBAR_NDIV_PCIE, P0_NVD_NDIV_PCIE, P0_SYS_NDIV_PCIE],
-            vid_duty_for_ndiv_pcie(target_gpc_ndiv),
+            vid_duty_for_ndiv_pcie(target),
             true,
             delay_us,
         )
