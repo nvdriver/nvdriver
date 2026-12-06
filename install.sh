@@ -8,6 +8,8 @@
 # success while the old modules are still loaded.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+# shellcheck source=tools/install_host_helpers.sh
+source tools/install_host_helpers.sh
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -25,6 +27,7 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+PUBLISH_CHAR_ALIASES=${PUBLISH_CHAR_ALIASES:-$(nvdriver_default_char_aliases "$BIND_DEV_NODES" "$CONFIGURE_MODPROBE")}
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -173,14 +176,8 @@ if sb_enabled; then
 fi
 
 echo "== unload =="
-PERSISTENCED_WAS_ACTIVE=0
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
-fi
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
+nvdriver_stop_persistenced "$UNLOAD_STOCK"
+nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
@@ -313,20 +310,7 @@ fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
-  sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
-# Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-# Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
-# symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
-# /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
-# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
-EOF
+  nvdriver_udev_rules "$PUBLISH_CHAR_ALIASES" | sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
 

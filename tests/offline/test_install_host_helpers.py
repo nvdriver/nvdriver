@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Test install host policy without sudo, mount operations or GPU access."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "tools/install_host_helpers.sh"
+
+
+class InstallHostPolicyTest(unittest.TestCase):
+    def run_policy(self, code, *args):
+        # Mock privileged actions in-process. No real sudo/mount/unmount calls.
+        setup = '''
+set -eu
+source "$1"
+shift
+sudo() { printf 'sudo %s\\n' "$*"; }
+systemctl() { return 0; }
+mountpoint() { test -e "$2"; }
+'''
+        result = subprocess.run(
+            ["bash", "-c", setup + code, "test", str(HELPER), *map(str, args)],
+            check=True, text=True, capture_output=True,
+        )
+        return result.stdout.splitlines()
+
+    def test_char_alias_default_only_changes_for_coexistence(self):
+        self.assertEqual(
+            self.run_policy("nvdriver_default_char_aliases 0 0; nvdriver_default_char_aliases 1 1; "
+                            "nvdriver_default_char_aliases 0 1; nvdriver_default_char_aliases 1 0"),
+            ["0", "1", "1", "1"],
+        )
+
+    def test_coexistence_preserves_permissions_without_stock_aliases(self):
+        full = self.run_policy("nvdriver_udev_rules 1")
+        coexist = self.run_policy("nvdriver_udev_rules 0")
+        full_rules = [line.split(", SYMLINK", 1)[0] for line in full if line.startswith("KERNEL")]
+        coexist_rules = [line for line in coexist if line.startswith("KERNEL")]
+        self.assertEqual(len(full_rules), 4)
+        self.assertEqual(coexist_rules, full_rules)
+        self.assertEqual(sum("SYMLINK+=" in line for line in full), 4)
+        self.assertFalse(any("SYMLINK+=" in line for line in coexist))
+
+        # Stage 2 DRM device rules are independent of stock char aliases.
+        drm_full = [line for line in full if line.startswith('SUBSYSTEM=="drm"')]
+        drm_coexist = [line for line in coexist if line.startswith('SUBSYSTEM=="drm"')]
+        self.assertEqual(drm_full, drm_coexist)
+        self.assertEqual(len(drm_full), 3)
+        self.assertIn('MODE="0660"', drm_full[0])
+        self.assertIn('MODE="0666"', drm_full[1])
+        self.assertIn('TAG+="uaccess"', drm_full[2])
+
+    def test_stock_persistenced_is_not_stopped_in_coexistence(self):
+        self.assertEqual(self.run_policy(
+            'nvdriver_stop_persistenced 0; echo "$PERSISTENCED_WAS_ACTIVE"'), ["0"])
+        self.assertEqual(self.run_policy(
+            'nvdriver_stop_persistenced 1; echo "$PERSISTENCED_WAS_ACTIVE"'),
+            ["sudo systemctl stop nvidia-persistenced", "1"])
+
+    def test_coexistence_only_detaches_owned_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Symlinks simulate stat identity of mounted char-device sources.
+            # mountpoint is mocked; these are not real mounts.
+            for name, device in {
+                "nvidia-rs-rmapi-ctl": "/dev/null", "nvidiactl": "/dev/null",
+                "nvidia-rs-rmapi-gpu0": "/dev/null", "nvidia0": "/dev/zero",
+                "nvidia-rs-rmapi-gpu1": "/dev/zero", "nvidia1": "/dev/zero",
+                "nvidia-uvm": "/dev/zero", "nvidia-modeset": "/dev/null",
+            }.items():
+                (root / name).symlink_to(device)
+            (root / "nvidia2").touch()
+            lines = self.run_policy('nvdriver_detach_install_nodes "$1" 0 0', root)
+            self.assertEqual(lines, [f"sudo umount {root / 'nvidia1'}",
+                                     f"sudo umount {root / 'nvidiactl'}"])
+            # Full replacement keeps the existing detach behavior.
+            lines = self.run_policy('nvdriver_detach_install_nodes "$1" 1 1', root)
+            self.assertEqual(set(lines), {f"sudo umount {root / name}" for name in
+                ("nvidia0", "nvidia1", "nvidia2", "nvidiactl", "nvidia-uvm", "nvidia-modeset")})
+
+    def test_no_action_for_missing_or_non_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_policy(
+                'nvdriver_detach_install_nodes "$1" 0 0', tmp), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

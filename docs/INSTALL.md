@@ -139,6 +139,22 @@ What `./install.sh` does automatically:
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
+#### Side-by-side installation (experimental)
+
+For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
+`BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
+test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
+Use a real PCI BDF in place of the placeholder. Shared stock device-node
+aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
+but nvdriver node permissions are still configured. An explicit
+`PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
+The installer does not stop stock persistence or detach unrelated standard
+NVIDIA device-node mounts in this mode. It can still reload the nvdriver
+module and detach its own live mounts. This does not guarantee simultaneous
+stock and nvdriver CUDA userspace compatibility; use the existing isolated
+device-node/userspace approach (`tools/rmapi_namespace_launcher.py`) for testing, and check for stale configuration
+from a previous full-replacement installation before proceeding.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:
