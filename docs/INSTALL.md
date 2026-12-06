@@ -139,6 +139,24 @@ What `./install.sh` does automatically:
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
+#### Read-only installation preflight
+
+Before building or replacing a working driver, run:
+
+```sh
+python3 tools/install_preflight.py
+```
+
+The JSON report distinguishes unreadable or missing prepared kernel files,
+a mismatched kernel release, module-version/signature settings, compiler
+availability, Secure Boot state, PCI device ownership and visible firmware
+files. It performs no build, signing, GPU access or system modification.
+For a different prepared kernel tree, use `--kernel-release` and
+`--kernel-output`; otherwise the tool follows the build's environment
+overrides. Missing information is explicitly reported; this is advisory
+diagnostics, not an installation gate or proof of driver compatibility.
+The report omits hostnames, GPU UUIDs and absolute user paths.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:
