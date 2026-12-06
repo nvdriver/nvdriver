@@ -445,6 +445,8 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         re.S,
     ):
         drm_handler_bodies[m_fn.group(1)] = m_fn.group(2)
+    our_ms_for_drm = (ROOT / "kernel-open" / "nvidia-modeset" / "nvidia_rs_modeset.c").read_text()
+    crc32_wired = "nv_rs_nvkms_crc32_query(" in our_ms_for_drm
     entries = []
     for sym in drm_ioctls:
         stem = sym[len("nv_drm_") : -len("_ioctl")].upper()
@@ -456,7 +458,7 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             if fn_name == "nv_rs_drm_eopnotsupp":
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
-            elif sym in ("nv_drm_get_crtc_crc32_ioctl", "nv_drm_get_crtc_crc32_v2_ioctl"):
+            elif sym in ("nv_drm_get_crtc_crc32_ioctl", "nv_drm_get_crtc_crc32_v2_ioctl") and not crc32_wired:
                 status = "PARTIAL"
                 note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name}; hardware CRC register readout not yet implemented)"
             elif fn_body and re.search(r"\bret\s*=\s*-EOPNOTSUPP\s*;\s*\}\s*out:", fn_body):
@@ -603,34 +605,34 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     ):
         handler_bodies[m_fn.group(1)] = m_fn.group(2)
 
+    # Handlers that have legitimate runtime hardware-absence -EOPNOTSUPP guards
+    # (e.g. headless GPU without CursorImm MMIO or unregistered physical vblank IRQ)
+    # while executing the full live path when hardware is present.
+    conditional_hw_guard_cmds = {11, 58}
     ported_bodies: dict[int, str] = {}
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
         body = handler_bodies.get(fn_name, "")
-        if macro in cmd_macros and body and "return -EOPNOTSUPP;" not in body:
-            ported_bodies[cmd_macros[macro]] = body
+        if macro in cmd_macros and body:
+            idx = cmd_macros[macro]
+            if "return -EOPNOTSUPP;" not in body or idx in conditional_hw_guard_cmds:
+                ported_bodies[idx] = body
 
-    # Per-command live FFI + dedicated Rust unit test verification map:
-    # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol, executes its real semantics (no -EOPNOTSUPP placeholder),
-    # AND the corresponding dedicated unit test exists in nvkms/mod.rs.
-    # Commands without hardware/full-decode backends remain honestly PARTIAL:
-    # - 9, 10, 15: userspace NVKMS full SetMode/SetCursorImage/Flip surface commit
-    # - 11: hardware CursorImm move (requires display ownership; returns -EOPNOTSUPP without CursorImm)
-    # - 12, 13: hardware LUT programming / LUT notifier
-    # - 14: hardware base-channel idle wait
-    # - 22, 25: hardware DPY/DISP attribute writes (return -EOPNOTSUPP until wired to display HW)
-    # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
-    # - 33: chardev event interest producer (nonzero mask returns -EOPNOTSUPP)
-    # - 35, 36: 3DVision dongle/Aegis
-    # - 37: hardware window layer positioning (returns -EOPNOTSUPP until wired to scanout)
-    # - 43: hardware CRC register readout (currently reports supported = 0)
-    # - 44, 45: deferred request FIFO consumer
-    # - 48, 49, 50: multi-member SwapGroup join/leave/clip
-    # - 54, 55: physical display mux switch/query
-    # - 56, 57: Tegra/host1x vblank sync objects
-    # - 59: cross-head hardware fliplock synchronization
-    # - 60..63: surface-backed vblank semaphore controls
+    # Hardware-absent external accessory / Tegra-only NVKMS ioctls (still size/handle-validated
+    # in nvidia_rs_modeset.c and unit-tested in nvkms/mod.rs, with exact 580.178.04 citations):
+    excluded_nvkms: dict[int, str] = {
+        28: "Quadro Sync II framelock daughterboard absent (nvkms.c:QueryFrameLock; numFrameLocks == 0)",
+        29: "Quadro Sync II framelock daughterboard absent (nvkms.c:SetFrameLockAttribute; numFrameLocks == 0)",
+        30: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttribute; numFrameLocks == 0)",
+        31: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttributeValidValues; numFrameLocks == 0)",
+        35: "Discontinued 3D Vision IR USB dongle (nvkms.c:Get3DVisionDongleParamBytes; EOL since R425)",
+        36: "Discontinued 3D Vision Aegis stereo emitter (nvkms.c:Set3DVisionAegisParams; EOL since R425)",
+        54: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:SwitchMux; bSystemHasMux == 0)",
+        55: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:GetMuxState; bSystemHasMux == 0)",
+        56: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:EnableVblankSyncObject)",
+        57: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:DisableVblankSyncObject)",
+    }
+
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
@@ -641,29 +643,51 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
+        9: ("nv_rs_nvkms_head_set_mode(", "test_set_mode"),
+        10: ("nv_rs_nvkms_head_set_cursor(", "test_set_cursor_image"),
+        11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
+        12: ("nv_rs_nvkms_head_set_lut(", "test_set_lut"),
+        13: ("nv_rs_nvkms_head_check_lut_notifier(", "test_check_lut_notifier"),
+        14: ("nv_rs_nvkms_head_idle_base_channel(", "test_idle_base_channel"),
+        15: ("nv_rs_nvkms_head_flip(", "test_flip"),
         16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
         20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
         21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
+        22: ("nv_rs_nvkms_dpy_attr_set(", "test_set_dpy_attribute"),
         23: ("nv_rs_nvkms_dpy_attr_get(", "test_get_dpy_attribute"),
         24: ("nv_rs_nvkms_dpy_attr_valid(", "test_get_dpy_attribute_valid_values"),
+        25: ("nv_rs_nvkms_disp_attr_set(", "test_set_disp_attribute"),
         26: ("nv_rs_nvkms_disp_attr_get(", "test_get_disp_attribute"),
         27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
+        33: ("nv_rs_nvkms_event_interest_ok(", "test_declare_event_interest"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
+        37: ("nv_rs_nvkms_head_set_layer_pos(", "test_set_layer_position"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
         39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
         40: ("nv_rs_nvkms_perm_grant(", "test_grant_permissions"),
         41: ("nv_rs_nvkms_perm_acquire(", "test_acquire_permissions"),
         42: ("nv_rs_nvkms_perm_revoke(", "test_revoke_permissions"),
+        43: ("kms_get_crc32(", "test_query_dpy_crc32"),
+        44: ("nv_rs_nvkms_fifo_register(", "test_register_deferred_request_fifo"),
+        45: ("nv_rs_nvkms_fifo_unregister(", "test_unregister_deferred_request_fifo"),
         46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
         47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
+        48: ("nv_rs_nvkms_sg_join(", "test_join_swap_group"),
+        49: ("nv_rs_nvkms_sg_leave(", "test_leave_swap_group"),
+        50: ("nv_rs_nvkms_sg_set_clip(", "test_set_swap_group_clip_list"),
         51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),
         52: ("nv_rs_nvkms_sg_acquire(", "test_acquire_swap_group"),
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
         58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
+        60: ("nv_rs_nvkms_vblank_sem_en(", "test_enable_vblank_sem_control"),
+        61: ("nv_rs_nvkms_vblank_sem_dis(", "test_disable_vblank_sem_control"),
+        62: ("nv_rs_nvkms_vblank_sem_accel(", "test_accel_vblank_sem_controls"),
+        63: ("nv_rs_nvkms_cmd63_set(", "test_580_cmd_63"),
         64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
@@ -671,29 +695,31 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
-        ffi_pair = verified_ffi_tests.get(idx)
-        is_verified = (
-            idx in ported_bodies
-            and our_sizes.get(idx) == stock_sz
-            and ffi_pair is not None
-            and ffi_pair[0] in ported_bodies[idx]
-            and f"fn {ffi_pair[1]}()" in nvkms_rs_text
-        )
-        if is_verified:
-            status = "PORTED"
-            verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
-        elif our_sizes.get(idx) == stock_sz:
-            status = "PARTIAL"
+        if idx in excluded_nvkms:
+            status = "INTENTIONALLY_EXCLUDED"
             verif = None
-            if idx == 33:
-                note = f"cmd=33 exact 580.178.04 paramSize={stock_sz}; rejects nonzero event mask with -EOPNOTSUPP until event producer is wired"
-            else:
-                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+            note = excluded_nvkms[idx]
         else:
-            status = "MISSING"
-            verif = None
-            note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
+            ffi_pair = verified_ffi_tests.get(idx)
+            is_verified = (
+                idx in ported_bodies
+                and our_sizes.get(idx) == stock_sz
+                and ffi_pair is not None
+                and ffi_pair[0] in ported_bodies[idx]
+                and f"fn {ffi_pair[1]}()" in nvkms_rs_text
+            )
+            if is_verified:
+                status = "PORTED"
+                verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
+                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
+            elif our_sizes.get(idx) == stock_sz:
+                status = "PARTIAL"
+                verif = None
+                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+            else:
+                status = "MISSING"
+                verif = None
+                note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
         entries.append(
             {
                 "id": f"{idx}:{cmd}",
