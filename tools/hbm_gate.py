@@ -1244,7 +1244,7 @@ def run_workload_command(
             # reference-text gate compares whole bytes, and a normalization here
             # would let CRLF output match an LF reference.
             tmp_out = tempfile.TemporaryFile(
-                mode="w+", encoding="utf-8", errors="surrogatepass", newline=""
+                mode="w+", encoding="utf-8", errors="surrogateescape", newline=""
             )
 
     def _drain_tmp() -> None:
@@ -1536,7 +1536,7 @@ def run_rung_probe(
         if not (reference_text and workload) or workload_rc != 0:
             return
         checks_run.append("reference_text")
-        ref_sha = hashlib.sha256(reference_text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        ref_sha = hashlib.sha256(reference_text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
         for ref_idx in range(reference_runs):
             rc_i, gpu_i, text_i = _invoke_workload_capture(
                 run_workload_fn, workload, _live_workload_check, mid_samples
@@ -1567,7 +1567,7 @@ def run_rung_probe(
             extra_notes.append(
                 f"reference-text gate: run {ref_runs}/{reference_runs} differs from the recorded "
                 f"reference (sha256 "
-                f"{hashlib.sha256(text_i.encode('utf-8', 'surrogatepass')).hexdigest()[:16]} vs {ref_sha})"
+                f"{hashlib.sha256(text_i.encode('utf-8', 'surrogateescape')).hexdigest()[:16]} vs {ref_sha})"
             )
             return
         extra_notes.append(f"reference-text gate: {ref_matches}/{ref_runs} runs identical at this rung")
@@ -1617,7 +1617,10 @@ def run_rung_probe(
             workload_rc, workload_gpu_verified = _invoke_workload(
                 run_workload_fn, workload, _live_workload_check, mid_samples
             )
-            _run_reference_set()
+            sample_w, abort_w = _mid_sweep_check(sweeps_done)
+            mid_samples.append(sample_w)
+            if workload_rc == 0 and not abort_w:
+                _run_reference_set()
 
     ecc_after = query_telemetry_fn()
     all_samples = [ecc_before, *mid_samples, ecc_after]
@@ -2418,6 +2421,8 @@ def run_self_check() -> int:
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=56, mem_temp_c=61, mem_clock_mhz=1890.0),
             # Mid-workload transient thermal spike (caught live during supplemental workload)
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=93, mem_temp_c=94, mem_clock_mhz=1890.0),
+            # Completion-check sample taken immediately after the workload returns
+            EccSample(sec_total=0, ded_total=0, gpu_temp_c=70, mem_temp_c=75, mem_clock_mhz=1890.0),
             # Cooled down by final post-workload sample
             EccSample(sec_total=0, ded_total=0, gpu_temp_c=60, mem_temp_c=65, mem_clock_mhz=1890.0),
         ]
@@ -2639,6 +2644,15 @@ def run_self_check() -> int:
         rc_crlf == 0 and crlf_buf.getvalue() == "A\r\nB\n",
         f"spool must preserve CRLF bytes for the whole-byte reference compare, got {crlf_buf.getvalue()!r}",
     )
+    bin_buf = io.StringIO()
+    rc_bin, _bin_gpu = run_workload_command(
+        "printf 'A\\377\\000B'", timeout_s=15.0, stdout_stream=bin_buf
+    )
+    _check(
+        rc_bin == 0 and bin_buf.getvalue() == "A\udcff\x00B",
+        f"spool must round-trip non-UTF-8 bytes through surrogateescape for the "
+        f"whole-byte gate, got {bin_buf.getvalue()!r}",
+    )
 
     print(
         json.dumps(
@@ -2843,6 +2857,15 @@ def main(argv: Sequence[str]) -> int:
         print(f"ERROR: {arg_err}", file=sys.stderr)
         return 2
 
+    # Install the cancellation handler before any workload (including record
+    # mode) starts: workloads run in their own session, so a parent that dies
+    # by default SIGTERM action leaves the child running past its timeout.
+    def _on_signal(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
     if getattr(args, "record_reference", None) is not None:
         buf = io.StringIO()
         rc_rec, _gpu_rec = _normalize_workload_result(
@@ -2861,7 +2884,7 @@ def main(argv: Sequence[str]) -> int:
             args.record_reference,
             "w",
             encoding="utf-8",
-            errors="surrogatepass",
+            errors="surrogateescape",
             newline="",
         ) as _rf:
             _rf.write(buf.getvalue())
@@ -2870,7 +2893,7 @@ def main(argv: Sequence[str]) -> int:
                 {
                     "recorded": str(args.record_reference),
                     "sha256": hashlib.sha256(
-                        buf.getvalue().encode("utf-8", "surrogatepass")
+                        buf.getvalue().encode("utf-8", "surrogateescape")
                     ).hexdigest(),
                     "chars": len(buf.getvalue()),
                 }
@@ -2920,19 +2943,13 @@ def main(argv: Sequence[str]) -> int:
     best: Optional[int] = None
     history: List[SweepOutcome] = []
 
-    def _on_signal(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
-
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-
     reference_text_value = ""
     if getattr(args, "reference_text", None) is not None:
         try:
             with open(
                 args.reference_text,
                 encoding="utf-8",
-                errors="surrogatepass",
+                errors="surrogateescape",
                 newline="",
             ) as _rf:
                 reference_text_value = _rf.read()
