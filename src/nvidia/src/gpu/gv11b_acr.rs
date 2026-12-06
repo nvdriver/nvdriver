@@ -110,7 +110,10 @@ pub enum Error {
     Io(NvStatus),
     Truncated,
     InvalidBounds,
+    /// WPR1 bounds decoded from `FB_MMU_WPR_INFO` are empty, inverted or misaligned.
     InvalidWpr,
+    /// `FB_MMU_WPR_INFO` never echoed the selected index within `WPR_INFO_POLLS` reads.
+    WprReadTimeout,
     DmaOutOfRange,
     BufferTooSmall,
     InvalidFalcons,
@@ -187,7 +190,7 @@ pub struct Wpr1 {
     pub end: u64,
 }
 
-/// Reads `FB_MMU_WPR_INFO` retry count until selected index echoes back.
+/// Reads of `FB_MMU_WPR_INFO` allowed before the selected index must echo back.
 const WPR_INFO_POLLS: u32 = 16;
 
 impl Wpr1 {
@@ -217,7 +220,7 @@ fn read_wpr_info<R: RegisterIo>(io: &mut R, index: u32) -> Result<u64, Error> {
             return Ok(((val & !0xf) as u64) << 8);
         }
     }
-    Err(Error::InvalidWpr)
+    Err(Error::WprReadTimeout)
 }
 
 /// Reads WPR1 from `0x100cd4` index 2/3 and checks it against the 40-bit DMA window.
