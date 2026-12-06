@@ -4813,9 +4813,18 @@ mod tests {
     #[test]
     fn caps_class_0xc573_has_a_sized_page() {
         // CodeRabbit: accepted by init_display_caps_page but sized 0 before.
-        assert_eq!(super::disp_channel_mem_size(0xc573), super::DISP_CAPS_PAGE_SIZE);
-        assert_eq!(super::disp_channel_mem_size(0xc373), super::DISP_CAPS_PAGE_SIZE);
-        assert_eq!(super::disp_channel_mem_size(0xc67d), super::DISP_CHANNEL_MEM_SIZE);
+        assert_eq!(
+            super::disp_channel_mem_size(0xc573),
+            super::DISP_CAPS_PAGE_SIZE
+        );
+        assert_eq!(
+            super::disp_channel_mem_size(0xc373),
+            super::DISP_CAPS_PAGE_SIZE
+        );
+        assert_eq!(
+            super::disp_channel_mem_size(0xc67d),
+            super::DISP_CHANNEL_MEM_SIZE
+        );
     }
 
     #[test]
@@ -4884,7 +4893,10 @@ mod tests {
             9,
         )
         .unwrap();
-        assert!(!disp.free_object(0x2001), "backed slot was freed, token lost");
+        assert!(
+            !disp.free_object(0x2001),
+            "backed slot was freed, token lost"
+        );
         assert!(disp.detach_object(0x2001).is_some());
         // Memoryless objects still take the boolean path.
         disp.alloc_object(0x2002, 0xc37d, 0, 0).unwrap();
