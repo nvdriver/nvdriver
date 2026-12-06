@@ -3040,7 +3040,6 @@ impl Ga10xGsp {
             _ => Ok(()),
         }
     }
-    #[inline(never)]
     /// Raw tail of each LibOS log ring (`put`, then qwords), for decoding against the firmware ELF offline.
     #[inline(never)]
     fn dump_libos_logs(&self) {
@@ -3058,12 +3057,29 @@ impl Ga10xGsp {
             let mut j = 0;
             while j < n {
                 let at = |k: u64| if k < n { q(1 + (put - n + k) % cap) } else { 0 };
-                self.note(b"libos q (log<<32|pos, q0, q1, q2)\0", (li as u64) << 32 | j, at(j), at(j + 1), at(j + 2));
+                self.note(
+                    b"libos q (log<<32|pos, q0, q1, q2)\0",
+                    (li as u64) << 32 | j,
+                    at(j),
+                    at(j + 1),
+                    at(j + 2),
+                );
                 j += 3;
+            }
+            let put_after = q(0);
+            if put_after != put {
+                self.note(
+                    b"libos log advanced during dump (index, put_before, put_after)\0",
+                    li as u64,
+                    put,
+                    put_after,
+                    0,
+                );
             }
         }
     }
 
+    #[inline(never)]
     fn dump(&self, when: &'static [u8]) {
         let (status, more) = if self.turing() {
             (0x240, 0x268)
