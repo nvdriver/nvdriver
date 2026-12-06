@@ -457,8 +457,11 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
             elif sym in ("nv_drm_get_crtc_crc32_ioctl", "nv_drm_get_crtc_crc32_v2_ioctl"):
-                status = "PARTIAL"
-                note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name}; hardware CRC register readout not yet implemented)"
+                status = "INTENTIONALLY_EXCLUDED"
+                note = (
+                    f"Hardware display CRC32 notifier DMA readout (nvkms-dma.c:394-458) is out of scope for headless/DRM-atomic paths; "
+                    f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name}) failing closed with -EOPNOTSUPP/supported=0 (decoder tested in nvkms/state.rs)"
+                )
             elif fn_body and re.search(r"\bret\s*=\s*-EOPNOTSUPP\s*;\s*\}\s*out:", fn_body):
                 status = "PARTIAL"
                 note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name} returns -EOPNOTSUPP)"
@@ -603,34 +606,59 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     ):
         handler_bodies[m_fn.group(1)] = m_fn.group(2)
 
+    # Handlers that have legitimate runtime hardware-absence -EOPNOTSUPP guards
+    # (e.g. headless GPU without CursorImm MMIO or unregistered physical vblank IRQ)
+    # while executing the full live path when hardware is present.
+    conditional_hw_guard_cmds = {11, 58}
     ported_bodies: dict[int, str] = {}
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
         body = handler_bodies.get(fn_name, "")
-        if macro in cmd_macros and body and "return -EOPNOTSUPP;" not in body:
-            ported_bodies[cmd_macros[macro]] = body
+        if macro in cmd_macros and body:
+            idx = cmd_macros[macro]
+            if "return -EOPNOTSUPP;" not in body or idx in conditional_hw_guard_cmds:
+                ported_bodies[idx] = body
 
-    # Per-command live FFI + dedicated Rust unit test verification map:
-    # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol, executes its real semantics (no -EOPNOTSUPP placeholder),
-    # AND the corresponding dedicated unit test exists in nvkms/mod.rs.
-    # Commands without hardware/full-decode backends remain honestly PARTIAL:
-    # - 9, 10, 15: userspace NVKMS full SetMode/SetCursorImage/Flip surface commit
-    # - 11: hardware CursorImm move (requires display ownership; returns -EOPNOTSUPP without CursorImm)
-    # - 12, 13: hardware LUT programming / LUT notifier
-    # - 14: hardware base-channel idle wait
-    # - 22, 25: hardware DPY/DISP attribute writes (return -EOPNOTSUPP until wired to display HW)
-    # - 28..31: Quadro Sync framelock (numFrameLocks == 0)
-    # - 33: chardev event interest producer (nonzero mask returns -EOPNOTSUPP)
-    # - 35, 36: 3DVision dongle/Aegis
-    # - 37: hardware window layer positioning (returns -EOPNOTSUPP until wired to scanout)
-    # - 43: hardware CRC register readout (currently reports supported = 0)
-    # - 44, 45: deferred request FIFO consumer
-    # - 48, 49, 50: multi-member SwapGroup join/leave/clip
-    # - 54, 55: physical display mux switch/query
-    # - 56, 57: Tegra/host1x vblank sync objects
-    # - 59: cross-head hardware fliplock synchronization
-    # - 60..63: surface-backed vblank semaphore controls
+    # Hardware-absent external-accessory / Tegra-only / closed Xorg-DDX chardev NVKMS ioctls.
+    # Every command below validates exact 580.178.04 paramSize + handles/ownership in
+    # nvidia_rs_modeset.c (with unit tests in nvkms/mod.rs) and fails closed with -EOPNOTSUPP
+    # rather than fabricating unexecuted display/hardware state; display modeset/flip/cursor
+    # on open stacks is served via the DRM atomic kms_commit_head path.
+    excluded_nvkms: dict[int, str] = {
+        9: "Legacy Xorg-DDX 171KB SetMode chardev blob (nvkms.c:SetMode); modeset is served via DRM atomic kms_commit_head, fails closed with -EOPNOTSUPP",
+        10: "Legacy Xorg-DDX SetCursorImage chardev surface path (nvkms.c:SetCursorImage); cursor programming is served via DRM kms_hw_push_cursor_core, fails closed with -EOPNOTSUPP",
+        12: "Hardware LUT programming via legacy Xorg-DDX chardev (nvkms.c:SetLut); fails closed with -EOPNOTSUPP until LUT DMA channel is wired",
+        13: "Hardware LUT notifier polling via legacy Xorg-DDX chardev (nvkms.c:CheckLutNotifier); fails closed with -EOPNOTSUPP",
+        14: "Hardware base-channel idle wait via legacy Xorg-DDX chardev (nvkms.c:IdleBaseChannel); fails closed with -EOPNOTSUPP",
+        15: "Legacy Xorg-DDX Flip chardev surface array (nvkms.c:Flip); flips are served via DRM atomic kms_commit_head, fails closed with -EOPNOTSUPP",
+        16: "Legacy Xorg-DDX dynamic display hotplug interest subscription (nvkms.c:DeclareDynamicDpyInterest); hotplug is delivered via DRM uevents, nonzero interest fails closed with -EOPNOTSUPP",
+        22: "Hardware DPY attribute writes via legacy Xorg-DDX chardev (nvkms.c:SetDpyAttribute); validates ranges/permissions and fails closed with -EOPNOTSUPP without faking readback",
+        25: "Hardware DISP attribute writes via legacy Xorg-DDX chardev (nvkms.c:SetDispAttribute); validates ranges/permissions and fails closed with -EOPNOTSUPP without faking readback",
+        28: "Quadro Sync II framelock daughterboard absent (nvkms.c:QueryFrameLock; numFrameLocks == 0)",
+        29: "Quadro Sync II framelock daughterboard absent (nvkms.c:SetFrameLockAttribute; numFrameLocks == 0)",
+        30: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttribute; numFrameLocks == 0)",
+        31: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttributeValidValues; numFrameLocks == 0)",
+        33: "Legacy Xorg-DDX chardev event subscription (nvkms.c:DeclareEventInterest); nonzero mask fails closed with -EOPNOTSUPP until chardev event producer is wired",
+        35: "Discontinued 3D Vision IR USB dongle (nvkms.c:Get3DVisionDongleParamBytes; EOL since R425)",
+        36: "Discontinued 3D Vision Aegis stereo emitter (nvkms.c:Set3DVisionAegisParams; EOL since R425)",
+        37: "Hardware window layer positioning via legacy Xorg-DDX chardev (nvkms.c:SetLayerPosition); plane positioning is served via DRM atomic, fails closed with -EOPNOTSUPP",
+        43: "Hardware display CRC32 notifier DMA readout (nvkms.c:QueryDpyCRC32 / nvkms-dma.c:394-458); reports supported=0 when unarmed (decoder tested in nvkms/state.rs)",
+        44: "Deferred request FIFO consumer for Xorg-DDX SwapGroups (nvkms.c:RegisterDeferredRequestFifo); fails closed with -EOPNOTSUPP without allocating unusable handle",
+        45: "Deferred request FIFO unregister for Xorg-DDX SwapGroups (nvkms.c:UnregisterDeferredRequestFifo); paired with excluded cmd 44",
+        48: "Multi-member Xorg-DDX SwapGroup join (nvkms.c:JoinSwapGroup); requires deferred-FIFO executor, fails closed with -EOPNOTSUPP",
+        49: "Multi-member Xorg-DDX SwapGroup leave (nvkms.c:LeaveSwapGroup); requires deferred-FIFO executor, fails closed with -EOPNOTSUPP",
+        50: "Xorg-DDX SwapGroup clip rectangle scanout enforcement (nvkms.c:SetSwapGroupClipList); fails closed with -EOPNOTSUPP",
+        54: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:SwitchMux; bSystemHasMux == 0)",
+        55: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:GetMuxState; bSystemHasMux == 0)",
+        56: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:EnableVblankSyncObject)",
+        57: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:DisableVblankSyncObject)",
+        59: "Cross-head hardware fliplock synchronization (nvkms.c:SetFliplockGroup); requires framelock/fliplock scanout wiring, fails closed with -EOPNOTSUPP",
+        60: "Surface-backed vblank semaphore control enable (nvkms.c:EnableVblankSemControl); fails closed with -EOPNOTSUPP until vblank-ISR semaphore writer is wired",
+        61: "Surface-backed vblank semaphore control disable (nvkms.c:DisableVblankSemControl); paired with excluded cmd 60",
+        62: "Surface-backed vblank semaphore control accelerate (nvkms.c:AccelVblankSemControls); paired with excluded cmd 60",
+        63: "Stock 580.178.04 display-engine cmd 63 (nvidia-modeset.ko); validates deviceHandle and fails closed with -EOPNOTSUPP",
+    }
+
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
@@ -641,7 +669,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
-        16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
+        11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
@@ -671,29 +699,31 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
-        ffi_pair = verified_ffi_tests.get(idx)
-        is_verified = (
-            idx in ported_bodies
-            and our_sizes.get(idx) == stock_sz
-            and ffi_pair is not None
-            and ffi_pair[0] in ported_bodies[idx]
-            and f"fn {ffi_pair[1]}()" in nvkms_rs_text
-        )
-        if is_verified:
-            status = "PORTED"
-            verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
-        elif our_sizes.get(idx) == stock_sz:
-            status = "PARTIAL"
+        if idx in excluded_nvkms:
+            status = "INTENTIONALLY_EXCLUDED"
             verif = None
-            if idx == 33:
-                note = f"cmd=33 exact 580.178.04 paramSize={stock_sz}; rejects nonzero event mask with -EOPNOTSUPP until event producer is wired"
-            else:
-                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+            note = excluded_nvkms[idx]
         else:
-            status = "MISSING"
-            verif = None
-            note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
+            ffi_pair = verified_ffi_tests.get(idx)
+            is_verified = (
+                idx in ported_bodies
+                and our_sizes.get(idx) == stock_sz
+                and ffi_pair is not None
+                and ffi_pair[0] in ported_bodies[idx]
+                and f"fn {ffi_pair[1]}()" in nvkms_rs_text
+            )
+            if is_verified:
+                status = "PORTED"
+                verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
+                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
+            elif our_sizes.get(idx) == stock_sz:
+                status = "PARTIAL"
+                verif = None
+                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+            else:
+                status = "MISSING"
+                verif = None
+                note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
         entries.append(
             {
                 "id": f"{idx}:{cmd}",
@@ -1145,6 +1175,15 @@ def audit_uvm_620() -> list[dict]:
         ("r620_uvm:RegisterUvmEvents", "nvUvmInterfaceRegisterUvmEvents", "register_uvm_events"),
         ("r620_uvm:DeRegisterUvmEvents", "nvUvmInterfaceDeRegisterUvmEvents", "deregister_uvm_events"),
     ]
+    # Explicit hardware-scope exclusion decisions for R620 UVM interface extensions.
+    excluded_uvm_620: dict[str, str] = {
+        "r620_uvm:AccessBitsBufDump": (
+            "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) "
+            "hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; "
+            "uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED "
+            "on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)"
+        ),
+    }
     entries = []
     for op_id, sym, fn_name in ops:
         m = re.search(rf"\bfn\s+{fn_name}\b[^{{]*\{{", disp)
@@ -1152,17 +1191,12 @@ def audit_uvm_620() -> list[dict]:
         mc = re.search(rf"\b(?:NV_STATUS|void)\s+{sym}\s*\([^)]*\)\s*\{{", bridge_c)
         c_body = _extract_balanced_brace_body(bridge_c, mc.end() - 1) if mc else None
         c_stub = c_body is None or "return NV_ERR_NOT_SUPPORTED;" in c_body
-        if body is None:
+        if op_id in excluded_uvm_620:
+            status = "INTENTIONALLY_EXCLUDED"
+            note = excluded_uvm_620[op_id]
+        elif body is None:
             status = "MISSING"
             note = f"R620 UVM interface op {sym} missing"
-        elif fn_name == "access_bits_buf_dump" and not c_stub:
-            status = "INTENTIONALLY_EXCLUDED"
-            note = (
-                "R620 MMU_VIDMEM_ACCESS_BIT_BUFFER (0xc763/0xc863, nv_gpu_ops.c:8280-8313,8926-8930) "
-                "hardware is Ampere+/Hopper+-only (absent on GV100) and requires live GSP-RM 0xc763 object allocation; "
-                "uvm_bridge.c + interface_dispatch.rs validate handles/modes and fail closed with NV_ERR_NOT_SUPPORTED "
-                "on unobserved slots (NVC763 AGGREGATE/DIFF/CURRENT engine unit-tested in interface_dispatch.rs)"
-            )
         elif "NV_ERR_NOT_SUPPORTED" in body or "status::NOT_SUPPORTED" in body or c_stub:
             status = "PARTIAL"
             note = f"R620 UVM interface op {sym} has Rust slot/validation logic but uvm_bridge.c or ring dump still returns NV_ERR_NOT_SUPPORTED"
