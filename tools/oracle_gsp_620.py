@@ -35,6 +35,13 @@ CONFORMANCE_REPORT = (
 )
 
 
+def _record_mode(destination: Path) -> int | None:
+    try:
+        return destination.stat().st_mode & 0o777
+    except OSError:
+        return None
+
+
 def _publish_conformance_record(destination: Path, payload: str) -> None:
     """Publish `payload` at `destination` without ever exposing a truncated record.
 
@@ -49,6 +56,10 @@ def _publish_conformance_record(destination: Path, payload: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(payload)
+        # mkstemp creates the temporary file 0600. Rename it into place with the mode the
+        # record already has (or the usual 0644 for a new one), so publishing does not take
+        # read access away from other accounts on a shared checkout.
+        os.chmod(tmp, _record_mode(destination) or 0o644)
         os.replace(tmp, destination)
     except OSError:
         tmp.unlink(missing_ok=True)

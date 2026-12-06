@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -143,6 +144,22 @@ class GspOracleTests(unittest.TestCase):
         self.assertIn("cannot record conformance result", result["error"])
         self.assertEqual(self.report.read_text(encoding="utf-8"), before)
         self.assertEqual(list(self.report.parent.glob(".gsp-620-release-conformance.json*")), [])
+
+    def test_publish_preserves_the_records_permissions(self):
+        self.write_tree()
+        # An existing record keeps its mode, so publishing it does not take read access
+        # away from other accounts on a shared checkout (mkstemp creates 0600).
+        self.report.write_text("{}\n", encoding="utf-8")
+        os.chmod(self.report, 0o640)
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.report.stat().st_mode & 0o777, 0o640)
+
+        # A record published for the first time is not left owner-only either.
+        self.report.unlink()
+        rc, _ = self.run_oracle(oracle.EXPECTED_RUST)
+        self.assertEqual(rc, 0)
+        self.assertTrue(self.report.stat().st_mode & 0o044)
 
     def test_default_report_destination_is_the_repository_record(self):
         # Real runs (and no report_path) must still target the repository-level file.
