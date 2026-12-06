@@ -66,6 +66,12 @@ class CaptureTests(unittest.TestCase):
                                     capture_output=True, check=True)
             self.assertEqual(result.stderr, b"")
             self.assertEqual(len(bytes.fromhex(json.loads(trace.read_text())["pin"])), 4096)
+            trace.unlink()
+            result = subprocess.run([workload, "small-only"],
+                                    env=dict(env, NV_CAPTURE_FIXTURE_SHORT_OUTPUT="1"),
+                                    timeout=20, capture_output=True, check=True)
+            self.assertIn(b"NV_CAPTURE_ERROR:", result.stderr)
+            self.assertEqual(trace.read_text(), "")
 
     def test_sync_capture(self):
         self.check_capture([])
@@ -127,6 +133,21 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(len(failed_logs), 3)
             rejected_log = next(path for path in failed_logs if path.read_text() == "error\n")
             self.assertIn(str(rejected_log.relative_to(work)), rejected.stderr.decode())
+
+            mv = commands / "mv"
+            mv.write_text(
+                "#!/bin/sh\nfor target do :; done\n"
+                'case "$target" in *.jsonl) exit 1 ;; esac\n'
+                f'exec {shlex.quote(shutil.which("mv"))} "$@"\n'
+            )
+            mv.chmod(0o700)
+            partial = subprocess.run(command + [
+                'printf "changed\\n" > "$NV_CAPTURE_OUT"; echo changed; echo changed >&2',
+            ], env=env, timeout=10, capture_output=True)
+            self.assertEqual(partial.returncode, 2, partial.stderr)
+            self.assertEqual(trace.read_text(), "{}\n")
+            self.assertEqual((captures / "sample.stdout").read_text(), "retained\n")
+            self.assertEqual((captures / "sample.stderr").read_text(), "")
             self.assertEqual(list(captures.glob(".capture.*")), [])
 
 

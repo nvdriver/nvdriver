@@ -1,6 +1,6 @@
 """Exercise VFIO target checks without opening or binding a GPU."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import subprocess
@@ -164,6 +164,35 @@ class VfioGuestTests(unittest.TestCase):
             current = json.loads(report.read_text())
             self.assertIs(current["passed"], False)
             self.assertIn("synthetic missing launcher", current["qemu_launch_error"])
+
+    def test_aborted_preflight_and_preparation_remove_previous_results(self):
+        for taint in (128, 0):
+            with self.subTest(taint=taint), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "taint").write_text(str(taint))
+                (root / "kvm").touch()
+                (root / "reports").mkdir()
+                report = root / "reports/vfio-guest-0000_b3_00_0-rust.json"
+                report.write_text('{"passed": true}')
+                log = report.with_suffix(".log")
+                log.write_text("previous successful run")
+                paths = {"/proc/sys/kernel/tainted": root / "taint", "/dev/kvm": root / "kvm"}
+                with (
+                    patch.object(sys, "argv", ["run_vfio_guest.py", "--no-rebind"]),
+                    patch.object(run_vfio_guest, "ROOT", root),
+                    patch.object(run_vfio_guest, "OUT", root / "target"),
+                    patch.object(run_vfio_guest, "Path", side_effect=paths.__getitem__),
+                    patch.object(run_vfio_guest, "validate_device", return_value="vfio-pci"),
+                    patch.object(run_vfio_guest, "build_initramfs", side_effect=RuntimeError("fixture")),
+                    patch.object(run_vfio_guest.shutil, "which", return_value="/fixture/qemu"),
+                    patch.object(run_vfio_guest.subprocess, "check_output", return_value=""),
+                    patch.object(run_vfio_guest.subprocess, "run"),
+                    redirect_stdout(StringIO()),
+                    redirect_stderr(StringIO()),
+                ):
+                    self.assertEqual(run_vfio_guest.main(), 1)
+                self.assertFalse(report.exists())
+                self.assertFalse(log.exists())
 
     def test_guest_timeout_falls_back_to_old_busybox_syntax(self):
         stanza = run_vfio_guest.workload_script("exit 7", 12)

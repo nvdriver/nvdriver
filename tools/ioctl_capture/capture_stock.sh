@@ -26,6 +26,50 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
+publish_capture() (
+    # Serialize publishers for this directory while retaining each previous file.
+    exec 9<"${out%/*}" || exit 2
+    flock -x 9 || exit 2
+    previous="$build/previous"
+    mkdir -- "$previous" || exit 2
+    for part in stdout stderr jsonl; do
+        target="$out.$part"
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            if ! ln -P -- "$target" "$previous/$part"; then
+                rm -f -- "$previous/stdout" "$previous/stderr" "$previous/jsonl"
+                rmdir -- "$previous"
+                exit 2
+            fi
+        fi
+    done
+    published=
+    for part in stdout stderr jsonl; do
+        source="$build/$part"
+        [ "$part" != jsonl ] || source="$trace"
+        if mv -fT -- "$source" "$out.$part"; then
+            published="$part $published"
+            continue
+        fi
+        rollback_failed=0
+        for original in $published; do
+            backup="$previous/$original"
+            if [ -e "$backup" ] || [ -L "$backup" ]; then
+                mv -fT -- "$backup" "$out.$original" || rollback_failed=1
+            else
+                rm -f -- "$out.$original" || rollback_failed=1
+            fi
+        done
+        if [ "$rollback_failed" -ne 0 ]; then
+            echo "capture rollback failed. Recover previous files from $previous" >&2
+            exit 2
+        fi
+        rm -f -- "$previous/stdout" "$previous/stderr" "$previous/jsonl"
+        rmdir -- "$previous"
+        exit 2
+    done
+    rm -f -- "$previous/stdout" "$previous/stderr" "$previous/jsonl"
+    rmdir -- "$previous"
+)
 case "${1:-}" in
 swap)
     [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
@@ -133,9 +177,7 @@ run)
         echo "capture failed: $name (see $failed/stdout and $failed/stderr)" >&2
         exit "$result"
     fi
-    mv -fT -- "$build/stdout" "$out.stdout" || exit 2
-    mv -fT -- "$build/stderr" "$out.stderr" || exit 2
-    mv -fT -- "$trace" "$out.jsonl" || exit 2
+    publish_capture || exit 2
     ;;
 restore)
     [ "$#" -eq 1 ] || { echo "usage: $0 restore"; exit 2; }

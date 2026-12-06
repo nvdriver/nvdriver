@@ -52,7 +52,7 @@ static void resolve_ioctl(void) {
 static void report_output_error(int err) {
     if (!output_failed) {
         output_failed = 1;
-        dprintf(STDERR_FILENO, "NV_CAPTURE_ERROR: writing trace: %s\n", strerror(err));
+        dprintf(STDERR_FILENO, "NV_CAPTURE_ERROR: capturing trace: %s\n", strerror(err));
     }
 }
 
@@ -260,20 +260,21 @@ int ioctl(int fd, unsigned long req, ...) {
     int is_rm = type == 'F';
     int is_drm = type == 'd';
     int is_nvkms = type == 'm';
+    int required_output = is_rm && (nr == 0x29 || nr == 0x2a || nr == 0x2b);
     size_t cap = (is_rm || is_drm || is_nvkms) ? size : 512;
     if (cap > TOP_BYTES) cap = TOP_BYTES;
 
     static __thread unsigned char top_in[TOP_BYTES], top_out[TOP_BYTES], pin[NESTED_BYTES], pout[NESTED_BYTES];
     size_t top_in_n = 0, plen = 0;
+    uint32_t params_size = 0;
     uint64_t pptr = 0;
     pid_t pid = getpid();
     top_in_n = safe_read(pid, arg, top_in, cap);
     size_t len_offset = nr == 0x2b && size >= 48 ? 32 : 24;
     if (is_rm && (nr == 0x2a || nr == 0x2b) && top_in_n >= len_offset + 4) {
-        uint32_t l = 0;
         memcpy(&pptr, top_in + 16, 8);
-        memcpy(&l, top_in + len_offset, 4);
-        if (pptr) plen = l > sizeof pin ? sizeof pin : l;
+        memcpy(&params_size, top_in + len_offset, 4);
+        if (pptr) plen = params_size > sizeof pin ? sizeof pin : params_size;
     } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
         uint32_t l = 0;
         memcpy(&l, top_in + 4, 4);
@@ -296,6 +297,10 @@ int ioctl(int fd, unsigned long req, ...) {
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&lock);
+    if (required_output && (top_in_n != size || top_out_n != size ||
+                            (pptr && pout_n != params_size))) {
+        report_output_error(EFAULT);
+    }
     if (!output_failed) {
         /* Fixed-width numeric fields fit the 512-byte metadata budget. */
         char *dst = record + sprintf(record, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",

@@ -1076,6 +1076,18 @@ def main() -> int:
     except ValueError as err:
         ap.error(str(err))
 
+    tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
+    out_dir = OUT / tag
+    initramfs_path = out_dir / "initramfs.cpio.gz"
+    log_out = ROOT / f"reports/vfio-guest-{tag}.log"
+    report_out = ROOT / f"reports/vfio-guest-{tag}.json"
+    try:
+        report_out.parent.mkdir(parents=True, exist_ok=True)
+        report_out.unlink(missing_ok=True)
+        log_out.unlink(missing_ok=True)
+    except OSError as err:
+        print(f"ABORT: cannot clear previous VFIO output: {err}", file=sys.stderr)
+        return 1
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
@@ -1101,13 +1113,6 @@ def main() -> int:
         print(f"ABORT: host timeout with -k support is required at {HOST_TIMEOUT}", file=sys.stderr)
         return 1
 
-    tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
-    out_dir = OUT / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
-    initramfs_path = out_dir / "initramfs.cpio.gz"
-    log_out = ROOT / f"reports/vfio-guest-{tag}.log"
-    report_out = ROOT / f"reports/vfio-guest-{tag}.json"
-
     mount_lines = []
     extra_args = []
     block_index = 0
@@ -1132,6 +1137,7 @@ def main() -> int:
     mount_block = "\n".join(mount_lines)
 
     try:
+        out_dir.mkdir(parents=True, exist_ok=True)
         build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
                         mount_block, bool(args.extra_blk), guest_timeout=guest_seconds)
         if [validate_device(bdf, args.no_rebind) for bdf in bdfs] != drivers:

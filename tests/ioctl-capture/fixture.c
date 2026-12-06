@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 enum { FAKE_FD = 555 };
+static _Thread_local int ioctl_seen;
 
 ssize_t readlink(const char *path, char *dst, size_t capacity)
 {
@@ -34,6 +35,8 @@ ssize_t process_vm_readv(pid_t pid, const struct iovec *local, unsigned long loc
         memcpy((char *)local[0].iov_base + copied, remote[i].iov_base, remote[i].iov_len);
         copied += remote[i].iov_len;
     }
+    if (ioctl_seen && local[0].iov_len == 4096 && getenv("NV_CAPTURE_FIXTURE_SHORT_OUTPUT"))
+        return copied - 1;
     return copied;
 }
 
@@ -41,5 +44,6 @@ int ioctl(int fd, unsigned long request, ...)
 {
     if (fd != FAKE_FD || (request & 0xff) != 0x2a)
         abort();
+    ioctl_seen = 1;
     return 0;
 }

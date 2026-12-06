@@ -63,8 +63,8 @@ class GuestReportTests(unittest.TestCase):
         self.assertTrue(any(error.startswith("cannot launch EDU guest:") for error in errors))
 
     def test_qemu_stderr_cannot_supply_guest_pass_markers(self):
-        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
-        result = subprocess.CompletedProcess([], 0, "", serial)
+        marker = '[    3.712786] NV_RS_VM_PASS {"irq_mode":%d,"checks":144}\n'
+        result = subprocess.CompletedProcess([], 0, "", marker % 2 + marker % 4)
         errors = self.run_fixture(lambda *args, **kwargs: result)
         self.assertIn("expected one MSI and one INTx result", errors)
 
