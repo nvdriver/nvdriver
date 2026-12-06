@@ -1240,7 +1240,12 @@ def run_workload_command(
         try:
             out_target.fileno()
         except Exception:
-            tmp_out = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="surrogatepass")
+            # newline="" keeps CR/LF bytes exactly as the child wrote them: the
+            # reference-text gate compares whole bytes, and a normalization here
+            # would let CRLF output match an LF reference.
+            tmp_out = tempfile.TemporaryFile(
+                mode="w+", encoding="utf-8", errors="surrogatepass", newline=""
+            )
 
     def _drain_tmp() -> None:
         if tmp_out is not None:
@@ -1548,6 +1553,14 @@ def run_rung_probe(
                 return
             if rc_i != 0:
                 return  # FAIL_WORKLOAD takes over with the recorded rc
+            sample_r, abort_r = _mid_sweep_check(ref_runs)
+            mid_samples.append(sample_r)
+            if abort_r:
+                extra_notes.append(
+                    f"reference-text gate: live telemetry aborted after run {ref_runs}; "
+                    "remaining repeats skipped"
+                )
+                return
             if text_i == reference_text:
                 ref_matches += 1
                 continue
@@ -1563,6 +1576,7 @@ def run_rung_probe(
         checks_run.append("workload_only")
         extra_notes.append("--workload-only mode ran external workload with telemetry/clock/ECC checks (PyTorch sweeps skipped)")
         workload_gpu_verified = True
+        wo_telemetry_abort = False
         for sweep_idx in range(sweeps):
             workload_rc, gpu_used = _invoke_workload(
                 run_workload_fn, workload, _live_workload_check, mid_samples
@@ -1573,8 +1587,11 @@ def run_rung_probe(
             sample, should_abort = _mid_sweep_check(sweep_idx)
             mid_samples.append(sample)
             if workload_rc != 0 or should_abort:
+                if should_abort:
+                    wo_telemetry_abort = True
                 break
-        _run_reference_set()
+        if not wo_telemetry_abort:
+            _run_reference_set()
         if not workload_gpu_verified:
             extra_notes.append(
                 "workload-only command did not produce verified compute activity on target GPU; "
@@ -2614,6 +2631,14 @@ def run_self_check() -> int:
         f"real subprocess stdout must be captured into a descriptor-less stream, got rc={e2e_rc} "
         f"text={e2e_buf.getvalue()!r}",
     )
+    crlf_buf = io.StringIO()
+    rc_crlf, _crlf_gpu = run_workload_command(
+        "printf 'A\\r\\nB\\n'", timeout_s=15.0, stdout_stream=crlf_buf
+    )
+    _check(
+        rc_crlf == 0 and crlf_buf.getvalue() == "A\r\nB\n",
+        f"spool must preserve CRLF bytes for the whole-byte reference compare, got {crlf_buf.getvalue()!r}",
+    )
 
     print(
         json.dumps(
@@ -2824,7 +2849,7 @@ def main(argv: Sequence[str]) -> int:
             run_workload_command(
                 args.workload,
                 timeout_s=args.workload_timeout_s,
-                smi_id=None,
+                smi_id=resolve_live_nvidia_smi_id(args.gpu),
                 stdout_stream=buf,
             )
         )
@@ -2832,7 +2857,14 @@ def main(argv: Sequence[str]) -> int:
             print(f"ERROR: reference workload exited {rc_rec}", file=sys.stderr)
             return 2
         args.record_reference.parent.mkdir(parents=True, exist_ok=True)
-        args.record_reference.write_text(buf.getvalue())
+        with open(
+            args.record_reference,
+            "w",
+            encoding="utf-8",
+            errors="surrogatepass",
+            newline="",
+        ) as _rf:
+            _rf.write(buf.getvalue())
         print(
             json.dumps(
                 {
@@ -2897,7 +2929,13 @@ def main(argv: Sequence[str]) -> int:
     reference_text_value = ""
     if getattr(args, "reference_text", None) is not None:
         try:
-            reference_text_value = args.reference_text.read_text()
+            with open(
+                args.reference_text,
+                encoding="utf-8",
+                errors="surrogatepass",
+                newline="",
+            ) as _rf:
+                reference_text_value = _rf.read()
         except OSError as exc:
             print(f"ERROR: cannot read --reference-text file: {exc}", file=sys.stderr)
             return 2
