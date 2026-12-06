@@ -337,7 +337,11 @@ const STEP_SEC2_UNLOAD: u32 = 1 << 5;
 const STEP_GRAPHICS: u32 = 1 << 6;
 const STEP_PMU_UNLOAD: u32 = 1 << 7;
 const STEP_CLEANUP: u32 = 1 << 8;
-const STEPS_ALL: u32 = 0x1ff;
+/// The #500 phase-1 CE map bring-up did not fail (also set when it does not apply, or the
+/// starts never reach it). A failure leaves CE0..CE8 unconfigured: the level must not report
+/// completion although every other step ran.
+const STEP_CE_MAP: u32 = 1 << 9;
+const STEPS_ALL: u32 = 0x3ff;
 
 const PAGE: u64 = 0x1000;
 /// The PMC bit of the PMU in the interrupt table (`_nv037647rm`, engine 0xe).
@@ -1923,6 +1927,8 @@ impl WhileLoaded for Inner<'_> {
             if init_locked(registers, &mut parts) {
                 steps |= STEP_FILLS;
             }
+            // Cleared by the starts if the CE map bring-up fails.
+            steps |= STEP_CE_MAP;
             let mut start = Start {
                 parts: &mut parts,
                 descriptor,
@@ -3211,8 +3217,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     }
                                     Err(_) => {
                                         // Do not enter runtime hold with CE0..CE8 left disabled;
-                                        // fall through to normal teardown so clocks/SEC2 unwind.
+                                        // fall through to normal teardown so clocks/SEC2 unwind,
+                                        // and fail the level.
                                         ce_ready = false;
+                                        self.steps &= !STEP_CE_MAP;
                                     }
                                 }
                                 if ce_ready {

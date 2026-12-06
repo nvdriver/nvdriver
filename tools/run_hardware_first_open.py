@@ -934,7 +934,7 @@ PMU_SERVICES = {1: "device table (multi-GPU section)", 2: "clock gating of Graph
                 6: "system memory", 7: "request word", 8: "page levels", 9: "PMU halted"}
 PMU_STEPS = ("init_locked_fills", "pmu_load", "init_message", "sec2_start",
              "fecs_ready_and_sizes", "sec2_unload", "graphics_level", "pmu_unload_detached",
-             "cleanup")
+             "cleanup", "ce_map_bringup")
 # Values of target/trace/b3-bar0.txt (the line or interval after each group). The traced
 # driver had sent 241 client commands before the first bootstrap request; this level sends
 # none, so what the firmware answers to the requests is the question the run settles.
@@ -965,7 +965,7 @@ PMU_EXPECTED_TRANSCRIPT = {
 # What the emulated original leaves (the transcript holds no unload) and the level's own
 # bookkeeping on a complete run.
 PMU_EXPECTED_EMULATION = {
-    "stage": "00090000", "steps_completed": "000001ff", "lsfm_mask": "00000000",
+    "stage": "00090000", "steps_completed": "000003ff", "lsfm_mask": "00000000",
     "instance_block_fill_status": "00000000", "surface_fill_status": "00000000",
     "sec2_unload_status": "00000000", "graphics_level_result": "00000000",
     "pmu_unload_flags": "00000003", "memory_quiesce_status": "00000000",
