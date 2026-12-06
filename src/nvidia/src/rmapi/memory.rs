@@ -2142,7 +2142,7 @@ pub trait OsMemory {
         _descriptor: i32,
         _owner: u64,
         _block: u32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     fn unmap_pascal_userd(&mut self, _cookie: u64) {}
@@ -2201,6 +2201,18 @@ pub trait OsMemory {
         descriptor: i32,
     ) -> Result<(u64, u64), NvStatus> {
         self.map_register(gpu, offset, length, write_only, descriptor)
+            .map(|address| (address, 0))
+    }
+    /// Doorbell mapping that also returns the owner of the descriptor's file
+    /// mapping context (same lookup that installs the grant).
+    fn map_doorbell_owner(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<(u64, u64), NvStatus> {
+        self.map_doorbell(gpu, offset, length, descriptor)
             .map(|address| (address, 0))
     }
     /// Revokes the file's mmap authorization for a BAR0 register mapping when

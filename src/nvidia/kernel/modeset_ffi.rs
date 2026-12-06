@@ -561,6 +561,7 @@ unsafe fn post_display_completion_events() {
                     break;
                 }
                 ptr::write_volatile(ptr::addr_of_mut!((*base.add(slot)).fired), true);
+                DISP_EVENT_BUSY[slot].store(true, Ordering::Release);
                 posted += 1;
                 ptr::write_volatile(
                     ptr::addr_of_mut!(EVENT_POSTS),
@@ -1877,8 +1878,18 @@ static DISP_EVENT_ACTIVE: [AtomicBool; DISP_EVENT_CBS_LEN] =
     [const { AtomicBool::new(false) }; DISP_EVENT_CBS_LEN];
 static DISP_EVENT_SLOT_GEN: [AtomicU32; DISP_EVENT_CBS_LEN] =
     [const { AtomicU32::new(0) }; DISP_EVENT_CBS_LEN];
+/// Set while a queued callback still owes delivery; prevents slot reuse.
+static DISP_EVENT_BUSY: [AtomicBool; DISP_EVENT_CBS_LEN] =
+    [const { AtomicBool::new(false) }; DISP_EVENT_CBS_LEN];
 
 /// True while storage slot `slot` still owns generation `generation`.
+/// Marks a queued callback delivered (or cancelled), allowing slot reuse.
+pub(crate) fn disp_event_cb_done(slot: u32) {
+    if (slot as usize) < DISP_EVENT_CBS_LEN {
+        DISP_EVENT_BUSY[slot as usize].store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn disp_event_cb_valid(slot: u32, generation: u32) -> bool {
     let index = slot as usize;
     if index >= DISP_EVENT_CBS_LEN || generation == 0 {
@@ -1917,7 +1928,7 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
             return Some(NV_ERR_INVALID_ARGUMENT);
         }
         let base = ptr::addr_of_mut!(DISP_EVENT_CBS) as *mut DispEventCb;
-        let generation = DISP_EVENT_GEN.fetch_add(1, Ordering::AcqRel) | 1;
+        let generation = DISP_EVENT_GEN.fetch_add(2, Ordering::AcqRel);
         let fresh = DispEventCb {
             active: true,
             fired: false,
@@ -1946,7 +1957,9 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
         // 8 flips. A slot that has not fired is still owed its one event.
         i = 0;
         while i < DISP_EVENT_CBS_LEN {
-            if ptr::read(base.add(i)).fired {
+            if ptr::read(base.add(i)).fired
+                && !DISP_EVENT_BUSY[i].load(Ordering::Acquire)
+            {
                 DISP_EVENT_SLOT_GEN[i].store(generation, Ordering::Release);
                 DISP_EVENT_ACTIVE[i].store(true, Ordering::Release);
                 ptr::write(base.add(i), fresh);

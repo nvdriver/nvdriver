@@ -449,11 +449,11 @@ impl OsMemory for TestOs {
         fd: i32,
         owner: u64,
         block: u32,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, u64), NvStatus> {
         self.userd_calls.push(format!(
             "map {gpu:x} {address:x} {length:x} {fd} {owner:x} {block}"
         ));
-        Ok((0xbe20_0000 + (address & 0xfff), 1))
+        Ok((0xbe20_0000 + (address & 0xfff), 1, owner))
     }
 
     fn unmap_pascal_userd(&mut self, cookie: u64) {

@@ -1041,7 +1041,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let descriptor = if is_kernel { 0 } else { word(top, 48) as i32 };
         // The mmap grant is created under the descriptor file's owner, which
         // can differ from the RM client's controlling file.
-        let mapping_owner = if is_kernel {
+        let mut mapping_owner = if is_kernel {
             caller.owner
         } else {
             os.map_owner(descriptor).unwrap_or(caller.owner)
@@ -1225,7 +1225,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_BASE;
                 };
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
-                let (address, userd_cookie) = if seg_avail < length {
+                let (address, userd_cookie, userd_owner) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -1238,7 +1238,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     };
                     match os.map_video_scatter(object.gpu, extents, descriptor) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -1250,25 +1250,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok(values) => values,
+                        Ok((address, cookie, owner)) => (address, cookie, owner),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 } else {
                     match os.map_video(object.gpu, phys, length, descriptor) {
-                        Ok(address) => (address, 0),
+                        Ok(address) => (address, 0, 0),
                         Err(status) => return status,
                     }
                 };
+                if userd_owner != 0 {
+                    mapping_owner = userd_owner;
+                }
                 top[32..40].copy_from_slice(&address.to_le_bytes());
                 if target.kind == Kind::Channel {
                     set_word(top, 44, flags);
@@ -1320,8 +1323,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 } else if bar1 {
-                    match os.map_doorbell(object.gpu, offset, length, descriptor) {
-                        Ok(address) => address,
+                    match os.map_doorbell_owner(object.gpu, offset, length, descriptor) {
+                        Ok((address, owner)) => {
+                            if owner != 0 {
+                                mapping_owner = owner;
+                            }
+                            address
+                        }
                         Err(_) => {
                             match os.map_register_owner(
                                 object.gpu,

@@ -1930,7 +1930,8 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie);
+                                   u64 owner, u32 block, u64 *address, u64 *cookie,
+                                   u64 *owner_out);
 void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
@@ -1939,6 +1940,8 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_register_owner(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                       s32 descriptor, u64 *address, u64 *owner_out);
+u32 nv_rs_rmapi_os_map_doorbell_owner(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                      u64 *address, u64 *owner_out);
 u64 nv_rs_rmapi_os_map_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
@@ -3879,6 +3882,13 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
     return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
 }
 
+u32 nv_rs_rmapi_os_map_doorbell_owner(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                      u64 *address, u64 *owner_out)
+{
+    return nv_rs_rmapi_map_io_owner(gpu_id, true, offset, length, true, descriptor, address,
+                                    owner_out);
+}
+
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
  * device-node file and returns BAR1 + offset. Sub-page lengths/offsets (e.g. 0x200-byte
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
@@ -4085,7 +4095,8 @@ static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, 
 }
 
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
-                                   u64 owner, u32 block, u64 *address, u64 *cookie)
+                                   u64 owner, u32 block, u64 *address, u64 *cookie,
+                                   u64 *owner_out)
 {
     struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_file *context;
@@ -4093,6 +4104,8 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
     u64 io_phys, user_addr;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
 
+    if (owner_out)
+        *owner_out = 0;
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
         (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
@@ -4113,6 +4126,8 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
         !IS_ALIGNED(io_phys, PAGE_SIZE))
         goto put;
 
+    if (owner_out)
+        *owner_out = context->owner;
     mutex_lock(&nv_rs_rmapi_userd_lock);
     if (!nv_rs_rmapi_userd_admitted_locked(context, gpu_id))
         goto unlock;

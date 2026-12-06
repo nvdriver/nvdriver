@@ -472,6 +472,8 @@ impl Events {
                 {
                     // The channel/event was freed and this queued callback was
                     // cancelled; never hand retired context to the callee.
+                    self.kcb_exec_active.store(false, Ordering::Release);
+                    crate::modeset_ffi::disp_event_cb_done(cb.slot);
                     continue;
                 }
                 unsafe {
@@ -496,6 +498,10 @@ impl Events {
                             cb.status,
                         );
                     }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if cb.slot != u32::MAX {
+                    crate::modeset_ffi::disp_event_cb_done(cb.slot);
                 }
                 self.kcb_exec_active.store(false, Ordering::Release);
             }
