@@ -23,7 +23,6 @@ extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern bool nv_rs_modeset_display_tick(void);
-extern void nv_rs_modeset_native_tick(void);
 
 static bool debug_trace;
 static bool diag_dump;
@@ -169,7 +168,7 @@ MODULE_PARM_DESC(diag_dump, "Write 1 to dump tick counters and the live map tabl
 static uint display_tick_ms = 2;
 module_param(display_tick_ms, uint, 0644);
 MODULE_PARM_DESC(display_tick_ms,
-		 "Display-engine completion tick in ms while a channel is mapped (0 = off)");
+		 "Display-engine completion tick in ms while a channel is mapped (0 = 1 ms; polling never stops)");
 
 static void display_tick_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(display_tick_work, display_tick_fn);
@@ -189,14 +188,8 @@ static void display_tick_fn(struct work_struct *work)
 		diag_emit();
 	}
 	ms = READ_ONCE(display_tick_ms);
-	if (!ms) {
-		/* Emulated progress is disabled, but native GSP event delivery must
-		 * keep polling (MSI delivery is not available on this box). Keep a
-		 * slow poll so a later write can re-enable the fast cadence. */
-		nv_rs_modeset_native_tick();
-		schedule_delayed_work(&display_tick_work, msecs_to_jiffies(200));
-		return;
-	}
+	if (!ms)
+		ms = 1; /* polling is never fully disabled; 0 clamps to 1 ms */
 	/* Fast cadence only while the display engine owns a mapped channel; the
 	 * engine has nothing to complete otherwise, so back off instead of
 	 * spinning a workqueue for the module's lifetime. */
@@ -349,11 +342,10 @@ EXPORT_SYMBOL(nvidia_get_rm_ops);
 static int __init nv_rs_modeset_bridge_init(void)
 {
 	pr_info("nvidia_rs_modeset_bridge: loaded (580.178.04 RM<->Modeset bridge)\n");
-	/* Always arm the poll: display_tick_ms == 0 backs off to 200 ms inside
-	 * display_tick_fn, so diag_dump is still processed and a later parameter
-	 * write can re-enable the fast cadence without a module reload. */
+	/* Always arm the poll: 0 clamps to 1 ms inside display_tick_fn, so
+	 * native event delivery and diag_dump never stop. */
 	schedule_delayed_work(&display_tick_work,
-			      msecs_to_jiffies(display_tick_ms ? display_tick_ms : 200));
+			      msecs_to_jiffies(display_tick_ms ? display_tick_ms : 1));
 	return 0;
 }
 

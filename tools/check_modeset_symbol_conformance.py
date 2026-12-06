@@ -345,7 +345,7 @@ def evaluate_conformance(
         # 17 handlers: 8 core + display_tick + 3 diag + diag_events/method/page + peek/poke.
         # every import must still be defined by the Rust crate and exported.
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 18
+            len(bridge_nv_rs_imports) == 17
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),

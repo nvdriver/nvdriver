@@ -583,25 +583,6 @@ unsafe fn post_display_completion_events() {
     }
 }
 
-/// Native GSP event pump used when the emulated completion tick is disabled.
-/// `display_tick_ms=0` must not strand native flip callbacks that depend on
-/// polling the GSP message queue.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_native_tick() {
-    unsafe {
-        let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
-        if gpu_id == 0 {
-            return;
-        }
-        // `engine_events` takes the RM API lock itself. Dispatch must run
-        // outside every RM lock: NVKMS completion handling can re-enter RM.
-        nv_rs_rmapi_engine_events(gpu_id, 1u32 << crate::ga10x_events::SLOT_GSP);
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            g.ev.dispatch_kernel_cbs();
-        }
-    }
-}
-
 /// Observation ring for completed method streams: the consumed bytes of a
 /// channel's push buffer at the moment GET catches up (method words, from the
 /// old GET). Read after a flip test to identify the semaphore/notification

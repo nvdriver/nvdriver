@@ -183,13 +183,16 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
         }
     }
 
-    /// Visits only the confirmed notification surfaces owned by `client`, so a
-    /// completed channel publishes into its own client's surface.
+    /// Visits exactly one confirmed notification surface owned by `client`.
+    /// The emulated engine has no channel-to-surface binding (that needs the
+    /// notifier method stream), so it must not write every qualifying surface.
     pub fn publish_client(&self, client: u32, mut f: impl FnMut(u64)) {
-        for m in self.maps.iter() {
-            if m.client == client && m.is_notify_surface() {
-                f(m.va);
-            }
+        if let Some(m) = self
+            .maps
+            .iter()
+            .find(|m| m.client == client && m.is_notify_surface())
+        {
+            f(m.va);
         }
     }
 
