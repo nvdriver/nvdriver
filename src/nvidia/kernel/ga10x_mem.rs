@@ -45,6 +45,21 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_copy_from_vram(
+        pci: *mut c_void,
+        offset: u64,
+        dst: *mut u8,
+        bytes: u64,
+    ) -> i32;
+    fn nv_rs_pci_bar1_copy_to_vram(
+        pci: *mut c_void,
+        offset: u64,
+        src: *const u8,
+        bytes: u64,
+    ) -> i32;
+    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
+        -> u32;
+    fn nv_rs_rmapi_os_kernel_read(token: u64, offset: u64, bytes: *mut u8, length: usize) -> u32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
@@ -780,6 +795,103 @@ impl Ga10xMem {
         Ok(())
     }
 
+    #[inline(never)]
+    pub fn copy_vram_to_sysmem(
+        &self,
+        mut vram_phys: u64,
+        token: u64,
+        mut sys_off: u64,
+        mut bytes: u64,
+    ) -> Result<(), i32> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let buf = crate::ga10x_gsp::alloc_zeroed(0x1000);
+        if buf.is_null() {
+            return Err(ENOMEM);
+        }
+        let mut res = Ok(());
+        while bytes > 0 {
+            let chunk = bytes.min(0x1000);
+            let bar1_ok = vram_phys
+                .checked_add(chunk)
+                .is_some_and(|end| end <= self.bar1_mapped)
+                && (chunk & 3) == 0
+                && (vram_phys & 3) == 0
+                && unsafe { nv_rs_pci_bar1_copy_from_vram(self.regs.0, vram_phys, buf, chunk) }
+                    == 0;
+            if !bar1_ok {
+                let mut off = 0u64;
+                while off < chunk {
+                    let w = self.rd32(vram_phys + off);
+                    let le = w.to_le_bytes();
+                    let rem = (chunk - off).min(4) as usize;
+                    for (j, &b) in le.iter().take(rem).enumerate() {
+                        unsafe { *buf.add(off as usize + j) = b };
+                    }
+                    off += rem as u64;
+                }
+            }
+            if unsafe { nv_rs_rmapi_os_kernel_write(token, sys_off, buf, chunk as usize) } != 0 {
+                res = Err(EIO);
+                break;
+            }
+            vram_phys += chunk;
+            sys_off += chunk;
+            bytes -= chunk;
+        }
+        crate::ga10x_gsp::free(buf);
+        res
+    }
+
+    #[inline(never)]
+    pub fn copy_sysmem_to_vram(
+        &self,
+        token: u64,
+        mut sys_off: u64,
+        mut vram_phys: u64,
+        mut bytes: u64,
+    ) -> Result<(), i32> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let buf = crate::ga10x_gsp::alloc_zeroed(0x1000);
+        if buf.is_null() {
+            return Err(ENOMEM);
+        }
+        let mut res = Ok(());
+        while bytes > 0 {
+            let chunk = bytes.min(0x1000);
+            if unsafe { nv_rs_rmapi_os_kernel_read(token, sys_off, buf, chunk as usize) } != 0 {
+                res = Err(EIO);
+                break;
+            }
+            let bar1_ok = vram_phys
+                .checked_add(chunk)
+                .is_some_and(|end| end <= self.bar1_mapped)
+                && (chunk & 3) == 0
+                && (vram_phys & 3) == 0
+                && unsafe { nv_rs_pci_bar1_copy_to_vram(self.regs.0, vram_phys, buf, chunk) } == 0;
+            if !bar1_ok {
+                let mut off = 0u64;
+                while off < chunk {
+                    let mut le = [0u8; 4];
+                    let rem = (chunk - off).min(4) as usize;
+                    for (j, b) in le.iter_mut().take(rem).enumerate() {
+                        *b = unsafe { *buf.add(off as usize + j) };
+                    }
+                    self.wr32(vram_phys + off, u32::from_le_bytes(le));
+                    off += rem as u64;
+                }
+            }
+            vram_phys += chunk;
+            sys_off += chunk;
+            bytes -= chunk;
+        }
+        crate::ga10x_gsp::free(buf);
+        res
+    }
+
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
     fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
@@ -1170,6 +1282,12 @@ impl Ga10xMem {
         pages_n: u64,
         kind: u8,
     ) -> Result<(), i32> {
+        if self.v3 {
+            for i in 0..pages_n {
+                self.map4k_kind(root, va + (i << 12), phys_start + (i << 12), false, kind)?;
+            }
+            return Ok(());
+        }
         let flags = 1u64 | (u64::from(kind) << 56);
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
@@ -1253,6 +1371,12 @@ impl Ga10xMem {
         dmas: &[u64],
         kind: u8,
     ) -> Result<(), i32> {
+        if self.v3 {
+            for (i, &dma) in dmas.iter().enumerate() {
+                self.map4k_kind(root, va + ((i as u64) << 12), dma, true, kind)?;
+            }
+            return Ok(());
+        }
         let flags = 1u64 | (2 << 1) | (1 << 3) | (u64::from(kind) << 56);
         let total = dmas.len() as u64;
         let mut done = 0u64;
@@ -1454,6 +1578,12 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        if self.v3 {
+            for i in 0..pages_n {
+                self.unmap4k(root, va + (i << 12));
+            }
+            return Ok(());
+        }
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;

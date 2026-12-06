@@ -9064,3 +9064,823 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     }
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
+
+#[test]
+fn gtt_spillover_lru_eviction_promotion_and_rollback() {
+    use crate::rmapi::memory;
+    use core::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct GttWorldState {
+        next_token: u64,
+        sys_pages: BTreeMap<u64, std::vec::Vec<u8>>,
+        vram: BTreeMap<u64, u8>,
+        gpu_ptes: BTreeMap<u64, (bool, u64, u8)>,
+        quiesce_calls: u32,
+        fail_preflight: bool,
+        fail_quiesce: bool,
+        fail_remap_to_sysmem: bool,
+        fail_remap_to_vram: bool,
+        gtt_ctx_gpu_seen: u32,
+    }
+
+    struct GttMockOs(Rc<RefCell<GttWorldState>>);
+    impl memory::OsMemory for GttMockOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            count: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<memory::OsToken, nv_rs_abi::NvStatus> {
+            let mut st = self.0.borrow_mut();
+            st.next_token += 1;
+            let tok = st.next_token;
+            st.sys_pages
+                .insert(tok, std::vec![0u8; (count as usize) * 0x1000]);
+            Ok(tok)
+        }
+        fn free_pages(&mut self, _: u32, pages: memory::OsToken, _: u64, _: bool, _: u32) {
+            self.0.borrow_mut().sys_pages.remove(&pages);
+        }
+        fn kernel_map(
+            &mut self,
+            _: u32,
+            _: memory::OsToken,
+            _: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
+        fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+        fn user_map(
+            &mut self,
+            pages: memory::OsToken,
+            page_index: u64,
+            page_offset: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Ok((pages << 24) + (page_index << 12) + u64::from(page_offset))
+        }
+        fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+        fn match_offset(&mut self, pages: memory::OsToken, address: u64) -> Option<u64> {
+            Some((address.saturating_sub(pages << 24)) >> 12)
+        }
+        fn add_context(&mut self, _: &memory::MappingContext) -> nv_rs_abi::NvStatus {
+            status::OK
+        }
+        fn add_gtt_context(&mut self, gpu: u32, _: &memory::MappingContext) -> nv_rs_abi::NvStatus {
+            self.0.borrow_mut().gtt_ctx_gpu_seen = gpu;
+            status::OK
+        }
+        fn preflight_dma_pages(
+            &mut self,
+            _: u32,
+            _: memory::OsToken,
+            _: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            if self.0.borrow().fail_preflight {
+                Err(status::NO_MEMORY)
+            } else {
+                Ok(())
+            }
+        }
+        fn lock_user_pages(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: memory::OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(
+            &mut self,
+            _: u32,
+            offset: u64,
+            _: u64,
+            _: i32,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            Ok(0x8000_0000 + offset)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    struct GttMockEngine(Rc<RefCell<GttWorldState>>);
+    impl crate::rmapi::channel::Engine for GttMockEngine {
+        fn present(&self, _: u32) -> bool {
+            false
+        }
+        fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
+            crate::rmapi::channel::KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: 0,
+            }
+        }
+        fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
+            None
+        }
+        fn ramfc_policy(&mut self, _: u32) -> crate::rmapi::channel::RamfcPolicy {
+            crate::rmapi::channel::RamfcPolicy {
+                flag_3f9: false,
+                engine_mode_84c: None,
+                subdevice: 0,
+            }
+        }
+        fn timestamp(&mut self, _: u32) -> [u32; 2] {
+            [0, 0]
+        }
+        fn dummy_page(&mut self, _: u32) -> Option<u64> {
+            None
+        }
+        fn method_buffers_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<[u64; crate::rmapi::channel::RUNQUEUES], nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn method_buffers_free(&mut self, _: u32, _: u32) {}
+        fn channel_idle(&mut self, _: u32, _: u32) {}
+        fn instance_alloc(
+            &mut self,
+            _: u32,
+            _: u32,
+        ) -> Result<crate::rmapi::channel::Instance, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn instance_free(&mut self, _: u32, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_begin(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_end(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: crate::rmapi::channel::Phase,
+        ) {
+        }
+        fn instance_flush(&mut self, _: u32, _: crate::rmapi::channel::Instance) {}
+        fn instance_write64(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u64,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_zero(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_write(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: &[(u32, u32)],
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn instance_modify(
+            &mut self,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+            _: u32,
+            _: u32,
+            _: u32,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn unbind(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn channel_status(&mut self, _: u32, _: u32) -> u32 {
+            0
+        }
+        fn bus_flush(&mut self, _: u32) {}
+        fn runlist_flush(&mut self, _: u32) {}
+        fn runlist_begin(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn runlist_submit(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn preempt_group(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: bool,
+            _: Option<u32>,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_alloc(
+            &mut self,
+            _: u32,
+            _: &crate::rmapi::channel::GrObject,
+        ) -> nv_rs_abi::NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn gr_object_free(&mut self, _: u32, _: &crate::rmapi::channel::GrObject) {}
+        fn gr_context_buffers(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: &mut [crate::rmapi::channel::ContextBuffer; crate::rmapi::channel::CONTEXT_BUFFERS],
+        ) -> Result<usize, nv_rs_abi::NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn map_default_sysmem_kind(
+            &mut self,
+            _: u32,
+            va: u64,
+            os_token: u64,
+            start_page: u64,
+            page_count: u64,
+            pte_kind: u8,
+        ) -> nv_rs_abi::NvStatus {
+            let mut st = self.0.borrow_mut();
+            if st.fail_remap_to_sysmem {
+                return status::NO_MEMORY;
+            }
+            for p in 0..page_count {
+                st.gpu_ptes.insert(
+                    va + (p << 12),
+                    (false, (os_token << 32) | (start_page + p), pte_kind),
+                );
+            }
+            status::OK
+        }
+        fn map_default_vram(
+            &mut self,
+            _: u32,
+            va: u64,
+            vram_phys: u64,
+            size: u64,
+            pte_kind: u8,
+        ) -> nv_rs_abi::NvStatus {
+            let mut st = self.0.borrow_mut();
+            if st.fail_remap_to_vram {
+                return status::NO_MEMORY;
+            }
+            let pages = size / 0x1000;
+            for p in 0..pages {
+                st.gpu_ptes
+                    .insert(va + (p << 12), (true, vram_phys + (p << 12), pte_kind));
+            }
+            status::OK
+        }
+        fn quiesce_for_migration(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+            let mut st = self.0.borrow_mut();
+            if st.fail_quiesce {
+                return nv_rs_abi::NvStatus(0x65);
+            }
+            st.quiesce_calls += 1;
+            status::OK
+        }
+        fn copy_vram_to_sysmem(
+            &mut self,
+            _: u32,
+            vram_phys: u64,
+            pages: u64,
+            sys_offset: u64,
+            bytes: u64,
+            _: &mut dyn memory::OsMemory,
+        ) -> nv_rs_abi::NvStatus {
+            let mut st = self.0.borrow_mut();
+            let mut tmp = std::vec![0u8; bytes as usize];
+            for (i, b) in tmp.iter_mut().enumerate() {
+                *b = *st.vram.get(&(vram_phys + i as u64)).unwrap_or(&0);
+            }
+            let dst = st.sys_pages.get_mut(&pages).unwrap();
+            dst[sys_offset as usize..sys_offset as usize + bytes as usize].copy_from_slice(&tmp);
+            status::OK
+        }
+        fn copy_sysmem_to_vram(
+            &mut self,
+            _: u32,
+            pages: u64,
+            sys_offset: u64,
+            vram_phys: u64,
+            bytes: u64,
+            _: &mut dyn memory::OsMemory,
+        ) -> nv_rs_abi::NvStatus {
+            let mut st = self.0.borrow_mut();
+            let src = st.sys_pages.get(&pages).unwrap().clone();
+            for i in 0..bytes as usize {
+                st.vram
+                    .insert(vram_phys + i as u64, src[sys_offset as usize + i]);
+            }
+            status::OK
+        }
+    }
+
+    let state = Rc::new(RefCell::new(GttWorldState::default()));
+    let mut os = GttMockOs(Rc::clone(&state));
+    let mut engine = GttMockEngine(Rc::clone(&state));
+    let mut node: Node = Node::new();
+    let gpu_id = 0x1700_0001u32;
+    // Ampere GA102 (GSP-RM) with small 2 MiB video heap [0x0..0x20_0000).
+    let mut facts = GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x10de_0000, 0xa1);
+    facts.video = Some(memory::VideoRegion {
+        base: 0,
+        last: 0x1f_ffff,
+    });
+    let mut gpu = v100(0);
+    gpu.card.gpu_id = gpu_id;
+    gpu.facts = None;
+    node.gpus.add(gpu).unwrap();
+    node.gpus.set_facts(gpu_id, facts).unwrap();
+    node.gpus.open(0).unwrap();
+
+    let caller = Caller {
+        owner: 0xabc1,
+        admin: false,
+        gpu_access: !0u32,
+        pid: 1001,
+        pinned: false,
+    };
+    let mut writes = UserWrites::default();
+    let alloc_res = |node: &mut Node,
+                     os: &mut GttMockOs,
+                     engine: &mut GttMockEngine,
+                     parent: u32,
+                     handle: u32,
+                     class: u32,
+                     p: &mut [u8]|
+     -> u32 {
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&handle.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        top[16..24].copy_from_slice(&(if p.is_empty() { 0u64 } else { 1u64 }).to_le_bytes());
+        let call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut local_writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full(os, engine, &call, &mut top, p, &mut [], &mut local_writes),
+            0
+        );
+        u32::from_le_bytes(top[28..32].try_into().unwrap())
+    };
+    assert_eq!(
+        alloc_res(&mut node, &mut os, &mut engine, 0, 0xc100_0001, 0, &mut []),
+        status::OK.0
+    );
+    let mut dev_p = [0u8; 56];
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xc100_0001,
+            0xde01,
+            0x80,
+            &mut dev_p
+        ),
+        status::OK.0
+    );
+    let mut vas_p = [0u8; 56];
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x5000,
+            0x90f1,
+            &mut vas_p
+        ),
+        status::OK.0
+    );
+    let mut virt_p = [0u8; memory::PARAMS];
+    virt_p[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    virt_p[8..12].copy_from_slice(&memory::FLAG_VIRTUAL.to_le_bytes());
+    virt_p[64..72].copy_from_slice(&0x80_0000u64.to_le_bytes());
+    virt_p[108..112].copy_from_slice(&0x5000u32.to_le_bytes());
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x5010,
+            memory::CLASS_VIRTUAL,
+            &mut virt_p
+        ),
+        status::OK.0
+    );
+
+    let make_vid_params = |size: u64, phys: u32, flags: u32| -> [u8; memory::PARAMS] {
+        let mut p = [0u8; memory::PARAMS];
+        p[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+        p[8..12].copy_from_slice(&flags.to_le_bytes());
+        p[24..28].copy_from_slice(&(phys << 27).to_le_bytes());
+        p[64..72].copy_from_slice(&size.to_le_bytes());
+        p
+    };
+
+    // 1. Fill all 2 MiB VRAM: h1 = 1 MiB, h2 = 1 MiB.
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4001,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 3, 0)
+        ),
+        status::OK.0
+    );
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4002,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 3, 0)
+        ),
+        status::OK.0
+    );
+
+    // Default policy (gtt=false, vram_eviction=false): 3rd allocation fails with NO_MEMORY.
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4003,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 3, 0)
+        ),
+        status::NO_MEMORY.0
+    );
+
+    // 2. Enable gtt=true only -> 0x4003 spills to GTT with Turing+ GENERIC_MEMORY (0x06) kind.
+    node.set_gtt_policy(true, false);
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4003,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 3, 0)
+        ),
+        status::OK.0
+    );
+    assert_eq!(node.gtt_stats().gtt_allocations, 1);
+    assert_eq!(node.gtt_stats().gtt_bytes_current, 0x10_0000);
+    // Pinned contiguous request must still fail with NO_MEMORY even with gtt=1.
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4004,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 2, 0)
+        ),
+        status::NO_MEMORY.0
+    );
+
+    // Query ADDR_SPACE_TYPE and CMD_MEM_SURFACE_INFO for GTT handle 0x4003.
+    let mut addr_q = [0u8; 12];
+    addr_q[0..4].copy_from_slice(&0x4003u32.to_le_bytes());
+    let mut ctrl_top = [0u8; 32];
+    ctrl_top[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    ctrl_top[4..8].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    ctrl_top[8..12].copy_from_slice(&memory::CMD_ADDR_SPACE_TYPE.to_le_bytes());
+    ctrl_top[16..24].copy_from_slice(&1u64.to_le_bytes());
+    ctrl_top[24..28].copy_from_slice(&12u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &Call {
+                caller,
+                escape: escape::RM_CONTROL,
+                control_node: true
+            },
+            &mut ctrl_top,
+            &mut addr_q,
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(addr_q[8..12].try_into().unwrap()),
+        memory::ADDR_SPACE_SYSMEM
+    );
+
+    // CPU map 0x4003 via add_gtt_context and unmap.
+    let mut map_cpu = [0u8; 56];
+    map_cpu[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    map_cpu[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
+    map_cpu[8..12].copy_from_slice(&0x4003u32.to_le_bytes());
+    map_cpu[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+    map_cpu[48..52].copy_from_slice(&9i32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &Call {
+                caller,
+                escape: escape::RM_MAP_MEMORY,
+                control_node: true
+            },
+            &mut map_cpu,
+            &mut [],
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(u32::from_le_bytes(map_cpu[52..56].try_into().unwrap()), 0);
+    assert_eq!(state.borrow().gtt_ctx_gpu_seen, gpu_id);
+    let mut unmap_cpu = [0u8; 32];
+    unmap_cpu[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    unmap_cpu[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
+    unmap_cpu[8..12].copy_from_slice(&0x4003u32.to_le_bytes());
+    unmap_cpu[16..24].copy_from_slice(&map_cpu[32..40]);
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &Call {
+                caller,
+                escape: escape::RM_UNMAP_MEMORY,
+                control_node: true
+            },
+            &mut unmap_cpu,
+            &mut [],
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+
+    // 3. Map 0x4001 (VRAM) to GPU VA, seed recognizable pattern in VRAM, touch 0x4002 so 0x4001 is coldest.
+    let mut dma_map = [0u8; 64];
+    dma_map[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    dma_map[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
+    dma_map[8..12].copy_from_slice(&0x5010u32.to_le_bytes());
+    dma_map[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+    dma_map[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    let va_base = match node
+        .classes
+        .memory
+        .find(0xc100_0001, 0x5010)
+        .unwrap()
+        .backing
+    {
+        memory::Backing::Virtual { range: Some(r), .. } => r.base,
+        _ => panic!("expected virtual range"),
+    };
+    dma_map[0x30..0x38].copy_from_slice(&va_base.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &Call {
+                caller,
+                escape: 0x57,
+                control_node: true
+            },
+            &mut dma_map,
+            &mut [],
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(dma_map[0x38..0x3c].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        state.borrow().gpu_ptes.get(&va_base),
+        Some(&(true, 0, 0x06))
+    );
+
+    {
+        let mut st = state.borrow_mut();
+        for i in 0..0x10_0000u64 {
+            st.vram.insert(i, ((i ^ 0x5a) & 0xff) as u8);
+        }
+    }
+    node.classes.memory.touch_lru(0xc100_0001, 0x4002);
+
+    // 4. Enable vram_eviction=1; test failure rollbacks on preflight / quiesce / remap first.
+    node.set_gtt_policy(true, true);
+    state.borrow_mut().fail_preflight = true;
+    assert_eq!(
+        node.evict_video_object(&mut os, &mut engine, 0xc100_0001, 0x4001),
+        status::NO_MEMORY
+    );
+    state.borrow_mut().fail_preflight = false;
+    assert!(matches!(
+        node.classes
+            .memory
+            .find(0xc100_0001, 0x4001)
+            .unwrap()
+            .backing,
+        memory::Backing::Video { .. }
+    ));
+
+    state.borrow_mut().fail_quiesce = true;
+    assert_eq!(
+        node.evict_video_object(&mut os, &mut engine, 0xc100_0001, 0x4001),
+        nv_rs_abi::NvStatus(0x65)
+    );
+    state.borrow_mut().fail_quiesce = false;
+
+    state.borrow_mut().fail_remap_to_sysmem = true;
+    assert_eq!(
+        node.evict_video_object(&mut os, &mut engine, 0xc100_0001, 0x4001),
+        status::NO_MEMORY
+    );
+    state.borrow_mut().fail_remap_to_sysmem = false;
+    assert_eq!(
+        state.borrow().gpu_ptes.get(&va_base),
+        Some(&(true, 0, 0x06))
+    );
+
+    // 5. Allocate pinned contiguous 1 MiB 0x4005 -> evicts coldest 0x4001, copies bytes, preserves VA!
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4005,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 2, 0)
+        ),
+        status::OK.0
+    );
+    assert_eq!(node.gtt_stats().evictions, 1);
+    assert!(state.borrow().quiesce_calls >= 1);
+    let evicted_tok = match node
+        .classes
+        .memory
+        .find(0xc100_0001, 0x4001)
+        .unwrap()
+        .backing
+    {
+        memory::Backing::Gtt {
+            pages,
+            evicted: true,
+            pte_kind: 0x06,
+            ..
+        } => pages,
+        other => panic!("expected evicted Gtt backing, got {other:?}"),
+    };
+    assert_eq!(
+        state.borrow().gpu_ptes.get(&va_base),
+        Some(&(false, evicted_tok << 32, 0x06))
+    );
+    {
+        let st = state.borrow();
+        let buf = st.sys_pages.get(&evicted_tok).unwrap();
+        assert_eq!(buf[0], 0x5a);
+        assert_eq!(buf[0x1234], ((0x1234 ^ 0x5a) & 0xff) as u8);
+    }
+
+    // 6. Free 0x4005 to open 1 MiB VRAM, then promote 0x4001 back to VRAM preserving data & GPU VA!
+    let mut free_p = [0u8; 16];
+    free_p[0..4].copy_from_slice(&0xc100_0001u32.to_le_bytes());
+    free_p[4..8].copy_from_slice(&0xde01u32.to_le_bytes());
+    free_p[8..12].copy_from_slice(&0x4005u32.to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut os,
+            &mut engine,
+            &Call {
+                caller,
+                escape: escape::RM_FREE,
+                control_node: true
+            },
+            &mut free_p,
+            &mut [],
+            &mut [],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        node.promote_gtt_object(&mut os, &mut engine, 0xc100_0001, 0x4001),
+        status::OK
+    );
+    assert_eq!(node.gtt_stats().promotions, 1);
+    assert!(!state.borrow().sys_pages.contains_key(&evicted_tok));
+    let promoted_off = match node
+        .classes
+        .memory
+        .find(0xc100_0001, 0x4001)
+        .unwrap()
+        .backing
+    {
+        memory::Backing::Video { offset, .. } => offset,
+        other => panic!("expected promoted Video backing, got {other:?}"),
+    };
+    assert_eq!(
+        state.borrow().gpu_ptes.get(&va_base),
+        Some(&(true, promoted_off, 0x06))
+    );
+    assert_eq!(
+        state.borrow().vram.get(&(promoted_off + 0x1234)),
+        Some(&(((0x1234 ^ 0x5a) & 0xff) as u8))
+    );
+
+    // 7. Runtime disable restores VRAM-only behavior while keeping existing 0x4003 GTT valid.
+    node.set_gtt_policy(false, false);
+    assert_eq!(
+        alloc_res(
+            &mut node,
+            &mut os,
+            &mut engine,
+            0xde01,
+            0x4006,
+            memory::CLASS_VIDEO,
+            &mut make_vid_params(0x10_0000, 3, 0)
+        ),
+        status::NO_MEMORY.0
+    );
+    assert!(matches!(
+        node.classes
+            .memory
+            .find(0xc100_0001, 0x4003)
+            .unwrap()
+            .backing,
+        memory::Backing::Gtt { .. }
+    ));
+}

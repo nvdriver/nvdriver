@@ -47,6 +47,21 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
+    fn nv_rs_pci_bar1_copy_from_vram(
+        pci: *mut c_void,
+        offset: u64,
+        dst: *mut u8,
+        bytes: u64,
+    ) -> i32;
+    fn nv_rs_pci_bar1_copy_to_vram(
+        pci: *mut c_void,
+        offset: u64,
+        src: *const u8,
+        bytes: u64,
+    ) -> i32;
+    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
+        -> u32;
+    fn nv_rs_rmapi_os_kernel_read(token: u64, offset: u64, bytes: *mut u8, length: usize) -> u32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
@@ -1202,8 +1217,13 @@ impl LiveEngine {
             return None;
         }
         if self.rm_default_pdb == 0 {
-            let pde3 = self.alloc_vram(0x1000, 0x1000)?;
-            self.pramin_zero(pde3, 0x1000);
+            let size = if self.arch_mode.is_maxwell() {
+                0x2_0000
+            } else {
+                0x1000
+            };
+            let pde3 = self.alloc_vram(size, 0x1000)?;
+            self.pramin_zero(pde3, size);
             self.flush_bus();
             self.rm_default_pdb = pde3;
         }
@@ -1236,24 +1256,75 @@ impl LiveEngine {
         read_or_alloc(pde0 + i0 * 16 + 8, 0x1000)
     }
 
-    /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
-    /// default VA space and invalidates the MMU TLB.
     #[inline(never)]
-    pub fn map_rm_default_sysmem(
+    pub fn map_rm_default_sysmem_kind(
         &mut self,
         va_base: u64,
         os_token: u64,
         start_page: u64,
         page_count: u64,
+        pte_kind: u8,
     ) -> Option<()> {
         let pde3 = self.ensure_rm_default_pdb()?;
         if page_count == 0 {
             return Some(());
         }
-        // `va_base` comes from the caller's dmaOffset: refuse a range that wraps the
-        // address space before any PTE is written, instead of an overflow trap.
         let span = page_count.checked_mul(0x1000)?;
         va_base.checked_add(span - 1)?;
+        if self.arch_mode.is_maxwell() {
+            for p in 0..page_count {
+                let va = va_base + p * 0x1000;
+                let walk = mmu_v1::walk_va(va, 16).ok()?;
+                let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                    | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                let dec = mmu_v1::decode_pde_multi(raw_pde);
+                let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                    && dec.addr_small != 0
+                {
+                    dec.addr_small
+                } else {
+                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+                    self.pramin_zero(pt, 0x2_0000);
+                    let mut next = dec;
+                    next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+                    next.addr_small = pt;
+                    next.vol_small = false;
+                    self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+                    pt
+                };
+                let mut phys = 0u64;
+                if unsafe {
+                    nv_rs_rmapi_os_page_dma(self.gpu_id, os_token, start_page + p, &mut phys)
+                } != 0
+                {
+                    return None;
+                }
+                let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                    valid: true,
+                    privilege: false,
+                    read_only: false,
+                    encrypted: false,
+                    phys_addr: phys,
+                    peer_id: 0,
+                    volatile: true,
+                    aperture: mmu_v1::PteAperture::SysMemCoh,
+                    lock: false,
+                    kind: pte_kind,
+                    comptagline: 0,
+                    read_disable: false,
+                    write_disable: false,
+                });
+                self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
+            }
+            self.flush_bus();
+            if !self.flush_tlb(pde3) {
+                self.unmap_rm_default_vram(va_base, page_count * 0x1000);
+                return None;
+            }
+            return Some(());
+        }
+        let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1268,7 +1339,10 @@ impl LiveEngine {
                 {
                     return None;
                 }
-                self.pramin_write64(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | 0x0d);
+                self.pramin_write64(
+                    pte4k + (pte_start + i) * 8,
+                    kind_bits | ((phys >> 12) << 8) | 0x0d,
+                );
             }
             idx += chunk;
         }
@@ -1278,6 +1352,19 @@ impl LiveEngine {
             return None;
         }
         Some(())
+    }
+
+    /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in the RM-managed
+    /// default VA space and invalidates the MMU TLB.
+    #[inline(never)]
+    pub fn map_rm_default_sysmem(
+        &mut self,
+        va_base: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+    ) -> Option<()> {
+        self.map_rm_default_sysmem_kind(va_base, os_token, start_page, page_count, 0)
     }
 
     /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
@@ -1312,6 +1399,27 @@ impl LiveEngine {
         }
         let pde3 = self.rm_default_pdb;
         let page_count = size.div_ceil(0x1000);
+        if self.arch_mode.is_maxwell() {
+            for p in 0..page_count {
+                let va = va_base + p * 0x1000;
+                if let Ok(walk) = mmu_v1::walk_va(va, 16) {
+                    let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                    let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                        | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                    let dec = mmu_v1::decode_pde_multi(raw_pde);
+                    if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0
+                    {
+                        self.pramin_write64(
+                            dec.addr_small + u64::from(walk.small_pte_index) * 8,
+                            0,
+                        );
+                    }
+                }
+            }
+            self.flush_bus();
+            let _ = self.flush_tlb(pde3);
+            return;
+        }
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
@@ -1349,6 +1457,52 @@ impl LiveEngine {
         let span = page_count.checked_mul(0x1000)?;
         va_base.checked_add(span - 1)?;
         vram_phys.checked_add(span - 1)?;
+        if self.arch_mode.is_maxwell() {
+            for p in 0..page_count {
+                let va = va_base + p * 0x1000;
+                let walk = mmu_v1::walk_va(va, 16).ok()?;
+                let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                    | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                let dec = mmu_v1::decode_pde_multi(raw_pde);
+                let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                    && dec.addr_small != 0
+                {
+                    dec.addr_small
+                } else {
+                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+                    self.pramin_zero(pt, 0x2_0000);
+                    let mut next = dec;
+                    next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
+                    next.addr_small = pt;
+                    next.vol_small = false;
+                    self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+                    pt
+                };
+                let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                    valid: true,
+                    privilege: false,
+                    read_only: false,
+                    encrypted: false,
+                    phys_addr: vram_phys + p * 0x1000,
+                    peer_id: 0,
+                    volatile: false,
+                    aperture: mmu_v1::PteAperture::VideoMemory,
+                    lock: false,
+                    kind: pte_kind,
+                    comptagline: 0,
+                    read_disable: false,
+                    write_disable: false,
+                });
+                self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
+            }
+            self.flush_bus();
+            if !self.flush_tlb(pde3) {
+                self.unmap_rm_default_vram(va_base, page_count * 0x1000);
+                return None;
+            }
+            return Some(());
+        }
         let kind_bits = (u64::from(pte_kind) & 0xff) << 56;
         let mut idx = 0u64;
         while idx < page_count {
@@ -4042,6 +4196,150 @@ impl Engine for LiveEngine {
         self.unmap_rm_default_vram(va, size);
     }
 
+    #[inline(never)]
+    fn quiesce_for_migration(&mut self, _gpu: u32, _client: u32) -> NvStatus {
+        if !self.active || self.pci.is_null() {
+            return status::OK;
+        }
+        for idx in 0..self.tracked_tsgs.len() {
+            let tsg_id = self.tracked_tsgs.as_slice()[idx].tsg_id;
+            let st = self.preempt_group(0, tsg_id, true, Some(5_000));
+            if st != status::OK {
+                return st;
+            }
+        }
+        self.flush_bus();
+        status::OK
+    }
+
+    #[inline(never)]
+    fn copy_vram_to_sysmem(
+        &mut self,
+        _gpu: u32,
+        mut vram_phys: u64,
+        pages: u64,
+        mut sys_offset: u64,
+        mut bytes: u64,
+        _os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    ) -> NvStatus {
+        if bytes == 0 {
+            return status::OK;
+        }
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        let buf = crate::ga10x_gsp::alloc_zeroed(0x1000);
+        if buf.is_null() {
+            return status::NO_MEMORY;
+        }
+        let mut res = status::OK;
+        while bytes > 0 {
+            let chunk = bytes.min(0x1000);
+            let bar1_ok = self.bar1_ext_bytes != 0
+                && vram_phys
+                    .checked_add(chunk)
+                    .is_some_and(|e| e <= self.bar1_ext_bytes)
+                && (chunk & 3) == 0
+                && (vram_phys & 3) == 0
+                && unsafe { nv_rs_pci_bar1_copy_from_vram(self.pci, vram_phys, buf, chunk) } == 0;
+            if !bar1_ok {
+                let mut off = 0u64;
+                while off < chunk {
+                    let w = self.pramin_read32(vram_phys + off);
+                    let le = w.to_le_bytes();
+                    let rem = (chunk - off).min(4) as usize;
+                    for (j, &b) in le.iter().take(rem).enumerate() {
+                        unsafe { *buf.add(off as usize + j) = b };
+                    }
+                    off += rem as u64;
+                }
+            }
+            if unsafe { nv_rs_rmapi_os_kernel_write(pages, sys_offset, buf, chunk as usize) } != 0 {
+                res = status::INVALID_STATE;
+                break;
+            }
+            vram_phys += chunk;
+            sys_offset += chunk;
+            bytes -= chunk;
+        }
+        crate::ga10x_gsp::free(buf);
+        res
+    }
+
+    #[inline(never)]
+    fn copy_sysmem_to_vram(
+        &mut self,
+        _gpu: u32,
+        pages: u64,
+        mut sys_offset: u64,
+        mut vram_phys: u64,
+        mut bytes: u64,
+        _os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    ) -> NvStatus {
+        if bytes == 0 {
+            return status::OK;
+        }
+        if !self.active || self.pci.is_null() {
+            return status::INVALID_STATE;
+        }
+        let buf = crate::ga10x_gsp::alloc_zeroed(0x1000);
+        if buf.is_null() {
+            return status::NO_MEMORY;
+        }
+        let mut res = status::OK;
+        while bytes > 0 {
+            let chunk = bytes.min(0x1000);
+            if unsafe { nv_rs_rmapi_os_kernel_read(pages, sys_offset, buf, chunk as usize) } != 0 {
+                res = status::INVALID_STATE;
+                break;
+            }
+            let bar1_ok = self.bar1_ext_bytes != 0
+                && vram_phys
+                    .checked_add(chunk)
+                    .is_some_and(|e| e <= self.bar1_ext_bytes)
+                && (chunk & 3) == 0
+                && (vram_phys & 3) == 0
+                && unsafe { nv_rs_pci_bar1_copy_to_vram(self.pci, vram_phys, buf, chunk) } == 0;
+            if !bar1_ok {
+                let mut off = 0u64;
+                while off < chunk {
+                    let mut le = [0u8; 4];
+                    let rem = (chunk - off).min(4) as usize;
+                    for (j, b) in le.iter_mut().take(rem).enumerate() {
+                        *b = unsafe { *buf.add(off as usize + j) };
+                    }
+                    self.pramin_write32(vram_phys + off, u32::from_le_bytes(le));
+                    off += rem as u64;
+                }
+                self.flush_bus();
+            }
+            vram_phys += chunk;
+            sys_offset += chunk;
+            bytes -= chunk;
+        }
+        crate::ga10x_gsp::free(buf);
+        res
+    }
+
+    fn map_default_sysmem_kind(
+        &mut self,
+        _gpu: u32,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        if self
+            .map_rm_default_sysmem_kind(va, os_token, start_page, page_count, pte_kind)
+            .is_some()
+        {
+            status::OK
+        } else {
+            status::NO_MEMORY
+        }
+    }
+
     fn method_buffers_alloc(
         &mut self,
         _gpu: u32,
@@ -6130,6 +6428,122 @@ impl Engine for LiveEnginePool {
         if let Some(e) = self.by_gpu_mut(gpu) {
             e.unmap_default_vram(gpu, va, size);
         }
+    }
+
+    fn is_memory_hw_pinned(&self, gpu: u32, client: u32, handle: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::ga10x_is_memory_pinned(gpu, client, handle) {
+            return true;
+        }
+        let _ = (gpu, client, handle);
+        false
+    }
+
+    fn quiesce_for_migration(&mut self, gpu: u32, client: u32) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) = crate::gsp_route::ga10x_quiesce_client(gpu, client) {
+            return NvStatus(st);
+        }
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.quiesce_for_migration(gpu, client),
+            None => status::OK,
+        }
+    }
+
+    fn copy_vram_to_sysmem(
+        &mut self,
+        gpu: u32,
+        vram_phys: u64,
+        pages: u64,
+        sys_offset: u64,
+        bytes: u64,
+        os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) =
+            crate::gsp_route::ga10x_copy_vram_to_sysmem(gpu, vram_phys, pages, sys_offset, bytes)
+        {
+            return NvStatus(st);
+        }
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.copy_vram_to_sysmem(gpu, vram_phys, pages, sys_offset, bytes, os),
+            None => status::OK,
+        }
+    }
+
+    fn copy_sysmem_to_vram(
+        &mut self,
+        gpu: u32,
+        pages: u64,
+        sys_offset: u64,
+        vram_phys: u64,
+        bytes: u64,
+        os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) =
+            crate::gsp_route::ga10x_copy_sysmem_to_vram(gpu, pages, sys_offset, vram_phys, bytes)
+        {
+            return NvStatus(st);
+        }
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.copy_sysmem_to_vram(gpu, pages, sys_offset, vram_phys, bytes, os),
+            None => status::OK,
+        }
+    }
+
+    fn map_default_sysmem_kind(
+        &mut self,
+        gpu: u32,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => {
+                e.map_default_sysmem_kind(gpu, va, os_token, start_page, page_count, pte_kind)
+            }
+            None => status::OK,
+        }
+    }
+
+    fn remap_dma_to_sysmem(
+        &mut self,
+        gpu: u32,
+        dm: &nv_rs_core::rmapi::memory::DmaMapping,
+        pages: u64,
+    ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) = crate::gsp_route::ga10x_remap_dma_to_sysmem(gpu, dm, pages) {
+            return NvStatus(st);
+        }
+        self.map_default_sysmem_kind(
+            gpu,
+            dm.base,
+            pages,
+            dm.mem_offset / 0x1000,
+            dm.mapped_size / 0x1000,
+            dm.pte_kind,
+        )
+    }
+
+    fn remap_dma_to_vram(
+        &mut self,
+        gpu: u32,
+        dm: &nv_rs_core::rmapi::memory::DmaMapping,
+        vram_phys: u64,
+        chunk: u64,
+        va_delta: u64,
+    ) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) =
+            crate::gsp_route::ga10x_remap_dma_to_vram(gpu, dm, vram_phys, chunk, va_delta)
+        {
+            return NvStatus(st);
+        }
+        self.map_default_vram(gpu, dm.base + va_delta, vram_phys, chunk, dm.pte_kind)
     }
 }
 
