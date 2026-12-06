@@ -47,6 +47,9 @@ pub struct KernelMap {
     /// The RM memory object's own allocation size (`Memory::Length`), not the
     /// caller-supplied mapping length.
     pub object_len: u64,
+    /// The RM object was allocated as a notifier (`NVOS32_TYPE_NOTIFIER`), which
+    /// is the explicit registration that authorises display completion writes.
+    pub notifier: bool,
 }
 
 impl KernelMap {
@@ -59,6 +62,7 @@ impl KernelMap {
         va: 0,
         map_len: 0,
         object_len: 0,
+        notifier: false,
     };
 
     /// A confirmed display notification surface: the RM memory object itself
@@ -66,6 +70,7 @@ impl KernelMap {
     /// The caller-supplied mapping length never decides this on its own.
     pub const fn is_notify_surface(&self) -> bool {
         self.active
+            && self.notifier
             && self.va != 0
             && self.object_len == NOTIFY_SURFACE_BYTES
             && self.map_len >= NOTIFY_SURFACE_BYTES
@@ -107,6 +112,7 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
         va: u64,
         map_len: u64,
         object_len: u64,
+        notifier: bool,
     ) -> bool {
         if memory == 0 || va == 0 {
             return false;
@@ -120,6 +126,7 @@ impl<const SLOTS: usize> KernelMaps<SLOTS> {
             va,
             map_len,
             object_len,
+            notifier,
         };
         let replace = self.maps.iter().position(|m| {
             m.active && m.owner == owner && m.client == client && m.memory == memory && m.va == va
@@ -230,7 +237,7 @@ mod tests {
         let mut maps: KernelMaps<8> = KernelMaps::default();
         let mut page = [0u8; 0x1000];
         let va = page.as_ptr() as u64;
-        assert!(maps.register(OWNER, 0x1000, 0, 7, va, 0x1000, 0x1000));
+        assert!(maps.register(OWNER, 0x1000, 0, 7, va, 0x1000, 0x1000, false));
         assert_eq!(maps.notifier_count(), 0);
         publish_words(&maps, &mut page);
         assert!(
@@ -252,7 +259,8 @@ mod tests {
             7,
             a.as_ptr() as u64,
             NOTIFY_SURFACE_BYTES,
-            NOTIFY_SURFACE_BYTES
+            NOTIFY_SURFACE_BYTES,
+            true
         ));
         assert!(maps.register(
             OWNER,
@@ -261,7 +269,8 @@ mod tests {
             7,
             b.as_ptr() as u64,
             NOTIFY_SURFACE_BYTES,
-            NOTIFY_SURFACE_BYTES
+            NOTIFY_SURFACE_BYTES,
+            true
         ));
         assert_eq!(maps.active_count(), 2);
         // Retiring client 0x1000's object must not touch client 0x2000's.
@@ -289,7 +298,8 @@ mod tests {
             7,
             va1,
             NOTIFY_SURFACE_BYTES,
-            NOTIFY_SURFACE_BYTES
+            NOTIFY_SURFACE_BYTES,
+            true
         ));
         assert!(maps.register(
             OWNER,
@@ -298,7 +308,8 @@ mod tests {
             7,
             va2,
             NOTIFY_SURFACE_BYTES,
-            NOTIFY_SURFACE_BYTES
+            NOTIFY_SURFACE_BYTES,
+            true
         ));
         assert_eq!(maps.active_count(), 2);
         assert!(maps.retire_va(OWNER, 0x1000, 7, va1));
@@ -315,19 +326,41 @@ mod tests {
     fn map_length_alone_is_not_a_surface() {
         let mut maps: KernelMaps<8> = KernelMaps::default();
         // A big mapping of a small ordinary object: not a surface.
-        assert!(maps.register(OWNER, 0x1000, 0, 7, 0x1000_1000, 0x4200, 0x1000));
+        assert!(maps.register(OWNER, 0x1000, 0, 7, 0x1000_1000, 0x4200, 0x1000, true));
         // A small mapping of a surface-sized object cannot cover it either.
-        assert!(maps.register(OWNER, 0x1000, 0, 8, 0x2000_2000, 0x1000, 0x4200));
+        assert!(maps.register(OWNER, 0x1000, 0, 8, 0x2000_2000, 0x1000, 0x4200, true));
         assert_eq!(maps.notifier_count(), 0);
+    }
+
+    #[test]
+    fn full_size_ordinary_mapping_is_not_a_notifier() {
+        // The same 0x4200 bytes and mapping length as a surface, but the object
+        // was not allocated as a notifier: publication must not touch it.
+        let mut maps: KernelMaps<8> = KernelMaps::default();
+        let mut page = [0u8; NOTIFY_SURFACE_BYTES as usize];
+        let va = page.as_ptr() as u64;
+        assert!(maps.register(
+            OWNER,
+            0x1000,
+            0,
+            7,
+            va,
+            NOTIFY_SURFACE_BYTES,
+            NOTIFY_SURFACE_BYTES,
+            false
+        ));
+        assert_eq!(maps.notifier_count(), 0);
+        publish_words(&maps, &mut page);
+        assert!(page.iter().all(|&b| b == 0));
     }
 
     #[test]
     fn table_full_is_reported() {
         let mut maps: KernelMaps<2> = KernelMaps::default();
-        assert!(maps.register(OWNER, 1, 0, 7, 0x1000, 0x1000, 0x1000));
-        assert!(maps.register(OWNER, 1, 0, 8, 0x2000, 0x1000, 0x1000));
-        assert!(!maps.register(OWNER, 1, 0, 9, 0x3000, 0x1000, 0x1000));
+        assert!(maps.register(OWNER, 1, 0, 7, 0x1000, 0x1000, 0x1000, false));
+        assert!(maps.register(OWNER, 1, 0, 8, 0x2000, 0x1000, 0x1000, false));
+        assert!(!maps.register(OWNER, 1, 0, 9, 0x3000, 0x1000, 0x1000, false));
         // Re-registering an existing identity still works when full.
-        assert!(maps.register(OWNER, 1, 0, 7, 0x1000, 0x1000, 0x1000));
+        assert!(maps.register(OWNER, 1, 0, 7, 0x1000, 0x1000, 0x1000, false));
     }
 }

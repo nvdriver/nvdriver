@@ -2624,7 +2624,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     && !legacy
                     && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
                 {
-                    memory::derive_attrs(params, class, word(params, 8))
+                    // The kernel adapter may hand an empty/undersized block when
+                    // the caller's parameter pointer is null. Never index it
+                    // before the constructor's own size validation.
+                    if params.len() < memory::PARAMS {
+                        Err(status::INVALID_PARAM_STRUCT)
+                    } else {
+                        memory::derive_attrs(params, class, word(params, 8))
+                    }
                 } else {
                     Ok(())
                 };

@@ -7119,6 +7119,32 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(unmap_top[24..28].try_into().unwrap()), 0);
     assert_eq!(os.unmapped_io, 0);
 
+    // Kernel-mode NVOS64 with a null/undersized parameter block must answer
+    // INVALID_PARAM_STRUCT, not index the empty slice while deriving attrs.
+    let mut short_alloc = [0u8; 48];
+    short_alloc[0..4].copy_from_slice(&uclient.to_le_bytes());
+    short_alloc[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    short_alloc[8..12].copy_from_slice(&0x208u32.to_le_bytes());
+    short_alloc[12..16].copy_from_slice(&memory::CLASS_SYSTEM.to_le_bytes());
+    let kernel_call = Call {
+        caller: user,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    node.execute_full_kernel(
+        &mut os,
+        &mut engine,
+        &kernel_call,
+        &mut short_alloc,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(short_alloc[40..44].try_into().unwrap()),
+        status::INVALID_PARAM_STRUCT.0
+    );
+
     // Class 0x3f (NV01_MEMORY_LOCAL_PRIVILEGED): a non-admin client may allocate it
     // (the GL eglCreateContext path) but may only map the 64 KiB compatibility
     // window, not the whole BAR0 aperture.

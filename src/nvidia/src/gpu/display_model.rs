@@ -413,14 +413,33 @@ mod tests {
         let pad_header: u32 = 0x8000_0000; // count 0 -> Pad
         let data_header: u32 = (1 << HDR_COUNT_SHIFT) | ((0x0140 >> 2) << 2);
         let stream = [data_header, 0x1111_2222, pad_header, pad_header];
-        let mut none = Recorder::<8>::new();
+        // Recorder drops Pads, so count every callback with a dedicated sink.
+        struct CountSink {
+            ops: u32,
+            pads: u32,
+        }
+        impl MethodSink for CountSink {
+            fn op(&mut self, op: SinkOp) {
+                self.ops = self.ops.wrapping_add(1);
+                if matches!(op, SinkOp::Pad) {
+                    self.pads = self.pads.wrapping_add(1);
+                }
+            }
+        }
+        let mut none = CountSink { ops: 0, pads: 0 };
         let stats = replay(&stream, &mut none, 0).expect("decodes");
-        assert_eq!(none.written, 0, "limit 0 emitted an operation");
+        assert_eq!(
+            (none.ops, none.pads),
+            (0, 0),
+            "limit 0 emitted an operation"
+        );
         assert_eq!((stats.headers, stats.pads, stats.data_words), (3, 2, 1));
-        let mut one = Recorder::<8>::new();
+        let mut one = CountSink { ops: 0, pads: 0 };
         replay(&stream, &mut one, 1).expect("decodes");
-        assert_eq!(one.written, 1);
-        assert_eq!(one.ops[0], Some(SinkOp::Other(0x140, 0, 0, 0x1111_2222)));
+        assert_eq!((one.ops, one.pads), (1, 0), "limit 1 emitted more than one");
+        let mut all = CountSink { ops: 0, pads: 0 };
+        replay(&stream, &mut all, u32::MAX).expect("decodes");
+        assert_eq!((all.ops, all.pads), (3, 2));
     }
 
     #[test]
