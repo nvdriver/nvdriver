@@ -2428,15 +2428,13 @@ impl DisplayEngineState {
         if slot.mem_size < DISP_CHANNEL_MEM_SIZE {
             return None;
         }
-        // A completion may be based on a sample taken before a newer
-        // `channel_put`: never let it move the recorded PUT backward. The
-        // comparison is ring-aware so a real wraparound (0xfc8 -> 0) counts as
-        // forward progress; GET catches up only to the sample, so a newer PUT
-        // keeps the channel busy until its own completion arrives.
-        let ring = DISP_CHANNEL_PB_SIZE;
-        let forward =
-            put > slot.put_offset || (put < slot.put_offset && slot.put_offset - put > ring / 2);
-        if forward {
+        // Pending PUT and completion samples are tracked separately. While a
+        // push is outstanding (GET != PUT), a completion based on an older
+        // sample only advances GET: it can neither replace the newer pending
+        // PUT nor make the channel look idle. When the engine is idle there is
+        // no outstanding push to protect, so the sample is itself the new kick
+        // (covers a fresh channel and a real wraparound, 0xfc8 -> 0).
+        if slot.get_offset == slot.put_offset {
             slot.put_offset = put;
         }
         slot.get_offset = put;
@@ -4878,6 +4876,22 @@ mod tests {
         assert!(!disp.engine_all_idle());
         // The real completion then clears it.
         assert_eq!(disp.engine_progress(0x2001, 0x100), Some(0x100));
+        assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn far_behind_completion_keeps_the_pending_put() {
+        let mut disp = turing_core_channel();
+        assert_eq!(disp.channel_put(0x2001, 0x800), Some(0x800));
+        // A sample far behind the pending PUT must not replace it: distance
+        // heuristics are ambiguous, so pending is only moved by channel_put
+        // (or by a completion while the engine is already idle).
+        assert_eq!(disp.engine_progress(0x2001, 0x10), Some(0x10));
+        let slot = disp.channel_object(0x2001).unwrap();
+        assert_eq!((slot.put_offset, slot.get_offset), (0x800, 0x10));
+        assert_eq!(disp.engine_idle(0x2001), Some(false));
+        // The real completion catches up.
+        assert_eq!(disp.engine_progress(0x2001, 0x800), Some(0x800));
         assert_eq!(disp.engine_idle(0x2001), Some(true));
     }
 
