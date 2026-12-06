@@ -645,6 +645,14 @@ nv_rs_drm_connector_mode_valid(struct drm_connector *connector,
     return MODE_OK;
 }
 
+/*
+ * Connector detect: this driver registers a connector per head the core reports, and the
+ * core's `connected_display_mask` is what a live HPD event maintains. The Rust model
+ * currently reports the head as present from the display summary (the hardware detect
+ * state is not modeled yet), so detect reflects the registered head set; a head that the
+ * core stops reporting is never registered in the first place. This matches how the DRM
+ * core treats a driver without HPD, and is the honest statement of the current model.
+ */
 static enum drm_connector_status
 nv_rs_drm_connector_detect(struct drm_connector *connector, bool force)
 {
@@ -1580,20 +1588,15 @@ static struct drm_driver nv_rs_drm_driver = {
 
 static void nv_rs_drm_destroy_kms(struct nv_rs_drm_device *nv_dev)
 {
-    struct nv_rs_core_display_info *disp = &nv_dev->disp;
-    u32 head;
-
-    for (head = 0; head < NV_RS_MAX_HEADS; head++) {
-        if (nv_dev->crtcs && disp->num_heads > head) {
-            /* crtc cleanup is handled by drm_mode_config_cleanup */
-        }
-        nv_dev->encoders[head] = NULL;
-        nv_dev->connectors[head] = NULL;
-        nv_dev->primary[head] = NULL;
-        nv_dev->cursor[head] = NULL;
-    }
+    /* drm_mode_config_cleanup() in the caller's unregister path already freed the
+     * connectors, encoders, planes and CRTCs registered against this device, so this
+     * only drops the module's own back-pointers and the CRTC array it allocated. */
     kfree(nv_dev->crtcs);
     nv_dev->crtcs = NULL;
+    memset(nv_dev->encoders, 0, sizeof(nv_dev->encoders));
+    memset(nv_dev->connectors, 0, sizeof(nv_dev->connectors));
+    memset(nv_dev->primary, 0, sizeof(nv_dev->primary));
+    memset(nv_dev->cursor, 0, sizeof(nv_dev->cursor));
 }
 
 static int nv_rs_drm_init_kms(struct nv_rs_drm_device *nv_dev)

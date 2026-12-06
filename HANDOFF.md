@@ -93,6 +93,20 @@ file is the current entry point; go to the history file for detail on any item.
   only environment work was rebuilding a kernel build tree (`linux-headers`/`linux-kbuild`
   extracted user-level plus `scripts/basic/Makefile` from the matching kernel.org source)
   so the module gates could run on this host.
+- **Benchmarks (offline, driver CPU time) and upstream PR:**
+  - Three `#[ignore]`d benchmarks in `src/nvidia/src/rmapi/server.rs`
+    (`rm_resource_lookup`, `rm_resource_lookup_scale`, `rm_alloc_lookup_free_cycle`) measure
+    the old scan against the new index at 1k/4k/12k/20k live objects and over a full
+    alloc→look-up→free cycle with a 8,192-object live baseline: **144× / 413× / 1 669× /
+    3 080×** per lookup (111–167 ns vs 17–344 µs), handle generation's `object_exists`
+    flat at ~130 ns, and **384 052 → 99 576 ns/cycle (3.9×)** end to end. Numbers are
+    recorded in `reports/perf-optimization-log.md` **R5-01** with the reproduction
+    command; they are `#[ignore]`d so they never slow the gate.
+  - **Upstream PR opened: nvdriver/nvdriver#659**
+    (`feat/open-drm-latest-release-rm-index`, 77 files / +11 218 / -3 247), covering the
+    audit fixes, the open DRM/NVKMS stack, the resource index, and 620.85.02 support.
+    CodeRabbit is reviewing; per `AGENTS.md` §3 it must complete with no unresolved
+    actionable findings before this is merged, so it is **not** merged yet.
 
 ## Previous status (2026-12-02 UTC)
 
