@@ -3103,43 +3103,25 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
 EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
 #endif
 
-/* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
- * runs of more than one page are not provided. */
-u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
+/* Admits `count` pages beside the first per-device DMA map's metadata (nv_rs_rmapi_dma_map_pages), taking the
+ * reservation the record takes over, and trims the retained pool once when the first attempt is refused and a trim can
+ * admit the request. `pool_reuse` is the admission's own decision (AllocLedger::can_admit): false for a contiguous run
+ * of more than one page, which comes from the page allocator and claims no pool page, so the trim target has to leave
+ * room for its pages too. Returns whether the pages are reserved; false leaves nothing reserved. */
+static bool nv_rs_rmapi_alloc_pages_admit(u64 count, bool pool_reuse)
 {
-    struct nv_rs_rmapi_alloc *alloc;
-    u64 index;
-    u64 pool;
-    u64 tok = 0;
-    bool ok;
     int attempt;
-    if (!count || cache > 2)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    if (page != PAGE_SIZE)
-        return NV_RS_STATUS_NOT_SUPPORTED;
-    /* The order limit comes before the admission, not after it: a contiguous run the kernel cannot allocate must not
-     * trim the retained pool first. The trim is the last thing that can admit a request, so evicting cached pages for
-     * a range whose order the page allocator does not support takes reuse from every other client of the pool and
-     * delivers nothing (CodeRabbit on #699). The check is the same one the allocation below relies on. */
-    if (contiguous && count > 1) {
-        unsigned int order = get_order(count << PAGE_SHIFT);
 
-#if defined(MAX_PAGE_ORDER)
-        if (order > MAX_PAGE_ORDER)
-#else
-        if (order >= MAX_ORDER)
-#endif
-            return NV_RS_STATUS_NO_MEMORY;
-    }
     for (attempt = 0;; attempt++) {
+        u64 pool;
+        bool ok;
+
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        /* Reserved, not only checked: the pages below are allocated with the lock released. The pool is read here,
-         * under this lock, for the same reason as the pop and the claim: a snapshot taken outside it can count a page
-         * twice or not at all (AllocLedger::unclaimed_pool). */
+        /* Reserved, not only checked: the pages are allocated with the lock released. The pool is read here, under
+         * this lock, for the same reason as the pop and the claim: a snapshot taken outside it can count a page twice
+         * or not at all (AllocLedger::unclaimed_pool). */
         pool = nv_rs_sysmem_pool_len();
-        /* A contiguous allocation of more than one page comes from the page allocator, never from the pool, so it
-         * claims no pool page and is admitted with its full cost. */
-        ok = nv_rs_alloc_reg_reserve(count, false, !(contiguous && count > 1), pool,
+        ok = nv_rs_alloc_reg_reserve(count, false, pool_reuse, pool,
                                      nv_rs_rmapi_total_max_pages(),
                                      nv_rs_rmapi_memory_max_pages());
         if (ok && !nv_rs_alloc_reg_reserve_map(nv_rs_rmapi_dma_map_pages(count), false, pool,
@@ -3151,39 +3133,76 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (ok)
-            break;
+            return true;
         /* Nothing else can be over the cap here except the retained pool (a GPU removed from under it, or -1
          * retention that never trims): bring it down far enough to leave the map its room as well, and take the
-         * admission once more. */
-        /* The same reuse decision as the admission above: a contiguous run of more than one page never takes pooled
-         * pages, so the trim target has to leave room for its pages too. */
-        if (attempt || !nv_rs_rmapi_pool_fit_memory_max(count, nv_rs_rmapi_dma_map_pages(count),
-                                                        !(contiguous && count > 1)))
+         * admission once more. The target takes the same reuse decision as the admission above. */
+        if (attempt || !nv_rs_rmapi_pool_fit_memory_max(count, nv_rs_rmapi_dma_map_pages(count), pool_reuse))
+            return false;
+    }
+}
+
+/* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
+ * runs of more than one page are not provided. */
+u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct page *head = NULL;
+    unsigned int order = 0;
+    u64 order_pages = 0;
+    u64 index;
+    u64 tok = 0;
+    bool ok;
+    bool fresh_run;
+    if (!count || cache > 2)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    if (page != PAGE_SIZE)
+        return NV_RS_STATUS_NOT_SUPPORTED;
+    /* A contiguous allocation of more than one page comes from the page allocator, never from the pool, so it claims
+     * no pool page and is admitted with its full cost. */
+    fresh_run = contiguous && count > 1;
+    /* The order limit comes before the run and before the admission: a range whose order the page allocator does not
+     * support must not take pages, nor trim the retained pool. The check is the same one the allocation below relies
+     * on. */
+    if (fresh_run) {
+        order = get_order(count << PAGE_SHIFT);
+
+#if defined(MAX_PAGE_ORDER)
+        if (order > MAX_PAGE_ORDER)
+#else
+        if (order >= MAX_ORDER)
+#endif
             return NV_RS_STATUS_NO_MEMORY;
+        /* The run is taken BEFORE the admission, not after it. The admission can trim the retained pool
+         * (nv_rs_rmapi_pool_fit_memory_max), and pages evicted on behalf of a run the allocator then cannot supply
+         * stay with Linux while the request returns no token: every other client of the pool loses that reuse for
+         * nothing (CodeRabbit on #699). Held first, the pages are given back on every path that takes no token, and
+         * the pool is trimmed only for a run that exists. */
+        head = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+        if (!head)
+            return NV_RS_STATUS_NO_MEMORY;
+        order_pages = 1ULL << order;
+    }
+    /* Reserved, not only checked: the pages are produced with the lock released, and only the trim inside can admit a
+     * request the retained pool stands in front of. */
+    if (!nv_rs_rmapi_alloc_pages_admit(count, !fresh_run)) {
+        if (head)
+            __free_pages(head, order);
+        return NV_RS_STATUS_NO_MEMORY;
     }
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc) {
+        if (head)
+            __free_pages(head, order);
         nv_rs_rmapi_unreserve_record(count, count, false);
         return NV_RS_STATUS_NO_MEMORY;
     }
-    if (contiguous && count > 1) {
-        /* The order was checked before the admission (see the top of this function), so the allocator is given only
-         * an order it supports. */
-        unsigned int order = get_order(count << PAGE_SHIFT);
-        struct page *head;
-        u64 total_order_pages;
-
-        head = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
-        if (!head) {
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_record(count, count, false);
-            return NV_RS_STATUS_NO_MEMORY;
-        }
+    if (fresh_run) {
+        /* The order was checked above, so the allocator was given only an order it supports. */
         split_page(head, order);
-        total_order_pages = 1ULL << order;
         for (index = 0; index < count; index++)
             alloc->pages[index] = head + index;
-        for (; index < total_order_pages; index++)
+        for (; index < order_pages; index++)
             __free_page(head + index);
     } else {
         for (index = 0; index < count;) {
