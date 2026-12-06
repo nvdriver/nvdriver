@@ -1755,19 +1755,12 @@ impl LiveEngine {
     }
 
     /// [`Self::flush_bus`] that reports whether the flush completed: `false` on a
-    /// lost bus (`0xffff_ffff` / `0xbad*` PRI error) or when the poll bound runs out.
+    /// failed PCI access, lost bus (`0xffff_ffff` / `0xbad*` PRI error), or poll timeout.
     fn flush_bus_checked(&self) -> bool {
-        self.wr32(BUS_FLUSH_REG, 1);
-        for _ in 0..10_000 {
-            let v = self.rd32(BUS_FLUSH_REG);
-            if v == u32::MAX || v >> 20 == 0xbad {
-                return false;
-            }
-            if v & 1 == 0 {
-                return true;
-            }
-        }
-        false
+        flush_bus_poll(
+            || self.write_pci_checked(BUS_FLUSH_REG, 1),
+            || self.read_pci_checked(BUS_FLUSH_REG),
+        )
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -3033,6 +3026,10 @@ impl LiveEngine {
             .then_some(value)
     }
 
+    fn write_pci_checked(&self, reg: u64, value: u32) -> bool {
+        !self.pci.is_null() && unsafe { nv_rs_pci_write32(self.pci, reg, value) } == 0
+    }
+
     fn read_pascal_register(&self, reg: u32) -> Option<u32> {
         self.read_pci_checked(u64::from(reg))
             .filter(|&value| value != u32::MAX && value >> 20 != 0xbad)
@@ -3891,6 +3888,25 @@ impl RegisterIo for LiveEngine {
         self.wr32(u64::from(offset), value);
         Ok(())
     }
+}
+
+#[inline]
+fn flush_bus_poll(write: impl FnOnce() -> bool, mut read: impl FnMut() -> Option<u32>) -> bool {
+    if !write() {
+        return false;
+    }
+    for _ in 0..10_000 {
+        let Some(v) = read() else {
+            return false;
+        };
+        if v == u32::MAX || v >> 20 == 0xbad {
+            return false;
+        }
+        if v & 1 == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -6189,5 +6205,52 @@ mod tests {
         let mut timeout_sleeps = 0u32;
         assert!(!runlist_wait_loop(|| 1 << 20, || timeout_sleeps += 1));
         assert_eq!(timeout_sleeps, 50_000);
+    }
+
+    #[test]
+    fn flush_bus_poll_rejects_pci_failures_pri_errors_and_timeout() {
+        let mut reads = 0u32;
+        assert!(!flush_bus_poll(
+            || false,
+            || {
+                reads += 1;
+                Some(0)
+            },
+        ));
+        assert_eq!(reads, 0);
+
+        let mut err_reads = 0u32;
+        assert!(!flush_bus_poll(
+            || true,
+            || {
+                err_reads += 1;
+                None
+            },
+        ));
+        assert_eq!(err_reads, 1);
+
+        assert!(!flush_bus_poll(|| true, || Some(u32::MAX)));
+        assert!(!flush_bus_poll(|| true, || Some(0xbad0_0000)));
+        assert!(!flush_bus_poll(|| true, || Some(0xbadf_0100)));
+
+        let mut ok_reads = 0u32;
+        assert!(flush_bus_poll(
+            || true,
+            || {
+                ok_reads += 1;
+                Some(if ok_reads < 3 { 1 } else { 0 })
+            },
+        ));
+        assert_eq!(ok_reads, 3);
+
+        let mut timeout_reads = 0u32;
+        assert!(!flush_bus_poll(
+            || true,
+            || {
+                timeout_reads += 1;
+                Some(1)
+            },
+        ));
+        assert_eq!(timeout_reads, 10_000);
     }
 }
