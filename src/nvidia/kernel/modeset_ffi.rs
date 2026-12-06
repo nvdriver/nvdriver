@@ -682,6 +682,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // NVOS21_PARAMETERS at ops_cmd + 8:
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
         // +0x10 pAllocParms (u64), +0x18 status (u32)
+        let h_client = *(nvos21 as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
@@ -693,7 +694,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         } else {
             ptr::read_unaligned(alloc_parms)
         };
-        let status = match disp_mut().alloc_object(h_object_new, h_class, instance, 0) {
+        let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
             Ok(_) => NV_OK,
             Err(e) => e,
         };
@@ -866,18 +867,23 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                     // NVOS00_PARAMETERS at ops_cmd + 8:
                     // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectOld, +0x0c status
                     let nvos00 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos00 as *const u32);
                     let h_object_old = *(nvos00.add(0x08) as *const u32);
-                    // free_object retires memoryless slots. A backed slot is
-                    // refused: this head has no token-release path, and
+                    // Scope the free to the requesting client: a handle owned
+                    // by another client must take the RM path, not be refused
+                    // here. `ANY_CLIENT` (0xffffffff) remains the explicit
+                    // kernel-internal wildcard.
+                    // free_object_for retires memoryless slots. A backed slot
+                    // is refused: this head has no token-release path, and
                     // detaching it would discard the only record of its
                     // backing. Leave it in place for the owner (RM memory
                     // free / close drain) and report the refusal instead of
                     // falling through to GSP-RM.
-                    if disp_mut().free_object(h_object_old) {
+                    if disp_mut().free_object_for(h_client, h_object_old) {
                         *(nvos00.add(0x0c) as *mut u32) = NV_OK;
                         return;
                     }
-                    if disp_mut().owns_channel_object(h_object_old) {
+                    if disp_mut().owns_channel_object_for(h_client, h_object_old) {
                         *(nvos00.add(0x0c) as *mut u32) =
                             nv_rs_core::gpu::display::display_channels::NV_ERR_NOT_SUPPORTED;
                         return;

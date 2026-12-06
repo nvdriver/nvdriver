@@ -2415,8 +2415,10 @@ impl DisplayEngineState {
     ///
     /// Returns the word to store at `page+0x04`, or `None` when `h_object` is
     /// not a live channel or has no CPU-mapped backing (nothing to publish to).
-    /// The emulated engine executes instantly, so the published GET is the PUT
-    /// it was handed; every service pass leaves its channels idle.
+    /// The emulated engine executes instantly. Callers that hand a PUT newer
+    /// than the last [`Self::channel_put`]/[`Self::channel_put_for`] must record
+    /// it first (the display tick does): while a push is outstanding, a
+    /// completion only advances GET and leaves the pending PUT untouched.
     pub fn engine_progress(&mut self, h_object: u32, put: u32) -> Option<u32> {
         self.engine_progress_for(Self::ANY_CLIENT, h_object, put)
     }
@@ -2579,6 +2581,23 @@ impl DisplayEngineState {
             i += 1;
         }
         false
+    }
+
+    /// [`Self::free_object`] scoped to one RM client.
+    ///
+    /// Handles are per-client, so a free from client A must not inspect a slot
+    /// owned by client B that happens to use the same number. `ANY_CLIENT` is
+    /// the explicit kernel-internal wildcard: only callers that deliberately
+    /// pass it match slots allocated under the wildcard.
+    pub fn free_object_for(&mut self, client: u32, h_object: u32) -> bool {
+        let Some(index) = self.channel_index_from(client, h_object) else {
+            return false;
+        };
+        if self.channels[index].mem_alloc != 0 {
+            return false;
+        }
+        self.channels[index] = DispChannelSlot::default();
+        true
     }
 
     /// Frees a memoryless display RM object slot.
@@ -4877,6 +4896,32 @@ mod tests {
         // The real completion then clears it.
         assert_eq!(disp.engine_progress(0x2001, 0x100), Some(0x100));
         assert_eq!(disp.engine_idle(0x2001), Some(true));
+    }
+
+    #[test]
+    fn scoped_free_ignores_another_clients_handle() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        disp.alloc_object_for(1, 0x2001, 0xc37d, 0, 0).unwrap();
+        disp.alloc_object_for(2, 0x2001, 0xc37d, 0, 0).unwrap();
+        // Client 1's free retires only client 1's memoryless slot.
+        assert!(disp.free_object_for(1, 0x2001));
+        assert_eq!(disp.engine_idle_for(2, 0x2001), Some(true));
+        assert!(!disp.owns_channel_object_for(1, 0x2001));
+        assert!(disp.owns_channel_object_for(2, 0x2001));
+        // A backed slot in another client cannot make this client's free fail.
+        disp.attach_channel_memory_for(
+            2,
+            0x2001,
+            0xffff_8880_0000_1000,
+            0x1_2345_6000,
+            DISP_CHANNEL_MEM_SIZE,
+            9,
+        )
+        .unwrap();
+        assert!(!disp.free_object_for(2, 0x2001));
+        assert!(disp.owns_channel_object_for(2, 0x2001));
+        assert!(!disp.owns_channel_object_for(1, 0x2001));
     }
 
     #[test]
