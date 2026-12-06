@@ -39,7 +39,8 @@ class TestSymbolConformance(unittest.TestCase):
         }
 
     def _modeset_base_inputs(self, modversions: bool = True) -> dict:
-        rust_syms = [f"nv_rs_modeset_op{i}" for i in range(8)]
+        # 8 core handlers + display_tick + 3 diag + diag_events/method/page + peek/poke.
+        rust_syms = [f"nv_rs_modeset_op{i}" for i in range(15)]
         crc = "0xfb08ecf0" if modversions else "0x00000000"
         return {
             "stock_modeset_ko": "/fake/nvidia-modeset.ko",
