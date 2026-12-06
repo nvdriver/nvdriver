@@ -36,6 +36,17 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
 
+/* Display routing selection. GSP-native is the production path: it drives the
+ * real EDID and completed 4K60 page flips (verified 2026-12-05, fliptest 10/10,
+ * MSI-delivered) and brings up the full desktop. The emulated NVKMS path
+ * (modeset_ffi control/alloc interceptors + the display-engine tick that advances
+ * GET to PUT without executing methods) is a DIAGNOSTIC: it validates software
+ * bookkeeping only, and a completed flip on it is not evidence of physical
+ * scanout. disp_emu=1 opts into it explicitly. */
+static bool disp_emu = false;
+module_param(disp_emu, bool, 0644);
+MODULE_PARM_DESC(disp_emu, "Diagnostic: use the emulated NVKMS display path even with GSP-RM up (default: 0)");
+
 bool nv_rs_ga10x_gsp_enabled(void);
 bool nv_rs_ga10x_gsp_enabled(void)
 {
@@ -52,6 +63,12 @@ bool nv_rs_ga10x_route_trace(void);
 bool nv_rs_ga10x_route_trace(void)
 {
     return READ_ONCE(gsp_route_trace);
+}
+
+bool nv_rs_disp_emu(void);
+bool nv_rs_disp_emu(void)
+{
+    return READ_ONCE(disp_emu);
 }
 
 /* "ga10x: <what> a b c d" (hex), on the GPU's device when there is one */

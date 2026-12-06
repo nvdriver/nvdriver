@@ -17,6 +17,7 @@ use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
+use nv_rs_core::rmapi::escape;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
@@ -29,6 +30,7 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
+const EOPNOTSUPP: i32 = -95;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
@@ -252,6 +254,26 @@ static EMPTY: Node = Node::new();
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
+
+/// Modeset-emu hybrid scanout: bind an emulator-allocated display DMA channel
+/// on the real display front end. The caller holds `nv_rs_rm_api_lock`; this
+/// takes only the node's own lock-free table reads plus one GSP RPC (same
+/// context as `execute_kernel_rmapi_op -> gsp_route::pre`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn modeset_bind_display_channel(
+    gpu_id: u32,
+    client: u32,
+    class: u32,
+    params: &[u8],
+) -> u32 {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return 0x0000_0003;
+        }
+        crate::gsp_route::bind_display_channel(&mut *node_ptr, gpu_id, client, class, params)
+    }
+}
 
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
@@ -1864,8 +1886,8 @@ pub(crate) unsafe fn activate_runtime(
                 }
                 Some(v)
             };
-            let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
-                .unwrap_or(f.uuid);
+            let uuid =
+                nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
             refresh_live_fb_geometry(f, &rd);
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
@@ -3733,7 +3755,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
                     if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
-                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -3751,7 +3776,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
                     .is_some_and(|m| {
-                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                     });
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
@@ -3822,6 +3850,60 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     i += 1;
                 }
             }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            // NVOS33 MAP_MEMORY: +0x08 hMemory, +0x18 length, +0x20 kernel VA (out).
+            // NVOS34 UNMAP_MEMORY: +0x08 hMemory. Track/forget so the display-engine
+            // tick publishes notifier completions into live kernel mappings.
+            // The guest edu build has no `modeset_ffi` module: the display-engine tick
+            // is a host-side emulation concern and is excluded there.
+            let blk = (ops_cmd as *const u8).add(8);
+            let h_client = ptr::read_unaligned(blk as *const u32);
+            let h_memory = ptr::read_unaligned(blk.add(0x08) as *const u32);
+            let owner = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
+            if op == 0x21 {
+                let va = ptr::read_unaligned(blk.add(0x20) as *const u64);
+                let len = ptr::read_unaligned(blk.add(0x18) as *const u64);
+                // The object's own allocation size decides whether this mapping can be a
+                // notification surface; the caller-supplied mapping length cannot.
+                let object_len = (&*node)
+                    .classes
+                    .memory
+                    .find(h_client, h_memory)
+                    .map_or(0, |o| o.size);
+                if va != 0 {
+                    crate::modeset_ffi::note_kernel_mapping(
+                        owner, h_client, 0, h_memory, va, len, object_len,
+                    );
+                }
+            } else if op == 0x22 || op == 0x2f || op == 0x00 {
+                crate::modeset_ffi::forget_kernel_mapping(owner, h_client, h_memory);
+            }
+        }
+    }
+}
+
+/// The parameter block a kernel op carries: the bytes at `ops_cmd+8`, or the block the
+/// pointer there names for `NV_ESC_RM_VID_HEAP_CONTROL`. `None` for a null pointer.
+///
+/// # Safety
+/// `ops_cmd` is the live `ops_cmd` of `rm_kernel_rmapi_op`; the block is the caller's and
+/// lives for the call.
+unsafe fn kernel_op_block<'a>(
+    ops_cmd: *mut core::ffi::c_void,
+    spec: &escape::KernelOp,
+) -> Option<&'a mut [u8]> {
+    unsafe {
+        let base = (ops_cmd as *mut u8).add(8);
+        if spec.indirect {
+            let pointer = ptr::read_unaligned(base as *const u64);
+            if pointer == 0 {
+                return None;
+            }
+            Some(slice::from_raw_parts_mut(pointer as *mut u8, spec.size))
+        } else {
+            Some(slice::from_raw_parts_mut(base, spec.size))
         }
     }
 }
@@ -3938,7 +4020,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
                     if (&*node).server.client_owner(h_client) == Some(owner)
-                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -3956,7 +4041,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
                     .is_some_and(|m| {
-                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                     });
             if !local_mem_free
                 && crate::gsp_bringup::any_active_session()
@@ -4104,6 +4192,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         } else {
             None
         };
+        #[cfg(not(nv_rs_edu_guest))]
         #[cfg(not(nv_rs_edu_guest))]
         if crate::ga10x::any_active() {
             crate::gsp_route::post(
@@ -5341,8 +5430,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         use nv_rs_core::rmapi::status;
         const BUFFER_TOO_SMALL: u32 = 0x02;
 
-        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0)
-        {
+        if !valid(node) || out.is_null() || pin.is_null() || (ranges.is_null() && max_ranges != 0) {
             return status::INVALID_ARGUMENT.0;
         }
         if size == 0 || ((offset | size) & 0xfff) != 0 {
@@ -5396,8 +5484,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     }
                 } else {
                     if (count as usize) < max_ranges as usize {
-                        let bar1 = dmabuf_bar1_offset(obj.gpu, phys, len)
-                            .map_err(nv_rs_abi::NvStatus)?;
+                        let bar1 =
+                            dmabuf_bar1_offset(obj.gpu, phys, len).map_err(nv_rs_abi::NvStatus)?;
                         ptr::write(
                             ranges.add(count as usize),
                             DmabufRange {

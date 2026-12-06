@@ -342,8 +342,10 @@ def evaluate_conformance(
             (not stock_pair_crc_mismatches)
             and (stock_pair_checked or not require_stock_pair_check)
         ),
+        # 15 handlers: 8 core + display_tick + 3 diag + diag_events, diag_method, peek_bar0 (bring-up rounds):
+        # every import must still be defined by the Rust crate and exported.
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 8
+            len(bridge_nv_rs_imports) == 15
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),

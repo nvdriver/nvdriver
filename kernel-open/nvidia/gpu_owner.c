@@ -674,8 +674,13 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     if (!owner->runtime_parked) {
         owner->runtime_parked = true;
         owner->runtime_error = 0;
-        /* Release the global RM API lock while parked so additional GPUs can initialize
-         * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
+        /* First-open latch: drop the global RM API lock, then tell the opener
+         * (nv_rs_gpu_owner_runtime_start, blocked in wait_for_completion) that
+         * GSP-RM is up and the runtime session is parked. From here on the
+         * thread sleeps in TASK_UNINTERRUPTIBLE (published as D from `ps`)
+         * until a stop/reset request arrives; the 1 s timeout is a liveness
+         * re-check, not a deadline, so a parked thread is expected to linger
+         * in D for the life of the session. */
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
@@ -710,6 +715,18 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci)
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
     }
+}
+
+/* True only on the dedicated nvidia_rs_rtN kthread that owns this GPU's parked
+ * runtime session. `nv_rs_runtime_park_wait` recognizes the thread by this same
+ * identity, so a caller that is going to park (and, on wake, tear GSP-RM down)
+ * must ask first: a direct VFS open runs the level-9 first-open path too, and
+ * must leave the freshly booted GSP-RM session up. */
+bool nv_rs_runtime_is_owner_thread(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    return owner && READ_ONCE(owner->runtime_task) == current;
 }
 
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)

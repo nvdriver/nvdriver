@@ -4303,7 +4303,7 @@ fn is_disp_channel_class(class: u32) -> bool {
 }
 
 #[inline]
-fn is_disp_dma_channel_class(class: u32) -> bool {
+pub(crate) fn is_disp_dma_channel_class(class: u32) -> bool {
     matches!(
         class,
         0xc37d
@@ -4546,6 +4546,33 @@ fn sysmem_contiguous_dma(
 }
 
 #[inline(never)]
+/// Hybrid bring-up entry (modeset emulator path): bind an emulator-allocated
+/// display DMA channel to the *real* display front end so the physical engine
+/// fetches and executes its push buffer. `pre()` does this implicitly on the
+/// gsp-native path; the emulator intercepted the alloc before `pre` could.
+/// Must be called under the RM API node's lock (RPC + table reads).
+pub(crate) fn bind_display_channel(
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    class: u32,
+    params: &[u8],
+) -> u32 {
+    if !is_disp_dma_channel_class(class) {
+        return 0;
+    }
+    let Some(g) = ga10x::get(gpu_id) else {
+        return 0x0000_0002;
+    };
+    let st = set_disp_channel_pushbuf(g, node, gpu_id, client, class, params);
+    if st == 0xffff {
+        // Not-yet-registered ctxdma: the emulator may map the buffer itself;
+        // absence of a real bind must never fail the alloc.
+        return 0;
+    }
+    st
+}
+
 fn set_disp_channel_pushbuf(
     g: &mut Ga10xGpu,
     node: &Node,
