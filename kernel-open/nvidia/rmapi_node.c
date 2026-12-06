@@ -3915,10 +3915,14 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address)
  * window again via the stale mapping context. */
 void nv_rs_rmapi_os_unmap_register(u64 owner)
 {
+    void *alloc_ptr = NULL;
+
     if (owner) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        nv_rs_file_map_remove(owner);
+        alloc_ptr = nv_rs_file_map_remove(owner);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (alloc_ptr)
+            nv_rs_rmapi_alloc_put(alloc_ptr);
     }
 }
 

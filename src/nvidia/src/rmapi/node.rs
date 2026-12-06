@@ -4211,6 +4211,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.exports.purge_owner(owner);
+        // A GPU file's mmap grants die with it even when the client belongs to
+        // another file; keep no stale Mapping.owner that a later reuse could
+        // revoke against the wrong ledger entry.
+        let _ = self.classes.memory.retire_owner_mappings(owner);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;

@@ -3880,6 +3880,18 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             let h_client = ptr::read_unaligned(blk as *const u32);
             let h_memory = ptr::read_unaligned(blk.add(0x08) as *const u32);
             let owner = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
+            // The transport return value is not the RM status; the status lives
+            // in the escape's own parameter block.
+            let status_ok = nv_rs_core::rmapi::node::status_offset(escape, top.len())
+                .is_some_and(|offset| {
+                    offset + 4 <= top.len()
+                        && u32::from_le_bytes([
+                            top[offset],
+                            top[offset + 1],
+                            top[offset + 2],
+                            top[offset + 3],
+                        ]) == 0
+                });
             if op == 0x21 {
                 let va = ptr::read_unaligned(blk.add(0x20) as *const u64);
                 let len = ptr::read_unaligned(blk.add(0x18) as *const u64);
@@ -3905,12 +3917,12 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                             ),
                         )
                     });
-                if value == 0 && va != 0 {
+                if status_ok && va != 0 {
                     crate::modeset_ffi::note_kernel_mapping(
                         owner, h_client, 0, h_memory, va, len, object_len, notifier,
                     );
                 }
-            } else if value == 0 && (op == 0x22 || op == 0x2f || op == 0x00) {
+            } else if status_ok && (op == 0x22 || op == 0x2f || op == 0x00) {
                 if op == 0x22 {
                     let address = ptr::read_unaligned(blk.add(0x10) as *const u64);
                     crate::modeset_ffi::forget_kernel_mapping_va(

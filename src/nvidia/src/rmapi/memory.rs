@@ -1569,7 +1569,10 @@ fn video_request<A: RmAlloc>(
 /// What a system memory request asks of the operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct System {
+    /// Granule-rounded backing size.
     pub size: u64,
+    /// Size the caller requested before rounding (notifier surfaces keep 0x4200).
+    pub logical_size: u64,
     /// Granule the pages are allocated in: 4 KiB, or 64 KiB or 2 MiB when the request
     /// names a big or huge page size.
     pub page: u64,
@@ -1654,6 +1657,8 @@ pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
 pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
+    // Capture the request before resources_for_arch rounds it to the granule.
+    let logical_size = params.size;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
         return Err(status::INVALID_ARGUMENT);
     }
@@ -1683,6 +1688,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     };
     let request = System {
         size: params.size,
+        logical_size,
         page,
         contiguous,
         cache,
@@ -4009,6 +4015,20 @@ impl<A: RmAlloc> Table<A> {
             mapping.client == client && mapping.memory == memory && mapping.address == address
         })
     }
+    /// Drops every mapping whose mmap grant belongs to `owner` (a closing GPU
+    /// file). The objects may belong to another file's client and stay live;
+    /// only the stale mapping records go.
+    pub fn retire_owner_mappings(&mut self, owner: u64) -> usize {
+        let mut retired = 0usize;
+        for slot in self.mappings.iter_mut() {
+            if slot.is_some_and(|mapping| mapping.owner == owner) {
+                *slot = None;
+                retired += 1;
+            }
+        }
+        retired
+    }
+
     /// Removes the mappings of an object that is going away, handing each to `ended`.
     pub fn drop_mappings(&mut self, client: u32, memory: u32, mut ended: impl FnMut(&Mapping)) {
         for slot in self.mappings.iter_mut() {

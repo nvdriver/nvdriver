@@ -5889,7 +5889,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu: device.gpu_id,
                 size: request.size,
-                logical_size: request.size,
+                logical_size: request.logical_size,
                 backing: Backing::System {
                     pages,
                     contiguous: request.contiguous,

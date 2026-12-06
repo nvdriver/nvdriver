@@ -506,13 +506,46 @@ unsafe fn post_display_completion_events() {
                     drop_pending_completion(i);
                     continue;
                 };
-                if cb.armed_va == 0 {
-                    // The armed notification window was never decoded; posting
-                    // address 0 would not complete the flip (and would falsely
-                    // mark the registration fired). Retire the edge, leave the
-                    // registration for its event free.
-                    drop_pending_completion(i);
-                    continue;
+                // The armed window lives in the client's notification surface
+                // at the slot this channel completed. Resolve it from the live
+                // kernel mapping; if the surface is not mapped yet, keep the
+                // edge pending for a later tick rather than posting address 0.
+                let mut armed = cb.armed_va;
+                if armed == 0 {
+                    let mut slot_index = None;
+                    let mut si = 0usize;
+                    while si
+                        < nv_rs_core::gpu::display::display_channels::MAX_DISP_CHANNEL_SLOTS
+                    {
+                        if disp_mut().backed_channel_client_at(si) == client
+                            && disp_mut().backed_channel_handle_at(si) == Some(handle)
+                        {
+                            slot_index = Some(si);
+                            break;
+                        }
+                        si += 1;
+                    }
+                    let Some(si) = slot_index else {
+                        drop_pending_completion(i);
+                        continue;
+                    };
+                    let mut surface = None;
+                    (&*ptr::addr_of!(KERNEL_MAPS)).publish_client(client, |va| {
+                        if surface.is_none() {
+                            surface = Some(va);
+                        }
+                    });
+                    let Some(surface_va) = surface else {
+                        // No live notifier surface yet: retry next tick.
+                        break;
+                    };
+                    armed = surface_va
+                        + (si as u64 + 1)
+                            * nv_rs_core::gpu::display_maps::NOTIFY_SLOT_STRIDE;
+                    ptr::write_volatile(
+                        ptr::addr_of_mut!((*base.add(slot)).armed_va),
+                        armed,
+                    );
                 }
                 let pending = crate::ga10x_events::PendingKernelCb {
                     client,
@@ -1186,6 +1219,7 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
         ptr::write_volatile(ptr::addr_of_mut!(TICK_COUNT), tick);
         let mut completed = false;
         let mut backed = false;
+        let mut pending = false;
         {
             let _guard = LockGuard::acquire();
             backed = disp_mut().any_backed_channel();
@@ -1196,6 +1230,7 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
                 );
                 completed = disp_engine_service();
             }
+            pending = PENDING_COUNT != 0;
         }
         // The emulated display engine has no real vblank interrupt, so NVKMS
         // never gets the event that completes a flip ("Flip event timeout on
@@ -1228,7 +1263,7 @@ pub unsafe extern "C" fn nv_rs_modeset_display_tick() -> bool {
         // Completion notifications ride the EDGE (`completed`), not the vblank
         // cadence: NVKMS pushes and then polls without re-entering the RM, so a
         // post deferred to the next 8th tick could miss the waiter's window.
-        if completed || unsafe { PENDING_COUNT } != 0 {
+        if completed || pending {
             post_display_completion_events();
         }
         listeners
@@ -1352,6 +1387,10 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu(gpu_id: u32, _sp: *mut core::ff
                     i += 1;
                 }
             }
+        }
+        if remaining.is_ok() {
+            // One reference per successful open, released on every close; the
+            // channel drain above only runs when this was the final close.
             nv_rs_rmapi_kernel_close_gpu(gpu_id);
         }
     }
@@ -1737,6 +1776,7 @@ unsafe fn try_handle_bus_info(cmd: u32, params_ptr: *mut u8, params_size: u32) -
 unsafe fn display_channel_memory_alloc(
     rm_class: u32,
     window_mask: u32,
+    gpu_id: u32,
 ) -> Result<(u64, u64, u32, u64), u32> {
     unsafe {
         use nv_rs_core::gpu::display::display_channels::{disp_channel_mem_size, NV_ERR_NO_MEMORY};
@@ -1775,7 +1815,6 @@ unsafe fn display_channel_memory_alloc(
         // from once the channel is programmed; a failed DMA map leaves it 0 and
         // only the CPU half of the mapping is usable.
         let mut bus = 0u64;
-        let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
         if gpu_id != 0 {
             let _ = nv_rs_rmapi_os_page_dma(gpu_id, token, 0, &mut bus);
         }
@@ -1918,9 +1957,14 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // generic RM table; otherwise the client would hold two objects under
         // one handle and a later FREE would retire only the display one.
         // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
-        let duplicate = {
+        let h_parent = *(nvos21.add(0x04) as *const u32);
+        let (duplicate, channel_gpu) = {
             let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
+            (
+                crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some(),
+                crate::rmapi_node::query_object_gpu_id(h_client, h_parent)
+                    .unwrap_or_else(|| ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID))),
+            )
         };
         if duplicate {
             return Some(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0);
@@ -1935,13 +1979,16 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0)
         {
             Ok(_) => {
-                let gpu = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
-                let _ = disp_mut().set_channel_gpu_for(h_client, h_object_new, gpu);
+                let _ = disp_mut().set_channel_gpu_for(
+                    h_client,
+                    h_object_new,
+                    channel_gpu,
+                );
                 use nv_rs_core::gpu::display::display_channels::disp_channel_mem_size;
                 if disp_channel_mem_size(h_class) == 0 {
                     NV_OK
                 } else {
-                    match display_channel_memory_alloc(h_class, window_mask) {
+                    match display_channel_memory_alloc(h_class, window_mask, channel_gpu) {
                         Ok((kva, bus, size, token)) => {
                             match disp_mut().attach_channel_memory_for(
                                 h_client,
