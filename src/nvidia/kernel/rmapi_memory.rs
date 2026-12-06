@@ -648,6 +648,21 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     true
 }
 
+/// Whether any trim of the retained pool could admit `count` driver pages beside their `map_pages`
+/// (`AllocLedger::admits_at_an_empty_pool`): the guard `nv_rs_alloc_reg_pool_trim_target` applies before it computes a
+/// target, asked by a caller that is about to take pages or do sleepable work it cannot take back. Read under
+/// `nv_rs_rmapi_alloc_lock`, like the target it guards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_admits_at_an_empty_pool(
+    count: u64,
+    map_pages: u64,
+    total_max: u64,
+    mem_max: u64,
+) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.admits_at_an_empty_pool(count, map_pages, total_max, mem_max)
+}
+
 /// Admits and charges `pages` that no record carries: a shared-file extent's pages, a record's per-device DMA map.
 /// `nv_rs_alloc_reg_uncharge_extra` returns them when what they paid for goes.
 #[unsafe(no_mangle)]

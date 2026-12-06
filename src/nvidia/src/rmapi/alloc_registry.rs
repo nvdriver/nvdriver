@@ -243,6 +243,53 @@ impl AllocLedger {
         true
     }
 
+    /// Whether any trim of the retained pool could still admit `count` driver pages beside their `map_pages` of fresh
+    /// DMA-map metadata: they fit `mem_max` with the pool empty, and the footprint with the count and the map fits
+    /// `total_max`. This is the guard [`AllocLedger::pool_trim_target`] applies before it computes a target, and a
+    /// caller that is about to do work it cannot take back - asking the page allocator for a contiguous run, which can
+    /// sleep under the node mutex - asks it first, so a request the budget refuses with an empty pool never reaches
+    /// that work (CodeRabbit on #699).
+    pub const fn admits_at_an_empty_pool(
+        &self,
+        count: u64,
+        map_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> bool {
+        !self.trim_cannot_admit(count, map_pages, total_max, mem_max)
+    }
+
+    /// The quick win of [`AllocLedger::pool_trim_target`] and the guard of
+    /// [`AllocLedger::admits_at_an_empty_pool`]: even an empty pool cannot admit the request - trimming would not help,
+    /// only lose reuse. The count's pages and the map are charged one after the other, so both have to fit together,
+    /// and at an empty pool the count is fresh whatever `pool_reuse` says (there is nothing pooled to take): that is
+    /// the lowest the driver side can go.
+    const fn trim_cannot_admit(
+        &self,
+        count: u64,
+        map_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> bool {
+        let user = self
+            .user_pinned_pages
+            .saturating_add(self.reserved_user_pinned_pages);
+        // The driver side with an empty pool: every charged or reserved page that is not a pinned user page. The pool
+        // claim is deliberately not subtracted - a claim's pages are already inside `reserved_pages`, and trimming
+        // takes the page out of the pool without releasing the reservation, so they stay charged. Subtracting it
+        // would let a target through that the retry still cannot use (CodeRabbit on #699).
+        let empty_pool_driver = self.footprint().saturating_sub(user);
+        empty_pool_driver
+            .saturating_add(count)
+            .saturating_add(map_pages)
+            > mem_max
+            || self
+                .footprint()
+                .saturating_add(count)
+                .saturating_add(map_pages)
+                > total_max
+    }
+
     /// The pool size to trim to before retrying a failed admission of `count` driver pages beside their `map_pages`
     /// of fresh DMA-map metadata, or `None` when no trim can help. `pool_reuse` is the admission's own decision
     /// ([`AllocLedger::can_admit`]): when it is `false` the request cannot take its pages out of the pool - a
@@ -280,20 +327,9 @@ impl AllocLedger {
         // takes the page out of the pool without releasing the reservation, so they stay charged. Subtracting it
         // would let a target through that the retry still cannot use (CodeRabbit on #699).
         let empty_pool_driver = self.footprint().saturating_sub(user);
-        // Quick win: even an empty pool cannot admit the request - trimming would not help, only lose reuse. The
-        // count's pages and the map are charged one after the other, so both have to fit together, and at an empty
-        // pool the count is fresh whatever `pool_reuse` says (there is nothing pooled to take): that is the lowest
-        // the driver side can go.
-        if empty_pool_driver
-            .saturating_add(count)
-            .saturating_add(map_pages)
-            > mem_max
-            || self
-                .footprint()
-                .saturating_add(count)
-                .saturating_add(map_pages)
-                > total_max
-        {
+        // Quick win, and the same guard nv_rs_alloc_reg_admits_at_an_empty_pool applies before a request takes its
+        // pages: even an empty pool cannot admit it, so trimming would only lose reuse.
+        if self.trim_cannot_admit(count, map_pages, total_max, mem_max) {
             return None;
         }
         // What the request keeps beside the pool: a reusing request's pages cancel against the unclaimed pool, a
@@ -1380,6 +1416,26 @@ mod tests {
         assert_eq!(ledger.pool_trim_target(2, 2, true, 3, 1000, 64), None);
         // a request that does fit still gets a target, so the guard is not simply refusing everything
         assert_eq!(ledger.pool_trim_target(1, 1, true, 3, 1000, 64), Some(2));
+    }
+
+    /// CodeRabbit on #699 (round seventeen): a request the budget refuses with an empty pool is answered before the
+    /// page allocator is asked for its run. The allocation can sleep under the node mutex, and a request that cannot be
+    /// admitted would give its pages straight back. The guard is the one `pool_trim_target` applies, so the two answers
+    /// cannot disagree.
+    #[test]
+    fn admits_at_an_empty_pool_refuses_what_trimming_cannot_fix() {
+        let mut ledger = AllocLedger::new();
+        assert!(ledger.admits_at_an_empty_pool(4, 1, 1000, 64));
+        let mut slots = [None; 4];
+        ledger.insert(&mut slots, 0x1000, 59, 59, 0, false).unwrap();
+        // 59 charged, 4 pages and a 1-page map: exactly `mem_max`, so a trim of the pool can still admit it
+        assert!(ledger.admits_at_an_empty_pool(4, 1, 1000, 64));
+        assert_eq!(ledger.pool_trim_target(4, 1, false, 44, 1000, 64), Some(0));
+        // one page more and no trim helps: even an empty pool leaves 59 charged beside 5 pages and the map
+        assert!(!ledger.admits_at_an_empty_pool(5, 1, 1000, 64));
+        assert_eq!(ledger.pool_trim_target(5, 1, false, 44, 1000, 64), None);
+        // the total ceiling is the other half of the guard: 59 + 3 + 1 = 63 against a ceiling of 62
+        assert!(!ledger.admits_at_an_empty_pool(3, 1, 62, 1000));
     }
 
     /// CodeRabbit on #566 (round 14, 4816098990): a contiguous run of more than one page comes from the page
