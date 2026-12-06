@@ -593,10 +593,9 @@ pub unsafe extern "C" fn nv_rs_modeset_native_tick() {
         if gpu_id == 0 {
             return;
         }
-        // `engine_events` takes the RM API lock itself; the node lock then
-        // keeps the GPU/event object alive across lookup and dispatch.
+        // `engine_events` takes the RM API lock itself. Dispatch must run
+        // outside every RM lock: NVKMS completion handling can re-enter RM.
         nv_rs_rmapi_engine_events(gpu_id, 1u32 << crate::ga10x_events::SLOT_GSP);
-        let _node_guard = RmapiNodeLockGuard::acquire();
         if let Some(g) = crate::ga10x::get(gpu_id) {
             g.ev.dispatch_kernel_cbs();
         }

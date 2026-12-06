@@ -962,6 +962,19 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
     }
     e.lock_kcb();
     let tail = e.kcb_tail.load(Ordering::Relaxed);
+    // Release display-event reservations for every queued entry teardown
+    // discards; otherwise BUSY slots leak across sessions.
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let mut idx = e.kcb_head.load(Ordering::Relaxed);
+        while idx != tail {
+            let cb = unsafe { *e.kcb_ring[(idx as usize) % KERNEL_CB_RING].get() };
+            if cb.slot != u32::MAX {
+                crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
+            }
+            idx = idx.wrapping_add(1);
+        }
+    }
     e.kcb_head.store(tail, Ordering::Release);
     e.unlock_kcb();
     while e.kcb_draining.load(Ordering::Acquire) || e.kcb_exec_active.load(Ordering::Acquire) {
