@@ -187,6 +187,9 @@ pub(crate) struct Ga10xGpu {
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
     pub hwmon_temp_max_c: u32,
     pub hwmon_temp_crit_c: u32,
+    /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
+    /// unlinked again before GSP-RM unloads.
+    pub rusd_linked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1468,6 +1471,14 @@ impl Ga10xGpu {
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
+        // only logged); the buffer itself is the RM API node's, released when the GPU goes
+        if self.rusd_linked {
+            let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
+            let _ =
+                self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
+            self.rusd_linked = false;
+        }
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
@@ -1786,6 +1797,7 @@ fn publish_facts(gpu_id: u32) {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
+        unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
@@ -1918,6 +1930,16 @@ pub(crate) fn end(gpu_id: u32) {
             }
         }
     }
+}
+
+/// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory): system memory it
+/// was given may still be written.
+pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) == QUARANTINED
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && s.dma_leaked.load(Ordering::Acquire)
+    })
 }
 
 /// Every GA10x GPU ends (module unload).

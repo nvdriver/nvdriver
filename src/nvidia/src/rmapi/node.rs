@@ -21,6 +21,7 @@ use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
+use crate::rmapi::rusd;
 use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects, Server};
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
@@ -1131,6 +1132,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        // a copy of a 0xde object is another reference to it (its controls act on the same poll state)
+        let st = self
+            .classes
+            .rusd
+            .add_alias(src_client, src_handle, obj.client, obj.handle);
+        if st != status::OK {
+            rollback(self);
+            return st;
+        }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
             self.classes.inc_semsurf_ref(src_entry.instance);
         }
@@ -1298,12 +1308,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     });
                     return status::OK;
                 }
+                // An RUSD buffer (`MEMDESC_FLAGS_USER_READ_ONLY`) maps read-only whatever was asked
+                // (osapi.c `RmGetAllocPrivate`: `if (bReadOnlyMem) *pProtection = NV_PROTECT_READABLE`).
+                let protection = if self.classes.rusd.is_buffer(object.gpu, pages) {
+                    1
+                } else {
+                    memory::map_protection(flags)
+                };
                 let address = match os.user_map(
                     pages,
                     offset / 0x1000,
                     (offset % 0x1000) as u32,
                     length,
-                    memory::map_protection(flags),
+                    protection,
                 ) {
                     Ok(address) => address,
                     Err(status) => return status,
@@ -5106,10 +5123,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
-            if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                self.classes.memory.release_video_scatter(mem.backing);
-                memory::release(&mem, os);
-            }
+            self.classes.release_unreferenced(&mem, os);
         }
     }
 
@@ -5351,6 +5365,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         backing: Backing,
     ) {
         classes.memory.unpin_export(gpu, backing);
+        // a GPU's RUSD buffer is only freed by `rusd_release`
+        if matches!(backing, Backing::System { pages, .. } if classes.rusd.is_buffer(gpu, pages)) {
+            return;
+        }
         if !classes.memory.has_backing_ref(gpu, backing) {
             if let Backing::Video {
                 offset,
@@ -5540,6 +5558,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
+        }
+        // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is
+        let st =
+            self.classes
+                .rusd
+                .add_alias(exp.entry.client, exp.entry.handle, obj.client, obj.handle);
+        if st != status::OK {
+            let mut no_os = NoOs;
+            let mut no_eng = NoEngine;
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os: &mut no_os,
+                engine: &mut no_eng,
+                nested: &mut [],
+            };
+            let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            return Err(st);
         }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
             self.classes.inc_semsurf_ref(dup_entry.instance);
@@ -6145,6 +6181,52 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// Frees the devices bound to `gpu_id` (the GPU is going away).
     pub fn detach(&mut self, gpu_id: u32) -> usize {
         self.detach_with(&mut NoOs, gpu_id)
+    }
+
+    /// `gpuCreateRusdMemory_IMPL`'s buffer for `gpu` (`rmapi::rusd`): one zeroed, cached system-memory page set,
+    /// made once and kept while the GPU is listed (GSP-RM restarts relink the same buffer). `tesla` is the GPU's
+    /// `bIsTesla` branding, which sets the default poll interval.
+    pub fn rusd_buffer(
+        &mut self,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        tesla: bool,
+    ) -> Result<rusd::Buffer, NvStatus> {
+        if let Some(b) = self.classes.rusd.buffer(gpu) {
+            return Ok(b);
+        }
+        let pages = os.alloc_pages(gpu, rusd::shared_data_pages(), 0x1000, true, 0, -1)?;
+        if let Err(st) = self.classes.rusd.add_buffer(gpu, pages, tesla) {
+            os.free_pages(gpu, pages, rusd::shared_data_pages(), true, 0);
+            return Err(st);
+        }
+        self.classes.rusd.buffer(gpu).ok_or(status::INVALID_STATE)
+    }
+
+    /// `gpuDestroyRusdMemory_IMPL`'s release, once the GPU goes and GSP-RM no longer writes the buffer
+    /// (`dma_stopped`). Pages a memory object or an export still names are released with the last of them; pages
+    /// GSP-RM may still write are retired and never released.
+    pub fn rusd_release(&mut self, os: &mut dyn OsMemory, gpu: u32, dma_stopped: bool) {
+        if !dma_stopped {
+            // GSP-RM may still write the pages: they stay out of every release path, retired, or (without room
+            // for that) as the GPU's live buffer
+            let _ = self.classes.rusd.retire_buffer(gpu);
+            return;
+        }
+        let Some(b) = self.classes.rusd.take_buffer(gpu) else {
+            return;
+        };
+        let backing = Backing::System {
+            pages: b.pages,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        };
+        if !self.classes.memory.has_backing_ref(gpu, backing) {
+            os.free_pages(gpu, b.pages, rusd::shared_data_pages(), true, 0);
+        }
     }
 
     /// [`Self::detach`] with the operating-system side of memory objects.
