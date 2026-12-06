@@ -413,16 +413,22 @@ unsafe fn disp_engine_service() -> bool {
             if put != old_get {
                 completed = true;
                 method_log_record(client, h_object, slot.mem_kva, old_get, put);
+                if slot.mem_size >= DISP_NOTIFY_SURFACE_OFFSET + DISP_NOTIFY_SURFACE_SIZE {
+                    let surface = slice::from_raw_parts_mut(
+                        (slot.mem_kva + u64::from(DISP_NOTIFY_SURFACE_OFFSET)) as *mut u32,
+                        (DISP_NOTIFY_SURFACE_SIZE / 4) as usize,
+                    );
+                    // Publish only for work consumed by this pass. The emulated
+                    // engine consumes channels in tick-slot order; slot 1 is the
+                    // first notification word NVKMS arms (subdev 0, window 0),
+                    // so tick channel N maps to notification slot N + 1.
+                    let channel_slot = i.saturating_sub(1) as u32;
+                    let mask = 1u32.checked_shl(channel_slot + 1).unwrap_or(0);
+                    disp_notify_publish(surface, family, mask);
+                }
             }
             if old_get != get {
                 ptr::write_volatile(get_ptr, get);
-            }
-            if slot.mem_size >= DISP_NOTIFY_SURFACE_OFFSET + DISP_NOTIFY_SURFACE_SIZE {
-                let surface = slice::from_raw_parts_mut(
-                    (slot.mem_kva + u64::from(DISP_NOTIFY_SURFACE_OFFSET)) as *mut u32,
-                    (DISP_NOTIFY_SURFACE_SIZE / 4) as usize,
-                );
-                disp_notify_publish(surface, family);
             }
         }
         completed
