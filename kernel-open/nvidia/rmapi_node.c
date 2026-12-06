@@ -53,6 +53,7 @@
 #include "ioctl_policy.h"
 #include "pci_adapter.h"
 #include "registry_adapter.h"
+#include "rm_caps_shim.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
@@ -3760,6 +3761,24 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
         fput(target);
     }
     return owner;
+}
+
+u32 nv_rs_rmapi_os_acquire_cap(u32 cap_kind, u64 cap_descriptor, u64 *token_out);
+u32 nv_rs_rmapi_os_acquire_cap(u32 cap_kind, u64 cap_descriptor, u64 *token_out)
+{
+#ifdef CONFIG_PROC_FS
+    bool ready = nv_rs_caps_registered && nv_rs_proc_caps_mig != NULL;
+
+    return nv_rs_caps_acquire_fd(ready, &nv_rs_caps_fops, cap_kind, cap_descriptor, token_out);
+#else
+    return nv_rs_caps_acquire_fd(false, NULL, cap_kind, cap_descriptor, token_out);
+#endif
+}
+
+void nv_rs_rmapi_os_release_cap(u64 token);
+void nv_rs_rmapi_os_release_cap(u64 token)
+{
+    nv_rs_caps_release_token(token);
 }
 
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)

@@ -9064,3 +9064,496 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     }
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
+
+#[test]
+fn smc_session_cap_descriptor_validation_and_fallback() {
+    use super::channel::NoEngine;
+    use super::memory::{MappingContext, OsMemory, OsToken, RmSysCap};
+    use nv_rs_abi::NvStatus;
+
+    struct CapMockOs {
+        supported: bool,
+        /// (fd, minor): 1 = mig/config, 2 = mig/monitor, 99 = wrong-ops
+        fds: Vec<(i32, u32)>,
+        acquire_calls: usize,
+        next_token: u64,
+        live_tokens: Vec<u64>,
+    }
+
+    impl CapMockOs {
+        fn new(supported: bool) -> Self {
+            Self {
+                supported,
+                fds: std::vec![(10, 1), (11, 2), (12, 99)],
+                acquire_calls: 0,
+                next_token: 0x100,
+                live_tokens: Vec::new(),
+            }
+        }
+    }
+
+    impl OsMemory for CapMockOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn acquire_rm_cap(
+            &mut self,
+            cap: RmSysCap,
+            cap_descriptor: u64,
+        ) -> Result<OsToken, NvStatus> {
+            self.acquire_calls += 1;
+            if !self.supported {
+                return Err(status::NOT_SUPPORTED);
+            }
+            let expected_minor = match cap {
+                RmSysCap::SmcConfig => 1,
+                RmSysCap::SmcMonitor => 2,
+            };
+            let fd = cap_descriptor as i32;
+            if fd < 0 {
+                return Err(status::INSUFFICIENT_PERMISSIONS);
+            }
+            if !self
+                .fds
+                .iter()
+                .any(|&(open_fd, minor)| open_fd == fd && minor == expected_minor)
+            {
+                return Err(status::INSUFFICIENT_PERMISSIONS);
+            }
+            let tok = self.next_token;
+            self.next_token += 1;
+            self.live_tokens.push(tok);
+            Ok(tok)
+        }
+        fn release_rm_cap(&mut self, token: OsToken) {
+            if let Some(pos) = self.live_tokens.iter().position(|&t| t == token) {
+                self.live_tokens.swap_remove(pos);
+            }
+        }
+    }
+
+    let alloc_cap = |node: &mut Node,
+                     os: &mut CapMockOs,
+                     c: &Caller,
+                     root_h: u32,
+                     parent_h: u32,
+                     handle: u32,
+                     class: u32,
+                     cap_fd: u64|
+     -> (u32, u32) {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&root_h.to_le_bytes());
+        top[4..8].copy_from_slice(&parent_h.to_le_bytes());
+        top[8..12].copy_from_slice(&handle.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut params = cap_fd.to_le_bytes();
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+        let call = Call {
+            caller: *c,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let rc = node.execute_full(
+            os,
+            &mut eng,
+            &call,
+            &mut top,
+            &mut params,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(rc, 0);
+        (word(&top, 40), word(&top, 8))
+    };
+
+    let free_obj = |node: &mut Node,
+                    os: &mut CapMockOs,
+                    c: &Caller,
+                    root_h: u32,
+                    parent_h: u32,
+                    handle: u32|
+     -> u32 {
+        let mut top = [0u8; 16];
+        top[0..4].copy_from_slice(&root_h.to_le_bytes());
+        top[4..8].copy_from_slice(&parent_h.to_le_bytes());
+        top[8..12].copy_from_slice(&handle.to_le_bytes());
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+        let call = Call {
+            caller: *c,
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        let rc = node.execute_full(os, &mut eng, &call, &mut top, &mut [], &mut [], &mut writes);
+        assert_eq!(rc, 0);
+        word(&top, 12)
+    };
+
+    // 1. Capability support unavailable (NOT_SUPPORTED): admin-only fallback.
+    {
+        let mut node = Box::new(Node::new());
+        let mut os = CapMockOs::new(false);
+        let user = caller(0, false, 1);
+        let admin = caller(1, true, 1);
+        let u_client = root(&mut node, &user);
+        let a_client = root(&mut node, &admin);
+
+        for (i, class) in [
+            CLASS_AMPERE_SMC_CONFIG_SESSION,
+            CLASS_AMPERE_SMC_MONITOR_SESSION,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = 0x100 + i as u32;
+            assert_eq!(
+                alloc_cap(&mut node, &mut os, &user, u_client, u_client, h, class, 11).0,
+                status::INSUFFICIENT_PERMISSIONS.0
+            );
+            assert_eq!(
+                alloc_cap(
+                    &mut node,
+                    &mut os,
+                    &admin,
+                    a_client,
+                    a_client,
+                    h,
+                    class,
+                    u64::MAX
+                )
+                .0,
+                status::OK.0
+            );
+            assert_eq!(
+                free_obj(&mut node, &mut os, &admin, a_client, a_client, h),
+                status::OK.0
+            );
+        }
+        assert!(os.live_tokens.is_empty());
+    }
+
+    // 2. Capability support active: descriptor validation overrides admin status.
+    {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut os = CapMockOs::new(true);
+        let user = caller(0, false, 1);
+        let admin = caller(1, true, 1);
+        let u_client = root(&mut node, &user);
+        let a_client = root(&mut node, &admin);
+        let a_dev = {
+            let mut top = [0u8; 0x30];
+            top[0..4].copy_from_slice(&a_client.to_le_bytes());
+            top[4..8].copy_from_slice(&a_client.to_le_bytes());
+            top[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let mut block = device_block(a_client);
+            let mut eng = NoEngine;
+            let mut writes = UserWrites::default();
+            let call = Call {
+                caller: admin,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    &mut top,
+                    &mut block,
+                    &mut [],
+                    &mut writes
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), status::OK.0);
+            word(&top, 8)
+        };
+
+        // Error-ordering: null params, invalid handle/client, missing parent, and illegal parent
+        // all fail before acquire_rm_cap touches any fd.
+        let before = os.acquire_calls;
+        {
+            let mut top = [0u8; 0x30];
+            top[0..4].copy_from_slice(&a_client.to_le_bytes());
+            top[4..8].copy_from_slice(&a_client.to_le_bytes());
+            top[8..12].copy_from_slice(&0x1ffu32.to_le_bytes());
+            top[12..16].copy_from_slice(&CLASS_AMPERE_SMC_CONFIG_SESSION.to_le_bytes());
+            let mut eng = NoEngine;
+            let mut writes = UserWrites::default();
+            let call = Call {
+                caller: admin,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), status::INVALID_ARGUMENT.0);
+        }
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                0xdead_beef,
+                0xdead_beef,
+                0x200,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                11
+            )
+            .0,
+            status::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                a_client,
+                a_client,
+                0x200,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                11
+            )
+            .0,
+            status::INVALID_CLIENT.0
+        );
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &admin,
+                a_client,
+                0xbad0_0001,
+                0x201,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                10
+            )
+            .0,
+            status::OBJECT_NOT_FOUND.0
+        );
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &admin,
+                a_client,
+                a_dev,
+                0x202,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                10
+            )
+            .0,
+            status::INVALID_OBJECT_PARENT.0
+        );
+        assert_eq!(os.acquire_calls, before);
+
+        // Non-admin with valid mig/monitor fd (11) succeeds for 0xc640.
+        let (st, mon_h) = alloc_cap(
+            &mut node,
+            &mut os,
+            &user,
+            u_client,
+            u_client,
+            0x300,
+            CLASS_AMPERE_SMC_MONITOR_SESSION,
+            11,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(os.live_tokens.len(), 1);
+
+        // Duplicate 0xc640 under the same client fails with STATE_IN_USE without acquiring a cap.
+        let before_dup = os.acquire_calls;
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                u_client,
+                u_client,
+                0x302,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                11
+            )
+            .0,
+            status::STATE_IN_USE.0
+        );
+        assert_eq!(os.acquire_calls, before_dup);
+        assert_eq!(os.live_tokens.len(), 1);
+
+        // NV_ESC_RM_DUP_OBJECT on SMC session is rejected with INVALID_ARGUMENT (0x1f).
+        let mut dup_top = [0u8; 0x1c];
+        dup_top[0..4].copy_from_slice(&a_client.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&a_client.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0x400u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&u_client.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&mon_h.to_le_bytes());
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+        let dup_call = Call {
+            caller: admin,
+            escape: escape::RM_DUP_OBJECT,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &dup_call,
+                &mut dup_top,
+                &mut [],
+                &mut [],
+                &mut writes
+            ),
+            0
+        );
+        assert_eq!(word(&dup_top, 24), status::INVALID_ARGUMENT.0);
+        assert_eq!(os.live_tokens.len(), 1);
+
+        // Freeing releases the capability token; second alloc succeeds cleanly.
+        assert_eq!(
+            free_obj(&mut node, &mut os, &user, u_client, u_client, mon_h),
+            status::OK.0
+        );
+        assert!(os.live_tokens.is_empty());
+
+        // Non-admin with valid mig/config fd (10) succeeds for 0xc639.
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                u_client,
+                u_client,
+                0x301,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                10
+            )
+            .0,
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 1);
+        assert_eq!(
+            free_obj(&mut node, &mut os, &user, u_client, u_client, 0x301),
+            status::OK.0
+        );
+        assert!(os.live_tokens.is_empty());
+
+        // Admin with missing (0), negative (u64::MAX / u32::MAX), closed (77), wrong f_op (12),
+        // or wrong-capability fd (11 for 0xc639, 10 for 0xc640) must get 0x1b, never fallback OK.
+        for &(class, bad_fd) in &[
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, 0u64),
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, u64::MAX),
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, u32::MAX as u64),
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, 77u64),
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, 12u64),
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, 11u64),
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, 0u64),
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, u64::MAX),
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, 77u64),
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, 12u64),
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, 10u64),
+        ] {
+            assert_eq!(
+                alloc_cap(&mut node, &mut os, &admin, a_client, a_client, 0x310, class, bad_fd).0,
+                status::INSUFFICIENT_PERMISSIONS.0,
+                "admin with bad fd {bad_fd} for class 0x{class:x} must fail with 0x1b"
+            );
+            assert_eq!(
+                alloc_cap(&mut node, &mut os, &user, u_client, u_client, 0x311, class, bad_fd).0,
+                status::INSUFFICIENT_PERMISSIONS.0,
+                "user with bad fd {bad_fd} for class 0x{class:x} must fail with 0x1b"
+            );
+        }
+        assert!(os.live_tokens.is_empty());
+
+        // Closing the client releases the held capability token.
+        assert_eq!(
+            alloc_cap(
+                &mut node,
+                &mut os,
+                &user,
+                u_client,
+                u_client,
+                0x303,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                10
+            )
+            .0,
+            status::OK.0
+        );
+        assert_eq!(os.live_tokens.len(), 1);
+        let mut eng = NoEngine;
+        node.close_full(&mut os, &mut eng, user.owner);
+        assert!(os.live_tokens.is_empty());
+    }
+}

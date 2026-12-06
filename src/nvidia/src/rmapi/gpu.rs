@@ -113,6 +113,8 @@ pub const CLASS_AMP_NVJPG: u32 = 0xc4d1;
 pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 pub const CLASS_SEMAPHORE_SURFACE: u32 = 0x00da;
+pub const CLASS_AMPERE_SMC_CONFIG_SESSION: u32 = 0xc639;
+pub const CLASS_AMPERE_SMC_MONITOR_SESSION: u32 = 0xc640;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -4262,6 +4264,9 @@ pub enum Kind {
     /// `instance` is the subdevice instance.
     Subdevice,
     BinaryApi,
+    /// 0xc639 / 0xc640 SMC session; `instance` holds the class ID and `ctxdma_offset` holds
+    /// the acquired capability token (0 when using the NOT_SUPPORTED admin fallback).
+    SmcSession,
     /// 0x2 (`NV01_CONTEXT_DMA`); `instance` holds the backing `hMemory` handle.
     ContextDma,
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
@@ -6583,6 +6588,60 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
+    fn construct_smc_session(
+        &mut self,
+        object: &ObjectRef,
+        params: &[u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if params.len() < 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let cap_desc = u64::from_le_bytes([
+            params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7],
+        ]);
+        let cap = if object.class == CLASS_AMPERE_SMC_CONFIG_SESSION {
+            memory::RmSysCap::SmcConfig
+        } else {
+            memory::RmSysCap::SmcMonitor
+        };
+        let cap_token = match self.os.acquire_rm_cap(cap, cap_desc) {
+            Ok(token) => token,
+            Err(st) if st == status::NOT_SUPPORTED => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                0
+            }
+            Err(st) => return st,
+        };
+        let gpu_id = self
+            .classes
+            .find(object.client, object.parent)
+            .map_or(0, |parent| parent.gpu_id);
+        let st = self.classes.insert(Entry {
+            client: object.client,
+            handle: object.handle,
+            parent: object.parent,
+            kind: Kind::SmcSession,
+            gpu_id,
+            instance: object.class,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            ctxdma_flags: 0,
+            ctxdma_offset: cap_token,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        });
+        if st != status::OK && cap_token != 0 {
+            self.os.release_rm_cap(cap_token);
+        }
+        st
+    }
+
+    #[inline(never)]
     fn construct_semsurf(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let gpu_id = self
             .classes
@@ -6919,6 +6978,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) / `AMPERE_SMC_MONITOR_SESSION` (`0xc640`).
+            CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
+                self.construct_smc_session(object, params, scope)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -7106,19 +7169,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
-        match self
+        let found = self
             .classes
             .find(object.client, object.handle)
-            .map(|entry| entry.kind)
-        {
-            Some(Kind::Event) => {
+            .map(|entry| (entry.kind, entry.ctxdma_offset));
+        match found {
+            Some((Kind::SmcSession, cap_tok)) => {
+                if cap_tok != 0 {
+                    self.os.release_rm_cap(cap_tok);
+                }
+            }
+            Some((Kind::Event, _)) => {
                 if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
                     if ev.callback_fn != 0 {
                         self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
                     }
                 }
             }
-            Some(Kind::EngineObject) => {
+            Some((Kind::EngineObject, _)) => {
                 let classes = &mut *self.classes;
                 let view = View {
                     entries: &classes.entries,
@@ -7133,7 +7201,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.handle,
                 );
             }
-            Some(Kind::Channel) => {
+            Some((Kind::Channel, _)) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
                 if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
                     let os = &mut *self.os;
@@ -7169,16 +7237,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            Some(Kind::ContextShare) => self
+            Some((Kind::ContextShare, _)) => self
                 .classes
                 .channels
                 .share_free(object.client, object.handle),
-            Some(Kind::ChannelGroup) => {
+            Some((Kind::ChannelGroup, _)) => {
                 self.classes
                     .channels
                     .group_free(&mut *self.engine, object.client, object.handle)
             }
-            Some(Kind::P2p) => {
+            Some((Kind::P2p, _)) => {
                 if let Some(link) = self
                     .classes
                     .p2p_links
