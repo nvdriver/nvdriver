@@ -405,6 +405,10 @@ unsafe fn disp_engine_service() -> bool {
                 continue;
             };
             let put = ptr::read_volatile(slot.mem_kva as *const u32);
+            // Record the CPU kick before completing it: while a push is
+            // outstanding, a completion only advances GET and must not move
+            // the pending PUT (engine_progress_for's contract).
+            let _ = disp_mut().channel_put_for(client, h_object, put);
             let Some(get) = disp_mut().engine_progress_for(client, h_object, put) else {
                 continue;
             };
