@@ -2715,6 +2715,9 @@ pub struct GpuFacts {
     pub live_ecc_base_sbe: [u16; 16],
     pub live_ecc_base_dbe: [u16; 16],
     pub props: GpuProps,
+    /// `PDB_PROP_GPU_PRIMARY_DEVICE` (the BOOT_MASTER bit of `NV0000_CTRL_GPU_ID_INFO`): the boot VGA device or
+    /// the GPU of a firmware framebuffer console, as the PCI adapter found it.
+    pub primary_device: bool,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -2921,6 +2924,7 @@ impl GpuFacts {
         let default_pwr_mw =
             crate::rmapi::nvml_ctrl::pwr_limits_for_arch([arch, imp, 0]).default_mw;
         Self {
+            primary_device: false,
             boot0,
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
@@ -3897,7 +3901,11 @@ pub fn gr_info_for_arch(
 ) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
+    if list_ptr == 0
+        || count == 0
+        || count > crate::rmapi::abi::gr_info_max_size()
+        || nested.len() < 8 * count
+    {
         return status::INVALID_ARGUMENT;
     }
     let gpc_count = fs.gpc_mask.count_ones();
@@ -5074,6 +5082,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.kind == Kind::Device && entry.gpu_id == gpu_id)
             .copied()
+    }
+    /// Whether a device bound to `gpu_id` belongs to a client `counts` accepts.
+    pub fn any_device_on(&self, gpu_id: u32, mut counts: impl FnMut(u32) -> bool) -> bool {
+        self.entries.iter().flatten().any(|entry| {
+            entry.kind == Kind::Device && entry.gpu_id == gpu_id && counts(entry.client)
+        })
     }
     pub fn len(&self) -> usize {
         self.entries.iter().flatten().count()
