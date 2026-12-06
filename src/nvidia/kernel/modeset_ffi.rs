@@ -953,9 +953,14 @@ unsafe fn wait_event_cb_mapping_idle(va: u64) {
         let mut i = 0usize;
         while i < DISP_EVENT_CBS_LEN {
             let cb = ptr::read(base.add(i));
+            // `armed_va` is the word inside the notifier surface (base + slot
+            // offset), not the surface base. Match the whole surface range.
             // A retired registration can still own a queued/in-flight
             // dispatch; active is already false there. Busy is the truth.
-            if cb.armed_va == va {
+            if cb.armed_va >= va
+                && cb.armed_va
+                    < va.saturating_add(nv_rs_core::gpu::display_maps::NOTIFY_SURFACE_BYTES)
+            {
                 while DISP_EVENT_BUSY[i].load(Ordering::Acquire) {
                     core::hint::spin_loop();
                 }
