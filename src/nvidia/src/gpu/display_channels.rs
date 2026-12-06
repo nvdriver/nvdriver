@@ -1,6 +1,7 @@
 //! Display channel catalog, user-area/pushbuffer offsets, capability registers,
-//! `NV0073` RM control layouts, IRQ callback dispatch, and `nvidia-drm` DMA-BUF/PRIME/GEM
-//! metadata structures for NVIDIA 580.178.04 (Maxwell EVO through Blackwell NvDisplay).
+//! `NV0073` RM control layouts, display interrupt/RG-line state, and `nvidia-drm`
+//! DMA-BUF/PRIME/GEM metadata structures for NVIDIA 580.178.04 (Maxwell EVO through
+//! Blackwell NvDisplay).
 //!
 //! Every constant, struct layout, status code, bitmask, and register formula is derived
 //! directly via REA of `nv-kernel.o_binary` (580.178.04) and `nvidia-drm-ioctl.h`.
@@ -576,102 +577,108 @@ impl RmKernelOp {
     }
 }
 
-/// Display IRQ event types dispatched to registered modeset/DRM listeners.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DispIrqEventKind {
-    Hotplug = 1,
-    Vblank = 2,
-    RgLine = 3,
-}
+/// Maximum number of display heads the RM `NV0073` object exposes.
+pub const MAX_DISP_HEADS: usize = 8;
 
-/// Registered display IRQ callback slot (hotplug / vblank / RG-line).
-#[repr(C)]
+/// One head's RG-line callback registration.
+///
+/// The original 580.178.04 driver keeps a 264-byte per-head record in
+/// `_nv025438rm` (`NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK`): the low byte
+/// of `enable` selects the registration state, `rg_line_num`, `param1` and
+/// `param2` are stored alongside it, and the record is cleared when the
+/// callback is disabled. `enable == 0` means "no callback registered".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DispIrqCallback {
-    pub active: bool,
-    pub kind: u32,
-    pub gpu_id: u32,
-    pub head_or_dpy_mask: u32,
+pub struct RgLineRegistration {
+    /// Low byte of `NV0073_CTRL_SYSTEM_SET_RG_LINE_CALLBACK_PARAMS::enable`.
+    /// `0` means the head has no RG-line callback registered.
+    pub enable: u8,
     pub rg_line_num: u32,
-    pub callback_fn: usize,
-    pub user_data: usize,
+    pub param1: u32,
+    pub param2: u32,
 }
 
-pub const MAX_DISP_IRQ_CALLBACKS: usize = 16;
-
-/// Zero-allocation display IRQ callback table for hotplug, vblank, and RG-line events.
+/// Zero-allocation display event state for hotplug, vblank, and RG-line.
 #[derive(Clone, Copy, Debug)]
 pub struct DispIrqRegistry {
-    slots: [DispIrqCallback; MAX_DISP_IRQ_CALLBACKS],
     hotplug_pending_mask: u32,
     unplug_pending_mask: u32,
     vblank_counters: [u32; 8],
     suspended_gpu_mask: u32,
+    rg_line: [RgLineRegistration; MAX_DISP_HEADS],
 }
 
 impl DispIrqRegistry {
     pub const fn new() -> Self {
         Self {
-            slots: [DispIrqCallback {
-                active: false,
-                kind: 0,
-                gpu_id: 0,
-                head_or_dpy_mask: 0,
-                rg_line_num: 0,
-                callback_fn: 0,
-                user_data: 0,
-            }; MAX_DISP_IRQ_CALLBACKS],
             hotplug_pending_mask: 0,
             unplug_pending_mask: 0,
             vblank_counters: [0; 8],
             suspended_gpu_mask: 0,
+            rg_line: [RgLineRegistration {
+                enable: 0,
+                rg_line_num: 0,
+                param1: 0,
+                param2: 0,
+            }; MAX_DISP_HEADS],
         }
     }
 
-    pub fn register(
+    /// Registers or clears one head's RG-line callback.
+    ///
+    /// Mirrors the original 580.178.04 `_nv025438rm`
+    /// (`NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK`):
+    ///
+    /// * `head` must be `< 8`; anything else is `NV_ERR_INVALID_ARGUMENT`
+    ///   (`0x1f`), matching the original's `cmp head, 7 / ja`;
+    /// * `enable` is the **low byte** of
+    ///   `NV0073_CTRL_SYSTEM_SET_RG_LINE_CALLBACK_PARAMS::enable`. The
+    ///   original compares the byte it stores per head against the incoming
+    ///   byte first and returns `NV_OK` without touching the registration when
+    ///   they are equal, so a repeated identical request is a no-op;
+    /// * `enable == 0` clears the head's record; the original clears the
+    ///   whole 264-byte per-head record in that case.
+    ///
+    /// The original does not range-check `rg_line_num` on this path; it is
+    /// forwarded to the RM unchanged.
+    pub fn set_rg_line_callback(
         &mut self,
-        kind: DispIrqEventKind,
-        gpu_id: u32,
-        head_or_dpy_mask: u32,
+        head: u32,
+        enable: u8,
         rg_line_num: u32,
-        callback_fn: usize,
-        user_data: usize,
-    ) -> Result<usize, u32> {
-        if callback_fn == 0 {
+        param1: u32,
+        param2: u32,
+    ) -> Result<(), u32> {
+        if head as usize >= MAX_DISP_HEADS {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
-        if matches!(kind, DispIrqEventKind::Vblank | DispIrqEventKind::RgLine)
-            && head_or_dpy_mask >= 8
-        {
-            return Err(NV_ERR_INVALID_ARGUMENT);
+        let slot = &mut self.rg_line[head as usize];
+        if slot.enable == enable {
+            return Ok(());
         }
-        let mut i = 0;
-        while i < MAX_DISP_IRQ_CALLBACKS {
-            if !self.slots[i].active {
-                self.slots[i] = DispIrqCallback {
-                    active: true,
-                    kind: kind as u32,
-                    gpu_id,
-                    head_or_dpy_mask,
-                    rg_line_num,
-                    callback_fn,
-                    user_data,
-                };
-                return Ok(i);
-            }
-            i += 1;
+        if enable == 0 {
+            *slot = RgLineRegistration::default();
+        } else {
+            *slot = RgLineRegistration {
+                enable,
+                rg_line_num,
+                param1,
+                param2,
+            };
         }
-        Err(NV_ERR_GENERIC)
+        Ok(())
     }
 
-    pub fn unregister(&mut self, slot: usize) -> bool {
-        if slot >= MAX_DISP_IRQ_CALLBACKS || !self.slots[slot].active {
-            return false;
+    /// The head's current RG-line registration.
+    pub const fn rg_line_registration(&self, head: u32) -> Option<RgLineRegistration> {
+        if head as usize >= MAX_DISP_HEADS {
+            return None;
         }
-        self.slots[slot].active = false;
-        self.slots[slot].callback_fn = 0;
-        true
+        let slot = self.rg_line[head as usize];
+        if slot.enable == 0 {
+            None
+        } else {
+            Some(slot)
+        }
     }
 
     pub fn record_hotplug(&mut self, hotplug_mask: u32, unplug_mask: u32) {
@@ -713,35 +720,6 @@ impl DispIrqRegistry {
 
     pub const fn is_gpu_suspended(&self, gpu_index: u32) -> bool {
         gpu_index < 32 && ((self.suspended_gpu_mask >> gpu_index) & 1) != 0
-    }
-
-    /// Collects matching callbacks for `(kind, gpu_id, head_or_dpy)` into `out` (returns count).
-    pub fn collect_matching(
-        &self,
-        kind: DispIrqEventKind,
-        gpu_id: u32,
-        head_or_dpy: u32,
-        out: &mut [DispIrqCallback],
-    ) -> usize {
-        let mut n = 0;
-        let mut i = 0;
-        while i < MAX_DISP_IRQ_CALLBACKS && n < out.len() {
-            let s = self.slots[i];
-            if s.active && s.kind == kind as u32 && s.gpu_id == gpu_id {
-                let matched = match kind {
-                    DispIrqEventKind::Hotplug => (s.head_or_dpy_mask & head_or_dpy) != 0,
-                    DispIrqEventKind::Vblank | DispIrqEventKind::RgLine => {
-                        s.head_or_dpy_mask == head_or_dpy
-                    }
-                };
-                if matched {
-                    out[n] = s;
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-        n
     }
 }
 
@@ -1989,11 +1967,27 @@ impl DisplayEngineState {
                 if params.len() < core::mem::size_of::<Nv0073RgLineCallbackParams>() {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                let head = rd_u32(params, 8);
-                if head >= 8 {
-                    return Some(NV_ERR_INVALID_ARGUMENT);
+                let request = Nv0073RgLineCallbackParams {
+                    sub_device_instance: rd_u32(params, 0x00),
+                    enable: rd_u32(params, 0x04),
+                    head: rd_u32(params, 0x08),
+                    rg_line_num: rd_u32(params, 0x0c),
+                    param1: rd_u32(params, 0x10),
+                    param2: rd_u32(params, 0x14),
+                    h_memory: rd_u32(params, 0x18),
+                };
+                // The original 580.178.04 `_nv025438rm` reads the low byte of
+                // `enable` only and treats `0` as "disable this head".
+                match irqs.set_rg_line_callback(
+                    request.head,
+                    (request.enable & 0xff) as u8,
+                    request.rg_line_num,
+                    request.param1,
+                    request.param2,
+                ) {
+                    Ok(()) => Some(NV_OK),
+                    Err(e) => Some(e),
                 }
-                Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_DP_SET_STREAM_CONFIG => {
                 if params.len() < core::mem::size_of::<Nv0073DpConfigStreamParams>() {
@@ -2387,15 +2381,6 @@ mod tests {
         );
 
         let mut irqs = DispIrqRegistry::new();
-        let slot = irqs
-            .register(DispIrqEventKind::Vblank, 0xb300, 1, 0, 0x1234, 0x5678)
-            .unwrap();
-        let mut out = [DispIrqCallback::default(); 4];
-        assert_eq!(
-            irqs.collect_matching(DispIrqEventKind::Vblank, 0xb300, 1, &mut out),
-            1
-        );
-        assert_eq!(out[0].callback_fn, 0x1234);
         assert_eq!(irqs.increment_vblank(1), Ok(1));
         assert_eq!(irqs.vblank_counter(1), Ok(1));
         irqs.record_hotplug(0x3, 0x4);
@@ -2403,11 +2388,6 @@ mod tests {
         assert_eq!(irqs.take_hotplug_state(), (0, 0));
         irqs.set_gpu_suspended(2, true);
         assert!(irqs.is_gpu_suspended(2));
-        assert!(irqs.unregister(slot));
-        assert_eq!(
-            irqs.collect_matching(DispIrqEventKind::Vblank, 0xb300, 1, &mut out),
-            0
-        );
     }
 
     #[test]
@@ -2639,23 +2619,21 @@ mod tests {
         assert_eq!(flipped_win.page_flip_count, 1);
         assert_eq!(flipped_win.active_surface_handle, 0xfb01);
 
-        // Step 7: Register & dispatch vblank + RG-line IRQ callbacks
-        let vb_slot = irqs
-            .register(DispIrqEventKind::Vblank, 0xb300, 0, 0, 0xdead_0001, 0x11)
-            .unwrap();
-        let rg_slot = irqs
-            .register(DispIrqEventKind::RgLine, 0xb300, 0, 1080, 0xdead_0002, 0x22)
-            .unwrap();
+        // Step 7: Register the head's RG-line callback and count a vblank
         assert_eq!(irqs.increment_vblank(0), Ok(1));
-        let mut matched = [DispIrqCallback::default(); 4];
+        assert_eq!(irqs.vblank_counter(0), Ok(1));
+        assert_eq!(irqs.set_rg_line_callback(0, 1, 1080, 0x11, 0x22), Ok(()));
         assert_eq!(
-            irqs.collect_matching(DispIrqEventKind::Vblank, 0xb300, 0, &mut matched),
-            1
+            irqs.rg_line_registration(0),
+            Some(RgLineRegistration {
+                enable: 1,
+                rg_line_num: 1080,
+                param1: 0x11,
+                param2: 0x22,
+            })
         );
-        assert_eq!(
-            irqs.collect_matching(DispIrqEventKind::RgLine, 0xb300, 0, &mut matched),
-            1
-        );
+        assert_eq!(irqs.set_rg_line_callback(0, 0, 0, 0, 0), Ok(()));
+        assert_eq!(irqs.rg_line_registration(0), None);
 
         // Step 8: DMA-BUF / PRIME export
         let dmabuf_idx = disp
@@ -2678,8 +2656,6 @@ mod tests {
 
         // Step 9: Clean teardown
         assert!(disp.release_dmabuf(7));
-        assert!(irqs.unregister(vb_slot));
-        assert!(irqs.unregister(rg_slot));
         for h in [0x2004, 0x2003, 0x2002, 0x2001, 0x1002, 0x1001] {
             assert!(disp.free_object(h));
         }
@@ -2749,5 +2725,78 @@ mod tests {
         assert_eq!(disp.export_dmabuf(meta), Err(NV_ERR_INVALID_STATE));
         assert!(disp.release_dmabuf(42));
         assert_eq!(disp.export_dmabuf(meta), Ok(0));
+    }
+
+    /// `NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK` (`0x00730402`).
+    ///
+    /// The original 580.178.04 `_nv025438rm` rejects `head >= 8` with
+    /// `NV_ERR_INVALID_ARGUMENT` (`0x1f`), reads the low byte of `enable`
+    /// only, treats `0` as "disable this head", and returns `NV_OK` without
+    /// touching the registration when the incoming enable byte already equals
+    /// the stored one.
+    #[test]
+    fn nv0073_set_rg_line_callback_matches_nv025438rm() {
+        let mut disp = DisplayEngineState::new_headless();
+        let mut irqs = DispIrqRegistry::new();
+        let mut params = [0u8; 28];
+
+        // head >= 8 is rejected before anything else.
+        params[0x08..0x0c].copy_from_slice(&8u32.to_le_bytes());
+        params[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK,
+                &mut params,
+                &mut irqs,
+            ),
+            Some(NV_ERR_INVALID_ARGUMENT)
+        );
+        assert_eq!(irqs.rg_line_registration(0), None);
+
+        // Register head 0 with rg_line_num 1080 and both parameters.
+        params[0x08..0x0c].copy_from_slice(&0u32.to_le_bytes());
+        params[0x0c..0x10].copy_from_slice(&1080u32.to_le_bytes());
+        params[0x10..0x14].copy_from_slice(&0x11u32.to_le_bytes());
+        params[0x14..0x18].copy_from_slice(&0x22u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK,
+                &mut params,
+                &mut irqs,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(
+            irqs.rg_line_registration(0),
+            Some(RgLineRegistration {
+                enable: 1,
+                rg_line_num: 1080,
+                param1: 0x11,
+                param2: 0x22,
+            })
+        );
+
+        // Repeating the identical request is a no-op that still returns NV_OK.
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK,
+                &mut params,
+                &mut irqs,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(irqs.rg_line_registration(0).unwrap().rg_line_num, 1080);
+
+        // Only the low byte of `enable` is significant: 0x100 disables.
+        params[0x04..0x08].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK,
+                &mut params,
+                &mut irqs,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(irqs.rg_line_registration(0), None);
     }
 }

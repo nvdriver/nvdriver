@@ -17,6 +17,11 @@ extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+extern bool nv_rs_modeset_register_gpu(u32 gpu_id, u32 domain, u8 bus, u8 slot,
+                                      u8 function, void *os_device_ptr);
+extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
+extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
+extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
@@ -26,3 +31,7 @@ EXPORT_SYMBOL(nv_rs_modeset_open_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_close_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
+EXPORT_SYMBOL(nv_rs_modeset_register_gpu);
+EXPORT_SYMBOL(nv_rs_modeset_unregister_gpu);
+EXPORT_SYMBOL(nv_rs_modeset_notify_suspend);
+EXPORT_SYMBOL(nv_rs_modeset_notify_resume);

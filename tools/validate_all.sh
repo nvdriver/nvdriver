@@ -19,6 +19,69 @@ for arg in "$@"; do
     esac
 done
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
+
+# Resolve one kernel build tree and use it for *every* kernel-facing step.
+#
+# utils.mk auto-enables the kernel mitigation flags (retpoline / rethunk / IBT / SLS /
+# kCFI) from the target kernel's .config.  The Rust artifacts are therefore
+# flag-sensitive: if one step builds them against a tree with MITIGATION_RETPOLINE=y
+# and another builds against a tree without it, rustc refuses to mix the crates
+# ("mixing `-Zretpoline` will cause an ABI mismatch").  Exporting a single resolved
+# tree keeps every step in agreement.
+#
+# Search order: an explicit KERNEL_OUTPUT/KERNEL_SOURCES, then NV_RS_KERNEL_TREE
+# (a root holding usr/src/linux-headers-<uname>), then the usual system locations.
+resolve_kernel_tree() {
+    local uname_r candidate
+    uname_r=$(uname -r)
+    for candidate in \
+        "$KERNEL_OUTPUT" \
+        "$KERNEL_SOURCES" \
+        "${NV_RS_KERNEL_TREE:+$NV_RS_KERNEL_TREE/usr/src/linux-headers-$uname_r}" \
+        "$NV_RS_KERNEL_TREE" \
+        "/lib/modules/$uname_r/build" \
+        "/usr/src/linux-headers-$uname_r" \
+        "/usr/src/kernels/$uname_r"; do
+        [ -n "$candidate" ] || continue
+        if [ -f "$candidate/.config" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    # Versioned Debian header trees (linux-headers-<uname>+<abi>).
+    for candidate in /usr/src/linux-headers-"$uname_r"* \
+                     "${NV_RS_KERNEL_TREE:-/usr/src}"/linux-headers-"$uname_r"*; do
+        [ -f "$candidate/.config" ] || continue
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+if ! KERNEL_TREE=$(resolve_kernel_tree); then
+    echo "ERROR: no kernel build tree with a .config was found."
+    echo "       Set KERNEL_OUTPUT (and KERNEL_SOURCES) to a prepared kernel build tree,"
+    echo "       e.g. KERNEL_OUTPUT=/path/to/linux-headers-$(uname -r)."
+    exit 2
+fi
+export KERNEL_OUTPUT="$KERNEL_TREE"
+export KERNEL_SOURCES="$KERNEL_TREE"
+echo "kernel build tree: $KERNEL_TREE"
+
+# A kernel tree that lives inside a packaged sysroot (…/usr/src/linux-headers-…)
+# ships the kernel build's own helpers (pahole, modinfo, modprobe, …) under that
+# sysroot's usr/bin and usr/sbin.  Put them on PATH so the module build can find
+# `pahole` (BTF generation) and the reporting steps can find `modinfo`.
+case "$KERNEL_TREE" in
+    */usr/src/*)
+        SYSROOT=${KERNEL_TREE%%/usr/src/*}
+        if [ -d "$SYSROOT/usr/bin" ] || [ -d "$SYSROOT/usr/sbin" ]; then
+            export PATH="$SYSROOT/usr/bin:$SYSROOT/usr/sbin:$PATH"
+            echo "kernel helper sysroot: $SYSROOT"
+        fi
+        ;;
+esac
+
 step() {
     local name=$1
     shift
@@ -44,6 +107,7 @@ optional_step() {
 }
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
+step unwired_ffi python3 tools/check_unwired_ffi.py
 step test cargo test --workspace
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh

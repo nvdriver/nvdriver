@@ -1,0 +1,70 @@
+{
+  "passed": true,
+  "ffi_export_count": 248,
+  "c_helper_count": 307,
+  "checks": {
+    "every_ffi_export_has_a_consumer": true,
+    "keep_list_names_existing_exports": true,
+    "every_ffi_export_is_in_the_keep_list": true,
+    "no_stale_c_prototypes": true,
+    "every_c_helper_has_a_caller": true,
+    "test_only_exports_are_documented": true,
+    "retained_exports_still_exist": true,
+    "no_file_level_dead_code_suppression": true
+  },
+  "unwired_exports": [],
+  "test_only_exports": [
+    "nv_rs_gpu_close",
+    "nv_rs_gpu_prepare",
+    "nv_rs_gpu_set_cleanup",
+    "nv_rs_sysmem_allocate",
+    "nv_rs_sysmem_close",
+    "nv_rs_sysmem_pin",
+    "nv_rs_sysmem_pin_align",
+    "nv_rs_sysmem_pin_size",
+    "nv_rs_sysmem_prepare",
+    "nv_rs_sysmem_state_align",
+    "nv_rs_sysmem_state_size",
+    "nv_rs_sysmem_sync",
+    "nv_rs_sysmem_unpin"
+  ],
+  "retained_without_c_consumer": {
+    "nv_rs_gpu_software_prepare": "reports/HANDOFF-history-through-2026-11-20.md:245 records the software-adapter factory as deliberately retained in the normal module and explicitly not called from PCI preparation."
+  },
+  "test_only_export_reasons": {
+    "nv_rs_gpu_close": "kernel-open/nvidia/gpu_bridge.h declares the GPU lifetime close entry point; the production owner path uses nv_rs_gpu_set_cleanup/nv_rs_gpu_release_driver, and only tests/vm/edu_adapter_test.c and tests/dma-mock/ffi.rs call it.",
+    "nv_rs_gpu_prepare": "kernel-open/nvidia/gpu_bridge.h declares the unprepared-GPU entry point; the production owner path calls nv_rs_gpu_prepare_owned, and only tests/dma-mock/ffi.rs calls nv_rs_gpu_prepare.",
+    "nv_rs_gpu_set_cleanup": "kernel-open/nvidia/gpu_bridge.h declares the post-prepare cleanup-hook entry point; the production owner path passes the same hooks through nv_rs_gpu_prepare_owned, and only tests/dma-mock/ffi.rs calls nv_rs_gpu_set_cleanup.",
+    "nv_rs_sysmem_state_size": "kernel-open/nvidia/system_memory_bridge.h contract; the production RM class 0x3e path uses the Rust provider in src/nvidia/kernel/rmapi_memory.rs, so the C ABI is exercised by tests/dma-mock/system_memory_ffi.c and the guest module tests/vm/edu_adapter_test.c only.",
+    "nv_rs_sysmem_state_align": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json, which records the DMA-backed system-memory owner as a ported subsystem whose production RM integration is not established.",
+    "nv_rs_sysmem_pin_size": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_pin_align": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_prepare": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_allocate": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_info": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_pin": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_unpin": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_sync": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json.",
+    "nv_rs_sysmem_close": "kernel-open/nvidia/system_memory_bridge.h contract; see reports/system-memory-recovery.json."
+  },
+  "undocumented_test_only_exports": [],
+  "dead_c_helpers": [],
+  "stale_keep_list_entries": [],
+  "exports_missing_from_keep_list": [],
+  "stale_c_prototypes": [],
+  "file_level_dead_code_suppressions": [],
+  "item_level_dead_code_suppressions": {
+    "src/nvidia/kernel/ga10x_gsp.rs": 2,
+    "src/nvidia/kernel/ga10x_objects.rs": 2,
+    "src/nvidia/kernel/lib.rs": 56,
+    "src/nvidia/kernel/pmu_bringup.rs": 2,
+    "src/nvidia/kernel/rmapi_engine.rs": 8,
+    "src/nvidia/kernel/rmapi_node.rs": 1,
+    "src/nvidia/src/gpu/rom_descriptor_vectors.rs": 1,
+    "src/nvidia/src/gpu/rom_validate_vectors.rs": 2,
+    "src/nvidia/src/mmu/bar2_tests.rs": 1,
+    "src/nvidia/src/mmu/engine_cache_vectors.rs": 2,
+    "src/nvidia/src/uvm/interface_dispatch.rs": 12
+  },
+  "scope": "Source-level wiring audit of the kernel C ABI surface in both directions. It proves every exported C ABI symbol has a caller in this tree (or is documented as retained or test-only) and that no nv_rs_* C helper in kernel-open/ is left without a caller; it does not prove the caller's behaviour is correct and does not inspect the stock 580.178.04 driver."
+}

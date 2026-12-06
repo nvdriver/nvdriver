@@ -3694,11 +3694,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         }
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
-                // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY 0x21c04 bit 0 == 0),
-                // configure live NVDisplay heads in modeset_ffi for Titan V / Quadro GV100 / desktop GPUs.
-                if (words[1] & 1) == 0 {
-                    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
-                    crate::modeset_ffi::configure_live_display(words[0], words[1]);
+                // The DRM/NVKMS registry entry is keyed by gpu id; resolve it from the
+                // node's own minor -> gpu id table, and register the display summary
+                // whether or not display is fused off (headless parts get 0 heads so the
+                // DRM layer exposes a render-only node, exactly like stock on V100/A100).
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                {
+                    let display_gpu_id = (&*node).gpus.gpu_id_of_minor(minor).unwrap_or(minor);
+                    crate::modeset_ffi::configure_live_display(display_gpu_id, words[0], words[1]);
                 }
                 0
             }
@@ -3783,12 +3786,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
+/// Driver version string this driver reports when negotiating with userspace.
+///
+/// The R620 reply is the newest NVIDIA open-kernel-module release (620.85.02, 2026-12-02).
+/// Its GSP-RM wire protocol is byte-identical to the 620.73.04 tree this driver's R620
+/// implementation was verified against (`src/nvidia/inc/kernel/vgpu/rpc_global_enums.h`,
+/// `src/nvidia/arch/nvalloc/common/inc/mctp_format.h`, `gmcapi_table.h`, and the whole
+/// `kernel-open/nvidia-drm` / `src/nvidia-modeset/interface` NVKMS + DRM UAPI surface
+/// compare equal between those two tags), so reporting the newer release is accurate
+/// rather than aspirational.  Reports of the 580 line stay on 580.178.04: that native
+/// pre-GSP/GSP framing is what this driver implements for those parts.
 fn auto_default_version_for_abi() -> &'static [u8] {
     #[cfg(not(nv_rs_edu_guest))]
     {
         match crate::gsp_bringup::gsp_abi() {
             nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.85.02",
         }
     }
     #[cfg(nv_rs_edu_guest)]
@@ -4102,20 +4115,6 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_get_row(
             },
         );
         1
-    }
-}
-
-/// Returns the number of currently tracked active TSGs.
-///
-/// # Safety
-/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_nice_active_count(node: *mut Node) -> u32 {
-    unsafe {
-        if !valid(node) {
-            return 0;
-        }
-        (&*node).gpu_nice.active_tsg_count() as u32
     }
 }
 

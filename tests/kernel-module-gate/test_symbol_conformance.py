@@ -23,6 +23,7 @@ class TestSymbolConformance(unittest.TestCase):
     def _uvm_base_inputs(self, modversions: bool = True) -> dict:
         uvm_syms = [f"nvUvmInterfaceSym{i:02d}" for i in range(76)]
         rust_syms = [f"nv_rs_uvm_iface_sym{i:02d}" for i in range(76)]
+        rust_syms.extend(uvm_check.R620_ACCESS_BITS_HANDLERS)
         crc = "0x12345678" if modversions else "0x00000000"
         return {
             "stock_uvm_ko": "/fake/nvidia-uvm.ko",

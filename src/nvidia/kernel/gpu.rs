@@ -184,12 +184,18 @@ impl PmState {
         self.flags.load(Ordering::Acquire)
     }
 
-    pub fn is_suspended(&self) -> bool {
-        self.flags() & PM_FLAG_SUSPENDED != 0
+    /// `PM_FLAG_SUSPENDED` test over a raw PM flags word.
+    ///
+    /// The flags word is the parameter rather than `&self` so that every
+    /// production state-machine step can use the same test the C-side PM
+    /// adapter observes through the Rust PM entry points.
+    pub fn is_suspended(flags: u32) -> bool {
+        flags & PM_FLAG_SUSPENDED != 0
     }
 
-    pub fn is_runtime_suspended(&self) -> bool {
-        self.flags() & PM_FLAG_RUNTIME_SUSPENDED != 0
+    /// `PM_FLAG_RUNTIME_SUSPENDED` test over a raw PM flags word.
+    pub fn is_runtime_suspended(flags: u32) -> bool {
+        flags & PM_FLAG_RUNTIME_SUSPENDED != 0
     }
 
     pub fn suspend_count(&self) -> u32 {
@@ -210,7 +216,7 @@ impl PmState {
             return Err(-22);
         }
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED != 0 {
+        if Self::is_suspended(cur) {
             let incremented =
                 self.suspend_count
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
@@ -239,7 +245,7 @@ impl PmState {
     /// Mirrors 580.178.04 `nvidia_resume` (`nv.c:4575-4594`) and `_nv000816rm`.
     pub fn begin_resume(&self) -> ResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED == 0 {
+        if !Self::is_suspended(cur) {
             return ResumeDecision::AlreadyRunning;
         }
         if self
@@ -268,7 +274,7 @@ impl PmState {
         runtime_was_active: bool,
     ) -> Result<RuntimeSuspendDecision, i32> {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & (PM_FLAG_SUSPENDED | PM_FLAG_RUNTIME_SUSPENDED) != 0 {
+        if Self::is_suspended(cur) || Self::is_runtime_suspended(cur) {
             return Ok(RuntimeSuspendDecision::Noop);
         }
         if active_refs > 1 {
@@ -285,7 +291,7 @@ impl PmState {
     /// Mirrors 580.178.04 `rm_transition_dynamic_power(enter=false)` (`0x6ee4ee0`).
     pub fn runtime_resume(&self) -> RuntimeResumeDecision {
         let cur = self.flags.load(Ordering::Acquire);
-        if cur & PM_FLAG_SUSPENDED != 0 || cur & PM_FLAG_RUNTIME_SUSPENDED == 0 {
+        if Self::is_suspended(cur) || !Self::is_runtime_suspended(cur) {
             return RuntimeResumeDecision::Noop;
         }
         let restart_runtime = cur & PM_FLAG_RUNTIME_ENGINES_SAVED != 0;
@@ -1527,19 +1533,6 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
     }
 }
 
-/// Query whether the GPU is currently in system S3/S4 suspend.
-/// # Safety
-/// `storage` is a live `KernelGpu` or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_pm_is_suspended(storage: *const KernelGpu) -> bool {
-    unsafe {
-        if !valid(storage) {
-            return false;
-        }
-        (&*ptr::addr_of!((*storage).pm)).is_suspended()
-    }
-}
-
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 
 #[cfg(test)]
@@ -1549,7 +1542,7 @@ mod pm_tests {
     #[test]
     fn s3_standby_resume_and_nested_count() {
         let pm = PmState::new();
-        assert!(!pm.is_suspended());
+        assert!(!PmState::is_suspended(pm.flags()));
         assert_eq!(pm.begin_resume(), ResumeDecision::AlreadyRunning);
         assert_eq!(pm.begin_suspend(PmAction::Resume, false), Err(-22));
 
@@ -1557,7 +1550,7 @@ mod pm_tests {
             pm.begin_suspend(PmAction::Standby, true),
             Ok(SuspendDecision::Perform)
         );
-        assert!(pm.is_suspended());
+        assert!(PmState::is_suspended(pm.flags()));
         assert_eq!(pm.suspend_count(), 0);
 
         // Nested suspend increments suspend_count without repeating hardware teardown.
@@ -1569,7 +1562,7 @@ mod pm_tests {
 
         // First resume decrements nested depth and stays suspended.
         assert_eq!(pm.begin_resume(), ResumeDecision::NestedRemaining);
-        assert!(pm.is_suspended());
+        assert!(PmState::is_suspended(pm.flags()));
         assert_eq!(pm.suspend_count(), 0);
 
         // Final resume performs hardware restore with saved runtime flag.
@@ -1581,7 +1574,7 @@ mod pm_tests {
             }
         );
         pm.finish_resume();
-        assert!(!pm.is_suspended());
+        assert!(!PmState::is_suspended(pm.flags()));
         assert_eq!(pm.transitions(), 1);
     }
 
@@ -1600,7 +1593,7 @@ mod pm_tests {
             }
         );
         pm.finish_resume();
-        assert!(!pm.is_suspended());
+        assert!(!PmState::is_suspended(pm.flags()));
         assert_eq!(pm.transitions(), 1);
 
         // Rollback clears suspended state cleanly.
@@ -1609,7 +1602,7 @@ mod pm_tests {
             Ok(SuspendDecision::Perform)
         );
         pm.rollback_suspend();
-        assert!(!pm.is_suspended());
+        assert!(!PmState::is_suspended(pm.flags()));
         assert_eq!(pm.begin_resume(), ResumeDecision::AlreadyRunning);
     }
 
@@ -1618,14 +1611,14 @@ mod pm_tests {
         let pm = PmState::new();
         // Active lease (refs > 1) returns -EAGAIN (-11), matching rm_transition_dynamic_power bTryAgain.
         assert_eq!(pm.runtime_suspend(2, true), Err(-11));
-        assert!(!pm.is_runtime_suspended());
+        assert!(!PmState::is_runtime_suspended(pm.flags()));
 
         // Idle (refs == 1) enters runtime suspend.
         assert_eq!(
             pm.runtime_suspend(1, true),
             Ok(RuntimeSuspendDecision::Perform)
         );
-        assert!(pm.is_runtime_suspended());
+        assert!(PmState::is_runtime_suspended(pm.flags()));
         assert_eq!(
             pm.runtime_suspend(1, true),
             Ok(RuntimeSuspendDecision::Noop)
@@ -1638,7 +1631,7 @@ mod pm_tests {
                 restart_runtime: true
             }
         );
-        assert!(!pm.is_runtime_suspended());
+        assert!(!PmState::is_runtime_suspended(pm.flags()));
         assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
         assert_eq!(pm.transitions(), 1);
     }
@@ -1669,8 +1662,8 @@ mod pm_tests {
             }
         );
         pm.finish_resume();
-        assert!(!pm.is_suspended());
-        assert!(!pm.is_runtime_suspended());
+        assert!(!PmState::is_suspended(pm.flags()));
+        assert!(!PmState::is_runtime_suspended(pm.flags()));
     }
 
     #[test]
@@ -1689,7 +1682,7 @@ mod pm_tests {
             }
         );
         pm.finish_resume();
-        assert!(!pm.is_suspended());
+        assert!(!PmState::is_suspended(pm.flags()));
 
         // Same for RTD3 when dGPU runtime was never started.
         assert_eq!(
@@ -1702,7 +1695,7 @@ mod pm_tests {
                 restart_runtime: false,
             }
         );
-        assert!(!pm.is_runtime_suspended());
+        assert!(!PmState::is_runtime_suspended(pm.flags()));
     }
 
     #[test]
@@ -1713,7 +1706,7 @@ mod pm_tests {
                 pm.begin_suspend(PmAction::Standby, true),
                 Ok(SuspendDecision::Perform)
             );
-            assert!(pm.is_suspended());
+            assert!(PmState::is_suspended(pm.flags()));
             assert_eq!(
                 pm.begin_resume(),
                 ResumeDecision::Perform {
@@ -1722,7 +1715,7 @@ mod pm_tests {
                 }
             );
             pm.finish_resume();
-            assert!(!pm.is_suspended());
+            assert!(!PmState::is_suspended(pm.flags()));
             assert_eq!(pm.transitions(), cycle);
         }
     }

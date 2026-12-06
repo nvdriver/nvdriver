@@ -233,6 +233,30 @@ pub struct UvmGpuAccessCntrInfo {
     pub access_cntr_buffer_handle: u32,
 }
 
+/// Number of 64-bit words in the access-bits masks of `UvmGpuAccessBitsBufferAlloc`
+/// (620.73.04, `common/inc/nv_uvm_types.h:1114-1115`).
+pub const UVM_ACCESS_BITS_MASK_WORDS: usize = 64;
+
+/// `UVM_ACCESS_BITS_DUMP_MODE` (620.73.04, `common/inc/nv_uvm_user_types.h:172-176`).
+pub const UVM_ACCESS_BITS_DUMP_MODE_AGGREGATE: u32 = 0;
+pub const UVM_ACCESS_BITS_DUMP_MODE_DIFF: u32 = 1;
+pub const UVM_ACCESS_BITS_DUMP_MODE_CURRENT: u32 = 2;
+
+/// `UvmGpuAccessBitsBufferAlloc` (620.73.04, `common/inc/nv_uvm_types.h:1109-1116`).
+///
+/// Layout (identical to the stock C struct):
+/// `NvHandle accessBitsBufferHandle` @0, `NvBool bDirtyBits` @4,
+/// `NvU32 granularity` @8, `NvU64 enabledMask[64]` @16, `NvU64 currentBits[64]` @528.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmGpuAccessBitsBufferAlloc {
+    pub access_bits_buffer_handle: u32,
+    pub b_dirty_bits: u8,
+    pub granularity: u32,
+    pub enabled_mask: [u64; UVM_ACCESS_BITS_MASK_WORDS],
+    pub current_bits: [u64; UVM_ACCESS_BITS_MASK_WORDS],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvmGpuP2PCapsParams {
@@ -311,6 +335,17 @@ const _: () = {
     assert!(offset_of!(UvmGpuAccessCntrInfo, buffer_address) == 56);
     assert!(offset_of!(UvmGpuAccessCntrInfo, buffer_size) == 64);
     assert!(offset_of!(UvmGpuAccessCntrInfo, access_cntr_buffer_handle) == 68);
+
+    // 620.73.04 `common/inc/nv_uvm_types.h:1109-1116`.
+    assert!(
+        size_of::<UvmGpuAccessBitsBufferAlloc>() == 1040
+            && align_of::<UvmGpuAccessBitsBufferAlloc>() == 8
+    );
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, access_bits_buffer_handle) == 0);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, b_dirty_bits) == 4);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, granularity) == 8);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, enabled_mask) == 16);
+    assert!(offset_of!(UvmGpuAccessBitsBufferAlloc, current_bits) == 528);
 };
 
 /// Returns the `(host_class, ce_class, compute_class, access_cntr_buffers)` tuple

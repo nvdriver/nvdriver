@@ -7,12 +7,12 @@
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::multi_gpu::PeerLink;
 use crate::uvm::interface_abi::{
-    arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
-    UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
-    UvmGpuClientInfo, UvmGpuConfComputeCaps, UvmGpuCopyEngineCaps, UvmGpuCopyEnginesCaps,
-    UvmGpuEccInfo, UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
-    UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
-    UVM_GPU_NAME_LENGTH,
+    arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessBitsBufferAlloc, UvmGpuAccessCntrConfig,
+    UvmGpuAccessCntrInfo, UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps,
+    UvmGpuChannelAllocParams, UvmGpuClientInfo, UvmGpuConfComputeCaps, UvmGpuCopyEngineCaps,
+    UvmGpuCopyEnginesCaps, UvmGpuEccInfo, UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo,
+    UvmGpuP2PCapsParams, UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType,
+    UvmPlatformInfo, UVM_ACCESS_BITS_MASK_WORDS, UVM_GPU_NAME_LENGTH,
 };
 use core::ptr;
 use nv_rs_abi::NvStatus;
@@ -237,9 +237,13 @@ struct AccessCntrSlot {
     threshold: u32,
 }
 
+/// RM-side object backing one 620.73.04 access-bits (VAB) buffer.
+///
+/// Stock UVM owns one of these per parent GPU (`uvm_gpu.c:2801-2822`), so the
+/// handle is bound to the device that allocated it.
 #[derive(Clone, Copy)]
 struct AccessBitsBufSlot {
-    handle: u64,
+    handle: u32,
     device_handle: u64,
 }
 
@@ -294,11 +298,11 @@ pub struct UvmInterfaceRegistry {
     paging_channels: [Option<PagingChannelSlot>; MAX_UVM_PAGING_CHANNELS],
     allocs: [Option<MemoryAllocSlot>; MAX_UVM_ALLOCS],
     access_cntrs: [Option<AccessCntrSlot>; MAX_UVM_ACCESS_CNTRS],
-    access_bits_bufs: [Option<AccessBitsBufSlot>; MAX_UVM_ACCESS_BITS_BUFS],
     duped_handles: [Option<DupedHandleSlot>; MAX_UVM_DUPED_HANDLES],
     retained_channels: [Option<RetainedChannelSlot>; MAX_UVM_RETAINED_CHANNELS],
     fault_infos: [Option<FaultInfoSlot>; MAX_UVM_FAULT_INFOS],
     csl_contexts: [Option<CslContextSlot>; MAX_UVM_CSL_CONTEXTS],
+    access_bits_bufs: [Option<AccessBitsBufSlot>; MAX_UVM_ACCESS_BITS_BUFS],
     uvm_events_cookie: usize,
     pma_eviction_cookie: usize,
     pma_next_phys: u64,
@@ -328,11 +332,11 @@ impl UvmInterfaceRegistry {
             paging_channels: [None; MAX_UVM_PAGING_CHANNELS],
             allocs: [None; MAX_UVM_ALLOCS],
             access_cntrs: [None; MAX_UVM_ACCESS_CNTRS],
-            access_bits_bufs: [None; MAX_UVM_ACCESS_BITS_BUFS],
             duped_handles: [None; MAX_UVM_DUPED_HANDLES],
             retained_channels: [None; MAX_UVM_RETAINED_CHANNELS],
             fault_infos: [None; MAX_UVM_FAULT_INFOS],
             csl_contexts: [None; MAX_UVM_CSL_CONTEXTS],
+            access_bits_bufs: [None; MAX_UVM_ACCESS_BITS_BUFS],
             uvm_events_cookie: 0,
             pma_eviction_cookie: 0,
             pma_next_phys: 0x100_0000,
@@ -510,6 +514,13 @@ impl UvmInterfaceRegistry {
         if !found {
             return;
         }
+        // The access-bits buffer belongs to the device; stock UVM releases it
+        // with the parent GPU (`uvm_gpu.c:2812-2822`).
+        for bits in &mut self.access_bits_bufs {
+            if bits.is_some_and(|b| b.device_handle == device) {
+                *bits = None;
+            }
+        }
         for pch in self.paging_channels.iter_mut() {
             if pch.is_some_and(|c| c.device_handle == device) {
                 *pch = None;
@@ -520,11 +531,6 @@ impl UvmInterfaceRegistry {
                 if vas.device_handle == device {
                     let _ = self.address_space_destroy(vas.handle);
                 }
-            }
-        }
-        for slot in self.access_bits_bufs.iter_mut() {
-            if slot.is_some_and(|s| s.device_handle == device) {
-                *slot = None;
             }
         }
         for slot in self.access_cntrs.iter_mut() {
@@ -1358,21 +1364,12 @@ impl UvmInterfaceRegistry {
         Ok((handle, info))
     }
 
-    /// Sets the PMA physical VRAM allocation cursor base (used on live hardware to keep
-    /// PMA page tables cleanly disjoint from RM user VRAM allocations).
-    pub fn set_pma_base(&mut self, base: u64) {
-        if self.pma_next_phys < base {
-            self.pma_next_phys = base;
-        }
-        for gpu in self.gpus.iter_mut().flatten() {
-            if gpu.pma_next_phys < base {
-                gpu.pma_next_phys = base;
-            }
-        }
-    }
-
     /// Sets the PMA physical VRAM allocation cursor base for one specific GPU (by UUID),
     /// allowing 16 GiB and 32 GiB GPUs to keep PMA allocations within their own VRAM.
+    ///
+    /// This is the only PMA base setter on the live path: the kernel FFI calls it
+    /// from `nv_rs_uvm_iface_register_gpu` once the GPU's framebuffer size is
+    /// known.
     pub fn set_gpu_pma_base(&mut self, uuid: &[u8; 16], base: u64) {
         if let Some(idx) = self.find_gpu_index(uuid) {
             if let Some(gpu) = self.gpus[idx].as_mut() {
@@ -2239,34 +2236,70 @@ impl UvmInterfaceRegistry {
         NvStatus::OK
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a tracked per-GPU access-bits
-    /// buffer slot (`Blackwell+` / R620 `nvidia-uvm.ko`), released on `access_bits_buf_free`,
-    /// `device_destroy`, or `session_destroy`.
-    pub fn access_bits_buf_alloc(&mut self, device: u64) -> Result<u64, NvStatus> {
-        let _ = self.device_gpu(device)?;
-        let handle = self.alloc_handle();
+    /// True for the architectures where stock 620.73.04 UVM enables access
+    /// bits (VAB): Ada (`uvm_ada.c:66`), Hopper (`uvm_hopper.c:83`),
+    /// Blackwell (`uvm_blackwell.c:82`) and Rubin (`uvm_rubin.c:69`).
+    /// Maxwell/Pascal/Volta/Turing/Ampere leave `access_bits_supported` false.
+    const fn family_supports_access_bits(family: ArchFamily) -> bool {
+        matches!(
+            family,
+            ArchFamily::Ada
+                | ArchFamily::Hopper
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin
+        )
+    }
+
+    /// `nvUvmInterfaceAccessBitsBufAlloc` (620.73.04, `nv_uvm_interface.c`).
+    ///
+    /// Stock UVM allocates exactly one access-bits buffer per parent GPU while
+    /// adding the GPU and *aborts the whole GPU registration* when this fails
+    /// (`uvm_gpu.c:3034-3038`), so the allocation has to succeed on every
+    /// architecture where stock enables access bits. Blackwell parts without
+    /// framebuffer clear the stock flag (`uvm_blackwell.c:126-129`), which the
+    /// zero-FB check below mirrors.
+    pub fn access_bits_buf_alloc(
+        &mut self,
+        device: u64,
+    ) -> Result<UvmGpuAccessBitsBufferAlloc, NvStatus> {
+        let g = *self.device_gpu(device)?;
+        if !Self::family_supports_access_bits(g.family) || g.fb_size_bytes == 0 {
+            return Err(NV_ERR_NOT_SUPPORTED);
+        }
+        let handle = self.alloc_handle() as u32;
         for slot in self.access_bits_bufs.iter_mut() {
             if slot.is_none() {
                 *slot = Some(AccessBitsBufSlot {
                     handle,
                     device_handle: device,
                 });
-                return Ok(handle);
+                // `granularity` is the stock granularity *enum index*; stock
+                // UVM turns it into a size with `64 << granularity`
+                // (`uvm_gpu.c:4328-4330`), so 0 selects the 64 KiB granularity.
+                // The masks stay empty until a capture engine exists, and the
+                // dump path fails closed instead of reporting empty bits.
+                return Ok(UvmGpuAccessBitsBufferAlloc {
+                    access_bits_buffer_handle: handle,
+                    b_dirty_bits: 0,
+                    granularity: 0,
+                    enabled_mask: [0; UVM_ACCESS_BITS_MASK_WORDS],
+                    current_bits: [0; UVM_ACCESS_BITS_MASK_WORDS],
+                });
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufFree`: releases a tracked access-bits buffer slot.
-    pub fn access_bits_buf_free(&mut self, device: u64, handle: u64) -> NvStatus {
-        if handle == 0 {
-            return NvStatus::INVALID_ARGUMENT;
-        }
-        if let Err(st) = self.device_gpu(device) {
-            return st;
-        }
+    /// Number of live access-bits buffers in the RM table.
+    pub fn access_bits_buffer_count(&self) -> usize {
+        self.access_bits_bufs.iter().flatten().count()
+    }
+
+    /// `nvUvmInterfaceAccessBitsBufFree` (620.73.04, `nv_uvm_interface.c`).
+    pub fn access_bits_buf_free(&mut self, device: u64, handle: u32) -> NvStatus {
         for slot in self.access_bits_bufs.iter_mut() {
-            if slot.is_some_and(|s| s.handle == handle && s.device_handle == device) {
+            if slot.is_some_and(|b| b.device_handle == device && b.handle == handle) {
                 *slot = None;
                 return NvStatus::OK;
             }
@@ -2274,23 +2307,19 @@ impl UvmInterfaceRegistry {
         NV_ERR_INVALID_OBJECT_HANDLE
     }
 
-    /// R620 `nvUvmInterfaceAccessBitsBufDump`: validates the live `(device, handle)` slot
-    /// and fails closed with `NV_ERR_NOT_SUPPORTED` until hardware access-bits ring dumping
-    /// is wired (never fabricates a zero snapshot).
-    pub fn access_bits_buf_dump(&mut self, device: u64, handle: u64) -> Result<u32, NvStatus> {
-        if handle == 0 {
-            return Err(NvStatus::INVALID_ARGUMENT);
+    /// `nvUvmInterfaceAccessBitsDump` (620.73.04, `nv_uvm_interface.c`).
+    ///
+    /// Stock reaches this path only from `UVM_TEST_DUMP_ACCESS_BITS`
+    /// (`uvm_gpu.c:4311-4354`). The RM-side VAB capture engine is not
+    /// implemented in this tree, so the dump fails closed instead of reporting
+    /// an all-zero access-bit snapshot that would read as a clean GPU.
+    pub fn access_bits_buf_dump(&mut self, device: u64, handle: u32) -> NvStatus {
+        for slot in self.access_bits_bufs.iter() {
+            if slot.is_some_and(|b| b.device_handle == device && b.handle == handle) {
+                return NV_ERR_NOT_SUPPORTED;
+            }
         }
-        let _ = self.device_gpu(device)?;
-        let valid = self
-            .access_bits_bufs
-            .iter()
-            .flatten()
-            .any(|s| s.handle == handle && s.device_handle == device);
-        if !valid {
-            return Err(NV_ERR_INVALID_OBJECT_HANDLE);
-        }
-        Err(NV_ERR_NOT_SUPPORTED)
+        NV_ERR_INVALID_OBJECT_HANDLE
     }
 
     /// R620 `nvUvmInterfaceRegisterUvmEvents`: registers UVM event callbacks (`cookie != 0`).
@@ -2795,29 +2824,10 @@ mod tests {
         assert_eq!(p16[0], 0x2_0020_0000);
 
         // R620 5 new nvUvmInterface* symbols: AccessBitsBuf* + Register/DeRegisterUvmEvents.
-        let ab = reg.access_bits_buf_alloc(h32).unwrap();
-        assert_ne!(ab, 0);
-        // Dump fails closed with NV_ERR_NOT_SUPPORTED (no fabricated zero snapshot).
-        assert_eq!(reg.access_bits_buf_dump(h32, ab), Err(NV_ERR_NOT_SUPPORTED));
-        // Wrong device cannot dump or free another device's access-bits buffer.
-        assert_eq!(
-            reg.access_bits_buf_dump(h16, ab),
-            Err(NV_ERR_INVALID_OBJECT_HANDLE)
-        );
-        assert_eq!(
-            reg.access_bits_buf_free(h16, ab),
-            NV_ERR_INVALID_OBJECT_HANDLE
-        );
-        assert_eq!(reg.access_bits_buf_free(h32, ab), NvStatus::OK);
-        // Double-free and dump-after-free are rejected.
-        assert_eq!(
-            reg.access_bits_buf_free(h32, ab),
-            NV_ERR_INVALID_OBJECT_HANDLE
-        );
-        assert_eq!(
-            reg.access_bits_buf_dump(h32, ab),
-            Err(NV_ERR_INVALID_OBJECT_HANDLE)
-        );
+        // A GV100 is below the access-bits architectures, so stock UVM never
+        // asks the RM for an access-bits buffer on this GPU.
+        assert_eq!(reg.access_bits_buf_alloc(h32), Err(NV_ERR_NOT_SUPPORTED));
+        assert_eq!(reg.access_bits_buffer_count(), 0);
         assert_eq!(reg.register_uvm_events(0x1234), NvStatus::OK);
         reg.deregister_uvm_events();
         assert!(!reg.uvm_callbacks_registered());
@@ -2827,8 +2837,9 @@ mod tests {
     fn access_bits_slots_released_on_device_and_session_destroy() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid = [0x99u8; 16];
-        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
-            .unwrap();
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.family = ArchFamily::Ada;
+        reg.add_probed_gpu(desc).unwrap();
         let (sess1, _) = reg.session_create().unwrap();
         let dev1 = reg.device_create(sess1, &uuid).unwrap();
 
@@ -2857,8 +2868,11 @@ mod tests {
         assert_eq!(reg.session_destroy(sess1), NvStatus::OK);
         let (sess2, _) = reg.session_create().unwrap();
         let dev3 = reg.device_create(sess2, &uuid).unwrap();
-        let h = reg.access_bits_buf_alloc(dev3).unwrap();
-        assert_eq!(reg.access_bits_buf_dump(dev3, h), Err(NV_ERR_NOT_SUPPORTED));
+        let h = reg
+            .access_bits_buf_alloc(dev3)
+            .unwrap()
+            .access_bits_buffer_handle;
+        assert_eq!(reg.access_bits_buf_dump(dev3, h), NV_ERR_NOT_SUPPORTED);
         assert_eq!(reg.access_bits_buf_free(dev3, h), NvStatus::OK);
     }
 
@@ -3020,5 +3034,131 @@ mod tests {
             NvStatus::OK
         );
         assert!(ok_pages[1] > ok_pages[0]);
+    }
+
+    /// Builds a registry with one GPU of the requested architecture family.
+    fn registry_with_family(
+        family: ArchFamily,
+        uuid: [u8; 16],
+    ) -> (UvmInterfaceRegistry, u64, u64) {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.family = family;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let device = reg.device_create(sess, &uuid).unwrap();
+        (reg, sess, device)
+    }
+
+    #[test]
+    fn access_bits_alloc_requires_an_access_bits_architecture() {
+        // Stock UVM enables access bits on Ada/Hopper/Blackwell/Rubin only
+        // (uvm_ada.c:66, uvm_hopper.c:83, uvm_blackwell.c:82, uvm_rubin.c:69).
+        for family in [
+            ArchFamily::Maxwell2,
+            ArchFamily::Pascal,
+            ArchFamily::Volta,
+            ArchFamily::Turing,
+            ArchFamily::Ampere,
+        ] {
+            let (mut reg, _sess, device) =
+                registry_with_family(family, [0x70u8 + family as u8; 16]);
+            assert_eq!(
+                reg.access_bits_buf_alloc(device),
+                Err(NV_ERR_NOT_SUPPORTED),
+                "family {family:?} must not allocate access bits"
+            );
+            assert_eq!(reg.access_bits_buffer_count(), 0);
+        }
+
+        for family in [
+            ArchFamily::Ada,
+            ArchFamily::Hopper,
+            ArchFamily::Blackwell1,
+            ArchFamily::Blackwell2,
+            ArchFamily::Rubin,
+        ] {
+            let (mut reg, _sess, device) =
+                registry_with_family(family, [0x90u8 + family as u8; 16]);
+            let bits = reg.access_bits_buf_alloc(device).unwrap();
+            assert_ne!(bits.access_bits_buffer_handle, 0);
+            assert_eq!(bits.b_dirty_bits, 0);
+            assert_eq!(bits.granularity, 0);
+            assert_eq!(bits.enabled_mask, [0u64; UVM_ACCESS_BITS_MASK_WORDS]);
+            assert_eq!(bits.current_bits, [0u64; UVM_ACCESS_BITS_MASK_WORDS]);
+            assert_eq!(reg.access_bits_buffer_count(), 1);
+            assert_eq!(
+                reg.access_bits_buf_free(device, bits.access_bits_buffer_handle),
+                NvStatus::OK
+            );
+            assert_eq!(reg.access_bits_buffer_count(), 0);
+        }
+    }
+
+    #[test]
+    fn access_bits_zero_fb_blackwell_is_not_supported() {
+        // Stock clears access_bits_supported for a framebuffer-less Blackwell
+        // part (uvm_blackwell.c:126-129).
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0xa5u8; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.family = ArchFamily::Blackwell2;
+        desc.fb_size_bytes = 0;
+        reg.add_probed_gpu(desc).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let device = reg.device_create(sess, &uuid).unwrap();
+        assert_eq!(reg.access_bits_buf_alloc(device), Err(NV_ERR_NOT_SUPPORTED));
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+    }
+
+    #[test]
+    fn access_bits_free_and_dump_validate_the_handle() {
+        let (mut reg, _sess, device) = registry_with_family(ArchFamily::Ada, [0xb6u8; 16]);
+        let bits = reg.access_bits_buf_alloc(device).unwrap();
+        let handle = bits.access_bits_buffer_handle;
+
+        // The dump path has no capture engine in this tree: it fails closed
+        // instead of reporting an empty access-bit snapshot.
+        assert_eq!(
+            reg.access_bits_buf_dump(device, handle),
+            NV_ERR_NOT_SUPPORTED
+        );
+        // Unknown handles never reach the capture path.
+        assert_eq!(
+            reg.access_bits_buf_dump(device, handle.wrapping_add(1)),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+
+        assert_eq!(reg.access_bits_buf_free(device, handle), NvStatus::OK);
+        // The handle is single-use.
+        assert_eq!(
+            reg.access_bits_buf_free(device, handle),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(
+            reg.access_bits_buf_dump(device, handle),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+    }
+
+    #[test]
+    fn access_bits_bufs_are_released_with_their_device_and_session() {
+        let (mut reg, sess, device) = registry_with_family(ArchFamily::Hopper, [0xc7u8; 16]);
+        let bits = reg.access_bits_buf_alloc(device).unwrap();
+        assert_eq!(reg.access_bits_buffer_count(), 1);
+        reg.device_destroy(device);
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+
+        let device = reg.device_create(sess, &[0xc7u8; 16]).unwrap();
+        reg.access_bits_buf_alloc(device).unwrap();
+        assert_eq!(reg.access_bits_buffer_count(), 1);
+        assert_eq!(reg.session_destroy(sess), NvStatus::OK);
+        assert_eq!(reg.access_bits_buffer_count(), 0);
+        // The freed handle must not be usable any more.
+        assert_eq!(
+            reg.access_bits_buf_free(device, bits.access_bits_buffer_handle),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
     }
 }

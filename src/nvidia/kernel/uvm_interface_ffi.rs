@@ -14,10 +14,12 @@ use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
 use nv_rs_core::uvm::interface_abi::{
-    UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo, UvmGpuAddressSpaceInfo, UvmGpuAllocInfo,
-    UvmGpuCaps, UvmGpuChannelAllocParams, UvmGpuClientInfo, UvmGpuCopyEnginesCaps, UvmGpuEccInfo,
-    UvmGpuFbInfo, UvmGpuInfo, UvmGpuNvlinkInfo, UvmGpuP2PCapsParams,
-    UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
+    UvmGpuAccessBitsBufferAlloc, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
+    UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
+    UvmGpuClientInfo, UvmGpuCopyEnginesCaps, UvmGpuEccInfo, UvmGpuFbInfo, UvmGpuInfo,
+    UvmGpuNvlinkInfo, UvmGpuP2PCapsParams, UvmGpuPagingChannelAllocParams,
+    UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo, UVM_ACCESS_BITS_DUMP_MODE_CURRENT,
+    UVM_ACCESS_BITS_MASK_WORDS,
 };
 use nv_rs_core::uvm::interface_dispatch::{
     UvmGpuDescriptor, UvmGpuPlatformInfo, UvmInterfaceRegistry, NV_ERR_NOT_SUPPORTED,
@@ -3033,21 +3035,51 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
 }
 
 // ---- R620 nvUvmInterface* extensions (5 new symbols) ----
+//
+// The three access-bits entry points carry the exact 620.73.04
+// `UvmGpuAccessBitsBufferAlloc` layout (`common/inc/nv_uvm_types.h:1109-1116`),
+// because stock UVM keeps that struct in its parent-GPU state
+// (`uvm_gpu.c:2801-2822`) and reads `granularity`/`currentBits` back from it
+// (`uvm_gpu.c:4328-4345`).
 
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
     device: u64,
-    handle_out: *mut u64,
+    info: *mut UvmGpuAccessBitsBufferAlloc,
 ) -> u32 {
     unsafe {
-        if handle_out.is_null() {
+        if info.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
         match iface_mut().access_bits_buf_alloc(device) {
-            Ok(h) => {
-                *handle_out = h;
+            Ok(bits) => {
+                // Fill the caller's struct field by field: a struct copy of
+                // the 1040-byte value would lower to memcpy, which the kernel
+                // codegen audit rejects. Volatile stores also keep LLVM from
+                // folding the mask clearing into a memset call.
+                ptr::write_volatile(
+                    &mut (*info).access_bits_buffer_handle,
+                    bits.access_bits_buffer_handle,
+                );
+                ptr::write_volatile(&mut (*info).b_dirty_bits, bits.b_dirty_bits);
+                ptr::write_volatile(&mut (*info).granularity, bits.granularity);
+                // The masks stay zero until an RM-side capture engine exists:
+                // the registry never reports access bits, and the dump path
+                // fails closed instead of reporting an empty snapshot.
+                //
+                // Write the zeroes as constants rather than copying them out
+                // of `bits`: reading the 1040-byte sret temporary makes LLVM
+                // lower the copy to `memcpy`/`memset`, which the kernel
+                // codegen audit rejects.  Volatile stores also keep LLVM from
+                // folding the mask clearing into a memset call.
+                let mut i = 0usize;
+                while i < UVM_ACCESS_BITS_MASK_WORDS {
+                    ptr::write_volatile(&mut (*info).enabled_mask[i], 0u64);
+                    ptr::write_volatile(&mut (*info).current_bits[i], 0u64);
+                    i += 1;
+                }
                 NvStatus::OK.0
             }
             Err(st) => st.0,
@@ -3057,10 +3089,24 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(
+    device: u64,
+    info: *mut UvmGpuAccessBitsBufferAlloc,
+) -> u32 {
     unsafe {
+        if info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
         let _guard = LockGuard::acquire();
-        iface_mut().access_bits_buf_free(device, handle).0
+        let handle = ptr::read_volatile(&(*info).access_bits_buffer_handle);
+        let st = iface_mut().access_bits_buf_free(device, handle);
+        if st == NvStatus::OK {
+            // Stock UVM clears the handle itself right after the call
+            // (`uvm_gpu.c:2816-2819`); clearing it here as well keeps a
+            // double free from resolving to a live object.
+            ptr::write_volatile(&mut (*info).access_bits_buffer_handle, 0u32);
+        }
+        st.0
     }
 }
 
@@ -3068,20 +3114,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handl
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
     device: u64,
-    handle: u64,
-    count_out: *mut u32,
+    info: *mut UvmGpuAccessBitsBufferAlloc,
+    mode: u32,
 ) -> u32 {
     unsafe {
-        let _guard = LockGuard::acquire();
-        match iface_mut().access_bits_buf_dump(device, handle) {
-            Ok(n) => {
-                if !count_out.is_null() {
-                    *count_out = n;
-                }
-                NvStatus::OK.0
-            }
-            Err(st) => st.0,
+        if info.is_null() {
+            return NvStatus::INVALID_ARGUMENT.0;
         }
+        if mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let _guard = LockGuard::acquire();
+        let handle = ptr::read_volatile(&(*info).access_bits_buffer_handle);
+        iface_mut().access_bits_buf_dump(device, handle).0
     }
 }
 

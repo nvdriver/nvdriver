@@ -302,7 +302,7 @@ def check_no_active_gpu_clients(
         )
 
 
-def validate_device(bdf: str, no_rebind: bool) -> str | None:
+def nvidia_iommu_members(bdf: str) -> List[str]:
     device = PCI_DEVICES / bdf
     vendor = (device / "vendor").read_text().strip()
     pci_class = int((device / "class").read_text(), 16)
@@ -311,14 +311,17 @@ def validate_device(bdf: str, no_rebind: bool) -> str | None:
     iommu_dir = device / "iommu_group/devices"
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+    return validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
 
+
+def validate_device(bdf: str, no_rebind: bool) -> str | None:
+    members = nvidia_iommu_members(bdf)
     if no_rebind:
         for member in members:
             driver = pci_driver(PCI_DEVICES / member)
             if driver != "vfio-pci":
                 raise RuntimeError(f"{member} is bound to {driver or 'no driver'}; --no-rebind requires vfio-pci")
-    return pci_driver(device)
+    return pci_driver(PCI_DEVICES / bdf)
 
 
 def pci_driver(device: Path) -> str | None:
@@ -333,9 +336,10 @@ def write_sysfs(path: Path, value: str) -> None:
     )
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
-    validate_device(bdf, no_rebind=False)
-    members = validate_iommu_group(bdf, [p.name for p in (PCI_DEVICES / bdf / "iommu_group/devices").iterdir()])
+def ensure_vfio_bound(bdfs: Sequence[str], *, force_unbind: bool = False) -> None:
+    # Check every selected group before unbinding anything. A busy GPU later in
+    # the selection must not leave the earlier GPUs detached from their drivers.
+    members = dict.fromkeys(member for bdf in bdfs for member in nvidia_iommu_members(bdf))
     drivers = {member: pci_driver(PCI_DEVICES / member) for member in members}
     if not force_unbind:
         for member, driver in drivers.items():
@@ -343,13 +347,16 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
                 check_no_active_gpu_clients(member)
 
     pci_drivers = PCI_DEVICES.parent / "drivers"
+    bind_path = pci_drivers / "vfio-pci/bind"
+    if any(driver != "vfio-pci" for driver in drivers.values()) and not bind_path.is_file():
+        raise RuntimeError(f"VFIO PCI driver is unavailable: {bind_path}")
     for member, driver in drivers.items():
         if driver == "vfio-pci":
             continue
         if driver:
             write_sysfs(pci_drivers / driver / "unbind", member)
         write_sysfs(PCI_DEVICES / member / "driver_override", "vfio-pci")
-        write_sysfs(pci_drivers / "vfio-pci/bind", member)
+        write_sysfs(bind_path, member)
 
 
 def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set[str]] = None) -> Tuple[str, Optional[Path]]:
@@ -402,6 +409,9 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
     if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
         return False
+    markers = {line.strip() for line in serial_log.splitlines()}
+    if "NV_RS_VFIO_RMMOD_OK" not in markers or "NV_RS_VFIO_RMMOD_FAIL" in markers:
+        return False
     if driver != "rust":
         return True
     for bad in (
@@ -412,12 +422,26 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     ):
         if bad in serial_log:
             return False
-    if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
-        return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
     if "bringup note 475200" in serial_log:
         return "4752001a 00000000" in serial_log
     return True
+
+
+def parse_guest_output(serial_log: str) -> tuple[int | None, dict | None]:
+    run_rc = None
+    suite_result = None
+    for line in serial_log.splitlines():
+        line = line.strip()
+        match = re.fullmatch(r"NV_RS_VFIO_RUN_END rc=([0-9]{1,3})", line)
+        if match:
+            run_rc = int(match[1])
+        elif line.startswith("{") and line.endswith("}") and '"passed":' in line:
+            try:
+                suite_result = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+    return run_rc, suite_result
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path,
@@ -815,6 +839,12 @@ def main() -> int:
         ap.error("each PCI address may only be selected once")
     if args.timeout <= 0:
         ap.error("--timeout must be positive")
+    try:
+        ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
+    except ValueError:
+        ap.error("NV_RS_VM_RAM_MB must be a positive integer")
+    if ram_mb <= 0:
+        ap.error("NV_RS_VM_RAM_MB must be a positive integer")
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
@@ -865,16 +895,7 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    build_initramfs(
-        args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
-        mount_block, bool(args.extra_blk), guest_timeout=args.timeout,
-    )
-    if not args.no_rebind:
-        for bdf in bdfs:
-            ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-
     hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
@@ -918,6 +939,20 @@ def main() -> int:
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc",
     ]
 
+    try:
+        build_initramfs(
+            args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
+            mount_block, bool(args.extra_blk), guest_timeout=args.timeout,
+        )
+        if args.no_rebind:
+            for bdf in bdfs:
+                validate_device(bdf, no_rebind=True)
+        else:
+            ensure_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+        print(f"ABORT: cannot prepare VFIO guest: {err}", file=sys.stderr)
+        return 1
+
     t0 = time.monotonic()
     timed_out = False
     try:
@@ -931,24 +966,10 @@ def main() -> int:
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.write_text(out)
-    run_rc = None
-    suite_json = None
-    for line in out.splitlines():
-        s = line.strip()
-        if "NV_RS_VFIO_RUN_END rc=" in s:
-            tail = s.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
-            try:
-                run_rc = int(tail)
-            except ValueError:
-                pass
-        elif s.startswith("{") and s.endswith("}") and '"passed":' in s:
-            try:
-                suite_json = json.loads(s)
-            except json.JSONDecodeError:
-                pass
+    run_rc, suite_json = parse_guest_output(out)
 
     clean_unload = check_clean_unload(out, args.driver)
-    rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
+    rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out.splitlines()
     passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
         suite_json is None or suite_json.get("passed") is True
     )

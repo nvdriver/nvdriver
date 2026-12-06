@@ -213,6 +213,48 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     client_index: u32,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+    /// `(client, handle) -> slot + 1` open-addressed index over `resources`
+    /// (`RESOURCE_INDEX_EMPTY`/`RESOURCE_INDEX_TOMBSTONE` are the reserved entries).
+    /// Grown and rehashed by the helpers at the bottom of this file; an entry is always
+    /// verified against the slab before it is trusted, so a stale index degrades to the
+    /// original linear scan instead of returning a wrong object.
+    resource_index: DynVec<u32, A>,
+    /// Power-of-two capacity of `resource_index`; 0 until the first allocation.
+    resource_index_cap: usize,
+    /// Live (non-tombstone) entries in `resource_index`.
+    resource_index_len: usize,
+    /// Tombstone entries in `resource_index`.
+    resource_index_tombstones: usize,
+    /// Set when an index update could not be recorded (the index allocator refused to
+    /// grow, or a probe walk was exhausted). While set, every lookup uses the scan, so a
+    /// partially-built index can never answer a miss for an object that exists.
+    resource_index_incomplete: bool,
+}
+
+/// Result of one `(client, handle)` index probe.
+///
+/// `Hit` is already verified against the slab; `Miss` means the key was never inserted
+/// (definitive on a complete index); `Stale` means the table pointed at a freed slot,
+/// which the scan must resolve.
+enum ResourceIndexOutcome {
+    Hit(usize),
+    Miss,
+    Stale,
+}
+
+/// `(client, handle) -> slot + 1` index entry values.
+const RESOURCE_INDEX_EMPTY: u32 = 0;
+const RESOURCE_INDEX_TOMBSTONE: u32 = 0xffff_ffff;
+
+/// Hash of `(client, handle)` into a table of `mask + 1` slots.
+#[inline]
+fn resource_index_hash(client: u32, handle: u32, mask: usize) -> usize {
+    let mut hash = (client as usize) ^ 0x9e37_79b9;
+    hash = hash
+        .wrapping_mul(0x9e37_79b1)
+        .wrapping_add(((handle as usize) ^ 0x85eb_ca6b).rotate_left(17));
+    hash ^= hash >> 15;
+    hash & mask
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -358,6 +400,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             resources: Slab::new(),
             client_index: 0,
             order: DynVec::new(),
+            resource_index: DynVec::new(),
+            resource_index_cap: 0,
+            resource_index_len: 0,
+            resource_index_tombstones: 0,
+            resource_index_incomplete: false,
         }
     }
     pub fn client_count(&self) -> usize {
@@ -514,7 +561,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
         };
-        self.resources[slot] = Some(dup);
+        self.resource_store(slot, dup);
         Ok(dup.object())
     }
 
@@ -522,7 +569,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// table insertion fails after [`Self::dup_resource`]).
     pub fn remove_resource(&mut self, client: u32, handle: u32) {
         if let Some(slot) = self.resource_slot(client, handle) {
-            self.resources[slot] = None;
+            self.resource_clear(slot);
         }
     }
 
@@ -626,7 +673,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
         };
-        self.resources[slot] = Some(dup);
+        self.resource_store(slot, dup);
         Ok(dup.object())
     }
 
@@ -635,10 +682,216 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .iter()
             .position(|entry| entry.is_some_and(|client| client.handle == handle))
     }
+    /// `(client, handle) -> slot`, answered from the open-addressed index when it agrees
+    /// with the slab and falling back to the exact original linear scan otherwise.
+    ///
+    /// The verification matters: an index entry that no longer matches the slab (a missed
+    /// update on some rare path) must not return a foreign object, so it degrades to the
+    /// scan rather than corrupting the answer.
     fn resource_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        if !self.resource_index_incomplete {
+            match self.resource_index_probe(client, handle) {
+                // A clean miss on a complete index is definitive: the entry was never
+                // inserted, and this is the hot case for handle generation.
+                ResourceIndexOutcome::Miss => return None,
+                ResourceIndexOutcome::Hit(slot) => return Some(slot),
+                // Stale entry (points at a freed slot): resolve with the scan.
+                ResourceIndexOutcome::Stale => {}
+            }
+        }
+        self.resource_slot_scan(client, handle)
+    }
+
+    /// The original linear scan, kept as the correctness fallback of [`Self::resource_slot`]
+    /// and of the guest builds without a working index allocator.
+    fn resource_slot_scan(&self, client: u32, handle: u32) -> Option<usize> {
         self.resources.iter().position(|entry| {
             entry.is_some_and(|resource| resource.client == client && resource.handle == handle)
         })
+    }
+
+    fn resource_index_probe(&self, client: u32, handle: u32) -> ResourceIndexOutcome {
+        if self.resource_index_cap == 0 {
+            return ResourceIndexOutcome::Miss;
+        }
+        let mask = self.resource_index_cap - 1;
+        let mut index = resource_index_hash(client, handle, mask);
+        let start = index;
+        loop {
+            let entry = self.resource_index[index];
+            if entry == RESOURCE_INDEX_EMPTY {
+                return ResourceIndexOutcome::Miss;
+            }
+            if entry != RESOURCE_INDEX_TOMBSTONE {
+                let slot = (entry - 1) as usize;
+                match self.resources[slot] {
+                    Some(resource) => {
+                        if resource.client == client && resource.handle == handle {
+                            return ResourceIndexOutcome::Hit(slot);
+                        }
+                        // Another key's entry: keep probing.
+                    }
+                    // The table points at a freed slab slot, so this entry cannot be
+                    // trusted for any key: let the scan answer and repair.
+                    None => return ResourceIndexOutcome::Stale,
+                }
+            }
+            index = (index + 1) & mask;
+            if index == start {
+                return ResourceIndexOutcome::Miss;
+            }
+        }
+    }
+
+    /// Records `(client, handle) -> slot` in the index, growing it when it is too full.
+    ///
+    /// Insertion is idempotent for the same key (the slot is refreshed), so a repeated
+    /// path that indexes the same pair twice cannot leave a duplicate entry behind.
+    fn resource_index_insert(&mut self, client: u32, handle: u32, slot: usize) {
+        // Grow before probing when the table is more than half consumed, so the probe
+        // chains stay short and a full table is never a possibility.
+        if (self.resource_index_len + self.resource_index_tombstones + 1) * 2
+            >= self.resource_index_cap
+        {
+            if !self.resource_index_resize(self.resource_index_cap.max(16) * 2) {
+                // No allocator storage: record the gap and let the scan take over.
+                self.resource_index_incomplete = true;
+                return;
+            }
+        }
+        let mask = self.resource_index_cap - 1;
+        let mut index = resource_index_hash(client, handle, mask);
+        let mut tombstones_seen = 0usize;
+        loop {
+            let entry = self.resource_index[index];
+            if entry == RESOURCE_INDEX_EMPTY || entry == RESOURCE_INDEX_TOMBSTONE {
+                self.resource_index[index] = (slot as u32) + 1;
+                if entry == RESOURCE_INDEX_EMPTY {
+                    self.resource_index_len += 1;
+                } else {
+                    self.resource_index_tombstones -= 1;
+                    self.resource_index_len += 1;
+                }
+                return;
+            }
+            let existing = (entry - 1) as usize;
+            match self.resources[existing] {
+                // Same key indexed again: refresh the slot.
+                Some(resource) => {
+                    if resource.client == client && resource.handle == handle {
+                        self.resource_index[index] = (slot as u32) + 1;
+                        return;
+                    }
+                }
+                // A stale entry pointing at a freed slab slot: reclaim it.
+                None => {
+                    self.resource_index[index] = (slot as u32) + 1;
+                    self.resource_index_len += 1;
+                    return;
+                }
+            }
+            index = (index + 1) & mask;
+            tombstones_seen += 1;
+            if tombstones_seen > self.resource_index_cap {
+                // Table walk exhausted: the entry may not be indexed, so the scan must
+                // answer from here on until a successful resize repairs the table.
+                self.resource_index_incomplete = true;
+                return;
+            }
+        }
+    }
+
+    /// Drops `(client, handle)` from the index.
+    fn resource_index_remove(&mut self, client: u32, handle: u32) {
+        if self.resource_index_cap == 0 {
+            return;
+        }
+        let mask = self.resource_index_cap - 1;
+        let mut index = resource_index_hash(client, handle, mask);
+        let start = index;
+        loop {
+            let entry = self.resource_index[index];
+            if entry == RESOURCE_INDEX_EMPTY {
+                return;
+            }
+            if entry != RESOURCE_INDEX_TOMBSTONE {
+                let slot = (entry - 1) as usize;
+                if self.resources[slot]
+                    .is_some_and(|resource| resource.client == client && resource.handle == handle)
+                {
+                    self.resource_index[index] = RESOURCE_INDEX_TOMBSTONE;
+                    self.resource_index_len -= 1;
+                    self.resource_index_tombstones += 1;
+                    if self.resource_index_tombstones * 2 >= self.resource_index_cap {
+                        let _ = self.resource_index_resize(self.resource_index_cap);
+                    }
+                    return;
+                }
+            }
+            index = (index + 1) & mask;
+            if index == start {
+                return;
+            }
+        }
+    }
+
+    /// Rebuilds the index table at `new_cap` slots, re-reading every live resource.
+    ///
+    /// Also the repair path for a table that has degenerated: tombstones are cleared by
+    /// walking the slab again.
+    fn resource_index_resize(&mut self, new_cap: usize) -> bool {
+        let new_cap = new_cap.max(64).next_power_of_two();
+        while self.resource_index.len() < new_cap {
+            if !self.resource_index.try_push(RESOURCE_INDEX_EMPTY) {
+                // The vector could not grow; whatever capacity is available is used, so
+                // the caller falls back to the scan if even that is missing.
+                break;
+            }
+        }
+        if self.resource_index.len() < new_cap {
+            self.resource_index_incomplete = true;
+            return false;
+        }
+        let mut index = 0;
+        while index < new_cap {
+            self.resource_index[index] = RESOURCE_INDEX_EMPTY;
+            index += 1;
+        }
+        self.resource_index_cap = new_cap;
+        self.resource_index_len = 0;
+        self.resource_index_tombstones = 0;
+        let mut slot = 0;
+        while slot < self.resources.len() {
+            if let Some(resource) = self.resources[slot] {
+                self.resource_index_insert(resource.client, resource.handle, slot);
+            }
+            slot += 1;
+        }
+        true
+    }
+
+    /// Index-aware `resources[slot] = Some(resource)`.
+    #[inline]
+    fn resource_store(&mut self, slot: usize, resource: Resource) {
+        self.resource_index_insert(resource.client, resource.handle, slot);
+        self.resources[slot] = Some(resource);
+    }
+
+    /// Index-aware `resources[slot] = None` for one live slot.
+    #[inline]
+    fn resource_clear(&mut self, slot: usize) {
+        if let Some(resource) = self.resources[slot] {
+            self.resource_index_remove(resource.client, resource.handle);
+            self.resources[slot] = None;
+        }
+    }
+
+    /// Index-aware insert of a freshly allocated slab slot.
+    #[inline]
+    fn resource_insert(&mut self, resource: Resource) -> Option<usize> {
+        let slot = self.resources.insert(resource)?;
+        self.resource_index_insert(resource.client, resource.handle, slot);
+        Some(slot)
     }
     /// The control target: [`Self::object`] plus the resource's `invalidated` flag, read
     /// from one resource-slab scan (the control path used to scan twice for the same
@@ -933,12 +1186,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if constructed != status::OK {
             return constructed;
         }
-        self.resources[slot] = Some(resource);
+        self.resource_store(slot, resource);
         for (handle, parent, class) in pending.iter().take(count) {
             let Some(descriptor) = resources::lookup(*class) else {
                 continue;
             };
-            let _ = self.resources.insert(Resource {
+            let _ = self.resource_insert(Resource {
                 client: request.root,
                 handle: *handle,
                 parent: *parent,
@@ -1185,7 +1438,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let nested = objects.nested_free(&object);
             if real_free {
-                self.resources[slot] = None;
+                self.resource_clear(slot);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -1451,5 +1704,504 @@ impl Resource {
             class: self.class,
             internal_class: self.internal_class,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client with no RM objects.
+    pub(super) fn empty_server() -> Server<0, 0> {
+        Server::new()
+    }
+
+    /// A client plus `count` resources under it, exercising the exact insert/remove paths
+    /// the alloc and free handlers use.
+    pub(super) fn server_with_resources(client_handle: u32, count: usize) -> Server<0, 0> {
+        let mut server = empty_server();
+        let base = client_handle;
+        {
+            let mut slot = server.clients.alloc_slot().expect("client slot");
+            server.clients[slot] = Some(Client {
+                handle: base,
+                owner: 1,
+                pid: 2,
+                generator: 0,
+                share: ShareList::new(),
+            });
+            slot = 0;
+            let _ = slot;
+        }
+        for index in 0..count {
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            let resource = Resource {
+                client: base,
+                handle,
+                parent: base,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            };
+            let slot = server.resources.insert(resource).expect("resource slot");
+            server.resource_index_insert(resource.client, resource.handle, slot);
+        }
+        server
+    }
+
+    /// The index answers exactly what the scan answers, thousands of objects deep.
+    #[test]
+    fn resource_index_matches_the_scan_at_scale() {
+        let mut server = server_with_resources(0xc1d0_0001, 4096);
+        // A lookup for a missing handle must fail closed.
+        assert_eq!(
+            server.resource_slot(0xc1d0_0001, RESOURCE_HANDLE_BASE + 99999),
+            None
+        );
+        assert_eq!(server.resource_slot(0xdead, RESOURCE_HANDLE_BASE + 3), None);
+        for index in 0..4096usize {
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            let indexed = server
+                .resource_slot(0xc1d0_0001, handle)
+                .expect("indexed slot");
+            let scanned = server
+                .resource_slot_scan(0xc1d0_0001, handle)
+                .expect("scanned slot");
+            assert_eq!(
+                Some(indexed),
+                Some(scanned),
+                "slot mismatch for {handle:#x}"
+            );
+        }
+        assert_eq!(server.resource_index_len, 4096);
+        // Rebuild keeps every answer identical.
+        assert!(server.resource_index_resize(4096));
+        for index in (0..4096usize).step_by(97) {
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            assert_eq!(
+                server.resource_slot(0xc1d0_0001, handle),
+                server.resource_slot_scan(0xc1d0_0001, handle)
+            );
+        }
+    }
+
+    /// Remove/insert churn keeps the index consistent, including tombstone reuse.
+    #[test]
+    fn resource_index_survives_remove_and_reinsert() {
+        let mut server = server_with_resources(0xc1d0_0002, 512);
+        // Remove half of the handles through the index-aware clear.
+        for index in 0..512usize {
+            if index % 2 != 0 {
+                continue;
+            }
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            let slot = server
+                .resource_slot(0xc1d0_0002, handle)
+                .expect("slot before free");
+            server.resource_clear(slot);
+            assert_eq!(server.resource_slot(0xc1d0_0002, handle), None);
+        }
+        assert_eq!(server.resource_index_len, 256);
+        // The survivors are still found, and each agrees with the scan.
+        for index in 0..512usize {
+            if index % 2 == 0 {
+                continue;
+            }
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            assert_eq!(
+                server.resource_slot(0xc1d0_0002, handle),
+                server.resource_slot_scan(0xc1d0_0002, handle)
+            );
+        }
+        // Re-insert into a tombstoned region and look it up again.
+        for index in 0..512usize {
+            if index % 2 != 0 {
+                continue;
+            }
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            let resource = Resource {
+                client: 0xc1d0_0002,
+                handle,
+                parent: 0xc1d0_0002,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            };
+            server.resource_insert(resource).expect("reinsert slot");
+            assert_eq!(
+                server.resource_slot(0xc1d0_0002, handle),
+                server.resource_slot_scan(0xc1d0_0002, handle)
+            );
+        }
+        assert_eq!(server.resource_index_tombstones, 0);
+        assert_eq!(server.resource_index_len, 512);
+    }
+
+    /// A stale index entry (one whose slab slot was freed without removing the index
+    /// entry, i.e. a removal this code never performs) must not win: the probe reports
+    /// `Stale` and the scan answers, so a stale table degrades to the old behaviour
+    /// instead of returning a foreign object or a false miss.
+    #[test]
+    fn resource_index_stale_entry_falls_back_to_the_scan() {
+        let mut server = server_with_resources(0xc1d0_0003, 16);
+        let handle = RESOURCE_HANDLE_BASE + 5;
+        let slot = server.resource_slot(0xc1d0_0003, handle).expect("slot");
+        // Free the slab slot directly, leaving the index entry behind.
+        server.resources[slot] = None;
+        assert_eq!(server.resource_slot(0xc1d0_0003, handle), None);
+        assert_eq!(server.resource_slot_scan(0xc1d0_0003, handle), None);
+        // The next insert of the same key reclaims the stale entry instead of adding a
+        // duplicate, so the table repairs itself without a resize.
+        let reclaimed = server
+            .resource_insert(Resource {
+                client: 0xc1d0_0003,
+                handle,
+                parent: 0xc1d0_0003,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            })
+            .expect("reinsert");
+        assert_eq!(server.resource_slot(0xc1d0_0003, handle), Some(reclaimed));
+        let live = server.resource_index_len.saturating_sub(0);
+        assert_eq!(live, 16);
+        // A full rehash from the slab keeps every answer identical.
+        assert!(server.resource_index_resize(64));
+        for index in 0..16usize {
+            let probe = RESOURCE_HANDLE_BASE + index as u32;
+            assert_eq!(
+                server.resource_slot(0xc1d0_0003, probe),
+                server.resource_slot_scan(0xc1d0_0003, probe),
+                "mismatch after rehash for {probe:#x}"
+            );
+        }
+    }
+
+    /// A set `resource_index_incomplete` disables the fast path entirely: every lookup
+    /// then uses the scan, so a partially built index can never answer a miss for an
+    /// object that exists.
+    #[test]
+    fn resource_index_incomplete_flag_forces_the_scan() {
+        let mut server = server_with_resources(0xc1d0_0004, 64);
+        // Missing keys must be reported as missing on a complete index (definitive miss).
+        assert_eq!(
+            server.resource_slot(0xc1d0_0004, RESOURCE_HANDLE_BASE + 99999),
+            None
+        );
+        server.resource_index_incomplete = true;
+        for index in 0..64usize {
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            assert_eq!(
+                server.resource_slot(0xc1d0_0004, handle),
+                server.resource_slot_scan(0xc1d0_0004, handle)
+            );
+        }
+        assert_eq!(
+            server.resource_slot(0xc1d0_0004, RESOURCE_HANDLE_BASE + 99999),
+            None
+        );
+    }
+
+    /// Growth to a new capacity keeps every answer identical.
+    #[test]
+    fn resource_index_growth_preserves_every_lookup() {
+        let mut server = empty_server();
+        let base = 0xc1d0_0004;
+        server.clients.alloc_slot().expect("client slot");
+        server.clients[0] = Some(Client {
+            handle: base,
+            owner: 1,
+            pid: 2,
+            generator: 0,
+            share: ShareList::new(),
+        });
+        for index in 0..2000usize {
+            let resource = Resource {
+                client: base,
+                handle: RESOURCE_HANDLE_BASE + index as u32,
+                parent: base,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            };
+            server.resource_insert(resource).expect("slot");
+        }
+        // Force several growths, then verify the whole space.
+        assert!(server.resource_index_resize(128));
+        assert!(server.resource_index_resize(2048));
+        for index in 0..2000usize {
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            assert_eq!(
+                server.resource_slot(base, handle),
+                server.resource_slot_scan(base, handle),
+                "mismatch after growth for {handle:#x}"
+            );
+        }
+        assert_eq!(server.resource_index_len, 2000);
+    }
+}
+
+#[cfg(test)]
+mod benches {
+    extern crate std;
+    use super::{tests::empty_server, *};
+    use std::println;
+    use std::time::Instant;
+
+    /// Characterizes the lookup path the RM API control/alloc/free handlers use.
+    ///
+    /// Run manually with:
+    /// `cargo test -p nv-rs-core --lib rmapi::server::benches::rm_resource_lookup -- --ignored --nocapture`
+    ///
+    /// This is not part of the gate: it prints timings, it does not assert on them.
+    #[test]
+    #[ignore]
+    fn rm_resource_lookup() {
+        let count = 20_000usize;
+        let lookups = 200_000usize;
+        let mut server = empty_server();
+        let base = 0xc1d0_000a;
+        server.clients.alloc_slot().expect("client slot");
+        server.clients[0] = Some(Client {
+            handle: base,
+            owner: 1,
+            pid: 2,
+            generator: 0,
+            share: ShareList::new(),
+        });
+        for index in 0..count {
+            let resource = Resource {
+                client: base,
+                handle: RESOURCE_HANDLE_BASE + index as u32,
+                parent: base,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            };
+            server.resource_insert(resource).expect("slot");
+        }
+        // Warm both paths so the measurement is about the lookup, not cache misses.
+        for index in 0..count {
+            let handle = RESOURCE_HANDLE_BASE + index as u32;
+            assert!(server.resource_slot(base, handle).is_some());
+        }
+        let scan_start = Instant::now();
+        let mut found = 0usize;
+        for iteration in 0..lookups {
+            let handle = RESOURCE_HANDLE_BASE + (iteration % count) as u32;
+            if server.resource_slot_scan(base, handle).is_some() {
+                found += 1;
+            }
+        }
+        let scan_elapsed = scan_start.elapsed();
+        let index_start = Instant::now();
+        let mut indexed = 0usize;
+        for iteration in 0..lookups {
+            let handle = RESOURCE_HANDLE_BASE + (iteration % count) as u32;
+            if server.resource_slot(base, handle).is_some() {
+                indexed += 1;
+            }
+        }
+        let index_elapsed = index_start.elapsed();
+        assert_eq!(found, indexed);
+        println!(
+            "objects={count} lookups={lookups} scan={:.1} ms ({} ns/lookup) indexed={:.1} ms ({} ns/lookup) speedup={:.0}x",
+            scan_elapsed.as_secs_f64() * 1e3,
+            scan_elapsed.as_nanos() / lookups as u128,
+            index_elapsed.as_secs_f64() * 1e3,
+            index_elapsed.as_nanos() / lookups as u128,
+            scan_elapsed.as_secs_f64() / index_elapsed.as_secs_f64(),
+        );
+    }
+
+    /// Same lookup measurement across object counts, to characterize the scaling the
+    /// index changes (the old scan is linear in the process's object count; the index is
+    /// not). Run with `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn rm_resource_lookup_scale() {
+        for count in [1_000usize, 4_000, 12_000, 20_000] {
+            let mut server = empty_server();
+            let base = 0xc1d0_000a;
+            server.clients.alloc_slot().expect("client slot");
+            server.clients[0] = Some(Client {
+                handle: base,
+                owner: 1,
+                pid: 2,
+                generator: 0,
+                share: ShareList::new(),
+            });
+            for index in 0..count {
+                let resource = Resource {
+                    client: base,
+                    handle: RESOURCE_HANDLE_BASE + index as u32,
+                    parent: base,
+                    class: 0xc3c0,
+                    internal_class: 0xc3c0,
+                    high_priority: false,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                };
+                server.resource_insert(resource).expect("slot");
+            }
+            let lookups = 20_000usize;
+            for index in 0..count {
+                let handle = RESOURCE_HANDLE_BASE + index as u32;
+                assert!(server.resource_slot(base, handle).is_some());
+            }
+            let scan_start = Instant::now();
+            let mut found = 0usize;
+            for iteration in 0..lookups {
+                let handle = RESOURCE_HANDLE_BASE + (iteration % count) as u32;
+                if server.resource_slot_scan(base, handle).is_some() {
+                    found += 1;
+                }
+            }
+            let scan_elapsed = scan_start.elapsed();
+            let index_start = Instant::now();
+            let mut indexed = 0usize;
+            for iteration in 0..lookups {
+                let handle = RESOURCE_HANDLE_BASE + (iteration % count) as u32;
+                if server.resource_slot(base, handle).is_some() {
+                    indexed += 1;
+                }
+            }
+            let index_elapsed = index_start.elapsed();
+            assert_eq!(found, indexed);
+            // Handle generation (`generate_resource_handle`) also used to scan per attempt.
+            let exists_start = Instant::now();
+            let mut unique = 0usize;
+            for iteration in 0..lookups {
+                let handle = RESOURCE_HANDLE_BASE + 0x10_0000 + iteration as u32;
+                if !server.object_exists(base, handle) {
+                    unique += 1;
+                }
+            }
+            assert_eq!(unique, lookups);
+            let exists_elapsed = exists_start.elapsed();
+            println!(
+                "scale objects={count} lookups={lookups} scan={} ns/lookup indexed={} ns/lookup speedup={:.0}x handle_generation_check={} ns/op",
+                scan_elapsed.as_nanos() / lookups as u128,
+                index_elapsed.as_nanos() / lookups as u128,
+                scan_elapsed.as_secs_f64() / index_elapsed.as_secs_f64(),
+                exists_elapsed.as_nanos() / lookups as u128,
+            );
+        }
+    }
+
+    /// One AI-scale session's shape: a live baseline of objects stays registered while new
+    /// objects are allocated, looked up and freed at a high rate. The old scan paid the
+    /// baseline's full length on every one of those steps, including the misses
+    /// `generate_resource_handle` performs while picking a fresh handle. Run with
+    /// `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn rm_alloc_lookup_free_cycle() {
+        let baseline = 8_192usize;
+        let cycles = 40_000usize;
+        let base = 0xc1d0_000a;
+        let mut scan_server = empty_server();
+        let mut index_server = empty_server();
+        for server in [&mut scan_server, &mut index_server] {
+            server.clients.alloc_slot().expect("client slot");
+            server.clients[0] = Some(Client {
+                handle: base,
+                owner: 1,
+                pid: 2,
+                generator: 0,
+                share: ShareList::new(),
+            });
+            // The live baseline: channels, contexts, streams and memory objects of a
+            // long-running CUDA/AI session.
+            for index in 0..baseline {
+                let resource = Resource {
+                    client: base,
+                    handle: RESOURCE_HANDLE_BASE + index as u32,
+                    parent: base,
+                    class: 0xc3c0,
+                    internal_class: 0xc3c0,
+                    high_priority: false,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                };
+                server.resource_insert(resource).expect("baseline slot");
+            }
+        }
+        let mut sep = 0usize;
+        let mut sep_scan = 0usize;
+        let scan_start = Instant::now();
+        for iteration in 0..cycles {
+            // Handle generation scans for the next free handle: misses dominate.
+            let candidate = RESOURCE_HANDLE_BASE + 0x100_0000 + iteration as u32;
+            assert!(!scan_server.object_exists(base, candidate));
+            let handle = candidate;
+            let resource = Resource {
+                client: base,
+                handle,
+                parent: base,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            };
+            let slot = scan_server.resource_insert(resource).expect("slot");
+            if scan_server.resource_slot_scan(base, handle).is_some() {
+                sep_scan += 1;
+            }
+            scan_server.resource_clear(slot);
+        }
+        let scan_elapsed = scan_start.elapsed();
+        let index_start = Instant::now();
+        for iteration in 0..cycles {
+            let candidate = RESOURCE_HANDLE_BASE + 0x100_0000 + iteration as u32;
+            assert!(!index_server.object_exists(base, candidate));
+            let handle = candidate;
+            let resource = Resource {
+                client: base,
+                handle,
+                parent: base,
+                class: 0xc3c0,
+                internal_class: 0xc3c0,
+                high_priority: false,
+                invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
+            };
+            let slot = index_server.resource_insert(resource).expect("slot");
+            if index_server.resource_slot(base, handle).is_some() {
+                sep += 1;
+            }
+            index_server.resource_clear(slot);
+        }
+        let index_elapsed = index_start.elapsed();
+        assert_eq!(sep, sep_scan);
+        println!(
+            "churn cycles={cycles} live_objects={} (baseline {baseline}) scan={:.1} ms ({} ns/cycle) indexed={:.1} ms ({} ns/cycle) speedup={:.0}x",
+            baseline + 1,
+            scan_elapsed.as_secs_f64() * 1e3,
+            scan_elapsed.as_nanos() / cycles as u128,
+            index_elapsed.as_secs_f64() * 1e3,
+            index_elapsed.as_nanos() / cycles as u128,
+            scan_elapsed.as_secs_f64() / index_elapsed.as_secs_f64(),
+        );
     }
 }

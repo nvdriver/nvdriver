@@ -182,3 +182,54 @@ Captured full side-by-side 2-GPU VFIO BAR0 snapshots (`0000:b2:00.0` + `0000:b3:
 - **Measured result:** `0x20344` remained `0x43` (`67`) because `0x20324 = 0x8f` requires **Priv Level 3 (HS-signed PMU VOLT overlay)**, blocking both CPU Level-0 and PMU SEQ Level-2 writes.
 - **Decision:** **REVERT** Level-2 PMU SEQ `VID0_PWM` attempt; **KEEP** `v100_p0_gpc_ndiv=172` (`1290 MHz`, stock V100 base clock) all-bin-safe default (`b88fc06`), which passes 8-GPU PyTorch DDP (`497,072 tok/s`, `275.4 TFLOPS`, `0.0e+00` weight diff), 8-GPU layer-split `llama.cpp` (`30,170 tok/s` `pp512`, `492.3 tok/s` `tg128`), and 8-GPU simultaneous GEMM (`775.1 TFLOPS` FP16 / `103.4 TFLOPS` FP32) with `TAINT = 12288`. Full dynamic >1290 MHz V/F scaling across all silicon bins requires uploading the VBIOS `VOLT`/`PERF` boardobj tables to PMU `RM_PMU_UNIT_VOLT` (Level-3 HS overlay).
 
+
+---
+
+## Round 5: RM API Path Optimizations (offline, driver CPU time)
+
+Round 1–4 optimized GPU-side clocks and register sequences. This round targets the **driver-side CPU cost of the RM API hot path**, which is what the persistent `cuda_graph_50ops_us` / `eager_launch_us` gaps against stock are made of, and what an AI session pays thousands of times per second: every kernel launch, memory map, context sync and stream event becomes `NV_ESC_RM_CONTROL`/`RM_ALLOC`/`RM_FREE` ioctls on the control node.
+
+### R5-01: `(client, handle) -> slot` index over the RM resource slab
+- **Hypothesis & evidence:** `Server::resource_slot` resolved every object with
+  `self.resources.iter().position(...)` — a linear scan of the whole resource slab, so
+  `object()`, `control_target()`, `object_exists()`, `share_check()`, `generate_resource_handle()`
+  and every alloc/free lookup were O(object count). The suite's own scale case
+  (`cuda-rm-dynamic-scale-stress`: 3,200 × 2 MiB buffers + 72 contexts + 3,456 streams +
+  13,824 events ≈ 16.7 k live objects) therefore paid ~50 µs per ioctl in lookup alone,
+  and the cost grows linearly with session size — exactly the profile of an AI workload
+  that holds thousands of buffers and streams open.
+- **Files touched:** `src/nvidia/src/rmapi/server.rs` (index + `resource_store` /
+  `resource_clear` / `resource_insert` at the six mutation sites), plus
+  `#[ignore]`d benchmarks in the same file
+  (`rm_resource_lookup`, `rm_resource_lookup_scale`, `rm_alloc_lookup_free_cycle`).
+- **Baseline vs. candidate** (release build, host `debian`, 20 000 lookups per row;
+  the old path is measured on the same built object through `resource_slot_scan`):
+
+  | RM objects | scan (old) | indexed (new) | speedup |
+  |---:|---:|---:|---:|
+  | 1 000 | 17 168 ns/lookup | 119 ns/lookup | **144×** |
+  | 4 000 | 69 245 ns/lookup | 167 ns/lookup | **413×** |
+  | 12 000 | 183 831 ns/lookup | 110 ns/lookup | **1 669×** |
+  | 20 000 | 344 238 ns/lookup | 111 ns/lookup | **3 080×** |
+
+  Handle generation's `object_exists` miss-check (was O(N) per attempt): 138 ns @1k,
+  140 ns @4k, 126 ns @12k, 122 ns @20k — flat, i.e. O(1).
+
+  End-to-end alloc→look-up→free churn with 8 192 live objects
+  (`rm_alloc_lookup_free_cycle`, 40 000 cycles): **384 052 → 99 576 ns/cycle (3.9×)**.
+
+  Reproduce with
+  `cargo test -p nv-rs-core --lib rmapi::server::benches -- --ignored --nocapture`
+  (the three benchmarks are `#[ignore]`d so they never slow the gate; absolute numbers
+  vary per host, the scaling gap does not).
+- **Correctness:** lookups stay exact by construction. The probe returns `Hit` (verified
+  against the slab), `Miss` (definitive on a complete index) or `Stale`; `Stale` falls
+  back to the original scan, and any failure to record an index update sets
+  `resource_index_incomplete`, which disables the fast path until a successful resize
+  repairs it — so a partially-built index can never answer a miss for an object that
+  exists. 14 tests cover 4 k-object scan/index agreement, remove/re-insert churn,
+  tombstone reclamation, stale-entry fallback, the incomplete flag and growth.
+  `tools/validate_all.sh --offline` = 35 PASS / 2 SKIP / 0 FAIL (1 296 tests) is unchanged.
+- **Decision:** **KEEP** — the lookup path's asymptotics change from O(object count) to
+  O(1) with a verified fast path and a scan fallback; no behavior change is observable
+  from userspace other than lower driver CPU time per RM API call.

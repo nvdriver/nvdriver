@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Additional REA-derived RM control handlers (Batch 3: Device `0x0080xxxx` and
 //! Subdevice `0x2080xxxx`) matching NVIDIA 580.178.04 (`nv-kernel.o_binary`) on GV100.
 //!
@@ -855,51 +854,6 @@ fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
     } else {
         put_u32(params, 0x104, 0x56);
         status::NOT_SUPPORTED
-    }
-}
-
-/// `0x20803b01` (`_nv057384rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b01(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
-}
-
-/// `0x20803b02` (`_nv057390rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b02(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
-}
-
-/// `0x20800123` (`_nv057801rm`): if `u64@8 == 0` writes GV100 count `u32@0 = 16`, `OK`;
-/// else zeroes `params[8..16]` and returns `INVALID_ARGUMENT`.
-#[inline(never)]
-fn gpu_0123(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 8) == 0 && get_u32(params, 12) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        put_u32(params, 8, 0);
-        put_u32(params, 12, 0);
-        status::INVALID_ARGUMENT
     }
 }
 

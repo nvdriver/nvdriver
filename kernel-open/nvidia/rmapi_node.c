@@ -143,7 +143,6 @@ extern void nv_rs_gpu_nice_get_policy(void *node, u32 *auto_out, u32 *desktop_ou
                                       u32 *pids_out, u32 *tsgs_out);
 extern void nv_rs_gpu_nice_refresh_fallbacks(void *node);
 extern int nv_rs_gpu_nice_get_row(void *node, u32 index, struct nv_rs_gpu_nice_row *out);
-extern u32 nv_rs_gpu_nice_active_count(void *node);
 extern bool nv_rs_gpu_nice_has_tracked(void *node);
 extern u32 nv_rs_gpu_nice_list_pids(void *node, u32 *out_pids, u32 cap);
 extern int nv_rs_gpu_nice_query_pid(void *node, u32 pid, u64 live_start_time, u32 *uid_out,
@@ -564,7 +563,6 @@ void *nv_rs_alloc_reg_find(u64 token);
 void *nv_rs_alloc_reg_retain(u64 token);
 bool nv_rs_alloc_reg_mark_freed_and_put(u64 token, void **out_ptr);
 bool nv_rs_alloc_reg_put_ptr(void *alloc_ptr);
-void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx);
 u64 nv_rs_alloc_reg_total_pages(void);
 void *nv_rs_alloc_reg_pop_any(void);
 void nv_rs_alloc_reg_release_storage(void);
@@ -1501,7 +1499,6 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
-u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
@@ -1863,23 +1860,14 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
     return rc;
 }
 
-/* Resolves the physical address of one 4 KiB page of a 0x3e system-memory allocation. */
-u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
-{
-    struct nv_rs_rmapi_alloc *alloc;
-    u32 rc = 0;
-
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || !phys || page_index >= alloc->count)
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-    else
-        *phys = (u64)page_to_phys(alloc->pages[page_index]);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    return rc;
-}
-
-/* Resolves (and lazily IOMMU/DMA-maps) one 4 KiB page of a system-memory allocation for `gpu_id`. */
+/* Resolves (and lazily IOMMU/DMA-maps) one 4 KiB page of a system-memory allocation for `gpu_id`.
+ *
+ * Stock 620.73.04 `nvGpuOpsBuildExternalAllocPhysAddrs` asks the memory descriptor for the
+ * addresses of the *mapping* GPU with `AT_GPU`
+ * (`src/nvidia/src/kernel/rmapi/nv_gpu_ops.c`), and `memdescGetPteArrayForGpu` returns the
+ * IOMMU/IOVA array when that GPU has an IOVASPACE mapping and the plain physical array
+ * otherwise. This helper therefore has to answer with the GPU-visible address, not the CPU
+ * physical one; the plain physical address is never what UVM asks for here. */
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -3227,28 +3215,6 @@ void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id)
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
         nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);
     mutex_unlock(&nv_rs_rmapi_lock);
-}
-
-u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
-{
-    u32 chid = 0;
-    u32 tsg_id = 0;
-    u32 diag[3] = {0, 0, 0};
-    u32 notified = 0;
-    char bdf[32];
-
-    if (!nv_rs_rmapi_state || !inst_ptr)
-        return 0;
-    snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0",
-             (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu);
-    mutex_lock(&nv_rs_rmapi_lock);
-    notified = nv_rs_rmapi_rc_recover_fault(gpu_id, inst_ptr, xid_code, &chid, &tsg_id, diag);
-    mutex_unlock(&nv_rs_rmapi_lock);
-    pr_err("NVRM: Xid (PCI:%s): %u, pid=%d, name=%s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
-           bdf, xid_code, task_pid_nr(current), current->comm,
-           chid, tsg_id, (unsigned long long)fault_va,
-           (unsigned long long)inst_ptr, notified, diag[0], diag[1], diag[2]);
-    return notified;
 }
 
 static void nv_rs_rmapi_probe_cpu_info(void *state)

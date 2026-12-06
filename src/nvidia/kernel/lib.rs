@@ -18,6 +18,8 @@ mod devinit_bringup;
 #[allow(dead_code)]
 mod dma;
 #[allow(dead_code)]
+mod drm_ffi;
+#[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]
 mod fault_owner;

@@ -2586,6 +2586,21 @@ fn ctrl_ext3_and_ctrl_ext4_rea_verified_handlers() {
         ctrl_ext4::dispatch(ctrl_ext4::CMD_PERF_E0_E0D6, &mut be0d6),
         Some(status::OK)
     );
+    // [T1_UNICORN] oracle (`0x2080e0d6(unsup)`, `_nv058367rm`): a requested
+    // entry with a non-zero id is not supported by the original driver.
+    be0d6[4] = 1;
+    assert_eq!(
+        ctrl_ext4::dispatch(ctrl_ext4::CMD_PERF_E0_E0D6, &mut be0d6),
+        Some(status::NOT_SUPPORTED)
+    );
+    // An empty request list is not supported either (multi-state oracle:
+    // `nonzero_one` state -> NOT_SUPPORTED).
+    be0d6[1] = 0;
+    be0d6[4] = 0;
+    assert_eq!(
+        ctrl_ext4::dispatch(ctrl_ext4::CMD_PERF_E0_E0D6, &mut be0d6),
+        Some(status::NOT_SUPPORTED)
+    );
 
     // 11. Zero-fill controls in ctrl_ext3 & ctrl_ext4
     let mut b0aaf = [0xAAu8; 3];
@@ -2617,6 +2632,18 @@ fn ctrl_ext5_and_ext6_rea_verified_handlers() {
         Some(status::INVALID_REQUEST)
     );
     b1[0] = 1;
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_INTERNAL_2007, &mut b1),
+        Some(status::INVALID_STATE)
+    );
+    // [T1_UNICORN] oracle (`0x00802007(A)`, `_nv022235rm`): every non-zero
+    // selector answers INVALID_STATE, not OK.
+    b1[0] = 0xAA;
+    assert_eq!(
+        ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_INTERNAL_2007, &mut b1),
+        Some(status::INVALID_STATE)
+    );
+    b1[0] = 2;
     assert_eq!(
         ctrl_ext5::dispatch(ctrl_ext5::CMD_DEV_INTERNAL_2007, &mut b1),
         Some(status::INVALID_STATE)

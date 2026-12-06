@@ -93,7 +93,7 @@
   "instance_backing_evidence": "reports/vm-instance-backing.json",
   "gpu_lifetime_evidence": "reports/gpu-lifetime-validation.json",
   "gpu_lifetime_protocol_implemented": true,
-  "production_system_memory_ffi_integrated": true,
+  "production_system_memory_ffi_integrated": false,
   "gpu_cleanup_retry_guest_cases": 4,
   "gpu_timer_sampling_evidence": "reports/gpu-timer-validation.json",
   "original_instruction_timer_vectors": 216,
@@ -367,5 +367,6 @@
     "actual_physical_GPU_factory_constructed": false,
     "GPU_execution": false,
     "CUDA_supported": false
-  }
+  },
+  "production_system_memory_ffi_note": "The nv_rs_sysmem_* C ABI (kernel-open/nvidia/system_memory_bridge.h) is a ported DMA-backed system-memory owner with a recorded contract (reports/system-memory-recovery.json) and a host/guest fixture consumer (tools/test_system_memory_bridge.sh), but the shipped production RM class 0x3e path still uses the Rust provider in src/nvidia/kernel/rmapi_memory.rs, so no production C caller exists yet. tools/check_unwired_ffi.py reports these exports as test-only rather than unwired."
 }

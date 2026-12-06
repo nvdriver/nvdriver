@@ -343,20 +343,6 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_put_ptr(alloc_ptr: *mut c_void) -> bool
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_alloc_reg_for_each(
-    cb: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
-    ctx: *mut c_void,
-) {
-    let Some(cb) = cb else {
-        return;
-    };
-    let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
-    for rec in slots.iter().flatten() {
-        unsafe { cb(rec.ptr as *mut c_void, ctx) };
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_total_pages() -> u64 {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
     ledger.total_pages()

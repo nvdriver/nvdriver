@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Additional REA-derived RM control handlers (Batch 4: Device `0x0080xxxx` and
 //! Subdevice `0x2080xxxx`) matching NVIDIA 580.178.04 (`nv-kernel.o_binary`) on GV100.
 //!
@@ -474,30 +473,6 @@ fn perf_e06c(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080e0d6` (`_nv058367rm`): `params[0] == 0` -> `INVALID_STATE` (`0x40`);
-/// `params[1] > 8` -> `INVALID_ARGUMENT`; any entry `params[4 + i*8] != 0` -> `NOT_SUPPORTED`; else `OK`.
-#[inline(never)]
-fn perf_e0d6(params: &mut [u8]) -> NvStatus {
-    if params.len() < 68 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if params[0] == 0 {
-        return status::INVALID_STATE;
-    }
-    let cnt = params[1] as usize;
-    if cnt > 8 {
-        return status::INVALID_ARGUMENT;
-    }
-    let mut i = 0;
-    while i < cnt {
-        if params[4 + i * 8] != 0 {
-            return status::NOT_SUPPORTED;
-        }
-        i += 1;
-    }
-    status::OK
-}
-
 /// `0x20804101` (`_nv057750rm`): zeroes 8 B and writes `u32@0 = 1`, returns `OK`.
 #[inline(never)]
 fn hshub_4101(params: &mut [u8]) -> NvStatus {
@@ -506,18 +481,6 @@ fn hshub_4101(params: &mut [u8]) -> NvStatus {
     }
     put_u32(params, 0, 1);
     put_u32(params, 4, 0);
-    status::OK
-}
-
-/// `0x20808545` (`_nv058651rm`): reads thermal policy index `u32@0`, writes `u32@4` and `u32@8`, `OK`.
-#[inline(never)]
-fn therm_8545(params: &mut [u8]) -> NvStatus {
-    if params.len() < 12 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let val = if get_u32(params, 0) == 0 { 0x100 } else { 1 };
-    put_u32(params, 4, val);
-    put_u32(params, 8, val);
     status::OK
 }
 
@@ -707,22 +670,43 @@ fn clk_9042_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080e0d6`: `byte0 == 0` -> `INVALID_STATE`, `byte1 > 8` -> `INVALID_ARGUMENT`,
-/// `byte1 == 0` -> `NOT_SUPPORTED`, else `OK`.
+/// `0x2080e0d6` (`_nv058367rm`): `byte0 == 0` -> `INVALID_STATE`, `byte1 > 8` -> `INVALID_ARGUMENT`,
+/// `byte1 == 0` -> `NOT_SUPPORTED`, any requested entry `u32@(4 + i*8) != 0` -> `NOT_SUPPORTED`,
+/// else `OK`.
+///
+/// The per-entry scan is required by the [T1_UNICORN] oracle recorded in
+/// `tools/mock_gv100_diff.py` (`dev_cases`): `0x2080e0d6(unsup)`
+/// (`params = 01 01 00 00 01`, i.e. one requested entry with a non-zero id)
+/// returns `NOT_SUPPORTED` (`0x56`) in the original driver. The multi-state
+/// RM control oracle only covered `byte1 == 0` (`NOT_SUPPORTED`) and
+/// `byte1 > 8` (`INVALID_ARGUMENT`), so the entry scan was dropped when the
+/// stateful handler was introduced.
 #[inline(never)]
 fn perf_e0d6_ms(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
     if params[0] == 0 {
-        status::INVALID_STATE
-    } else if params[1] > 8 {
-        status::INVALID_ARGUMENT
-    } else if params[1] == 0 {
-        status::NOT_SUPPORTED
-    } else {
-        status::OK
+        return status::INVALID_STATE;
     }
+    let cnt = params[1] as usize;
+    if cnt > 8 {
+        return status::INVALID_ARGUMENT;
+    }
+    if cnt == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let mut i = 0;
+    while i < cnt {
+        if 4 + i * 8 + 4 > params.len() {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if get_u32(params, 4 + i * 8) != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        i += 1;
+    }
+    status::OK
 }
 
 /// `0x2080e61e`: `u32@0 == 0xffffffff` -> `NOT_SUPPORTED`, else `INVALID_ARGUMENT`.

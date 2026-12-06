@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Additional REA-derived RM control handlers (Batch 5: Device `0x0080xxxx` and
 //! Subdevice `0x2080xxxx`) matching NVIDIA 580.178.04 (`nv-kernel.o_binary`) on GV100.
 //!
@@ -511,6 +510,13 @@ fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
 
 /// `0x00802007` (`_nv022235rm`): `params[0] == 0` -> `INVALID_REQUEST` (`0x3f`),
 /// else `INVALID_STATE` (`0x40`) on GV100.
+///
+/// [T1_UNICORN] oracle (`tools/mock_gv100_diff.py`, `ext56_cases`):
+/// `0x00802007(0)` -> `0x3f`, `0x00802007(A)` -> `0x40` for `_nv022235rm`.
+/// The multi-state RM control oracle only exercised `params[0] ∈ {0, 1}`, which
+/// is why the previous inline dispatch arm (`0 -> INVALID_REQUEST`,
+/// `1 -> INVALID_STATE`, everything else `-> OK`) survived the upgrade: it
+/// answered `OK` for every other non-zero selector instead of `INVALID_STATE`.
 #[inline(never)]
 fn dev_2007(params: &mut [u8]) -> NvStatus {
     if params.is_empty() {
@@ -602,19 +608,6 @@ fn dev_fifo_1713(params: &mut [u8]) -> NvStatus {
     params[0] = 6;
     params[1] = 32;
     status::OK
-}
-
-/// `0x00801714` (`_nv022193rm`): `u32@0 == 0` -> `OK`, else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn check_u32_0_ok_inv(params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0) == 0 {
-        status::OK
-    } else {
-        status::INVALID_ARGUMENT
-    }
 }
 
 /// `0x00809908` (`_nv022256rm`): `u32@0 == 0` -> `INVALID_ARGUMENT`, else `OK`.
@@ -777,17 +770,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_DEV_FIFO17_1707 => dev_fifo_1707(params),
         CMD_DEV_FIFO17_1713 => dev_fifo_1713(params),
         CMD_DEV_FIFO17_1714 => dev_fifo_1714(params),
-        CMD_DEV_INTERNAL_2007 => {
-            if params.is_empty() {
-                status::INVALID_PARAM_STRUCT
-            } else {
-                match params[0] {
-                    0 => status::INVALID_REQUEST,
-                    1 => status::INVALID_STATE,
-                    _ => status::OK,
-                }
-            }
-        }
+        CMD_DEV_INTERNAL_2007 => dev_2007(params),
         CMD_DEV_INTERNAL_2009 => dev_2009(params),
         CMD_DEV_PERF99_9905 => zero_and_return(params, 1, status::OK),
         CMD_DEV_PERF99_9906 => zero_and_return(params, 1, status::OK),

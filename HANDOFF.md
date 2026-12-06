@@ -1,10 +1,225 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC** below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-05 UTC** below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0. Latest status (2026-12-01 19:46 UTC)
+## 0. Latest status (2026-12-05 UTC)
+
+- **BUG AUDIT + FULL OPEN DRIVER-OWNED DRM/NVKMS STACK + LATEST-RELEASE SUPPORT, ALL
+  OFFLINE-VERIFIED** (this round: `tools/validate_all.sh --offline` = **34 PASS / 3 SKIP /
+  0 FAIL**, `1295` tests passed / 0 failed, `clippy -D warnings` and `fmt` clean, all four
+  modules build and `check_kernel_module.py` is green). Host used for this round had no
+  kernel build tree and no NVIDIA hardware; every claim below is source-level, build-level,
+  test-level, or reference-source evidence, and no GPU was touched.
+- **Audit findings fixed.**
+  - **Guest-VM harness lost all userspace markers on hosts without a working `mknod`:**
+    `tools/vm/build_initramfs.sh` stages `/dev/console` with `sudo -n mknod`, and when that
+    fails (this host has no passwordless sudo) the initramfs carried a *regular file* there,
+    so the kernel's early `open("/dev/console")` failed, init had no stdio, and every
+    userspace marker (`NV_RS_VM_MODULE_LOADED_*`, `NV_RS_VM_RMAPI_PASS`,
+    `NV_RS_VM_CLEAN_UNLOAD_*`) silently vanished — `guest`/`guest_iommu`/`result_gate` failed
+    with false failures while the in-kernel tests still passed. The init script now
+    re-attaches stdio from devtmpfs (`exec < /dev/console > /dev/console 2>&1`) right after
+    mounting it; `guest` and `guest_iommu` both **PASS** on this host.
+  - **`tools/check_unwired_ffi.py` reported 2 unwired exports + 1 dead C helper** after the
+    previous round's drift: `nv_rs_gpu_nice_active_count` (Rust export with only a C `extern`
+    declaration), `nv_rs_alloc_reg_for_each` (Rust export with only a C prototype), and
+    `nv_rs_rmapi_handle_rc_fault` (C helper whose only RC-recovery path is the UVM node's
+    direct `nv_rs_rmapi_rc_recover_fault` call). All three removed (definitions, prototypes,
+    header declaration, and both keep-lists): **232 exports, 0 unwired, 0 dead helpers**.
+  - **RM resource lookups were O(object count).** Every `NV_ESC_RM_CONTROL`/`ALLOC`/`FREE`
+    resolved `(client, handle)` by linearly scanning the whole resource slab, so an AI-scale
+    workload (the suite's own stress case is 3,200 buffers + 72 contexts + 3,456 streams +
+    13,824 events) paid an O(N) scan on every kernel launch, memory map and sync. `Server`
+    now keeps an open-addressed `(client, handle) -> slot + 1` index
+    (`src/nvidia/src/rmapi/server.rs`): `resource_slot` answers from it in O(1), **verifies**
+    the indexed entry against the slab, and degrades to the original scan when they disagree,
+    so a missed index update can never return a foreign object. Inserts grow/rehash at
+    half load; deletions leave tombstones and rehash when tombstones dominate. Four new tests
+    cover 4k-object scans, remove/reinsert churn, stale-entry fallback and growth.
+- **Full open, driver-owned DRM + NVKMS stack (the "no closed `nvidia-drm.ko`" direction).**
+  - **`kernel-open/nvidia-drm/nvidia_rs_drm.c` rewritten** (~1,800 lines) from a 6-ioctl
+    stub into a complete DRM driver: **all 31 `DRM_IOCTL_NVIDIA_*` commands** (`0x00`–`0x1e`)
+    with the exact 580.178.04/620.73.04 numbers and UAPI layouts (compile-time
+    `_Static_assert`s pin the four core-mirrored structs), a real **atomic KMS pipeline**
+    (per-head connector/encoder/primary+cursor plane/CRTC built from the core's display
+    summary, EDID-driven mode lists parsed from the core's EDID and classified
+    HDMI-vs-DisplayPort through the CTA-861 VSDB IEEE OUI, VESA fallback modes when no EDID,
+    VRR/V-blank event plumbing), **GEM objects** backed by `dma_alloc_coherent` with
+    PRIME export/import, userspace-page import (`get_user_pages` + `sg_alloc_table_from_pages`),
+    mmap, `NVIDIA_SYNCOBJ_GET_SYNCFD` via `drm_syncobj_find_fence` + `sync_file_create`,
+    CRC32/V2 readback, dpy-id/connector-id translation, the dpy permission registry, and
+    per-file permission release on close.
+  - **`kernel-open/nvidia-modeset/nvidia_rs_modeset.c` rewritten** from a zero-content
+    ALLOC_DEVICE stub into the real NVKMS ioctl surface: ALLOC_DEVICE reports the GPU's true
+    head/disp counts from the core, FREE_DEVICE, QUERY_DISP, SET_MODE, FLIP,
+    REGISTER/UNREGISTER_SURFACE, GRANT/ACQUIRE/RELEASE_SURFACE, GRAB/RELEASE_OWNERSHIP,
+    GRANT/ACQUIRE/REVOKE_PERMISSIONS, QUERY_DPY_CRC32, with the stock `0`/`-EPERM` reject for
+    everything the hardware model does not implement.
+  - **Rust core state machine** `src/nvidia/src/gpu/drm.rs`: per-GPU display registry
+    (heads/disps/SORs/page-kind facts), GEM surface registry with `NV_GEM_OBJECT_*`
+    classification, head mode/flip/CRC state, and the dpy permission registry — 6 unit tests.
+  - **Kernel C-ABI bridge** `src/nvidia/kernel/drm_ffi.rs` exports 16 `nv_rs_drm_*` entry
+    points under the RM API lock, with 4 tests driving them through the real call path
+    (null-pointer guards, dev-info, surface lifecycle incl. the armed-surface refusal,
+    permissions). Export wiring is complete in both directions: `nv_rs_drm_*` in
+    `kernel-open/nvidia/drm_iface_exports.c` (new), the four previously-unexported
+    `nv_rs_modeset_{register,unregister}_gpu`/`notify_{suspend,resume}` in
+    `modeset_iface_exports.c`, and the `-u` keep-list in `src/nvidia/Makefile`.
+  - **Display registration is per-GPU now:** `configure_live_display(gpu_id, boot0, fuse)`
+    resolves the GPU id from the node's own minor→gpu-id table and registers the display
+    summary (head/SOR counts from the per-family `DisplayProfile`, page-kind facts with the
+    stock `page_kind_generation = 2 iff genericPageKind == 0x06` rule and `sector_layout = 1`)
+    so headless/datacenter parts get a render-only node exactly like stock on V100/A100.
+  - **Codegen-gate discipline observed:** the two new shapes that made LLVM emit `memset`/
+    `memcpy` (a 288-byte struct copy across the FFI and the multi-kilobyte `DrmDevice` reset)
+    were rewritten to the gate-accepted forms (borrow instead of copy; field-wise reset from
+    `Self::new()`), restoring `no_unsupported_GOT_relocations: true` with
+    `largest_stack: 1016` unchanged.
+- **Latest NVIDIA release (`620.85.02`, 2026-12-02) is verified and reported.**
+  - Diffing the `620.85.02` tag against the `620.73.04` reference tree proves the protocol
+    this driver implements is unchanged in it: `rpc_global_enums.h`, `mctp_format.h`,
+    `gmcapi_*.h`, the whole `kernel-open/nvidia-drm` and `src/nvidia-modeset/interface`
+    NVKMS/DRM UAPI surface, `uvm_ioctl.h`, and both `nv-pci-table.h` tables are identical
+    (only kernel-compat headers, PCI/DMA lifecycle, kernel-internal UVM files and
+    `flcnretval.h` changed).
+  - `auto_default_version_for_abi` now reports **`620.85.02`** for the R620 ABI, the
+    oracle accepts the tag, and `reports/gsp-620-release-conformance.json` records the last
+    verified tag (106 C-header/Rust constant fields, 0 diffs, against both 620.73.04 and
+    620.85.02). A new test pins the negotiation: permissive and strict clients at
+    `620.85.02`, `620.85`, and `620.100.07` negotiate as the stock version rules require.
+- **No hardware was touched** (no GPU command, module load, reset, rebind or reboot); the
+  only environment work was rebuilding a kernel build tree (`linux-headers`/`linux-kbuild`
+  extracted user-level plus `scripts/basic/Makefile` from the matching kernel.org source)
+  so the module gates could run on this host.
+
+## Previous status (2026-12-02 UTC)
+
+- **UNWIRED-CODE AUDIT ROUND (access-bits wiring + genuinely-dead-code removal + bidirectional C-ABI audit tool):**
+  - **R620 access-bits entry points wired end-to-end.** `nvUvmInterfaceAccessBitsBufAlloc` /
+    `Free` / `Dump` now have Rust FFI handlers (`src/nvidia/kernel/uvm_interface_ffi.rs`),
+    dispatch entries (`src/nvidia/src/uvm/interface_dispatch.rs`), an ABI declaration
+    (`src/nvidia/src/uvm/interface_abi.rs`), the C bridge export set
+    (`kernel-open/nvidia/uvm_iface_exports.c`, `kernel-open/uvm_bridge/uvm_bridge.c`,
+    `kernel-open/uvm_bridge/nv_uvm_abi.h`) and a static-assert conformance gate
+    (`tools/check_uvm_symbol_conformance.py`, now **79** handlers).  Semantics are pinned to
+    NVIDIA tag 620.73.04: **alloc succeeds on access-bits architectures**, **dump fails closed
+    with `NV_ERR_NOT_SUPPORTED`**, and **free releases the handle**.  All three CRCs match
+    stock 620 exactly (`0x0161a89d` / `0xab5adb2f` / `0xd7da473e`).
+  - **New bidirectional C-ABI audit tool `tools/check_unwired_ffi.py`** (wired into
+    `tools/validate_all.sh` as the `unwired_ffi` step).  It proves, in both directions:
+    every Rust `#[no_mangle] extern "C"` export has a consumer (C call, Rust call, or a
+    documented retained exception); every `-u nv_rs_*` keep-list entry in
+    `src/nvidia/Makefile` names an export that exists **and** every export is in that list
+    (a Rust export missing from it is garbage-collected out of `nvidia_rs.ko`); every
+    `nv_rs_*` C prototype resolves to a Rust export or a C definition; and every non-static
+    `nv_rs_*` C function in `kernel-open/` has a caller.  Current result:
+    **188 FFI exports, 265 C helpers, 0 unwired exports, 0 dead C helpers, 0 stale
+    prototypes, 0 stale keep-list entries** (`reports/unwired-ffi-validation.json`).
+  - **Genuinely dead code removed.**
+    - Rust FFI: `nv_rs_gpu_pm_is_suspended` (no C consumer, absent from the `-u` keep-list);
+      and the repo-invented `nv_rs_modeset_register_irq_callback` /
+      `nv_rs_modeset_unregister_irq_callback` / `nv_rs_modeset_dispatch_irq` (zero C
+      consumers, no stock `nvidia_modeset_callbacks_t` counterpart).  `PmState::is_suspended`
+      / `is_runtime_suspended` were reworked to take a raw flags word so the production
+      state-machine steps use them, and `DispIrqRegistry` was repurposed from the deleted
+      user-callback table to per-head RG-line state.
+    - C: `nv_rs_rmapi_os_page_phys` and `nv_rs_uvm_cpu_to_phys` (definitions + prototypes).
+      `nv_rs_rmapi_os_page_dma` is kept and is the correct helper: stock 620
+      `nvGpuOpsBuildExternalAllocPhysAddrs` asks the descriptor for the *mapping* GPU's
+      `AT_GPU` addresses (IOMMU/IOVA preferred, plain physical as fallback), so the plain
+      physical address is never what UVM asks for.
+  - **`NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK` (`0x00730402`) is now wired** to
+    `DispIrqRegistry::set_rg_line_callback`.  The contract was recovered from the **recorded
+    original 580 module text** in `reports/original-live-init-pt-3/runtime-code/kcore`
+    (`_nv025438rm` @ `0xffffffffc1de6270`, 1104 B) because the closed 580 binary is not on
+    this host and REA has no open original-binary target: `head >= 8` → `0x1f`; only the
+    **low byte** of `enable` is used; an incoming byte equal to the stored byte is an
+    `NV_OK` no-op; `enable == 0` clears the head's 264-byte record; `rg_line_num` is
+    forwarded without a range check.  Full derivation:
+    `reports/nv0073-rg-line-callback-original-580.md`.  New kcore-only helpers:
+    `tools/extract_kcore_bytes.py`, `tools/analyze_kcore_function.py`,
+    `tools/resolve_kcore_calls.py` (read-only; they never open `/proc/kcore`).
+  - **`reports/implementation-status.json` corrected:** `production_system_memory_ffi_integrated`
+    is now `false` with a note.  The 11 `nv_rs_sysmem_*` exports are a real, gated C ABI
+    contract (`tools/check_kernel_module.py:96`, `src/nvidia/kernel/verify-object.py:52-54`)
+    exercised by `tests/dma-mock/system_memory_ffi.c` and `tests/vm/edu_adapter_test.c`, but the
+    shipped production RM class `0x3e` path still uses the Rust provider in
+    `src/nvidia/kernel/rmapi_memory.rs`, so there is no production C caller.  The audit tool
+    reports them as *test-only*, not unwired.
+  - **The audit tool also guards against blanket dead-code suppression.**  A file-level
+    `#![allow(dead_code)]` hides every unused handler in that file, which is exactly how the
+    unused `0x20803b01` / `0x20803b02` / `0x20800123` / `0x2080e0d6` / `0x20808545` handlers in
+    `src/nvidia/src/rmapi/ctrl_ext{3,4,5,6}.rs` survived for so long.  The check
+    `no_file_level_dead_code_suppression` now fails the gate if one comes back; the remaining
+    *item-level* `#[allow(dead_code)]` annotations (RM-side bookkeeping slots whose fields are
+    written but not read back) are listed in the report so they stay auditable.
+  - **Conformance tools can now target an explicit stock module set.**
+    `tools/check_uvm_symbol_conformance.py` and `tools/check_modeset_symbol_conformance.py`
+    accept `--stock-uvm-ko` / `--stock-modeset-ko` / `--stock-drm-ko` / `--stock-nvidia-ko`
+    (plus env overrides and `--allow-crc-difference`), and `make uvm-bridge` /
+    `make modeset-bridge` forward them through `UVM_CONFORMANCE_ARGS` /
+    `MODESET_CONFORMANCE_ARGS`.  The modeset tool also now implements the stock-pair
+    `nvKmsKapi*` CRC self-consistency check its docstring already promised.
+    Cross-version run against a locally built stock **620.73.04** set
+    (`/var/tmp/nv620/tree/kernel-open/`): **PASS** — 71/79 UVM CRCs exact plus 8
+    attributable upstream changes, and 1 attributable modeset CRC change
+    (`nvidia_get_rm_ops`, because stock 620 added `NvBool reset_aware` to
+    `nvidia_modeset_rm_ops_t::open_gpu`/`close_gpu`).  Details:
+    `reports/stock-620-symbol-conformance.md`,
+    `reports/uvm-symbol-conformance-r620.json`,
+    `reports/modeset-symbol-conformance-r620.json`.
+  - **`tools/validate_all.sh` now resolves ONE kernel build tree** and exports it to every
+    step.  `utils.mk` auto-enables the kernel mitigation flags (retpoline / rethunk / IBT /
+    SLS / kCFI) from the target kernel's `.config`, so building the Rust crates against one
+    tree and auditing them against another makes rustc refuse to mix them
+    ("mixing `-Zretpoline` will cause an ABI mismatch").  Set `KERNEL_OUTPUT` (and
+    `KERNEL_SOURCES`) to a prepared tree; the script now fails fast with a clear message
+    when it cannot find one.
+  - Two latent kernel-target-only Rust warnings fixed: a duplicated `#[inline(never)]` in
+    `kernel/pmu_bringup.rs` and an unused `mut` in `kernel/adapter_start.rs`.
+  - **Codegen constraint worth remembering:** the 620 access-bits allocator returns the
+    1040-byte `UvmGpuAccessBitsBufferAlloc` by value, so the FFI fills the caller's struct
+    field by field with `write_volatile`.  Copying the masks out of the returned sret
+    temporary (instead of writing the zero constants) makes LLVM lower the copy to
+    `memcpy`/`memset`, and `tools/check_kernel_module.py` then fails on
+    `no_naked_ret_under_rethunk` / `no_unhardened_sls_return` /
+    `no_unsupported_GOT_relocations` / `bounded_fixed_function_stack` (largest stack jumps
+    1016 -> 2104 B).  The constant-zero form is required; the reason is recorded in a
+    comment next to the stores.
+  - **Validation portability fixes in `tools/validate_all.sh` and two fixtures.**
+    The script now also puts the kernel tree's companion sysroot `usr/bin` / `usr/sbin` on
+    `PATH` (that is where `pahole` — needed for BTF generation — and `modinfo` live in a
+    packaged kernel-header tree), `tools/test_timeout_runtime.sh` falls back to `grep -E`
+    when ripgrep is absent, and `tools/test_native_compute.sh` accepts
+    `NV_RS_COMPUTE_CLASSES_DIR` to point at the open-gpu-doc `classes/compute` copy when the
+    default `/home/geodd/...` reference tree is absent.
+  - **Validation result on this host:** `tools/validate_all.sh` = **28 PASS / 3 SKIP /
+    2 FAIL**, with `977` workspace tests passed / `0` failed,
+    `cargo clippy --workspace --all-targets -- -D warnings` clean,
+    `cargo fmt --all -- --check` clean, `make modules` +
+    `tools/check_kernel_module.py` green (`largest_stack: 1016`, `0` GOT relocations,
+    `0` `memcpy`/`memset`, no SIMD, IBT gate enforced), `18/18`
+    `tests/kernel-module-gate/test_gate_cases.py`, `make -C src/nvidia audit-codegen` and
+    `tools/check_native_codegen.py` green, and the new `unwired_ffi` step green.  The two
+    FAILs are **environment-only**: `initramfs` and `live` need `sudo`, and this host's
+    `sudo` rejects every supplied credential (`sudo: a password is required`); the three
+    SKIPs are `gsp_620_headers` (the `/home/geodd/open-gpu-kernel-modules` reference tree does
+    not exist on this host) and the `guest` / `guest_iommu` steps that are skipped when
+    `initramfs` cannot be built.
+  - **Known, pre-existing, non-blocking warning class (not touched in this round):** every
+    `nvUvmInterface*` definition in `kernel-open/uvm_bridge/uvm_bridge.c` warns
+    `-Wmissing-prototypes`, because `kernel-open/uvm_bridge/nv_uvm_abi.h` carries the ABI
+    *types* but not the 81 exported function prototypes.  Adding the prototypes is a
+    mechanical but CRC-sensitive change (genksyms derives the `CONFIG_MODVERSIONS` CRC from
+    the declaration), so it was deliberately left out of this audit round rather than risking
+    a silent CRC drift; the current CRCs are verified against stock 580 and 620.
+  - **No hardware was touched.**  No GPU command, module load, reset, rebind, or reboot was
+    performed in this round; every claim above is source-level, build-level, or
+    original-binary-text evidence.
+
+### Previous status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
   - **Wave 6 (`e83dd0e`):** Live hardware channel teardown (`detach_full`/`gpu_release_full` with `&mut LIVE_ENGINES` on `/dev/nvidiaN` close & PCI remove); 3 kernel hot-unplug/unregister UAF fixes (`rmapi_node.c` `runtime_start_users` drain + `nv_rs_rmapi_mmap` IO lease pin, `hwmon_adapter.c` unregister-before-slot-release); Issue `#18` single-SXM2 GV100 PCE2LCE topology wiring (`nvlink_is_fused_off` + `select_gv100_pce2lce_topology`, reprogrammed after peer discovery); `0x2080_3801` GRMGR hijack fix & `video_memory` reply staging; live BAR0 GV100 FBPA ECC polling (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488}`) feeding `0x2080b400`/`0x2080b402`/`0xc3e10101` (`_nv029277rm` exact 1552 B layout) + `signal_hbm_instability()`, `HbmSession` + `HbmAutoBackoff` integration, truthful telemetry (no fabricated power/InfoROM/non-GV100 short-name), and clean `/proc/driver/nvidia` co-load handling.

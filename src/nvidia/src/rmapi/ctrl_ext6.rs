@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Additional REA-derived RM control handlers (Batch 6: Device `0x0080xxxx` and
 //! Subdevice `0x2080xxxx`) matching NVIDIA 580.178.04 (`nv-kernel.o_binary`) on GV100.
 //!
@@ -271,11 +270,6 @@ pub const CMD_PMGR_E6_E635: u32 = 0x2080_e635;
 pub const CMD_PMGR_E6_E639: u32 = 0x2080_e639;
 
 #[inline(always)]
-fn get_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
-}
-
-#[inline(always)]
 fn get_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
@@ -304,53 +298,6 @@ fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
     }
     zero_slice(&mut params[..len]);
     ret
-}
-
-/// `0x20801109` (`_nv057711rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT` (`0x3a`), `0` -> `OK`,
-/// else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn fifo_1109(params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let cnt = get_u32(params, 0);
-    if cnt > 0x100 {
-        status::INVALID_PARAM_STRUCT
-    } else if cnt == 0 {
-        status::OK
-    } else {
-        status::INVALID_ARGUMENT
-    }
-}
-
-/// `0x20801121` (`_nv057718rm`): `u32@0 == 0` -> `NOT_SUPPORTED` (`0x56`), else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn fifo_1121(params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0) == 0 {
-        status::NOT_SUPPORTED
-    } else {
-        status::INVALID_ARGUMENT
-    }
-}
-
-/// `0x20801346` (`_nv057664rm`): `u16@0 > 0x78` -> `INVALID_ARGUMENT`, `0` -> `NvStatus(0x10006)`
-/// (`NV_WARN_NOTHING_TO_DO`), else `NOT_SUPPORTED`.
-#[inline(never)]
-fn fb_1346(params: &mut [u8]) -> NvStatus {
-    if params.len() < 2 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let cnt = get_u16(params, 0);
-    if cnt > 0x78 {
-        status::INVALID_ARGUMENT
-    } else if cnt == 0 {
-        NvStatus(0x10006)
-    } else {
-        status::NOT_SUPPORTED
-    }
 }
 
 /// `0x20801351` (`_nv057673rm`): `u32@24 > 0x40` -> `INVALID_ARGUMENT`, else `OK`.
@@ -412,35 +359,6 @@ fn perf_205a(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20802093` (`_nv058513rm`): `params[0] == 0` -> `ILLEGAL_ACTION`, else `OK`.
-#[inline(never)]
-fn perf_2093(params: &mut [u8]) -> NvStatus {
-    if params.is_empty() {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if params[0] == 0 {
-        status::ILLEGAL_ACTION
-    } else {
-        status::OK
-    }
-}
-
-/// `0x20803405` (`_nv057617rm`): `u32@0 == 0` -> writes `params[4]=1, params[5]=1`, `OK`,
-/// else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn ecc_3405(params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0) == 0 {
-        params[4] = 1;
-        params[5] = 1;
-        status::OK
-    } else {
-        status::INVALID_ARGUMENT
-    }
-}
-
 /// `0x2080a042` (`_nv058408rm`): writes GV100 virtual P-state count `u32@0 = 10`, returns `OK`.
 #[inline(never)]
 fn perf_a042(params: &mut [u8]) -> NvStatus {
@@ -449,32 +367,6 @@ fn perf_a042(params: &mut [u8]) -> NvStatus {
     }
     put_u32(params, 0, 10);
     status::OK
-}
-
-/// `u32@0 == 0` -> `OK`, else `INVALID_ARGUMENT`.
-#[inline(never)]
-fn check_u32_0_ok_inv(params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0) == 0 {
-        status::OK
-    } else {
-        status::INVALID_ARGUMENT
-    }
-}
-
-/// `u32@0 == 0` -> `OK`, else `NOT_SUPPORTED`.
-#[inline(never)]
-fn check_u32_0_ok_unsup(params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0) == 0 {
-        status::OK
-    } else {
-        status::NOT_SUPPORTED
-    }
 }
 
 /// `0x20801109` (`_nv057711rm`): `count = u32@0 <= 0x100`, each `idx <= 10` -> writes `0`, `OK`.

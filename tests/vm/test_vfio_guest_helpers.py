@@ -43,8 +43,11 @@ class TestVfioGuestHelpers(unittest.TestCase):
             self.assertIsNone(vfio.resolve_host_kmod(kbase, "kernel/fs/fscache/fscache.ko"))
 
     def test_clean_unload_supports_gsp_rm_and_gv100(self) -> None:
-        # Stock driver always passes clean_unload check (unless kernel Oops/BUG/panic).
-        self.assertTrue(vfio.check_clean_unload("", "stock"))
+        self.assertTrue(vfio.check_clean_unload("NV_RS_VFIO_RMMOD_OK", "stock"))
+        self.assertFalse(vfio.check_clean_unload("", "stock"))
+        self.assertFalse(vfio.check_clean_unload(
+            "NV_RS_VFIO_RMMOD_FAIL\nNV_RS_VFIO_RMMOD_OK", "stock"
+        ))
         self.assertFalse(vfio.check_clean_unload("Oops: 0000 [#1]\n", "stock"))
         # Clean Rust run without GV100 GR bring-up notes passes when RMMOD_OK is present.
         self.assertTrue(vfio.check_clean_unload("NV_RS_VFIO_RMMOD_OK", "rust"))
@@ -76,6 +79,16 @@ class TestVfioGuestHelpers(unittest.TestCase):
             )
         )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
+
+    def test_guest_output_requires_a_complete_workload_status(self) -> None:
+        self.assertEqual(
+            vfio.parse_guest_output("NV_RS_VFIO_RUN_END rc=\nline NV_RS_VFIO_RUN_END rc=0"),
+            (None, None),
+        )
+        self.assertEqual(
+            vfio.parse_guest_output('{"passed":true}\r\nNV_RS_VFIO_RUN_END rc=7\r\n'),
+            (7, {"passed": True}),
+        )
 
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:

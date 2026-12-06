@@ -8,7 +8,7 @@
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
-    DispIrqCallback, DispIrqEventKind, DispIrqRegistry, DisplayEngineState, RmKernelOp, NV_OK,
+    DispIrqRegistry, DisplayEngineState, RmKernelOp, NV_OK,
 };
 use nv_rs_core::gpu::display::{
     DisplayProfile, ModesetRegistry, NvGpuInfo, NvGpuPciInfo, NvModesetCallbacks, NvModesetRmOps,
@@ -28,14 +28,26 @@ static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
 static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 
 /// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
-/// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`).
+/// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`),
+/// and registers the GPU's display capability summary in the DRM/NVKMS registry so the open
+/// `nvidia_rs_drm.ko` / `nvidia_rs_modeset.ko` modules can build a full KMS + NVKMS surface
+/// for it.
 ///
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held (identical to `register_live_gpu`).
 #[inline(never)]
-pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
+pub(crate) unsafe fn configure_live_display(gpu_id: u32, boot0: u32, opt_display_fuse: u32) {
     unsafe {
         if (opt_display_fuse & 1) != 0 {
+            // Display is fused off (headless / datacenter parts): the DRM layer exposes a
+            // render-only node, exactly like stock on V100/A100.
+            crate::drm_ffi::register_display_for_gpu(
+                gpu_id,
+                nv_rs_core::gpu::chip_arch::ArchFamily::Volta,
+                0,
+                0,
+                0,
+            );
             return;
         }
         use nv_rs_core::gpu::chip_arch::ArchFamily;
@@ -56,6 +68,16 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
         };
         // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
         disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
+        // The head/SOR counts come from the per-family display profile table, and the page
+        // kind facts from the display block-linear layout the family selects.
+        let profile = nv_rs_core::gpu::display::DisplayProfile::for_family(family);
+        crate::drm_ffi::register_display_for_gpu(
+            gpu_id,
+            family,
+            profile.max_heads as u32,
+            profile.max_sors as u32,
+            1,
+        );
     }
 }
 
@@ -212,90 +234,7 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
-    kind: u32,
-    gpu_id: u32,
-    head_or_dpy_mask: u32,
-    rg_line_num: u32,
-    callback_fn: usize,
-    user_data: usize,
-) -> i32 {
-    unsafe {
-        let ev = match kind {
-            1 => DispIrqEventKind::Hotplug,
-            2 => DispIrqEventKind::Vblank,
-            3 => DispIrqEventKind::RgLine,
-            _ => return -22,
-        };
-        let _guard = LockGuard::acquire();
-        match irqs_mut().register(
-            ev,
-            gpu_id,
-            head_or_dpy_mask,
-            rg_line_num,
-            callback_fn,
-            user_data,
-        ) {
-            Ok(slot) => slot as i32,
-            Err(_) => -22,
-        }
-    }
-}
-
-/// Unregisters a display IRQ callback slot.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool {
-    unsafe {
-        let _guard = LockGuard::acquire();
-        irqs_mut().unregister(slot as usize)
-    }
-}
-
-/// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
-/// without holding `nv_rs_rm_api_lock` during callback invocation.
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
-    kind: u32,
-    gpu_id: u32,
-    head_or_dpy: u32,
-    extra_unplug_mask: u32,
-) -> u32 {
-    unsafe {
-        let ev = match kind {
-            1 => DispIrqEventKind::Hotplug,
-            2 => DispIrqEventKind::Vblank,
-            3 => DispIrqEventKind::RgLine,
-            _ => return 0,
-        };
-        let mut batch = [DispIrqCallback::default(); 4];
-        let count = {
-            let _guard = LockGuard::acquire();
-            match ev {
-                DispIrqEventKind::Hotplug => {
-                    irqs_mut().record_hotplug(head_or_dpy, extra_unplug_mask)
-                }
-                DispIrqEventKind::Vblank => {
-                    let _ = irqs_mut().increment_vblank(head_or_dpy);
-                }
-                DispIrqEventKind::RgLine => {}
-            }
-            irqs_mut().collect_matching(ev, gpu_id, head_or_dpy, &mut batch)
-        };
-        let mut i = 0;
-        while i < count {
-            if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
-            }
-            i += 1;
-        }
-        count as u32
-    }
-}
-
+/// Allocates a modeset stack slot.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_alloc_stack(sp: *mut *mut core::ffi::c_void) -> i32 {
     unsafe {

@@ -26,9 +26,7 @@
 #include <liburing.h>
 #endif
 
-enum { OUTPUT_BUFFER_SIZE = 1 << 16 };
-static FILE *out;
-static char output_buffer[OUTPUT_BUFFER_SIZE];
+static int output_fd = -1;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
 static pthread_once_t output_once = PTHREAD_ONCE_INIT;
@@ -47,29 +45,28 @@ static void report_output_error(void) {
     }
 }
 
+/* A regular O_APPEND file serializes individual writes across processes. If a
+ * write is short, report a failed capture instead of appending the rest after
+ * another process might already have written its own record. */
+static int append_once(const char *data, size_t len) {
+    ssize_t count;
+    do count = write(output_fd, data, len); while (count < 0 && errno == EINTR);
+    if (count < 0) return errno;
+    return (size_t)count == len ? 0 : EIO;
+}
+
 #ifdef NV_CAPTURE_IO_URING
-/* Keep one append in flight so records are ordered and the next ioctl can run
- * while the kernel writes the current chunk. The buffer lives until exit even
- * if a ring error prevents us from collecting a completion. */
+enum { OUTPUT_BUFFER_SIZE = 1 << 16 };
+/* Keep a batch of complete records in flight while the next batch fills. */
 static struct {
     struct io_uring ring;
-    FILE *sink;
     pid_t owner;
+    size_t queued;
     size_t pending;
     int error;
-    char data[OUTPUT_BUFFER_SIZE];
+    char batch[OUTPUT_BUFFER_SIZE];
+    char in_flight[OUTPUT_BUFFER_SIZE];
 } capture_ring;
-
-static int write_all(int fd, const char *buf, size_t len) {
-    while (len) {
-        ssize_t count = write(fd, buf, len);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return count == 0 ? EIO : errno;
-        buf += count;
-        len -= (size_t)count;
-    }
-    return 0;
-}
 
 static int finish_append(void) {
     if (capture_ring.error || !capture_ring.pending) return capture_ring.error;
@@ -81,100 +78,67 @@ static int finish_append(void) {
 
     rc = cqe->res;
     io_uring_cqe_seen(&capture_ring.ring, cqe);
-    if (rc == -EINTR || rc == -EOPNOTSUPP) rc = 0;
-    if (rc < 0) return capture_ring.error = -rc;
-    if ((size_t)rc > capture_ring.pending) return capture_ring.error = EIO;
-
-    capture_ring.error = write_all(fileno(capture_ring.sink), capture_ring.data + rc,
-                                   capture_ring.pending - (size_t)rc);
+    if (rc == -EINTR || rc == -EOPNOTSUPP) {
+        capture_ring.error = append_once(capture_ring.in_flight, capture_ring.pending);
+    } else if (rc < 0) {
+        capture_ring.error = -rc;
+    } else if ((size_t)rc != capture_ring.pending) {
+        capture_ring.error = EIO;
+    }
     capture_ring.pending = 0;
     return capture_ring.error;
 }
 
-static ssize_t ring_write(void *cookie, const char *buf, size_t len) {
-    FILE *sink = cookie;
-    if (capture_ring.owner != getpid()) {
-        /* A forked child cannot submit to or reap the parent's ring. */
-        errno = write_all(fileno(sink), buf, len);
-        return errno ? 0 : (ssize_t)len;
-    }
-
+static int submit_batch(void) {
+    if (!capture_ring.queued) return capture_ring.error;
     int err = finish_append();
-    if (err) {
-        errno = err;
-        return 0;
-    }
-    if (!len) return 0;
-    if (len > sizeof capture_ring.data) {
-        errno = write_all(fileno(sink), buf, len);
-        return errno ? 0 : (ssize_t)len;
-    }
+    if (err) return err;
 
     struct io_uring_sqe *sqe = io_uring_get_sqe(&capture_ring.ring);
-    if (!sqe) {
-        errno = capture_ring.error = EIO;
-        return 0;
-    }
-    memcpy(capture_ring.data, buf, len);
-    io_uring_prep_write(sqe, fileno(sink), capture_ring.data, len, (uint64_t)-1);
+    if (!sqe) return capture_ring.error = EIO;
+    memcpy(capture_ring.in_flight, capture_ring.batch, capture_ring.queued);
+    io_uring_prep_write(sqe, output_fd, capture_ring.in_flight, capture_ring.queued, (uint64_t)-1);
     sqe->flags |= IOSQE_ASYNC;
     int rc;
     do rc = io_uring_submit(&capture_ring.ring); while (rc == -EINTR);
-    if (rc != 1) {
-        errno = capture_ring.error = rc < 0 ? -rc : EIO;
-        return 0;
-    }
-    capture_ring.pending = len;
-    return (ssize_t)len;
+    if (rc != 1) return capture_ring.error = rc < 0 ? -rc : EIO;
+    capture_ring.pending = capture_ring.queued;
+    capture_ring.queued = 0;
+    return 0;
 }
 
-static int ring_close(void *cookie) {
-    FILE *sink = cookie;
-    int err = 0;
-    if (capture_ring.owner == getpid()) {
-        err = finish_append();
-        io_uring_queue_exit(&capture_ring.ring);
+static int append_ring_record(const char *data, size_t len) {
+    if (capture_ring.error) return capture_ring.error;
+    if (len > sizeof capture_ring.batch - capture_ring.queued) {
+        int err = submit_batch();
+        if (err) return err;
     }
-    int rc = fclose(sink);
-    if (err) {
-        errno = err;
-        return -1;
+    if (len > sizeof capture_ring.batch) {
+        int err = finish_append();
+        return err ? err : append_once(data, len);
     }
-    return rc;
+    memcpy(capture_ring.batch + capture_ring.queued, data, len);
+    capture_ring.queued += len;
+    return 0;
 }
 
-static FILE *with_io_uring(FILE *sink) {
+static void init_ring(void) {
     struct stat st;
-    if (fstat(fileno(sink), &st) || !S_ISREG(st.st_mode)) return sink;
+    if (fstat(output_fd, &st) || !S_ISREG(st.st_mode)) return;
     int rc = io_uring_queue_init(2, &capture_ring.ring, 0);
     if (rc < 0) {
         fprintf(stderr, "NV_CAPTURE: io_uring unavailable: %s\n", strerror(-rc));
-        return sink;
+        return;
     }
-    FILE *async = fopencookie(sink, "w", (cookie_io_functions_t){.write = ring_write, .close = ring_close});
-    if (!async) {
-        io_uring_queue_exit(&capture_ring.ring);
-        return sink;
-    }
-    capture_ring.sink = sink;
     capture_ring.owner = getpid();
-    return async;
 }
 #endif
 
-static void close_output(void) {
-    pthread_mutex_lock(&lock);
-    if (out && fclose(out) == EOF) report_output_error();
-    out = NULL;
-    pthread_mutex_unlock(&lock);
-}
-
-static void before_fork(void) {
-    pthread_mutex_lock(&lock);
-    if (out && fflush(out) == EOF) report_output_error();
+static void flush_output(void) {
 #ifdef NV_CAPTURE_IO_URING
     if (capture_ring.owner == getpid()) {
-        int err = finish_append();
+        int err = submit_batch();
+        if (!err) err = finish_append();
         if (err) {
             errno = err;
             report_output_error();
@@ -183,23 +147,37 @@ static void before_fork(void) {
 #endif
 }
 
+static void close_output(void) {
+    pthread_mutex_lock(&lock);
+    flush_output();
+#ifdef NV_CAPTURE_IO_URING
+    if (capture_ring.owner == getpid()) io_uring_queue_exit(&capture_ring.ring);
+#endif
+    if (output_fd >= 0 && close(output_fd) < 0) report_output_error();
+    output_fd = -1;
+    pthread_mutex_unlock(&lock);
+}
+
+static void before_fork(void) {
+    pthread_mutex_lock(&lock);
+    flush_output();
+}
+
 static void after_fork(void) {
     pthread_mutex_unlock(&lock);
 }
 
 static void open_output(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
-    int fd = path ? open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_CREAT | O_NOFOLLOW, 0600)
-                  : fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
-    if (fd < 0 || !(out = fdopen(fd, "a"))) {
+    output_fd = path ? open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_CREAT | O_NOFOLLOW, 0600)
+                     : fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (output_fd < 0) {
         report_output_error();
-        if (fd >= 0) close(fd);
         return;
     }
 #ifdef NV_CAPTURE_IO_URING
-    if (path) out = with_io_uring(out);
+    if (path) init_ring();
 #endif
-    setvbuf(out, output_buffer, _IOFBF, sizeof output_buffer);
     pthread_atfork(before_fork, after_fork, after_fork);
     atexit(close_output);
 }
@@ -221,7 +199,7 @@ static size_t safe_read(pid_t pid, const void *p, void *dst, size_t n) {
     return copied < 0 ? 0 : (size_t)copied;
 }
 
-static void hex(const unsigned char *b, size_t n) {
+static void hex(FILE *out, const unsigned char *b, size_t n) {
     static const char digits[] = "0123456789abcdef";
     char encoded[4096];
     while (n) {
@@ -236,7 +214,7 @@ static void hex(const unsigned char *b, size_t n) {
     }
 }
 
-static void json_path(const unsigned char *path) {
+static void json_path(FILE *out, const unsigned char *path) {
     for (; *path; path++) {
         if (*path == '\\' || *path == '"') fputc('\\', out);
         if (*path < 0x20 || *path >= 0x7f) fprintf(out, "\\u%04x", (unsigned)*path);
@@ -295,31 +273,48 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t top_out_n = safe_read(pid, arg, top_out, cap);
     size_t pout_n = plen ? safe_read(pid, (void *)(uintptr_t)pptr, pout, plen) : 0;
     pthread_mutex_lock(&lock);
-    if (out) {
+    char *data = NULL;
+    size_t data_len = 0;
+    if (output_fd >= 0 && !output_failed) {
+        FILE *out = open_memstream(&data, &data_len);
+        if (!out) {
+            report_output_error();
+            goto unlock;
+        }
         fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
                 seq++, (long)syscall(SYS_gettid));
-        json_path((const unsigned char *)dev);
+        json_path(out, (const unsigned char *)dev);
         fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
                 req, nr, rc, rc < 0 ? err : 0);
-        hex(top_in, top_in_n);
+        hex(out, top_in, top_in_n);
         fprintf(out, "\",\"out\":\"");
-        hex(top_out, top_out_n);
+        hex(out, top_out, top_out_n);
         fprintf(out, "\"");
         if (plen) {
             fprintf(out, ",\"pin\":\"");
-            hex(pin, pin_n);
+            hex(out, pin, pin_n);
             fprintf(out, "\",\"pout\":\"");
-            hex(pout, pout_n);
+            hex(out, pout, pout_n);
             fprintf(out, "\"");
         }
         fprintf(out, "}\n");
+        int write_err = ferror(out) ? EIO : 0;
+        if (fclose(out) == EOF) write_err = errno;
+        if (!write_err) {
 #ifdef NV_CAPTURE_IO_URING
-        if (capture_ring.owner != pid && fflush(out) == EOF) report_output_error();
-#else
-        if (fflush(out) == EOF) report_output_error();
+            if (capture_ring.owner == pid)
+                write_err = append_ring_record(data, data_len);
+            else
 #endif
-        if (ferror(out)) report_output_error();
+                write_err = append_once(data, data_len);
+        }
+        if (write_err) {
+            errno = write_err;
+            report_output_error();
+        }
     }
+unlock:
+    free(data);
     pthread_mutex_unlock(&lock);
     errno = err;
     return rc;

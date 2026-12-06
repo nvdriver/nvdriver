@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 /* Standalone RM<->UVM symbol bridge module (`nvidia_rs_uvm_bridge.ko`).
  *
- * Exports all 76 `nvUvmInterface*` symbols with exact 580.178.04 C prototypes
+ * Exports all 79 `nvUvmInterface*` symbols (the 76 stock 580.178.04 ones plus
+ * the 3 R620 access-bits entries) with exact 580.178.04 C prototypes
  * and Linux CONFIG_MODVERSIONS CRCs, forwarding every call into `nvidia_rs.ko`'s
  * Rust `nv_rs_uvm_iface_*` state machine. */
 #include <linux/dma-mapping.h>
@@ -18,7 +19,7 @@
 
 #include "nv_uvm_abi.h"
 
-/* Imported from nvidia_rs.ko (all 76 Rust UVM interface handlers). */
+/* Imported from nvidia_rs.ko (all 79 Rust UVM interface handlers). */
 extern u32 nv_rs_uvm_iface_register_uvm_callbacks(size_t ops_cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_ops(void);
 extern u32 nv_rs_uvm_iface_register_gpu(const u8 *uuid, void *out_info);
@@ -96,9 +97,9 @@ extern u32 nv_rs_uvm_iface_csl_decrypt(u64 csl_ctx, const u8 *input, u8 *output,
 extern u32 nv_rs_uvm_iface_get_p2p_caps(u64 dev_a, u64 dev_b, void *out_caps);
 extern u32 nv_rs_uvm_iface_csl_sign(u64 csl_ctx, const u8 *input, size_t len, u8 *auth_tag_out);
 /* R620 nvUvmInterface* extensions (5 new symbols). */
-extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out);
-extern u32 nv_rs_uvm_iface_access_bits_buf_free(u64 device, u64 handle);
-extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *count_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, void *info);
+extern u32 nv_rs_uvm_iface_access_bits_buf_free(u64 device, void *info);
+extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, void *info, u32 mode);
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
@@ -1213,25 +1214,32 @@ EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
 /*
  * Access-bits buffer interface (new in 620.73.04). Stock forwards to
  * rm_gpu_ops_access_bits_buffer_alloc/free/dump (seen: nv_uvm_interface.c).
- * The RM-side implementation is not in this tree and the feature targets
- * newer GPUs than GV100 (inferred), so report NV_ERR_NOT_SUPPORTED. Argument
- * validation order of the closed rm_gpu_ops_* is unverified (inferred).
+ *
+ * The RM side lives in nvidia_rs.ko (nv_rs_uvm_iface_access_bits_buf_*):
+ *
+ *  - Stock UVM allocates exactly one access-bits buffer per parent GPU while
+ *    adding the GPU, and aborts the whole GPU registration when the
+ *    allocation fails (uvm_gpu.c:3034-3038). The allocation therefore has to
+ *    succeed on Ada/Hopper/Blackwell/Rubin, where stock UVM enables access
+ *    bits (uvm_ada.c:66, uvm_hopper.c:83, uvm_blackwell.c:82,
+ *    uvm_rubin.c:69), and has to fail on every other architecture.
+ *  - Stock frees the buffer with the parent GPU (uvm_gpu.c:2812-2822) and
+ *    dumps it only from UVM_TEST_DUMP_ACCESS_BITS (uvm_gpu.c:4311-4354).
+ *
+ * The dump itself has no capture engine in this tree, so it fails closed
+ * instead of reporting an empty access-bit snapshot.
  */
 NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
 					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
 {
-	if (!device || !pAccessBitsInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	return nv_rs_uvm_iface_access_bits_buf_alloc(h2u(device), pAccessBitsInfo);
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
 
 NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
 					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
 {
-	if (!device || !pAccessBitsInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	return nv_rs_uvm_iface_access_bits_buf_free(h2u(device), pAccessBitsInfo);
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
 
@@ -1239,9 +1247,10 @@ NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
 				       UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo,
 				       UVM_ACCESS_BITS_DUMP_MODE mode)
 {
-	if (!device || !pAccessBitsInfo || (unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
+	if ((unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
 		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
+	return nv_rs_uvm_iface_access_bits_buf_dump(h2u(device), pAccessBitsInfo,
+						    (u32)mode);
 }
 EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
 
@@ -1748,6 +1757,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+	pr_info("nvidia_rs_uvm_bridge: loaded (580.178.04 RM<->UVM nvUvmInterface* bridge)\n");
 	return 0;
 }
 

@@ -44,6 +44,7 @@ pub mod ctxsw_dump;
 pub mod display;
 pub mod display_kms;
 pub mod dp_aux;
+pub mod drm;
 pub mod drm_peermem;
 pub mod ecc_poison;
 pub mod edp_power;

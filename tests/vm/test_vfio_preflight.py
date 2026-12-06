@@ -61,6 +61,34 @@ class VfioPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not an NVIDIA display or 3D controller"):
             run_vfio_guest.validate_device(self.bdf, no_rebind=False)
 
+    def test_busy_second_gpu_prevents_any_unbind(self):
+        self.bind_fixture("nvidia")
+        second_bdf = "0000:b4:00.0"
+        second = self.root / second_bdf
+        (second / "iommu_group/devices" / second_bdf).mkdir(parents=True)
+        (second / "vendor").write_text("0x10de\n")
+        (second / "class").write_text("0x030200\n")
+        (second / "driver").symlink_to(self.root / "nvidia")
+
+        def check_client(bdf):
+            if bdf == second_bdf:
+                raise RuntimeError("GPU is in use")
+
+        with (
+            patch.object(run_vfio_guest, "check_no_active_gpu_clients", side_effect=check_client),
+            patch.object(run_vfio_guest, "write_sysfs") as write,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GPU is in use"):
+                run_vfio_guest.ensure_vfio_bound([self.bdf, second_bdf])
+            write.assert_not_called()
+
+    def test_missing_vfio_driver_is_reported_before_unbind(self):
+        self.bind_fixture("nvidia")
+        with patch.object(run_vfio_guest, "write_sysfs") as write:
+            with self.assertRaisesRegex(RuntimeError, "VFIO PCI driver is unavailable"):
+                run_vfio_guest.ensure_vfio_bound([self.bdf], force_unbind=True)
+            write.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

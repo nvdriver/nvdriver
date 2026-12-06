@@ -84,6 +84,12 @@ cat > "$FS/init" <<'INIT'
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# The kernel opens /dev/console before exec'ing this init, which only works when a real
+# device node was staged into the initramfs at build time (it needs root, and is
+# skipped on hosts without passwordless mknod). devtmpfs always provides /dev/console,
+# so re-attach stdio here: without it every userspace marker below is silently lost and
+# the guest validator reports false failures.
+exec < /dev/console > /dev/console 2>&1
 echo NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then

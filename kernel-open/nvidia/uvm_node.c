@@ -84,7 +84,6 @@ void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
                                void **dev_out, u32 *entries_out);
 void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
-u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
@@ -264,13 +263,6 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
     } else {
         __free_pages(virt_to_page(cpu_ptr), 2);
     }
-}
-
-u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr)
-{
-    if (!cpu_ptr)
-        return 0;
-    return (u64)PFN_PHYS(page_to_pfn(virt_to_page(cpu_ptr)));
 }
 
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)

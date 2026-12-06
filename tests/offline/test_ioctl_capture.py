@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -197,6 +198,99 @@ int main(void) {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
+
+    def test_large_capture_records_stay_whole_across_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shim = root / "capture.so"
+            fake = root / "fake.so"
+            trace = root / "capture.jsonl"
+            fake_c = root / "fake.c"
+            probe_c = root / "probe.c"
+            probe = root / "probe"
+            fake_c.write_text(r"""
+#define _GNU_SOURCE
+#include <string.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+ssize_t readlink(const char *name, char *out, size_t size)
+{
+    static const char path[] = "/dev/nvidia-fixture";
+    if (strncmp(name, "/proc/self/fd/", 14) || size < sizeof(path) - 1)
+        return -1;
+    memcpy(out, path, sizeof(path) - 1);
+    return sizeof(path) - 1;
+}
+
+ssize_t process_vm_readv(pid_t pid, const struct iovec *local, unsigned long nlocal,
+                         const struct iovec *remote, unsigned long nremote, unsigned long flags)
+{
+    if (pid != getpid() || nlocal != 1 || flags)
+        return -1;
+    size_t size = 0;
+    for (unsigned long i = 0; i < nremote; i++) {
+        if (remote[i].iov_len > local->iov_len - size)
+            return -1;
+        memcpy((char *)local->iov_base + size, remote[i].iov_base, remote[i].iov_len);
+        size += remote[i].iov_len;
+    }
+    return (ssize_t)size;
+}
+
+int ioctl(int fd, unsigned long req, ...)
+{
+    return fd == 0 && req ? 0 : -1;
+}
+""")
+            probe_c.write_text(r"""
+#include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+
+struct control {
+    uint32_t client, object, cmd, flags;
+    uint64_t params;
+    uint32_t size, status;
+};
+
+int main(int argc, char **argv)
+{
+    static unsigned char params[65536];
+    if (argc != 2)
+        return 1;
+    memset(params, argv[1][0], sizeof(params));
+    struct control arg = { .params = (uintptr_t)params, .size = sizeof(params) };
+    for (int i = 0; i < 12; i++)
+        if (ioctl(0, _IOWR('F', 0x2a, struct control), &arg))
+            return 2;
+    return 0;
+}
+""")
+            flags = ["gcc", "-O2", "-Wall", "-Wextra", "-Werror"]
+            subprocess.run(
+                [*flags, "-shared", "-fPIC", "-o", shim,
+                 ROOT / "tools/ioctl_capture/nv_ioctl_capture.c", "-ldl", "-pthread"],
+                check=True,
+            )
+            subprocess.run([*flags, "-shared", "-fPIC", "-o", fake, fake_c], check=True)
+            subprocess.run([*flags, "-o", probe, probe_c], check=True)
+            env = dict(os.environ, LD_PRELOAD=f"{shim}:{fake}", NV_CAPTURE_OUT=str(trace))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                runs = [
+                    pool.submit(subprocess.run, [probe, value], env=env, check=True, timeout=10)
+                    for value in ("a", "b")
+                ]
+                for run in runs:
+                    run.result()
+
+            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            self.assertEqual(len(records), 24)
+            expected = {"61" * 65536: 0, "62" * 65536: 0}
+            for record in records:
+                self.assertEqual(record["pin"], record["pout"])
+                expected[record["pin"]] += 1
+            self.assertEqual(list(expected.values()), [12, 12])
 
 
 if __name__ == "__main__":
