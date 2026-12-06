@@ -1653,7 +1653,10 @@ unsafe fn try_handle_bus_info(cmd: u32, params_ptr: *mut u8, params_size: u32) -
 /// address and the display engine fetches it, so a cached copy would need an
 /// explicit flush protocol the stock caller does not perform.
 #[inline(never)]
-unsafe fn display_channel_memory_alloc(rm_class: u32) -> Result<(u64, u64, u32, u64), u32> {
+unsafe fn display_channel_memory_alloc(
+    rm_class: u32,
+    window_mask: u32,
+) -> Result<(u64, u64, u32, u64), u32> {
     unsafe {
         use nv_rs_core::gpu::display::display_channels::{disp_channel_mem_size, NV_ERR_NO_MEMORY};
         let size = disp_channel_mem_size(rm_class);
@@ -1681,8 +1684,11 @@ unsafe fn display_channel_memory_alloc(rm_class: u32) -> Result<(u64, u64, u32, 
         // (otherwise every pixel clock validates as "too high, max 0 MHz").
         if nv_rs_core::gpu::display::display_channels::disp_is_caps_class(rm_class) {
             let page = core::slice::from_raw_parts_mut(kva as *mut u8, size as usize);
-            let _ =
-                nv_rs_core::gpu::display::display_channels::init_display_caps_page(rm_class, page);
+            let _ = nv_rs_core::gpu::display::display_channels::init_display_caps_page(
+                rm_class,
+                window_mask,
+                page,
+            );
         }
         // The bus address is what the display engine will fetch the push buffer
         // from once the channel is programmed; a failed DMA map leaves it 0 and
@@ -1819,12 +1825,26 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         if !DisplayProfile::is_display_rm_class(h_class) {
             return None;
         }
+        // RM handles are per-client across the whole object namespace. The
+        // local display allocator only knows display slots, so reject a
+        // display ALLOC whose handle the same client already owns in the
+        // generic RM table; otherwise the client would hold two objects under
+        // one handle and a later FREE would retire only the display one.
+        // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
+        let duplicate = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::query_object_gpu_id(h_client, h_object_new).is_some()
+        };
+        if duplicate {
+            return Some(nv_rs_core::rmapi::status::INVALID_ARGUMENT.0);
+        }
         let alloc_parms = *(nvos21.add(0x10) as *const u64) as *const u32;
         let instance = if alloc_parms.is_null() {
             0
         } else {
             ptr::read_unaligned(alloc_parms)
         };
+        let window_mask = disp_mut().window_mask;
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0)
         {
             Ok(_) => {
@@ -1832,7 +1852,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
                 if disp_channel_mem_size(h_class) == 0 {
                     NV_OK
                 } else {
-                    match display_channel_memory_alloc(h_class) {
+                    match display_channel_memory_alloc(h_class, window_mask) {
                         Ok((kva, bus, size, token)) => {
                             match disp_mut().attach_channel_memory_for(
                                 h_client,
