@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn two_clients_same_handle_do_not_collide() {
         let mut maps: KernelMaps<8> = KernelMaps::default();
-        let mut a = [0u8; NOTIFY_SURFACE_BYTES as usize];
+        let a = [0u8; NOTIFY_SURFACE_BYTES as usize];
         let mut b = [0u8; NOTIFY_SURFACE_BYTES as usize];
         // Same owner and memory handle value, different clients.
         assert!(maps.register(
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn unmap_retires_only_the_matching_mapping() {
         let mut maps: KernelMaps<8> = KernelMaps::default();
-        let mut first = [0u8; NOTIFY_SURFACE_BYTES as usize];
+        let first = [0u8; NOTIFY_SURFACE_BYTES as usize];
         let mut second = [0u8; NOTIFY_SURFACE_BYTES as usize];
         let va1 = first.as_ptr() as u64;
         let va2 = second.as_ptr() as u64;
