@@ -1272,6 +1272,12 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
     }
+    {
+        int vpr_rc = nv_rs_gpu_retry_vpr_recovery(owner->gpu);
+        if (vpr_rc)
+            pr_err("nvidia_rs: GP10x VPR NVDEC stop failed (%d) during removal; retaining recovery record\n",
+                   vpr_rc);
+    }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
     nv_rs_gpu_release_driver(owner->gpu);
