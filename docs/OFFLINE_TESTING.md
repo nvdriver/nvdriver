@@ -65,7 +65,17 @@ they match stock. Stock references are to the open-gpu-kernel-modules 580.178.04
   no checksum (`unpack_message_620`).
 - The kernel crate: `gsp_bringup::GspRpcEngine`, DMA allocation and coherency, session
   teardown, interrupts, timing, the CPU sequencer and boot (`execute_gsp_boot`), and the GA10x
-  runtime's own queues (`ga10x*.rs`).
+  runtime's own queues (`ga10x*.rs`). Their GMCAPI-generation queue library and GMCAPI/NVKV exchange are
+  checked separately, in two steps:
+  - *Generated reference vectors.* The oracle tools (`tools/oracle_gmc_*.py`, `tools/gmc_facts.py`) compile
+    NVIDIA's sources of a release (`msgq.c`, the GMCAPI dispatch, the NVKV and static-info code, the HS-binary
+    loader) and record their behaviour as `src/nvidia/src/profile/v<release>/vectors/*.rs`.
+    `tools/driver_profile.py add` generates them for each profile's release (`docs/DRIVER_PROFILES.md`). They
+    are data only: generating them for a release tests nothing by itself.
+  - *Rust test coverage.* The tests of `msgq_gmc`, `gsp_gmc` and `nvkv` replay the **615.71.09** vectors
+    (`profile/v615_71_09/vectors/`, included by path) against the Rust code (`cargo test -p nv-rs-core gmc`,
+    `cargo test -p nv-rs-core nvkv`). The vectors of another profile's release are not replayed by any test
+    yet.
 
 ## Fuzz / property tests
 
@@ -89,5 +99,5 @@ NV_RS_FUZZ_ITERS=30 cargo test -p nv-rs-core --lib fuzz_   # random payloads per
   and page sizes), PDE/leaf-plan never panic, GSP message pack/unpack round trip plus
   single-bit corruption detection, RM control/alloc header round trips, and random-byte
   decoders that must not panic (CrashCat packets, the GA10x `GspStaticConfigInfo` parser
-  `ga10x_gsp::parse_static_info`, the GMCAPI NVKV walker `gmcapi::decode` and
-  `gmcapi::decode_static_info`).
+  `ga10x_gsp::parse_static_info`, the GMCAPI NVKV walker `nvkv::decode` and
+  `gsp_gmc::decode_static_info`).

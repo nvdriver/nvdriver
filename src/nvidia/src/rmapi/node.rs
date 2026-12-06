@@ -21,10 +21,11 @@ use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
+use crate::rmapi::rusd;
 use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects, Server};
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
-use crate::rmapi::system::{self, GpuTable, EINVAL};
+use crate::rmapi::system::{self, GpuTable, EINVAL, ENOMEM};
 use nv_rs_abi::NvStatus;
 
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
@@ -177,8 +178,24 @@ struct ExportedObject {
     mem: Option<memory::Object>,
 }
 
+/// One GPU a `/dev/nvidiactl` file attached (`NV_ESC_ATTACH_GPUS_TO_FD`), by GPU ID (not by instance, which a later
+/// GPU can reuse); `gpu_id` 0 marks the file as attached (the call is accepted once per file, even with no GPU). Each
+/// attached GPU counts as held by an external kernel client until the file is closed (`nvidia_dev_get` ->
+/// `rm_set_external_kernel_client_count`), which `gpuIsInUse` reports.
+#[derive(Clone, Copy)]
+struct AttachedFd {
+    owner: u64,
+    gpu_id: u32,
+}
+
+impl AttachedFd {
+    fn has(&self, gpu_id: u32) -> bool {
+        gpu_id != 0 && self.gpu_id == gpu_id
+    }
+}
+
 struct ExportFdTable<A: RmAlloc = DefaultAlloc> {
-    attached_owners: Slab<u64, 0, A>,
+    attached_owners: Slab<AttachedFd, 0, A>,
     fds: Slab<ExportFd, 0, A>,
     slots: Slab<ExportedObject, 0, A>,
 }
@@ -204,12 +221,18 @@ impl<A: RmAlloc> ExportFdTable<A> {
             .position(|e| e.is_some_and(|s| s.fd_owner == fd_owner && s.index == index))
     }
 
+    /// The file `owner` is closed: its attachments and its export state go.
     fn purge_owner(&mut self, owner: u64) {
         for slot in self.attached_owners.iter_mut() {
-            if *slot == Some(owner) {
+            if slot.is_some_and(|a| a.owner == owner) {
                 *slot = None;
             }
         }
+        self.purge_exports(owner);
+    }
+
+    /// The export state of `owner` (its `ExportFd` and export slots), not its attached GPUs.
+    fn purge_exports(&mut self, owner: u64) {
         for fd in self.fds.iter_mut() {
             if fd.is_some_and(|f| f.owner == owner) {
                 *fd = None;
@@ -687,7 +710,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         // `hHandleVASpace` at +0x20); on a GSP-RM GPU ask for the whole struct so
                         // `gsp_route` can translate it instead of reading the caller's fields at R580
                         // offsets. A user that negotiated no version, or a GPU whose objects the
-                        // native server builds, keeps the table's R580 size.
+                        // native server builds, keeps the table's R580 size. Under the 615 interface
+                        // the table size is already 376 and nothing is translated.
                         let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
                             && r620_translate::is_channel_alloc_class(class)
                             && self.userspace_from_r620_for(file_owner, caller.owner)
@@ -772,7 +796,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_GR_INFO && params.len() == 32 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            // 580 max is 0x3a (58); R620 620.73.04 raised NV0080_CTRL_GR_INFO_MAX_SIZE to 0x3f (63).
+            // 580 max is 0x3a (58); 615.71.09 and 620.73.04 raised NV0080_CTRL_GR_INFO_MAX_SIZE to 0x3f (63):
+            // the 615 interface takes 63, and under the 580 one `gsp_route` answers R620 lists. The native
+            // handler checks the interface's own maximum (`abi::gr_info_max_size`).
             return (count != 0 && count <= 0x3f && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
@@ -798,20 +824,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             });
         }
         if cmd == 0x80_1104 && params.len() == 16 {
-            // NV0080_CTRL_CMD_GR_GET_INFO: { u32 grInfoListSize; u32 pad; NvP64 grInfoList; }
+            // NV0080_CTRL_CMD_GR_GET_INFO: { u32 grInfoListSize; u32 pad; NvP64 grInfoList; }, up to the interface's
+            // NV0080_CTRL_GR_INFO_MAX_SIZE (0x3a in 580, 0x3f in 615)
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x3a && list_ptr != 0).then(|| Nested {
+            let max = crate::rmapi::abi::gr_info_max_size() as u32;
+            return (count != 0 && count <= max && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
             });
         }
         if cmd == 0x2080_0101 && params.len() == 16 {
-            // NV2080_CTRL_CMD_GPU_GET_INFO: { u32 gpuInfoListSize; u32 pad; NvP64 gpuInfoList; }
+            // NV2080_CTRL_CMD_GPU_GET_INFO: { u32 gpuInfoListSize; u32 pad; NvP64 gpuInfoList; }, up to the
+            // interface's NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE (0x46 in 580, 0x48 in 615)
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x46 && list_ptr != 0).then(|| Nested {
+            let max = crate::rmapi::abi::gpu_info_max_list_size() as u32;
+            return (count != 0 && count <= max && list_ptr != 0).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
@@ -1011,6 +1041,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.server.remove_resource(obj.client, obj.handle);
             return status::INSUFFICIENT_RESOURCES;
         }
+        // a copy of a 0xde object is another reference to it (its controls act on the same poll state)
+        let st = self
+            .classes
+            .rusd
+            .add_alias(src_client, src_handle, obj.client, obj.handle);
+        if st != status::OK {
+            let _ = self.classes.remove_entry(obj.client, obj.handle);
+            if inserted_space {
+                self.classes.remove_space(obj.client, obj.handle);
+            }
+            if inserted_mem {
+                let _ = self.classes.memory.remove(obj.client, obj.handle);
+            }
+            self.server.remove_resource(obj.client, obj.handle);
+            return st;
+        }
         if src_entry.kind == Kind::SemaphoreSurface && src_entry.instance != 0 {
             self.classes.inc_semsurf_ref(src_entry.instance);
         }
@@ -1162,12 +1208,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     });
                     return status::OK;
                 }
+                // An RUSD buffer (`MEMDESC_FLAGS_USER_READ_ONLY`) maps read-only whatever was asked
+                // (osapi.c `RmGetAllocPrivate`: `if (bReadOnlyMem) *pProtection = NV_PROTECT_READABLE`).
+                let protection = if self.classes.rusd.is_buffer(object.gpu, pages) {
+                    1
+                } else {
+                    memory::map_protection(flags)
+                };
                 let address = match os.user_map(
                     pages,
                     offset / 0x1000,
                     (offset % 0x1000) as u32,
                     length,
-                    memory::map_protection(flags),
+                    protection,
                 ) {
                     Ok(address) => address,
                     Err(status) => return status,
@@ -1183,7 +1236,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let result = os.add_context(&MappingContext {
                     descriptor,
-                    protection: memory::map_protection(flags),
+                    protection,
                     pages,
                     page_index,
                     address,
@@ -1533,11 +1586,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             } else {
                 avail
             };
+            // System and user-page backings hold whole pages, so a sub-page object (the 0xc70-byte RUSD
+            // buffer) still maps its last page; video ranges stay inside the object's own bytes.
+            let backing_end = match backing {
+                Backing::Video { .. } => size,
+                _ => size.div_ceil(0x1000).saturating_mul(0x1000),
+            };
             let aligned_len = page_off
                 .saturating_add(map_len)
                 .div_ceil(0x1000)
                 .saturating_mul(0x1000)
-                .min(size.saturating_sub(aligned_off));
+                .min(backing_end.saturating_sub(aligned_off));
             let is_turing_plus = self
                 .gpus
                 .facts(gpu)
@@ -2535,7 +2594,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return inventory::card_info(top, &self.gpus);
             }
             system::ESC_ATTACH_GPUS_TO_FD if control_node => {
-                return self.attach_gpus_to_fd(caller.owner, top);
+                // the attachment belongs to the file the escape came through (`nvlfp`), whatever file it was
+                // registered to: its close releases it
+                return self.attach_gpus_to_fd(file_owner, top);
             }
             system::ESC_SYS_PARAMS if control_node => {
                 return system::sys_params(&mut self.memblock_size, top);
@@ -3019,7 +3080,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ) {
                 return self.handle_os_unix_fd_control(os, caller, request, params);
             }
-            // Commands of the client object read the GPU table and no object state.
+            // Commands of the client object read the GPU table and no object state; the id info's IN_USE bit
+            // (`gpuIsInUse`, the same in 580 and 615) of the GPU asked for (`gpuId`, +0 in both) comes from the
+            // node: a device of a client that is not the kernel's (`_gpuGetUserClientCount` skips
+            // `CLIENT_TYPE_KERNEL`) or a file with the GPU attached (`externalKernelClientCount`).
+            if matches!(request.cmd, client::CMD_ID_INFO | client::CMD_ID_INFO_V2)
+                && params.len() >= 4
+            {
+                let gpu_id = word(params, 0);
+                let server = &self.server;
+                let in_use = self.classes.any_device_on(gpu_id, |client| {
+                    server.client_owner(client) != Some(server::KERNEL_MODESET_OWNER)
+                }) || self
+                    .exports
+                    .attached_owners
+                    .iter()
+                    .flatten()
+                    .any(|a| a.has(gpu_id));
+                self.gpus.set_in_use(gpu_id, in_use);
+            }
             self.server.control_with_version(
                 caller,
                 request,
@@ -3470,7 +3549,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .attached_owners
             .iter()
             .flatten()
-            .any(|&o| o == owner)
+            .any(|a| a.owner == owner)
         {
             return EINVAL;
         }
@@ -3482,7 +3561,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             offset += 4;
         }
-        let _ = self.exports.attached_owners.insert(owner);
+        // the marker first, then one record per distinct GPU; the owner had no record before, so a failed insert
+        // drops exactly this call's records
+        let attached = &mut self.exports.attached_owners;
+        if attached.insert(AttachedFd { owner, gpu_id: 0 }).is_none() {
+            return ENOMEM;
+        }
+        let mut offset = 0;
+        while offset < top.len() {
+            let gpu_id = word(top, offset);
+            if gpu_id != 0
+                && !attached
+                    .iter()
+                    .flatten()
+                    .any(|a| a.owner == owner && a.has(gpu_id))
+                && attached.insert(AttachedFd { owner, gpu_id }).is_none()
+            {
+                for slot in attached.iter_mut() {
+                    if slot.is_some_and(|a| a.owner == owner) {
+                        *slot = None;
+                    }
+                }
+                return ENOMEM;
+            }
+            offset += 4;
+        }
         0
     }
 
@@ -3558,10 +3661,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
-            if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                self.classes.memory.release_video_scatter(mem.backing);
-                memory::release(&mem, os);
-            }
+            self.classes.release_unreferenced(&mem, os);
         }
     }
 
@@ -3904,6 +4004,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.server.remove_resource(obj.client, obj.handle);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
+        // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is
+        let st =
+            self.classes
+                .rusd
+                .add_alias(exp.entry.client, exp.entry.handle, obj.client, obj.handle);
+        if st != status::OK {
+            let _ = self.classes.remove_entry(obj.client, obj.handle);
+            if exp.mem.is_some() {
+                let _ = self.classes.memory.remove(obj.client, obj.handle);
+            }
+            self.server.remove_resource(obj.client, obj.handle);
+            return Err(st);
+        }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
             self.classes.inc_semsurf_ref(dup_entry.instance);
         }
@@ -3944,7 +4057,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 let st = self.export_slot(fd_owner, 0, request.client, h_object);
                 if st != status::OK {
-                    self.exports.purge_owner(fd_owner);
+                    // only what this call set up; the file's attached GPUs stay until it is closed
+                    self.exports.purge_exports(fd_owner);
                 }
                 st
             }
@@ -4185,10 +4299,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if let Some(exp) = slot.take() {
                     if let Some(mem) = exp.mem {
                         self.classes.memory.unpin_export(mem.gpu, mem.backing);
-                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            self.classes.memory.release_video_scatter(mem.backing);
-                            memory::release(&mem, os);
-                        }
+                        self.classes.release_unreferenced(&mem, os);
                     }
                 }
             }
@@ -4341,9 +4452,66 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.detach_full(os, engine, gpu_id)
     }
 
+    /// The GPU `gpu_id` is removed: control files that attached it no longer hold it (their once-per-file
+    /// marker stays). A GPU registered later at the same PCI address gets the same GPU ID and must not inherit
+    /// them. Not on the release of the last device-node file, which leaves the attachments in place.
+    pub fn forget_attachments(&mut self, gpu_id: u32) {
+        for slot in self.exports.attached_owners.iter_mut() {
+            if slot.is_some_and(|a| a.has(gpu_id)) {
+                *slot = None;
+            }
+        }
+    }
+
     /// Frees the devices bound to `gpu_id` (the GPU is going away).
     pub fn detach(&mut self, gpu_id: u32) -> usize {
         self.detach_with(&mut NoOs, gpu_id)
+    }
+
+    /// `gpuCreateRusdMemory_IMPL`'s buffer for `gpu` (`rmapi::rusd`): one zeroed, cached system-memory page set,
+    /// made once and kept while the GPU is listed (GSP-RM restarts relink the same buffer). `tesla` is the GPU's
+    /// `bIsTesla` branding, which sets the default poll interval.
+    pub fn rusd_buffer(
+        &mut self,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        tesla: bool,
+    ) -> Result<rusd::Buffer, NvStatus> {
+        if let Some(b) = self.classes.rusd.buffer(gpu) {
+            return Ok(b);
+        }
+        let pages = os.alloc_pages(gpu, rusd::shared_data_pages(), 0x1000, true, 0, -1)?;
+        if let Err(st) = self.classes.rusd.add_buffer(gpu, pages, tesla) {
+            os.free_pages(gpu, pages, rusd::shared_data_pages(), true, 0);
+            return Err(st);
+        }
+        self.classes.rusd.buffer(gpu).ok_or(status::INVALID_STATE)
+    }
+
+    /// `gpuDestroyRusdMemory_IMPL`'s release, once the GPU goes and GSP-RM no longer writes the buffer
+    /// (`dma_stopped`). Pages a memory object or an export still names are released with the last of them; pages
+    /// GSP-RM may still write are retired and never released.
+    pub fn rusd_release(&mut self, os: &mut dyn OsMemory, gpu: u32, dma_stopped: bool) {
+        if !dma_stopped {
+            // GSP-RM may still write the pages: they stay out of every release path, retired, or (without room
+            // for that) as the GPU's live buffer
+            let _ = self.classes.rusd.retire_buffer(gpu);
+            return;
+        }
+        let Some(b) = self.classes.rusd.take_buffer(gpu) else {
+            return;
+        };
+        let backing = Backing::System {
+            pages: b.pages,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+        };
+        if !self.classes.memory.has_backing_ref(gpu, backing) {
+            os.free_pages(gpu, b.pages, rusd::shared_data_pages(), true, 0);
+        }
     }
 
     /// [`Self::detach`] with the operating-system side of memory objects.
@@ -5255,6 +5423,32 @@ mod version_negotiation_tests {
         assert_eq!(step, Step::Copy { address: addr, len });
         assert_eq!(addr, 0x7f00_0000_1000);
         assert!(len > 0);
+
+        // Under a driver profile the fast path sizes the copy as the locked path and the server do:
+        // every class whose 615.71.09 size differs from the 580 table (trial 615-10: the TSG's 20
+        // bytes against the server's 28 refused every CUDA context with INVALID_ARGUMENT).
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        for (class, size) in [
+            (0xa06cu32, 28usize),
+            (0x503b, 88),
+            (0xc46f, 376),
+            (0xc96f, 376),
+        ] {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 12, class);
+            set_quad(&mut top, 16, 0x7f00_0000_2000);
+            let stateless = ControlNode::<8, 64>::prepare_alloc_stateless(true, &top);
+            assert_eq!(stateless, (0x7f00_0000_2000, size), "{class:#x}");
+            assert_eq!(
+                node.prepare(&call, &mut top),
+                Step::Copy {
+                    address: 0x7f00_0000_2000,
+                    len: size
+                },
+                "{class:#x}"
+            );
+        }
+        crate::rmapi::abi::set_thread_override(None);
 
         // Short/rejected buffer returns (0, 0)
         let mut short = [0u8; 8];
