@@ -555,13 +555,16 @@ unsafe fn post_display_completion_events() {
                     slot: slot as u32,
                     generation: cb.generation,
                 };
+                // Mark busy before the ring entry is visible; a concurrent
+                // dispatcher may finish and clear it before we return.
+                let was_busy = DISP_EVENT_BUSY[slot].swap(true, Ordering::AcqRel);
                 if !g.ev.queue_kernel_cb(pending) {
                     // Shared ring is full: keep the edge pending and retry on
                     // the next tick. Do not mark the registration fired.
+                    DISP_EVENT_BUSY[slot].store(was_busy, Ordering::Release);
                     break;
                 }
                 ptr::write_volatile(ptr::addr_of_mut!((*base.add(slot)).fired), true);
-                DISP_EVENT_BUSY[slot].store(true, Ordering::Release);
                 posted += 1;
                 ptr::write_volatile(
                     ptr::addr_of_mut!(EVENT_POSTS),
@@ -576,6 +579,23 @@ unsafe fn post_display_completion_events() {
             if let Some(g) = crate::ga10x::get(gpu_id) {
                 g.ev.dispatch_kernel_cbs();
             }
+        }
+    }
+}
+
+/// Native GSP event pump used when the emulated completion tick is disabled.
+/// `display_tick_ms=0` must not strand native flip callbacks that depend on
+/// polling the GSP message queue.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_native_tick() {
+    unsafe {
+        let gpu_id = ptr::read_volatile(ptr::addr_of!(DISP_GPU_ID));
+        if gpu_id == 0 {
+            return;
+        }
+        nv_rs_rmapi_engine_events(gpu_id, 1u32 << crate::ga10x_events::SLOT_GSP);
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            g.ev.dispatch_kernel_cbs();
         }
     }
 }
@@ -821,6 +841,7 @@ pub(crate) unsafe fn forget_kernel_mapping_va(
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
         let _ = maps.retire_va(owner, client, h_memory, va);
+        retire_disp_event_cbs(client, 0, true);
     }
 }
 
@@ -828,6 +849,9 @@ pub(crate) unsafe fn forget_kernel_mapping(owner: u64, client: u32, h_memory: u3
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(KERNEL_MAPS);
         let _ = maps.retire(owner, client, h_memory);
+        // A queued completion can no longer be delivered to a mapped surface;
+        // retire the client's registrations so dispatch drops the entry.
+        retire_disp_event_cbs(client, 0, true);
     }
 }
 
@@ -1884,9 +1908,13 @@ static DISP_EVENT_BUSY: [AtomicBool; DISP_EVENT_CBS_LEN] =
 
 /// True while storage slot `slot` still owns generation `generation`.
 /// Marks a queued callback delivered (or cancelled), allowing slot reuse.
-pub(crate) fn disp_event_cb_done(slot: u32) {
-    if (slot as usize) < DISP_EVENT_CBS_LEN {
-        DISP_EVENT_BUSY[slot as usize].store(false, Ordering::Release);
+pub(crate) fn disp_event_cb_done(slot: u32, generation: u32) {
+    let index = slot as usize;
+    if index < DISP_EVENT_CBS_LEN
+        && generation != 0
+        && DISP_EVENT_SLOT_GEN[index].load(Ordering::Acquire) == generation
+    {
+        DISP_EVENT_BUSY[index].store(false, Ordering::Release);
     }
 }
 
@@ -1942,7 +1970,9 @@ unsafe fn handle_disp_event_alloc(nvos21: *mut u8) -> Option<u32> {
         };
         let mut i = 0usize;
         while i < DISP_EVENT_CBS_LEN {
-            if !ptr::read(base.add(i)).active {
+            if !ptr::read(base.add(i)).active
+                && !DISP_EVENT_BUSY[i].load(Ordering::Acquire)
+            {
                 DISP_EVENT_SLOT_GEN[i].store(generation, Ordering::Release);
                 DISP_EVENT_ACTIVE[i].store(true, Ordering::Release);
                 ptr::write(base.add(i), fresh);

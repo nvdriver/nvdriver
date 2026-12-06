@@ -460,6 +460,10 @@ impl Events {
                 self.kcb_head.store(head.wrapping_add(1), Ordering::Release);
                 if cb.callback_fn == 0 {
                     self.unlock_kcb();
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if cb.slot != u32::MAX {
+                        crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
+                    }
                     continue;
                 }
                 self.kcb_exec_client.store(cb.client, Ordering::Relaxed);
@@ -470,10 +474,11 @@ impl Events {
                 if cb.slot != u32::MAX
                     && !crate::modeset_ffi::disp_event_cb_valid(cb.slot, cb.generation)
                 {
-                    // The channel/event was freed and this queued callback was
-                    // cancelled; never hand retired context to the callee.
+                    // The channel/event (or its notifier mapping) was freed and
+                    // this queued callback was cancelled; never hand retired
+                    // context to the callee.
                     self.kcb_exec_active.store(false, Ordering::Release);
-                    crate::modeset_ffi::disp_event_cb_done(cb.slot);
+                    crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
                     continue;
                 }
                 unsafe {
@@ -501,7 +506,7 @@ impl Events {
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if cb.slot != u32::MAX {
-                    crate::modeset_ffi::disp_event_cb_done(cb.slot);
+                    crate::modeset_ffi::disp_event_cb_done(cb.slot, cb.generation);
                 }
                 self.kcb_exec_active.store(false, Ordering::Release);
             }

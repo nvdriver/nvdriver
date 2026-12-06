@@ -23,6 +23,7 @@ extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern bool nv_rs_modeset_display_tick(void);
+extern void nv_rs_modeset_native_tick(void);
 
 static bool debug_trace;
 static bool diag_dump;
@@ -189,8 +190,10 @@ static void display_tick_fn(struct work_struct *work)
 	}
 	ms = READ_ONCE(display_tick_ms);
 	if (!ms) {
-		/* Disabled for bring-up debugging: keep a slow poll so a later
-		 * write to the parameter takes effect without a module reload. */
+		/* Emulated progress is disabled, but native GSP event delivery must
+		 * keep polling (MSI delivery is not available on this box). Keep a
+		 * slow poll so a later write can re-enable the fast cadence. */
+		nv_rs_modeset_native_tick();
 		schedule_delayed_work(&display_tick_work, msecs_to_jiffies(200));
 		return;
 	}
