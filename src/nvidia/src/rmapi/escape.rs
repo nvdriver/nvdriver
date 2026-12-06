@@ -318,7 +318,6 @@ mod tests {
                     "escape {esc:#x} (control={control}) must match stock _nv000800rm"
                 );
             }
-            }
         }
     }
 
