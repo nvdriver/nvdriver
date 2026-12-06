@@ -668,6 +668,9 @@ bool nv_rs_alloc_reg_pool_trim_target(u64 count, u64 map_pages, bool pool_reuse,
  * nv_rs_alloc_reg_pool_trim_target applies before it computes a target, asked before pages are taken or allocated.
  * Read under nv_rs_rmapi_alloc_lock. */
 bool nv_rs_alloc_reg_admits_at_an_empty_pool(u64 count, u64 map_pages, u64 total_max, u64 mem_max);
+/* Makes sure the record table has a free slot before anything is trimmed (nv_rs_alloc_reg_reserve_slot): the table
+ * grows with kvzalloc, so a record that cannot be filed must be refused before its pool eviction is paid for. */
+bool nv_rs_alloc_reg_reserve_slot(void);
 /* A charge no record carries - an extent's pages, a record's per-device DMA map - admitted and released as a unit. */
 bool nv_rs_alloc_reg_charge_extra(u64 pages, bool user_pinned, u64 pool_pages, u64 total_max, u64 mem_max);
 void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned);
@@ -3162,35 +3165,41 @@ static bool nv_rs_rmapi_admits_at_an_empty_pool(u64 count, u64 map_pages)
     return ok;
 }
 
-/* Releases retained pool pages so the page allocator has a chance at a run of `count` pages: a run's worth of pages,
- * and no more than the budget asks for. Called only after the allocator has refused the run - the retained pool is the
- * only memory the driver can hand back, and no shrinker is registered - so the eviction is spent on a request whose
- * allocation has already failed, never on one that never reached the allocator (CodeRabbit on #699). Returns whether it
- * trimmed. */
-static bool nv_rs_rmapi_pool_make_room(u64 count, u64 map_pages)
+/* Releases retained pool pages so the page allocator has a chance at a run of `count` pages: exactly a run's worth,
+ * never more. Called only after the allocator has refused the run - the retained pool is the only memory the driver can
+ * hand back, and no shrinker is registered - so the eviction is spent on a request whose allocation has already failed,
+ * never on one that never reached the allocator. A budget that wants the pool lower than a run's worth is the
+ * admission's own trim, taken once the run exists: the recovery stays bounded by the request that paid for it
+ * (CodeRabbit on #699). Returns whether it trimmed. */
+static bool nv_rs_rmapi_pool_make_room(u64 count)
 {
     u64 pool;
     u64 target;
-    u64 budget_target = 0;
-    bool budget;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     pool = nv_rs_sysmem_pool_len();
-    budget = nv_rs_alloc_reg_pool_trim_target(count, map_pages, false, pool,
-                                              nv_rs_rmapi_total_max_pages(),
-                                              nv_rs_rmapi_memory_max_pages(), &budget_target);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (pool <= count)
         return false;
-    /* A run's worth of pages is what the allocator was short of; when the budget needs the pool lower still, that
-     * target is the lower of the two. */
+    /* Trimming to `pool - count` leaves the pool with `count` pages fewer: the run the allocator was short of, and
+     * nothing beyond it. */
     target = pool - count;
-    if (budget && budget_target < target)
-        target = budget_target;
-    if (target >= pool)
-        return false;
     nv_rs_rmapi_trim_page_pools((unsigned long)target);
     return true;
+}
+
+/* Makes room for one more record slot before anything is trimmed (nv_rs_alloc_reg_reserve_slot). The table grows with
+ * kvzalloc, and a request whose record cannot be filed after its pool eviction has already been paid for leaves that
+ * eviction with Linux, where nothing can restore it. The ledger is serialised by nv_rs_rmapi_alloc_lock, as for every
+ * other call into it. */
+static bool nv_rs_rmapi_record_slot_ready(void)
+{
+    bool ok;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_reserve_slot();
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return ok;
 }
 
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
@@ -3222,12 +3231,18 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         if (order >= MAX_ORDER)
 #endif
             return NV_RS_STATUS_NO_MEMORY;
-        /* A request the budget cannot admit even with an empty pool is refused here, before the allocator is asked
-         * for its run: the allocation can sleep under the node mutex, and pages that would be given straight back are
-         * paid for by every other RMAPI client waiting on it (CodeRabbit on #699). */
-        if (!nv_rs_rmapi_admits_at_an_empty_pool(count, nv_rs_rmapi_dma_map_pages(count)))
-            return NV_RS_STATUS_NO_MEMORY;
     }
+    /* A request the budget cannot admit even with an empty pool is refused here, before its record is allocated and
+     * before the page allocator is asked for its run - contiguous or not. The array below is caller-sized, the
+     * allocation it describes can sleep under the node mutex, and a request that can never be admitted would give all
+     * of it straight back (CodeRabbit on #699). */
+    if (!nv_rs_rmapi_admits_at_an_empty_pool(count, nv_rs_rmapi_dma_map_pages(count)))
+        return NV_RS_STATUS_NO_MEMORY;
+    /* One free record slot, for the same reason and before anything is trimmed: a table that cannot grow would refuse
+     * the record after the pool had already been evicted for it, and nothing restores evicted pages (CodeRabbit on
+     * #699). */
+    if (!nv_rs_rmapi_record_slot_ready())
+        return NV_RS_STATUS_NO_MEMORY;
     /* The record's page array is the one part of the request that never comes from the pool, and it is taken before
      * anything that can trim: a record that cannot be allocated must not cost the retained pool its cached pages
      * (CodeRabbit on #699). */
@@ -3242,12 +3257,13 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
          * allocator then cannot supply stay with Linux while the request returns no token, so no eviction is spent on
          * a run that never reached the allocator (CodeRabbit on #699, round sixteen). The other half is that the pool
          * is the only memory the driver can hand back and no shrinker is registered, so a run the retained pool blocks
-         * would fail for as long as the pool holds those pages. It is therefore retried once after a trim of a run's
-         * worth (nv_rs_rmapi_pool_make_room): a request the pool blocks is admitted after the eviction, and a request
-         * the machine cannot supply at all pays at most one run's worth of pool reuse for an answer that is then
-         * final (CodeRabbit on #699, round seventeen). */
+         * would fail for as long as the pool holds those pages. It is therefore retried once after a trim of exactly a
+         * run's worth (nv_rs_rmapi_pool_make_room): a request the pool blocks is admitted after the eviction, and a
+         * request the machine cannot supply at all pays exactly one run's worth of pool reuse for an answer that is
+         * then final. The trim never goes below a run's worth, so a budget that asks for a smaller pool cannot widen
+         * the eviction (CodeRabbit on #699, rounds seventeen and eighteen). */
         head = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
-        if (!head && nv_rs_rmapi_pool_make_room(count, nv_rs_rmapi_dma_map_pages(count)))
+        if (!head && nv_rs_rmapi_pool_make_room(count))
             head = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
         if (!head) {
             kvfree(alloc);

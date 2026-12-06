@@ -663,6 +663,20 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_admits_at_an_empty_pool(
     ledger.admits_at_an_empty_pool(count, map_pages, total_max, mem_max)
 }
 
+/// Makes sure the record table has a free slot, growing it by one when it does not, so the insert that publishes a
+/// token cannot fail for want of capacity after the retained pool has been trimmed for the request (CodeRabbit on
+/// #699). Returns `false` when the table cannot be grown, and the caller then takes no pages and trims nothing. A slot
+/// another client takes between this call and the insert makes the insert grow the table again, so this narrows the
+/// window rather than closing it: nothing can restore pages evicted for a record that is then refused.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_reserve_slot() -> bool {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    if slots.as_slice().iter().any(|slot| slot.is_none()) {
+        return true;
+    }
+    slots.push(None).is_some()
+}
+
 /// Admits and charges `pages` that no record carries: a shared-file extent's pages, a record's per-device DMA map.
 /// `nv_rs_alloc_reg_uncharge_extra` returns them when what they paid for goes.
 #[unsafe(no_mangle)]
