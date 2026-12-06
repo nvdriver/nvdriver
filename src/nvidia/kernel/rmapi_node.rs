@@ -4628,12 +4628,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
+/// Driver version string this driver reports when negotiating with userspace.
+///
+/// The R620 reply is the newest NVIDIA open-kernel-module release (620.85.02, 2026-12-02).
+/// Its GSP-RM wire protocol is byte-identical to the 620.73.04 tree this driver's R620
+/// implementation was verified against (`src/nvidia/inc/kernel/vgpu/rpc_global_enums.h`,
+/// `src/nvidia/arch/nvalloc/common/inc/mctp_format.h`, `gmcapi_*.h`, and the whole
+/// `kernel-open/nvidia-drm` / `src/nvidia-modeset/interface` NVKMS + DRM UAPI surface
+/// compare equal between those two tags), so reporting the newer release is accurate
+/// rather than aspirational.  Reports of the 580 line stay on 580.178.04: that native
+/// pre-GSP/GSP framing is what this driver implements for those parts.
 fn auto_default_version_for_abi() -> &'static [u8] {
     #[cfg(not(nv_rs_edu_guest))]
     {
         match crate::gsp_bringup::gsp_abi() {
             nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 => b"580.178.04",
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.73.04",
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 => b"620.85.02",
         }
     }
     #[cfg(nv_rs_edu_guest)]
