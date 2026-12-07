@@ -113,13 +113,23 @@ case "$GSP_RM" in
 esac
 # EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1". The ones
 # that select the release, the userspace interface or the GPU are the mode's own and cannot be overridden.
-for _p in ${EXTRA_INSMOD:-}; do
-    case "${_p%%=*}" in
-        ga10x_gsp_rm|driver_version|gsp_abi|ga10x_gsp|pci_target)
-            echo "ABORT: EXTRA_INSMOD must not set ${_p%%=*} (GSP_RM selects the release)" >&2; exit 1 ;;
+# Names are compared as the kernel's parser does (`-` and `_` are the same); a word with quotes, a module prefix or
+# anything but a plain name[=value] is refused, and the words that pass go to insmod as they are (EXTRA_ARGS, no
+# re-splitting), ahead of the mode's own parameters and pci_target, which therefore win either way.
+EXTRA_ARGS=()
+read -r -a _words <<< "${EXTRA_INSMOD:-}"
+for _p in "${_words[@]}"; do
+    _n=${_p%%=*}; _n=${_n//-/_}
+    case "$_p" in
+        *[\"\'\\]*) echo "ABORT: EXTRA_INSMOD word '$_p' has quotes or backslashes" >&2; exit 1 ;;
     esac
+    case "$_n" in
+        ''|*[!A-Za-z0-9_]*) echo "ABORT: EXTRA_INSMOD word '$_p' is not a plain module parameter" >&2; exit 1 ;;
+        ga10x_gsp_rm|driver_version|gsp_abi|ga10x_gsp|pci_target)
+            echo "ABORT: EXTRA_INSMOD must not set ${_p%%=*} (GSP_RM selects the release, the trial the GPU)" >&2; exit 1 ;;
+    esac
+    EXTRA_ARGS+=("$_p")
 done
-[ -z "${EXTRA_INSMOD:-}" ] || INSMOD_ARGS="$INSMOD_ARGS $EXTRA_INSMOD"
 export GSP_RM   # the namespace child (__ns) picks the userspace by it
 NO_REBOOT=${NO_REBOOT:-0}
 export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1 either
@@ -369,9 +379,10 @@ worst_case_minutes() {
 # stuck in uninterruptible sleep stop it before anything else opens /dev/nvidia*; output written so far stays.
 ref_healthy() { # ref_healthy WHEN
     local t new stuck
+    # the taint is read after the ~10 s stuck-task sampling, so a stop bit raised meanwhile counts too
+    stuck=$(stuck_pids | tr '\n' ' ')
     t=$(cat /proc/sys/kernel/tainted)
     new=$(( t & ~REF_TAINT0 & TAINT_STOP_MASK ))
-    stuck=$(stuck_pids | tr '\n' ' ')
     { [ "$new" -eq 0 ] && [ -z "${stuck// /}" ]; } \
         || die "kernel unhealthy $1 (tainted $t, new bits $new, stuck tasks [${stuck}]): reference run stopped; do not open /dev/nvidia* again in this boot"
 }
@@ -392,6 +403,8 @@ prepare() {
         command -v "$t" >/dev/null 2>&1 || die "missing tool: $t"
     done
     mkdir -p "$PREP" || die "cannot create $PREP"
+    # the config is what `run` trusts: none of an earlier prepare may stay valid for this one's module or references
+    rm -f "$CONF"
 
     local krel hdr bdf devid
     krel=$(uname -r)
@@ -499,6 +512,7 @@ prepare() {
     # the stock CPU-RM's FB split (reserved heap and its owners, region table, heap size), before any CUDA load
     timeout -k 10 60 python3 "$REPO/tools/probe_fb_stats.py" > "$PREP/reference-fb-stats.json" 2> "$PREP/reference-fb-stats.err"
     rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference FB stats probe failed (rc $rc)"
+    [ "$rc" -ne 3 ] || rc=124   # the probe's own deadline expired: a timeout as well
     ref_check "FB stats probe" "$rc"
     # the stock driver's ioctls for the same CUDA load and nvidia-smi -q the 615 run records, in the card's
     # current ECC mode (the run's captures are compared with these)
@@ -769,6 +783,11 @@ REQUIRED_FAILED=""
 required() { # required WHAT (after the step's gate)
     [ "$STEP_RC" -eq 0 ] || REQUIRED_FAILED="${REQUIRED_FAILED:+$REQUIRED_FAILED; }$1 rc $STEP_RC"
 }
+# A recorded workload counts only with its capture: missing or empty recorder output fails the run (the run
+# directory is new, so nothing of an earlier run can stand in for it).
+recorded() { # recorded FILE WHAT
+    [ -s "$RUN/$1" ] || REQUIRED_FAILED="${REQUIRED_FAILED:+$REQUIRED_FAILED; }$2: no ioctl capture ($1)"
+}
 step() { # step NAME BUDGET_SECONDS CMD... (CMD must be a program, not a shell function)
     local name=$1 budget=$2
     shift 2
@@ -793,9 +812,10 @@ step() { # step NAME BUDGET_SECONDS CMD... (CMD must be a program, not a shell f
 # 0 = healthy; 1 = stop the remaining steps
 health() {
     local t new stuck
+    # the taint is read after the ~10 s stuck-task sampling, so a stop bit raised meanwhile counts too
+    stuck=$(stuck_pids | tr '\n' ' ')
     t=$(cat /proc/sys/kernel/tainted)
     new=$(( t & ~TAINT0 & TAINT_STOP_MASK ))
-    stuck=$(stuck_pids | tr '\n' ' ')
     echo "health after $(cat "$RUN/step"): tainted=$t new_stop_bits=$new stuck=[${stuck}]" >> "$RUN/summary.txt"
     if [ "$new" -ne 0 ] || [ -n "${stuck// /}" ]; then
         # shellcheck disable=SC2086
@@ -919,9 +939,17 @@ EOF
     printf 'Type YES to start: '
     read -r b
     [ "$b" = YES ] || die "not started"
+    # the prompt may have been open a while: the kernel must still be as healthy as when the checks above ran
+    # (same TAINT0 baseline, so a stop bit raised meanwhile stops here)
+    local t_now stuck_now
+    stuck_now=$(stuck_pids | tr '\n' ' ')
+    t_now=$(cat /proc/sys/kernel/tainted)
+    [ $(( t_now & ~TAINT0 & TAINT_STOP_MASK )) -eq 0 ] && [ -z "${stuck_now// /}" ] \
+        || die "kernel unhealthy since the checks (tainted $t_now, was $TAINT0; stuck [${stuck_now}]); not starting"
 
     RUN=$PREP/run-$(date +%Y%m%d-%H%M%S)
-    mkdir -p "$RUN" || die "cannot create $RUN"
+    # private until finish hands it to the preparing user (chown): root's kernel log stream goes into it
+    mkdir -m 0700 "$RUN" || die "cannot create $RUN"
     NS=(unshare --mount --propagation private bash "$SELF" __ns "$RUN" "$BDF")
     exec > >(tee -ia "$RUN/console.log") 2>&1
     # the watchdog runs on these files: without them nothing below may touch the machine
@@ -943,7 +971,7 @@ EOF
     {
         echo "git: $(cfg GIT_REV)"; echo "kernel: $(uname -a)"; echo "cmdline: $(cat /proc/cmdline)"
         echo "tainted before: $TAINT0"; echo "device: $BDF $(cfg DEVID)"
-        echo "ko sha256: $ko_sha"; echo "insmod: pci_target=$BDF $INSMOD_ARGS"; echo "extra insmod: ${EXTRA_INSMOD:-none}"
+        echo "ko sha256: $ko_sha"; echo "insmod: ${EXTRA_ARGS[*]} $INSMOD_ARGS pci_target=$BDF"; echo "extra insmod: ${EXTRA_INSMOD:-none}"
         echo "gsp_rm: $GSP_RM"
         echo "reference driver: $(cfg REF_DRIVER)"
         echo "offline gate: $(cfg OFFLINE_GATE)"
@@ -983,7 +1011,7 @@ EOF
     sync
 
     # shellcheck disable=SC2086
-    step insmod "$B_INSMOD" insmod "$PREP/nvidia_rs.ko" "pci_target=$BDF" $INSMOD_ARGS
+    step insmod "$B_INSMOD" insmod "$PREP/nvidia_rs.ko" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
     gate "insmod"
     [ "$STEP_RC" -eq 0 ] || finish "insmod failed (rc $STEP_RC)"
     for f in /sys/module/nvidia_rs/parameters/*; do echo "${f##*/}=$(cat "$f" 2>/dev/null)"; done > "$RUN/params.txt"
@@ -1004,6 +1032,7 @@ EOF
         grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-615.txt" > "$RUN/r615.txt"
         v615=$(r615_verdict "$RUN/dmesg-615.txt")
         [ "$STEP_RC" -eq 0 ] || finish "615: first open failed (nvidia-smi rc $STEP_RC); $v615"
+        recorded capture-nvidia-smi.jsonl "first open"
         # 615 evidence only with positive proof that GSP-RM 615 runs under the 615 RM API: a fallback to 580 (or
         # a GPU that was not published by the GMC path) stops here instead of running under the 615 label
         grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up; GPU published' "$RUN/dmesg-615.txt" \
@@ -1012,18 +1041,23 @@ EOF
             "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI615" -L
         gate "nvidia-smi -L (615)"
         required "nvidia-smi -L"
+        recorded capture-615-smi-L.jsonl "nvidia-smi -L"
         step smi_q "$B_SMI" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-615-smi-q.jsonl" \
             "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI615" -q
         gate "nvidia-smi -q (615)"
         required "nvidia-smi -q"
+        recorded capture-615-smi-q.jsonl "nvidia-smi -q"
         # the FB split as nvidia_rs reports it, before any CUDA load (compared with reference-fb-stats.json)
         step fb_stats 60 "${NS[@]}" python3 "$REPO/tools/probe_fb_stats.py"
+        # rc 3: the probe's own deadline expired, a timeout like 124 (2: queries completed, some failed)
+        [ "$STEP_RC" -ne 3 ] || STEP_RC=124
         gate "the FB accounting probe (615)"
         local fb_rc=$STEP_RC  # 0 every FB query answered, 2 some, 1 none or setup failed: counts toward the result
         # CUDA with the installed 615 libcuda (LD_LIBRARY_PATH is unset in the namespace in 615 mode)
         step capture_cuda_basic "$B_CUDA_BASIC" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-cuda-basic.jsonl" \
             "LD_PRELOAD=$PREP/nv_ioctl_capture.so" python3 "$REPO/tools/ioctl_capture/cuda_basic.py"
         gate "cuda_basic.py (615)"
+        recorded capture-cuda-basic.jsonl "cuda_basic.py"
         local cuda_verdict="cuda_basic rc $STEP_RC" passed=0
         if [ "$STEP_RC" -eq 0 ] && grep -q '^roundtrip_match True' "$RUN/capture_cuda_basic.out"; then
             cuda_verdict="$cuda_verdict, host-device round trip OK"
@@ -1063,6 +1097,7 @@ EOF
         "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$PREP/bin/nvidia-smi"
     gate "the first open (nvidia-smi)"
     [ "$STEP_RC" -eq 0 ] || finish "first open failed (nvidia-smi rc $STEP_RC)"
+    recorded capture-nvidia-smi.jsonl "first open"
     step smi_L "$B_SMI" "${NS[@]}" "$PREP/bin/nvidia-smi" -L
     gate "nvidia-smi -L"
     required "nvidia-smi -L"
@@ -1072,6 +1107,7 @@ EOF
     step capture_cuda_basic "$B_CUDA_BASIC" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-cuda-basic.jsonl" \
         "LD_PRELOAD=$PREP/nv_ioctl_capture.so" python3 "$REPO/tools/ioctl_capture/cuda_basic.py"
     gate "cuda_basic.py"
+    recorded capture-cuda-basic.jsonl "cuda_basic.py"
     [ "$STEP_RC" -eq 0 ] || finish "cuda_basic.py failed (rc $STEP_RC); skipping the CUDA suite and benchmark"
     grep -q '^roundtrip_match True' "$RUN/capture_cuda_basic.out" \
         || finish "cuda_basic.py: host-device round trip did not match; skipping the CUDA suite and benchmark"
