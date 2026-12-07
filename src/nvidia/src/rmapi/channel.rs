@@ -1408,9 +1408,11 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
     pub allow_sysmem_userd: bool,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
+    /// Isolation id of the caller's channel ids (`pid`/process isolation key used by `owner_of`).
     pub owner: u64,
+    /// RM control file owner token passed to `Engine::userd_block_available` so Pascal BAR1
+    /// USERD block checks compare against the same control-file key pinned by `rmapi_node.c` (#833).
+    pub userd_owner: u64,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1532,6 +1534,7 @@ impl<A: RmAlloc> Table<A> {
         &self,
         gpu: u32,
         owner: u64,
+        userd_owner: u64,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         engine: &dyn Engine,
@@ -1539,7 +1542,7 @@ impl<A: RmAlloc> Table<A> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, owner)
+            let foreign = !engine.userd_block_available(gpu, block, userd_owner)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
@@ -2057,9 +2060,14 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) =
-            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, engine)
-        else {
+        let Some(id) = self.allocate_channel_id(
+            request.gpu,
+            request.owner,
+            request.userd_owner,
+            &kernel,
+            owner_of,
+            engine,
+        ) else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
