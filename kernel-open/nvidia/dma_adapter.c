@@ -327,7 +327,9 @@ int nv_rs_dma_unmap(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backin
 {
     struct nv_rs_dma_slot *s;
     if (!ctx) return -EINVAL;
-    mutex_lock(&ctx->lock); s = lookup(ctx, b);
+    mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    s = lookup(ctx, b);
     if (!s || !s->mapped || !mapping_matches(s, mapping)) {
         mutex_unlock(&ctx->lock); return -EINVAL;
     }
@@ -340,7 +342,9 @@ int nv_rs_dma_release(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
 {
     struct nv_rs_dma_slot *s;
     if (!ctx) return -EINVAL;
-    mutex_lock(&ctx->lock); s = lookup(ctx, b);
+    mutex_lock(&ctx->lock);
+    if (ctx->pci_abandoned) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    s = lookup(ctx, b);
     if (!s || s->mapped) { mutex_unlock(&ctx->lock); return s ? -EBUSY : -EINVAL; }
     dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
     memset(s, 0, sizeof(*s)); mutex_unlock(&ctx->lock); return 0;
