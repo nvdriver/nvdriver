@@ -332,9 +332,26 @@ impl Engine for RecordingEngine {
         ));
         self.result("preempt")
     }
-    fn video_object_alloc(&mut self, _: u32, _: u32, _: u32, _: Instance, class: u32) -> NvStatus {
-        self.log.push(format!("video-alloc {class:x}"));
-        self.result("video-alloc")
+    fn video_object_alloc(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: Instance,
+        class: u32,
+        context: &mut Option<u64>,
+    ) -> NvStatus {
+        let operation = if context.is_some() {
+            "video-reuse"
+        } else {
+            "video-alloc"
+        };
+        self.log.push(format!("{operation} {class:x}"));
+        let result = self.result(operation);
+        if result == status::OK {
+            *context = Some(0x1000);
+        }
+        result
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -4264,6 +4281,24 @@ fn gp104_video_objects_use_advertised_engines() {
             (object.engine, object.engine_descriptor),
             (engine, descriptor)
         );
+        assert_eq!(world.engine.take(), [format!("video-alloc {class:x}")]);
+        assert_eq!(world.alloc(CH0, handle + 1, class, &params).0, 0);
+        assert_eq!(world.engine.take(), [format!("video-reuse {class:x}")]);
+        assert_eq!(world.free(handle + 1), 0);
+        assert_eq!(world.free(handle), 0);
+        world.engine.take();
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
+        assert_eq!(world.engine.take(), [format!("video-reuse {class:x}")]);
+
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                .0,
+            0
+        );
+        world.engine.take();
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
         assert_eq!(world.engine.take(), [format!("video-alloc {class:x}")]);
     }
 }

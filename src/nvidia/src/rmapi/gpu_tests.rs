@@ -608,10 +608,20 @@ fn gp104_engine_queries_match_p4_native_hello() {
             panic!("topology discovery must be read-only")
         }
     }
-    let mut fixture =
-        Fixture(include_str!("../../../../tests/oracles/p4-fifo-registers.txt").lines());
+    let snapshot = include_str!("../../../../tests/oracles/p4-fifo-registers.txt");
+    let mut fixture = Fixture(snapshot.lines());
     fixture.0.next();
     let mut table = crate::mmu::engine_discovery::Topology::EMPTY;
+    // One unreadable lane among the four still leaves at most two lanes per runlist.
+    for unreadable in ["002390 ffffffff", "002390 bad000ff"] {
+        let bad_snapshot = snapshot.replace("002390 00000001", unreadable);
+        let mut bad = Fixture(bad_snapshot.lines());
+        bad.0.next();
+        assert_eq!(
+            kernel_ce::Gp104Topology::read(&mut bad, &mut table),
+            Err(crate::mmu::engine_discovery::Error::NoPbdma)
+        );
+    }
     let topology = kernel_ce::Gp104Topology::read(&mut fixture, &mut table).unwrap();
     assert!(fixture.0.next().is_none());
     let mut node = Box::new(Node::new());

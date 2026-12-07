@@ -4965,6 +4965,7 @@ impl Engine for LiveEngine {
         runlist: u32,
         instance: Instance,
         _class: u32,
+        context: &mut Option<u64>,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -5001,9 +5002,9 @@ impl Engine for LiveEngine {
             }
             return NvStatus(0x65); // NV_ERR_TIMEOUT
         }
-        // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
-        //    channel's VA space (`PDE3` at instance + 0x200).
-        let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
+        // 2. Map the channel's Falcon context into its VA space (PDE3 at instance + 0x200).
+        //    Allocate and zero the backing page on first use.
+        let Some(ctx_phys) = context.or_else(|| self.alloc_vram(0x1000, 0x1000)) else {
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
                 self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
@@ -5011,7 +5012,10 @@ impl Engine for LiveEngine {
             }
             return status::NO_MEMORY;
         };
-        self.pramin_zero(ctx_phys, 0x1000);
+        if context.is_none() {
+            self.pramin_zero(ctx_phys, 0x1000);
+            *context = Some(ctx_phys);
+        }
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
@@ -6411,9 +6415,10 @@ impl Engine for LiveEnginePool {
         runlist: u32,
         instance: Instance,
         class: u32,
+        context: &mut Option<u64>,
     ) -> NvStatus {
         match self.by_gpu_mut(gpu) {
-            Some(e) => e.video_object_alloc(gpu, channel, runlist, instance, class),
+            Some(e) => e.video_object_alloc(gpu, channel, runlist, instance, class, context),
             None => status::OK,
         }
     }

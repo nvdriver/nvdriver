@@ -90,6 +90,10 @@ impl Gp104Topology {
     ) -> Result<Self, crate::mmu::engine_discovery::Error> {
         use crate::mmu::engine_discovery::{Error, Profile};
         table.read_into_for(io, crate::gpu::RuntimeVariant::PfMonolithic, Profile::Gp104)?;
+        let masks = &table.runlist_masks[..usize::from(table.pbdma_count)];
+        if masks.is_empty() || masks.iter().copied().any(register_unreadable) {
+            return Err(Error::NoPbdma);
+        }
         let mut graphics_runlist = None;
         let mut copy_runlists = [None; 6];
         for row in table.engines_for(Profile::Gp104) {
@@ -101,9 +105,6 @@ impl Gp104Topology {
             {
                 slot.get_or_insert(row.runlist);
             }
-        }
-        if table.pbdma_count == 0 {
-            return Err(Error::NoPbdma);
         }
         let mut topology = Self {
             present: 0,
