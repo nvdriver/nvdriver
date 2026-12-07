@@ -128,10 +128,15 @@ release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
-`cargo test --workspace`, `make modules`, and a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on
-the stock driver of the release, then `sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU;
-the script's header says what it does and needs before it touches the card). The script knows `GSP_RM=580` and
-`615` (615.71.09) only: its firmware and userspace checks are per release, so a new release needs them added first.
+`cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
+included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+Only then a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on the stock driver of the release, then
+`sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
+and needs before it touches the card). With the default `NO_REBOOT=0` the script restarts the machine through sysrq
+(sync, read-only remount, restart) when the trial finishes, and its watchdog does the same when the run overruns.
+For a run watched over SSH set `NO_REBOOT=1`: nothing restarts by itself, and the operator restarts with
+`sudo bash tools/ada_single_gpu_trial.sh reboot`. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
+firmware and userspace checks are per release, so a new release needs them added first.
 
 ## Regenerating
 
