@@ -718,18 +718,12 @@ def _brace_delta_outside_toml_strings(text: str) -> int:
     return delta
 
 
-TOML_GIT_RE = re.compile(r"""(?:^|[,{\s])git[ \t]*=[ \t]*(?:"[^"]+"|'[^']+')""")
-TOML_PIN_RE = re.compile(
-    r"""(?:^|[,{\s])(?:rev|tag|branch)[ \t]*=[ \t]*(?:"[^"]+"|'[^']+')"""
-)
-TOML_WILDCARD_INLINE_RE = re.compile(
-    r"""(?:^|[,{\s])version[ \t]*=[ \t]*(?:"\*"|'\*')"""
-)
 TOML_STRING = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*')"""
 TOML_KEY = rf"(?:[A-Za-z0-9_-]+|{TOML_STRING})"
 TOML_KEY_PATH = rf"{TOML_KEY}(?:\s*\.\s*{TOML_KEY})*"
 TOML_TABLE_RE = re.compile(rf"\s*\[\s*({TOML_KEY_PATH})\s*\]\s*")
 TOML_FIELD_RE = re.compile(rf"\s*({TOML_KEY_PATH})\s*=\s*(.*?)\s*$")
+TOML_INLINE_TOKENS_RE = re.compile(rf"{TOML_STRING}|[{{}}\[\],]")
 TOML_DEPENDENCY_KINDS = {"dependencies", "build-dependencies", "dev-dependencies"}
 
 
@@ -764,22 +758,47 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
     section = ()
     dependency = None
     inline_dependency = None
-    inline_entries: list[tuple[int, str, str]] = []
+    inline_entries: list[tuple[int, str]] = []
     brace_depth = 0
 
+    def check_field(entry, field, value, lineno):
+        if not re.fullmatch(TOML_STRING, value):
+            return
+        decoded = tomllib.loads(f"value = {value}")["value"]
+        if field == "version" and decoded == "*":
+            q_hits.append(("Q", rel_posix, lineno, raw_lines[lineno - 1].strip(), "wildcard"))
+        elif field == "git" and decoded:
+            git_entries[entry].append(lineno)
+        elif field in {"rev", "tag", "branch"} and decoded:
+            pinned.add(entry)
+
     def flush_inline():
-        for lineno, cl, raw in inline_entries:
-            if TOML_PIN_RE.search(cl):
-                pinned.add(inline_dependency)
-            if TOML_WILDCARD_INLINE_RE.search(cl):
-                q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
-            if TOML_GIT_RE.search(cl):
-                git_entries[inline_dependency].append(lineno)
+        linenos, parts = zip(*inline_entries)
+        inline = "\n".join(parts)
+        offsets = line_offsets(parts)
+        depth = 0
+        start = 0
+        for token in TOML_INLINE_TOKENS_RE.finditer(inline):
+            marker = token[0]
+            if depth == 1 and marker in (",", "}"):
+                field = TOML_FIELD_RE.fullmatch(inline[start:token.start()])
+                if field:
+                    keys = toml_key_path(field[1])
+                    if len(keys) == 1:
+                        row = bisect_right(offsets, start + field.start(1)) - 1
+                        check_field(inline_dependency, keys[0], field[2], linenos[row])
+                start = token.end()
+            if marker in ("{", "["):
+                if depth == 0:
+                    start = token.end()
+                depth += 1
+            elif marker in ("}", "]"):
+                depth -= 1
         inline_entries.clear()
 
-    for lineno, (raw, cl) in enumerate(zip(raw_lines, clean_lines), 1):
+    for lineno, cl in enumerate(clean_lines, 1):
         if brace_depth:
-            inline_entries.append((lineno, cl, raw))
+            inline_entries.append((lineno, cl))
             brace_depth = max(0, brace_depth + _brace_delta_outside_toml_strings(cl))
             if not brace_depth:
                 flush_inline()
@@ -795,7 +814,7 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
         value = field_match[2]
         if dependency is None and len(keys) == 1 and value.startswith("{"):
             inline_dependency = (*section, keys[0])
-            inline_entries.append((lineno, value, raw))
+            inline_entries.append((lineno, value))
             brace_depth = max(0, _brace_delta_outside_toml_strings(value))
             if not brace_depth:
                 flush_inline()
@@ -807,16 +826,7 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
             name, field = dependency, keys[0]
         else:
             continue
-        if not re.fullmatch(TOML_STRING, value):
-            continue
-        decoded = tomllib.loads(f"value = {value}")["value"]
-        entry = (*section, name)
-        if field == "version" and decoded == "*":
-            q_hits.append(("Q", rel_posix, lineno, raw.strip(), "wildcard"))
-        elif field == "git" and decoded:
-            git_entries[entry].append(lineno)
-        elif field in {"rev", "tag", "branch"} and decoded:
-            pinned.add(entry)
+        check_field((*section, name), field, value, lineno)
 
     if inline_entries:
         flush_inline()

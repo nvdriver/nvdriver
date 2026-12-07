@@ -31,7 +31,7 @@ from audit_bad_patterns import (  # noqa: E402
     test_mask,
 )
 
-ITEM_START = r"(?:^|(?<=[;{}]))[ \t]*"
+ITEM_START = r"(?:^|(?<=[;{}]))[ \t]*(?:#\s*!?\s*\[[^]]*\]\s*)*"
 VISIBILITY = r"pub(?:\s*\([^)]*\))?\s+"
 DEF_RE = re.compile(
     ITEM_START + rf"(?P<visibility>{VISIBILITY})(?:(?:const|unsafe|async)\s+)*"

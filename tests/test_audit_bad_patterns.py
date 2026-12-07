@@ -419,8 +419,8 @@ class AuditBadPatternsTests(unittest.TestCase):
             src.mkdir(parents=True)
             (src / "lib.rs").write_text(
                 "pub fn\nuncalled() {}\n"
-                "pub fn live() {}\npub fn reexported() {}\n"
-                "mod export { pub use crate::{live as call_live, reexported as unused};\n"
+                "pub fn live() {}\n#[inline] pub fn reexported() {}\n"
+                "mod export { #[allow(unused_imports)] pub use crate::{live as call_live, reexported as unused};\n"
                 "    fn run() { call_live(); }\n}\n"
             )
             self.assertEqual([(name, line) for name, _, line in reachability.scan(root)],
@@ -448,12 +448,15 @@ class AuditBadPatternsTests(unittest.TestCase):
                 'okay.git = "https://example.com/pinned.git"\n'
                 'other.git = "https://example.com/unpinned.git"\n'
                 'okay.rev = "1234567"\n'
+                'quoted_inline = { "version" = "*" }\n'
+                'pinned_inline = { "git" = "https://example.com/pinned.git", "tag" = "v1" }\n'
+                'unpinned_inline = { features = ["fake branch = \'v1\'"], "git" = "https://example.com/unpinned.git" }\n'
                 '[dependencies.table]\n"version" = "*"\n'
             )
             hits = abp.scan_cargo_manifest(manifest, root=root)
             self.assertEqual([(h[2], h[4]) for h in hits], [
                 (2, "wildcard"), (3, "wildcard"), (4, "wildcard"),
-                (6, "unpinned git"), (9, "wildcard"),
+                (6, "unpinned git"), (8, "wildcard"), (10, "unpinned git"), (12, "wildcard"),
             ])
 
     def test_invalid_baseline_is_an_input_error(self):
