@@ -1,0 +1,105 @@
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+import sys
+
+# Never initialize CUDA in the offline test.
+with patch.dict(sys.modules, {"torch": None}):
+    spec = importlib.util.spec_from_file_location("perf_bench", Path(__file__).resolve().parents[2] / "tools/perf_bench.py")
+    perf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(perf)
+
+
+class PhaseTest(unittest.TestCase):
+    def test_synchronized_samples_and_units(self):
+        calls = []
+        ticks = iter([10., 10.25, 11., 11.5])
+        p = perf.measure_phase("d2d", 1000000000, 2, lambda: calls.append("copy"),
+                               lambda: calls.append("sync"), traffic_factor=2, clock=lambda: next(ticks))
+        self.assertEqual(calls, ["sync", "copy", "sync", "copy", "sync"])
+        self.assertAlmostEqual(p["GBps"], 4/.75)
+        self.assertEqual(p["samples"][1]["monotonic_end_s"], 11.5)
+
+    def test_error_propagates(self):
+        def bad():
+            raise RuntimeError("copy failed")
+        with self.assertRaisesRegex(RuntimeError, "copy failed"):
+            perf.measure_phase("h2d", 4, 1, bad, lambda: None)
+        with self.assertRaisesRegex(RuntimeError, "nonpositive"):
+            perf.measure_phase("h2d", 4, 1, lambda: None, lambda: None, clock=lambda: 1.)
+        with self.assertRaises(ValueError):
+            perf.measure_phase("h2d", 0, 1, lambda: None, lambda: None)
+
+
+class FakeCuda:
+    def __init__(self, no_op=None):
+        self.alloc = {}
+        self.no_op = no_op
+
+    @staticmethod
+    def addr(value):
+        return value.value if hasattr(value, "value") else value
+
+    def allocate(self, out, size):
+        import ctypes
+        buf = ctypes.create_string_buffer(size)
+        addr = ctypes.addressof(buf)
+        out._obj.value = addr
+        self.alloc[addr] = buf
+        return 0
+
+    cuMemAlloc_v2 = cuMemAllocHost_v2 = allocate
+
+    def cuMemsetD32_v2(self, dst, word, count):
+        import ctypes
+        ctypes.memmove(self.addr(dst), word.to_bytes(4, "little") * count, count * 4)
+        return 0
+
+    def copy(self, kind, dst, src, count):
+        import ctypes
+        if self.no_op != kind:
+            ctypes.memmove(self.addr(dst), self.addr(src), count)
+        return 0
+
+    def cuMemcpyDtoD_v2(self, *args):
+        return self.copy("d2d", *args)
+
+    def cuMemcpyHtoD_v2(self, *args):
+        return self.copy("h2d", *args)
+
+    def cuMemcpyDtoH_v2(self, *args):
+        return self.copy("d2h", *args)
+
+    def cuCtxSynchronize(self):
+        return 0
+
+    def free(self, ptr):
+        del self.alloc[self.addr(ptr)]
+        return 0
+
+    cuMemFree_v2 = cuMemFreeHost = free
+
+
+class TransferTest(unittest.TestCase):
+    def run_mock(self, fake):
+        with patch.object(perf.ctypes, "CDLL", return_value=fake), patch.object(perf, "_configure_libcuda"):
+            return perf.bench_pcie_and_d2d(d2d_bytes=32, pcie_bytes=12)
+
+    def test_exact_data_and_cleanup(self):
+        f = FakeCuda()
+        result = self.run_mock(f)
+        self.assertFalse(f.alloc)
+        e = result["transfer_evidence"]
+        self.assertTrue(e["round_trip_verified"] and e["d2d_verified"])
+        self.assertEqual([len(p["samples"]) for p in e["phases"]], [20, 10, 10])
+        self.assertIsNone(e["pci_bdf"])
+        self.assertIn("hbm_d2d_gbps", result)
+
+    def test_silent_transfer_failure_is_detected_and_cleaned_up(self):
+        for kind in ("d2d", "h2d", "d2h"):
+            with self.subTest(kind=kind):
+                f = FakeCuda(kind)
+                with self.assertRaisesRegex(RuntimeError, "data mismatch"):
+                    self.run_mock(f)
+                self.assertFalse(f.alloc)

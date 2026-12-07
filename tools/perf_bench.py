@@ -14,6 +14,7 @@ Emits one JSON object on stdout with `"passed": true`.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -91,7 +92,36 @@ def _configure_libcuda(cuda: ctypes.CDLL) -> None:
     cuda.cuMemFree_v2.restype = ctypes.c_int
 
 
-def bench_pcie_and_d2d() -> dict:
+def measure_phase(name, byte_count, iterations, copy, sync, *, traffic_factor=1, clock=time.monotonic):
+    """Record synchronized host wall-time samples, not copy-engine timings."""
+    if byte_count <= 0 or iterations <= 0:
+        raise ValueError("positive size and iterations required")
+    sync()
+    samples = []
+    for _ in range(iterations):
+        start = clock()
+        copy()
+        sync()
+        end = clock()
+        if end <= start:
+            raise RuntimeError("nonpositive transfer interval")
+        samples.append({"monotonic_start_s": start, "monotonic_end_s": end,
+                        "elapsed_s": end - start})
+    total = sum(x["elapsed_s"] for x in samples)
+    return {"name": name, "bytes_per_copy": byte_count,
+            "traffic_factor": traffic_factor, "samples": samples,
+            "GBps": byte_count * iterations * traffic_factor / total / 1e9}
+
+
+def boot_clock_hash(path=Path("/proc/sys/kernel/random/boot_id")):
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return hashlib.sha256(value.encode("ascii")).hexdigest() if value else None
+
+
+def bench_pcie_and_d2d(*, d2d_bytes=512 * 1024 * 1024, pcie_bytes=256 * 1024 * 1024) -> dict:
     cuda = ctypes.CDLL("libcuda.so.1")
     _configure_libcuda(cuda)
 
@@ -99,54 +129,93 @@ def bench_pcie_and_d2d() -> dict:
         if rc != 0:
             raise RuntimeError(f"{msg} failed: {rc}")
 
-    # PyTorch already initialized primary context on device 0.
-    d2d_bytes = 512 * 1024 * 1024
-    pcie_bytes = 256 * 1024 * 1024
+    def sync():
+        chk(cuda.cuCtxSynchronize(), "sync")
 
+    # PyTorch already initialized the primary context. Capture its actual
+    # PCI identity when libcuda exposes it, rather than assuming ordinal 0
+    # corresponds to a particular physical device.
+    bdf = None
+    if hasattr(cuda, "cuCtxGetDevice") and hasattr(cuda, "cuDeviceGetPCIBusId"):
+        dev = ctypes.c_int()
+        bus = ctypes.create_string_buffer(32)
+        cuda.cuCtxGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        cuda.cuCtxGetDevice.restype = ctypes.c_int
+        cuda.cuDeviceGetPCIBusId.argtypes = [ctypes.POINTER(ctypes.c_char), ctypes.c_int, ctypes.c_int]
+        cuda.cuDeviceGetPCIBusId.restype = ctypes.c_int
+        if cuda.cuCtxGetDevice(ctypes.byref(dev)) == 0 and cuda.cuDeviceGetPCIBusId(bus, len(bus), dev) == 0:
+            bdf = bus.value.decode("ascii", errors="replace").lower()
+
+    if not (0 < pcie_bytes <= d2d_bytes and d2d_bytes % 4 == 0 and pcie_bytes % 4 == 0):
+        raise ValueError("positive word-aligned transfer sizes required")
     d_a = ctypes.c_uint64(0)
     d_b = ctypes.c_uint64(0)
     h_pinned = ctypes.c_void_p(0)
+    allocation = {}
+    phases = []
+    batch_rates = {}
+
+    def legacy_batch(name, size, iterations, copy, factor=1):
+        sync()
+        start = time.perf_counter()
+        for _ in range(iterations):
+            copy()
+        sync()
+        batch_rates[name] = size * iterations * factor / max(time.perf_counter() - start, 1e-12) / 1e9
+
+    def verify_host(pattern, size):
+        block = pattern * (1024 * 1024 // len(pattern))
+        for offset in range(0, size, len(block)):
+            count = min(len(block), size - offset)
+            if ctypes.string_at(h_pinned.value + offset, count) != block[:count]:
+                raise RuntimeError("transfer data mismatch")
+
     try:
-        chk(cuda.cuMemAlloc_v2(ctypes.byref(d_a), ctypes.c_size_t(d2d_bytes)), "alloc d_a")
-        chk(cuda.cuMemAlloc_v2(ctypes.byref(d_b), ctypes.c_size_t(d2d_bytes)), "alloc d_b")
-        chk(cuda.cuMemAllocHost_v2(ctypes.byref(h_pinned), ctypes.c_size_t(pcie_bytes)), "alloc host")
-        chk(cuda.cuMemsetD32_v2(d_a, ctypes.c_uint32(0x12345678), ctypes.c_size_t(d2d_bytes // 4)), "memset")
-        chk(cuda.cuCtxSynchronize(), "sync")
-
-        # D2D (read + write = 2 * d2d_bytes of HBM traffic)
+        for name, allocate in (
+            ("device_a", lambda: cuda.cuMemAlloc_v2(ctypes.byref(d_a), d2d_bytes)),
+            ("device_b", lambda: cuda.cuMemAlloc_v2(ctypes.byref(d_b), d2d_bytes)),
+            ("pinned_host", lambda: cuda.cuMemAllocHost_v2(ctypes.byref(h_pinned), pcie_bytes)),
+        ):
+            start = time.monotonic()
+            chk(allocate(), "alloc " + name)
+            allocation[name] = time.monotonic() - start
+        chk(cuda.cuMemsetD32_v2(d_a, 0x12345678, d2d_bytes // 4), "memset")
+        sync()
+        def d2d():
+            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, d2d_bytes), "d2d")
+        def h2d():
+            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, pcie_bytes), "h2d")
+        def d2h():
+            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, pcie_bytes), "d2h")
         for _ in range(3):
-            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d warmup")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        iters_d2d = 20
-        t0 = time.perf_counter()
-        for _ in range(iters_d2d):
-            chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        dt_d2d = max((time.perf_counter() - t0) / iters_d2d, 1e-12)
-        d2d_gbps = (2.0 * d2d_bytes) / dt_d2d / 1e9
-
-        # H2D
+            d2d()
+        legacy_batch("d2d", d2d_bytes, 20, d2d, 2)
+        phases.append(measure_phase("d2d", d2d_bytes, 20, d2d, sync, traffic_factor=2))
+        # Check the whole D2D destination, not just the first word.
+        for offset in range(0, d2d_bytes, pcie_bytes):
+            count = min(pcie_bytes, d2d_bytes - offset)
+            ctypes.memset(h_pinned, 0, count)
+            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_b.value + offset, count), "d2d verification")
+            sync()
+            verify_host(b"\x78\x56\x34\x12", count)
+        # Initialize and first-touch the pinned buffer outside timed copies.
+        # A distinct byte pattern allows round-trip validation after H2D.
+        ctypes.memset(h_pinned, 0xa5, pcie_bytes)
         for _ in range(2):
-            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d warmup")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        iters_pcie = 10
-        t0 = time.perf_counter()
-        for _ in range(iters_pcie):
-            chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        dt_h2d = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
-        h2d_gbps = pcie_bytes / dt_h2d / 1e9
-
-        # D2H
+            h2d()
+        legacy_batch("h2d", pcie_bytes, 10, h2d)
+        phases.append(measure_phase("h2d", pcie_bytes, 10, h2d, sync))
+        # Clear the destination before D2H so a silent no-op cannot pass.
+        ctypes.memset(h_pinned, 0, pcie_bytes)
         for _ in range(2):
-            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h warmup")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        t0 = time.perf_counter()
-        for _ in range(iters_pcie):
-            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h")
-        chk(cuda.cuCtxSynchronize(), "sync")
-        dt_d2h = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
-        d2h_gbps = pcie_bytes / dt_d2h / 1e9
+            d2h()
+        legacy_batch("d2h", pcie_bytes, 10, d2h)
+        phases.append(measure_phase("d2h", pcie_bytes, 10, d2h, sync))
+        # Independent post-timing check: a no-op cannot leave warmup data intact.
+        ctypes.memset(h_pinned, 0, pcie_bytes)
+        d2h()
+        sync()
+        verify_host(b"\xa5", pcie_bytes)
     finally:
         if h_pinned.value:
             cuda.cuMemFreeHost(h_pinned)
@@ -155,9 +224,15 @@ def bench_pcie_and_d2d() -> dict:
         if d_a.value:
             cuda.cuMemFree_v2(d_a)
     return {
-        "hbm_d2d_gbps": round(d2d_gbps, 2),
-        "pcie_h2d_gbps": round(h2d_gbps, 2),
-        "pcie_d2h_gbps": round(d2h_gbps, 2),
+        "hbm_d2d_gbps": round(batch_rates["d2d"], 2),
+        "pcie_h2d_gbps": round(batch_rates["h2d"], 2),
+        "pcie_d2h_gbps": round(batch_rates["d2h"], 2),
+        "transfer_evidence": {"schema": 1, "pci_bdf": bdf,
+            "clock": "time.monotonic (same host only)",
+            "boot_id_sha256": boot_clock_hash(),
+            "method": "per-copy synchronized wall time; includes submission and sync overhead; not directly comparable to legacy batch timings",
+            "allocation_wall_s": allocation, "round_trip_verified": True, "d2d_verified": True,
+            "phases": phases},
     }
 
 
