@@ -1,7 +1,7 @@
 {
  "version": 2,
  "production": true,
- "upstream_commit": "900e2cf1ffb471b3703b696f14b33b730d6fc445",
+ "upstream_commit": "73207eaeee21aef4bc2c0ff374f5290fad15cc1f",
  "hits": [
   ["B", "src/nvidia/src/events.rs", "\\bmap_err\\s*\\(\\s*\\|\\s*_[A-Za-z0-9_]*\\s*\\|", "self.owner = NEXT_NAMESPACE\n                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))\n                .map_err(|_| EventError::Capacity)?;", 1],
   ["B", "src/nvidia/src/fifo/ids.rs", "\\bmap_err\\s*\\(\\s*\\|\\s*_[A-Za-z0-9_]*\\s*\\|", "let namespace = NEXT_NAMESPACE\n            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))\n            .map_err(|_| Error::Capacity)?;", 1],
@@ -213,6 +213,7 @@
   ["B", "src/nvidia/src/gpu/rom_validate.rs", "\\bmap_err\\s*\\(\\s*\\|\\s*_[A-Za-z0-9_]*\\s*\\|", "data.get(start..end)\n        .ok_or(SafetyError::Bounds)?\n        .try_into()\n        .map_err(|_| SafetyError::Bounds)", 1],
   ["B", "src/nvidia/src/gpu/vbios_devinit.rs", "\\bErr\\s*\\(\\s*_[A-Za-z0-9_]*\\s*\\)", "Ok(v) => (v as usize) * 512,\n            Err(_) => break", 1],
   ["B", "src/nvidia/src/gpu/vbios_devinit.rs", "\\bErr\\s*\\(\\s*_[A-Za-z0-9_]*\\s*\\)", "Ok(v) => v as usize,\n            Err(_) => break", 1],
+  ["B", "src/nvidia/src/gpu/vbios_devinit/gm107_gpio.rs", "\\bmap_err\\s*\\(\\s*\\|\\s*_[A-Za-z0-9_]*\\s*\\|", "let status = rom_dcb::parse_header(image, dcb, &mut header)\n            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;", 1],
   ["B", "src/nvidia/src/gpu/wpr_shadow.rs", "\\blet\\s+_(?:\\s*:[^=;]+)?\\s*=(?!=)", "let _ = self.cleanup();", 1],
   ["B", "src/nvidia/src/gpu_nice.rs", "\\blet\\s+_(?:\\s*:[^=;]+)?\\s*=(?!=)", "let _ = self.mark_pid_dirty(idx);", 2],
   ["B", "src/nvidia/src/gpu_nice.rs", "\\blet\\s+_(?:\\s*:[^=;]+)?\\s*=(?!=)", "let _ = self.mark_pid_dirty(pidx);", 1],
@@ -468,6 +469,7 @@
   ["P", "src/nvidia/src/gpu/rom_transform.rs", "\\.\\s*unwrap\\s*\\(\\s*\\)", "let patch_bytes = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;", 1],
   ["P", "src/nvidia/src/gpu/rom_transform.rs", "\\.\\s*unwrap\\s*\\(\\s*\\)", "u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize", 1],
   ["P", "src/nvidia/src/gpu/vbios_devinit.rs", "\\bunreachable\\s*!\\s*[(\\[{]", "_ => unreachable!()", 1],
+  ["P", "src/nvidia/src/gpu/vbios_devinit/gm107_gpio.rs", "\\.\\s*unwrap\\s*\\(\\s*\\)", "let offset = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;", 1],
   ["P", "src/nvidia/src/gpu/wpr_shadow.rs", "\\.\\s*unwrap\\s*\\(\\s*\\)", "if !self\n                    .io\n                    .should_copy(self.owners.group.as_mut().unwrap(), &gpu)\n                    .map_err(Error::Unavailable)?\n                {\n                    continue;\n                }\n                self.owners.mapping_target = Some((index, false));", 1],
   ["P", "src/nvidia/src/gpu/wpr_shadow.rs", "\\.\\s*unwrap\\s*\\(\\s*\\)", "let next = self\n                    .io\n                    .next_gpu(self.owners.group.as_mut().unwrap())\n                    .map_err(Error::Unavailable)?;", 1],
   ["P", "src/nvidia/src/gpu/wpr_shadow.rs", "\\.\\s*unwrap\\s*\\(\\s*\\)", "self.io\n                    .read(\n                        self.owners.mapping.as_mut().unwrap(),\n                        self.owners.buffer.as_mut().unwrap(),\n                        copy_bytes as u32,\n                    )\n                    .map_err(Error::Unavailable)?;", 2],
