@@ -43,26 +43,64 @@ def same_inode(a, b):
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
+class PublicationUncertain(RuntimeError):
+    """A visible result exists but commit/rollback durability is not confirmed."""
+
+
 def publish_at(dfd, name, result, verify=lambda: None):
     temp = '.pcie-summary-'+uuid.uuid4().hex
     fd = os.open(temp, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    identity = os.fstat(fd)
     committed = False
+    linked = False
+    def owned(path):
+        try:
+            return same_inode(os.stat(path, dir_fd=dfd, follow_symlinks=False), identity)
+        except FileNotFoundError:
+            return False
     try:
-        with os.fdopen(fd, 'w') as f:
+        with os.fdopen(fd, 'w', closefd=False) as f:
             json.dump(result, f, indent=2, allow_nan=False)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
         verify()
-        os.link(temp, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+        if not owned(temp):
+            raise RuntimeError('summary staging inode changed')
+        # Linux linkat follows the open-file reference, not a mutable staging
+        # name. Keep the descriptor open through publication and verification.
+        os.link(f'/proc/self/fd/{fd}', name, dst_dir_fd=dfd, follow_symlinks=True)
+        linked = True
+        try:
+            if not owned(name) or not owned(temp):
+                raise RuntimeError('summary staging or final inode changed')
+            verify()
+        except BaseException:
+            if not owned(name):
+                raise PublicationUncertain('final result identity changed; inspect existing artifacts')
+            try:
+                os.unlink(name, dir_fd=dfd)
+                linked = False
+                os.fsync(dfd)
+            except OSError as exc:
+                raise PublicationUncertain('summary rollback durability uncertain; inspect existing artifacts') from exc
+            raise
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            raise PublicationUncertain('summary visible, directory durability uncertain; inspect existing artifacts') from exc
         committed = True
-        verify()
-        os.fsync(dfd)
     finally:
         try:
-            os.unlink(temp, dir_fd=dfd)
+            if owned(temp):
+                os.unlink(temp, dir_fd=dfd)
+            else:
+                print('WARN: staging identity changed; foreign artifact retained', file=sys.stderr)
         except OSError as exc:
-            print(f"WARN: summary {'published' if committed else 'not published'}; temporary cleanup failed: {exc}", file=sys.stderr)
+            outcome = 'published' if committed else 'visible, durability uncertain' if linked else 'not published'
+            print(f"WARN: summary {outcome}; temporary cleanup failed: {exc}", file=sys.stderr)
+        finally:
+            os.close(fd)
     return committed
 
 

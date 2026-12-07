@@ -114,3 +114,40 @@ class SweepTests(unittest.TestCase):
                 self.assertTrue(reservation.publish({'ok':1}))
             self.assertEqual(json.loads(path.read_text()),{'ok':1})
             self.assertEqual(path.with_name(path.name+'.partial.jsonl').read_text(),'record\n')
+
+    def test_failed_postlink_verification_removes_owned_result(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json'
+            with p.capture_reservation(path) as reservation:
+                real=reservation.verify
+                def verify():
+                    if path.exists():raise RuntimeError('reservation changed')
+                    real()
+                with patch.object(reservation,'verify',side_effect=verify):
+                    with self.assertRaisesRegex(RuntimeError,'reservation changed'):
+                        reservation.publish({'ok':1})
+                self.assertFalse(path.exists())
+                self.assertTrue(path.with_name(path.name+'.partial.jsonl').exists())
+
+    def test_directory_sync_failure_is_uncertain_not_clean_abort(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json';real=p.os.fsync
+            def fail_dir(fd):
+                if p.stat.S_ISDIR(p.os.fstat(fd).st_mode):raise OSError('directory sync failed')
+                real(fd)
+            with patch.object(p.os,'fsync',side_effect=fail_dir):
+                with self.assertRaisesRegex(p.PublicationUncertain,'durability'):
+                    p.publish_summary(path,{'ok':1})
+            self.assertEqual(json.loads(path.read_text()),{'ok':1})
+
+    def test_staging_name_replacement_never_publishes_foreign_inode(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);path=root/'result.json';real=p.os.link
+            def replace_staging(src,dst,**kwargs):
+                tmp=next(root.glob('.pcie-summary-*'));tmp.rename(root/'original-staging');tmp.write_text('foreign')
+                return real(src,dst,**kwargs)
+            with patch.object(p.os,'link',side_effect=replace_staging):
+                with self.assertRaises(RuntimeError):p.publish_summary(path,{'ok':1})
+            self.assertFalse(path.exists())
+            self.assertEqual((root/'original-staging').read_text(),'{\n  "ok": 1\n}\n')
+            self.assertEqual(next(root.glob('.pcie-summary-*')).read_text(),'foreign')
