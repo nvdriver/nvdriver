@@ -819,6 +819,34 @@ impl LockedGpuRegisters {
             (*gpu).gv100_slot_owned.set(false);
         }
     }
+    /// Retires any superseded GV100 recovery record (and releases its `THIS_MODULE` pin)
+    /// for this verified physical die after a hardware cold reset (`REG_DEVINIT_COMPLETED`
+    /// bit 1 observed clear before Devinit).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn retire_gv100_recovery_after_verified_reset(&mut self) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            if (*gpu).boot.boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
+                return;
+            }
+            if !(*gpu).gv100_slot_owned.get() {
+                if !has_any_waiting_gv100_recovery() {
+                    return;
+                }
+                let uuid = read_or_cached_gv100_silicon_uuid(gpu);
+                retire_waiting_gv100_recovery_after_verified_reset(
+                    uuid,
+                    (*gpu).boot.boot0,
+                    (*gpu).gv100_owner_gen,
+                );
+                return;
+            }
+            (*gpu).retained_gv100_p0.set(None);
+            (*gpu).retained_gv100_pmu_volt.set(None);
+            self.release_clean_gv100_recovery_slot();
+        }
+    }
     pub(crate) fn retained_gv100_p0(&self) -> Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State> {
         unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_p0.get() }
     }
@@ -989,7 +1017,11 @@ impl KernelGpu {
             {
                 return Err(-19);
             }
-            if info.boot0 & info.boot42 == u32::MAX {
+            if info.boot0 == u32::MAX
+                || (info.boot0 >> 20) == 0xbad
+                || info.boot42 == u32::MAX
+                || (info.boot42 >> 20) == 0xbad
+            {
                 return Err(-19);
             }
             let architecture = (info.boot42 >> 24) & 63;
@@ -1230,18 +1262,33 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
             && has_any_waiting_gv100_recovery()
         {
             let silicon_uuid = read_or_cached_gv100_silicon_uuid(storage);
-            let (retained_p0, retained_volt, claimed) = claim_retained_gv100_recovery_on_probe(
-                silicon_uuid,
-                boot0,
-                (*storage).gv100_owner_gen,
-            );
-            if claimed {
-                (*storage).gv100_slot_owned.set(true);
-                if retained_p0.is_some() {
-                    (*storage).retained_gv100_p0.set(retained_p0);
-                }
-                if retained_volt.is_some() {
-                    (*storage).retained_gv100_pmu_volt.set(retained_volt);
+            let mut devinit_word = 0u32;
+            let verified_cold_reset = nv_rs_pci_read32(
+                (*storage).pci.as_ptr(),
+                u64::from(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED),
+                &mut devinit_word,
+            ) == 0
+                && is_verified_cold_reset_word(devinit_word);
+            if verified_cold_reset {
+                retire_waiting_gv100_recovery_after_verified_reset(
+                    silicon_uuid,
+                    boot0,
+                    (*storage).gv100_owner_gen,
+                );
+            } else {
+                let (retained_p0, retained_volt, claimed) = claim_retained_gv100_recovery_on_probe(
+                    silicon_uuid,
+                    boot0,
+                    (*storage).gv100_owner_gen,
+                );
+                if claimed {
+                    (*storage).gv100_slot_owned.set(true);
+                    if retained_p0.is_some() {
+                        (*storage).retained_gv100_p0.set(retained_p0);
+                    }
+                    if retained_volt.is_some() {
+                        (*storage).retained_gv100_pmu_volt.set(retained_volt);
+                    }
                 }
             }
         }
@@ -1596,12 +1643,13 @@ unsafe impl Sync for RetainedGv100Table {}
 /// BEFORE any P0/VOLT write: every occupied slot holds exactly one module pin, preventing
 /// `rmmod` from entering `module_exit` and discarding the only recovery baseline until the
 /// matching die reconciles and teardown confirms both P0 clocks and PMU VOLT are cleanly
-/// restored. Probing another GPU (or an unreadable PRI bus) never deletes a displaced die's
-/// waiting record; a permanently removed die with unrestored clocks/voltage intentionally
-/// keeps the module pinned until host reboot, matching `nv_rs_pci_retain_devinit_dma`
-/// (`gpu_owner.c`). Active slot mutations and handoffs are authorized solely by monotonic
-/// `owner_gen` so a superseded owner can never republish or clear a record after a newer
-/// probe has claimed it.
+/// restored, or a verified hardware cold reset (`REG_DEVINIT_COMPLETED` bit 1 clear) retires
+/// the superseded pre-reset record for that verified die. Probing another GPU (or an
+/// unreadable PRI bus) never deletes a displaced die's waiting record; a permanently removed
+/// die with unrestored clocks/voltage intentionally keeps the module pinned until host
+/// reboot, matching `nv_rs_pci_retain_devinit_dma` (`gpu_owner.c`). Active slot mutations
+/// and handoffs are authorized solely by monotonic `owner_gen` so a superseded owner can
+/// never republish or clear a record after a newer probe has claimed it.
 static NEXT_GV100_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
 static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
@@ -1657,6 +1705,67 @@ fn has_any_waiting_gv100_recovery() -> bool {
     let _guard = Gv100RetentionGuard::lock();
     let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
     slots.iter().any(|slot| slot.occupied && !slot.reserved)
+}
+
+/// Returns `true` when `REG_DEVINIT_COMPLETED` (`0x2240c`) reads a valid non-PRI-error
+/// register value with `DEVINIT_COMPLETED_BIT` (bit 1) clear, proving a hardware cold reset
+/// wiped prior P0 clock and PMU VOLT overrides.
+pub(crate) const fn is_verified_cold_reset_word(word: u32) -> bool {
+    word != u32::MAX
+        && (word >> 20) != 0xbad
+        && (word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT) == 0
+}
+
+/// Retires a waiting GV100 recovery record (and releases its `THIS_MODULE` pin) for this
+/// verified physical die after a hardware cold reset superseded the pre-reset clock/voltage
+/// session. Never touches unverifiable reads, active (`reserved`) slots, newer owners, or
+/// any other die's waiting record.
+#[inline(never)]
+fn retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+    module_put: fn(),
+) -> bool {
+    if owner_gen == 0 || boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
+        return false;
+    }
+    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
+        return false;
+    };
+    let (retired, need_put) = {
+        let _guard = Gv100RetentionGuard::lock();
+        let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
+        let mut outcome = (false, false);
+        for slot in slots.iter_mut() {
+            if slot.occupied && !slot.reserved && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+                if slot.owner_gen <= owner_gen {
+                    let was_pinned = slot.module_pinned;
+                    *slot = EMPTY_RETAINED_GV100;
+                    outcome = (true, was_pinned);
+                }
+                break;
+            }
+        }
+        outcome
+    };
+    if need_put {
+        module_put();
+    }
+    retired
+}
+
+fn retire_waiting_gv100_recovery_after_verified_reset(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> bool {
+    retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+        silicon_uuid,
+        boot0,
+        owner_gen,
+        real_gv100_module_put,
+    )
 }
 
 fn is_gv100_slot_owned_by(owner_gen: u64) -> bool {
@@ -2427,7 +2536,9 @@ mod pm_tests {
             tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
         };
         let saved_p0_b = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
+            vid_pwm1: 0x48,
             orig_ndiv: [81; 4],
+            cur_vid_duty: 0x48,
             ..saved_p0_a
         };
         let pending_volt_a = PendingPmuVoltRestore {
@@ -2534,7 +2645,7 @@ mod pm_tests {
         assert!(!waiting_for_uuid(uuid_a));
         assert!(is_gv100_slot_owned_by(12));
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1);
-        assert_eq!(got_p0.map(|s| s.orig_ndiv), Some([74; 4]));
+        assert_eq!(got_p0, Some(saved_p0_a));
         assert_eq!(got_volt, Some(pending_volt_a));
         // Duplicate live owner cannot steal Owner 12's reserved slot; idempotent call keeps pin=1.
         assert_eq!(
@@ -2637,7 +2748,7 @@ mod pm_tests {
         let (reclaimed_p0, reclaimed_volt, reclaimed) =
             claim_retained_gv100_recovery_on_probe(Some(uuid_a), boot0, 15);
         assert!(reclaimed);
-        assert_eq!(reclaimed_p0.map(|s| s.orig_ndiv), Some([74; 4]));
+        assert_eq!(reclaimed_p0, Some(saved_p0_a));
         assert_eq!(reclaimed_volt, None);
         handoff_gv100_recovery_at_removal_with_hooks(15, None, None, test_module_put);
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
@@ -2684,20 +2795,20 @@ mod pm_tests {
 
             let order = if claim_b_first {
                 [
-                    (uuid_b, [81u16; 4], pending_volt_b, base + 2),
-                    (uuid_a, [74u16; 4], pending_volt_a, base + 3),
+                    (uuid_b, saved_p0_b, pending_volt_b, base + 2),
+                    (uuid_a, saved_p0_a, pending_volt_a, base + 3),
                 ]
             } else {
                 [
-                    (uuid_a, [74u16; 4], pending_volt_a, base + 2),
-                    (uuid_b, [81u16; 4], pending_volt_b, base + 3),
+                    (uuid_a, saved_p0_a, pending_volt_a, base + 2),
+                    (uuid_b, saved_p0_b, pending_volt_b, base + 3),
                 ]
             };
-            for (u, expected_ndiv, expected_volt, owner_gen) in order {
+            for (u, expected_p0, expected_volt, owner_gen) in order {
                 let (p0, volt, ok) =
                     claim_retained_gv100_recovery_on_probe(Some(u), boot0, owner_gen);
                 assert!(ok);
-                assert_eq!(p0.map(|s| s.orig_ndiv), Some(expected_ndiv));
+                assert_eq!(p0, Some(expected_p0));
                 assert_eq!(volt, Some(expected_volt));
             }
             assert!(!has_any_waiting_gv100_recovery());
@@ -2707,6 +2818,96 @@ mod pm_tests {
             handoff_gv100_recovery_at_removal_with_hooks(base + 3, None, None, test_module_put);
             assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         }
+
+        // 6c) Verified hardware cold reset (`REG_DEVINIT_COMPLETED` bit 1 clear) retires ONLY
+        //     the matching waiting die's superseded pre-reset recovery record and releases its
+        //     pin, while rejecting bus/PRI errors, unverifiable UUIDs, active slots, and
+        //     leaving any other die's waiting record untouched.
+        assert!(is_verified_cold_reset_word(0));
+        assert!(!is_verified_cold_reset_word(
+            nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
+        ));
+        assert!(!is_verified_cold_reset_word(0xbadf_5040));
+        assert!(!is_verified_cold_reset_word(0xbad0_0000));
+        assert!(!is_verified_cold_reset_word(u32::MAX));
+
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_a,
+                boot0,
+                60,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_b,
+                boot0,
+                61,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        // Active (`reserved`) slot for uuid_a cannot be retired as waiting.
+        assert!(!retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+            Some(uuid_a),
+            boot0,
+            62,
+            test_module_put,
+        ));
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 2);
+        handoff_gv100_recovery_at_removal_with_hooks(
+            60,
+            Some(saved_p0_a),
+            Some(pending_volt_a),
+            test_module_put,
+        );
+        handoff_gv100_recovery_at_removal_with_hooks(
+            61,
+            Some(saved_p0_b),
+            Some(pending_volt_b),
+            test_module_put,
+        );
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 2);
+        // Unverifiable UUID, zero gen, non-GV100 boot0, and superseded gen are rejected.
+        for (u, b, g) in [
+            (None, boot0, 62u64),
+            (Some([0u8; 16]), boot0, 62),
+            (Some(uuid_a), boot0, 0),
+            (Some(uuid_a), 0x1320_00a1, 62),
+            (Some(uuid_a), 0xbadf_5040, 62),
+            (Some(uuid_a), boot0, 59),
+        ] {
+            assert!(!retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+                u,
+                b,
+                g,
+                test_module_put,
+            ));
+        }
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 2);
+        assert!(waiting_for_uuid(uuid_a));
+        assert!(waiting_for_uuid(uuid_b));
+        // Verified cold reset of uuid_a retires ONLY uuid_a and leaves uuid_b intact.
+        assert!(retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+            Some(uuid_a),
+            boot0,
+            62,
+            test_module_put,
+        ));
+        assert!(!waiting_for_uuid(uuid_a));
+        assert!(waiting_for_uuid(uuid_b));
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1);
+        // Clean up uuid_b via normal claim + handoff.
+        let (b_p0, b_volt, b_ok) = claim_retained_gv100_recovery_on_probe(Some(uuid_b), boot0, 63);
+        assert!(b_ok);
+        assert_eq!(b_p0, Some(saved_p0_b));
+        assert_eq!(b_volt, Some(pending_volt_b));
+        handoff_gv100_recovery_at_removal_with_hooks(63, None, None, test_module_put);
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
 
         // 7) Full 32-slot recovery table holds 32 pins, rejects a 33rd unique UUID without
         //    leaking a pin, and releases all 32 pins on clean handoff.

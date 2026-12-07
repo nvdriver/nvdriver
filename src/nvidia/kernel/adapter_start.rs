@@ -1211,14 +1211,18 @@ impl<'a> StageOwner<'a> {
         // 3. Engine reset (_nv043609rm, step 15 A.4).
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if guard
-                .read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED)
-                .unwrap_or(0)
+            let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
+            let verified_cold_reset =
+                matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
+            if pre_devinit.unwrap_or(0)
                 & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
                 == 0
             {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
+            }
+            if verified_cold_reset {
+                guard.retire_gv100_recovery_after_verified_reset();
             }
         }
         let image_fields = unsafe {

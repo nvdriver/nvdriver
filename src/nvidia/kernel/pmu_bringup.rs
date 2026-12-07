@@ -2656,7 +2656,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 pmu_pmgr::init_hw_idle_counters(io.registers);
 
                                 // If a probe-time fuse read failed transiently while a verified
-                                // GV100 recovery record waited for this BDF, claim it now.
+                                // GV100 recovery record waited for this die, claim it now.
                                 io.registers.try_claim_retained_gv100_recovery();
 
                                 // 2) Optional RM_PMU_UNIT_VOLT (0x0e) Level-3 HS voltage scaling
