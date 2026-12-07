@@ -3476,12 +3476,11 @@ impl Ga10xGsp {
             }
             self.fwr(GSP, 0x080, 0); // the bootloader's appVersion
                                      // kgspBootstrap_TU102: running, or already suspended waiting for us (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED;
-                                     // 615 tests the bit of MAILBOX0, the 580 path the whole value)
-            let mbox0 = self.frd(GSP, 0x040);
+                                     // 615 tests the bit of MAILBOX0, through the checked read so a failed read (all-ones) is none; the 580 path the whole value)
             let suspended = if self.gmc {
-                mbox0 & 0x8000_0000 != 0
+                self.gsp_suspended()
             } else {
-                mbox0 == 0x8000_0000
+                self.frd(GSP, 0x040) == 0x8000_0000
             };
             if !self.riscv_active() && !suspended {
                 self.dump(b"RISC-V not active after booter-load\0");
@@ -3987,6 +3986,8 @@ struct DrainOut {
     records: u32,
     /// The drain ended on an empty queue (not on a record still being published, nor on its deadline).
     empty: bool,
+    /// The drain's error came from reading the queue head (`recv_gmc`), not from handling a record.
+    rx_failed: bool,
 }
 
 /// The payload of the status record `recv_gmc` left in `elem`: its logical length is the element header's
@@ -4204,7 +4205,8 @@ impl Ga10xGsp {
             if r.is_ok() && (out.records > 0 || out.empty) {
                 return Ok(());
             }
-            if r.is_err() || now_ns() > end {
+            // a failed read of the head is retried until the deadline; a failed dispatch of a record is final
+            if (r.is_err() && !out.rx_failed) || now_ns() > end {
                 self.error(
                     b"gmc: status queue head stays unreadable or incomplete: GSP-RM transport stopped (stalls)\0",
                     u64::from(self.gmc_rx_stalls),
@@ -4236,7 +4238,7 @@ impl Ga10xGsp {
             if now_ns() > end {
                 return Ok(false);
             }
-            let t = match self.recv_gmc()? {
+            let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
                 GmcRx::Empty => {
                     out.empty = true;
