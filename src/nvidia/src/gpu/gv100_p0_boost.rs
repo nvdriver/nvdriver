@@ -377,6 +377,23 @@ pub struct SavedP0State {
     pub tier: ThermalTier,
 }
 
+impl SavedP0State {
+    /// Reconciles cached live boost state after a failed runtime `boost_gv100_p0` call:
+    /// marks `cur_vid_duty` unknown so `thermal_tick_gv100_p0` will re-verify and reprogram
+    /// `VID0_PWM` on the next readable tick, and refreshes `cur_gpc_ndiv` from hardware in
+    /// case a pre-voltage clock reduction already lowered GPC.
+    pub fn sync_after_failed_boost<R: RegisterIo>(&mut self, regs: &mut R) {
+        self.cur_vid_duty = VID_DUTY_UNKNOWN;
+        let req = rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+        if !is_bus_error(req) {
+            let live = ((req >> 4) & 0x1ff) as u16;
+            if (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&live) {
+                self.cur_gpc_ndiv = live;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum P0BoostStatus {
     Boosted {
@@ -556,7 +573,41 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
     let duty = vid_duty_for_ndiv(target_gpc_ndiv);
 
-    // Step 1: Raise core voltage rail FIRST and wait for VR settling.
+    // Step 0: Before writing a VID PWM duty that supports lower clocks than the
+    // currently active NAFLLs (e.g. a live downclock retune), ramp those domains
+    // DOWN first so a subsequent post-settle/rollback failure can never leave a
+    // high clock running on a lowered voltage rail.
+    let (pre_xbar, pre_nvd, pre_sys, pre_gpc) = match classify_boot_rail_cap(P0_VID_PERIOD, duty) {
+        RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
+        RailCap::Derated(cap) => (
+            P0_XBAR_NDIV.min(cap),
+            P0_NVD_NDIV.min(cap),
+            P0_SYS_NDIV.min(cap),
+            target_gpc_ndiv.min(cap),
+        ),
+        RailCap::Unknown => (
+            MIN_SAFE_GPC_NDIV,
+            MIN_SAFE_GPC_NDIV,
+            MIN_SAFE_GPC_NDIV,
+            MIN_SAFE_GPC_NDIV,
+        ),
+    };
+    let safe_down_targets = [
+        orig_ndiv[0].min(pre_xbar),
+        orig_ndiv[1].min(pre_nvd),
+        orig_ndiv[2].min(pre_sys),
+        orig_ndiv[3].min(pre_gpc),
+    ];
+    let cur_ndiv = if safe_down_targets != orig_ndiv {
+        if !ramp_naflls(regs, orig_ndiv, safe_down_targets, &mut delay_us) {
+            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+        }
+        safe_down_targets
+    } else {
+        orig_ndiv
+    };
+
+    // Step 1: Program core voltage rail and wait for VR settling.
     match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
         VidWriteResult::Applied => {}
         VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
@@ -572,8 +623,8 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped and
     // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`.
     // Cap ALL FOUR NAFLL domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for
-    // the live rail, and withhold the clock increase entirely if the post-write PWM
-    // reading is a bus error or carries an invalid duty/period (`RailCap::Unknown`).
+    // the live rail, and withhold any clock increase if the post-write PWM reading is
+    // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
     let (eff_xbar, eff_nvd, eff_sys, eff_gpc) = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
@@ -610,7 +661,7 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
     // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to effective P0 targets.
     let targets = [eff_xbar, eff_nvd, eff_sys, eff_gpc];
-    if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
+    if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
         restore_gv100_p0(regs, saved, &mut delay_us);
         return P0BoostStatus::NafllNotReady(NAFLL_GPC);
     }
@@ -1850,5 +1901,205 @@ mod tests {
             assert_eq!(rd(&mut gpu, VID0_PWM_0), 0xa0);
             assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x3b);
         }
+    }
+
+    #[test]
+    fn failed_downclock_with_persistent_vid_read_errors_keeps_clocks_within_rail_cap_and_invalidates_duty(
+    ) {
+        // Cover three persistent post-settle failure modes:
+        // 1) Bus error (`u32::MAX`) across post-settle and rollback reads (rollback PreWriteFailed;
+        //    rail stays at lowered duty 62).
+        // 2) Non-bus-error invalid duty/period (`0xa0, 0x1ff | VID_PWM_TRIGGER`) with rollback
+        //    writes ignored (rollback PostWriteAmbiguous; rail stays at lowered duty 62).
+        // 3) Non-bus-error invalid duty/period (`0xa0, 0x1ff`) where rollback write still lands
+        //    (`VID0_PWM_1` restored to 71).
+        struct PersistentPostSettleFailVid<'a> {
+            inner: MockGv100,
+            fail_vid_reads: &'a core::cell::Cell<bool>,
+            drop_vid_writes: bool,
+            bad_pwm0: u32,
+            bad_pwm1: u32,
+        }
+        impl RegisterIo for PersistentPostSettleFailVid<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_vid_reads.get() {
+                    if offset == VID0_PWM_0 {
+                        return Ok(self.bad_pwm0);
+                    }
+                    if offset == VID0_PWM_1 {
+                        return Ok(self.bad_pwm1);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_vid_reads.get()
+                    && self.drop_vid_writes
+                    && (offset == VID0_PWM_0 || offset == VID0_PWM_1)
+                {
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        for (bad0, bad1, drop_writes, expected_rail_duty) in [
+            (u32::MAX, u32::MAX, false, 62u32),
+            (0xa0u32, 0x1ffu32 | VID_PWM_TRIGGER, true, 62u32),
+            (0xa0u32, 0x1ffu32, false, vid_duty_for_ndiv(172)),
+        ] {
+            let fail_vid_reads = core::cell::Cell::new(false);
+            let mut gpu = PersistentPostSettleFailVid {
+                inner: MockGv100::new(BOOT0_GV100),
+                fail_vid_reads: &fail_vid_reads,
+                drop_vid_writes: drop_writes,
+                bad_pwm0: bad0,
+                bad_pwm1: bad1,
+            };
+            let P0BoostStatus::Boosted { mut saved, .. } =
+                boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {})
+            else {
+                panic!("expected initial boost");
+            };
+            assert_eq!(saved.cur_gpc_ndiv, 172);
+            assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(172));
+
+            // Request downclock 172 -> 124 (duty 71 -> 62); after VR_SETTLE_US, all VID
+            // reads fail. Because clocks were ramped down BEFORE writing duty 62, no domain
+            // is ever left above what duty 62 supports (cap 142, GPC 124).
+            let st = boost_gv100_p0(&mut gpu, 124, |us| {
+                if us == VR_SETTLE_US {
+                    fail_vid_reads.set(true);
+                }
+            });
+            assert_eq!(st, P0BoostStatus::NafllNotReady(VID0_PWM_1));
+            assert_eq!(
+                gpu.inner.regs.get(&VID0_PWM_1).copied(),
+                Some(expected_rail_duty)
+            );
+            assert_eq!(
+                (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                124
+            );
+            for &base in &[NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS] {
+                assert!(
+                    ((rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff) <= 142,
+                    "fabric domain {base:#x} must be capped <= 142 before lowering duty to 62"
+                );
+            }
+
+            // Caller reconciles retained state: old duty 71 is invalidated so thermal_tick
+            // will reprogram VID0_PWM before raising GPC back to 172 once reads recover.
+            saved.sync_after_failed_boost(&mut gpu);
+            assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+            assert_eq!(saved.cur_gpc_ndiv, 124);
+
+            fail_vid_reads.set(false);
+            gpu.inner.regs.insert(THERM_TEMP_C, 40);
+            let recovered = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(recovered, Some((40, ndiv_to_khz(172))));
+            assert_eq!(saved.cur_gpc_ndiv, 172);
+            assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(172));
+            assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(172));
+        }
+    }
+
+    #[test]
+    fn rejected_initial_boost_remains_retryable_and_captures_restore_state_on_first_success() {
+        // Simulates pmu_bringup's lifecycle when startup boost fails on a transient invalid
+        // post-settle VID read and a subsequent tick retries the exact same request (172).
+        struct TransientInvalidPostSettle<'a> {
+            inner: MockGv100,
+            armed: &'a core::cell::Cell<bool>,
+            remaining_bad: u32,
+        }
+        impl RegisterIo for TransientInvalidPostSettle<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.armed.get()
+                    && self.remaining_bad > 0
+                    && (offset == VID0_PWM_0 || offset == VID0_PWM_1)
+                {
+                    self.remaining_bad -= 1;
+                    return Ok(if offset == VID0_PWM_0 { 0x360 } else { 0 });
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let armed = core::cell::Cell::new(false);
+        let mut gpu = TransientInvalidPostSettle {
+            inner: MockGv100::new(BOOT0_GV100),
+            armed: &armed,
+            remaining_bad: 2,
+        };
+        let mut notice = P0GpcClampNotice::new();
+        let mut p0_restore: Option<SavedP0State> = None;
+
+        // Initial bring-up request 172 fails on invalid post-settle read: baseline stays 0!
+        let init_step = notice.retune_with_cap(172, false, 172, 0, false, |ndiv| {
+            match boost_gv100_p0(&mut gpu, ndiv, |us| {
+                if us == VR_SETTLE_US {
+                    armed.set(true);
+                }
+            }) {
+                P0BoostStatus::Boosted { saved, .. } => {
+                    let eff = saved.cur_gpc_ndiv;
+                    p0_restore = Some(saved);
+                    Some(eff)
+                }
+                _ => None,
+            }
+        });
+        assert!(!init_step.retuned);
+        assert_eq!(init_step.applied, 0);
+        assert!(p0_restore.is_none());
+        let mut applied_gpc_ndiv = init_step.applied;
+
+        // Next tick with the SAME request 172 retries because applied_gpc_ndiv == 0,
+        // succeeds, and captures pre-transition SavedP0State for teardown restoration.
+        let mut retry_saved = None;
+        let retry_step = notice.retune_with_cap(
+            172,
+            false,
+            172,
+            applied_gpc_ndiv,
+            p0_restore.is_some(),
+            |ndiv| match boost_gv100_p0(&mut gpu, ndiv, |_| {}) {
+                P0BoostStatus::Boosted { saved, .. } => {
+                    let eff = saved.cur_gpc_ndiv;
+                    retry_saved = Some(saved);
+                    Some(eff)
+                }
+                _ => None,
+            },
+        );
+        assert!(retry_step.retuned);
+        assert_eq!(retry_step.applied, 172);
+        applied_gpc_ndiv = retry_step.applied;
+        if let Some(ref mut st) = p0_restore {
+            st.max_gpc_ndiv = retry_step.applied;
+            st.cur_gpc_ndiv = retry_step.applied;
+        } else if let Some(saved) = retry_saved {
+            p0_restore = Some(saved);
+        }
+        assert_eq!(applied_gpc_ndiv, 172);
+        let captured = p0_restore.expect("first successful runtime boost must capture restore");
+        assert_eq!(captured.orig_ndiv, [74; 4]);
+        assert_eq!(captured.vid_pwm0, 0x0000_0360);
+        assert_eq!(captured.vid_pwm1, 0x0000_0000);
+
+        // Normal teardown restores boot clocks and VID0_PWM cleanly.
+        restore_gv100_p0(&mut gpu, captured, |_| {});
+        for &base in &NAFLLS {
+            assert_eq!(
+                (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                74
+            );
+        }
+        assert_eq!(rd(&mut gpu, VID0_PWM_0), 0x0000_0360);
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x0000_0000);
     }
 }

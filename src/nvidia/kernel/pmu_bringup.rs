@@ -2728,11 +2728,6 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         },
                                     )
                                 };
-                                let target_gpc = if gpc_step.retuned {
-                                    gpc_step.applied
-                                } else {
-                                    gpc_step.target
-                                };
                                 if gpc_step.report_clamp {
                                     log_p0_gpc_clamp(
                                         io.registers.pci_token(),
@@ -2748,7 +2743,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         nv_rs_p0_boost_log(gpc_from_khz, gpc_to_khz, xbar_to_khz);
                                     }
                                 }
-                                let mut applied_gpc_ndiv = target_gpc;
+                                // Keep `applied_gpc_ndiv` at 0 if initial boost failed so the
+                                // 1 Hz tick retries once VID0_PWM becomes readable.
+                                let mut applied_gpc_ndiv = gpc_step.applied;
                                 let init_hbm_snap =
                                     effective_v100_hbm_ndiv(io.registers.pci_token());
                                 let (mut hbm_session, init_hbm_st) =
@@ -2848,6 +2845,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         .min(boot_volt_cap)
                                     };
                                     let mut retune_khz = None;
+                                    let mut retune_saved = None;
+                                    let mut retune_failed = false;
                                     let gpc_step = gpc_clamp_notice.retune_with_cap(
                                         new_req_gpc,
                                         volt_raised,
@@ -2865,10 +2864,13 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 ndiv,
                                                 |us| unsafe { nv_rs_os_busy_us(us) },
                                             ) {
+                                                let eff = saved.cur_gpc_ndiv;
+                                                retune_saved = Some(saved);
                                                 retune_khz =
                                                     Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
-                                                Some(saved.cur_gpc_ndiv)
+                                                Some(eff)
                                             } else {
+                                                retune_failed = true;
                                                 None
                                             }
                                         },
@@ -2878,6 +2880,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         if let Some(ref mut st) = p0_restore {
                                             st.max_gpc_ndiv = gpc_step.applied;
                                             st.cur_gpc_ndiv = gpc_step.applied;
+                                            if let Some(saved) = retune_saved {
+                                                st.cur_vid_duty = saved.cur_vid_duty;
+                                            }
+                                        } else if let Some(saved) = retune_saved {
+                                            p0_restore = Some(saved);
+                                        }
+                                    } else if retune_failed {
+                                        if let Some(ref mut st) = p0_restore {
+                                            st.sync_after_failed_boost(regs);
                                         }
                                     }
                                     let new_gpc = if gpc_step.retuned {
@@ -3036,26 +3047,46 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Every successful idle-clock write (entering LowPower, a
                                     // changed idle clock while idle, waking to Active) updates
                                     // the live clock `cur_gpc_ndiv`, never the retune baseline
-                                    // `applied_gpc_ndiv` (#367).
-                                    let _ = idle_gov.tick_tracking_live_ndiv(
-                                        unsafe { nv_rs_idle_pstate() },
-                                        unsafe { nv_rs_idle_pstate_delay_s() },
-                                        util_pct,
-                                        activity_seen,
-                                        idle_ndiv,
-                                        active_ndiv,
-                                        p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
-                                        |_mode, target_ndiv| {
-                                            matches!(
-                                                nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                    // `applied_gpc_ndiv` (#367). Only run once an initial P0
+                                    // boost has captured a teardown restore snapshot.
+                                    if p0_restore.is_some() {
+                                        let mut idle_applied: Option<(u16, u32)> = None;
+                                        let mut idle_failed = false;
+                                        let _ = idle_gov.tick_tracking_live_ndiv(
+                                            unsafe { nv_rs_idle_pstate() },
+                                            unsafe { nv_rs_idle_pstate_delay_s() },
+                                            util_pct,
+                                            activity_seen,
+                                            idle_ndiv,
+                                            active_ndiv,
+                                            p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
+                                            |_mode, target_ndiv| {
+                                                if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                    saved,
+                                                    ..
+                                                } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                     regs,
                                                     target_ndiv,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
-                                                ),
-                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted { .. }
-                                            )
-                                        },
-                                    );
+                                                ) {
+                                                    idle_applied =
+                                                        Some((saved.cur_gpc_ndiv, saved.cur_vid_duty));
+                                                    true
+                                                } else {
+                                                    idle_failed = true;
+                                                    false
+                                                }
+                                            },
+                                        );
+                                        if let Some(ref mut st) = p0_restore {
+                                            if let Some((cur_ndiv, duty)) = idle_applied {
+                                                st.cur_gpc_ndiv = cur_ndiv;
+                                                st.cur_vid_duty = duty;
+                                            } else if idle_failed {
+                                                st.sync_after_failed_boost(regs);
+                                            }
+                                        }
+                                    }
                                     // Only run P0 thermal restoration while Active so it never
                                     // fights IdlePstateGovernor in LowPower mode (#169).
                                     if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
@@ -3119,7 +3150,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 applied_gpc_ndiv = eff_gpc;
                                                 if let Some(ref mut st) = p0_restore {
                                                     st.cur_gpc_ndiv = eff_gpc;
+                                                    st.cur_vid_duty = saved.cur_vid_duty;
+                                                } else {
+                                                    p0_restore = Some(saved);
                                                 }
+                                            } else if let Some(ref mut st) = p0_restore {
+                                                st.sync_after_failed_boost(regs);
                                             }
                                         }
                                     }

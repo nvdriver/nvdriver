@@ -1812,6 +1812,34 @@ pub const fn resolve_modeset_bar1_window(
     }
 }
 
+/// Validates a video-memory BAR1 mapping range `[offset, offset + length)` against a
+/// runtime-managed BAR1 identity window (when `identity_bytes != 0`) and returns the
+/// BAR1 aperture offset `identity_base + offset`.
+///
+/// When `identity_bytes == 0` (legacy pre-Volta or GSP-RM path that does not use the
+/// Volta `bar1_identity_*` window), only overflow is checked so those paths preserve
+/// their existing aperture and doorbell checks unchanged.
+pub const fn bar1_identity_offset_checked(
+    offset: u64,
+    length: u64,
+    identity_base: u64,
+    identity_bytes: u64,
+) -> Option<u64> {
+    let Some(vram_end) = offset.checked_add(length) else {
+        return None;
+    };
+    if identity_bytes != 0 && vram_end > identity_bytes {
+        return None;
+    }
+    let Some(bar1_offset) = offset.checked_add(identity_base) else {
+        return None;
+    };
+    if bar1_offset.checked_add(length).is_none() {
+        return None;
+    }
+    Some(bar1_offset)
+}
+
 #[cfg(test)]
 #[path = "bar1_setup_tests.rs"]
 mod tests;
