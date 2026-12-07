@@ -40,8 +40,8 @@ LET_TYPE = r"(?:[ \t]*:[^=;\n]+)?"
 DISCARD_BINDING = r"\blet[ \t]+_" + LET_TYPE + r"[ \t]*=(?!=)"
 NAMED_DISCARD_BINDING = re.compile(r"\blet[ \t]+_[A-Za-z0-9_]+" + LET_TYPE + r"[ \t]*=(?!=)")
 ASSIGNED_CONVERSION = re.compile(
-    r"\blet[ \t]+(?:mut[ \t]+)?[A-Za-z_]\w*" + LET_TYPE
-    + r"[ \t]*=(?!=)|(?:^|[;{\n])[ \t]*[A-Za-z_]\w*(?:\.\w+|\[[^;=\n]+\])*[ \t]*=(?!=)"
+    r"\s*(?:let[ \t]+(?:mut[ \t]+)?[A-Za-z_]\w*" + LET_TYPE
+    + r"|[A-Za-z_]\w*(?:\.\w+|\[[^;=\n]+\])*)[ \t]*=(?!=)"
 )
 
 SECTIONS = {
@@ -363,7 +363,7 @@ def in_test_span(spans, column):
     return any(start <= column < end for start, end in spans)
 
 
-def statement_prefix(structural, row, column):
+def statement_prefix(structural, row, column, *, member_access=False):
     """Return the part of the enclosing statement preceding a token."""
     end_row = row
     fragments = []
@@ -372,13 +372,20 @@ def statement_prefix(structural, row, column):
         line = structural[row][:column] if row == end_row else structural[row]
         for index in range(len(line) - 1, -1, -1):
             token = line[index]
-            if token in ")]":
+            if token in ")]" or (token == "}" and depth):
                 depth += 1
-            elif token in "([" and depth:
+            elif token in "([{" and depth:
                 depth -= 1
             elif token in ";{}" and depth == 0:
                 fragments.append(line[index + 1:])
-                return "\n".join(reversed(fragments))
+                prefix = "\n".join(reversed(fragments))
+                if token == "}" and member_access:
+                    continuation = prefix.lstrip()
+                    if not continuation or continuation.startswith((".", "?")):
+                        fragments.pop()
+                        depth = 1
+                        continue
+                return prefix
         fragments.append(line)
         row -= 1
     return "\n".join(reversed(fragments))
@@ -870,8 +877,12 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                             # `let x = f(\n …\n).ok();`) converts the Result into
                             # a value that is used; only a bare statement
                             # discards.
-                            if all(ASSIGNED_CONVERSION.search(statement_prefix(structural, i, m.start()))
-                                   for m in matches):
+                            if all(
+                                ASSIGNED_CONVERSION.match(
+                                    statement_prefix(structural, i, match.start(), member_access=True)
+                                )
+                                for match in matches
+                            ):
                                 continue
                     by_pattern[section][pat.pattern] += 1
                     hits.append((section, rel_posix, i + 1, line.strip(), pat.pattern))

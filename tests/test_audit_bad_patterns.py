@@ -369,6 +369,21 @@ class AuditBadPatternsTests(unittest.TestCase):
             self.assertEqual([h[2] for h in hits if h[0] == "C"], [1, 2])
             self.assertEqual([h[2] for h in hits if h[0] == "B" and h[4].startswith(r"\.ok")], [4])
 
+    def test_conversion_uses_the_enclosing_assignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "fn demo() {\n"
+                "    let retained = { read() }.ok();\n"
+                "    convert({ let temporary = read(); temporary }).ok();\n"
+                "    first(); let retained = read().ok(); second().ok();\n"
+                "}\n"
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([h[2] for h in hits if h[0] == "B"], [3, 4])
+
     def test_module_declared_in_production_and_included_by_test_stays_visible(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
