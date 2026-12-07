@@ -14,6 +14,11 @@
 #include <linux/compat.h>
 #endif
 #include "ioctl_policy.h"
+
+/* Defined in gpu_owner.c; kept as local externs to avoid pulling the
+ * gpu_owner.h include chain into the module-init translation unit. */
+extern void nv_rs_runtime_debugfs_init(void);
+extern void nv_rs_runtime_debugfs_exit(void);
 #include "pci_driver.h"
 #include "gpu_owner.h"
 #include "sriov_reveal.h"
@@ -246,6 +251,7 @@ static int __init nvidia_rs_init(void)
     if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
             protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
+    nv_rs_runtime_debugfs_init();
     return 0;
 fail_software_manager:
     drain_software_manager();
@@ -259,6 +265,7 @@ fail_queue:
 static void __exit nvidia_rs_exit(void)
 {
     misc_deregister(&nv_rs_control);
+    nv_rs_runtime_debugfs_exit();
     nv_rs_pci_driver_unregister();
     nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
