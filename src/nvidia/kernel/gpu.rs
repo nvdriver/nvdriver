@@ -15,6 +15,7 @@ unsafe extern "C" {
     fn nv_rs_pci_power_put(pci: *mut c_void);
     fn nv_rs_gpu_module_get() -> bool;
     fn nv_rs_gpu_module_put();
+    fn nv_rs_gpu_module_init_committed() -> bool;
     fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -1627,7 +1628,9 @@ static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
 
 fn real_gv100_module_get() -> bool {
-    unsafe { nv_rs_gpu_module_get() }
+    // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
+    // final fallible step so an init-error unwind cannot discard an unrestored baseline.
+    unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
 }
 
 fn real_gv100_module_put() {
