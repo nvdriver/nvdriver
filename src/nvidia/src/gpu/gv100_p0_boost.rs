@@ -237,13 +237,17 @@ impl P0GpcClampNotice {
             BOOT_VOLT_MAX_GPC_NDIV,
             applied,
             boost_active,
-            write,
+            |ndiv| write(ndiv).then_some(ndiv),
         )
     }
 
     /// Variant of [`Self::retune`] using a per-GPU `boot_volt_cap` derived from the live
     /// `VID0_PWM` rail (e.g. `172` on Tesla V100 `0x43`, `124..148` on Quadro GV100 `0x3b..0x3f`).
-    pub fn retune_with_cap<F: FnOnce(u16) -> bool>(
+    ///
+    /// `write` performs the clock change and returns `Some(effective_ndiv)` with the actual
+    /// GPC NDIV that took effect (which may be lower than `target` if the boost routine
+    /// observed a lower live voltage rail after the PWM write), or `None` on failure.
+    pub fn retune_with_cap<F: FnOnce(u16) -> Option<u16>>(
         &mut self,
         requested: u16,
         volt_raised: bool,
@@ -252,14 +256,22 @@ impl P0GpcClampNotice {
         boost_active: bool,
         write: F,
     ) -> P0GpcRetune {
-        let (target, clamped) =
+        let (target, pre_clamped) =
             clamp_p0_gpc_ndiv_for_volt_cap(requested, volt_raised, boot_volt_cap);
-        let retuned = target != applied && target > 0 && write(target);
-        let applied = if retuned { target } else { applied };
+        let written = if target != applied && target > 0 {
+            write(target)
+        } else {
+            None
+        };
+        let (retuned, applied) = match written {
+            Some(effective) => (true, effective),
+            None => (false, applied),
+        };
+        let clamped = pre_clamped || (retuned && requested > 0 && applied < requested);
         if !clamped {
             self.reported = 0;
         }
-        let in_effect = applied == target && (retuned || boost_active);
+        let in_effect = retuned || (applied == target && boost_active);
         let report_clamp = clamped && in_effect && self.reported != requested;
         if report_clamp {
             self.reported = requested;
@@ -1474,8 +1486,9 @@ mod tests {
                 } => {
                     assert_eq!(gpc_to_khz, ndiv_to_khz(124));
                     assert_eq!(xbar_to_khz, ndiv_to_khz(124));
+                    let eff_ndiv = saved.cur_gpc_ndiv;
                     boosted_saved = Some(saved);
-                    true
+                    Some(eff_ndiv)
                 }
                 other => panic!("unexpected: {:?}", other),
             }
@@ -1576,5 +1589,119 @@ mod tests {
         assert_eq!(xbar_to_khz, ndiv_to_khz(74));
         assert_eq!(rd(&mut low, LDIV_0), 0x8710_0001);
         assert_eq!(rd(&mut low, LDIV_1), 0x8710_0001);
+    }
+
+    #[test]
+    fn retune_with_cap_retains_lower_effective_ndiv_from_boost() {
+        // Writable VID0_PWM rail starting at Tesla V100 boot voltage (0x43 = 67 -> cap 172).
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let boot_cap =
+            boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1));
+        assert_eq!(boot_cap, 172);
+
+        let mut notice = P0GpcClampNotice::new();
+        let mut p0_restore: Option<SavedP0State> = None;
+
+        // Bring-up at 172: duty 0x46 >= 0x43 so boost honours 172.
+        let init_step =
+            notice.retune_with_cap(172, false, boot_cap, 0, false, |ndiv| match boost_gv100_p0(
+                &mut gpu,
+                ndiv,
+                |_| {},
+            ) {
+                P0BoostStatus::Boosted { saved, .. } => {
+                    let eff = saved.cur_gpc_ndiv;
+                    p0_restore = Some(saved);
+                    Some(eff)
+                }
+                _ => None,
+            });
+        assert_eq!(
+            init_step,
+            P0GpcRetune {
+                target: 172,
+                applied: 172,
+                retuned: true,
+                report_clamp: false,
+            }
+        );
+        let orig_snapshot = p0_restore.unwrap();
+        let mut applied_gpc_ndiv = init_step.applied;
+
+        // Live sysfs retune to 160: `vid_duty_for_ndiv(160)` writes duty 62 (< 67), so
+        // `boost_gv100_p0`'s post-write readback clamps effective GPC NDIV down to 142.
+        let tick_cap =
+            boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1))
+                .min(boot_cap);
+        assert_eq!(tick_cap, 172);
+        let retune_step = notice.retune_with_cap(
+            160,
+            false,
+            tick_cap,
+            applied_gpc_ndiv,
+            p0_restore.is_some(),
+            |ndiv| {
+                assert_eq!(ndiv, 160);
+                match boost_gv100_p0(&mut gpu, ndiv, |_| {}) {
+                    P0BoostStatus::Boosted { saved, .. } => Some(saved.cur_gpc_ndiv),
+                    _ => None,
+                }
+            },
+        );
+        assert_eq!(
+            retune_step,
+            P0GpcRetune {
+                target: 160,
+                applied: 142,
+                retuned: true,
+                report_clamp: true,
+            }
+        );
+        assert_eq!(retune_step.notice_ndiv(Some(172)), 142);
+        applied_gpc_ndiv = retune_step.applied;
+        if let Some(ref mut st) = p0_restore {
+            st.max_gpc_ndiv = retune_step.applied;
+            st.cur_gpc_ndiv = retune_step.applied;
+        }
+        // Teardown snapshot fields remain intact while live/max reflect the clamped 142.
+        let st = p0_restore.unwrap();
+        assert_eq!(st.orig_ndiv, orig_snapshot.orig_ndiv);
+        assert_eq!(st.vid_pwm0, orig_snapshot.vid_pwm0);
+        assert_eq!(st.vid_pwm1, orig_snapshot.vid_pwm1);
+        assert_eq!((st.max_gpc_ndiv, st.cur_gpc_ndiv), (142, 142));
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            142
+        );
+
+        // Next tick sees live VID0_PWM duty 62 -> tick_cap 142 == applied 142: no rewrite, no repeat report.
+        let next_cap =
+            boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1))
+                .min(boot_cap);
+        assert_eq!(next_cap, 142);
+        let steady = notice.retune_with_cap(160, false, next_cap, applied_gpc_ndiv, true, |_| {
+            panic!("no redundant clock write expected")
+        });
+        assert_eq!(
+            steady,
+            P0GpcRetune {
+                target: 142,
+                applied: 142,
+                retuned: false,
+                report_clamp: false,
+            }
+        );
+
+        // A failed retune leaves `applied` unchanged and suppresses clamp reporting.
+        let failed = notice.retune_with_cap(150, false, 172, applied_gpc_ndiv, true, |_| None);
+        assert_eq!(
+            failed,
+            P0GpcRetune {
+                target: 150,
+                applied: 142,
+                retuned: false,
+                report_clamp: false,
+            }
+        );
     }
 }

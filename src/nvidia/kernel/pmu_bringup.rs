@@ -2714,22 +2714,33 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     gpc_to_khz,
                                                     xbar_to_khz,
                                                 } => {
+                                                    let eff_ndiv = saved.cur_gpc_ndiv;
                                                     p0_restore = Some(saved);
                                                     p0_boost_khz = Some((
                                                         gpc_from_khz,
                                                         gpc_to_khz,
                                                         xbar_to_khz,
                                                     ));
-                                                    true
+                                                    Some(eff_ndiv)
                                                 }
-                                                _ => false,
+                                                _ => None,
                                             }
                                         },
                                     )
                                 };
-                                let target_gpc = gpc_step.target;
+                                let target_gpc = if gpc_step.retuned {
+                                    gpc_step.applied
+                                } else {
+                                    gpc_step.target
+                                };
                                 if gpc_step.report_clamp {
-                                    log_p0_gpc_clamp(io.registers.pci_token(), req_gpc, target_gpc);
+                                    log_p0_gpc_clamp(
+                                        io.registers.pci_token(),
+                                        req_gpc,
+                                        gpc_step.notice_ndiv(
+                                            p0_restore.as_ref().map(|st| st.cur_gpc_ndiv),
+                                        ),
+                                    );
                                 }
                                 if let Some((gpc_from_khz, gpc_to_khz, xbar_to_khz)) = p0_boost_khz
                                 {
@@ -2845,10 +2856,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         boost_active,
                                         |ndiv| {
                                             if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                saved,
                                                 gpc_from_khz,
                                                 gpc_to_khz,
                                                 xbar_to_khz,
-                                                ..
                                             } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                 regs,
                                                 ndiv,
@@ -2856,13 +2867,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             ) {
                                                 retune_khz =
                                                     Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
-                                                true
+                                                Some(saved.cur_gpc_ndiv)
                                             } else {
-                                                false
+                                                None
                                             }
                                         },
                                     );
-                                    let new_gpc = gpc_step.target;
                                     if gpc_step.retuned {
                                         applied_gpc_ndiv = gpc_step.applied;
                                         if let Some(ref mut st) = p0_restore {
@@ -2870,6 +2880,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             st.cur_gpc_ndiv = gpc_step.applied;
                                         }
                                     }
+                                    let new_gpc = if gpc_step.retuned {
+                                        gpc_step.applied
+                                    } else {
+                                        gpc_step.target
+                                    };
                                     // Only after the write succeeded, or when the active
                                     // boost already sits at the cap: never before (#367).
                                     // A skipped write names the live clock, which a hot
@@ -3093,15 +3108,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);
                                         if pl_gpc != applied_gpc_ndiv && pl_gpc > 0 {
                                             if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                saved,
                                                 ..
                                             } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                 regs,
                                                 pl_gpc,
                                                 |us| unsafe { nv_rs_os_busy_us(us) },
                                             ) {
-                                                applied_gpc_ndiv = pl_gpc;
+                                                let eff_gpc = saved.cur_gpc_ndiv;
+                                                applied_gpc_ndiv = eff_gpc;
                                                 if let Some(ref mut st) = p0_restore {
-                                                    st.cur_gpc_ndiv = pl_gpc;
+                                                    st.cur_gpc_ndiv = eff_gpc;
                                                 }
                                             }
                                         }

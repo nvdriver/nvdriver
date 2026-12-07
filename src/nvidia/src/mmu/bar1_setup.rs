@@ -588,10 +588,21 @@ impl Space {
             Ok(address) => address,
             Err(status) => return Ok(Err(status)),
         };
-        let bar2 = io.bar2_place(PAGE as u32)?;
-        bar2_map(io, plan, bar2, address)?;
-        io.bar2_fill(bar2, 0, PAGE as u32)?;
-        unmap_kept(io, plan)?;
+        let bar2 = match io.bar2_place(PAGE as u32) {
+            Ok(bar2) => bar2,
+            Err(err) => {
+                let _ = io.release_level(address);
+                return Err(err);
+            }
+        };
+        if let Err(err) = bar2_map(io, plan, bar2, address)
+            .and_then(|()| io.bar2_fill(bar2, 0, PAGE as u32))
+            .and_then(|()| unmap_kept(io, plan))
+        {
+            let _ = io.release_level(address);
+            let _ = io.bar2_drop(bar2, PAGE as u32);
+            return Err(err);
+        }
         Ok(Ok(Level { address, bar2 }))
     }
 
@@ -662,32 +673,45 @@ impl Space {
         Ok(())
     }
 
-    /// KernelBus+470 _nv039462rm. Returns the original's status: 0, the
-    /// allocator's status, or 0x65 after a bind timeout; in both failures
-    /// the space is gone again as the original leaves it.
-    pub fn init<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
-        self.check_inputs()?;
-        if self.failed {
-            return Err(NvStatus::NOT_SUPPORTED);
+    /// Best-effort release of directory levels created during an aborted `init`
+    /// before `self.created` is set, leaving `Space` empty so no allocated page
+    /// or BAR2 window leaks when a BAR2 write returns `Err`.
+    fn release_init_levels<I: Io>(&mut self, io: &mut I) {
+        for directory in self.directories.iter_mut() {
+            if directory.present {
+                let _ = io.release_level(directory.level.address);
+                let _ = io.bar2_drop(directory.level.bar2, PAGE as u32);
+                directory.present = false;
+            }
         }
-        if self.created {
-            return Ok(NvStatus::OK);
+        while self.upper_count != 0 {
+            self.upper_count -= 1;
+            let level = self.upper[usize::from(self.upper_count)];
+            let _ = io.release_level(level.address);
+            let _ = io.bar2_drop(level.bar2, PAGE as u32);
         }
+    }
+
+    fn init_levels<I: Io>(
+        &mut self,
+        io: &mut I,
+        plan: &Plan,
+    ) -> Result<Result<u64, NvStatus>, NvStatus> {
         // The root: a zeroed page whose four entries are cleared again.
         let root = match Self::level(io, plan)? {
             Ok(root) => root,
-            Err(status) => return Ok(status),
+            Err(status) => return Ok(Err(status)),
         };
-        io.bar2_fill(root.bar2, 0, 32)?;
-        unmap_kept(io, plan)?;
         self.upper[0] = root;
         self.upper_count = 1;
+        io.bar2_fill(root.bar2, 0, 32)?;
+        unmap_kept(io, plan)?;
         for index in 1..3 {
             let level = match Self::level(io, plan)? {
                 Ok(level) => level,
                 Err(status) => {
                     self.unwind_create(io, plan)?;
-                    return Ok(status);
+                    return Ok(Err(status));
                 }
             };
             let parent = self.upper_level(index - 1)?;
@@ -718,16 +742,9 @@ impl Space {
                         Self::fill_run(io, plan, lowest.bar2, (full * 8) as u32)?;
                     }
                     self.unwind_create(io, plan)?;
-                    return Ok(status);
+                    return Ok(Err(status));
                 }
             };
-            Self::copy_run(
-                io,
-                plan,
-                lowest.bar2 + (full * 8) as u32,
-                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
-                1,
-            )?;
             {
                 let directory = &mut self.directories[0];
                 directory.present = true;
@@ -739,11 +756,40 @@ impl Space {
                     directory.tabled[word] = 0;
                 }
             }
+            Self::copy_run(
+                io,
+                plan,
+                lowest.bar2 + (full * 8) as u32,
+                &bar2_setup::directory_pointer(level.address).to_le_bytes(),
+                1,
+            )?;
             Self::copy_run(io, plan, level.bar2, &wide(SPARSE), partial_slots)?;
             for slot in 0..partial_slots {
                 self.set_slot(0, slot, true, false, false);
             }
         }
+        Ok(Ok(root.address))
+    }
+
+    /// KernelBus+470 _nv039462rm. Returns the original's status: 0, the
+    /// allocator's status, or 0x65 after a bind timeout; in both failures
+    /// the space is gone again as the original leaves it.
+    pub fn init<I: Io>(&mut self, io: &mut I, plan: &Plan) -> Result<NvStatus, NvStatus> {
+        self.check_inputs()?;
+        if self.failed {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self.created {
+            return Ok(NvStatus::OK);
+        }
+        let root = match self.init_levels(io, plan) {
+            Ok(Ok(root)) => root,
+            Ok(Err(status)) => return Ok(status),
+            Err(err) => {
+                self.release_init_levels(io);
+                return Err(err);
+            }
+        };
         self.created = true;
         if self.inputs.mailbox {
             let limit = self.heap_limit().min(MAILBOX_LIMIT - 1);
@@ -762,7 +808,6 @@ impl Space {
         }
         // _nv039293rm: kgmmuInstBlkInit, KernelBus+4a8(1), _nv039553rm, bind.
         let block = self.block_offset(io, plan)?;
-        let root = root.address;
         io.bar2_write64(block + VA_LIMIT_WORD, self.inputs.aperture - 1)?;
         io.bar2_write32(block + PDB_HIGH, (root >> 32) as u32)?;
         io.bar2_write32(block + PDB_LOW, root as u32 & 0xffff_f000 | 0xc00)?;

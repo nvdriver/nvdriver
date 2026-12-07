@@ -960,3 +960,192 @@ fn quadro_gv100_256mib_bar1_partial_directory_lifecycle() {
     );
     assert!(bad_io.bar0.is_empty() && bad_io.bar2.is_empty());
 }
+
+#[test]
+fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
+    struct FailBar2 {
+        inner: Recorder,
+        live_bar2: BTreeMap<u32, u32>,
+        copy_calls: usize,
+        fill_calls: usize,
+        fail_copy_at: Option<usize>,
+        fail_fill_at: Option<usize>,
+    }
+    impl bar2_setup::Io for FailBar2 {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn bar2_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.bar2_read32(offset)
+        }
+        fn bar2_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.bar2_write32(offset, value)
+        }
+        fn write_combine_flush(&mut self) {
+            self.inner.write_combine_flush();
+        }
+        fn timeout_start(&mut self, wait: Wait) {
+            self.inner.timeout_start(wait);
+        }
+        fn timeout_check(&mut self, wait: Wait) -> NvStatus {
+            self.inner.timeout_check(wait)
+        }
+        fn l2_invalidate_evict(&mut self, value: u32) -> Result<(), NvStatus> {
+            self.inner.l2_invalidate_evict(value)
+        }
+    }
+    impl Io for FailBar2 {
+        fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            let call = self.copy_calls;
+            self.copy_calls += 1;
+            if self.fail_copy_at == Some(call) {
+                return Err(NvStatus(0xffff));
+            }
+            self.inner.bar2_copy_to(offset, bytes)
+        }
+        fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
+            let call = self.fill_calls;
+            self.fill_calls += 1;
+            if self.fail_fill_at == Some(call) {
+                return Err(NvStatus(0xffff));
+            }
+            self.inner.bar2_fill(offset, value, bytes)
+        }
+        fn bar2_write64(&mut self, offset: u32, value: u64) -> Result<(), NvStatus> {
+            self.inner.bar2_write64(offset, value)
+        }
+        fn allocate_level(&mut self, req: LevelRequest) -> Result<Result<u64, NvStatus>, NvStatus> {
+            self.inner.allocate_level(req)
+        }
+        fn release_level(&mut self, address: u64) -> Result<(), NvStatus> {
+            self.inner.release_level(address)
+        }
+        fn bar2_place(&mut self, bytes: u32) -> Result<u32, NvStatus> {
+            let offset = self.inner.bar2_place(bytes)?;
+            assert!(self.live_bar2.insert(offset, bytes).is_none());
+            Ok(offset)
+        }
+        fn bar2_drop(&mut self, offset: u32, bytes: u32) -> Result<(), NvStatus> {
+            assert_eq!(self.live_bar2.remove(&offset), Some(bytes));
+            self.inner.bar2_drop(offset, bytes)
+        }
+        fn bind_timeout_start(&mut self) {
+            self.inner.bind_timeout_start();
+        }
+        fn bind_timeout_check(&mut self) -> NvStatus {
+            self.inner.bind_timeout_check()
+        }
+    }
+
+    let plan = v100_plan();
+    let inputs = Inputs {
+        aperture: 256 << 20,
+        instance_block: plan.bar1_instance_block(),
+        mailbox: true,
+    };
+    let (_, untouched) = heap_at_post_load();
+
+    // Measure how many bar2_copy_to and bar2_fill calls occur during a successful 256 MiB init.
+    let mut baseline = FailBar2 {
+        inner: Recorder {
+            heap: untouched,
+            bar0: Vec::new(),
+            bar2: Vec::new(),
+            levels: Vec::new(),
+            next_bar2: 0,
+        },
+        live_bar2: BTreeMap::new(),
+        copy_calls: 0,
+        fill_calls: 0,
+        fail_copy_at: None,
+        fail_fill_at: None,
+    };
+    let mut base_space = Space::new(inputs);
+    base_space
+        .instance_block_zero(&mut baseline, &plan)
+        .unwrap();
+    let base_copy_before = baseline.copy_calls;
+    let base_fill_before = baseline.fill_calls;
+    let instance_bar2 = baseline.live_bar2.clone();
+    assert_eq!(base_space.init(&mut baseline, &plan), Ok(NvStatus::OK));
+    let total_init_copies = baseline.copy_calls - base_copy_before;
+    let total_init_fills = baseline.fill_calls - base_fill_before;
+    assert!(total_init_copies > 10, "expected partial-directory copies");
+    assert_eq!(total_init_fills, 5, "expected 4 level clears + root clear");
+
+    // Fail at EVERY bar2_copy_to inside init_levels (root/upper/partial-PDE0 map,
+    // upper PDE pointers, partial PDE1 pointer, and partial PDE0 sparse entries).
+    for fail_at in base_copy_before..(base_copy_before + total_init_copies) {
+        let mut io = FailBar2 {
+            inner: Recorder {
+                heap: untouched,
+                bar0: Vec::new(),
+                bar2: Vec::new(),
+                levels: Vec::new(),
+                next_bar2: 0,
+            },
+            live_bar2: BTreeMap::new(),
+            copy_calls: 0,
+            fill_calls: 0,
+            fail_copy_at: Some(fail_at),
+            fail_fill_at: None,
+        };
+        let mut space = Space::new(inputs);
+        space.instance_block_zero(&mut io, &plan).unwrap();
+        assert_eq!(
+            space.init(&mut io, &plan),
+            Err(NvStatus(0xffff)),
+            "expected failure at copy call {fail_at}"
+        );
+        assert_eq!(
+            io.inner.heap.free_ranges(),
+            untouched.free_ranges(),
+            "leaked page level on bar2_copy_to failure #{fail_at}"
+        );
+        assert_eq!(
+            io.live_bar2, instance_bar2,
+            "leaked BAR2 mapping on bar2_copy_to failure #{fail_at}"
+        );
+        assert!(space.root().is_none());
+        assert!(!space.is_bound());
+    }
+
+    // Fail at EVERY bar2_fill inside init_levels (root/upper/partial-PDE0 zeroing + root clear).
+    for fail_at in base_fill_before..(base_fill_before + total_init_fills) {
+        let mut io = FailBar2 {
+            inner: Recorder {
+                heap: untouched,
+                bar0: Vec::new(),
+                bar2: Vec::new(),
+                levels: Vec::new(),
+                next_bar2: 0,
+            },
+            live_bar2: BTreeMap::new(),
+            copy_calls: 0,
+            fill_calls: 0,
+            fail_copy_at: None,
+            fail_fill_at: Some(fail_at),
+        };
+        let mut space = Space::new(inputs);
+        space.instance_block_zero(&mut io, &plan).unwrap();
+        assert_eq!(
+            space.init(&mut io, &plan),
+            Err(NvStatus(0xffff)),
+            "expected failure at fill call {fail_at}"
+        );
+        assert_eq!(
+            io.inner.heap.free_ranges(),
+            untouched.free_ranges(),
+            "leaked page level on bar2_fill failure #{fail_at}"
+        );
+        assert_eq!(
+            io.live_bar2, instance_bar2,
+            "leaked BAR2 mapping on bar2_fill failure #{fail_at}"
+        );
+        assert!(space.root().is_none());
+        assert!(!space.is_bound());
+    }
+}

@@ -1703,26 +1703,6 @@ fn run_first_open_stages(
     if inventory {
         log_inventory(lease)?;
     }
-    // GV100 OBJBIF ASPM CYA guard (gv100_load.rs:160,200): keep XVE L0s/L1 CYAs
-    // disabled (`NV_XVE_PRIV_XV_0` bits 7 and 8 = 1) matching 580.178.04 on non-POR
-    // chipsets / PLX switches, alongside Linux `pci_disable_link_state` at probe.
-    #[cfg(not(nv_rs_edu_guest))]
-    if level >= 1 {
-        if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
-            const XVE_PRIV_XV_0: u32 = nv_rs_core::gpu::pcie_bif::NV_XVE_PRIV_XV_0;
-            const CYA_ASPM_DIS: u32 = 0x180; // CYA_L0S_ENABLE_DISABLED | CYA_L1_ENABLE_DISABLED
-            if let Ok(v) = nv_rs_core::gpu::registers::RegisterIo::read32(&mut guard, XVE_PRIV_XV_0)
-            {
-                if v != u32::MAX && (v & CYA_ASPM_DIS) != CYA_ASPM_DIS {
-                    let _ = nv_rs_core::gpu::registers::RegisterIo::write32(
-                        &mut guard,
-                        XVE_PRIV_XV_0,
-                        v | CYA_ASPM_DIS,
-                    );
-                }
-            }
-        }
-    }
     // Opt-in PCIe link-speed override for Volta / CMP 100-210 & legacy hosts (#168).
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
