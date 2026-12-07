@@ -96,6 +96,43 @@ class TransferTest(unittest.TestCase):
         self.assertIsNone(e["pci_bdf"])
         self.assertIn("hbm_d2d_gbps", result)
 
+    def test_dirty_reused_destination_cannot_hide_d2d_noop(self):
+        class DirtyCuda(FakeCuda):
+            def allocate(self, out, size):
+                import ctypes
+                result = super().allocate(out, size)
+                ctypes.memmove(out._obj.value, b"\x78\x56\x34\x12" * (size // 4), size)
+                return result
+            cuMemAlloc_v2 = cuMemAllocHost_v2 = allocate
+        f = DirtyCuda("d2d")
+        with self.assertRaisesRegex(RuntimeError, "data mismatch"):
+            self.run_mock(f)
+        self.assertFalse(f.alloc)
+
+    def test_corrupt_measured_d2h_cannot_be_hidden_by_later_verification(self):
+        class CorruptCuda(FakeCuda):
+            def __init__(self):
+                super().__init__()
+                self.timed = False
+            def copy(self, kind, dst, src, count):
+                import ctypes
+                result = super().copy(kind, dst, src, count)
+                if kind == "d2h" and self.timed:
+                    ctypes.memset(self.addr(dst), 0x11, count)
+                return result
+        f = CorruptCuda()
+        original = perf.measure_phase
+        def corrupt_during_measurement(name, *args, **kwargs):
+            f.timed = name == "d2h"
+            try:
+                return original(name, *args, **kwargs)
+            finally:
+                f.timed = False
+        with patch.object(perf, "measure_phase", side_effect=corrupt_during_measurement):
+            with self.assertRaisesRegex(RuntimeError, "data mismatch"):
+                self.run_mock(f)
+        self.assertFalse(f.alloc)
+
     def test_silent_transfer_failure_is_detected_and_cleaned_up(self):
         for kind in ("d2d", "h2d", "d2h"):
             with self.subTest(kind=kind):

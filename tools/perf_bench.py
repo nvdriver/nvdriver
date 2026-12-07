@@ -187,34 +187,53 @@ def bench_pcie_and_d2d(*, d2d_bytes=512 * 1024 * 1024, pcie_bytes=256 * 1024 * 1
             chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, pcie_bytes), "h2d")
         def d2h():
             chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, pcie_bytes), "d2h")
+        def reset_device(ptr, size):
+            chk(cuda.cuMemsetD32_v2(ptr, 0x0, size // 4), "reset destination")
+            sync()
+
+        def verify_d2d():
+            for offset in range(0, d2d_bytes, pcie_bytes):
+                count = min(pcie_bytes, d2d_bytes - offset)
+                ctypes.memset(h_pinned, 0, count)
+                chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_b.value + offset, count), "d2d verification")
+                sync()
+                verify_host(b"\x78\x56\x34\x12", count)
+
+        def verify_h2d():
+            ctypes.memset(h_pinned, 0, pcie_bytes)
+            d2h()
+            sync()
+            verify_host(b"\xa5", pcie_bytes)
+
+        # Allocators may recycle already-correct data. Reinitialize every
+        # destination between warmup and each measured phase, then verify the
+        # measured phase's final output before any later copy can replace it.
+        reset_device(d_b, d2d_bytes)
         for _ in range(3):
             d2d()
+        reset_device(d_b, d2d_bytes)
         legacy_batch("d2d", d2d_bytes, 20, d2d, 2)
+        verify_d2d()
+        reset_device(d_b, d2d_bytes)
         phases.append(measure_phase("d2d", d2d_bytes, 20, d2d, sync, traffic_factor=2))
-        # Check the whole D2D destination, not just the first word.
-        for offset in range(0, d2d_bytes, pcie_bytes):
-            count = min(pcie_bytes, d2d_bytes - offset)
-            ctypes.memset(h_pinned, 0, count)
-            chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_b.value + offset, count), "d2d verification")
-            sync()
-            verify_host(b"\x78\x56\x34\x12", count)
-        # Initialize and first-touch the pinned buffer outside timed copies.
-        # A distinct byte pattern allows round-trip validation after H2D.
+        verify_d2d()
         ctypes.memset(h_pinned, 0xa5, pcie_bytes)
         for _ in range(2):
             h2d()
+        reset_device(d_a, pcie_bytes)
         legacy_batch("h2d", pcie_bytes, 10, h2d)
+        verify_h2d()
+        reset_device(d_a, pcie_bytes)
         phases.append(measure_phase("h2d", pcie_bytes, 10, h2d, sync))
-        # Clear the destination before D2H so a silent no-op cannot pass.
-        ctypes.memset(h_pinned, 0, pcie_bytes)
+        verify_h2d()
         for _ in range(2):
             d2h()
-        legacy_batch("d2h", pcie_bytes, 10, d2h)
-        phases.append(measure_phase("d2h", pcie_bytes, 10, d2h, sync))
-        # Independent post-timing check: a no-op cannot leave warmup data intact.
-        ctypes.memset(h_pinned, 0, pcie_bytes)
-        d2h()
         sync()
+        ctypes.memset(h_pinned, 0, pcie_bytes)
+        legacy_batch("d2h", pcie_bytes, 10, d2h)
+        verify_host(b"\xa5", pcie_bytes)
+        ctypes.memset(h_pinned, 0, pcie_bytes)
+        phases.append(measure_phase("d2h", pcie_bytes, 10, d2h, sync))
         verify_host(b"\xa5", pcie_bytes)
     finally:
         if h_pinned.value:
@@ -232,6 +251,7 @@ def bench_pcie_and_d2d(*, d2d_bytes=512 * 1024 * 1024, pcie_bytes=256 * 1024 * 1
             "boot_id_sha256": boot_clock_hash(),
             "method": "per-copy synchronized wall time; includes submission and sync overhead; not directly comparable to legacy batch timings",
             "allocation_wall_s": allocation, "round_trip_verified": True, "d2d_verified": True,
+            "verification_scope": "final output of each reset-before-measurement batch and per-copy phase; not every individual copy",
             "phases": phases},
     }
 
