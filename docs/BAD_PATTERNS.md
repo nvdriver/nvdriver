@@ -101,7 +101,8 @@ existing suppressions.
 ## [Q] Cargo.toml hygiene — strict, zero
 
 Unrestricted wildcard versions and unpinned Git dependencies fail this check.
-Git source checks also cover Cargo patches and legacy replacements.
+Git source checks also cover Cargo patches and legacy replacements. The scan
+follows workspace members and local dependencies declared under `target/`.
 
 ## [I] `unsafe` — informational, zero
 
@@ -129,7 +130,7 @@ The production check with `--baseline --strict` rejects new strict findings
 and unused allowances. Baseline version 2 records the rule and matched source
 of each occurrence without using line numbers. Remove the listed allowances
 when fixing existing findings. The baseline records occurrences verified
-against upstream `73207ea`. Restore a missing baseline from an approved
+against upstream `b0b7ff9`. Restore a missing baseline from an approved
 revision. The kernel validation follow-up wires the gate into `make check`
 and `tools/validate_all.sh`.
 

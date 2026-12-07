@@ -314,6 +314,9 @@ class AuditBadPatternsTests(unittest.TestCase):
         ]
         mask = list(map(bool, abp.test_mask(lines)))
         self.assertEqual(mask, [True] * 7 + [False, False])
+        self.assertFalse(abp.cfg_value("test, ", False))
+        self.assertTrue(abp.cfg_value("test, ", True))
+        self.assertIsNone(abp.cfg_value('feature = "other", ', False))
 
     def test_same_line_test_spans_and_nested_cfg(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -655,6 +658,46 @@ class AuditBadPatternsTests(unittest.TestCase):
             _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
             self.assertEqual([(h.line, h.rule) for h in hits], [(54, abp.DISCARD_BINDING)])
 
+    def test_generic_arguments_stay_inside_discarded_expressions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                "fn caller() -> Result<(), Error> {\n"
+                "let _ = work::<Option<u32>, Error>()?;\n"
+                "let _ = work::<u32, Error>();\n"
+                "let decision = if let Ok(_) = work() {} else {};\n"
+                "Ok(()) }\n"
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            b_hits = [hit for hit in hits if hit.section == "B"]
+            self.assertEqual([hit.line for hit in b_hits], [3, 4])
+            self.assertEqual(b_hits[0].matched_source, "let _ = work::<u32, Error>();")
+            self.assertTrue(b_hits[1].matched_source.startswith("if let Ok(_)"))
+
+    def test_cargo_finds_declared_packages_inside_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "root"\nversion = "0.1.0"\n'
+                '[workspace]\nmembers = ["target/members/*"]\n'
+                '[dependencies]\nlocal = { path = "target/local" }\n'
+            )
+            for name in ("target/members/member", "target/local", "src/target/package", "target/generated"):
+                package = root / name
+                (package / "src").mkdir(parents=True)
+                (package / "src/lib.rs").touch()
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname = "{package.name}"\nversion = "0.1.0"\n'
+                    '[dependencies]\ndemo = { git = "https://example.com/dependency" }\n'
+                )
+            (root / "src/lib.rs").touch()
+            _, hits, _ = abp.scan(True, root=root, src_trees=())
+            self.assertEqual([hit.path for hit in hits], [
+                "src/target/package/Cargo.toml", "target/local/Cargo.toml", "target/members/member/Cargo.toml",
+            ])
+
     def test_nested_cfg_attr_lints_obey_production_conditions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -693,6 +736,21 @@ class AuditBadPatternsTests(unittest.TestCase):
             self.assertEqual({Path(hit.path).name for hit in hits},
                              {"child.rs", "alternate.rs", "platform.rs", "fallback.rs", "shared.rs", "type.rs"})
             self.assertEqual([name for name, _, _ in reachability.scan(root)], ["await"])
+
+    def test_test_filename_exclusion_does_not_hide_live_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("mod driver_tests; #[cfg(test,)] mod suite;\n")
+            (src / "driver_tests.rs").write_text('include!("shared.rs"); mod wired; panic!();\n')
+            (src / "driver_tests").mkdir()
+            (src / "driver_tests/wired.rs").write_text("fn wired() { panic!(); }\n")
+            (src / "shared.rs").write_text("fn shared() { panic!(); }\n")
+            (src / "suite.rs").write_text('include!("fixture.rs");\n')
+            (src / "fixture.rs").write_text("fn fixture() { panic!(); }\n")
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual({Path(hit.path).name for hit in hits}, {"shared.rs", "wired.rs"})
 
     def test_reachability_resolves_only_the_qualified_reexport(self):
         with tempfile.TemporaryDirectory() as tmp:

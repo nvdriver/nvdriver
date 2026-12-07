@@ -70,7 +70,7 @@ def file_module(path):
 def file_namespaces(files, root, modules):
     """Assign namespaces from production mod declarations before using path defaults."""
     roots, routes = modules
-    referred = {edge.target for path in files for edge in routes[path]
+    referred = {edge.target for edges in routes.values() for edge in edges
                 if not edge.test_only and edge.target in files}
     namespaces = defaultdict(set)
 
@@ -83,10 +83,10 @@ def file_namespaces(files, root, modules):
                 continue
             namespaces[path].add(context)
             for edge in routes[path]:
-                if not edge.test_only and edge.target in files:
+                if not edge.test_only and edge.target in routes:
                     pending.append((edge.target, (*name, *edge.names), parents | {path}))
 
-    for path in sorted((files - referred) | (roots & files)):
+    for path in sorted((files - referred) | (roots & routes.keys())):
         crate, module = file_module(path.relative_to(root))
         visit(path, crate, () if path in roots else module)
     for path in sorted(files - namespaces.keys()):

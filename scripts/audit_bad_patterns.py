@@ -286,7 +286,7 @@ def argument_spans(source, start, end):
 
 def cfg_value(predicate, test):
     """Resolve predicates that depend only on test mode and boolean operators."""
-    predicate = predicate.strip()
+    predicate = predicate.strip().removesuffix(",").rstrip()
     if predicate == "test":
         return test
     group = re.fullmatch(r"(all|any|not)\s*\((.*)\)", predicate, re.DOTALL)
@@ -498,19 +498,22 @@ def is_let_else(structural, row, column, end_row, end_column):
     return False
 
 
-STATEMENT_TOKEN_RE = re.compile(r"[\[\](){};,]")
+STATEMENT_TOKEN_RE = re.compile(r"::\s*<|->|[\[\](){};,<>]")
+STATEMENT_GROUPS = {"(": ")", "[": "]", "{": "}"}
 
 
 def statement_end(source, start, through):
     """Find the first statement or expression boundary after a matched token."""
-    depth = 0
+    closing = []
     for token in STATEMENT_TOKEN_RE.finditer(source, start):
         char = token[0]
-        if char in "([{":
-            depth += 1
-        elif char in ")]}" and depth:
-            depth -= 1
-        elif depth == 0 and token.end() >= through:
+        if char in STATEMENT_GROUPS:
+            closing.append(STATEMENT_GROUPS[char])
+        elif char.startswith("::") or char == "<" and ">" in closing:
+            closing.append(">")
+        elif closing and char == closing[-1]:
+            closing.pop()
+        elif not closing and char in ")]};," and token.end() >= through:
             return token.end() if char == ";" else max(through, token.start())
     return len(source)
 
@@ -828,14 +831,16 @@ def test_fixtures(sources, root: Path = ROOT, modules=None):
     for path, _lines, uncommented, structural, mask in sources:
         source = path.relative_to(root).as_posix()
         is_test = is_test_file(path) or source in TEST_SUPPORT
-        if not is_test:
+        if is_test:
+            test_roots.add(source)
+        else:
             production_sources.add(source)
         for target, _namespace, test_only, _override in routes[path.resolve()]:
             if target.is_relative_to(root):
                 target_rel = target.relative_to(root).as_posix()
-                edges[source].append((target_rel, is_test or test_only))
+                edges[source].append((target_rel, test_only))
                 referenced.add(target_rel)
-                if is_test or test_only:
+                if test_only:
                     test_roots.add(target_rel)
         if not any("include" in tokens for tokens in structural):
             continue
@@ -854,14 +859,13 @@ def test_fixtures(sources, root: Path = ROOT, modules=None):
                 target_rel = target.relative_to(root).as_posix()
             except ValueError:
                 continue
-            is_test_edge = is_test or in_test_span(mask[i], col)
+            is_test_edge = in_test_span(mask[i], col)
             edges[source].append((target_rel, is_test_edge))
             referenced.add(target_rel)
             if is_test_edge:
                 test_roots.add(target_rel)
 
     entry_points = {path.relative_to(root).as_posix() for path in roots if path.is_relative_to(root)}
-    entry_points &= production_sources
     production = follow_includes(edges, (production_sources - referenced) | entry_points,
                                  include_test_edges=False)
     return follow_includes(edges, test_roots, include_test_edges=True) - production
@@ -972,6 +976,39 @@ def inline_toml_fields(value):
             depth += 1
         elif separator in ("}", "]"):
             depth -= 1
+
+
+def local_cargo_dependencies(data):
+    configs = (data, data.get("workspace", {}), *data.get("target", {}).values())
+    for config in configs:
+        for kind, dependencies in config.items():
+            if kind.replace("_", "-") in TOML_DEPENDENCY_KINDS:
+                yield from dependencies.values()
+    for patches in data.get("patch", {}).values():
+        yield from patches.values()
+    yield from data.get("replace", {}).values()
+
+
+def cargo_manifests(root):
+    """Discover workspace manifests, including declared packages under target/."""
+    build_output = root / "target"
+    found = {path for path in root.rglob("Cargo.toml") if not path.is_relative_to(build_output)}
+    pending = list(found)
+    while pending:
+        manifest = pending.pop()
+        data = cargo_manifest_data(manifest.read_text(encoding="utf-8"))
+        members = (member / "Cargo.toml"
+                   for pattern in data.get("workspace", {}).get("members", [])
+                   for member in manifest.parent.glob(pattern))
+        dependencies = (manifest.parent / dependency["path"] / "Cargo.toml"
+                        for dependency in local_cargo_dependencies(data)
+                        if isinstance(dependency, dict) and isinstance(dependency.get("path"), str))
+        for candidate in (*members, *dependencies):
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(root) and resolved not in found and resolved.is_file():
+                found.add(resolved)
+                pending.append(resolved)
+    return sorted(found)
 
 
 def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[Hit]:
@@ -1104,8 +1141,9 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
                         continue
                     identity = visible[start:end]
                     if section in STRICT_SECTIONS:
-                        prefix = statement_prefix(structural, row, col, member_access=True)
-                        begin = start - len(prefix)
+                        begin = start
+                        if label != DISCARD_BINDING and label not in CONDITIONAL_BINDINGS:
+                            begin -= len(statement_prefix(structural, row, col, member_access=True))
                         identity = visible[begin:statement_end(source, begin, end)].strip()
                     by_pattern[section][label] += 1
                     file_hits.append(Hit(section, relative, row + 1, lines[row].strip(), label, identity))
@@ -1145,9 +1183,7 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
 
     # Q: Cargo.toml hygiene (independent of source trees).
     q_hits = []
-    for manifest in sorted(root.rglob("Cargo.toml")):
-        if "target" in manifest.relative_to(root).parts:
-            continue
+    for manifest in cargo_manifests(root):
         q_hits.extend(scan_cargo_manifest(manifest, root=root))
     by_pattern["Q"]["wildcard/unpinned git"] = len(q_hits)
     hits.extend(q_hits)
