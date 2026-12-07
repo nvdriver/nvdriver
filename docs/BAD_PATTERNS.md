@@ -4,6 +4,8 @@ A re-runnable quality gate for the nvdriver Rust workspace, adapted from the
 peregrine / rustsploit audit. It catches crash-vectors, silent error discards
 and lint suppression that `cargo clippy` does not flag uniformly across crates.
 
+The audit scripts below require `python3` to be Python 3.11 or later.
+
 ```bash
 scripts/audit-bad-patterns.sh                                  # raw report (tests included)
 scripts/audit-bad-patterns.sh --production                      # mask tests/fixtures/generated
@@ -90,17 +92,10 @@ discards at the call site.
 
 ## [C] Lint suppression
 
-Two different outcomes:
-
-* **19 `#[allow(dead_code)]` on UVM parity slots** — the compiler said the fields
-  were never read, so the fields (and their writes) were deleted, along with 12
-  unreferenced parity structs in `uvm/interface_dispatch.rs`. Where a struct was
-  mirrored by the ABI but unused, the parameter stays and is named `_params`.
-* **52 lint policies moved to the crate root** in `src/nvidia/src/lib.rs`:
-  `too_many_arguments`, `large_enum_variant`, `result_large_err`,
-  `type_complexity`, `manual_memcpy`. Stated once, with the reason, instead of
-  sprinkled over 49 items — peregrine's own rule that a lint policy belongs at
-  the crate root, not per item.
+The scanner reports lint attributes on crates and individual items. The UVM
+parity structures in `uvm/interface_dispatch.rs` still include
+`#[allow(dead_code)]` attributes. The production baseline records those
+existing suppressions.
 
 ## [Q] Cargo.toml hygiene — strict, zero
 

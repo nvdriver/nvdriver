@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audit_bad_patterns import (  # noqa: E402
-    line_offsets, mask_test_tokens, production_exclusion, read_sources, test_fixtures,
+    MODULE_EDGE_RE, line_offsets, mask_test_tokens, production_exclusion, read_sources, test_fixtures,
     test_mask,
 )
 
@@ -40,20 +40,66 @@ DEF_RE = re.compile(
 )
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-IMPORT_RE = re.compile(ITEM_START + rf"(?:{VISIBILITY})?use\b[^;]*;", re.MULTILINE)
+IMPORT_RE = re.compile(ITEM_START + rf"(?P<public>{VISIBILITY})?use\b[^;]*;", re.MULTILINE)
 IMPORT_ALIAS_RE = re.compile(r"\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b")
+QUALIFIED_RE = re.compile(r"\b[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+")
 
 
 def omit_imports(tokens):
-    aliases = defaultdict(set)
+    aliases = []
 
     def strip_import(match):
         for name, alias in IMPORT_ALIAS_RE.findall(match[0]):
             if alias != "_":
-                aliases[alias].add(name)
+                aliases.append((match.start(), alias, name, bool(match["public"])))
         return re.sub(r"[^\n]", " ", match[0])
 
     return IMPORT_RE.sub(strip_import, tokens), aliases
+
+
+def file_module(path):
+    parts = path.parts
+    crate_end = 2 if parts[:3] == ("src", "nvidia", "kernel") else parts.index("src", 1)
+    module = parts[crate_end + 1:-1]
+    if path.name not in ("lib.rs", "main.rs", "mod.rs"):
+        module = (*module, path.stem)
+    return parts[:crate_end + 1], module
+
+
+def inline_module_spans(tokens):
+    depth = 0
+    parents = []
+    spans = []
+    for token in MODULE_EDGE_RE.finditer(tokens):
+        name, delimiter = token.groups()
+        if delimiter == "{":
+            depth += 1
+            parents.append((depth, name, token.end()))
+        elif token[0] == "{":
+            depth += 1
+        elif token[0] == "}":
+            if parents and parents[-1][0] == depth:
+                namespace = tuple(parent[1] for parent in parents)
+                _, _, start = parents.pop()
+                spans.append((start, token.start(), namespace))
+            depth -= 1
+    return spans
+
+
+def module_at(file_namespace, spans, position):
+    return (*file_namespace, *next((namespace for begin, end, namespace in spans
+                                   if begin <= position < end), ()))
+
+
+def qualified_module(namespace, parts):
+    if parts[0] == "crate":
+        return tuple(parts[1:])
+    if parts[0] == "self":
+        return (*namespace, *parts[1:])
+    while parts and parts[0] == "super":
+        namespace = namespace[:-1]
+        parts = parts[1:]
+    return (*namespace, *parts)
 
 
 def scan(root: Path):
@@ -70,11 +116,13 @@ def scan(root: Path):
     fixtures = test_fixtures(sources, root=root)
     defs: dict[str, list[tuple[Path, int]]] = {}
     refs: Counter[str] = Counter()
+    exports = defaultdict(set)
+    files = []
     for path, lines, uncommented, structural, mask in sources:
         if production_exclusion(path, lines, fixtures, root):
             continue
         visible = "\n".join(mask_test_tokens(structural, mask))
-        tokens, aliases = omit_imports(visible)
+        tokens, imports = omit_imports(visible)
         without_definitions = list(tokens)
         offsets = line_offsets(structural)
         relative_path = path.relative_to(root)
@@ -87,12 +135,32 @@ def scan(root: Path):
             name = match["name"]
             defs.setdefault(name, []).append((relative_path, bisect_right(offsets, start)))
             without_definitions[start:end] = " " * len(name)
-        file_refs = Counter(IDENT_RE.findall("".join(without_definitions)))
-        refs.update(file_refs)
-        for alias, names in aliases.items():
-            if file_refs[alias]:
-                for name in names:
-                    refs[name] += file_refs[alias]
+        crate, namespace = file_module(relative_path)
+        spans = inline_module_spans(tokens)
+        local_aliases = defaultdict(set)
+        for position, alias, name, public in imports:
+            module = module_at(namespace, spans, position)
+            local_aliases[(*module, alias)].add(name)
+            if public:
+                exports[(crate, *module, alias)].add(name)
+        files.append((crate, namespace, spans, local_aliases, "".join(without_definitions)))
+
+    for crate, namespace, spans, local_aliases, code in files:
+        refs.update(IDENT_RE.findall(code))
+        if not exports and not local_aliases:
+            continue
+        unqualified = list(code) if local_aliases else None
+        for match in QUALIFIED_RE.finditer(code):
+            parts = IDENT_RE.findall(match[0])
+            module = module_at(namespace, spans, match.start())
+            key = qualified_module(module, parts)
+            refs.update(exports.get((crate, *key), ()))
+            if unqualified is not None:
+                unqualified[match.start():match.end()] = " " * len(match[0])
+        if unqualified is not None:
+            for match in IDENT_RE.finditer("".join(unqualified)):
+                module = module_at(namespace, spans, match.start())
+                refs.update(local_aliases.get((*module, match[0]), ()))
 
     return [(name, path, line) for name, sites in sorted(defs.items()) if not refs[name]
             for path, line in sites]

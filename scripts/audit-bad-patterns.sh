@@ -16,5 +16,9 @@
 # code lines rather than line numbers. This wrapper keeps the historical path
 # and flag names.
 set -u
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)" || exit 2
+python3 -c 'import sys; sys.exit("The nvdriver audit scripts require Python 3.11 or later." if sys.version_info < (3, 11) else 0)' || exit 2
+if [ "$#" -eq 1 ] && [ "$1" = --self-test ]; then
+    exec python3 "$ROOT/tests/test_audit_bad_patterns.py"
+fi
 exec python3 "$ROOT/scripts/audit_bad_patterns.py" "$@"
