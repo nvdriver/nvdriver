@@ -163,6 +163,7 @@ stat() {
         source = (ROOT / 'install.sh').read_text()
         self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
         self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
+        self.assertLess(source.index('trap - EXIT INT TERM'), source.index('nvdriver_finish_udev commit'))
         self.assertIn('for arg in "'+chr(36)+'{nvdriver_modprobe_args[@]}"; do', source)
         self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertIn('target='+chr(36)+'{arg#pci_target=}', source)

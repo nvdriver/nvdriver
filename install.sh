@@ -230,10 +230,10 @@ fi
 
 # Old nvdriver module is now absent: do not restore obsolete aliases after
 # a later installation/activation error. Retain the adopted new policy.
+trap - EXIT INT TERM
 if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
   nvdriver_finish_udev commit
 fi
-trap - EXIT INT TERM
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
