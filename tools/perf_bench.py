@@ -9,7 +9,11 @@ Measures:
   5. Memory-bound LayerNorm+GELU block & FP16 Transformer fwd+bwd (ms/iter)
   6. llama.cpp (sm_70) LLM prompt eval (pp512) & token generation (tg128) (tok/s)
 
-Emits one JSON object on stdout with `"passed": true`.
+Emits one JSON object on stdout with `"passed": true` on success.
+Copy bandwidth is reported only after checking the final destination bytes
+against known patterns. Validation and destination initialization occur outside
+the timed loops. This is not per-iteration data validation; use the same script
+revision on both drivers for comparable measurements.
 """
 from __future__ import annotations
 
@@ -27,6 +31,8 @@ except ImportError:  # pragma: no cover - allows offline helper imports without 
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+D2D_BYTES = 512 * 1024 * 1024
+PCIE_BYTES = 256 * 1024 * 1024
 
 
 def _pick_path(env_var: str, rel_path: str) -> Path:
@@ -100,23 +106,49 @@ def bench_pcie_and_d2d() -> dict:
             raise RuntimeError(f"{msg} failed: {rc}")
 
     # PyTorch already initialized primary context on device 0.
-    d2d_bytes = 512 * 1024 * 1024
-    pcie_bytes = 256 * 1024 * 1024
+    d2d_bytes = D2D_BYTES
+    pcie_bytes = PCIE_BYTES
 
     d_a = ctypes.c_uint64(0)
     d_b = ctypes.c_uint64(0)
     h_pinned = ctypes.c_void_p(0)
+
+    def fill_device(ptr, size, byte):
+        chk(cuda.cuMemsetD32_v2(ptr, ctypes.c_uint32(byte * 0x01010101),
+                              ctypes.c_size_t(size // 4)), "validation memset")
+        chk(cuda.cuCtxSynchronize(), "validation sync")
+
+    def check_host(size, byte, label):
+        # Bound temporary host allocations while checking every copied byte.
+        block = min(size, 1024 * 1024)
+        expected = bytes([byte]) * block
+        for offset in range(0, size, block):
+            length = min(block, size - offset)
+            if ctypes.string_at(h_pinned.value + offset, length) != expected[:length]:
+                raise RuntimeError(f"{label} data mismatch in block at byte {offset}")
+
+    def readback(ptr, size, byte, label):
+        # A stale or skipped readback cannot pass on a previously correct buffer.
+        ctypes.memset(h_pinned, byte ^ 0xff, size)
+        chk(cuda.cuMemcpyDtoH_v2(h_pinned, ptr, ctypes.c_size_t(size)), "validation readback")
+        chk(cuda.cuCtxSynchronize(), "validation sync")
+        check_host(size, byte, label)
+
     try:
         chk(cuda.cuMemAlloc_v2(ctypes.byref(d_a), ctypes.c_size_t(d2d_bytes)), "alloc d_a")
         chk(cuda.cuMemAlloc_v2(ctypes.byref(d_b), ctypes.c_size_t(d2d_bytes)), "alloc d_b")
         chk(cuda.cuMemAllocHost_v2(ctypes.byref(h_pinned), ctypes.c_size_t(pcie_bytes)), "alloc host")
-        chk(cuda.cuMemsetD32_v2(d_a, ctypes.c_uint32(0x12345678), ctypes.c_size_t(d2d_bytes // 4)), "memset")
-        chk(cuda.cuCtxSynchronize(), "sync")
+        # Distinct source patterns in each half catch wrong-region copies.
+        fill_device(d_a, pcie_bytes, 0xa5)
+        fill_device(ctypes.c_uint64(d_a.value + pcie_bytes),
+                    d2d_bytes - pcie_bytes, 0x5a)
 
         # D2D (read + write = 2 * d2d_bytes of HBM traffic)
         for _ in range(3):
             chk(cuda.cuMemcpyDtoD_v2(d_b, d_a, ctypes.c_size_t(d2d_bytes)), "d2d warmup")
         chk(cuda.cuCtxSynchronize(), "sync")
+        # Poison after warmup so a timed no-op cannot pass using warmup data.
+        fill_device(d_b, d2d_bytes, 0xcc)
         iters_d2d = 20
         t0 = time.perf_counter()
         for _ in range(iters_d2d):
@@ -124,11 +156,16 @@ def bench_pcie_and_d2d() -> dict:
         chk(cuda.cuCtxSynchronize(), "sync")
         dt_d2d = max((time.perf_counter() - t0) / iters_d2d, 1e-12)
         d2d_gbps = (2.0 * d2d_bytes) / dt_d2d / 1e9
+        readback(d_b, pcie_bytes, 0xa5, "D2D")
+        readback(ctypes.c_uint64(d_b.value + pcie_bytes),
+                 d2d_bytes - pcie_bytes, 0x5a, "D2D")
 
         # H2D
+        ctypes.memset(h_pinned, 0x39, pcie_bytes)
         for _ in range(2):
             chk(cuda.cuMemcpyHtoD_v2(d_a, h_pinned, ctypes.c_size_t(pcie_bytes)), "h2d warmup")
         chk(cuda.cuCtxSynchronize(), "sync")
+        fill_device(d_a, pcie_bytes, 0xcc)
         iters_pcie = 10
         t0 = time.perf_counter()
         for _ in range(iters_pcie):
@@ -136,17 +173,21 @@ def bench_pcie_and_d2d() -> dict:
         chk(cuda.cuCtxSynchronize(), "sync")
         dt_h2d = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
         h2d_gbps = pcie_bytes / dt_h2d / 1e9
+        readback(d_a, pcie_bytes, 0x39, "H2D")
 
         # D2H
+        fill_device(d_a, pcie_bytes, 0x6d)
         for _ in range(2):
             chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h warmup")
         chk(cuda.cuCtxSynchronize(), "sync")
+        ctypes.memset(h_pinned, 0x92, pcie_bytes)
         t0 = time.perf_counter()
         for _ in range(iters_pcie):
             chk(cuda.cuMemcpyDtoH_v2(h_pinned, d_a, ctypes.c_size_t(pcie_bytes)), "d2h")
         chk(cuda.cuCtxSynchronize(), "sync")
         dt_d2h = max((time.perf_counter() - t0) / iters_pcie, 1e-12)
         d2h_gbps = pcie_bytes / dt_d2h / 1e9
+        check_host(pcie_bytes, 0x6d, "D2H")
     finally:
         if h_pinned.value:
             cuda.cuMemFreeHost(h_pinned)
