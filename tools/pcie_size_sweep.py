@@ -13,7 +13,7 @@ import statistics
 from pathlib import Path
 
 
-def sweep(sizes, repeats, capture):
+def sweep(sizes, repeats, capture, on_record=None):
     if len(sizes) < 3 or len(set(sizes)) != len(sizes) or any(type(n) is not int or n <= 0 or n % 4 for n in sizes):
         raise ValueError("need at least three distinct positive word-aligned sizes")
     if type(repeats) is not int or repeats < 2 or repeats % 2:
@@ -41,7 +41,10 @@ def sweep(sizes, repeats, capture):
                     elapsed = sample["elapsed_s"]
                     if not math.isfinite(elapsed) or elapsed <= 0:
                         raise ValueError("invalid transfer interval")
-            results.append({"repeat": run, "size_bytes": size, "capture": record})
+            row = {"repeat": run, "size_bytes": size, "capture": record}
+            results.append(row)
+            if on_record is not None:
+                on_record(row)
     summary = []
     for size in sizes:
         group = [r for r in results if r["size_bytes"] == size]
@@ -69,13 +72,17 @@ def main():
     from perf_bench import torch, bench_pcie_and_d2d
     if torch is None or not 0 <= args.device < torch.cuda.device_count():
         parser.error("explicit CUDA device unavailable")
-    if args.output.exists():
-        parser.error("output already exists")
-    with torch.cuda.device(args.device):
+    journal = args.output.with_name(args.output.name + ".partial.jsonl")
+    if args.output.exists() or journal.exists():
+        parser.error("output or journal already exists")
+    with journal.open("x") as raw, torch.cuda.device(args.device):
         init = torch.empty(1, device=f"cuda:{args.device}")
         torch.cuda.synchronize(args.device)
         del init
-        result = sweep(args.sizes, args.repeats, lambda size: bench_pcie_and_d2d(d2d_bytes=size, pcie_bytes=size))
+        def retain(row):
+            raw.write(json.dumps(row, allow_nan=False) + "\n")
+            raw.flush()
+        result = sweep(args.sizes, args.repeats, lambda size: bench_pcie_and_d2d(d2d_bytes=size, pcie_bytes=size), retain)
         result["torch_version"] = str(torch.__version__)
         result["device_name"] = torch.cuda.get_device_name(args.device)
     with args.output.open("x") as f:

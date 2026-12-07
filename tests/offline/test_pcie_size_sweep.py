@@ -23,6 +23,15 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(len(result['raw']),6)
         self.assertAlmostEqual(result['summary'][0]['payload_GBps'],4/(1e-6+4e-9)/1e9)
 
+    def test_partial_capture_retained(self):
+        rows = []
+        def fails(n):
+            if n == 8: raise RuntimeError("copy failed")
+            return capture(n)
+        with self.assertRaises(RuntimeError):p.sweep([4,8,12],2,fails,rows.append)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['size_bytes'],4)
+
     def test_invalid_inputs(self):
         for sizes,repeats in [([4,8],2),([4,4,8],2),([3,8,12],2),([4,8,12],3)]:
             with self.assertRaises(ValueError):
