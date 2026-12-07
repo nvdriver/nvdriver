@@ -23,7 +23,7 @@ tree.
 
 `--production` additionally masks:
 
-- `#[cfg(test)]` items (tracked by brace depth, so an inline test module in a
+- `#[cfg(test)]` items (tracked by source span, so an inline test module in a
   production file is masked the same way its `_tests.rs` file is);
 - files named `*_tests.rs`, `*_test.rs` or `tests.rs`;
 - generated files (an ABI codec marker in the first three lines);
@@ -41,12 +41,12 @@ outside this gate. Comment lines are ignored. `// audit-allow:` waives a line.
 
 `.unwrap()`, `.expect(`, `.unwrap_or_default()`, `.unwrap_err()`, `.expect_err(`,
 `panic!`, `unreachable!`, `todo!`, `unimplemented!`. A panic in the driver's
-serve path is a kernel oops, not an error code. How the 190 production sites were
-closed:
+serve path can trigger a kernel oops. Common fixes depend on the caller's error
+contract.
 
-| Shape | Fix used |
+| Shape | Fix |
 |---|---|
-| `u32::from_le_bytes(b[o..o+4].try_into().unwrap())` | `crate::le::u32(b, o)` — zero-filling readers in `src/nvidia/src/le.rs`, the same contract as the original's formatted readers (`gpu::rom_bit::read`) |
+| `u32::from_le_bytes(b[o..o+4].try_into().unwrap())` | Check the range and propagate a format error. Use a zero-filling reader like `gpu::rom_bit::read` when the format specifies zeros for a short read. |
 | `Slab` slot / `Option` state token believed live | `.ok_or(Error::…)?`, or `let Some(x) = … else { return … }` |
 | `Err(Error::Capacity) => unreachable!()` | a real arm (the malformed-image status the sibling arms return) |
 | `expect("slot is live")` in a `()`-returning destructor | `let Some(..) = .. else { return }` |
@@ -79,10 +79,9 @@ The proposed `note::translated` helper would cover other error types.
 `note::dropped` would cover optional-artifact checks and `match` arms that
 map an error to a concrete alternative.
 
-The remaining discards are the statement-level ones: MMIO writes whose failure
-the original driver also ignores, rollback/unwind calls, and bookkeeping inserts.
-They all read `crate::discard::status(…)` (`src/nvidia/src/discard.rs`), which
-says at the call site that the drop is intentional.
+Review statement-level discards such as best-effort MMIO writes, rollback calls,
+and bookkeeping inserts against the caller's error contract. Document intentional
+discards at the call site.
 
 ## [U] UB / concurrency footguns — strict, zero
 
