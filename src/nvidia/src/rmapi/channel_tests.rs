@@ -379,6 +379,7 @@ impl Engine for RecordingEngine {
 /// channel code stores through a kernel mapping is kept.
 #[derive(Default)]
 pub(super) struct TestOs {
+    pub ce_reads: Vec<(u32, u32)>,
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
@@ -388,6 +389,12 @@ pub(super) struct TestOs {
 }
 
 impl OsMemory for TestOs {
+    fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
+        let (id, value) = self.ce_reads.pop()?;
+        assert_eq!(gpu, id);
+        Some(value)
+    }
+
     fn alloc_pages(
         &mut self,
         _: u32,
@@ -4170,6 +4177,51 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
+fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+            .0,
+        0
+    );
+    world.engine.take();
+    let handle = 0x5c00_0050;
+    for (class, instance, expected) in [
+        (channel::CLASS_NVDEC_GP104, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 1, status::NOT_SUPPORTED),
+        (channel::CLASS_NVDEC_GP104, 1, status::INVALID_CLASS),
+        (channel::CLASS_NVENC_GP104, 2, status::INVALID_CLASS),
+    ] {
+        let mut params = [0u8; 12];
+        put(&mut params, 8, instance);
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, handle).is_none());
+        assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+        assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+        assert!(world.engine.take().is_empty());
+    }
+}
+
+#[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     let mut world = World::bare();
     let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
@@ -5707,4 +5759,71 @@ fn compare_original_channel() {
         "the record at {path} exists but its replay is not written yet: see \
          rmapi-implementation-notes.md 11.8"
     );
+}
+
+#[test]
+fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
+    const COMPUTE: u32 = 0x5c00_0050;
+    const COPY: u32 = 0x5c00_0051;
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let compute = hex("000000000000000070c8d168fd7f0000");
+    assert_eq!(
+        world
+            .alloc(CH0, COMPUTE, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, COPY, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
+    );
+    // `kgrobjSetComputeMmio`: one 4 KiB SMSKED_MESSAGE page that owns no video memory.
+    let mmio = world
+        .node
+        .compute_mmio_object(world.client, COMPUTE, COMPUTE, Some(1))
+        .unwrap();
+    assert_eq!(mmio.size, memory::COMPUTE_MMIO_BYTES);
+    assert!(memory::backing_is_empty(mmio.backing));
+    assert!(matches!(
+        mmio.backing,
+        Backing::Video {
+            pte_kind: memory::KIND_SMSKED_MESSAGE_VOLTA,
+            scatter_id: 0,
+            ..
+        }
+    ));
+    // Nothing to pin, so no later unmap can scrub or release frames on its behalf.
+    assert!(!world.node.classes.memory.has_backing_ref(1, mmio.backing));
+    assert!(!memory::backing_shares_resource(
+        1,
+        mmio.backing,
+        1,
+        mmio.backing
+    ));
+    // Other engine objects, context-DMA resolutions and unknown handles keep failing.
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, COPY, COPY, Some(1))
+        .is_none());
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, COMPUTE, 0x5c00_0099, Some(1))
+        .is_none());
+    assert!(world
+        .node
+        .compute_mmio_object(world.client, 0x5c00_0099, 0x5c00_0099, Some(1))
+        .is_none());
+    assert!(channel::is_compute_mmio_class(0xc3c0));
+    assert!(channel::is_compute_mmio_class(0xc9c0));
+    assert!(!channel::is_compute_mmio_class(0xc997));
+    assert!(!channel::is_compute_mmio_class(0xc0c0));
 }

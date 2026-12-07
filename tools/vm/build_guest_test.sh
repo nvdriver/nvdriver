@@ -70,4 +70,4 @@ MAKEFILE
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
 make -C "$KERNEL_BUILD" M="$OUT" modules
-python3 "$ROOT/tools/vm/verify_rust_guest.py"
+RUSTC="$RUSTC" python3 "$ROOT/tools/vm/verify_rust_guest.py"

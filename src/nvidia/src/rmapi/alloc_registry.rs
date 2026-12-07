@@ -1849,6 +1849,59 @@ mod tests {
     }
 
     #[test]
+    fn uvm_batch_empty_bucket_groups_preserve_order_and_reuse() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let mut single = UvmCpuDmaLedger::new();
+        let mut batch = UvmCpuDmaLedger::new();
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let insert = |l: &mut UvmCpuDmaLedger, slots: &mut Vec<UvmCpuDmaSlot>, r| match l
+            .insert_reusing(slots, r)
+        {
+            Ok(()) => {}
+            Err(None) => {
+                let idx = slots.len();
+                slots.push(UvmCpuDmaSlot::new_pending(r));
+                assert!(l.link_appended(slots, idx));
+            }
+            Err(Some(_)) => panic!("duplicate"),
+        };
+        for pass in 0..64usize {
+            for i in 1..=97usize {
+                let ptr = (pass * 1000 + i) * 4096;
+                let bucket = UvmCpuDmaLedger::bucket_index(ptr);
+                if pass % 2 == 0 && bucket % 8 != 7 {
+                    continue;
+                }
+                let r = UvmCpuDmaRecord {
+                    cpu_ptr: ptr,
+                    page: i,
+                    gpu_id: (i % 3) as u32,
+                    dev: i % 3 + 1,
+                    dma: ptr as u64,
+                };
+                insert(&mut single, &mut a, r);
+                insert(&mut batch, &mut b, r);
+            }
+            let mut out = [UvmCpuDmaRecord::default(); 33];
+            loop {
+                let n = batch.pop_batch(&mut b, &mut out[..1 + pass % 33]);
+                for r in &out[..n] {
+                    assert_eq!(single.pop_any(&mut a), Some(*r));
+                }
+                assert_eq!(batch.live_count(), single.live_count());
+                assert_eq!(a, b);
+                if n == 0 {
+                    assert_eq!(single.pop_any(&mut a), None);
+                    break;
+                }
+            }
+        }
+        assert_eq!(batch.live_count(), 0);
+    }
+
+    #[test]
     fn uvm_batch_drain_matches_single_drain_with_detached_records_and_reuse() {
         extern crate alloc;
         use alloc::vec::Vec;
@@ -3618,7 +3671,25 @@ impl UvmCpuDmaLedger {
             return 0;
         }
         let mut count = 0;
-        for bucket in 0..UVM_DMA_BUCKETS {
+        let mut bucket = 0;
+        while bucket < UVM_DMA_BUCKETS {
+            // Skip a completely empty aligned group without touching slot state.
+            if bucket % 8 == 0 {
+                let heads = &self.buckets[bucket..bucket + 8];
+                if heads[0]
+                    | heads[1]
+                    | heads[2]
+                    | heads[3]
+                    | heads[4]
+                    | heads[5]
+                    | heads[6]
+                    | heads[7]
+                    == 0
+                {
+                    bucket += 8;
+                    continue;
+                }
+            }
             while self.buckets[bucket] != 0 {
                 let idx = (self.buckets[bucket] - 1) as usize;
                 let Some(slot) = slots.get(idx).copied() else {
@@ -3635,6 +3706,7 @@ impl UvmCpuDmaLedger {
                     }
                 }
             }
+            bucket += 1;
         }
         count
     }
