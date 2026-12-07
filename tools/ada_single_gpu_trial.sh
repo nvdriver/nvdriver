@@ -874,10 +874,19 @@ run() {
     exec 9> /run/nvrs-ada-trial.lock || die "cannot open /run/nvrs-ada-trial.lock"
     flock -n 9 || die "another trial is running on this host (/run/nvrs-ada-trial.lock)"
     [ -f "$CONF" ] || die "$CONF missing; run 'bash $SELF prepare' in a normal boot first (or set NVRS_BASE)"
+    # The preparation tree is the desktop user's: the module and the config it is checked against are copied once
+    # into a root-only directory, and everything below (checks, prompt, insmod) uses those copies, so a prepare
+    # running meanwhile cannot swap the module that was checked and authorised.
+    local stage
+    stage=$(mktemp -d /run/nvrs-ada-trial.XXXXXX) || die "cannot create a staging directory under /run"
+    cp "$CONF" "$stage/config" && cp "$PREP/nvidia_rs.ko" "$stage/nvidia_rs.ko" \
+        || die "cannot copy the prepared config and module into $stage"
+    CONF=$stage/config
+    KO=$stage/nvidia_rs.ko
     local krel ko_sha m tok list b f holders
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
     [ "$(uname -r)" = "$krel" ] || die "running kernel $(uname -r), prepared for $krel"
-    sha_ok "$PREP/nvidia_rs.ko" "$ko_sha" || die "$PREP/nvidia_rs.ko changed since prepare"
+    sha_ok "$KO" "$ko_sha" || die "$PREP/nvidia_rs.ko does not match the prepared config (changed since prepare?)"
     # AGENTS.md 1.4: no hardware work without a passed offline gate for the revision the module was built from
     case "$(cfg OFFLINE_GATE)" in
         "passed $(cfg GATE_KEY)") ;;
@@ -930,7 +939,7 @@ $holders"
 
     cat <<EOF
 
-nvidia_rs trial on $BDF ($(cfg DEVID)), kernel $krel, module $PREP/nvidia_rs.ko (git $(cfg GIT_REV)).
+nvidia_rs trial on $BDF ($(cfg DEVID)), kernel $krel, module $PREP/nvidia_rs.ko as checked (copy: $KO; git $(cfg GIT_REV)).
 After you type YES the text console is switched off: the screen freezes or goes dark and stays so.
 All results go to $PREP/run-<time>/. At the end, or when a step hangs, the machine restarts by
 itself (sysrq: sync, read-only remount, restart). Worst case about $(worst_case_minutes) minutes; if nothing has
@@ -1011,7 +1020,7 @@ EOF
     sync
 
     # shellcheck disable=SC2086
-    step insmod "$B_INSMOD" insmod "$PREP/nvidia_rs.ko" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
+    step insmod "$B_INSMOD" insmod "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
     gate "insmod"
     [ "$STEP_RC" -eq 0 ] || finish "insmod failed (rc $STEP_RC)"
     for f in /sys/module/nvidia_rs/parameters/*; do echo "${f##*/}=$(cat "$f" 2>/dev/null)"; done > "$RUN/params.txt"
@@ -1136,6 +1145,11 @@ report() {
     run=${run%/}
     [ -n "$run" ] || die "no run directory under $PREP"
     echo "run: $run"
+    # a run that ended without finish (panic, freeze, reset) is still root's: take it over (mode stays 0700)
+    if [ ! -x "$run" ] || [ ! -r "$run" ] || [ -n "$(find "$run" ! -user "$(id -un)" -print -quit 2>/dev/null)" ]; then
+        log "$run (or files in it) belongs to root: taking it over with sudo chown"
+        sudo chown -R "$(id -un):" "$run" || die "cannot take over $run; run: sudo chown -R $(id -un): $run"
+    fi
     [ -r "$run/summary.txt" ] || [ ! -e "$run/summary.txt" ] || die "cannot read $run; run: sudo chown -R $(id -un): $run"
     if [ -f "$run/summary.txt" ]; then cat "$run/summary.txt"; else echo "(no summary: the run stopped before its first step finished)"; fi
     [ -e "$run/finished" ] || echo "NOTE: no 'finished' marker: the machine froze, panicked or was reset during step '$(cat "$run/step" 2>/dev/null)'"
