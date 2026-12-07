@@ -504,9 +504,35 @@ const VID_DUTY_UNKNOWN: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VidWriteResult {
+    /// Write succeeded (or saved values were already in place), trigger clear,
+    /// and readback confirmed `(period & 0xfff, duty & 0xfff)`.
     Applied,
+    /// Write succeeded and trigger cleared, but readback held a different valid
+    /// PWM period/duty (e.g. Level-3 PRIV-locked `VID0_PWM` on live GV100 silicon).
+    Unchanged,
     PreWriteFailed,
     PostWriteAmbiguous,
+}
+
+/// Outcome of [`restore_gv100_p0`].
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P0RestoreOutcome {
+    /// Every NAFLL domain, derived LDIV, and `VID0_PWM` confirmed restored to `saved`.
+    Restored,
+    /// At least one NAFLL domain, LDIV, or `VID0_PWM` restore could not be confirmed;
+    /// callers should retain `saved` for a subsequent retry rather than discarding it.
+    Incomplete,
+}
+
+fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
+    let pwm0 = rd(regs, VID0_PWM_0);
+    let pwm1 = rd(regs, VID0_PWM_1);
+    match classify_boot_rail_cap(pwm0, pwm1) {
+        RailCap::Nominal => true,
+        RailCap::Derated(cap) => target_ndiv <= cap,
+        RailCap::Unknown => false,
+    }
 }
 
 fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
@@ -520,18 +546,28 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     if is_bus_error(cur0) || is_bus_error(cur1) {
         return VidWriteResult::PreWriteFailed;
     }
-    let new0 = (cur0 & 0xffff_f000) | (period & 0x0fff);
-    let new1 = (cur1 & 0xffff_f000) | (duty & 0x0fff) | VID_PWM_TRIGGER;
-    wr(regs, VID0_PWM_0, new0);
-    wr(regs, VID0_PWM_1, new1);
+    let target0 = period & 0x0fff;
+    let target1 = duty & 0x0fff;
+    let new0 = (cur0 & 0xffff_f000) | target0;
+    let new1 = (cur1 & 0xffff_f000) | target1 | VID_PWM_TRIGGER;
+    if regs.write32(VID0_PWM_0, new0).is_err() || regs.write32(VID0_PWM_1, new1).is_err() {
+        return VidWriteResult::PostWriteAmbiguous;
+    }
     let mut polls = 0u32;
     while polls < VID_POLL_LIMIT {
-        let v = rd(regs, VID0_PWM_1);
-        if is_bus_error(v) {
+        let v1 = rd(regs, VID0_PWM_1);
+        if is_bus_error(v1) {
             return VidWriteResult::PostWriteAmbiguous;
         }
-        if (v & VID_PWM_TRIGGER) == 0 {
-            return VidWriteResult::Applied;
+        if (v1 & VID_PWM_TRIGGER) == 0 {
+            let v0 = rd(regs, VID0_PWM_0);
+            if is_bus_error(v0) {
+                return VidWriteResult::PostWriteAmbiguous;
+            }
+            if (v0 & 0x0fff) == target0 && (v1 & 0x0fff) == target1 {
+                return VidWriteResult::Applied;
+            }
+            return VidWriteResult::Unchanged;
         }
         delay_us(10);
         polls += 1;
@@ -547,8 +583,7 @@ fn write_nafll_ndiv<R: RegisterIo>(regs: &mut R, base: u32, ndiv: u16) -> bool {
     let next = (cur & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
         | (((ndiv as u32) & 0x1ff) << 4)
         | NAFLL_SW_OVERRIDE_NDIV;
-    wr(regs, base + NAFLL_OFF_SW_FREQ_REQ, next);
-    true
+    regs.write32(base + NAFLL_OFF_SW_FREQ_REQ, next).is_ok()
 }
 
 fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
@@ -700,10 +735,10 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
     // Step 1: Program core voltage rail and wait for VR settling.
     match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
-        VidWriteResult::Applied => {}
+        VidWriteResult::Applied | VidWriteResult::Unchanged => {}
         VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
         VidWriteResult::PostWriteAmbiguous => {
-            // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
+            // Best-effort rollback of VID0_PWM if the write or trigger poll failed.
             let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
             return P0BoostStatus::NafllNotReady(VID0_PWM_1);
         }
@@ -753,7 +788,7 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to effective P0 targets.
     let targets = [eff_xbar, eff_nvd, eff_sys, eff_gpc];
     if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
-        restore_gv100_p0(regs, saved, &mut delay_us);
+        let _ = restore_gv100_p0(regs, saved, &mut delay_us);
         return P0BoostStatus::NafllNotReady(NAFLL_GPC);
     }
 
@@ -821,11 +856,19 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     }
     if next_ndiv > state.cur_gpc_ndiv {
         // Raising clock: raise voltage FIRST (and always reprogram when voltage is unknown),
-        // wait VR settle, then ramp clock UP.
+        // wait VR settle, then ramp clock UP. If hardware retained another rail (e.g.
+        // PRIV-locked silicon), proceed only when the live rail already supports `next_ndiv`.
         if !volt_synced {
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
                 VidWriteResult::Applied => {
                     delay_us(VR_SETTLE_US);
+                    state.cur_vid_duty = next_duty;
+                }
+                VidWriteResult::Unchanged => {
+                    if !live_rail_supports_ndiv(regs, next_ndiv) {
+                        state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                        return None;
+                    }
                     state.cur_vid_duty = next_duty;
                 }
                 VidWriteResult::PreWriteFailed => return None,
@@ -854,6 +897,13 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                     delay_us(VR_SETTLE_US);
                     state.cur_vid_duty = next_duty;
                 }
+                VidWriteResult::Unchanged => {
+                    if live_rail_supports_ndiv(regs, next_ndiv) {
+                        state.cur_vid_duty = next_duty;
+                    } else {
+                        state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                    }
+                }
                 VidWriteResult::PreWriteFailed => {}
                 VidWriteResult::PostWriteAmbiguous => {
                     state.cur_vid_duty = VID_DUTY_UNKNOWN;
@@ -867,6 +917,13 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             VidWriteResult::Applied => {
                 delay_us(VR_SETTLE_US);
                 state.cur_vid_duty = next_duty;
+            }
+            VidWriteResult::Unchanged => {
+                if live_rail_supports_ndiv(regs, next_ndiv) {
+                    state.cur_vid_duty = next_duty;
+                } else {
+                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                }
             }
             VidWriteResult::PreWriteFailed => {}
             VidWriteResult::PostWriteAmbiguous => {
@@ -885,21 +942,24 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 ///
 /// 1. Ramp DOWN any NAFLL domain above `saved.orig_ndiv` before changing voltage or LDIVs.
 /// 2. Restore derived LDIVs (when SYS ramped cleanly) and `VID0_PWM` (when every domain ramped
-///    cleanly), settling `VR_SETTLE_US`.
-/// 3. Only after `VID0_PWM` is confirmed restored, ramp UP any NAFLL domain sitting below
-///    `saved.orig_ndiv` (for example after a failed downclock attempt or idle P-state).
+///    cleanly), confirming via readback that `VID0_PWM_0/1` hold `saved.vid_pwm0/1` with the
+///    trigger clear (including when the saved values are already in place), then settle
+///    `VR_SETTLE_US`.
+/// 3. Only after both LDIVs and `VID0_PWM` are confirmed restored, ramp UP any NAFLL domain
+///    sitting below `saved.orig_ndiv` (for example after a failed downclock attempt or idle
+///    P-state).
 ///
-/// If reading one NAFLL domain hits a transient bus error, defers ramping that domain until
-/// a healthy register read supplies its real current NDIV (never assuming a stale boosted
-/// NDIV that could raise clocks above an idle-governed voltage).
+/// Returns [`P0RestoreOutcome::Restored`] only when all four NAFLL domains, both LDIVs, and
+/// `VID0_PWM` are confirmed back at `saved`; otherwise returns [`P0RestoreOutcome::Incomplete`]
+/// so the caller retains `saved` for retry instead of discarding the baseline.
 #[inline(never)]
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     saved: SavedP0State,
     mut delay_us: D,
-) {
+) -> P0RestoreOutcome {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
-        return;
+        return P0RestoreOutcome::Incomplete;
     }
     let mut cur = [0u16; 4];
     let mut cur_known = [false; 4];
@@ -955,15 +1015,15 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     }
 
     // Phase 2: Restore LDIVs (only if SYS reached <= orig_ndiv[2]) and VID0_PWM
-    // (only if every domain is confirmed <= orig_ndiv).
-    if !failed[2] {
-        if !is_bus_error(saved.ldiv0) {
-            wr(regs, LDIV_0, saved.ldiv0);
-        }
-        if !is_bus_error(saved.ldiv1) {
-            wr(regs, LDIV_1, saved.ldiv1);
-        }
-    }
+    // (only if every domain is confirmed <= orig_ndiv and readback verifies the saved
+    // period and duty with the trigger bit clear).
+    let ldiv_restored = if !failed[2] {
+        let ok0 = !is_bus_error(saved.ldiv0) && regs.write32(LDIV_0, saved.ldiv0).is_ok();
+        let ok1 = !is_bus_error(saved.ldiv1) && regs.write32(LDIV_1, saved.ldiv1).is_ok();
+        ok0 && ok1
+    } else {
+        false
+    };
     let vid_restored = if !failed[0]
         && !failed[1]
         && !failed[2]
@@ -977,9 +1037,9 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         false
     };
 
-    // Phase 3: Only after `saved.vid_pwm` is restored and settled, ramp UP any domain
-    // that was lowered below `saved.orig_ndiv` so we never raise clocks on a lowered rail.
-    if vid_restored {
+    // Phase 3: Only after both LDIVs and `saved.vid_pwm` are confirmed restored and settled,
+    // ramp UP any domain sitting below `saved.orig_ndiv` so clocks never exceed the live rail.
+    if vid_restored && ldiv_restored {
         loop {
             let mut any_moved = false;
             let mut idx = 0usize;
@@ -1002,6 +1062,19 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             }
             delay_us(RAMP_DELAY_US);
         }
+    }
+
+    if vid_restored
+        && ldiv_restored
+        && !failed[0]
+        && !failed[1]
+        && !failed[2]
+        && !failed[3]
+        && cur == saved.orig_ndiv
+    {
+        P0RestoreOutcome::Restored
+    } else {
+        P0RestoreOutcome::Incomplete
     }
 }
 
@@ -1352,7 +1425,10 @@ mod tests {
             190
         );
 
-        restore_gv100_p0(&mut gpu, saved, |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut gpu, saved, |_| {}),
+            P0RestoreOutcome::Restored
+        );
         assert_eq!(rd(&mut gpu, VID0_PWM_0), 0x0000_0360);
         assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x0000_0000);
         assert_eq!(
@@ -1528,7 +1604,10 @@ mod tests {
         let pwm1_boosted = rd(&mut gpu7, VID0_PWM_1);
         gpu7.regs
             .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
-        restore_gv100_p0(&mut gpu7, saved7, |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut gpu7, saved7, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
         assert_eq!(rd(&mut gpu7, VID0_PWM_1), pwm1_boosted);
         assert_eq!(
             (rd(&mut gpu7, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
@@ -1565,7 +1644,10 @@ mod tests {
             panic!("expected boost");
         };
         gpu8.fail_once = true;
-        restore_gv100_p0(&mut gpu8, saved8, |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut gpu8, saved8, |_| {}),
+            P0RestoreOutcome::Restored
+        );
         assert_eq!(
             (rd(&mut gpu8, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             74
@@ -1617,7 +1699,10 @@ mod tests {
         gpu9.inner.regs.insert(VID0_PWM_1, 62);
         gpu9.max_gpc_written = 0;
         gpu9.fail_once = true;
-        restore_gv100_p0(&mut gpu9, saved9, |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut gpu9, saved9, |_| {}),
+            P0RestoreOutcome::Restored
+        );
         assert!(gpu9.max_gpc_written <= 74);
         assert_eq!(
             (rd(&mut gpu9, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
@@ -1732,7 +1817,10 @@ mod tests {
             124
         );
         // Teardown cleanly restores all 4 NAFLLs to 74 and LDIVs to 0x8710_0001.
-        restore_gv100_p0(&mut q, boosted_saved.unwrap(), |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut q, boosted_saved.unwrap(), |_| {}),
+            P0RestoreOutcome::Restored
+        );
         for &base in &NAFLLS {
             assert_eq!((rd(&mut q, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff, 74);
         }
@@ -2216,7 +2304,10 @@ mod tests {
         assert_eq!(captured.vid_pwm1, 0x0000_0000);
 
         // Normal teardown restores boot clocks and VID0_PWM cleanly.
-        restore_gv100_p0(&mut gpu, captured, |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut gpu, captured, |_| {}),
+            P0RestoreOutcome::Restored
+        );
         for &base in &NAFLLS {
             assert_eq!(
                 (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
@@ -2413,8 +2504,11 @@ mod tests {
         );
 
         // Teardown directly from `baseline` (when no retry ever succeeded):
-        // 1) If VID0_PWM cannot be restored, teardown MUST NOT ramp clocks UP onto the lowered rail.
-        restore_gv100_p0(&mut gpu, baseline, |_| {});
+        // 1) If VID0_PWM cannot be restored, teardown returns Incomplete and MUST NOT ramp clocks UP.
+        assert_eq!(
+            restore_gv100_p0(&mut gpu, baseline, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
         assert_eq!(
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             124
@@ -2453,7 +2547,10 @@ mod tests {
                 vid_raised: &mut vid_raised_before_ramp_up,
                 ramp_up_after_vid: &mut saw_ramp_up_after_vid,
             };
-            restore_gv100_p0(&mut checked, baseline, |_| {});
+            assert_eq!(
+                restore_gv100_p0(&mut checked, baseline, |_| {}),
+                P0RestoreOutcome::Restored
+            );
         }
         assert!(vid_raised_before_ramp_up && saw_ramp_up_after_vid);
         for &base in &NAFLLS {
@@ -2484,7 +2581,10 @@ mod tests {
         assert_eq!(retained.cur_gpc_ndiv, 172);
 
         // Teardown with `retained` restores the untouched pre-first-write clocks and VID0_PWM.
-        restore_gv100_p0(&mut gpu, retained, |_| {});
+        assert_eq!(
+            restore_gv100_p0(&mut gpu, retained, |_| {}),
+            P0RestoreOutcome::Restored
+        );
         for &base in &NAFLLS {
             assert_eq!(
                 (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
@@ -2493,5 +2593,127 @@ mod tests {
         }
         assert_eq!(rd(&mut gpu, VID0_PWM_0), P0_VID_PERIOD);
         assert_eq!(rd(&mut gpu, VID0_PWM_1), 71);
+    }
+
+    #[test]
+    fn restore_verifies_pwm_write_and_readback_before_raising_clocks() {
+        // Hardware starts with baseline [160; 4] @ (P0_VID_PERIOD, 71), then clocks are
+        // lowered to [142, 142, 142, 124] and rail duty to 62.
+        #[derive(Clone, Copy)]
+        enum VidWriteFault {
+            WriteErrPwm0,
+            WriteErrPwm1,
+            SilentlyDropped,
+            Normal,
+        }
+        struct FaultyVidRestore {
+            inner: MockGv100,
+            mode: VidWriteFault,
+        }
+        impl RegisterIo for FaultyVidRestore {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match self.mode {
+                    VidWriteFault::WriteErrPwm0 if offset == VID0_PWM_0 => {
+                        return Err(NvStatus(0x40));
+                    }
+                    VidWriteFault::WriteErrPwm1 if offset == VID0_PWM_1 => {
+                        return Err(NvStatus(0x40));
+                    }
+                    VidWriteFault::SilentlyDropped
+                        if offset == VID0_PWM_0 || offset == VID0_PWM_1 =>
+                    {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let make_lowered = |mode: VidWriteFault| {
+            let mut gpu = FaultyVidRestore {
+                inner: MockGv100::new(BOOT0_GV100),
+                mode: VidWriteFault::Normal,
+            };
+            gpu.inner.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+            gpu.inner.regs.insert(VID0_PWM_1, 71);
+            gpu.inner.regs.insert(LDIV_0, P0_LDIV_VAL);
+            gpu.inner.regs.insert(LDIV_1, P0_LDIV_VAL);
+            for &base in &NAFLLS {
+                gpu.inner.regs.insert(
+                    base + NAFLL_OFF_SW_FREQ_REQ,
+                    (160u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+                );
+            }
+            let baseline = snapshot_gv100_p0_baseline(&mut gpu).expect("baseline");
+            // Simulate lowered clocks & lowered rail duty (62) with trigger clear.
+            gpu.inner.regs.insert(VID0_PWM_1, 62);
+            for (i, &base) in NAFLLS.iter().enumerate() {
+                let lowered = if i == 3 { 124u32 } else { 142u32 };
+                gpu.inner.regs.insert(
+                    base + NAFLL_OFF_SW_FREQ_REQ,
+                    (lowered << 4) | NAFLL_SW_OVERRIDE_NDIV,
+                );
+            }
+            gpu.mode = mode;
+            (gpu, baseline)
+        };
+
+        // 1) Write error on VID0_PWM_0 or VID0_PWM_1, or silently dropped PWM write
+        //    leaving trigger clear at duty 62: restore MUST return Incomplete and MUST NOT
+        //    ramp any clock domain UP above the lowered frequencies.
+        for mode in [
+            VidWriteFault::WriteErrPwm0,
+            VidWriteFault::WriteErrPwm1,
+            VidWriteFault::SilentlyDropped,
+        ] {
+            let (mut gpu, baseline) = make_lowered(mode);
+            assert_eq!(
+                restore_gv100_p0(&mut gpu, baseline, |_| {}),
+                P0RestoreOutcome::Incomplete
+            );
+            assert_eq!(
+                (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                124
+            );
+            for &base in &[NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS] {
+                assert_eq!(
+                    (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    142
+                );
+            }
+            // Once PWM writes recover, retaining `baseline` allows a subsequent retry to complete.
+            gpu.mode = VidWriteFault::Normal;
+            assert_eq!(
+                restore_gv100_p0(&mut gpu, baseline, |_| {}),
+                P0RestoreOutcome::Restored
+            );
+            for &base in &NAFLLS {
+                assert_eq!(
+                    (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    160
+                );
+            }
+            assert_eq!(rd(&mut gpu, VID0_PWM_0), P0_VID_PERIOD);
+            assert_eq!(rd(&mut gpu, VID0_PWM_1), 71);
+        }
+
+        // 2) Already-in-place saved PWM values (e.g. PRIV-locked silicon where duty never moved
+        //    from 71, even if writes are dropped): restore confirms saved PWM and ramps clocks UP.
+        let (mut gpu_in_place, baseline) = make_lowered(VidWriteFault::SilentlyDropped);
+        gpu_in_place.inner.regs.insert(VID0_PWM_1, 71);
+        assert_eq!(
+            restore_gv100_p0(&mut gpu_in_place, baseline, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        for &base in &NAFLLS {
+            assert_eq!(
+                (rd(&mut gpu_in_place, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                160
+            );
+        }
     }
 }

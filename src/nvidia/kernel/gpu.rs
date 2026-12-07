@@ -89,6 +89,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Retained GV100 P0 baseline when a session teardown could not confirm full
+    // clock/LDIV/VID0_PWM restoration, so a subsequent session or device removal can retry.
+    retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -720,6 +723,23 @@ impl LockedGpuRegisters {
             nv_rs_pci_retain_devinit_dma((*gpu).pci.as_ptr());
         }
     }
+    pub(crate) fn retained_gv100_p0(&self) -> Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State> {
+        unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_p0.get() }
+    }
+    pub(crate) fn retain_gv100_p0(&mut self, saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gv100_p0
+                .set(Some(saved));
+        }
+    }
+    pub(crate) fn clear_retained_gv100_p0(&mut self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gv100_p0
+                .set(None);
+        }
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -894,6 +914,7 @@ impl KernelGpu {
                 pci_identity: None,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                retained_gv100_p0: Cell::new(None),
             })
         }
     }
@@ -997,6 +1018,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gv100_p0),
+                self.retained_gv100_p0,
             );
         }
     }
@@ -1371,6 +1396,17 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
     unsafe {
         if !valid(storage) {
             return -22;
+        }
+        if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
+            let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+            if nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
+                &mut io,
+                saved_p0,
+                |us| nv_rs_os_busy_us(us),
+            ) == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored
+            {
+                (*storage).retained_gv100_p0.set(None);
+            }
         }
         let baseline = (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).load(Ordering::Acquire);
         if baseline == 0 {

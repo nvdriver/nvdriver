@@ -277,6 +277,9 @@ const NOTE_DMA_KEPT: u32 = 0x504d_0078;
 /// The budget of the starts was spent before this step (a `STEP_*` bit):
 /// the step and those after it were not made.
 const NOTE_BUDGET: u32 = 0x504d_0079;
+/// GV100 P0 teardown restore could not confirm full clock/LDIV/VID0_PWM restoration;
+/// the untouched pre-boost baseline was retained on `KernelGpu` for a subsequent retry.
+const NOTE_P0_RESTORE_INCOMPLETE: u32 = 0x504d_007a;
 /// An assertion or status report of a core routine: its line.
 const NOTE_DIAGNOSTIC: u32 = 0x504d_00d0;
 /// Plus the word index 0 to 14: the INIT message as the PMU wrote it.
@@ -2692,11 +2695,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 };
                                 let mut gpc_clamp_notice =
                                     nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new();
-                                let mut p0_baseline = None;
-                                let mut p0_touched = false;
+                                let mut p0_baseline = io.registers.retained_gv100_p0();
+                                let mut p0_touched = p0_baseline.is_some();
                                 let mut p0_restore = None;
                                 let mut p0_boost_khz = None;
-                                let mut boost_dirty = false;
+                                let mut boost_dirty = p0_baseline.is_some();
                                 let gpc_step = {
                                     let registers = &mut *io.registers;
                                     gpc_clamp_notice.retune_with_cap(
@@ -2734,6 +2737,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                         None => saved,
                                                     };
                                                     p0_restore = Some(saved);
+                                                    boost_dirty = false;
                                                     p0_boost_khz = Some((
                                                         gpc_from_khz,
                                                         gpc_to_khz,
@@ -3449,16 +3453,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                 }
-                                if let Some(saved_p0) =
+                                let p0_restored = if let Some(saved_p0) =
                                     p0_restore.or_else(|| p0_touched.then_some(p0_baseline).flatten())
                                 {
-                                    nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
-                                        io.registers,
-                                        saved_p0,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
-                                }
-                                if volt_raised {
+                                    teardown_gv100_p0(io.registers, saved_p0)
+                                } else {
+                                    true
+                                };
+                                if volt_raised && p0_restored {
                                     runtime_pmu_volt_restore(&mut io, live_volt_uv);
                                 }
                                 runtime_video_unload(io.registers);
@@ -3480,6 +3482,40 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
         } else {
             self.steps |= STEP_SEC2_UNLOAD;
         }
+    }
+}
+
+/// Restores GV100 P0 NAFLL clocks, derived LDIVs, and `VID0_PWM` on runtime teardown,
+/// retrying once after a brief settle if the first restore is incomplete.
+///
+/// Clears any retained baseline on `KernelGpu` only once `restore_gv100_p0` confirms
+/// `P0RestoreOutcome::Restored`; otherwise retains `saved_p0` on `KernelGpu` and records
+/// `NOTE_P0_RESTORE_INCOMPLETE` so the next session or device removal retries it.
+#[inline(never)]
+fn teardown_gv100_p0(
+    regs: &mut LockedGpuRegisters,
+    saved_p0: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
+) -> bool {
+    let mut outcome =
+        nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved_p0, |us| unsafe {
+            nv_rs_os_busy_us(us)
+        });
+    if outcome != nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored {
+        unsafe { nv_rs_os_busy_us(1_000) };
+        outcome = nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved_p0, |us| unsafe {
+            nv_rs_os_busy_us(us)
+        });
+    }
+    if outcome == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored {
+        regs.clear_retained_gv100_p0();
+        true
+    } else {
+        regs.retain_gv100_p0(saved_p0);
+        Notes(regs.pci_token()).note(
+            NOTE_P0_RESTORE_INCOMPLETE,
+            (u32::from(saved_p0.orig_ndiv[3]) << 16) | (saved_p0.vid_pwm1 & 0x0fff),
+        );
+        false
     }
 }
 
