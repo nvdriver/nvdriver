@@ -2493,6 +2493,13 @@ mod tests {
         // Rubin (arch 0x1c) folds into GspFirmwareChipFamily::Gb20x, but 580.178.04 has no Rubin.
         let rubin = BootId::from_pmc_boot(0, 0x1c0a_1000);
         assert_eq!(pci_config_mirror_for_boot(&rubin), (0, 0));
+        // Gb10x (arch 0x1a impl 0/2/3/4): __nvoc_init_halspec_ChipHal gives 0x3d/0x3e (group 1 bits
+        // 29..30, 0x60000000) and 0x41/0x42 (group 2 bits 1..2, 0x6); both masks bind
+        // kbifGetPciConfigSpacePriMirror_48d5a7 (0x52), so stock leaves +0x50/+0x54 zero.
+        for boot42 in [0x1a00_0000, 0x1a20_0000, 0x1a30_0000, 0x1a40_0000] {
+            let gb10x = BootId::from_pmc_boot(0, boot42);
+            assert_eq!(pci_config_mirror_for_boot(&gb10x), (0, 0), "{boot42:#x}");
+        }
     }
 
     #[test]
