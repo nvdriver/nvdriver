@@ -8,12 +8,16 @@ copy-engine timings. No link, clock, or driver settings are changed.
 """
 import argparse
 import ctypes
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import stat
+import uuid
 import json
 import math
 import statistics
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 
@@ -27,9 +31,7 @@ def validate_sizes(sizes, repeats):
 
 
 def output_journal(path):
-    # Final outputs and internal journal/staging names are disjoint, even
-    # across concurrent runs. Existing artifacts are never overwritten.
-    if path.name.endswith(".partial.jsonl") or path.name.startswith(".pcie-summary-"):
+    if path.name.endswith(".partial.jsonl") or path.name.startswith((".pcie-summary-", ".pcie-reservation-")):
         raise ValueError("output name is reserved for internal evidence")
     journal = path.with_name(path.name + ".partial.jsonl")
     if os.path.lexists(path) or os.path.lexists(journal):
@@ -37,29 +39,97 @@ def output_journal(path):
     return journal
 
 
-def publish_summary(path, result):
-    # Same-directory hard link publishes a fully serialized file atomically
-    # without overwriting an existing result (including a competing writer).
-    temp = None
+def same_inode(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def publish_at(dfd, name, result, verify=lambda: None):
+    temp = '.pcie-summary-'+uuid.uuid4().hex
+    fd = os.open(temp, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600, dir_fd=dfd)
     committed = False
     try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".pcie-summary-", delete=False) as f:
-            temp = Path(f.name)
+        with os.fdopen(fd, 'w') as f:
             json.dump(result, f, indent=2, allow_nan=False)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.link(temp, path)
+        verify()
+        os.link(temp, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
         committed = True
+        verify()
+        os.fsync(dfd)
     finally:
-        if temp is not None:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError as exc:
-                # Preserve the committed outcome and the original exception
-                # on failure; cleanup cannot change whether publication won.
-                print(f"WARN: summary {'published' if committed else 'not published'}; temporary cleanup failed: {exc}", file=sys.stderr)
+        try:
+            os.unlink(temp, dir_fd=dfd)
+        except OSError as exc:
+            print(f"WARN: summary {'published' if committed else 'not published'}; temporary cleanup failed: {exc}", file=sys.stderr)
     return committed
+
+
+def publish_summary(path, result):
+    # Low-level standalone publisher; live capture uses its bound reservation.
+    dfd = os.open(path.parent, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        return publish_at(dfd, path.name, result)
+    finally:
+        os.close(dfd)
+
+
+class CaptureReservation:
+    def __init__(self, path, dfd, lock_name, lockfd, journal_name, raw):
+        self.path, self.dfd, self.lock_name, self.lockfd = path, dfd, lock_name, lockfd
+        self.journal_name, self.raw = journal_name, raw
+
+    def verify(self):
+        try:
+            current = os.stat(self.path.parent, follow_symlinks=False)
+        except OSError as exc:
+            raise RuntimeError('output directory rebound') from exc
+        if not same_inode(current, os.fstat(self.dfd)) or not stat.S_ISDIR(current.st_mode):
+            raise RuntimeError('output directory rebound')
+        for name, fd in ((self.lock_name,self.lockfd),(self.journal_name,self.raw.fileno())):
+            try:
+                current = os.stat(name,dir_fd=self.dfd,follow_symlinks=False)
+            except OSError as exc:
+                raise RuntimeError('capture reservation disappeared') from exc
+            if not same_inode(current,os.fstat(fd)) or not stat.S_ISREG(current.st_mode):
+                raise RuntimeError('capture reservation rebound')
+
+    def publish(self, result):
+        self.verify()
+        self.raw.flush()
+        os.fsync(self.raw.fileno())
+        return publish_at(self.dfd,self.path.name,result,self.verify)
+
+
+@contextmanager
+def capture_reservation(path):
+    journal = output_journal(path)
+    path = path.absolute()
+    dfd = os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    lockfd = None
+    try:
+        # Persistent lock inode is never unlinked by this program. Cooperating
+        # capture runs cannot reclaim a journal removed while its writer lives.
+        lock_name = '.pcie-reservation-'+hashlib.sha256(os.fsencode(path.name)).hexdigest()
+        lockfd = os.open(lock_name,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600,dir_fd=dfd)
+        if not stat.S_ISREG(os.fstat(lockfd).st_mode):
+            raise RuntimeError('invalid reservation lock')
+        fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            os.stat(path.name,dir_fd=dfd,follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError('final output already exists')
+        fd=os.open(journal.name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=dfd)
+        with os.fdopen(fd,'w') as raw:
+            reservation=CaptureReservation(path,dfd,lock_name,lockfd,journal.name,raw)
+            reservation.verify()
+            yield reservation
+    finally:
+        if lockfd is not None:os.close(lockfd)
+        os.close(dfd)
 
 
 def sweep(sizes, repeats, capture, on_record=None):
@@ -123,7 +193,8 @@ def main():
     from perf_bench import torch, bench_pcie_and_d2d
     if torch is None or not 0 <= args.device < torch.cuda.device_count():
         parser.error("explicit CUDA device unavailable")
-    with journal.open("x") as raw, torch.cuda.device(args.device):
+    with capture_reservation(args.output) as reservation, torch.cuda.device(args.device):
+        raw = reservation.raw
         init = torch.empty(1, device=f"cuda:{args.device}")
         torch.cuda.synchronize(args.device)
         del init
@@ -133,7 +204,7 @@ def main():
         result = sweep(args.sizes, args.repeats, lambda size: bench_pcie_and_d2d(d2d_bytes=size, pcie_bytes=size), retain)
         result["torch_version"] = str(torch.__version__)
         result["device_name"] = torch.cuda.get_device_name(args.device)
-    publish_summary(args.output, result)
+        reservation.publish(result)
     return 0
 
 

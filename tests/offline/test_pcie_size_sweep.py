@@ -80,7 +80,37 @@ class SweepTests(unittest.TestCase):
     def test_successful_publication_survives_cleanup_failure(self):
         with tempfile.TemporaryDirectory() as t:
             path=Path(t)/'result.json'
-            with patch.object(Path,'unlink',side_effect=OSError('cleanup interrupted')):
+            with patch.object(p.os,'unlink',side_effect=OSError('cleanup interrupted')):
                 self.assertTrue(p.publish_summary(path,{'ok':1}))
             self.assertEqual(json.loads(path.read_text()),{'ok':1})
             self.assertEqual(len(list(Path(t).glob('.pcie-summary-*'))),1)
+
+    def test_removed_journal_cannot_be_reclaimed_during_capture(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json'
+            with p.capture_reservation(path) as reservation:
+                journal=path.with_name(path.name+'.partial.jsonl')
+                journal.unlink()
+                with self.assertRaises((BlockingIOError,RuntimeError)):
+                    with p.capture_reservation(path):self.fail('second capture')
+                with self.assertRaisesRegex(RuntimeError,'reservation'):
+                    reservation.publish({'ok':1})
+                self.assertFalse(path.exists())
+
+    def test_rebound_directory_cannot_receive_foreign_summary(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)/'capture';root.mkdir();path=root/'result.json'
+            with p.capture_reservation(path) as reservation:
+                root.rename(Path(t)/'old');root.mkdir()
+                with self.assertRaisesRegex(RuntimeError,'directory'):
+                    reservation.publish({'ok':1})
+                self.assertFalse(path.exists())
+
+    def test_reservation_publishes_and_retains_journal(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json'
+            with p.capture_reservation(path) as reservation:
+                reservation.raw.write('record\n');reservation.raw.flush()
+                self.assertTrue(reservation.publish({'ok':1}))
+            self.assertEqual(json.loads(path.read_text()),{'ok':1})
+            self.assertEqual(path.with_name(path.name+'.partial.jsonl').read_text(),'record\n')
