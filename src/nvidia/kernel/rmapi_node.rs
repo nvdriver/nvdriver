@@ -640,6 +640,88 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     }
 }
 
+/// How [`uvm_bridge_may_use_rm_object`] takes the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BridgeLock {
+    /// Blocking. Only for calls that stock `nvidia-uvm.ko` makes without its VA space lock or
+    /// `mmap_lock` held (`nvUvmInterfaceDupAddressSpace`, from `create_gpu_va_space`).
+    Wait,
+    /// Try for a bounded time, then fail with `NV_ERR_TIMEOUT`. For calls made under the VA
+    /// space lock (`nvUvmInterfaceDupMemory`, `nvUvmInterfaceRetainChannel`): stock UVM orders
+    /// the RM API lock after `mmap_lock` and the VA space lock (`uvm_lock.h`), while this
+    /// node's lock is held across `pin_user_pages`, so blocking here could close a cycle.
+    /// The same reason as [`flush_gpu_tlb_trylock`].
+    Try,
+}
+
+/// [`BridgeLock::Try`]: attempts, and the sleep between them (about 1 s in all).
+#[cfg(not(nv_rs_edu_guest))]
+const BRIDGE_LOCK_TRIES: u32 = 1000;
+#[cfg(not(nv_rs_edu_guest))]
+const BRIDGE_LOCK_SLEEP_US: u32 = 1000;
+
+/// [`uvm_may_use_rm_object`] for the stock `nvidia-uvm.ko` bridge (`uvm_bridge`), whose
+/// `nvUvmInterfaceDupAddressSpace`, `nvUvmInterfaceDupMemory` and `nvUvmInterfaceRetainChannel`
+/// pass the user's `(hClient, hObject)` without the `rmCtrlFd` UVM was given, so no
+/// control file can match: the client must have been created by the calling process, the
+/// caller must be admin, or the object must have been shared with it. Uses
+/// `Server::may_dup_from`, which applies the object's share flags when this node's table holds
+/// it and the client-level rules otherwise (objects that live only in GSP-RM, as for the
+/// forwarded `NV_ESC_RM_DUP_OBJECT`). Takes and releases the RM API node's lock itself; the
+/// caller must not hold it or `nv_rs_rm_api_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_bridge_may_use_rm_object(
+    client: u32,
+    handle: u32,
+    lock: BridgeLock,
+) -> nv_rs_abi::NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_trylock() -> i32;
+        fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_capable_admin() -> bool;
+        fn nv_rs_os_sleep_us(microseconds: u32);
+    }
+    unsafe {
+        match lock {
+            BridgeLock::Wait => nv_rs_rmapi_node_lock(),
+            BridgeLock::Try => {
+                let mut tries = 0u32;
+                while nv_rs_rmapi_node_trylock() == 0 {
+                    if tries >= BRIDGE_LOCK_TRIES {
+                        // NV_ERR_TIMEOUT
+                        return nv_rs_abi::NvStatus(0x65);
+                    }
+                    tries += 1;
+                    nv_rs_os_sleep_us(BRIDGE_LOCK_SLEEP_US);
+                }
+            }
+        }
+        let ptr = RMAPI_NODE_PTR;
+        let st = if ptr.is_null() {
+            nv_rs_core::rmapi::status::INVALID_STATE
+        } else {
+            // No control file on this path; kernel-internal clients use owner 0.
+            let caller = Caller {
+                owner: u64::MAX,
+                pid: nv_rs_os_tgid(),
+                admin: nv_rs_os_capable_admin(),
+                gpu_access: 0,
+                pinned: false,
+            };
+            if (&*ptr).server.may_dup_from(&caller, client, handle) {
+                nv_rs_core::rmapi::status::OK
+            } else {
+                nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
+            }
+        };
+        nv_rs_rmapi_node_unlock();
+        st
+    }
+}
+
 /// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
 /// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
 #[cfg(not(nv_rs_edu_guest))]
