@@ -18,4 +18,4 @@ with tempfile.TemporaryDirectory() as t:
     r=json.loads(subprocess.check_output([str(exe),mode,side],text=True));pair[side]=r['ns'];locks[side]=r['locks']
    pairs.append(pair)
   cases.append({'mode':mode,'locks':locks,'pairs':pairs})
- print(json.dumps({'base':subprocess.check_output(['git','rev-parse','HEAD^'],cwd=root,text=True).strip(),'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),'cpu':cpu,'cases':cases,'scope':'Same executable legacy loop vs actual new core helper; std::Mutex, cold DMA mapping simulated, 20ms calibrated batches; no GPU or kernel mutex speed claim.'},indent=2))
+ print(json.dumps({'base':subprocess.check_output(['git','merge-base','HEAD','origin/master'],cwd=root,text=True).strip(),'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),'cpu':cpu,'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'cases':cases,'scope':'Same executable legacy loop vs actual new core helper; std::Mutex, cold DMA mapping simulated, 20ms calibrated batches; no GPU or kernel mutex speed claim.'},indent=2))
