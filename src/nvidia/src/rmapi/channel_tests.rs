@@ -1340,8 +1340,8 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: false,
-                owner: 1,
-                userd_owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -2081,8 +2081,8 @@ fn work_submit_token_writes_the_notifier() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: false,
-                owner: 1,
-                userd_owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -5457,8 +5457,8 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 gpu: GPU,
                 admin: false,
                 allow_sysmem_userd: true,
-                owner: 1,
-                userd_owner: 1,
+                owner: channel::IsolationId(1),
+                userd_owner: channel::UserdFileOwner(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -5904,12 +5904,19 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
 
 #[test]
 fn pascal_userd_block_availability_uses_caller_file_owner() {
-    let mut world = World::new();
+    let mut world = World::bare();
+    // Create the client with a nonzero PID distinct from the RM control file owner so the
+    // server records `isolation_of(client) == Some(pid)` while `caller.owner` stays `0x1000`.
+    world.who.pid = 42;
+    let file_owner = world.who.owner;
+    assert_ne!(u64::from(world.who.pid), file_owner);
+    let client = world.root(file_owner);
+    world.client = client;
+    world.populate(client);
     world.compute_group(TSG, SHARE);
     // Pin block 0 to the caller's RM control file owner (distinct from the isolation/PID key).
-    // Before #833, allocate_channel_id passed the isolation id (PID) to userd_block_available,
-    // which mismatched the control-file owner and forced every channel into a fresh block of 8.
-    let file_owner = world.who.owner;
+    // Before #833, allocate_channel_id passed the isolation id (PID 42) to userd_block_available,
+    // which mismatched `file_owner` (0x1000) and forced every channel into a fresh block of 8.
     world.engine.pinned_userd_block_owner = Some((0, file_owner));
     assert_eq!(
         world
