@@ -2,7 +2,9 @@
 """Test install host policy without sudo, mount operations or GPU access."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import os
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,10 +21,17 @@ shift
 sudo() { printf 'sudo %s\\n' "$*"; }
 systemctl() { return 0; }
 mountpoint() { test -e "$2"; }
+# Keep the fixture portable. The production helper still uses Linux GNU stat;
+# Python supplies the same followed-symlink filesystem identity for the mock.
+stat() {
+    test "$#" -eq 4 && test "$1" = -Lc && test "$2" = '%d:%i' && test "$3" = -- || return 2
+    "${TEST_PYTHON:?}" -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}")' "$4"
+}
 '''
         result = subprocess.run(
             ["bash", "-c", setup + code, "test", str(HELPER), *map(str, args)],
             check=True, text=True, capture_output=True,
+            env={**os.environ, "TEST_PYTHON": sys.executable},
         )
         return result.stdout.splitlines()
 
