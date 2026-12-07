@@ -1151,13 +1151,19 @@ pub(crate) fn pre(
     match cmd {
         // NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES (flags 0x10b, not ROUTE_TO_PHYSICAL): the kernel-side RM's
         // `subdeviceCtrlCmdRusdGetSupportedFeatures_IMPL`, NON_POLLING | POLLING for a bare-metal GSP client. Answered
-        // where the GPU has a buffer; GSP-RM's own answer describes GSP-RM, not the client side.
+        // where the GPU has a buffer; GSP-RM's own answer describes GSP-RM, not the client side. A buffer GSP-RM did
+        // not take (INIT_USER_SHARED_DATA failed) is never written: no feature then, so readers use the controls.
         c if c == rusd::cmd_get_supported_features()
             && g.gmc()
             && m.class == 0x2080
             && node.classes.rusd.buffer(m.gpu).is_some() =>
         {
-            wr(params, 0, rusd::FEATURES_GSP_CLIENT);
+            let features = if g.rusd_linked {
+                rusd::FEATURES_GSP_CLIENT
+            } else {
+                0
+            };
+            wr(params, 0, features);
             wr(top, 28, 0);
             return Some(0);
         }
@@ -2012,6 +2018,12 @@ pub(crate) fn pre(
     // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
     // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
     let copied_back = match r {
+        // the info lists whose entries are completed below: a success without the reply would return the
+        // request's data fields as GSP-RM's answer (as `info_v2`)
+        Ok((0, false)) if matches!(cmd, 0x2080_1823 | 0x2080_0102) => {
+            wr(top, 28, ST_INVALID_STATE);
+            return Some(0);
+        }
         Ok((0, copied_back)) => copied_back,
         Ok((ST_NOT_SUPPORTED, _)) | Err(_) => return None,
         Ok((st, _)) => {
@@ -3222,7 +3234,8 @@ fn map_dma_ga10x_no_flush(
             ) else {
                 return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
-            let eff_ro = read_only || shared;
+            // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
+            let eff_ro = read_only || shared || node.classes.rusd.is_buffer(mem.gpu, pages);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());

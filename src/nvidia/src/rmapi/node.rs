@@ -176,6 +176,8 @@ struct ExportedObject {
     high_priority: bool,
     entry: crate::rmapi::gpu::Entry,
     mem: Option<memory::Object>,
+    /// The export's own reference to an RUSD object (`rusd::Table::add_export_ref`).
+    rusd_ref: Option<(u32, u32)>,
 }
 
 /// One GPU a `/dev/nvidiactl` file attached (`NV_ESC_ATTACH_GPUS_TO_FD`), by GPU ID (not by instance, which a later
@@ -2235,7 +2237,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.mem_off_aligned / 0x1000,
                         plan.map_len.div_ceil(0x1000),
                         pte_kind,
-                        read_only || shared,
+                        // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
+                        read_only || shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
                         volatile,
                         plan.dma_sparse,
                     )
@@ -5406,6 +5409,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         exp: &ExportedObject,
     ) {
+        if let Some((c, h)) = exp.rusd_ref {
+            classes.rusd.remove_object(c, h);
+        }
         if let Some(ref mem) = exp.mem {
             Self::unpin_and_release_backing_raw(
                 classes,
@@ -5455,6 +5461,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        let rusd_ref = match self.classes.rusd.add_export_ref(client, h_object) {
+            Ok(r) => r,
+            Err(st) => {
+                if let Some(mem_obj) = mem {
+                    self.classes
+                        .memory
+                        .unpin_export(mem_obj.gpu, mem_obj.backing);
+                }
+                return st;
+            }
+        };
         if let Some(ref old_exp) = self.exports.slots[slot_idx] {
             Self::release_exported_object(&mut self.classes, os, engine, old_exp);
         }
@@ -5466,6 +5483,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             high_priority,
             entry,
             mem,
+            rusd_ref,
         });
         status::OK
     }
@@ -5559,11 +5577,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is
-        let st =
-            self.classes
-                .rusd
-                .add_alias(exp.entry.client, exp.entry.handle, obj.client, obj.handle);
+        // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is,
+        // reached through the export's own reference (the exported handle may be gone or reused by now)
+        let st = match exp.rusd_ref {
+            Some((c, h)) => self.classes.rusd.add_alias(c, h, obj.client, obj.handle),
+            None => status::OK,
+        };
         if st != status::OK {
             let mut no_os = NoOs;
             let mut no_eng = NoEngine;
@@ -6209,8 +6228,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     pub fn rusd_release(&mut self, os: &mut dyn OsMemory, gpu: u32, dma_stopped: bool) {
         if !dma_stopped {
             // GSP-RM may still write the pages: they stay out of every release path, retired, or (without room
-            // for that) as the GPU's live buffer
-            let _ = self.classes.rusd.retire_buffer(gpu);
+            // for that) as the GPU's live buffer, and the OS side never hands them back (module unload included)
+            if let Some(b) = self.classes.rusd.buffer(gpu) {
+                let _ = self.classes.rusd.retire_buffer(gpu);
+                os.abandon_pages(gpu, b.pages);
+            }
             return;
         }
         let Some(b) = self.classes.rusd.take_buffer(gpu) else {

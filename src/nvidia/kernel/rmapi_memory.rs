@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_free_pages(token: u64);
     fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
     fn nv_rs_rmapi_os_release_retained(token: u64);
+    fn nv_rs_rmapi_os_abandon_pages(token: u64);
     fn nv_rs_rmapi_os_lock_user_pages(
         address: u64,
         count: u64,
@@ -215,6 +216,12 @@ impl OsMemory for KernelOs {
     }
     fn release_shared_pages(&mut self, pages: OsToken) {
         unsafe { nv_rs_rmapi_os_release_retained(pages) }
+    }
+    /// The record leaves the allocation registry with its pages still allocated, so the module-exit drain
+    /// (`nv_rs_alloc_reg_pop_any`) cannot free them either.
+    fn abandon_pages(&mut self, _gpu: u32, pages: OsToken) {
+        // SAFETY: tokens are looked up, not dereferenced; the C side takes the registry's lock.
+        unsafe { nv_rs_rmapi_os_abandon_pages(pages) }
     }
     /// A kernel mapping of the whole allocation (the page's own address for one page,
     /// `vmap` for more).
@@ -929,6 +936,15 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pop_any(out_charge: *mut u64) -> *mut c
         }
         None => core::ptr::null_mut(),
     }
+}
+
+/// Forgets the record of `token` with its pages still allocated (`AllocLedger::abandon`); the caller holds
+/// `nv_rs_rmapi_alloc_lock`. `true` when a record went.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_abandon(token: u64) -> bool {
+    let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.abandon(slots.as_mut_slice(), token) != 0
 }
 
 #[unsafe(no_mangle)]

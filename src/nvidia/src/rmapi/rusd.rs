@@ -149,6 +149,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// of the copy and `(client, handle)` of the object it shares. A copy is another reference to the same
     /// resource, so its controls act on that object, and the object's state goes only with its last reference.
     aliases: Slab<(u32, u32, u32, u32), 0, A>,
+    /// The last key [`Self::add_export_ref`] handed out (client 0, which no RM client handle is).
+    export_key: u32,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -164,6 +166,7 @@ impl<A: RmAlloc> Table<A> {
             objects: Slab::new(),
             retired: Slab::new(),
             aliases: Slab::new(),
+            export_key: 0,
         }
     }
 
@@ -326,6 +329,38 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// The reference an export (`NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD`) holds on a `0xde` object, like the
+    /// stock export's own reference to the resource: an alias under a key of its own (client 0), so imports reach
+    /// the exported object after its handle was freed or reused. `Ok(None)` for no RUSD object here; the key goes
+    /// with [`Self::remove_object`] when the export is replaced or its file closes.
+    pub fn add_export_ref(
+        &mut self,
+        client: u32,
+        handle: u32,
+    ) -> Result<Option<(u32, u32)>, NvStatus> {
+        if self.object_slot(client, handle).is_none() {
+            return Ok(None);
+        }
+        let mut key = self.export_key;
+        for _ in 0..=self.aliases.len() + self.objects.len() {
+            key = key.wrapping_add(1).max(1);
+            let used = self.alias_slot(0, key).is_some()
+                || self
+                    .objects
+                    .iter()
+                    .flatten()
+                    .any(|o| o.client == 0 && o.handle == key);
+            if !used {
+                self.export_key = key;
+                return match self.add_alias(client, handle, 0, key) {
+                    status::OK => Ok(Some((0, key))),
+                    st => Err(st),
+                };
+            }
+        }
+        Err(status::INSUFFICIENT_RESOURCES)
+    }
+
     /// The GPU of a `0xde` object that maps a buffer.
     pub fn object_gpu(&self, client: u32, handle: u32) -> Option<u32> {
         let slot = self.object_slot(client, handle)?;
@@ -432,10 +467,8 @@ impl<A: RmAlloc> Table<A> {
         let Some(o) = self.objects.as_slice()[slot] else {
             return status::INVALID_STATE;
         };
-        // nothing to change, unless GSP-RM may poll something else after an unconfirmed request
-        if o.mask == mask && !self.unconfirmed(o.gpu) {
-            return status::OK;
-        }
+        // an unchanged mask goes through the helper too: `send_rpc` sends nothing while GSP-RM's confirmed state
+        // is the aggregate, and repairs it otherwise (an unconfirmed request, a cleanup out of retries)
         let (gpu, original) = (o.gpu, o.mask);
         if let Some(o) = self.objects.as_mut_slice()[slot].as_mut() {
             o.mask = mask;
@@ -493,24 +526,13 @@ impl<A: RmAlloc> Table<A> {
             }
             return st;
         }
-        // another object holds the shorter global interval, or nothing changes (unless GSP-RM's state is unknown
-        // after an unconfirmed request: then the union is sent again)
-        if ((global < client_original && global < input) || global == input)
-            && !self.unconfirmed(o.gpu)
-        {
-            return status::OK;
-        }
-        // this object held the global interval and asks for a longer one: the minimum over all objects again
+        // otherwise the minimum over all objects again; when another object holds the shorter global interval or
+        // nothing changes, `send_rpc` sends nothing unless GSP-RM's state needs the repair
         let st = self.helper(o.gpu, send);
         if st != status::OK {
             self.set_object_interval(slot, client_original);
         }
         st
-    }
-
-    /// Whether GSP-RM's poll state for `gpu` is unknown after an [`UNCONFIRMED`] request.
-    fn unconfirmed(&self, gpu: u32) -> bool {
-        self.buffer(gpu).is_some_and(|b| b.unconfirmed)
     }
 
     fn set_object_interval(&mut self, slot: usize, interval_ms: u32) {

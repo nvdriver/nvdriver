@@ -2049,6 +2049,9 @@ pub trait OsMemory {
     /// Drops one RM-object reference on a driver-owned shared `OsToken` without marking the
     /// underlying driver allocation as freed.
     fn release_shared_pages(&mut self, _pages: OsToken) {}
+    /// Leaves `pages` allocated for good: a device may still write them, so no later path, module unload
+    /// included, may hand them back.
+    fn abandon_pages(&mut self, _gpu: u32, _pages: OsToken) {}
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
     fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus>;
     /// The address of the kernel mapping [`Self::kernel_map`] made. A provider that does
