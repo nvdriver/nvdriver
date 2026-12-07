@@ -73,6 +73,19 @@ static int fork_with_writer_locked(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "incomplete-child") == 0) {
+        emit(1, 0x11, 16);
+        pid_t child = fork();
+        if (child == 0) {
+            if (setenv("NV_CAPTURE_FIXTURE_INTERRUPT_IOCTL", "1", 1))
+                _exit(2);
+            emit(1, 0x22, 8);
+            _exit(3);
+        }
+        int status;
+        return child > 0 && waitpid(child, &status, 0) == child
+            && WIFEXITED(status) && WEXITSTATUS(status) == 23 ? 0 : 4;
+    }
     if (argc == 2 && strcmp(argv[1], "fork-contended") == 0)
         return fork_with_writer_locked();
     if (argc == 2 && strcmp(argv[1], "fork-handlers") == 0) {

@@ -79,7 +79,7 @@ class CaptureTests(unittest.TestCase):
             result = subprocess.run([workload, "small-only"], env=supervised, timeout=5,
                                     capture_output=True, check=True)
             self.assertEqual(result.stderr, b"")
-            self.assertEqual(status.read_text(), "NV_CAPTURE_OK\n")
+            self.assertEqual(status.read_text(), "NV_CAPTURE_BEGIN\nNV_CAPTURE_OK\n")
             trace.unlink()
             status.write_text("")
             result = subprocess.run([workload, "small-only"],
@@ -87,6 +87,12 @@ class CaptureTests(unittest.TestCase):
                                     timeout=5, capture_output=True, check=True)
             self.assertIn(b"NV_CAPTURE_ERROR:", result.stderr)
             self.assertEqual(status.read_text(), "")
+            trace.unlink()
+            result = subprocess.run([workload, "incomplete-child"], env=supervised,
+                                    timeout=5, capture_output=True, check=True)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(len(trace.read_text().splitlines()), 1)
+            self.assertEqual(status.read_text(), "NV_CAPTURE_BEGIN\nNV_CAPTURE_OK\nNV_CAPTURE_BEGIN\n")
             for mode, payloads in (
                 ("fork-handlers", [(0x11, 16), (0xdd, 8), (0xee, 8)]),
                 ("fork-contended", [(0x11, 16), (0xee, 8), (0x77, 8)]),
@@ -160,14 +166,18 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
             self.assertTrue(trace.is_symlink())
             completed_record = ('printf "{}\\n" > "$NV_CAPTURE_OUT"; '
-                                'printf "NV_CAPTURE_OK\\n" > "$NV_CAPTURE_STATUS"; ')
+                                'printf "NV_CAPTURE_BEGIN\\nNV_CAPTURE_OK\\n" > "$NV_CAPTURE_STATUS"; ')
             for script in ('printf "{}\\n" > "$NV_CAPTURE_OUT"',
-                           completed_record + 'echo "NV_CAPTURE_ERROR: simulated" >&2'):
+                           completed_record + 'echo "NV_CAPTURE_ERROR: simulated" >&2',
+                           completed_record + 'echo NV_CAPTURE_BEGIN >> "$NV_CAPTURE_STATUS"'):
                 result = subprocess.run(command + [script], env=env, timeout=10, capture_output=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertTrue(trace.is_symlink())
-            subprocess.run(command + [completed_record + 'echo retained'],
+            subprocess.run(command + [
+                completed_record + 'echo retained; (exec 8<&-; sleep 1; echo late; echo late >&2) &'
+            ],
                            env=env, timeout=10, check=True, capture_output=True)
+            subprocess.run(["sleep", "1.1"], check=True, timeout=3)
             self.assertFalse(trace.is_symlink())
             self.assertEqual(trace.read_text(), "{}\n")
             self.assertEqual(trace.stat().st_mode & 0o777, 0o600)
@@ -178,7 +188,7 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual((captures / "sample.stdout").read_text(), "retained\n")
             self.assertEqual((captures / "sample.stderr").read_text(), "")
             failed_logs = list(captures.glob("sample.failed.*/stderr"))
-            self.assertEqual(len(failed_logs), 5)
+            self.assertEqual(len(failed_logs), 6)
             rejected_log = next(path for path in failed_logs if path.read_text() == "error\n")
             self.assertIn(str(rejected_log.parent.relative_to(work)), rejected.stderr.decode())
 
@@ -213,7 +223,7 @@ class CaptureTests(unittest.TestCase):
             mv.unlink()
 
             for child in (
-                'sleep 2 >/dev/null 2>&1 &',
+                '(sleep 2; echo late; echo late >&2) &',
                 'exec 7>>"$NV_CAPTURE_OUT"; flock -s 7 || exit; '
                 '(exec 8<&-; sleep 2; echo late >&7) >/dev/null 2>&1 &',
             ):
@@ -225,6 +235,9 @@ class CaptureTests(unittest.TestCase):
             active_failures = [state for state in captures.glob("sample.failed.*/status")
                                if "writer remained active" in state.read_text()]
             self.assertEqual(len(active_failures), 2)
+            for state in active_failures:
+                self.assertEqual(state.with_name("stdout").read_text(), "")
+                self.assertEqual(state.with_name("stderr").read_text(), "")
 
 
 if __name__ == "__main__":

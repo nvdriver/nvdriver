@@ -72,6 +72,8 @@ int ioctl(int fd, unsigned long request, ...)
     if (fd != FAKE_FD || (request & 0xff) != 0x2a)
         abort();
     ioctl_seen = 1;
+    if (getenv("NV_CAPTURE_FIXTURE_INTERRUPT_IOCTL"))
+        _exit(23);
     if (getenv("NV_CAPTURE_FIXTURE_ERRNO_ONLY")) {
         errno = EFAULT;
         return -1;

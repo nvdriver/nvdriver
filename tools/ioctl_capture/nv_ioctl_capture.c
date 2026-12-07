@@ -47,7 +47,6 @@ static pthread_once_t output_once = PTHREAD_ONCE_INIT;
 static atomic_ulong seq;
 static int (*real_ioctl)(int, unsigned long, ...);
 static atomic_int output_failed;
-static atomic_int first_record_written;
 
 static void resolve_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
@@ -272,7 +271,14 @@ int ioctl(int fd, unsigned long req, ...) {
             nv = 1;
     }
     if (nv) pthread_once(&output_once, open_output);
-    if (!nv || capture_fd < 0) {
+    int recording = nv && capture_fd >= 0 && !atomic_load_explicit(&output_failed, memory_order_relaxed);
+    /* Record work before entering the ioctl. Process exit closes the locks,
+     * so a started record stays visible even if the process cannot finish it. */
+    if (recording && status_fd >= 0 && !write_status("NV_CAPTURE_BEGIN\n")) {
+        report_output_error(EIO);
+        recording = 0;
+    }
+    if (!recording) {
         errno = entry_errno;
         return real_ioctl ? real_ioctl(fd, req, arg) : syscall(SYS_ioctl, fd, req, arg);
     }
@@ -347,7 +353,7 @@ int ioctl(int fd, unsigned long req, ...) {
         int write_err = append_record(buffer, (size_t)(dst - buffer), pid);
         if (write_err) {
             report_output_error(write_err);
-        } else if (status_fd >= 0 && !atomic_exchange_explicit(&first_record_written, 1, memory_order_relaxed)) {
+        } else if (status_fd >= 0) {
             if (!write_status("NV_CAPTURE_OK\n")) report_output_error(EIO);
         }
     }

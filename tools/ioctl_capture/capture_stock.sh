@@ -47,7 +47,7 @@ publish_capture() (
         trap '' HUP INT TERM
         rollback_failed=0
         for original in $attempted; do
-            staged="$build/$original"
+            staged="$build/$original.snapshot"
             [ "$original" != jsonl ] || staged="$trace"
             [ ! -e "$staged" ] || continue
             backup="$previous/$original"
@@ -67,7 +67,7 @@ publish_capture() (
     }
     trap rollback HUP INT TERM
     for part in stdout stderr jsonl; do
-        source="$build/$part"
+        source="$build/$part.snapshot"
         [ "$part" != jsonl ] || source="$trace"
         attempted="$part $attempted"
         mv -fT -- "$source" "$out.$part" || rollback
@@ -140,7 +140,9 @@ run)
     out=captures/$name
     mkdir -p -- "${out%/*}" || exit 2
     build=$(mktemp -d "${out%/*}/.capture.XXXXXXXX") || exit 2
-    trap 'rm -f -- "$build/nv_ioctl_capture.so" "$build/trace.jsonl" "$build/stdout" "$build/stderr" "$build/status" "$build/writers"; rmdir -- "$build"' EXIT
+    trap 'rm -f -- "$build/nv_ioctl_capture.so" "$build/trace.jsonl" "$build/writers" \
+        "$build/stdout" "$build/stderr" "$build/status" \
+        "$build/stdout.snapshot" "$build/stderr.snapshot" "$build/status.snapshot"; rmdir -- "$build"' EXIT
     trap 'exit 1' HUP INT TERM
     shim="$build/nv_ioctl_capture.so"
     if [ "${NV_CAPTURE_IO_URING:-0}" = 1 ]; then
@@ -190,6 +192,12 @@ run)
     if [ "$writers_done" -eq 1 ]; then
         records=$(wc -l < "$trace") || exit 2
     fi
+    # A descendant may still hold a log descriptor. Copy the observed length
+    # into a new file so later writes cannot alter published diagnostics.
+    for part in stdout stderr status; do
+        bytes=$(stat -c %s -- "$build/$part") || exit 2
+        head -c "$bytes" -- "$build/$part" > "$build/$part.snapshot" || exit 2
+    done
     echo "exit=$status records=$records"
     result=$status
     case "$status" in
@@ -201,18 +209,23 @@ run)
             ;;
     esac
     if [ "$result" -eq 0 ]; then
-        grep -F -- 'NV_CAPTURE_ERROR:' "$build/stderr" >/dev/null
+        grep -F -- 'NV_CAPTURE_ERROR:' "$build/stderr.snapshot" >/dev/null
         diagnostics=$?
         if [ "$records" -eq 0 ] || [ "$writers_done" -eq 0 ] || [ "$diagnostics" -ne 1 ] ||
-            ! awk '$0 != "NV_CAPTURE_OK" { bad = 1 } END { exit (bad || NR == 0) }' "$build/status"; then
+            ! awk -v records="$records" '
+                $0 == "NV_CAPTURE_BEGIN" { started++; next }
+                $0 == "NV_CAPTURE_OK" { finished++; next }
+                { bad = 1 }
+                END { exit (bad || started != records || finished != records) }
+            ' "$build/status.snapshot"; then
             result=1
         fi
     fi
     if [ "$result" -ne 0 ]; then
         failed=$(mktemp -d "$out.failed.XXXXXXXX") || exit 2
-        mv -fT -- "$build/stdout" "$failed/stdout" || exit 2
-        mv -fT -- "$build/stderr" "$failed/stderr" || exit 2
-        mv -fT -- "$build/status" "$failed/status" || exit 2
+        mv -fT -- "$build/stdout.snapshot" "$failed/stdout" || exit 2
+        mv -fT -- "$build/stderr.snapshot" "$failed/stderr" || exit 2
+        mv -fT -- "$build/status.snapshot" "$failed/status" || exit 2
         echo "capture failed: $name (see logs and status in $failed)" >&2
         exit "$result"
     fi
