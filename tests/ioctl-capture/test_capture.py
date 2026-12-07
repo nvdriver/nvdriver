@@ -28,7 +28,7 @@ class CaptureTests(unittest.TestCase):
             subprocess.run(cc + ["-shared", "-fPIC", "-pthread", str(SOURCE), *probe,
                                  "-o", str(shim), "-ldl", *flags], check=True)
             subprocess.run(cc + ["-shared", "-fPIC", str(FIXTURES / "fixture.c"), "-o", str(fixture)], check=True)
-            subprocess.run(cc + [str(FIXTURES / "workload.c"), "-o", str(workload)], check=True)
+            subprocess.run(cc + ["-pthread", str(FIXTURES / "workload.c"), "-o", str(workload)], check=True)
             env = dict(os.environ, NV_CAPTURE_OUT=str(trace), LD_PRELOAD=f"{shim}:{fixture}")
             result = subprocess.run([workload], env=env, timeout=20, capture_output=True, check=True)
             self.assertNotIn(b"NV_CAPTURE_ERROR", result.stderr)
@@ -72,6 +72,12 @@ class CaptureTests(unittest.TestCase):
                                     timeout=20, capture_output=True, check=True)
             self.assertIn(b"NV_CAPTURE_ERROR:", result.stderr)
             self.assertEqual(trace.read_text(), "")
+            for mode, sizes in (("fork-handlers", [16, 8, 8]), ("exec", [65536])):
+                trace.unlink()
+                result = subprocess.run([workload, mode], env=env, timeout=5, capture_output=True, check=True)
+                self.assertNotIn(b"NV_CAPTURE_ERROR:", result.stderr)
+                records = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertEqual([len(bytes.fromhex(row["pout"])) for row in records], sizes)
 
     def test_sync_capture(self):
         self.check_capture([])

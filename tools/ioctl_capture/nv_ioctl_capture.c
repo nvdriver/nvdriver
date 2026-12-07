@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,23 +36,22 @@ enum {
 };
 static int capture_fd = -1;
 static int regular_output;
+static pid_t capture_owner;
 static char record[RECORD_BYTES];
+static _Thread_local char forked_record[RECORD_BYTES];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
 static pthread_once_t output_once = PTHREAD_ONCE_INIT;
-static unsigned long seq;
+static atomic_ulong seq;
 static int (*real_ioctl)(int, unsigned long, ...);
-static int output_failed;
-static _Thread_local int saved_fork_errno;
-static _Thread_local int saved_fork_cancel;
+static atomic_int output_failed;
 
 static void resolve_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
 static void report_output_error(int err) {
-    if (!output_failed) {
-        output_failed = 1;
+    if (!atomic_exchange_explicit(&output_failed, 1, memory_order_relaxed)) {
         dprintf(STDERR_FILENO, "NV_CAPTURE_ERROR: capturing trace: %s\n", strerror(err));
     }
 }
@@ -81,6 +81,7 @@ static void close_ring(void) {
 }
 
 static void finish_ring(void) {
+    if (capture_owner != getpid()) return;
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
     pthread_mutex_lock(&lock);
@@ -104,13 +105,12 @@ static int start_ring(void) {
     }
     return ring_active;
 }
-
-static int append_with_ring(size_t len) {
+static int append_with_ring(const char *buffer, size_t len) {
     /* Complete each append before returning to the workload. _exit() and
      * exec can both bypass normal exit handlers. */
     struct io_uring_sqe *sqe = io_uring_get_sqe(&capture_ring);
     if (!sqe) return EIO;
-    io_uring_prep_write(sqe, capture_fd, record, len, (uint64_t)-1);
+    io_uring_prep_write(sqe, capture_fd, buffer, len, (uint64_t)-1);
     int rc;
     do rc = io_uring_submit_and_wait(&capture_ring, 1); while (rc == -EINTR);
     if (rc < 0) return -rc;
@@ -123,9 +123,9 @@ static int append_with_ring(size_t len) {
     if (rc == -EOPNOTSUPP) {
         dprintf(STDERR_FILENO, "NV_CAPTURE: io_uring unavailable: trace writes are unsupported\n");
         close_ring();
-        return append_bytes(record, len);
+        return append_bytes(buffer, len);
     }
-    if (rc == -EINTR) return append_bytes(record, len);
+    if (rc == -EINTR) return append_bytes(buffer, len);
     if (rc < 0) return -rc;
     /* A suffix would be a separate append and could cross another writer's
      * record. Treat a short regular-file write as an incomplete trace. */
@@ -133,26 +133,14 @@ static int append_with_ring(size_t len) {
 }
 #endif
 
-static int append_record(size_t len, pid_t pid) {
+static int append_record(const char *buffer, size_t len, pid_t pid) {
 #ifdef NV_CAPTURE_IO_URING
     if (len >= RING_MIN_RECORD_BYTES && ring_owner == pid && (ring_active || start_ring()))
-        return append_with_ring(len);
+        return append_with_ring(buffer, len);
 #else
     (void)pid;
 #endif
-    return append_bytes(record, len);
-}
-
-static void before_fork(void) {
-    saved_fork_errno = errno;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &saved_fork_cancel);
-    pthread_mutex_lock(&lock);
-}
-
-static void after_fork(void) {
-    pthread_mutex_unlock(&lock);
-    pthread_setcancelstate(saved_fork_cancel, NULL);
-    errno = saved_fork_errno;
+    return append_bytes(buffer, len);
 }
 
 static void open_output(void) {
@@ -175,15 +163,10 @@ static void open_output(void) {
         close(fd);
         return;
     }
-    int err = pthread_atfork(before_fork, after_fork, after_fork);
-    if (err) {
-        report_output_error(err);
-        close(fd);
-        return;
-    }
+    capture_owner = getpid();
     capture_fd = fd;
 #ifdef NV_CAPTURE_IO_URING
-    if (path) ring_owner = getpid();
+    if (path) ring_owner = capture_owner;
 #endif
 }
 
@@ -296,15 +279,20 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t pout_n = plen ? safe_read(pid, (void *)(uintptr_t)pptr, pout, plen) : 0;
     int cancel_state;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state);
-    pthread_mutex_lock(&lock);
+    /* A forked process uses its own scratch buffer and the append descriptor.
+     * Its handlers may run while the parent's writer mutex is held. */
+    int owns_writer = pid == capture_owner;
+    char *buffer = owns_writer ? record : forked_record;
+    if (owns_writer) pthread_mutex_lock(&lock);
     if (required_output && (top_in_n != size || top_out_n != size ||
                             (pptr && pout_n != params_size))) {
         report_output_error(EFAULT);
     }
-    if (!output_failed) {
+    if (!atomic_load_explicit(&output_failed, memory_order_relaxed)) {
         /* Fixed-width numeric fields fit the 512-byte metadata budget. */
-        char *dst = record + sprintf(record, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
-                                     seq++, (long)syscall(SYS_gettid));
+        unsigned long sequence = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed);
+        char *dst = buffer + sprintf(buffer, "{\"seq\":%lu,\"tid\":%ld,\"dev\":\"",
+                                     sequence, (long)syscall(SYS_gettid));
         dst = json_path(dst, (const unsigned char *)dev);
         dst += sprintf(dst, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
                        req, nr, rc, rc < 0 ? err : 0);
@@ -315,10 +303,10 @@ int ioctl(int fd, unsigned long req, ...) {
             dst = hex(literal(dst, "\",\"pout\":\""), pout, pout_n);
         }
         dst = literal(dst, "\"}\n");
-        int write_err = append_record((size_t)(dst - record), pid);
+        int write_err = append_record(buffer, (size_t)(dst - buffer), pid);
         if (write_err) report_output_error(write_err);
     }
-    pthread_mutex_unlock(&lock);
+    if (owns_writer) pthread_mutex_unlock(&lock);
     pthread_setcancelstate(cancel_state, NULL);
     errno = err;
     return rc;

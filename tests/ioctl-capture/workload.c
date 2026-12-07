@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,8 +29,33 @@ static void late_ioctl(void)
     emit(1, 0xcc, 8);
 }
 
+static void prepare_fork(void)
+{
+    emit(1, 0xdd, 8);
+}
+
+static void child_after_fork(void)
+{
+    emit(1, 0xee, 8);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "fork-handlers") == 0) {
+        if (pthread_atfork(prepare_fork, NULL, child_after_fork))
+            return 2;
+        emit(1, 0x11, 16);
+        pid_t child = fork();
+        if (child == 0)
+            _exit(0);
+        int status;
+        return child > 0 && waitpid(child, &status, 0) == child && status == 0 ? 0 : 3;
+    }
+    if (argc == 2 && strcmp(argv[1], "exec") == 0) {
+        emit(1, 0x11, PAYLOAD);
+        execl("/bin/true", "true", (char *)NULL);
+        return 4;
+    }
     if (argc == 2 && strcmp(argv[1], "small-only") == 0) {
         emit(1, 0x22, 4096);
         _exit(0);
