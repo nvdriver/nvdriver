@@ -69,6 +69,9 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/ioctl-capture
 	cd $(ROOT) && python3 -m unittest discover -s tests/vm
+	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
+	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
+	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
 	else \

@@ -4984,13 +4984,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         os_record = rec_os.serial;
                     }
                 }
-                let Some(cur) = self.classes.read_semsurf_value(&rec, index, os) else {
-                    return status::INVALID_STATE;
+                let cur = match self.classes.read_semsurf_value(&rec, index, os) {
+                    Ok(v) => v,
+                    Err(st) => return st,
                 };
                 if cur >= wait_val {
                     if new_val != 0 && new_val > cur {
-                        if !self.classes.write_semsurf_value(&rec, index, new_val, os) {
-                            return status::INVALID_STATE;
+                        if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os)
+                        {
+                            return st;
                         }
                     }
                     // Match 580.178.04 `semsurfCtrlCmdRegisterWaiter_IMPL` (`0x26c4ca..0x26c4d9`):
@@ -5015,12 +5017,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_arg,
                     os_record,
                     order: 0,
+                    threshold_pending: false,
                 };
-                if !self.classes.add_semsurf_waiter(waiter) {
-                    return status::NO_MEMORY;
-                }
-                self.classes.update_semsurf_threshold(&rec, index, os);
-                status::OK
+                self.classes.register_semsurf_waiter(&rec, waiter, os)
             }
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (16 B):
             // +0x00 index (u64), +0x08 newValue (u64).
@@ -5033,8 +5032,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if index >= slot_count {
                     return NvStatus(0x2c); // NV_ERR_OUT_OF_RANGE
                 }
-                if !self.classes.write_semsurf_value(&rec, index, new_val, os) {
-                    return status::INVALID_STATE;
+                if let Err(st) = self.classes.write_semsurf_value(&rec, index, new_val, os) {
+                    return st;
                 }
                 status::OK
             }
