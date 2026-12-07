@@ -43,7 +43,7 @@ class AuditBadPatternsTests(unittest.TestCase):
                 '}\n'
             )
             _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
-            self.assertEqual([(section, line) for section, _, line, _, _ in hits], [("P", 3), ("P", 4)])
+            self.assertEqual([(hit.section, hit.line) for hit in hits], [("P", 3), ("P", 4)])
 
     def test_unreadable_source_fails_scan(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -159,7 +159,7 @@ class AuditBadPatternsTests(unittest.TestCase):
                 + "\n"
             )
             by_pat, hits, _ = abp.scan(True, root=root, src_trees=(src,))
-            b_lines = [lineno for sec, _p, lineno, _t, _pat in hits if sec == "B"]
+            b_lines = [hit.line for hit in hits if hit.section == "B"]
             self.assertEqual(b_lines, [2, 4])
             self.assertEqual(sum(by_pat["B"].values()), 2)
 
@@ -246,7 +246,7 @@ class AuditBadPatternsTests(unittest.TestCase):
                 + "\n"
             )
             by_pat, hits, _ = abp.scan(True, root=root, src_trees=(src,))
-            b_lines = [lineno for sec, _p, lineno, _t, _pat in hits if sec == "B"]
+            b_lines = [hit.line for hit in hits if hit.section == "B"]
             self.assertEqual(b_lines, [2, 3])
             self.assertEqual(sum(by_pat["B"].values()), 2)
 
@@ -283,7 +283,7 @@ class AuditBadPatternsTests(unittest.TestCase):
             )
             q_hits = abp.scan_cargo_manifest(manifest, root=root)
             self.assertEqual(
-                [(lineno, kind) for _s, _p, lineno, _t, kind in q_hits],
+                [(hit.line, hit.rule) for hit in q_hits],
                 [(11, "unpinned git"), (13, "wildcard"), (20, "unpinned git")],
             )
 
@@ -623,6 +623,77 @@ class AuditBadPatternsTests(unittest.TestCase):
                     _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
                     self.assertEqual([(h[2], h[4]) for h in hits], [(expected_line, "unpinned git")])
 
+    def test_cargo_checks_inline_parent_tables_wildcards_and_replacements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").touch()
+            (src.parent / "Cargo.toml").write_text(
+                'workspace = { dependencies = { any = "x", bounded = "1.*" } }\n'
+                'target = { "cfg(unix)" = { dev_dependencies = { utils = " * " } } }\n'
+                'replace = { "demo:1.0.0" = { git = "https://example.com/demo" } }\n'
+                '[package]\nname = "fixture"\nversion = "0.1.0"\n'
+                '[package.metadata]\nworkspace = { dependencies = { ignored = "X" } }\n'
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(h.line, h.rule) for h in hits],
+                             [(1, "wildcard"), (2, "wildcard"), (3, "unpinned git")])
+
+    def test_long_discarded_expression_can_propagate_after_an_array(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            entries = "    1,\n" * 50
+            (src / "lib.rs").write_text(
+                "fn caller() -> Result<(), Error> {\n"
+                f"let _ = work([\n{entries}])?;\n"
+                f"let _ = work([\n{entries}]);\n"
+                "Ok(())\n}\n"
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(h.line, h.rule) for h in hits], [(54, abp.DISCARD_BINDING)])
+
+    def test_nested_cfg_attr_lints_obey_production_conditions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                '#[cfg_attr(unix, allow(dead_code), cfg_attr(not(test), deny(unused)))]\n'
+                'fn live() {}\n'
+                '#[cfg_attr(test, allow(dead_code))] fn also_live() {}\n'
+                '#[cfg(test)] #[cfg_attr(unix, allow(dead_code))] fn test_helper() {}\n'
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(h.line, h.rule) for h in hits], [(1, "allow"), (1, "deny")])
+
+    def test_module_and_include_paths_follow_rust_declarations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                '#[path = "renamed.rs"] mod exports;\n'
+                '#[cfg_attr(feature = "special", path = "alternate.rs")] mod platform;\n'
+                '#[cfg_attr(test, path = "dev.rs")] mod fallback;\n'
+                'mod r#type; include!("sha\\u{72}ed.rs");\n'
+                '#[cfg(test)] mod tests { include!("child.rs"); include!("alternate.rs");\n'
+                '    include!("type.rs"); include!("shared.rs"); }\n'
+                'fn caller() { crate::exports::launch(); crate::r#type::r#match(); }\n'
+            )
+            (src / "renamed.rs").write_text(
+                'mod child; pub fn r#yield() {} pub use self::r#yield as launch;\n'
+            )
+            (src / "type.rs").write_text('pub fn r#match() { panic!(); } pub fn r#await() {}\n')
+            for name in ("child", "alternate", "platform", "fallback", "shared", "dev"):
+                (src / f"{name}.rs").write_text("fn local() { panic!(); }\n")
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual({Path(hit.path).name for hit in hits},
+                             {"child.rs", "alternate.rs", "platform.rs", "fallback.rs", "shared.rs", "type.rs"})
+            self.assertEqual([name for name, _, _ in reachability.scan(root)], ["await"])
+
     def test_reachability_resolves_only_the_qualified_reexport(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -678,14 +749,51 @@ class AuditBadPatternsTests(unittest.TestCase):
                     self.assertIn(str(path), error.getvalue())
             self.assertEqual(baseline.read_text(), "{truncated")
 
+    def test_baseline_uses_the_rule_and_the_complete_expression(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            source = src / "lib.rs"
+            original = "let _ =\n    first();\n"
+            source.write_text(original)
+            baseline = root / "baseline.json"
+            scan = abp.scan
+            _, hits, _ = scan(True, root=root, src_trees=(src,))
+            abp.write_baseline(baseline, hits, production=True)
+            hit, = hits
+            self.assertNotEqual(abp.baseline_key(hit), abp.baseline_key(hit._replace(rule="different rule")))
+            args = ["--production", "--baseline", "--baseline-file", str(baseline)]
+            with (mock.patch.object(abp, "scan", side_effect=lambda production: scan(production, root, (src,))),
+                  mock.patch.object(abp, "run_reachability", return_value=("[R] 0", [], 0)),
+                  mock.patch("sys.stdout", new_callable=io.StringIO) as output):
+                source.write_text("// Unrelated line above the same expression.\n" + original)
+                self.assertEqual(abp.main([*args, "--strict"]), 0)
+                source.write_text(original.replace("first", "second"))
+                self.assertEqual(abp.main([*args, "--strict"]), 1)
+                self.assertEqual(abp.main(args), 0)
+                self.assertIn("Baseline differs (1 new, 1 unused)", output.getvalue())
+
+    def test_strict_and_write_require_both_production_source_trees(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missing = root / "missing"
+            baseline = root / "baseline.json"
+            with (mock.patch.object(abp, "SRC_TREES", (root, missing)),
+                  mock.patch.object(abp, "scan") as scan,
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as error):
+                for flag in ("--strict", "--write-baseline"):
+                    self.assertEqual(abp.main(["--production", flag, "--baseline-file", str(baseline)]), 2)
+                scan.assert_not_called()
+                self.assertIn(str(missing), error.getvalue())
+            self.assertFalse(baseline.exists())
+
     def test_baseline_multiset_counts_preserved_in_section_and_summary(self):
-        hits = [
-            ("B", "src/a.rs", 10, "let _ = work();", r"let[ \t]+_[ \t]*="),
-            ("B", "src/a.rs", 20, "let _ = work();", r"let[ \t]+_[ \t]*="),
-        ]
+        hit = abp.Hit("B", "src/a.rs", 10, "let _ = work();", abp.DISCARD_BINDING, "let _ = work();")
+        hits = [hit, hit._replace(line=20)]
         by_pattern = {s: Counter() for s in abp.SECTIONS}
-        by_pattern["B"][r"let[ \t]+_[ \t]*="] = 2
-        baseline = Counter({("B", "src/a.rs", "let _ = work();"): 1})
+        by_pattern["B"][hit.rule] = 2
+        baseline = Counter({abp.baseline_key(hit): 1})
         current = Counter(abp.baseline_key(h) for h in hits)
         new_counts = current - baseline
 
