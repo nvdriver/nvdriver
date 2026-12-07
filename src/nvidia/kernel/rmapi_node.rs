@@ -414,11 +414,11 @@ pub(crate) fn bar1_identity_base(gpu_id: u32) -> u64 {
     }
 }
 
-/// Returns the PCIe bus physical base of `gpu_id`'s BAR1 identity window
-/// (`bar1_phys + bar1_identity_base`) for direct hardware PCIe BAR1 P2P mappings.
+/// CPU resource address of the BAR1 identity window. The PCI registration
+/// records `pci_resource_start(pdev, 1)` as `bar1_phys`.
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(dead_code)]
-pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
+pub(crate) unsafe fn bar1_identity_resource_start(gpu_id: u32) -> Option<u64> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -438,7 +438,11 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Option<u8> {
     unsafe {
-        if local_gpu == 0 || remote_gpu == 0 || local_gpu == remote_gpu {
+        if local_gpu == 0
+            || remote_gpu == 0
+            || local_gpu == remote_gpu
+            || pcie_peer_denied(local_gpu, remote_gpu)
+        {
             return None;
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -480,6 +484,21 @@ pub(crate) unsafe fn p2p_peer_ids(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> 
     None
 }
 
+pub(crate) fn pcie_peers_forced_off() -> bool {
+    unsafe extern "C" {
+        fn nv_rs_pcie_peers_forced_off() -> bool;
+    }
+    unsafe { nv_rs_pcie_peers_forced_off() }
+}
+
+pub(crate) fn pcie_peer_denied(local: u32, remote: u32) -> bool {
+    local != 0
+        && remote != 0
+        && local != remote
+        && pcie_peers_forced_off()
+        && unsafe { nvlink_link_count(local, remote) == 0 || nvlink_link_count(remote, local) == 0 }
+}
+
 /// Returns the number of ACTIVE NVLink 2.0 links from `gpu_a` to `gpu_b` (0 if PCIe-only).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn nvlink_link_count(gpu_a: u32, gpu_b: u32) -> u32 {
@@ -503,7 +522,7 @@ pub(crate) unsafe fn nvlink_link_count(_gpu_a: u32, _gpu_b: u32) -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
     unsafe {
-        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || pcie_peer_denied(gpu_a, gpu_b) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;
@@ -2346,11 +2365,18 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
             return;
         }
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
-        }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        let _ = flush_one_gpu_tlb(gpu_id, pdb_phys);
     }
+}
+
+/// A peer DMA mapping can be released only once this requester's invalidation completes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_one_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
+    crate::gsp_route::ga10x_flush(gpu_id).unwrap_or_else(|| unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .is_some_and(|engine| engine.flush_tlb(pdb_phys))
+    })
 }
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold

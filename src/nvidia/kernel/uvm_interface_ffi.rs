@@ -1705,7 +1705,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
         if to_write > 0 {
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
-                if let Some((is_video, _mem_gpu_id, token_or_vram, total_sz, _kind)) =
+                if let Some((is_video, mem_gpu_id, token_or_vram, total_sz, _kind)) =
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
                     if total_sz > 0 {
@@ -1717,6 +1717,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                         }
                     }
                     if is_video {
+                        if crate::rmapi_node::pcie_peer_denied(vas_gpu_id, mem_gpu_id) {
+                            return NV_ERR_NOT_SUPPORTED.0;
+                        }
                         if let Some(alloc_page_size) =
                             crate::rmapi_node::lookup_video_page_size(user_client, user_obj)
                         {
@@ -2982,36 +2985,35 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        let (peer_a, peer_b, nvlink_links) =
-            match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
-                (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
-                    let nvl = crate::rmapi_node::nvlink_link_count(g_a, g_b);
-                    match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
-                        Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl),
-                        None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl),
-                    }
-                }
-                _ => (INVALID_PEER_ID, INVALID_PEER_ID, 0),
-            };
-        let link = PeerLink {
-            link_type: if nvlink_links > 0 {
-                UvmLinkType::NvLink2
-            } else {
-                UvmLinkType::Pcie
-            },
-            peer_id_a_to_b: peer_a,
-            peer_id_b_to_a: peer_b,
-            egm_peer_id_a_to_b: INVALID_PEER_ID,
-            egm_peer_id_b_to_a: INVALID_PEER_ID,
-            optimal_write_ce_a: 0,
-            optimal_write_ce_b: 0,
-            total_line_rate_mbps: if nvlink_links > 0 {
-                nvlink_links * 25_781
-            } else {
-                16_000
-            },
-            bar1_dma_addr: [0; 2],
-            bar1_dma_size: [0; 2],
+        let (local, remote) = match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
+            (Some((a, _)), Some((b, _))) if a != 0 && b != 0 && a != b => (a, b),
+            _ => (0, 0),
+        };
+        let link = if crate::rmapi_node::pcie_peer_denied(local, remote) {
+            PeerLink {
+                bar1_dma_addr: [u64::MAX; 2],
+                ..PeerLink::none()
+            }
+        } else {
+            let nvlink_links = crate::rmapi_node::nvlink_link_count(local, remote);
+            let (peer_a, peer_b) = crate::rmapi_node::p2p_peer_ids(local, remote)
+                .map(|(a, b)| (u32::from(a), u32::from(b)))
+                .unwrap_or((INVALID_PEER_ID, INVALID_PEER_ID));
+            PeerLink {
+                link_type: if nvlink_links > 0 {
+                    UvmLinkType::NvLink2
+                } else {
+                    UvmLinkType::Pcie
+                },
+                peer_id_a_to_b: peer_a,
+                peer_id_b_to_a: peer_b,
+                total_line_rate_mbps: if nvlink_links > 0 {
+                    nvlink_links * 25_781
+                } else {
+                    16_000
+                },
+                ..PeerLink::none()
+            }
         };
         match iface.get_p2p_caps(dev_a, dev_b, link) {
             Ok(caps) => {

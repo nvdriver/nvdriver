@@ -853,15 +853,17 @@ MODULE_PARM_DESC(system_memory_pool_retain_mb,
                  "MiB of freed system memory pages to retain in pool on client close (0=trim all, -1=disable trim)");
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
-/*
- * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
- * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
- */
 static unsigned int force_p2p = 0x11;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
+                 "0 disables PCIe peer access between GPUs. Nonzero retains legacy read/write behavior "
+                 "(default 0x11), with bit 0x200 advertising atomics.");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+
+bool nv_rs_pcie_peers_forced_off(void)
+{
+    return force_p2p == 0;
+}
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:

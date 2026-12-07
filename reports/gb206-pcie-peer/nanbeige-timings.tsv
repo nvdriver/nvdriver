@@ -1,0 +1,126 @@
+configuration	phase	sample	tokens_per_second	elapsed_ns	boot	case
+Stock, tensor	pp512	1	1016.1469198882033	503864146	stock-and-sharing-off	stock/tensor-host-1
+Stock, tensor	pp4096	1	999.5521906133221	4097835049	stock-and-sharing-off	stock/tensor-host-1
+Stock, tensor	tg128	1	29.9835539948667	4269006937	stock-and-sharing-off	stock/tensor-host-1
+Stock, tensor	pp512	2	1023.635200981615	500178188	stock-and-sharing-off	stock/tensor-host-2
+Stock, tensor	pp4096	2	999.9294302734065	4096289074	stock-and-sharing-off	stock/tensor-host-2
+Stock, tensor	tg128	2	29.9112955130328	4279319829	stock-and-sharing-off	stock/tensor-host-2
+Stock, tensor	pp512	3	1015.2603163441291	504304159	stock-and-sharing-off	stock/tensor-host-3
+Stock, tensor	pp4096	3	995.3427661677299	4115165287	stock-and-sharing-off	stock/tensor-host-3
+Stock, tensor	tg128	3	29.92709147945451	4277061140	stock-and-sharing-off	stock/tensor-host-3
+Stock, tensor	pp512	4	1025.708467205567	499167177	stock-and-sharing-off	stock/tensor-host-4
+Stock, tensor	pp4096	4	992.30721871804	4127753908	stock-and-sharing-off	stock/tensor-host-4
+Stock, tensor	tg128	4	29.94525504391267	4274466850	stock-and-sharing-off	stock/tensor-host-4
+Stock, tensor	pp512	5	1008.9255266706526	507470558	stock-and-sharing-off	stock/tensor-host-5
+Stock, tensor	pp4096	5	992.1729128489704	4128312663	stock-and-sharing-off	stock/tensor-host-5
+Stock, tensor	tg128	5	29.891783065011094	4282113239	stock-and-sharing-off	stock/tensor-host-5
+Stock, tensor	pp16384	1	911.0457060601317	17983730005	stock-and-sharing-off	stock/tensor-host-long
+Stock, tensor	pp16384	2	908.9488792720512	18025216130	stock-and-sharing-off	stock/tensor-host-long
+Stock, tensor	pp16384	3	909.2011456939529	18020214864	stock-and-sharing-off	stock/tensor-host-long
+Stock, tensor	pp16384	4	908.5755583936979	18032622437	stock-and-sharing-off	stock/tensor-host-long
+Stock, tensor	pp16384	5	908.4246663154627	18035617710	stock-and-sharing-off	stock/tensor-host-long
+nvdriver off, tensor	pp512	1	1023.6589127556342	500166602	stock-and-sharing-off	off/tensor-host-1
+nvdriver off, tensor	pp4096	1	990.9624581875898	4133355372	stock-and-sharing-off	off/tensor-host-1
+nvdriver off, tensor	tg128	1	29.712903280605342	4307892729	stock-and-sharing-off	off/tensor-host-1
+nvdriver off, tensor	pp512	2	1019.566135260566	502174388	stock-and-sharing-off	off/tensor-host-2
+nvdriver off, tensor	pp4096	2	992.3503012611617	4127574703	stock-and-sharing-off	off/tensor-host-2
+nvdriver off, tensor	tg128	2	29.69123311694116	4311036847	stock-and-sharing-off	off/tensor-host-2
+nvdriver off, tensor	pp512	3	1011.0026570077895	506427947	stock-and-sharing-off	off/tensor-host-3
+nvdriver off, tensor	pp4096	3	989.552968719195	4139242799	stock-and-sharing-off	off/tensor-host-3
+nvdriver off, tensor	tg128	3	29.67652055863393	4313174105	stock-and-sharing-off	off/tensor-host-3
+nvdriver off, tensor	pp512	4	1012.9638961149178	505447432	stock-and-sharing-off	off/tensor-host-4
+nvdriver off, tensor	pp4096	4	981.6872757721766	4172408160	stock-and-sharing-off	off/tensor-host-4
+nvdriver off, tensor	tg128	4	29.69639444532886	4310287575	stock-and-sharing-off	off/tensor-host-4
+nvdriver off, tensor	pp512	5	1005.3134309862598	509293902	stock-and-sharing-off	off/tensor-host-5
+nvdriver off, tensor	pp4096	5	983.7255455048812	4163762971	stock-and-sharing-off	off/tensor-host-5
+nvdriver off, tensor	tg128	5	29.659165806015217	4315697914	stock-and-sharing-off	off/tensor-host-5
+nvdriver off, tensor	pp16384	1	906.4842463523357	18074224749	stock-and-sharing-off	off/tensor-host-long
+nvdriver off, tensor	pp16384	2	905.2052743152619	18099761971	stock-and-sharing-off	off/tensor-host-long
+nvdriver off, tensor	pp16384	3	905.1627728135121	18100611837	stock-and-sharing-off	off/tensor-host-long
+nvdriver off, tensor	pp16384	4	905.742017838501	18089036036	stock-and-sharing-off	off/tensor-host-long
+nvdriver off, tensor	pp16384	5	906.4878979876496	18074151940	stock-and-sharing-off	off/tensor-host-long
+nvdriver on, tensor, NCCL forced through RAM	pp512	1	1019.3325760289558	502289451	sharing-on	on/tensor-host-1
+nvdriver on, tensor, NCCL forced through RAM	pp4096	1	991.6116668827933	4130649262	sharing-on	on/tensor-host-1
+nvdriver on, tensor, NCCL forced through RAM	tg128	1	29.71288325080925	4307895633	sharing-on	on/tensor-host-1
+nvdriver on, tensor, NCCL forced through RAM	pp512	2	1024.7810737875059	499618907	sharing-on	on/tensor-host-2
+nvdriver on, tensor, NCCL forced through RAM	pp4096	2	991.8883717667669	4129496944	sharing-on	on/tensor-host-2
+nvdriver on, tensor, NCCL forced through RAM	tg128	2	29.725234833616575	4306105594	sharing-on	on/tensor-host-2
+nvdriver on, tensor, NCCL forced through RAM	pp512	3	1011.795462093005	506031129	sharing-on	on/tensor-host-3
+nvdriver on, tensor, NCCL forced through RAM	pp4096	3	987.5997712934003	4147429069	sharing-on	on/tensor-host-3
+nvdriver on, tensor, NCCL forced through RAM	tg128	3	29.740766792662814	4303856753	sharing-on	on/tensor-host-3
+nvdriver on, tensor, NCCL forced through RAM	pp512	4	1017.9807996533839	502956441	sharing-on	on/tensor-host-4
+nvdriver on, tensor, NCCL forced through RAM	pp4096	4	989.4084831577054	4139847262	sharing-on	on/tensor-host-4
+nvdriver on, tensor, NCCL forced through RAM	tg128	4	29.595315231771874	4325008840	sharing-on	on/tensor-host-4
+nvdriver on, tensor, NCCL forced through RAM	pp512	5	1009.2613905610141	507301681	sharing-on	on/tensor-host-5
+nvdriver on, tensor, NCCL forced through RAM	pp4096	5	981.6936881553258	4172380906	sharing-on	on/tensor-host-5
+nvdriver on, tensor, NCCL forced through RAM	tg128	5	29.627024035737296	4320379929	sharing-on	on/tensor-host-5
+nvdriver on, tensor, NCCL forced through RAM	pp16384	1	905.2456230436779	18098955226	sharing-on	on/tensor-host-long
+nvdriver on, tensor, NCCL forced through RAM	pp16384	2	906.5922333165347	18072071873	sharing-on	on/tensor-host-long
+nvdriver on, tensor, NCCL forced through RAM	pp16384	3	906.5142282078458	18073626966	sharing-on	on/tensor-host-long
+nvdriver on, tensor, NCCL forced through RAM	pp16384	4	904.9045780188118	18105776452	sharing-on	on/tensor-host-long
+nvdriver on, tensor, NCCL forced through RAM	pp16384	5	907.1389965730691	18061179226	sharing-on	on/tensor-host-long
+nvdriver on, tensor, direct NCCL	pp512	1	1140.5522217483906	448905355	sharing-on	on/tensor-direct-1
+nvdriver on, tensor, direct NCCL	pp4096	1	1112.3885782267678	3682166538	sharing-on	on/tensor-direct-1
+nvdriver on, tensor, direct NCCL	tg128	1	30.143106550755917	4246410362	sharing-on	on/tensor-direct-1
+nvdriver on, tensor, direct NCCL	pp512	2	1142.2903985356159	448222274	sharing-on	on/tensor-direct-2
+nvdriver on, tensor, direct NCCL	pp4096	2	1107.5739275750839	3698173005	sharing-on	on/tensor-direct-2
+nvdriver on, tensor, direct NCCL	tg128	2	30.144462260279564	4246219385	sharing-on	on/tensor-direct-2
+nvdriver on, tensor, direct NCCL	pp512	3	1138.2112339092334	449828630	sharing-on	on/tensor-direct-3
+nvdriver on, tensor, direct NCCL	pp4096	3	1107.039407317999	3699958622	sharing-on	on/tensor-direct-3
+nvdriver on, tensor, direct NCCL	tg128	3	30.11424752873421	4250479773	sharing-on	on/tensor-direct-3
+nvdriver on, tensor, direct NCCL	pp512	4	1139.972737017632	449133548	sharing-on	on/tensor-direct-4
+nvdriver on, tensor, direct NCCL	pp4096	4	1107.1125481799581	3699714186	sharing-on	on/tensor-direct-4
+nvdriver on, tensor, direct NCCL	tg128	4	30.12961188216796	4248312275	sharing-on	on/tensor-direct-4
+nvdriver on, tensor, direct NCCL	pp512	5	1138.5099661871434	449710600	sharing-on	on/tensor-direct-5
+nvdriver on, tensor, direct NCCL	pp4096	5	1108.6657656714663	3694530964	sharing-on	on/tensor-direct-5
+nvdriver on, tensor, direct NCCL	tg128	5	30.139335125815034	4246941728	sharing-on	on/tensor-direct-5
+nvdriver on, tensor, direct NCCL	pp16384	1	1003.8212973978215	16321630197	sharing-on	on/tensor-direct-long
+nvdriver on, tensor, direct NCCL	pp16384	2	1002.5972545010675	16341556818	sharing-on	on/tensor-direct-long
+nvdriver on, tensor, direct NCCL	pp16384	3	1002.194415940281	16348125413	sharing-on	on/tensor-direct-long
+nvdriver on, tensor, direct NCCL	pp16384	4	1004.5051886656388	16310518039	sharing-on	on/tensor-direct-long
+nvdriver on, tensor, direct NCCL	pp16384	5	1003.8660492988987	16320902586	sharing-on	on/tensor-direct-long
+Stock, layer	pp512	1	903.0921085354511	566941063	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp512	2	930.2608479398125	550383262	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp512	3	932.2767001470415	549193174	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp512	4	921.8727882424014	555391163	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp512	5	922.9830461606788	554723082	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp4096	1	1468.792076311976	2788686068	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp4096	2	1472.4648640827772	2781730213	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp4096	3	1468.0390780519185	2790116463	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp4096	4	1469.7870138276705	2786798333	stock-and-sharing-off	stock/layer-host
+Stock, layer	pp4096	5	1469.9913178458348	2786411015	stock-and-sharing-off	stock/layer-host
+Stock, layer	tg128	1	16.955757687865884	7549058105	stock-and-sharing-off	stock/layer-host
+Stock, layer	tg128	2	16.961847791428482	7546347637	stock-and-sharing-off	stock/layer-host
+Stock, layer	tg128	3	16.96308443008382	7545797495	stock-and-sharing-off	stock/layer-host
+Stock, layer	tg128	4	16.94707296686959	7552926706	stock-and-sharing-off	stock/layer-host
+Stock, layer	tg128	5	16.953723400448553	7549963921	stock-and-sharing-off	stock/layer-host
+nvdriver off, layer	pp512	1	903.4682469643864	566705030	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp512	2	919.3496084896722	556915449	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp512	3	922.0192179815127	555302959	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp512	4	920.115270531528	556452019	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp512	5	913.1367974142006	560704597	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp4096	1	1471.8755001459272	2782844065	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp4096	2	1465.6500599625315	2794664369	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp4096	3	1467.9541086279942	2790277963	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp4096	4	1465.897258805624	2794193096	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	pp4096	5	1468.6688611885393	2788920027	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	tg128	1	16.956435351563993	7548756407	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	tg128	2	16.981990287786417	7537396844	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	tg128	3	16.980714422235156	7537963175	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	tg128	4	16.98080718186811	7537921998	stock-and-sharing-off	off/layer-host
+nvdriver off, layer	tg128	5	16.983135522195997	7536888570	stock-and-sharing-off	off/layer-host
+nvdriver on, layer	pp512	1	905.5361891568886	565410865	sharing-on	on/layer-direct
+nvdriver on, layer	pp512	2	927.1935297335192	552204026	sharing-on	on/layer-direct
+nvdriver on, layer	pp512	3	921.9515355107326	555343725	sharing-on	on/layer-direct
+nvdriver on, layer	pp512	4	932.855762441444	548852267	sharing-on	on/layer-direct
+nvdriver on, layer	pp512	5	914.946434684357	559595601	sharing-on	on/layer-direct
+nvdriver on, layer	pp4096	1	1465.6773479112867	2794612338	sharing-on	on/layer-direct
+nvdriver on, layer	pp4096	2	1467.0803479372023	2791939791	sharing-on	on/layer-direct
+nvdriver on, layer	pp4096	3	1469.73334753822	2786900091	sharing-on	on/layer-direct
+nvdriver on, layer	pp4096	4	1462.1252489100464	2801401592	sharing-on	on/layer-direct
+nvdriver on, layer	pp4096	5	1468.23615237455	2789741959	sharing-on	on/layer-direct
+nvdriver on, layer	tg128	1	16.954877301015475	7549450092	sharing-on	on/layer-direct
+nvdriver on, layer	tg128	2	16.97538768485218	7540328526	sharing-on	on/layer-direct
+nvdriver on, layer	tg128	3	16.959868165263195	7547228478	sharing-on	on/layer-direct
+nvdriver on, layer	tg128	4	16.953497394652548	7550064569	sharing-on	on/layer-direct
+nvdriver on, layer	tg128	5	16.956607697266442	7548679682	sharing-on	on/layer-direct

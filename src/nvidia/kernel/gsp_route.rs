@@ -6807,13 +6807,12 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
-/// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
-/// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
-/// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
+/// CPU resource address of the owner's VRAM within BAR1. Both GA10x PCI
+/// info and RM GPU registration read it from `pci_resource_start`. The
+/// requester DMA address for the PTE comes from mapping this resource.
 #[inline(never)]
-pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
-    if !ga10x_gpu(local) && !ga10x_gpu(owner) {
+pub(crate) fn ga10x_peer_bar1_resource(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+    if crate::rmapi_node::pcie_peers_forced_off() || (!ga10x_gpu(local) && !ga10x_gpu(owner)) {
         return None;
     }
     let end = vram_off.checked_add(len)?;
@@ -6821,12 +6820,12 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
         if end > g.mem.bar1_mapped {
             return None;
         }
-        return Some(g.mem.bar1_phys + vram_off);
+        return g.mem.bar1_phys.checked_add(vram_off);
     }
     if end > crate::rmapi_node::bar1_identity_bytes(owner) {
         return None;
     }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    unsafe { crate::rmapi_node::bar1_identity_resource_start(owner) }.and_then(|b| b.checked_add(vram_off))
 }
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----

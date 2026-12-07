@@ -12,6 +12,43 @@ pub const MAX_GPUS: usize = 32;
 pub const MAX_PEER_IDS: usize = 8;
 pub const INVALID_PEER_ID: u32 = u32::MAX;
 
+/// A device DMA mapping of the owner's BAR resource. DMA and CPU addresses may differ under an IOMMU.
+#[derive(Clone, Copy)]
+pub struct PeerDmaWindow {
+    pub bar_phys: u64,
+    pub dma: u64,
+    pub bytes: u64,
+}
+
+impl PeerDmaWindow {
+    pub fn address(self, resource: u64, bytes: u64) -> Option<u64> {
+        let offset = resource.checked_sub(self.bar_phys)?;
+        if bytes == 0 || offset.checked_add(bytes)? > self.bytes {
+            return None;
+        }
+        let dma = self.dma.checked_add(offset)?;
+        dma.checked_add(bytes - 1)?;
+        Some(dma)
+    }
+}
+
+/// Mark pages retired after a confirmed invalidation and return the newly retired count.
+pub fn retire_peer_pages(retired: &mut [usize], pages: core::ops::Range<usize>) -> usize {
+    let width = usize::BITS as usize;
+    let mut first = pages.start;
+    let mut count = 0;
+    while first < pages.end {
+        let offset = first % width;
+        let n = (width - offset).min(pages.end - first);
+        let mask = (usize::MAX >> (width - n)) << offset;
+        let word = &mut retired[first / width];
+        count += (mask & !*word).count_ones() as usize;
+        *word |= mask;
+        first += n;
+    }
+    count
+}
+
 /// Physical interconnect between two GPUs in a multi-GPU system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerLink {

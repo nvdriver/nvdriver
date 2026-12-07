@@ -1657,6 +1657,12 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
     let mut p2p = [0u8; 72];
     p2p[0..4].copy_from_slice(&0x50u32.to_le_bytes());
     p2p[4..8].copy_from_slice(&0x51u32.to_le_bytes());
+    node.gpus.force_p2p = 0;
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut p2p).0,
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
     assert_eq!(
         alloc(&mut node, client, client, 0x5001, CLASS_P2P, &mut p2p).0,
         0

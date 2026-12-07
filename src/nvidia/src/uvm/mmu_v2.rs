@@ -13,6 +13,15 @@ use super::va_space::Protection;
 pub const PAGE_4K: u64 = 0x1000;
 pub const PAGE_2M: u64 = 0x20_0000;
 
+/// Expand a 2 MiB leaf in its native encoding, preserving its aperture and protections.
+pub const fn split_2m_leaf(leaf: u64, page: u16, v3: bool) -> Option<u64> {
+    let shift = if v3 { 12 } else { 8 };
+    if leaf & 1 == 0 || page >= 512 || leaf & (511 << shift) != 0 {
+        return None;
+    }
+    Some(leaf | ((page as u64) << shift))
+}
+
 /// `NV_MMU_VER2_PDE_APERTURE_*` (bits 2:1) and `DUAL_PDE_APERTURE_SMALL_*` (bits 66:65).
 pub const PDE_APERTURE_INVALID: u64 = 0 << 1;
 pub const PDE_APERTURE_VIDEO_MEMORY: u64 = 1 << 1;
