@@ -1976,7 +1976,7 @@ fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
         assert_eq!(word(&reply, off), 0x0001_0101);
     }
     let (st, reply) = gp100(0x15f8, false);
-    assert_eq!(st, 0);
+    assert_eq!(st, status::NOT_SUPPORTED.0);
     assert!(flagged(&reply).is_empty());
 
     let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
