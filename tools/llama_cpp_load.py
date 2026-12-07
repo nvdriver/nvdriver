@@ -311,8 +311,19 @@ def run_profile(cmd, timeout, options, generate):
 def prompt_cache_path(directory, command, model_identity, prompt_file, env):
     # The cache stores runtime state. A new checkpoint, binary, prompt, or
     # execution configuration must not reuse the earlier state.
+    library_path = env.get("LD_LIBRARY_PATH", "")
+    libraries = []
+    for directory_name in library_path.split(os.pathsep):
+        for library in sorted(Path(directory_name or ".").glob("*.so*")):
+            try:
+                info = library.stat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                libraries.append((str(library.absolute()), file_identity(info)))
     digest = hashlib.sha256(json.dumps([
         model_identity, file_identity(Path(command[0]).stat()), command, env.get("CUDA_VISIBLE_DEVICES"),
+        library_path, libraries,
     ]).encode())
     with prompt_file.open("rb") as stream:
         for chunk in iter(lambda: stream.read(128 * 1024), b""):

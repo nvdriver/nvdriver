@@ -64,10 +64,11 @@ if '--help' in sys.argv:
     if 'FIXTURE_CHANGE_DURING_HELP' in os.environ:
         Path(os.environ['FIXTURE_CHANGE_DURING_HELP']).write_bytes(b'changed model')
     sys.exit(0)
-assert 'LLAMA_ARG_HF_REPO' not in os.environ
-assert '--no-warmup' in sys.argv
+if 'LLAMA_ARG_HF_REPO' in os.environ or '--no-warmup' not in sys.argv:
+    raise SystemExit('unexpected runtime options')
 if '--file' in sys.argv:
-    assert int(sys.argv[sys.argv.index('-n') + 1]) > 0
+    if int(sys.argv[sys.argv.index('-n') + 1]) <= 0:
+        raise SystemExit('expected a positive generation limit')
     print('synthetic output')
     if '--prompt-cache-ro' in sys.argv:
         print('llama_perf_context_print: prompt eval time = 0 ms / 1 tokens (0 ms per token, inf tokens per second)', file=sys.stderr)
@@ -76,12 +77,13 @@ if '--file' in sys.argv:
         print('llama_perf_context_print: prompt eval time = 5 ms / 3 tokens (1.67 ms per token, 600.00 tokens per second)', file=sys.stderr)
         print('llama_perf_context_print:        eval time = 10 ms / 2 runs (5 ms per token, 200.00 tokens per second)', file=sys.stderr)
 else:
-    assert sys.argv[sys.argv.index('-n') + 1] == '0'
-    assert sys.argv[sys.argv.index('-p') + 1].strip()
+    if sys.argv[sys.argv.index('-n') + 1] != '0' or not sys.argv[sys.argv.index('-p') + 1].strip():
+        raise SystemExit('load-only runs need a prompt and an exact zero generation limit')
 if '--prompt-cache' in sys.argv:
     path = Path(sys.argv[sys.argv.index('--prompt-cache') + 1])
     if '--prompt-cache-ro' in sys.argv:
-        assert path.read_bytes() == b'fixture prompt state'
+        if path.read_bytes() != b'fixture prompt state':
+            raise SystemExit('unexpected cached prompt state')
     else:
         path.write_bytes(b'fixture prompt state')
     if 'FIXTURE_EXIT_FAILURE' in os.environ:
@@ -215,6 +217,22 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertTrue(third["passed"], third)
         self.assertEqual(third["prompt_cache"], "created")
         self.assertEqual(len(list(cache.glob("*.cache"))), 2)
+
+    def test_prompt_cache_invalidates_when_a_runtime_library_changes(self):
+        self.mock_runtime()
+        library = self.root / "libggml-fixture.so"
+        library.write_bytes(b"first runtime build")
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        cache = self.root / "cache"
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
+        self.assertEqual(json.loads(self.invoke(*args).stdout)["prompt_cache"], "created")
+        self.assertEqual(json.loads(self.invoke(*args).stdout)["prompt_cache"], "provided")
+        library.write_bytes(b"updated runtime build")
+        self.assertEqual(json.loads(self.invoke(*args).stdout)["prompt_cache"], "created")
+        result = self.invoke(*args, env=dict(os.environ, FIXTURE_CHANGE_DURING_RUN=str(library)))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("prompt or runtime changed during profiling", result.stdout)
 
     def test_changed_checkpoint_cannot_read_or_publish_prompt_state(self):
         self.mock_runtime()

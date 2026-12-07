@@ -211,13 +211,17 @@ def check_ddp():
             for _ in range(3):
                 calls.clear()
                 train_update(model, optimizer, batches, loss_sum, sync_each=sync_each)
-                assert len(calls) == (3 if sync_each else 1), calls
+                expected = 3 if sync_each else 1
+                if len(calls) != expected:
+                    raise RuntimeError(f"expected {expected} DDP reductions, observed {calls}")
             # This small model fits in one reduction bucket shared by both gradients.
             grad_storage = {p.grad.untyped_storage().data_ptr() for p in model.parameters()}
-            assert len(grad_storage) == 1, grad_storage
+            if len(grad_storage) != 1:
+                raise RuntimeError("parameter gradients did not share one DDP bucket")
             weights.append(tuple(parameter.detach() for parameter in model.parameters()))
             counts.append(len(calls))
-        assert counts == [3, 1], counts
+        if counts != [3, 1]:
+            raise RuntimeError(f"unexpected DDP reduction counts: {counts}")
         for actual, reference in zip(*weights):
             torch.testing.assert_close(actual, reference, rtol=1e-12, atol=1e-12)
         if rank == 0:
