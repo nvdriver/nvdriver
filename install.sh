@@ -39,6 +39,7 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+nvdriver_parse_modprobe_args "$MODPROBE_ARGS"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -364,7 +365,7 @@ fi
 
 echo "== reload =="
 # shellcheck disable=SC2086
-sudo modprobe nvidia_rs $MODPROBE_ARGS
+sudo modprobe nvidia_rs "${nvdriver_modprobe_args[@]}"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -401,8 +402,7 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 # Only report successful binding when the explicit single-device target
 # really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
 if [ "$UNLOAD_STOCK" = "0" ]; then
-  read -r -a target_args <<< "$MODPROBE_ARGS"
-  for arg in "${target_args[@]}"; do
+  for arg in "${nvdriver_modprobe_args[@]}"; do
     case "$arg" in
       pci_target=*)
         target=${arg#pci_target=}

@@ -156,7 +156,7 @@ of target binding. The namespace launcher does not transfer ownership.
 Shared stock device-node
 aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
 but nvdriver node permissions are still configured. Permission-only udev
-rules must reload successfully before teardown; stale rules are not accepted. An explicit
+rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments. An explicit
 `PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
 The installer does not stop stock persistence or detach unrelated standard
 NVIDIA device-node mounts in this mode. It can still reload the nvdriver

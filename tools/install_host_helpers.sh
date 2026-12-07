@@ -104,16 +104,48 @@ nvdriver_guard_live_persistence() {
 }
 
 nvdriver_configure_udev() {
-  local aliases="$1" rules="$2"
-  nvdriver_udev_rules "$aliases" | sudo tee "$rules" >/dev/null || return 1
+  local aliases="$1" rules="$2" backup had_prior=0
+  # Stage both policy and rollback in the same filesystem under a private
+  # directory. Only replace the managed file after writing succeeds.
+  backup=$(sudo mktemp -d -- "$(dirname -- "$rules")/.nvdriver-policy.XXXXXXXX") || return 1
+  if sudo test -e "$rules" || sudo test -L "$rules"; then
+    if ! sudo cp -a -- "$rules" "$backup/prior"; then
+      echo "ABORT: could not preserve prior udev policy; retained $backup" >&2
+      return 1
+    fi
+    had_prior=1
+  fi
+  if ! nvdriver_udev_rules "$aliases" | sudo tee "$backup/next" >/dev/null ||
+     ! sudo chmod 0644 "$backup/next" || ! sudo mv -T -- "$backup/next" "$rules"; then
+    echo "ABORT: udev policy publication failed; retained $backup" >&2
+    return 1
+  fi
   if ! sudo udevadm control --reload-rules; then
     if [ "$aliases" = "0" ]; then
-      echo "ABORT: udev did not reload permission-only rules; verify adoption before proceeding." >&2
+      if { [ "$had_prior" = "1" ] && sudo mv -T -- "$backup/prior" "$rules"; } ||
+         { [ "$had_prior" = "0" ] && sudo rm -- "$rules"; }; then
+        echo "ABORT: permission-only reload failed; previous disk policy restored." >&2
+        sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
+      else
+        echo "ABORT: permission-only reload and restoration failed; recover prior policy from $backup" >&2
+        return 1
+      fi
+      sudo rmdir -- "$backup" || echo "WARN: retained backup $backup" >&2
       return 1
     fi
     echo "WARN: udev rule reload failed; verify device permissions." >&2
   fi
+  if [ "$had_prior" = "1" ]; then sudo rm -- "$backup/prior" || return 1; fi
+  sudo rmdir -- "$backup" || echo "WARN: retained backup $backup" >&2
   return 0
+}
+
+# Parse once using shell whitespace splitting, not shell evaluation or globbing.
+# Loading and verification consume the same literal argument vector.
+nvdriver_parse_modprobe_args() {
+  local normalized
+  normalized=$(printf %s "$1" | tr '\n' ' ') || return 1
+  IFS=$' \t\n' read -r -a nvdriver_modprobe_args <<< "$normalized"
 }
 
 # Read-only ownership check, not a transfer of PCI ownership.

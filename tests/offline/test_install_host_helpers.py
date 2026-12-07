@@ -90,12 +90,23 @@ stat() {
                 ("nvidia0", "nvidia1", "nvidia2", "nvidiactl", "nvidia-uvm", "nvidia-modeset")})
 
     def test_permission_only_policy_requires_reload_success(self):
-        code = "sudo() { if [ \"$1\" = udevadm ]; then return 1; fi; cat >/dev/null; }; "
-        code += "if nvdriver_configure_udev 0 /unused; then echo accepted; else echo refused; fi"
-        self.assertEqual(self.run_policy(code), ["refused"])
-        code = "sudo() { if [ \"$1\" = udevadm ]; then return 0; fi; cat >/dev/null; }; "
-        code += "if nvdriver_configure_udev 0 /unused; then echo accepted; else echo refused; fi"
-        self.assertEqual(self.run_policy(code), ["accepted"])
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules'
+            code='sudo() { if [ "$1" = udevadm ]; then return 1; fi; command "$@"; }; '
+            code+='if nvdriver_configure_udev 0 "$1"; then echo accepted; else echo refused; fi'
+            for existed in (False,True):
+                if existed: rules.write_bytes(b'prior policy\n')
+                self.assertEqual(self.run_policy(code,rules),['refused'])
+                self.assertEqual(rules.exists(),existed)
+                if existed:self.assertEqual(rules.read_bytes(),b'prior policy\n')
+            good='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            good+='if nvdriver_configure_udev 0 "$1"; then echo accepted; else echo refused; fi'
+            self.assertEqual(self.run_policy(good,rules),['accepted'])
+            self.assertNotIn('SYMLINK+=',rules.read_text())
+
+    def test_modprobe_arguments_across_newlines_are_literal(self):
+        code='nvdriver_parse_modprobe_args "$1"; printf "<%s>\\n" "'+chr(36)+'{nvdriver_modprobe_args[@]}"'
+        self.assertEqual(self.run_policy(code,'runtime_engines=1\npci_target=0000:01:00.0\tdebug=*'),['<runtime_engines=1>','<pci_target=0000:01:00.0>','<debug=*>'])
 
     def test_target_binding_is_exact(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,7 +134,8 @@ stat() {
         source = (ROOT / 'install.sh').read_text()
         self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
         self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
-        self.assertIn('for arg in "'+chr(36)+'{target_args[@]}"; do', source)
+        self.assertIn('for arg in "'+chr(36)+'{nvdriver_modprobe_args[@]}"; do', source)
+        self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertIn('target='+chr(36)+'{arg#pci_target=}', source)
         self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))
 
