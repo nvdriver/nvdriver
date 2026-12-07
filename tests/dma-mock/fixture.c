@@ -86,4 +86,28 @@ static void atomic_compare_exchange_contract(void)
  CHECK(atomic64_cmpxchg(&value, INT64_MIN, INT64_MAX)==INT64_MIN);
  CHECK(atomic64_read(&value)==INT64_MAX);
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+static void abandon_pci_on_quarantine(void)
+{
+ struct nv_rs_dma_context *c=NULL;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;
+ unsigned int before=mock_live_allocations;
+ CHECK(nv_rs_dma_context_create(&device,32,&c)==0);
+ CHECK(device.refs==2&&device.dma_users==1);
+ CHECK(nv_rs_dma_allocate(c,4096,4096,&b)==0);
+ CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ /* Abandoning the PCI lease keeps the DMA allocation live while dropping device.refs/dma_users (#739). */
+ nv_rs_dma_context_abandon_pci(c);
+ CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
+ CHECK(mock_live_allocations==before+1);
+ /* Idempotent second call must not underflow refs; further allocates/force_close must fail with -ENODEV. */
+ nv_rs_dma_context_abandon_pci(c);
+ CHECK(device.refs==1&&device.dma_users==0);
+ { struct nv_rs_dma_backing b2; unsigned int freed=0;
+   CHECK(nv_rs_dma_allocate(c,4096,4096,&b2)==-ENODEV);
+   CHECK(nv_rs_dma_context_force_close(c,&freed)==-ENODEV);
+ }
+ /* Clean up fixture allocations so main()'s leak check stays exact. */
+ CHECK(nv_rs_dma_unmap(c,&b,&m)==0&&nv_rs_dma_release(c,&b)==0);
+ CHECK(nv_rs_dma_context_close(c)==0);
+ CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==before);
+}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();abandon_pci_on_quarantine();capacity_and_generation();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

@@ -356,6 +356,13 @@ impl SysPool {
             0,
         );
     }
+
+    pub fn abandon_pci(&mut self) {
+        if self.open {
+            self.dma.abandon_pci();
+            self.open = false;
+        }
+    }
     #[inline(never)]
     pub fn close(&mut self) {
         if !self.open {
