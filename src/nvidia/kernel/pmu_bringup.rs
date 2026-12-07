@@ -158,6 +158,7 @@ unsafe extern "C" {
         cmd0_phy: u32,
     );
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_v100_p0_is_pcie(pci: *mut c_void) -> u32;
 }
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
@@ -2681,14 +2682,32 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new();
                                 let mut p0_restore = None;
                                 let mut p0_boost_khz = None;
+                                let is_pcie_board =
+                                    unsafe { nv_rs_v100_p0_is_pcie(io.registers.pci_token()) } != 0;
+                                // Preserve the operator's zero-NDIV boot-floor veto (#651):
+                                // a zero request disables boost on every board, PCIE included.
+                                // Only a nonzero request maps to the fixed PCIE P0 point (#689).
+                                let req_gpc = if is_pcie_board && req_gpc != 0 {
+                                    nv_rs_core::gpu::gv100_p0_boost::P0_GPC_NDIV_PCIE
+                                } else {
+                                    req_gpc
+                                };
                                 let gpc_step = {
                                     let registers = &mut *io.registers;
                                     gpc_clamp_notice.retune(req_gpc, volt_raised, 0, false, |ndiv| {
-                                        match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                            registers,
-                                            ndiv,
-                                            |us| unsafe { nv_rs_os_busy_us(us) },
-                                        ) {
+                                        let boost_status = if is_pcie_board {
+                                            nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_pcie(
+                                                registers,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            )
+                                        } else {
+                                            nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                registers,
+                                                ndiv,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            )
+                                        };
+                                        match boost_status {
                                             nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                                 saved,
                                                 gpc_from_khz,
@@ -2800,8 +2819,15 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // Live sysfs clock tuning: re-apply GPC/HBM NDIV without module reload.
                                     let new_req_gpc =
                                         effective_v100_p0_gpc_ndiv(regs.pci_token());
+                                    // Same PCIE fixed-point mapping + zero veto as bring-up (#689).
+                                    let new_req_gpc = if is_pcie_board && new_req_gpc != 0 {
+                                        nv_rs_core::gpu::gv100_p0_boost::P0_GPC_NDIV_PCIE
+                                    } else {
+                                        new_req_gpc
+                                    };
                                     let boost_active = p0_restore.is_some();
                                     let mut retune_khz = None;
+                                    let mut retune_duty = None;
                                     let gpc_step = gpc_clamp_notice.retune(
                                         new_req_gpc,
                                         volt_raised,
@@ -2812,14 +2838,16 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 gpc_from_khz,
                                                 gpc_to_khz,
                                                 xbar_to_khz,
-                                                ..
-                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                saved,
+                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_board(
                                                 regs,
                                                 ndiv,
+                                                is_pcie_board,
                                                 |us| unsafe { nv_rs_os_busy_us(us) },
                                             ) {
                                                 retune_khz =
                                                     Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
+                                                retune_duty = Some(saved.cur_vid_duty);
                                                 true
                                             } else {
                                                 false
@@ -2832,6 +2860,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         if let Some(ref mut st) = p0_restore {
                                             st.max_gpc_ndiv = gpc_step.applied;
                                             st.cur_gpc_ndiv = gpc_step.applied;
+                                            if let Some(d) = retune_duty {
+                                                st.cur_vid_duty = d;
+                                            }
                                         }
                                     }
                                     // Only after the write succeeded, or when the active
@@ -2986,6 +3017,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // changed idle clock while idle, waking to Active) updates
                                     // the live clock `cur_gpc_ndiv`, never the retune baseline
                                     // `applied_gpc_ndiv` (#367).
+                                    let mut idle_applied_duty = None;
                                     let _ = idle_gov.tick_tracking_live_ndiv(
                                         unsafe { nv_rs_idle_pstate() },
                                         unsafe { nv_rs_idle_pstate_delay_s() },
@@ -2995,16 +3027,27 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         active_ndiv,
                                         p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
                                         |_mode, target_ndiv| {
-                                            matches!(
-                                                nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                                    regs,
-                                                    target_ndiv,
-                                                    |us| unsafe { nv_rs_os_busy_us(us) },
-                                                ),
-                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted { .. }
-                                            )
+                                            if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                saved,
+                                                ..
+                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_board(
+                                                regs,
+                                                target_ndiv,
+                                                is_pcie_board,
+                                                |us| unsafe { nv_rs_os_busy_us(us) },
+                                            ) {
+                                                idle_applied_duty = Some(saved.cur_vid_duty);
+                                                true
+                                            } else {
+                                                false
+                                            }
                                         },
                                     );
+                                    if let Some(d) = idle_applied_duty {
+                                        if let Some(ref mut st) = p0_restore {
+                                            st.cur_vid_duty = d;
+                                        }
+                                    }
                                     // Only run P0 thermal restoration while Active so it never
                                     // fights IdlePstateGovernor in LowPower mode (#169).
                                     if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
@@ -3057,15 +3100,18 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);
                                         if pl_gpc != applied_gpc_ndiv && pl_gpc > 0 {
                                             if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                saved,
                                                 ..
-                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0_board(
                                                 regs,
                                                 pl_gpc,
+                                                is_pcie_board,
                                                 |us| unsafe { nv_rs_os_busy_us(us) },
                                             ) {
                                                 applied_gpc_ndiv = pl_gpc;
                                                 if let Some(ref mut st) = p0_restore {
                                                     st.cur_gpc_ndiv = pl_gpc;
+                                                    st.cur_vid_duty = saved.cur_vid_duty;
                                                 }
                                             }
                                         }

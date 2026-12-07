@@ -56,6 +56,42 @@ pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boo
 /// not a stock 580.178.04 value.
 pub const BOOT_VOLT_MAX_GPC_NDIV: u16 = 172; // 1290.0 MHz
 
+/// V100-PCIE-16GB/32GB (GV100GL, PCI device `0x1db4`/`0x1db6`) P0 calibration, captured
+/// from stock 580.196.07 on a real V100-PCIE-16GB under load (IH103, 2026-12-06; see
+/// `STOCK-PCIE-VF-CAPTURE.md`). The SXM2 targets above overclock the PCIE fabric ~200 MHz
+/// and undervolt the core (SXM2 duty 62-71 vs PCIE boot duty 67 / P0 duty 78), which
+/// corrupts the PCIE datapath at elevated clocks. Stock runs the PCIE NAFLLs in auto/AVFS
+/// mode at GPC request 167 (~1245 MHz actual) with these fabric NDIVs and core duty 78.
+pub const P0_XBAR_NDIV_PCIE: u16 = 159; // 1192.5 MHz
+pub const P0_NVD_NDIV_PCIE: u16 = 151; // 1132.5 MHz
+pub const P0_SYS_NDIV_PCIE: u16 = 155; // 1162.5 MHz
+pub const P0_GPC_NDIV_PCIE: u16 = 167; // 1252.5 MHz request (stock AVFS ~1245)
+pub const P0_VID_DUTY_PCIE: u32 = 78; // stock PCIE P0 core duty (period 160)
+
+/// PCIE-bin core VID duty from the two stock-captured points (boot NDIV 74 -> duty 67,
+/// P0 NDIV 167 -> duty 78), linear between them. Never below the PCIE boot duty (67),
+/// so a thermal step-down can never undervolt the PCIE bin below its boot rail.
+#[inline]
+pub const fn vid_duty_for_ndiv_pcie(ndiv: u16) -> u32 {
+    if ndiv <= 74 {
+        return 67;
+    }
+    if ndiv >= 167 {
+        return 78;
+    }
+    67 + ((ndiv as u32 - 74) * 11) / 93
+}
+
+/// Board-aware P0 core VID duty selector.
+#[inline]
+pub const fn p0_vid_duty(ndiv: u16, pcie: bool) -> u32 {
+    if pcie {
+        vid_duty_for_ndiv_pcie(ndiv)
+    } else {
+        vid_duty_for_ndiv(ndiv)
+    }
+}
+
 /// Thermal guard thresholds (deg C) with 4-5 C hysteresis (V100 TjMax throttle = 83 C).
 pub const TEMP_WARM_ENTER_C: u32 = 75;
 pub const TEMP_WARM_EXIT_C: u32 = 71;
@@ -236,6 +272,7 @@ pub struct SavedP0State {
     pub cur_gpc_ndiv: u16,
     pub cur_vid_duty: u32,
     pub tier: ThermalTier,
+    pub pcie: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,10 +402,87 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
 ///
 /// Pass `target_gpc_ndiv == 0` to leave clocks at VBIOS boot defaults.
+/// SXM2-32GB P0 boost (the original calibration, validated on 8x V100-SXM2-32GB).
 #[inline(never)]
 pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_inner(
+        regs,
+        target_gpc_ndiv,
+        [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV],
+        vid_duty_for_ndiv(target_gpc_ndiv),
+        false,
+        delay_us,
+    )
+}
+
+/// V100-PCIE-16GB/32GB P0 boost to the stock-captured PCIE P0 point (~1245 MHz).
+/// Uses the PCIE fabric NDIVs + core duty instead of the SXM2 calibration, which
+/// overclocks/undervolts the PCIE bin and corrupts its datapath at elevated clocks.
+#[inline(never)]
+pub fn boost_gv100_p0_pcie<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_inner(
+        regs,
+        P0_GPC_NDIV_PCIE,
+        [P0_XBAR_NDIV_PCIE, P0_NVD_NDIV_PCIE, P0_SYS_NDIV_PCIE],
+        P0_VID_DUTY_PCIE,
+        true,
+        delay_us,
+    )
+}
+
+/// Board-aware P0 (re)boost for the runtime clock writers (live sysfs retune, idle
+/// governor, power-cap governor). Selects the PCIE fabric NDIVs + PCIE V/F duty curve
+/// on PCIE boards so a runtime retune never re-applies the SXM2 calibration that
+/// overclocks/undervolts the PCIE bin (PR #689 review). The GPC target may vary (idle
+/// floor, power-cap step, thermal); the fabric stays at the board's stock P0 clocks.
+#[inline(never)]
+pub fn boost_gv100_p0_board<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    pcie: bool,
+    delay_us: D,
+) -> P0BoostStatus {
+    if pcie {
+        // The PCIE V/F calibration is captured only up to the stock P0 point (NDIV 167,
+        // duty 78). A runtime target above it — e.g. idle_gpc_ndiv_for_khz caps at
+        // IDLE_PSTATE_MAX_NDIV (172) — would run a higher clock at the saturated
+        // 167-point duty and could undervolt/corrupt the PCIE bin. Clamp every PCIE
+        // runtime target to the calibrated point; we have no stock duty above 167 (#689).
+        let target = target_gpc_ndiv.min(P0_GPC_NDIV_PCIE);
+        boost_gv100_p0_inner(
+            regs,
+            target,
+            [P0_XBAR_NDIV_PCIE, P0_NVD_NDIV_PCIE, P0_SYS_NDIV_PCIE],
+            vid_duty_for_ndiv_pcie(target),
+            true,
+            delay_us,
+        )
+    } else {
+        boost_gv100_p0_inner(
+            regs,
+            target_gpc_ndiv,
+            [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV],
+            vid_duty_for_ndiv(target_gpc_ndiv),
+            false,
+            delay_us,
+        )
+    }
+}
+
+#[inline(never)]
+fn boost_gv100_p0_inner<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    fabric: [u16; 3],
+    duty: u32,
+    pcie: bool,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
@@ -415,7 +529,6 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         return P0BoostStatus::NafllNotReady(LDIV_1);
     }
 
-    let duty = vid_duty_for_ndiv(target_gpc_ndiv);
     let saved = SavedP0State {
         vid_pwm0,
         vid_pwm1,
@@ -426,36 +539,69 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         cur_gpc_ndiv: target_gpc_ndiv,
         cur_vid_duty: duty,
         tier: ThermalTier::Full,
+        pcie,
     };
 
-    // Step 1: Raise core voltage rail FIRST and wait for VR settling.
-    match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
-        VidWriteResult::Applied => {}
-        VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
-        VidWriteResult::PostWriteAmbiguous => {
-            // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
-            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+    // Order voltage/clock writes by transition direction so the core is never
+    // undervolted at a higher frequency (#689 review):
+    //   upward (raising duty)  -> raise voltage FIRST, then ramp clocks up;
+    //   downward (lower duty)  -> ramp clocks DOWN first, then lower voltage.
+    let cur_duty = vid_pwm1 & 0x0fff;
+    let downward = duty < cur_duty;
+    let targets = [fabric[0], fabric[1], fabric[2], target_gpc_ndiv];
+
+    if downward {
+        // Set derived SYS/HUB LDIV to div-2.0 before moving fabric clocks.
+        wr(regs, LDIV_0, P0_LDIV_VAL);
+        wr(regs, LDIV_1, P0_LDIV_VAL);
+        // Downclock FIRST; apply the reduced duty only after the clocks are down.
+        if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
+            // Duty is still at the higher cur_duty, so restoring clocks is safe.
+            restore_gv100_p0(regs, saved, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
         }
-    }
-    delay_us(VR_SETTLE_US);
-
-    // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
-    wr(regs, LDIV_0, P0_LDIV_VAL);
-    wr(regs, LDIV_1, P0_LDIV_VAL);
-
-    // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to P0 targets.
-    let targets = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv];
-    if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
-        restore_gv100_p0(regs, saved, &mut delay_us);
-        return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+        match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+            VidWriteResult::Applied => {}
+            VidWriteResult::PreWriteFailed => {
+                // Duty unchanged (high); restoring clocks up at high duty is safe.
+                restore_gv100_p0(regs, saved, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+            VidWriteResult::PostWriteAmbiguous => {
+                // Restore the higher original duty BEFORE raising clocks back.
+                let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+                restore_gv100_p0(regs, saved, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+        }
+        delay_us(VR_SETTLE_US);
+    } else {
+        // Upward: raise core voltage rail FIRST and wait for VR settling.
+        match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+            VidWriteResult::Applied => {}
+            VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
+            VidWriteResult::PostWriteAmbiguous => {
+                // Best-effort rollback of VID0_PWM if the trigger poll timed out after writes.
+                let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+        }
+        delay_us(VR_SETTLE_US);
+        // Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks.
+        wr(regs, LDIV_0, P0_LDIV_VAL);
+        wr(regs, LDIV_1, P0_LDIV_VAL);
+        // Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs up to P0 targets.
+        if !ramp_naflls(regs, orig_ndiv, targets, &mut delay_us) {
+            restore_gv100_p0(regs, saved, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+        }
     }
 
     P0BoostStatus::Boosted {
         saved,
         gpc_from_khz: ndiv_to_khz(orig_ndiv[3]),
         gpc_to_khz: ndiv_to_khz(target_gpc_ndiv),
-        xbar_to_khz: ndiv_to_khz(P0_XBAR_NDIV),
+        xbar_to_khz: ndiv_to_khz(fabric[0]),
     }
 }
 
@@ -508,7 +654,7 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
         ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
     };
-    let next_duty = vid_duty_for_ndiv(next_ndiv);
+    let next_duty = p0_vid_duty(next_ndiv, state.pcie);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
     if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
@@ -602,6 +748,33 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         i += 1;
     }
 
+    // Direction-aware restore (#689): if the saved duty is HIGHER than the live
+    // duty, raise voltage FIRST so the clock ramp-up never runs undervolted.
+    // Otherwise (lowering/same) keep the clock-first teardown below.
+    let live_vid1 = rd(regs, VID0_PWM_1);
+    let live_duty = if is_bus_error(live_vid1) { 0 } else { live_vid1 & 0x0fff };
+    let saved_duty = saved.vid_pwm1 & 0x0fff;
+    let raise_voltage = !is_bus_error(saved.vid_pwm1) && saved_duty > live_duty;
+    let mut duty_done = false;
+    if raise_voltage {
+        if write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
+            == VidWriteResult::Applied
+        {
+            delay_us(VR_SETTLE_US);
+            duty_done = true;
+        } else {
+            // Could not raise voltage: do not raise clocks undervolted. Restore
+            // LDIV only and leave clocks at their current (safe) setting.
+            if !is_bus_error(saved.ldiv0) {
+                wr(regs, LDIV_0, saved.ldiv0);
+            }
+            if !is_bus_error(saved.ldiv1) {
+                wr(regs, LDIV_1, saved.ldiv1);
+            }
+            return;
+        }
+    }
+
     // Lower clocks FIRST before lowering voltage; continue ramping readable
     // domains even if one NAFLL domain hits a bus error so partial clock/LDIV
     // teardown still completes while keeping the voltage-drop guard intact.
@@ -655,7 +828,8 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     if !is_bus_error(saved.ldiv1) {
         wr(regs, LDIV_1, saved.ldiv1);
     }
-    if !failed[0]
+    if !duty_done
+        && !failed[0]
         && !failed[1]
         && !failed[2]
         && !failed[3]
