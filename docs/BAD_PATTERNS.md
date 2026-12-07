@@ -10,8 +10,8 @@ The audit scripts below require `python3` to be Python 3.11 or later.
 scripts/audit-bad-patterns.sh                                  # raw report (tests included)
 scripts/audit-bad-patterns.sh --production                      # mask tests/fixtures/generated
 scripts/audit-bad-patterns.sh --production --strict             # fail on any strict finding
-scripts/audit-bad-patterns.sh --production --baseline --strict  # fail on new strict findings
-scripts/audit-bad-patterns.sh --production --write-baseline     # accept the current tree
+scripts/audit-bad-patterns.sh --production --baseline --strict  # enforce approved strict counts
+scripts/audit-bad-patterns.sh --production --write-baseline     # record separately approved counts
 scripts/audit-reachability.py --list                           # the [R] pass separately
 ```
 
@@ -27,6 +27,7 @@ tree.
 
 - `#[cfg(test)]` items (tracked by source span, so an inline test module in a
   production file is masked the same way its `_tests.rs` file is);
+- files and inline module bodies with an inner `#![cfg(test)]` attribute;
 - files named `*_tests.rs`, `*_test.rs` or `tests.rs`;
 - generated files (an ABI codec marker in the first three lines);
 - files reached only through test-only module declarations or literal `include!`
@@ -123,6 +124,6 @@ source location. The committed wiring inventories record an earlier scan.
 
 ## Current status
 
-The production check with `--baseline --strict` rejects new strict findings. The baseline records occurrences verified against upstream `ef53b5a`. The kernel validation follow-up wires the gate into `make check` and `tools/validate_all.sh`.
+The production check with `--baseline --strict` rejects new strict findings and unused allowances. Remove the listed allowances when fixing existing findings. The baseline records occurrences verified against upstream `ef53b5a`. Restore a missing baseline from an approved revision. The kernel validation follow-up wires the gate into `make check` and `tools/validate_all.sh`.
 
 *Regenerate these numbers by running the gate, not by editing them.*
