@@ -398,6 +398,8 @@ def ensure_vfio_bound(bdfs: Sequence[str] | str, *, force_unbind: bool = False) 
     for path in dict.fromkeys(path for path, _, _ in changes):
         write_sysfs(path, None)
     for path, value, binding in changes:
+        if not force_unbind and path == pci_drivers / "nvidia/unbind":
+            check_no_active_gpu_clients(value)
         try:
             write_sysfs(path, value)
         except subprocess.CalledProcessError:
@@ -1100,14 +1102,6 @@ def main() -> int:
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"
-    try:
-        report_out.parent.mkdir(parents=True, exist_ok=True)
-        report_out.unlink(missing_ok=True)
-        log_out.unlink(missing_ok=True)
-    except OSError as err:
-        print(f"ABORT: cannot clear previous VFIO output: {err}", file=sys.stderr)
-        return 1
-
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
@@ -1130,6 +1124,14 @@ def main() -> int:
                        capture_output=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         print(f"ABORT: host timeout with -k support is required at {HOST_TIMEOUT}", file=sys.stderr)
+        return 1
+
+    try:
+        report_out.parent.mkdir(parents=True, exist_ok=True)
+        report_out.unlink(missing_ok=True)
+        log_out.unlink(missing_ok=True)
+    except OSError as err:
+        print(f"ABORT: cannot clear previous VFIO output: {err}", file=sys.stderr)
         return 1
 
     mount_lines = []

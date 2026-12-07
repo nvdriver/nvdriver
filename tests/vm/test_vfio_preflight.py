@@ -116,6 +116,22 @@ class VfioPreflightTests(unittest.TestCase):
         self.assertEqual([call.args[0][-1] for call in runner.call_args_list],
                          [str(drivers / "nvidia/unbind"), str(self.device / "driver_override"), str(bind)])
 
+    def test_rechecks_stock_gpu_clients_before_the_unbind(self):
+        self.bind_fixture("nvidia")
+        drivers = self.root.parent / "drivers"
+        bind = drivers / "vfio-pci/bind"
+        bind.parent.mkdir(parents=True)
+        bind.touch()
+        with (
+            patch.object(run_vfio_guest, "check_no_active_gpu_clients",
+                         side_effect=[None, RuntimeError("GPU became busy")]) as holders,
+            patch.object(run_vfio_guest, "write_sysfs") as write,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GPU became busy"):
+                run_vfio_guest.ensure_vfio_bound([self.bdf])
+        self.assertEqual(holders.call_count, 2)
+        self.assertEqual([call.args[1] for call in write.call_args_list], [None, None, None])
+
 
 class VfioGuestTests(unittest.TestCase):
     def test_workload_deadline_reserves_boot_and_shutdown_time(self):
@@ -195,7 +211,7 @@ class VfioGuestTests(unittest.TestCase):
                     self.assertIs(current["timed_out"], expected_timeout)
                     self.assertEqual(current["qemu_launch_error"], expected_error)
 
-    def test_aborted_preflight_and_preparation_remove_previous_results(self):
+    def test_health_refusal_preserves_previous_results_and_preparation_clears_them(self):
         for taint in (128, 0):
             with self.subTest(taint=taint), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -221,8 +237,12 @@ class VfioGuestTests(unittest.TestCase):
                     redirect_stderr(StringIO()),
                 ):
                     self.assertEqual(run_vfio_guest.main(), 1)
-                self.assertFalse(report.exists())
-                self.assertFalse(log.exists())
+                if taint:
+                    self.assertEqual(report.read_text(), '{"passed": true}')
+                    self.assertEqual(log.read_text(), "previous successful run")
+                else:
+                    self.assertFalse(report.exists())
+                    self.assertFalse(log.exists())
 
     def test_guest_timeout_falls_back_to_old_busybox_syntax(self):
         stanza = run_vfio_guest.workload_script("exit 7", 12)
