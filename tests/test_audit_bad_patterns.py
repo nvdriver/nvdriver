@@ -604,6 +604,25 @@ class AuditBadPatternsTests(unittest.TestCase):
             _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
             self.assertEqual([(hit[2], hit[4]) for hit in hits], [(2, "wildcard"), (7, "unpinned git")])
 
+    def test_production_check_rejects_unpinned_cargo_patches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").touch()
+            package = '[package]\nname = "fixture"\nversion = "0.1.0"\n'
+            manifest = src.parent / "Cargo.toml"
+            for text, expected_line in (
+                ('patch = { crates-io = { demo = { git = "https://example.com/demo" } } }\n' + package, 1),
+                (package + '[patch.crates-io]\ndemo = { git = "https://example.com/demo" }\n'
+                 'pinned = { git = "https://example.com/pinned", rev = "0123456" }\n'
+                 '[package.metadata.patch.crates-io]\npattern = { git = "https://example.com/ignored" }\n', 5),
+            ):
+                with self.subTest(expected_line=expected_line):
+                    manifest.write_text(text)
+                    _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+                    self.assertEqual([(h[2], h[4]) for h in hits], [(expected_line, "unpinned git")])
+
     def test_reachability_resolves_only_the_qualified_reexport(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -804,7 +804,7 @@ def inline_toml_fields(value):
 
 
 def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
-    """Check declared dependencies for wildcard versions and unpinned git URLs."""
+    """Check dependency versions and git sources, including patched sources."""
     relative = manifest.relative_to(root).as_posix()
     source = manifest.read_text(encoding="utf-8")
     lines = source.split("\n")
@@ -821,7 +821,7 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
         if not isinstance(decoded, str):
             return
         lineno = bisect_right(offsets, position)
-        if field == "version" and decoded == "*":
+        if field == "version" and decoded == "*" and entry[0] != "patch":
             q_hits.append(("Q", relative, lineno, lines[lineno - 1].strip(), "wildcard"))
         elif field == "git" and decoded:
             git_entries[entry].append(lineno)
@@ -829,7 +829,8 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
             pinned.add(entry)
 
     def check_dependency(keys, depth, value, key_at, value_at):
-        if len(keys) == depth + 1 and value.startswith("{"):
+        is_inline_table = len(keys) == depth + 1 or keys == ("patch",)
+        if is_inline_table and value.startswith("{"):
             for key_offset, key, value_offset, raw in inline_toml_fields(value):
                 check_dependency((*keys, *toml_key_path(key)), depth, raw,
                                  value_at + key_offset, value_at + value_offset)
@@ -851,8 +852,8 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
         if not field:
             continue
         keys = (*table, *toml_key_path(field[1]))
-        depth = {"workspace": 1, "target": 2}.get(keys[0], 0)
-        if len(keys) > depth and keys[depth] in TOML_DEPENDENCY_KINDS:
+        depth = {"workspace": 1, "target": 2, "patch": 1}.get(keys[0], 0)
+        if keys[0] == "patch" or (len(keys) > depth and keys[depth] in TOML_DEPENDENCY_KINDS):
             check_dependency(keys, depth, field[2], start + field.start(1), start + field.start(2))
 
     for entry in git_entries.keys() - pinned:
