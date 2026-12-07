@@ -128,6 +128,6 @@ source location. The committed wiring inventories record an earlier scan.
 
 ## Current status
 
-The production check with `--baseline --strict` rejects new strict findings. The baseline records occurrences verified against upstream `e2923fa`. The kernel validation follow-up wires the gate into `make check` and `tools/validate_all.sh`.
+The production check with `--baseline --strict` rejects new strict findings. The baseline records occurrences verified against upstream `cf955f9`. The kernel validation follow-up wires the gate into `make check` and `tools/validate_all.sh`.
 
 *Regenerate these numbers by running the gate, not by editing them.*
