@@ -65,3 +65,22 @@ class SweepTests(unittest.TestCase):
         with patch.object(p,'validate_sizes',wraps=p.validate_sizes) as checked:
             with self.assertRaises(ValueError):p.sweep([4,8,sys.maxsize+1],2,lambda _:self.fail('native capture'))
             checked.assert_called_once()
+
+    def test_journal_namespace_cannot_be_final_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json'
+            journal=p.output_journal(path)
+            self.assertEqual(journal.name,'result.json.partial.jsonl')
+            with self.assertRaises(ValueError):p.output_journal(journal)
+            with self.assertRaises(ValueError):p.output_journal(Path(t)/'.pcie-summary-test')
+            with journal.open('x') as raw:
+                raw.write('partial')
+            with self.assertRaises(FileExistsError):p.output_journal(path)
+
+    def test_successful_publication_survives_cleanup_failure(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json'
+            with patch.object(Path,'unlink',side_effect=OSError('cleanup interrupted')):
+                self.assertTrue(p.publish_summary(path,{'ok':1}))
+            self.assertEqual(json.loads(path.read_text()),{'ok':1})
+            self.assertEqual(len(list(Path(t).glob('.pcie-summary-*'))),1)

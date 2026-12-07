@@ -26,10 +26,22 @@ def validate_sizes(sizes, repeats):
         raise ValueError("need an even number of repeats >= 2")
 
 
+def output_journal(path):
+    # Final outputs and internal journal/staging names are disjoint, even
+    # across concurrent runs. Existing artifacts are never overwritten.
+    if path.name.endswith(".partial.jsonl") or path.name.startswith(".pcie-summary-"):
+        raise ValueError("output name is reserved for internal evidence")
+    journal = path.with_name(path.name + ".partial.jsonl")
+    if os.path.lexists(path) or os.path.lexists(journal):
+        raise FileExistsError("output or journal already exists")
+    return journal
+
+
 def publish_summary(path, result):
     # Same-directory hard link publishes a fully serialized file atomically
     # without overwriting an existing result (including a competing writer).
     temp = None
+    committed = False
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".pcie-summary-", delete=False) as f:
             temp = Path(f.name)
@@ -38,9 +50,16 @@ def publish_summary(path, result):
             f.flush()
             os.fsync(f.fileno())
         os.link(temp, path)
+        committed = True
     finally:
         if temp is not None:
-            temp.unlink(missing_ok=True)
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError as exc:
+                # Preserve the committed outcome and the original exception
+                # on failure; cleanup cannot change whether publication won.
+                print(f"WARN: summary {'published' if committed else 'not published'}; temporary cleanup failed: {exc}", file=sys.stderr)
+    return committed
 
 
 def sweep(sizes, repeats, capture, on_record=None):
@@ -98,14 +117,12 @@ def main():
     args = parser.parse_args()
     try:
         validate_sizes(args.sizes, args.repeats)
-    except ValueError as exc:
+        journal = output_journal(args.output)
+    except (ValueError, FileExistsError) as exc:
         parser.error(str(exc))
     from perf_bench import torch, bench_pcie_and_d2d
     if torch is None or not 0 <= args.device < torch.cuda.device_count():
         parser.error("explicit CUDA device unavailable")
-    journal = args.output.with_name(args.output.name + ".partial.jsonl")
-    if args.output.exists() or journal.exists():
-        parser.error("output or journal already exists")
     with journal.open("x") as raw, torch.cuda.device(args.device):
         init = torch.empty(1, device=f"cuda:{args.device}")
         torch.cuda.synchronize(args.device)
