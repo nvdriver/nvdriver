@@ -8,6 +8,8 @@
 # success while the old modules are still loaded.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
+# shellcheck source=tools/install_host_helpers.sh
+source tools/install_host_helpers.sh
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -25,6 +27,7 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
+PUBLISH_CHAR_ALIASES=${PUBLISH_CHAR_ALIASES:-$(nvdriver_default_char_aliases "$BIND_DEV_NODES" "$CONFIGURE_MODPROBE")}
 # Keep stock NVIDIA modules loaded by default when the user opted into side-by-side mode
 # (BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0) so another GPU retains its stock driver.
 if [ -z "${UNLOAD_STOCK+x}" ]; then
@@ -36,6 +39,7 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+nvdriver_parse_modprobe_args "$MODPROBE_ARGS"
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -172,15 +176,24 @@ if sb_enabled; then
   done
 fi
 
-echo "== unload =="
-PERSISTENCED_WAS_ACTIVE=0
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
+# Serialize cooperating installers through all policy and teardown steps.
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  nvdriver_lock_udev /etc/udev/rules.d
 fi
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
+nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
+
+# In coexistence mode, require permission-only rules before teardown. The
+# later legacy configuration block must not repeat this adoption step.
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" = "0" ]; then
+  trap 'rc=$?; if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2; fi; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules retain
+fi
+
+echo "== unload =="
+nvdriver_stop_persistenced "$UNLOAD_STOCK"
+nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
@@ -213,6 +226,13 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
+fi
+
+# Old nvdriver module is now absent: do not restore obsolete aliases after
+# a later installation/activation error. Retain the adopted new policy.
+trap - EXIT INT TERM
+if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
+  nvdriver_finish_udev commit
 fi
 
 echo "== install =="
@@ -311,23 +331,9 @@ EOF
   } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
 fi
 
-if [ "$CONFIGURE_UDEV" = "1" ]; then
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" != "0" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
-  sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null <<'EOF'
-# Managed by nvdriver ./install.sh (set CONFIGURE_UDEV=0 to opt out)
-# Note: /dev/nvidia* symlinks are intentionally omitted because nvidia-ctk cdi generate skips
-# symlinks (#158); nvdriver-devnodes.service creates real bind mounts at boot.
-# /dev/char/195:* symlinks are published so NVML char-major-195 lookups succeed (#178).
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
-# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
-EOF
-  sudo udevadm control --reload-rules 2>/dev/null || true
+  nvdriver_configure_udev "$PUBLISH_CHAR_ALIASES" /etc/udev/rules.d/70-nvdriver.rules
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -373,7 +379,7 @@ fi
 
 echo "== reload =="
 # shellcheck disable=SC2086
-sudo modprobe nvidia_rs $MODPROBE_ARGS
+sudo modprobe nvidia_rs "${nvdriver_modprobe_args[@]}"
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
   if [ "$HAS_MODESET_KO" = "1" ]; then
     sudo modprobe nvidia_rs_modeset
@@ -407,6 +413,23 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   exit 1
 }
+# Only report successful binding when the explicit single-device target
+# really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
+if [ "$UNLOAD_STOCK" = "0" ]; then
+  for arg in "${nvdriver_modprobe_args[@]}"; do
+    case "$arg" in
+      pci_target=*)
+        target=${arg#pci_target=}
+        if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
+          nvdriver_verify_target /sys/bus/pci "$target" || {
+            echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
+            exit 1
+          }
+        fi
+        ;;
+    esac
+  done
+fi
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2

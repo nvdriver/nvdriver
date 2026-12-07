@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Test install host policy without sudo, mount operations or GPU access."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import os
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "tools/install_host_helpers.sh"
+
+
+class InstallHostPolicyTest(unittest.TestCase):
+    def run_policy(self, code, *args):
+        # Mock privileged actions in-process. No real sudo/mount/unmount calls.
+        setup = '''
+set -eu
+source "$1"
+shift
+sudo() { printf 'sudo %s\\n' "$*"; }
+systemctl() { return 0; }
+mountpoint() { test -e "$2"; }
+# Keep the fixture portable. The production helper still uses Linux GNU stat;
+# Python supplies the same followed-symlink filesystem identity for the mock.
+stat() {
+    test "$#" -eq 4 && test "$1" = -Lc && test "$2" = '%d:%i' && test "$3" = -- || return 2
+    "${TEST_PYTHON:?}" -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}")' "$4"
+}
+'''
+        result = subprocess.run(
+            ["bash", "-c", setup + code, "test", str(HELPER), *map(str, args)],
+            check=True, text=True, capture_output=True,
+            env={**os.environ, "TEST_PYTHON": sys.executable},
+        )
+        return result.stdout.splitlines()
+
+    def test_char_alias_default_only_changes_for_coexistence(self):
+        self.assertEqual(
+            self.run_policy("nvdriver_default_char_aliases 0 0; nvdriver_default_char_aliases 1 1; "
+                            "nvdriver_default_char_aliases 0 1; nvdriver_default_char_aliases 1 0"),
+            ["0", "1", "1", "1"],
+        )
+
+    def test_coexistence_preserves_permissions_without_stock_aliases(self):
+        full = self.run_policy("nvdriver_udev_rules 1")
+        coexist = self.run_policy("nvdriver_udev_rules 0")
+        full_rules = [line.split(", SYMLINK", 1)[0] for line in full if line.startswith("KERNEL")]
+        coexist_rules = [line for line in coexist if line.startswith("KERNEL")]
+        self.assertEqual(len(full_rules), 4)
+        self.assertEqual(coexist_rules, full_rules)
+        self.assertEqual(sum("SYMLINK+=" in line for line in full), 4)
+        self.assertFalse(any("SYMLINK+=" in line for line in coexist))
+
+        # Stage 2 DRM device rules are independent of stock char aliases.
+        drm_full = [line for line in full if line.startswith('SUBSYSTEM=="drm"')]
+        drm_coexist = [line for line in coexist if line.startswith('SUBSYSTEM=="drm"')]
+        self.assertEqual(drm_full, drm_coexist)
+        self.assertEqual(len(drm_full), 3)
+        self.assertIn('MODE="0660"', drm_full[0])
+        self.assertIn('MODE="0666"', drm_full[1])
+        self.assertIn('TAG+="uaccess"', drm_full[2])
+
+    def test_stock_persistenced_is_not_stopped_in_coexistence(self):
+        self.assertEqual(self.run_policy(
+            'nvdriver_stop_persistenced 0; echo "$PERSISTENCED_WAS_ACTIVE"'), ["0"])
+        self.assertEqual(self.run_policy(
+            'nvdriver_stop_persistenced 1; echo "$PERSISTENCED_WAS_ACTIVE"'),
+            ["sudo systemctl stop nvidia-persistenced", "1"])
+
+    def test_coexistence_only_detaches_owned_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Symlinks simulate stat identity of mounted char-device sources.
+            # mountpoint is mocked; these are not real mounts.
+            for name, device in {
+                "nvidia-rs-rmapi-ctl": "/dev/null", "nvidiactl": "/dev/null",
+                "nvidia-rs-rmapi-gpu0": "/dev/null", "nvidia0": "/dev/zero",
+                "nvidia-rs-rmapi-gpu1": "/dev/zero", "nvidia1": "/dev/zero",
+                "nvidia-uvm": "/dev/zero", "nvidia-modeset": "/dev/null",
+            }.items():
+                (root / name).symlink_to(device)
+            (root / "nvidia2").touch()
+            lines = self.run_policy('nvdriver_detach_install_nodes "$1" 0 0', root)
+            self.assertEqual(lines, [f"sudo umount {root / 'nvidia1'}",
+                                     f"sudo umount {root / 'nvidiactl'}"])
+            # Full replacement keeps the existing detach behavior.
+            lines = self.run_policy('nvdriver_detach_install_nodes "$1" 1 1', root)
+            self.assertEqual(set(lines), {f"sudo umount {root / name}" for name in
+                ("nvidia0", "nvidia1", "nvidia2", "nvidiactl", "nvidia-uvm", "nvidia-modeset")})
+
+    def test_permission_only_policy_requires_reload_success(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules'
+            code='sudo() { if [ "$1" = udevadm ]; then return 1; fi; command "$@"; }; '
+            code+='if nvdriver_configure_udev 0 "$1"; then echo accepted; else echo refused; fi'
+            for existed in (False,True):
+                if existed: rules.write_bytes(b'prior policy\n')
+                self.assertEqual(self.run_policy(code,rules),['refused'])
+                self.assertEqual(rules.exists(),existed)
+                if existed:self.assertEqual(rules.read_bytes(),b'prior policy\n')
+            good='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            good+='if nvdriver_configure_udev 0 "$1"; then echo accepted; else echo refused; fi'
+            self.assertEqual(self.run_policy(good,rules),['accepted'])
+            self.assertNotIn('SYMLINK+=',rules.read_text())
+
+    def test_admin_symlink_policy_never_replaced(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules';rules.symlink_to('/dev/null')
+            code='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            code+='for aliases in 0 1; do if nvdriver_configure_udev "$aliases" "$1"; then echo accepted; else echo refused; fi; done'
+            self.assertEqual(self.run_policy(code,rules),['refused','refused'])
+            self.assertTrue(rules.is_symlink());self.assertEqual(os.readlink(rules),'/dev/null')
+
+    def test_early_policy_rollback_after_unload_failure(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules';rules.write_text('prior aliases\n')
+            code='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            code+='nvdriver_configure_udev 0 "$1" retain; test -n "$NVDRIVER_UDEV_BACKUP"; nvdriver_finish_udev rollback; cat "$1"'
+            self.assertEqual(self.run_policy(code,rules),['prior aliases'])
+            self.assertEqual(list(Path(t).iterdir()),[rules])
+
+    def test_policy_rollback_preserves_external_replacement(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules';rules.write_text('prior aliases\n')
+            code='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            code+='nvdriver_configure_udev 0 "$1" retain; printf "external policy\\n" > "$1"; if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi; cat "$1"'
+            self.assertEqual(self.run_policy(code,rules),['refused','external policy'])
+            self.assertEqual(next(p for p in Path(t).iterdir() if p.name.startswith('.nvdriver-policy.')).joinpath('prior').read_text(),'prior aliases\n')
+
+    def test_policy_directory_lock_serializes_cooperating_writers(self):
+        with tempfile.TemporaryDirectory() as t:
+            code='nvdriver_lock_udev "$1"; if (exec {fd}<"$1"; flock -n "$fd"); then echo unlocked; else echo busy; fi'
+            self.assertEqual(self.run_policy(code,t),['busy'])
+
+    def test_modprobe_arguments_across_newlines_are_literal(self):
+        code='nvdriver_parse_modprobe_args "$1"; printf "<%s>\\n" "'+chr(36)+'{nvdriver_modprobe_args[@]}"'
+        self.assertEqual(self.run_policy(code,'runtime_engines=1\npci_target=0000:01:00.0\tdebug=*'),['<runtime_engines=1>','<pci_target=0000:01:00.0>','<debug=*>'])
+
+    def test_target_binding_is_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "drivers/nvidia_rs").mkdir(parents=True)
+            (root / "drivers/nvidia").mkdir()
+            for bdf, driver in (("0000:01:00.0", "nvidia_rs"), ("0000:02:00.0", "nvidia")):
+                d = root / "devices" / bdf
+                d.mkdir(parents=True)
+                (d / "driver").symlink_to(root / "drivers" / driver)
+            code = 'for bdf in 0000:01:00.0 0000:02:00.0 0000:03:00.0; do if nvdriver_verify_target "$1" "$bdf"; then echo bound; else echo not-bound; fi; done'
+            self.assertEqual(self.run_policy(code, root), ["bound", "not-bound", "not-bound"])
+
+    def test_ambiguous_live_persistence_fails_before_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "nvidia_rs").mkdir()
+            self.assertEqual(self.run_policy('if nvdriver_guard_live_persistence 0 "$1"; then echo accepted; else echo refused; fi', root), ['refused'])
+            self.assertEqual(self.run_policy('if nvdriver_guard_live_persistence 1 "$1"; then echo accepted; else echo refused; fi', root), ['accepted'])
+            self.assertEqual(self.run_policy('systemctl() { return 1; }; if nvdriver_guard_live_persistence 0 "$1"; then echo accepted; else echo refused; fi', root), ['accepted'])
+            (root / "nvidia_rs").rmdir()
+            self.assertEqual(self.run_policy('if nvdriver_guard_live_persistence 0 "$1"; then echo accepted; else echo refused; fi', root), ['accepted'])
+
+    def test_installer_checks_before_teardown_and_after_load(self):
+        source = (ROOT / 'install.sh').read_text()
+        self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
+        self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
+        self.assertLess(source.index('trap - EXIT INT TERM'), source.index('nvdriver_finish_udev commit'))
+        self.assertIn('for arg in "'+chr(36)+'{nvdriver_modprobe_args[@]}"; do', source)
+        self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
+        self.assertIn('target='+chr(36)+'{arg#pci_target=}', source)
+        self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))
+
+    def test_no_action_for_missing_or_non_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self.run_policy(
+                'nvdriver_detach_install_nodes "$1" 0 0', tmp), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
