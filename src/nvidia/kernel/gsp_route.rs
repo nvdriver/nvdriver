@@ -7333,6 +7333,11 @@ pub(crate) fn rusd_link(
         u64::from(b.default_interval_ms),
         0,
     );
+    // a GSP-RM without the buffer gets no poll requests (nothing would be written for them); the buffer stays
+    // reserved and the next boot links it again (rusd_linked stays false)
+    if !g.rusd_linked {
+        return;
+    }
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it
     let _ = node.classes.rusd.link(gpu, |_, req| rusd_send_on(g, req));
 }
