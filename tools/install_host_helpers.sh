@@ -103,12 +103,54 @@ nvdriver_guard_live_persistence() {
   return 0
 }
 
+# Hold the existing policy-directory inode for the entire cooperating
+# installer transition. No lock file creation, chmod or privileged shell.
+nvdriver_lock_udev() {
+  exec {NVDRIVER_UDEV_LOCK_FD}<"$1" || return 1
+  if ! flock -n "$NVDRIVER_UDEV_LOCK_FD"; then
+    echo "ABORT: another nvdriver policy transition is active." >&2
+    exec {NVDRIVER_UDEV_LOCK_FD}<&-
+    return 1
+  fi
+}
+
+nvdriver_finish_udev() {
+  local action="$1" current
+  [ -n "${NVDRIVER_UDEV_BACKUP:-}" ] || return 0
+  if [ "$action" = rollback ]; then
+    current=$(sudo sha256sum -- "$NVDRIVER_UDEV_RULES") || return 1
+    if [ "$(printf %s "$current" | cut -d " " -f 1)" != "$NVDRIVER_UDEV_NEXT_SHA" ] || sudo test -L "$NVDRIVER_UDEV_RULES"; then
+      echo "ABORT: policy changed outside this transition; retained $NVDRIVER_UDEV_BACKUP" >&2
+      return 1
+    fi
+    if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
+      sudo mv -T -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_RULES" || return 1
+    else
+      sudo rm -- "$NVDRIVER_UDEV_RULES" || return 1
+    fi
+    sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
+  elif [ "$action" = commit ]; then
+    if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
+      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" || return 1
+    fi
+  else
+    return 1
+  fi
+  sudo rmdir -- "$NVDRIVER_UDEV_BACKUP" || echo "WARN: retained backup $NVDRIVER_UDEV_BACKUP" >&2
+  NVDRIVER_UDEV_BACKUP=
+}
+
 nvdriver_configure_udev() {
-  local aliases="$1" rules="$2" backup had_prior=0
-  # Stage both policy and rollback in the same filesystem under a private
-  # directory. Only replace the managed file after writing succeeds.
+  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest
+  # Respect administrator masks and custom symlinks. Never activate rules
+  # by replacing a symlink (including /dev/null) with a regular file.
+  if sudo test -L "$rules"; then
+    echo "ABORT: existing udev policy is a symlink; preserve it and resolve policy explicitly." >&2
+    return 1
+  fi
+  [ -z "${NVDRIVER_UDEV_BACKUP:-}" ] || return 1
   backup=$(sudo mktemp -d -- "$(dirname -- "$rules")/.nvdriver-policy.XXXXXXXX") || return 1
-  if sudo test -e "$rules" || sudo test -L "$rules"; then
+  if sudo test -e "$rules"; then
     if ! sudo cp -a -- "$rules" "$backup/prior"; then
       echo "ABORT: could not preserve prior udev policy; retained $backup" >&2
       return 1
@@ -116,27 +158,29 @@ nvdriver_configure_udev() {
     had_prior=1
   fi
   if ! nvdriver_udev_rules "$aliases" | sudo tee "$backup/next" >/dev/null ||
-     ! sudo chmod 0644 "$backup/next" || ! sudo mv -T -- "$backup/next" "$rules"; then
+     ! sudo chmod 0644 "$backup/next"; then
+    echo "ABORT: udev policy staging failed; retained $backup" >&2
+    return 1
+  fi
+  digest=$(sudo sha256sum -- "$backup/next") || return 1
+  if sudo test -L "$rules" || ! sudo mv -T -- "$backup/next" "$rules"; then
     echo "ABORT: udev policy publication failed; retained $backup" >&2
     return 1
   fi
+  NVDRIVER_UDEV_BACKUP="$backup"
+  NVDRIVER_UDEV_RULES="$rules"
+  NVDRIVER_UDEV_HAD_PRIOR="$had_prior"
+  NVDRIVER_UDEV_NEXT_SHA=$(printf %s "$digest" | cut -d " " -f 1)
   if ! sudo udevadm control --reload-rules; then
     if [ "$aliases" = "0" ]; then
-      if { [ "$had_prior" = "1" ] && sudo mv -T -- "$backup/prior" "$rules"; } ||
-         { [ "$had_prior" = "0" ] && sudo rm -- "$rules"; }; then
-        echo "ABORT: permission-only reload failed; previous disk policy restored." >&2
-        sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
-      else
-        echo "ABORT: permission-only reload and restoration failed; recover prior policy from $backup" >&2
-        return 1
-      fi
-      sudo rmdir -- "$backup" || echo "WARN: retained backup $backup" >&2
+      nvdriver_finish_udev rollback || echo "ABORT: rollback failed; inspect retained $backup" >&2
       return 1
     fi
     echo "WARN: udev rule reload failed; verify device permissions." >&2
   fi
-  if [ "$had_prior" = "1" ]; then sudo rm -- "$backup/prior" || return 1; fi
-  sudo rmdir -- "$backup" || echo "WARN: retained backup $backup" >&2
+  if [ "$retain" != retain ]; then
+    nvdriver_finish_udev commit || return 1
+  fi
   return 0
 }
 

@@ -104,6 +104,35 @@ stat() {
             self.assertEqual(self.run_policy(good,rules),['accepted'])
             self.assertNotIn('SYMLINK+=',rules.read_text())
 
+    def test_admin_symlink_policy_never_replaced(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules';rules.symlink_to('/dev/null')
+            code='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            code+='for aliases in 0 1; do if nvdriver_configure_udev "$aliases" "$1"; then echo accepted; else echo refused; fi; done'
+            self.assertEqual(self.run_policy(code,rules),['refused','refused'])
+            self.assertTrue(rules.is_symlink());self.assertEqual(os.readlink(rules),'/dev/null')
+
+    def test_early_policy_rollback_after_unload_failure(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules';rules.write_text('prior aliases\n')
+            code='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            code+='nvdriver_configure_udev 0 "$1" retain; test -n "$NVDRIVER_UDEV_BACKUP"; nvdriver_finish_udev rollback; cat "$1"'
+            self.assertEqual(self.run_policy(code,rules),['prior aliases'])
+            self.assertEqual(list(Path(t).iterdir()),[rules])
+
+    def test_policy_rollback_preserves_external_replacement(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules=Path(t)/'rules';rules.write_text('prior aliases\n')
+            code='sudo() { if [ "$1" = udevadm ]; then return 0; fi; command "$@"; }; '
+            code+='nvdriver_configure_udev 0 "$1" retain; printf "external policy\\n" > "$1"; if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi; cat "$1"'
+            self.assertEqual(self.run_policy(code,rules),['refused','external policy'])
+            self.assertEqual(next(p for p in Path(t).iterdir() if p.name.startswith('.nvdriver-policy.')).joinpath('prior').read_text(),'prior aliases\n')
+
+    def test_policy_directory_lock_serializes_cooperating_writers(self):
+        with tempfile.TemporaryDirectory() as t:
+            code='nvdriver_lock_udev "$1"; if (exec {fd}<"$1"; flock -n "$fd"); then echo unlocked; else echo busy; fi'
+            self.assertEqual(self.run_policy(code,t),['busy'])
+
     def test_modprobe_arguments_across_newlines_are_literal(self):
         code='nvdriver_parse_modprobe_args "$1"; printf "<%s>\\n" "'+chr(36)+'{nvdriver_modprobe_args[@]}"'
         self.assertEqual(self.run_policy(code,'runtime_engines=1\npci_target=0000:01:00.0\tdebug=*'),['<runtime_engines=1>','<pci_target=0000:01:00.0>','<debug=*>'])

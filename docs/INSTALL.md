@@ -394,3 +394,5 @@ If you installed `nvdriver` via `configuration.nix`:
    sudo nixos-rebuild boot
    sudo reboot
    ```
+
+The installer preserves administrator udev symlinks (including `/dev/null` masks) and refuses to replace them. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. An external edit is preserved and the snapshot retained for explicit recovery. SIGKILL/power loss is not a transactional rollback guarantee.

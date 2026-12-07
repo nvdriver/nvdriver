@@ -176,12 +176,19 @@ if sb_enabled; then
   done
 fi
 
+# Serialize cooperating installers through all policy and teardown steps.
+if [ "$CONFIGURE_UDEV" = "1" ]; then
+  nvdriver_lock_udev /etc/udev/rules.d
+fi
 nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
 
 # In coexistence mode, require permission-only rules before teardown. The
 # later legacy configuration block must not repeat this adoption step.
 if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" = "0" ]; then
-  nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules
+  trap 'rc=$?; if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then nvdriver_finish_udev rollback || echo "WARN: policy rollback incomplete" >&2; fi; exit "$rc"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules retain
 fi
 
 echo "== unload =="
@@ -220,6 +227,13 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
 fi
+
+# Old nvdriver module is now absent: do not restore obsolete aliases after
+# a later installation/activation error. Retain the adopted new policy.
+if [ -n "${NVDRIVER_UDEV_BACKUP:-}" ]; then
+  nvdriver_finish_udev commit
+fi
+trap - EXIT INT TERM
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
