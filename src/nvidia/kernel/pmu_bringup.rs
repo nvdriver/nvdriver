@@ -2692,6 +2692,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             };
                                             pending_pmu_volt = Some(pending);
                                             io.registers.retain_gv100_pmu_volt(pending);
+                                        } else if pending_pmu_volt.is_none() {
+                                            // No voltage change occurred and no pending recovery
+                                            // was inherited; release any empty reservation/pin now.
+                                            io.registers.release_clean_gv100_recovery_slot();
                                         }
                                         (raised, cur_uv)
                                     } else if let Some(prev) = pending_pmu_volt {
@@ -2758,8 +2762,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                             if p0_baseline.is_none() {
                                                 boost_dirty = true;
+                                                if !p0_touched && pending_pmu_volt.is_none() {
+                                                    registers.release_clean_gv100_recovery_slot();
+                                                }
                                                 return None;
                                             }
+                                            let was_p0_touched = p0_touched;
                                             p0_touched = true;
                                             match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                 registers,
@@ -2786,7 +2794,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     ));
                                                     Some(eff_ndiv)
                                                 }
-                                                _ => {
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
+                                                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NotGv100(_)
+                                                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
+                                                    boost_dirty = true;
+                                                    if !was_p0_touched && pending_pmu_volt.is_none() {
+                                                        p0_touched = false;
+                                                        registers.release_clean_gv100_recovery_slot();
+                                                    }
+                                                    None
+                                                }
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
                                                     boost_dirty = true;
                                                     None
                                                 }
@@ -2935,27 +2953,47 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                             if p0_baseline.is_none() {
                                                 retune_failed = true;
+                                                if !p0_touched && pending_pmu_volt.is_none() {
+                                                    regs.release_clean_gv100_recovery_slot();
+                                                }
                                                 return None;
                                             }
+                                            let was_p0_touched = p0_touched;
                                             p0_touched = true;
-                                            if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                                saved,
-                                                gpc_from_khz,
-                                                gpc_to_khz,
-                                                xbar_to_khz,
-                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                            match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                 regs,
                                                 ndiv,
                                                 |us| unsafe { nv_rs_os_busy_us(us) },
                                             ) {
-                                                let eff = saved.cur_gpc_ndiv;
-                                                retune_saved = Some(saved);
-                                                retune_khz =
-                                                    Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
-                                                Some(eff)
-                                            } else {
-                                                retune_failed = true;
-                                                None
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                    saved,
+                                                    gpc_from_khz,
+                                                    gpc_to_khz,
+                                                    xbar_to_khz,
+                                                } => {
+                                                    let eff = saved.cur_gpc_ndiv;
+                                                    retune_saved = Some(saved);
+                                                    retune_khz = Some((
+                                                        gpc_from_khz,
+                                                        gpc_to_khz,
+                                                        xbar_to_khz,
+                                                    ));
+                                                    Some(eff)
+                                                }
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
+                                                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NotGv100(_)
+                                                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
+                                                    retune_failed = true;
+                                                    if !was_p0_touched && pending_pmu_volt.is_none() {
+                                                        p0_touched = false;
+                                                        regs.release_clean_gv100_recovery_slot();
+                                                    }
+                                                    None
+                                                }
+                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
+                                                    retune_failed = true;
+                                                    None
+                                                }
                                             }
                                         },
                                     );
@@ -3247,32 +3285,52 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             }
                                             if p0_baseline.is_none() {
                                                 boost_dirty = true;
+                                                if !p0_touched && pending_pmu_volt.is_none() {
+                                                    regs.release_clean_gv100_recovery_slot();
+                                                }
                                             } else {
+                                                let was_p0_touched = p0_touched;
                                                 p0_touched = true;
-                                                if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                                    saved,
-                                                    ..
-                                                } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                     regs,
                                                     pl_gpc,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
-                                                    let eff_gpc = saved.cur_gpc_ndiv;
-                                                    applied_gpc_ndiv = eff_gpc;
-                                                    boost_dirty = false;
-                                                    if let Some(ref mut st) = p0_restore {
-                                                        st.cur_gpc_ndiv = eff_gpc;
-                                                        st.cur_vid_duty = saved.cur_vid_duty;
-                                                    } else {
-                                                        p0_restore = Some(match p0_baseline {
-                                                            Some(base) => saved.with_baseline(base),
-                                                            None => saved,
-                                                        });
+                                                    nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                        saved,
+                                                        ..
+                                                    } => {
+                                                        let eff_gpc = saved.cur_gpc_ndiv;
+                                                        applied_gpc_ndiv = eff_gpc;
+                                                        boost_dirty = false;
+                                                        if let Some(ref mut st) = p0_restore {
+                                                            st.cur_gpc_ndiv = eff_gpc;
+                                                            st.cur_vid_duty = saved.cur_vid_duty;
+                                                        } else {
+                                                            p0_restore = Some(match p0_baseline {
+                                                                Some(base) => {
+                                                                    saved.with_baseline(base)
+                                                                }
+                                                                None => saved,
+                                                            });
+                                                        }
                                                     }
-                                                } else {
-                                                    boost_dirty = true;
-                                                    if let Some(ref mut st) = p0_restore {
-                                                        st.sync_after_failed_boost(regs);
+                                                    nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
+                                                    | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NotGv100(_)
+                                                    | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
+                                                        boost_dirty = true;
+                                                        if !was_p0_touched
+                                                            && pending_pmu_volt.is_none()
+                                                        {
+                                                            p0_touched = false;
+                                                            regs.release_clean_gv100_recovery_slot();
+                                                        }
+                                                    }
+                                                    nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
+                                                        boost_dirty = true;
+                                                        if let Some(ref mut st) = p0_restore {
+                                                            st.sync_after_failed_boost(regs);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4810,38 +4868,42 @@ fn runtime_pmu_volt_restore_to(
     };
     let mut steps = 0u32;
     let mut step_ok = true;
-    while cur_uv > target_uv && steps < 32 {
-        // Validate the step limit against the voltage actually encoded by
-        // `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) so an out-of-range
-        // GET reading (e.g. > 1,075 mV) never causes a > 25 mV voltage drop.
-        let Some(encoded_uv) = pmu_volt::next_safe_rollback_step_uv(cur_uv, target_uv) else {
-            step_ok = false;
-            break;
-        };
-        let rpc = field!(io, volt_rpc_buf);
-        pmu_volt::init_volt_set_voltage_rpc(
-            rpc,
-            pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
-            0,
-            encoded_uv,
-        );
-        let ok = {
-            let transport = field!(io, transport);
-            matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
-        };
-        if !ok {
-            step_ok = false;
-            break;
+    // Skip SETs when the live reading is already within one 6,250 uV PWM quantum of
+    // `target_uv`; once outside the upper band, step all the way down to `target_uv`.
+    if cur_uv > target_uv.saturating_add(6_250) {
+        while cur_uv > target_uv && steps < 32 {
+            // Validate the step limit against the voltage actually encoded by
+            // `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) so an out-of-range
+            // GET reading (e.g. > 1,075 mV) never causes a > 25 mV voltage drop.
+            let Some(encoded_uv) = pmu_volt::next_safe_rollback_step_uv(cur_uv, target_uv) else {
+                step_ok = false;
+                break;
+            };
+            let rpc = field!(io, volt_rpc_buf);
+            pmu_volt::init_volt_set_voltage_rpc(
+                rpc,
+                pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+                0,
+                encoded_uv,
+            );
+            let ok = {
+                let transport = field!(io, transport);
+                matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
+            };
+            if !ok {
+                step_ok = false;
+                break;
+            }
+            cur_uv = encoded_uv;
+            unsafe {
+                nv_rs_os_busy_us(1_000);
+            }
+            steps += 1;
         }
-        cur_uv = encoded_uv;
-        unsafe {
-            nv_rs_os_busy_us(1_000);
-        }
-        steps += 1;
     }
     // Require the verified final rail reading to be within one 6,250 uV PWM quantum of
     // `target_uv` in BOTH directions; never raise the rail automatically during rollback.
-    let verified = if step_ok && cur_uv <= target_uv {
+    let verified = if step_ok && cur_uv <= target_uv.saturating_add(6_250) {
         let final_uv = if steps > 0 {
             let mut verify_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
             if {
