@@ -335,7 +335,7 @@ int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dm
 int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
 {
     int matched;
-    if (!cpu_pages || !count || count > 32)
+    if (!cpu_pages || !count || count > 32 || !cpu_pages[0])
         return -1;
     mutex_lock(&nv_rs_uvm_cpu_dma_lock);
     matched = nv_rs_uvm_dma_cached_prefix(cpu_pages, gpu_id, first_dma, count);

@@ -56,6 +56,9 @@ fn main() {
                 512,
                 true,
                 |start, expected, count| {
+                    if mode == "null_first" && start == 1 {
+                        return None;
+                    }
                     acquisitions.set(acquisitions.get() + 1);
                     let guard = lock.lock().unwrap();
                     guard
