@@ -367,7 +367,7 @@ class AuditBadPatternsTests(unittest.TestCase):
             _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
             self.assertEqual([h[2] for h in hits if h[0] == "L"], [7])
             self.assertEqual([h[2] for h in hits if h[0] == "C"], [1, 2])
-            self.assertEqual([h[2] for h in hits if h[0] == "B" and h[4].startswith(r"\.ok")], [4])
+            self.assertEqual([h[2] for h in hits if h[0] == "B" and h[4] == abp.DISCARD_CONVERSIONS[0]], [4])
 
     def test_conversion_uses_the_enclosing_assignment(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -379,10 +379,54 @@ class AuditBadPatternsTests(unittest.TestCase):
                 "    let retained = { read() }.ok();\n"
                 "    convert({ let temporary = read(); temporary }).ok();\n"
                 "    first(); let retained = read().ok(); second().ok();\n"
+                "    let value = if flag { read() } else if other { first() } else { second() }.ok();\n"
+                "    if flag { first(); } else { second(); } read().ok();\n"
+                "    _ = read().ok();\n"
+                "    slot = read().ok();\n"
                 "}\n"
             )
             _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
-            self.assertEqual([h[2] for h in hits if h[0] == "B"], [3, 4])
+            self.assertEqual([h[2] for h in hits if h[0] == "B"], [3, 4, 6, 7])
+
+    def test_multiline_patterns_and_occurrences_respect_test_spans_and_waivers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                '#![allow /* inner */ (unused)]\n'
+                '#[allow /* production */ (unused)] fn prior() {}\n'
+                '#[allow /* tests */ (unused)] #[cfg(test)] fn probe() { panic!\n(); }\n'
+                '#[deny /* production */ (unused)]\n'
+                'fn live() { panic!\n'
+                '(); read().\n'
+                'unwrap(); panic!(); panic!();\n'
+                'read(). // audit-allow: diagnostic\n'
+                'expect("");\n'
+                'let _a = first(); let _b = second();\n'
+                '}\n'
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([h[2] for h in hits if h[0] == "P"], [6, 7, 8, 8])
+            self.assertEqual([h[2] for h in hits if h[0] == "C"], [1, 2, 5])
+            self.assertEqual([h[2] for h in hits if h[0] == "B"], [11, 11])
+
+    def test_inner_test_cfg_masks_file_and_inline_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text(
+                'mod fixtures; mod local { #![cfg(all(test, unix))]\n'
+                'pub fn hidden_inline() { panic!(); } }\n'
+                'pub fn visible() { panic!(); }\n'
+            )
+            (src / "fixtures.rs").write_text(
+                '#![allow(unused)]\n#![cfg(test)]\npub fn hidden_file() { panic!(); }\n'
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(h[0], Path(h[1]).name, h[2]) for h in hits], [("P", "lib.rs", 3)])
+            self.assertEqual([name for name, _, _ in reachability.scan(root)], ["visible"])
 
     def test_module_declared_in_production_and_included_by_test_stays_visible(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -477,13 +521,14 @@ class AuditBadPatternsTests(unittest.TestCase):
             (src.parent / "Cargo.toml").write_text('[[bin]]\nname = "tool"\npath = "src/entry.rs"\n')
             (src / "lib.rs").write_text('mod\nshared;\nfn launch() { panic!(); }\n')
             (src / "tests.rs").write_text(
-                'include!("lib.rs"); include!("shared.rs"); include!("entry.rs");\n'
+                'include!("lib.rs"); include!("shared.rs"); include!("entry.rs"); include!("sibling.rs");\n'
             )
-            for name in ("shared.rs", "entry.rs"):
+            (src / "entry.rs").write_text("mod sibling; fn run() { panic!(); }\n")
+            for name in ("shared.rs", "sibling.rs"):
                 (src / name).write_text("fn run() { panic!(); }\n")
             _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
             self.assertEqual({Path(hit[1]).name for hit in hits if hit[0] == "P"},
-                             {"lib.rs", "shared.rs", "entry.rs"})
+                             {"lib.rs", "shared.rs", "entry.rs", "sibling.rs"})
 
     def test_discard_exemptions_apply_to_the_matched_statement(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -506,24 +551,58 @@ class AuditBadPatternsTests(unittest.TestCase):
     def test_generated_marker_requires_a_header_comment(self):
         self.assertFalse(abp.is_generated(['const MARKER: &str = "Generated by tools/demo";']))
         self.assertFalse(abp.is_generated(['fn message() {', '*text = "Generated by tools/demo";']))
+        self.assertFalse(abp.is_generated(['const MARKER: &str = r#"', '// Generated by tools/demo', '"#;']))
+        self.assertFalse(abp.is_generated(['const MARKER: &str = r#"', '/* Generated by tools/demo */', '"#;']))
         self.assertTrue(abp.is_generated(["//! Generated by tools/demo"]))
         self.assertTrue(abp.is_generated(["/*", " * Generated by tools/demo", " */"]))
 
     def test_cargo_checks_dotted_and_multiline_dependency_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manifest = root / "Cargo.toml"
-            manifest.write_text(
-                'dependencies.direct.version = "*"\n'
-                '[package]\n'
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("")
+            manifest = src.parent / "Cargo.toml"
+            package = (
+                '[package]\nname = "fixture"\nversion = "0.1.0"\n'
                 'description = """\n[dependencies]\nfiction = "*"\n"""\n'
+            )
+            manifest.write_text('dependencies.direct.version = "*"\n' + package)
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(hit[2], hit[4]) for hit in hits], [(1, "wildcard")])
+
+            manifest.write_text(
+                package +
                 '[dependencies]\n'
                 'actual = { version = """*""" }\n'
                 'escaped = "\\u002a"\n'
                 'git_dep.git = "https://example.com/unpinned"\n'
             )
-            self.assertEqual([(hit[2], hit[4]) for hit in abp.scan_cargo_manifest(manifest, root)],
-                             [(1, "wildcard"), (8, "wildcard"), (9, "wildcard"), (10, "unpinned git")])
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(hit[2], hit[4]) for hit in hits],
+                             [(9, "wildcard"), (10, "wildcard"), (11, "unpinned git")])
+
+    def test_cargo_checks_inline_dependency_maps_and_multiline_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "src/nvidia/src"
+            src.mkdir(parents=True)
+            (src / "entry.rs").write_text("fn main() {}\n")
+            (src.parent / "Cargo.toml").write_text(
+                'dependencies = {\n'
+                '    demo = "*",\n'
+                '    pinned = {\n'
+                '        git = "https://example.com/pinned",\n'
+                '        rev = "0123456", # Pin the source revision.\n'
+                '    },\n'
+                '    unpinned = { git = "https://example.com/unpinned" },\n'
+                '}\n'
+                '[package]\nname = "fixture"\nversion = "0.1.0"\n'
+                '[package.metadata]\ndependencies = { example = "*" }\n'
+                '[[bin]]\nname = "fixture"\npath = "src/entry.rs"\n'
+            )
+            _, hits, _ = abp.scan(True, root=root, src_trees=(src,))
+            self.assertEqual([(hit[2], hit[4]) for hit in hits], [(2, "wildcard"), (7, "unpinned git")])
 
     def test_reachability_resolves_only_the_qualified_reexport(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,11 +623,12 @@ class AuditBadPatternsTests(unittest.TestCase):
             src = root / "src/nvidia/src"
             src.mkdir(parents=True)
             source = src / "lib.rs"
-            source.write_text("panic!();\n")
+            source.write_text("panic!(); panic!();\n")
             baseline = root / "baseline.json"
             scan = abp.scan
             _, hits, _ = scan(True, root=root, src_trees=(src,))
             abp.write_baseline(baseline, hits, production=True)
+            self.assertEqual(sum(abp.load_baseline(baseline)[0].values()), 2)
             before = baseline.read_bytes()
             flags = ["--production", "--baseline", "--strict", "--baseline-file", str(baseline)]
             with mock.patch.object(abp, "scan",
@@ -557,8 +637,9 @@ class AuditBadPatternsTests(unittest.TestCase):
                     mock.patch("sys.stdout", new_callable=io.StringIO), \
                     mock.patch("sys.stderr", new_callable=io.StringIO):
                 self.assertEqual(abp.main(flags), 0)
-                source.write_text("panic!();\npanic!();\n")
-                self.assertEqual(abp.main(flags), 1)
+                for text in ("panic!(); panic!();\n" * 2, ""):
+                    source.write_text(text)
+                    self.assertEqual(abp.main(flags), 1)
                 self.assertEqual(abp.main([*flags, "--write-baseline"]), 2)
             with mock.patch.object(Path, "replace", side_effect=OSError("cannot publish")):
                 with self.assertRaises(OSError):
@@ -606,7 +687,7 @@ class AuditBadPatternsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / "audit-reachability.py"
             bad.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n")
-            line, extra, r_total = abp.run_reachability(bad, strict=False, write_baseline_mode=False)
+            line, extra, r_total = abp.run_reachability(bad, strict=False)
             self.assertIn("failed", line)
             self.assertIn("boom", line)
             self.assertEqual(extra, [])

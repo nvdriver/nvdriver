@@ -119,7 +119,7 @@ def scan(root: Path):
     exports = defaultdict(set)
     files = []
     for path, lines, uncommented, structural, mask in sources:
-        if production_exclusion(path, lines, fixtures, root):
+        if production_exclusion(path, lines, uncommented, fixtures, root):
             continue
         visible = "\n".join(mask_test_tokens(structural, mask))
         tokens, imports = omit_imports(visible)
