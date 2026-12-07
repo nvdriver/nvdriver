@@ -1,5 +1,5 @@
 """Run the transfer benchmark against a CPU library with the CUDA ABI."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import ctypes
 import io
 from pathlib import Path
@@ -7,16 +7,28 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from cuda_transfer_bench import bench_pcie_and_d2d
+from cuda_transfer_bench import bench_pcie_and_d2d, drained_scope
 from ioctl_capture.cuda_basic import main as capture_cuda_basic
 from perf_bench import parse_llama_bench
 
 
 class Transfers(unittest.TestCase):
+    def test_failure_before_submission_frees_allocations_without_draining(self):
+        synchronize = Mock(return_value=17)
+        free = Mock()
+        cuda = SimpleNamespace(cuCtxSynchronize=synchronize)
+        with self.assertRaisesRegex(RuntimeError, "allocation failed"), ExitStack() as source:
+            source.callback(free)
+            with drained_scope(cuda, source):
+                raise RuntimeError("allocation failed")
+        synchronize.assert_not_called()
+        free.assert_called_once_with()
+
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()

@@ -17,14 +17,14 @@ def string(value):
     return struct.pack("<Q", len(encoded)) + encoded
 
 
-def write_gguf(path, *, size=4096, split=None, active=8, tensors=1):
+def write_gguf(path, *, size=4096, split=None, active=8, experts=352, tensors=1):
     values = [
         ("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 2) + string("a") + string("b")),
         ("general.architecture", 8, string("step5")),
         ("step5.block_count", 4, struct.pack("<I", 92)),
     ]
     if active is not None:
-        values += [("step5.expert_count", 4, struct.pack("<I", 352)),
+        values += [("step5.expert_count", 4, struct.pack("<I", experts)),
                    ("step5.expert_used_count", 4, struct.pack("<I", active))]
     if split:
         values.extend((key, 2, struct.pack("<H", value))
@@ -53,7 +53,7 @@ class ModelLoadTests(unittest.TestCase):
                                "--reserve-mib", "2", "--binary", str(self.binary), *args],
                               capture_output=True, text=True, timeout=10, env=env)
 
-    def mock_runtime(self, help_flags="--cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
+    def mock_runtime(self, help_flags="--fit --fit-target --cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
                                       "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True):
         memory = "CUDA0" if cuda else "CUDA_Host"
         self.binary.write_text(f"""#!/usr/bin/env python3
@@ -61,6 +61,8 @@ import os, sys
 from pathlib import Path
 if '--help' in sys.argv:
     print('--no-warmup --perf ' + {help_flags!r})
+    if 'FIXTURE_CHANGE_DURING_HELP' in os.environ:
+        Path(os.environ['FIXTURE_CHANGE_DURING_HELP']).write_bytes(b'changed model')
     sys.exit(0)
 assert 'LLAMA_ARG_HF_REPO' not in os.environ
 assert '--no-warmup' in sys.argv
@@ -84,6 +86,8 @@ if '--prompt-cache' in sys.argv:
         path.write_bytes(b'fixture prompt state')
     if 'FIXTURE_EXIT_FAILURE' in os.environ:
         sys.exit(1)
+if 'FIXTURE_CHANGE_DURING_RUN' in os.environ:
+    Path(os.environ['FIXTURE_CHANGE_DURING_RUN']).write_bytes(b'changed model')
 print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
 print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
 """)
@@ -112,19 +116,21 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertNotEqual(self.invoke().returncode, 0)
 
     def test_dense_models_are_supported_without_cpu_expert_flags(self):
-        write_gguf(self.model, size=18 * MIB, active=None)
+        write_gguf(self.model, size=18 * MIB, active=0, experts=0)
         result = self.invoke()
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
-        self.assertIsNone(plan["expert_count"])
+        self.assertEqual(plan["expert_count"], 0)
         self.assertIn("--fit", plan["command"])
         self.assertNotIn("--cpu-moe", plan["command"])
         explicit = json.loads(self.invoke("--gpu-layers", "20").stdout)["command"]
         self.assertEqual(explicit[explicit.index("-ngl") + 1], "20")
         self.assertNotIn("--fit", explicit)
         self.assertIn("requires a MoE model", self.invoke("--cpu-experts", "all").stderr)
+        write_gguf(self.model, active=0)
+        self.assertIn("invalid MoE expert counts", self.invoke().stderr)
 
-    def test_sums_shards_and_selects_host_experts_when_weights_exceed_budget(self):
+    def test_sums_shards_and_separates_fit_from_explicit_placement(self):
         part1 = self.root / "model-00001-of-00002.gguf"
         part2 = self.root / "model-00002-of-00002.gguf"
         write_gguf(part1, size=9 * MIB, split=(0, 2))
@@ -135,7 +141,20 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertEqual(plan["model"], str(part1))
         self.assertEqual(plan["model_bytes"], 18 * MIB)
         self.assertEqual(plan["outside_gpu_budget_bytes"], 2 * MIB)
-        self.assertIn("--cpu-moe", plan["command"])
+        fitted = plan["command"]
+        self.assertIn("--fit", fitted)
+        self.assertEqual(fitted[fitted.index("--fit") + 1], "on")
+        self.assertIn("-sm", fitted)
+        self.assertNotIn("-ts", fitted)
+        self.assertNotIn("--cpu-moe", fitted)
+        for settings, flag in ((("--cpu-experts", "all"), "--cpu-moe"),
+                               (("--cpu-experts", "8"), "--n-cpu-moe"),
+                               (("--gpu-layers", "20"), "--cpu-moe")):
+            with self.subTest(settings=settings):
+                command = json.loads(self.invoke(*settings, model=part2).stdout)["command"]
+                self.assertIn(flag, command)
+                self.assertIn("-ts", command)
+                self.assertEqual(command[command.index("--fit") + 1], "off")
         part2.unlink()
         self.assertIn("model-00002-of-00002.gguf", self.invoke(model=part1).stderr)
 
@@ -196,6 +215,37 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertTrue(third["passed"], third)
         self.assertEqual(third["prompt_cache"], "created")
         self.assertEqual(len(list(cache.glob("*.cache"))), 2)
+
+    def test_changed_checkpoint_cannot_read_or_publish_prompt_state(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        cache = self.root / "cache"
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
+        for setting in ("FIXTURE_CHANGE_DURING_HELP", "FIXTURE_CHANGE_DURING_RUN"):
+            with self.subTest(setting=setting):
+                write_gguf(self.model)
+                result = self.invoke(*args, env=dict(os.environ, **{setting: str(self.model)}))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("checkpoint changed", result.stdout)
+                self.assertEqual(list(cache.glob("*.cache")), [])
+
+    def test_cache_rejects_writable_directories_and_symlink_hits(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        cache = self.root / "cache"
+        cache.mkdir()
+        cache.chmod(0o777)
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
+        self.assertIn("no other writers", self.invoke(*args).stdout)
+        cache.chmod(0o700)
+        self.assertEqual(self.invoke(*args).returncode, 0)
+        entry, = cache.glob("*.cache")
+        entry.unlink()
+        entry.symlink_to(prompt)
+        self.assertIn("must be nonempty, regular", self.invoke(*args).stdout)
+        self.assertEqual(prompt.read_text(), "one prompt")
 
     def test_failed_runtime_cannot_publish_prompt_state(self):
         self.mock_runtime()

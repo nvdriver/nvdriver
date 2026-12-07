@@ -13,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -136,7 +137,7 @@ def file_identity(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def inspect_model(path):
+def model_shards(path):
     model = path.absolute()
     if model.suffix != ".gguf":
         raise ValueError("expected a local .gguf file")
@@ -149,6 +150,15 @@ def inspect_model(path):
         shards = [model.with_name(f"{stem}-{part:05d}-of-{total:05d}.gguf") for part in range(1, total + 1)]
     else:
         shards = [model]
+    return shards
+
+
+def identity_digest(identities):
+    return hashlib.sha256(json.dumps(identities).encode()).hexdigest()
+
+
+def inspect_model(path):
+    shards = model_shards(path)
     # llama.cpp can put only metadata in the first file of a multipart model.
     first, primary = read_header(shards[0], allow_empty_tensors=len(shards) > 1)
     weight_bytes = first.st_size
@@ -160,9 +170,10 @@ def inspect_model(path):
     active = primary.get(f"{architecture}.expert_used_count")
     blocks = primary.get(f"{architecture}.block_count")
     if experts is not None or active is not None:
-        if type(experts) is not int or type(active) is not int or not 0 < active <= experts:
+        if (type(experts) is not int or type(active) is not int
+                or not ((experts, active) == (0, 0) or 0 < active <= experts)):
             raise ValueError("GGUF header has invalid MoE expert counts")
-    expected_counts = (len(shards),) if match else (0, 1)
+    expected_counts = (len(shards),) if SHARD.fullmatch(shards[0].name) else (0, 1)
     if primary.get("split.no", 0) != 0 or primary.get("split.count", 1) not in expected_counts:
         raise ValueError("GGUF split metadata does not match the first shard")
     for index, shard in enumerate(shards[1:], 1):
@@ -177,7 +188,7 @@ def inspect_model(path):
         "model": str(shards[0]), "shards": len(shards), "model_bytes": weight_bytes,
         "architecture": architecture, "expert_count": experts, "active_experts": active,
         "blocks": blocks if type(blocks) is int and blocks > 0 else None,
-        "model_identity": hashlib.sha256(json.dumps(identities).encode()).hexdigest(),
+        "model_identity": identity_digest(identities),
     }
 
 
@@ -197,10 +208,11 @@ def plan(args, model):
     if min(budgets) <= 0:
         raise ValueError("GPU reserve must be smaller than each listed free-memory amount")
     outside_budget = max(0, model["model_bytes"] - sum(budgets) * MIB)
-    is_moe = model["expert_count"] is not None
+    is_moe = (model["expert_count"] or 0) > 0
     cpu_experts = args.cpu_experts
+    auto_fit = args.gpu_layers is None and outside_budget > 0 and cpu_experts in ("auto", "0")
     if cpu_experts == "auto":
-        cpu_experts = "all" if is_moe and outside_budget else "0"
+        cpu_experts = "0" if auto_fit or not is_moe or not outside_budget else "all"
     if cpu_experts != "0" and not is_moe:
         raise ValueError("CPU expert placement requires a MoE model")
     if cpu_experts not in ("all", "0"):
@@ -235,26 +247,32 @@ def plan(args, model):
         if value is not None:
             cmd += [flag, str(value)]
             switches.append(flag)
-    if args.gpu_layers is None and outside_budget:
+    if auto_fit:
         cmd += ["--fit", "on", "--fit-target", str(args.reserve_mib)]
         switches.extend(("--fit", "--fit-target"))
     else:
         cmd += ["-ngl", str(args.gpu_layers or 999)]
     if len(budgets) > 1:
-        cmd += ["-sm", "layer", "-ts", ",".join(map(str, budgets))]
+        cmd += ["-sm", "layer"]
+        if not auto_fit:
+            cmd += ["-ts", ",".join(map(str, budgets))]
     if cpu_experts == "all":
         cmd += ["--cpu-moe"]
         switches.append("--cpu-moe")
     elif cpu_experts != "0":
         cmd += ["--n-cpu-moe", cpu_experts]
         switches.append("--n-cpu-moe")
+    if cpu_experts != "0":
+        cmd += ["--fit", "off"]
+        switches.append("--fit")
     if args.load_mode != "default":
         cmd += ["--load-mode", args.load_mode]
         switches.append("--load-mode")
 
     return {
         **model, "gpu_weight_budget_mib": budgets, "outside_gpu_budget_bytes": outside_budget,
-        "cpu_experts": cpu_experts, "load_mode": args.load_mode, "generation_limit": tokens,
+        "cpu_experts": "auto" if auto_fit and is_moe and args.cpu_experts == "auto" else cpu_experts,
+        "load_mode": args.load_mode, "generation_limit": tokens,
         "prompt_cache_dir": str(args.prompt_cache_dir.absolute()) if args.prompt_cache_dir else None,
         "command": cmd,
     }, switches
@@ -302,6 +320,40 @@ def prompt_cache_path(directory, command, model_identity, prompt_file, env):
     return directory / f"{digest.hexdigest()}.cache"
 
 
+def verify_checkpoint(plan):
+    try:
+        identities = [file_identity(shard.stat()) for shard in model_shards(Path(plan["model"]))]
+    except OSError as error:
+        raise ValueError(f"GGUF checkpoint changed after inspection: {error}") from error
+    if identity_digest(identities) != plan["model_identity"]:
+        raise ValueError("GGUF checkpoint changed after inspection")
+
+
+@contextmanager
+def open_cache_directory(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("prompt cache directory must be owned by the caller with no other writers")
+        # Pin the directory for cache selection, the child process, and publication.
+        yield Path(f"/proc/self/fd/{fd}"), fd
+    finally:
+        os.close(fd)
+
+
+def cache_file_exists(path, *, staged=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or (not staged and (info.st_mode & 0o022 or not info.st_size))):
+        raise ValueError("prompt cache file must be nonempty, regular, and owned by the caller")
+    return info.st_size > 0
+
+
 def profile(plan, switches, args):
     cmd = plan["command"]
     env = {name: value for name, value in os.environ.items() if not name.startswith("LLAMA_ARG_")}
@@ -314,26 +366,40 @@ def profile(plan, switches, args):
     for switch in switches:
         if not re.search(r"(?<![\w-])" + re.escape(switch) + r"(?![\w-])", help_text):
             raise ValueError(f"selected runtime does not advertise {switch}")
-    if args.prompt_cache_dir is None:
-        return run_profile(cmd, args.timeout, options, bool(args.prompt_file))
-
-    directory = args.prompt_cache_dir.absolute()
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cache = prompt_cache_path(directory, cmd, plan["model_identity"], args.prompt_file, env)
-    if cache.is_file():
-        report = run_profile(cmd + ["--prompt-cache", str(cache), "--prompt-cache-ro"], args.timeout, options, True)
-        report["prompt_cache"] = "provided"
+    def run(command):
+        verify_checkpoint(plan)
+        report = run_profile(command, args.timeout, options, bool(args.prompt_file))
+        verify_checkpoint(plan)
         return report
-    with tempfile.TemporaryDirectory(dir=directory) as staging:
-        pending = Path(staging) / "prompt.cache"
-        report = run_profile(cmd + ["--prompt-cache", str(pending)], args.timeout, options, True)
-        report["prompt_cache"] = "not_written"
-        if (report["passed"] and pending.is_file() and pending.stat().st_size
-                and cache == prompt_cache_path(directory, cmd, plan["model_identity"], args.prompt_file, env)):
-            pending.chmod(0o600)
-            pending.replace(cache)
-            report["prompt_cache"] = "created"
-    return report
+
+    if args.prompt_cache_dir is None:
+        return run(cmd)
+
+    with open_cache_directory(args.prompt_cache_dir.absolute()) as (directory, fd):
+        options["pass_fds"] = (fd,)
+        verify_checkpoint(plan)
+        cache = prompt_cache_path(directory, cmd, plan["model_identity"], args.prompt_file, env)
+
+        def run_cached(cache_path, *flags):
+            report = run(cmd + ["--prompt-cache", str(cache_path), *flags])
+            if cache != prompt_cache_path(directory, cmd, plan["model_identity"], args.prompt_file, env):
+                raise ValueError("prompt or runtime changed during profiling")
+            return report
+
+        if cache_file_exists(cache):
+            report = run_cached(cache, "--prompt-cache-ro")
+            report["prompt_cache"] = "provided"
+            return report
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            pending = Path(staging) / "prompt.cache"
+            report = run_cached(pending)
+            report["prompt_cache"] = "not_written"
+            if report["passed"] and cache_file_exists(pending, staged=True):
+                verify_checkpoint(plan)
+                pending.chmod(0o600)
+                pending.replace(cache)
+                report["prompt_cache"] = "created"
+        return report
 
 
 def main(argv=None):

@@ -69,12 +69,12 @@ See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the full 3-way 
 ### GGUF model loading
 
 `tools/llama_cpp_load.py` checks local GGUF metadata and shard numbering before launching
-the runtime. Supply free VRAM in MiB in visible device order. The planner reserves
-headroom per device, weights layer splits by the remaining budgets, and uses runtime
-auto-fit when the model exceeds their aggregate. For a large MoE model, the planner
-also places expert weights in host memory. Set `--cpu-experts N` to place only the first
-N layers of expert weights on the CPU. File size is an estimate for placement, so
-the runtime still has to fit the model, KV cache, and working buffers.
+the runtime. Supply free VRAM in MiB in visible device order. When weights exceed
+the total budget, the runtime fitter can choose the GPU split and expert placement.
+An explicit `--cpu-experts all` or `--cpu-experts N` uses manual placement and
+keeps all experts or the first N layers of experts in host memory. Manual GPU
+splits use the remaining budget on each device. File size estimates weight
+placement. The runtime also needs space for the KV cache and working buffers.
 
 ```sh
 python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000
@@ -93,7 +93,8 @@ report includes the runtime's processed token count and tokens per second for bo
 phases. Tune `--threads` and `--threads-batch` independently when using CPU experts.
 `--batch-size`, `--ubatch-size`, and `--flash-attn` let you compare GPU settings.
 `--prompt-cache-dir` stores prompt state for repeat runs with the same model,
-runtime settings, and prompt. Compare processed token counts when measuring a cache hit.
+runtime settings, and prompt. Use a directory you own with no other writers.
+Compare processed token counts when measuring a cache hit.
 
 ```sh
 python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000 \

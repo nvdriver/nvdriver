@@ -1,11 +1,14 @@
 """Numerical and synchronization tests for the PyTorch update helper."""
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import timedelta
 import importlib.util
 from io import StringIO
 import json
 import os
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -68,6 +71,31 @@ class UpdateScheduling(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch not installed")
 class TorchMath(unittest.TestCase):
+    def test_two_rank_cpu_reduction_count(self):
+        import torch.distributed as dist
+
+        if not dist.is_available() or not dist.is_gloo_available():
+            self.skipTest("PyTorch Gloo is unavailable")
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as workers:
+            env = dict(os.environ, WORLD_SIZE="2", GLOO_SOCKET_IFNAME="lo",
+                       NV_RS_TEST_FILESTORE=str(Path(directory) / "rendezvous"))
+            processes = []
+            for rank in range(2):
+                worker = workers.enter_context(subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "--ddp"],
+                    env=dict(env, RANK=str(rank)), stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True,
+                ))
+                workers.callback(worker.kill)
+                processes.append(worker)
+            deadline = time.monotonic() + 45
+            outputs = [worker.communicate(timeout=max(0.1, deadline - time.monotonic()))[0]
+                       for worker in processes]
+            for worker, output in zip(processes, outputs):
+                self.assertEqual(worker.returncode, 0, output)
+            self.assertEqual(json.loads(outputs[0].splitlines()[-1]),
+                             {"passed": True, "ranks": 2, "reductions_each": 3, "reductions_update": 1})
+
     def test_uneven_microbatches_match_one_full_batch_update(self):
         import torch
 

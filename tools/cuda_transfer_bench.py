@@ -31,17 +31,23 @@ def bind(cuda, include_queued):
 @contextmanager
 def drained_scope(cuda, release_source):
     with ExitStack() as release:
+        submitted = False
+
+        def start_work():
+            nonlocal submitted
+            submitted = True
+
         try:
-            yield release
+            yield release, start_work
         finally:
-            try:
-                call(cuda.cuCtxSynchronize)
-            except BaseException:
-                # The caller owns the CUDA context. A failed drain can leave
-                # queued work referencing pinned memory and either device buffer.
-                release.pop_all()
-                release_source.pop_all()
-                raise
+            if submitted:
+                try:
+                    call(cuda.cuCtxSynchronize)
+                except BaseException:
+                    # Queued work may still reference the allocations.
+                    release.pop_all()
+                    release_source.pop_all()
+                    raise
 
 
 def measure(copy, synchronize, warmup, iterations, traffic_bytes):
@@ -97,9 +103,10 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
     with ExitStack() as release_source:
         call(cuda.cuMemAlloc_v2, C.byref(src), d2d_bytes)
         release_source.callback(call, cuda.cuMemFree_v2, src)
-        with drained_scope(cuda, release_source) as release:
+        with drained_scope(cuda, release_source) as (release, start_work):
             call(cuda.cuMemAlloc_v2, C.byref(dst), d2d_bytes)
             release.callback(call, cuda.cuMemFree_v2, dst)
+            start_work()
             call(cuda.cuMemsetD32_v2, src, 0x12345678, d2d_bytes // 4)
             call(cuda.cuMemsetD32_v2, dst, 0, d2d_bytes // 4)
             call(cuda.cuCtxSynchronize)
@@ -107,9 +114,10 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
             d2d = measure(copy, partial(call, cuda.cuCtxSynchronize), 3, 20, 2 * d2d_bytes)
             verify_device_words(cuda, dst.value, d2d_bytes, 0x12345678)
 
-        with drained_scope(cuda, release_source) as release:
+        with drained_scope(cuda, release_source) as (release, start_work):
             call(cuda.cuMemAllocHost_v2, C.byref(host), pcie_bytes)
             release.callback(call, cuda.cuMemFreeHost, host)
+            start_work()
             h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes)
             report = {"hbm_d2d_gbps": d2d, "pcie_h2d_gbps": h2d, "pcie_d2h_gbps": d2h}
 
