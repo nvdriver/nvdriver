@@ -29,7 +29,9 @@ GOLDEN=captures/golden/stock-620.73.04.json
 [ -f "$GOLDEN" ] || { echo "missing golden capture: $GOLDEN" >&2; exit 2; }
 [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
-mkdir -p captures/ours captures/baseline
+mkdir -p captures/ours captures/baseline || exit 2
+run_dir=$(mktemp -d captures/ours/run.XXXXXXXX) || exit 2
+echo "replay captures: $run_dir"
 workloads='nvidia-smi-L nvidia-smi cuda-basic'
 for name in $workloads; do
     case "$name" in
@@ -39,12 +41,12 @@ for name in $workloads; do
     esac
     allow_failure=0
     if [ -z "$UPDATE" ] && [ "$name" != cuda-basic ]; then allow_failure=1; fi
-    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=$allow_failure sh tools/ioctl_capture/capture_stock.sh run "ours/$name" -- "$@" || exit $?
+    CAPTURE_SUDO=sudo NV_CAPTURE_ALLOW_WORKLOAD_FAIL=$allow_failure sh tools/ioctl_capture/capture_stock.sh run "${run_dir#captures/}/$name" -- "$@" || exit $?
 done
 
 rc=0
 for name in $workloads; do
     python3 tools/ioctl_capture/replay_diff.py diff "$GOLDEN" "$name" \
-        "captures/ours/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
+        "$run_dir/$name.jsonl" --baseline "captures/baseline/$name.json" $UPDATE || rc=1
 done
 exit $rc

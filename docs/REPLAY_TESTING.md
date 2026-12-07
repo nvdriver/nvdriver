@@ -16,11 +16,12 @@ Run the comparator from the repository root with an existing candidate recording
 ```sh
 python3 tools/ioctl_capture/replay_diff.py diff \
   captures/golden/stock-620.73.04.json cuda-basic \
-  captures/ours/cuda-basic.jsonl
+  captures/ours/run.XXXXXXXX/cuda-basic.jsonl
 ```
 
 The arguments after `diff` are the golden file, its workload name, and the
-candidate JSONL file. The committed golden contains `nvidia-smi-L`,
+candidate JSONL file. Use the run directory printed by `replay_live.sh`.
+The committed golden contains `nvidia-smi-L`,
 `nvidia-smi`, and `cuda-basic`. This command reads the recordings without
 opening GPU devices or loading modules.
 
@@ -30,12 +31,12 @@ differences; differences return 1. Add
 set of accepted differences. In that mode, 0 means no new differences under
 the comparator's matching rules, and resolved differences are counted without
 changing the baseline file. Accepted extra or missing steps match by kind,
-the command/class or node/request fields present in the step, and status;
-their parameter size is not part of the baseline signature.
+status, the command/class or node/request fields available in the step, and
+parameter size when present.
 
-Baseline matching ignores occurrence counts. One accepted extra control
-can suppress multiple identical extras, so a passing comparison may miss
-additional occurrences of an accepted divergence.
+The comparator subtracts accepted occurrences from observed occurrences.
+An additional identical control or an unmatched parameter size creates a new
+divergence.
 Input errors can also return nonzero; read the diagnostic before treating a
 failure as a driver regression.
 
@@ -52,14 +53,14 @@ After reviewing every new difference, replace the baseline explicitly:
 mkdir -p captures/baseline
 python3 tools/ioctl_capture/replay_diff.py diff \
   captures/golden/stock-620.73.04.json cuda-basic \
-  captures/ours/cuda-basic.jsonl \
+  captures/ours/run.XXXXXXXX/cuda-basic.jsonl \
   --baseline captures/baseline/cuda-basic.json --update-baseline
 ```
 
 Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.
-Parameter sizes are compared for aligned `RM_CONTROL` and `RM_ALLOC` steps;
-extra or missing steps use the size-free signatures described above. Generic
+Parameter sizes are compared for aligned `RM_CONTROL` and `RM_ALLOC` steps and
+included in signatures for extra or missing steps. Generic
 ioctl steps compare their normalized node kind, request number, and status only.
 An `RM_CONTROL` or `RM_ALLOC` call with a negative `rc` becomes a generic
 ioctl step: its command or class and parameter size are omitted. Such calls
@@ -72,6 +73,8 @@ The comparison does not validate GPU execution or memory contents.
 - `tools/ioctl_capture/nv_ioctl_capture.c`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
   (top struct before/after, and the RM_CONTROL/RM_ALLOC parameter buffer) as JSONL. It only reads
   memory. Nested pointers inside parameter buffers are not followed.
+  Successful RM calls can record up to 65,536 parameter bytes. A larger required
+  snapshot fails the capture and records the reason in its status log.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`
   (record into `captures/NAME.jsonl`), `restore` (stock → nvidia_rs through `dev_reload.sh`).
   `CAPTURE_SUDO=sudo` is needed against nvidia_rs when dev mode makes the nodes root-only.

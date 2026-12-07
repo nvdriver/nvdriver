@@ -42,16 +42,14 @@ publish_capture() (
             fi
         fi
     done
-    published=
-    for part in stdout stderr jsonl; do
-        source="$build/$part"
-        [ "$part" != jsonl ] || source="$trace"
-        if mv -fT -- "$source" "$out.$part"; then
-            published="$part $published"
-            continue
-        fi
+    attempted=
+    rollback() {
+        trap '' HUP INT TERM
         rollback_failed=0
-        for original in $published; do
+        for original in $attempted; do
+            staged="$build/$original"
+            [ "$original" != jsonl ] || staged="$trace"
+            [ ! -e "$staged" ] || continue
             backup="$previous/$original"
             if [ -e "$backup" ] || [ -L "$backup" ]; then
                 mv -fT -- "$backup" "$out.$original" || rollback_failed=1
@@ -66,7 +64,15 @@ publish_capture() (
         rm -f -- "$previous/stdout" "$previous/stderr" "$previous/jsonl"
         rmdir -- "$previous"
         exit 2
+    }
+    trap rollback HUP INT TERM
+    for part in stdout stderr jsonl; do
+        source="$build/$part"
+        [ "$part" != jsonl ] || source="$trace"
+        attempted="$part $attempted"
+        mv -fT -- "$source" "$out.$part" || rollback
     done
+    trap - HUP INT TERM
     rm -f -- "$previous/stdout" "$previous/stderr" "$previous/jsonl"
     rmdir -- "$previous"
 )
@@ -128,13 +134,13 @@ run)
         echo "refusing capture: an NVIDIA task is in uninterruptible sleep" >&2
         exit 1
     fi
-    [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre || exit 1
+    [ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre-capture || exit 1
 
     umask 077
     out=captures/$name
     mkdir -p -- "${out%/*}" || exit 2
     build=$(mktemp -d "${out%/*}/.capture.XXXXXXXX") || exit 2
-    trap 'rm -f -- "$build/nv_ioctl_capture.so" "$build/trace.jsonl" "$build/stdout" "$build/stderr"; rmdir -- "$build"' EXIT
+    trap 'rm -f -- "$build/nv_ioctl_capture.so" "$build/trace.jsonl" "$build/stdout" "$build/stderr" "$build/status" "$build/writers"; rmdir -- "$build"' EXIT
     trap 'exit 1' HUP INT TERM
     shim="$build/nv_ioctl_capture.so"
     if [ "${NV_CAPTURE_IO_URING:-0}" = 1 ]; then
@@ -149,15 +155,34 @@ run)
 
     trace="$build/trace.jsonl"
     : > "$trace" || exit 2
+    : > "$build/status" || exit 2
+    : > "$build/writers" || exit 2
+    started=$(awk '{print $1}' /proc/uptime) || exit 2
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
-    ${CAPTURE_SUDO:-} timeout -k 5 -- "$duration" env \
-        NV_CAPTURE_OUT="$(pwd)/$trace" LD_PRELOAD="$(pwd)/$shim" "$@" \
+    # The workload and its descendants inherit the shared writer lock across exec.
+    ${CAPTURE_SUDO:-} sh -c '
+        exec 8<"$1" || exit 125
+        flock -s 8 || exit 125
+        shift
+        exec "$@"
+    ' capture "$build/writers" timeout -k 5 -- "$duration" env \
+        NV_CAPTURE_OUT="$(pwd)/$trace" NV_CAPTURE_STATUS="$(pwd)/$build/status" \
+        LD_PRELOAD="$(pwd)/$shim" "$@" \
         > "$build/stdout" 2> "$build/stderr"
     status=$?
-    records=$(wc -l < "$trace") || exit 2
+    remaining=$(awk -v start="$started" -v limit="$duration" \
+        '{left = start + limit - $1; printf "%.3f", (left > 0 ? left : 0)}' /proc/uptime) || exit 2
+    exec 8<"$build/writers" || exit 2
+    writers_done=1
+    if ! flock -x -w "$remaining" 8; then
+        writers_done=0
+        printf '%s\n' 'capture writer remained active at the deadline' >> "$build/status"
+    fi
+    records=0
+    if [ "$writers_done" -eq 1 ]; then
+        records=$(wc -l < "$trace") || exit 2
+    fi
     echo "exit=$status records=$records"
-    grep -aqF 'NV_CAPTURE_ERROR:' "$build/stderr"
-    trace_status=$?
     result=$status
     case "$status" in
         124|125|126|127) ;;
@@ -167,14 +192,15 @@ run)
             fi
             ;;
     esac
-    if [ "$result" -eq 0 ] && { [ "$records" -eq 0 ] || [ "$trace_status" -ne 1 ]; }; then
+    if [ "$result" -eq 0 ] && { [ "$records" -eq 0 ] || [ "$writers_done" -eq 0 ] || [ -s "$build/status" ]; }; then
         result=1
     fi
     if [ "$result" -ne 0 ]; then
         failed=$(mktemp -d "$out.failed.XXXXXXXX") || exit 2
         mv -fT -- "$build/stdout" "$failed/stdout" || exit 2
         mv -fT -- "$build/stderr" "$failed/stderr" || exit 2
-        echo "capture failed: $name (see $failed/stdout and $failed/stderr)" >&2
+        mv -fT -- "$build/status" "$failed/status" || exit 2
+        echo "capture failed: $name (see logs and status in $failed)" >&2
         exit "$result"
     fi
     publish_capture || exit 2

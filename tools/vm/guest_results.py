@@ -6,7 +6,7 @@ import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
 RMAPI_USER_CHECKS = 457
-MODULE_RESULT = re.compile(r"(?:\[\s*\d+\.\d+\]\s+)?NV_RS_VM_PASS (.*)")
+MODULE_RESULT = re.compile(r"(?:\[\s*\d+\.\d+\s*\]\s*)?(?:\[\s*[CT]\d+\s*\]\s*)?NV_RS_VM_PASS (.*)")
 
 
 def module_result_lines(serial):

@@ -11,12 +11,15 @@ from guest_results import module_result_lines, validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
-    def test_module_markers_accept_timestamps_and_reject_embedded_text(self):
+    def test_module_markers_accept_kernel_timestamps_and_callers(self):
         serial = '\n'.join(['[    3.712786] NV_RS_VM_PASS {"checks":144}',
+                            '[    3.712787][ T123] NV_RS_VM_PASS {"checks":146}',
+                            '[ C2] NV_RS_VM_PASS {"checks":147}',
+                            '[fixture] NV_RS_VM_PASS {"checks":2}',
                             'diagnostic: NV_RS_VM_PASS {"checks":1}',
                             'NV_RS_VM_PASS {"checks":145}'])
         self.assertEqual([json.loads(row) for row in module_result_lines(serial)],
-                         [{"checks": 144}, {"checks": 145}])
+                         [{"checks": 144}, {"checks": 146}, {"checks": 147}, {"checks": 145}])
 
     def test_incomplete_and_differently_typed_json_records_are_rejected(self):
         report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())

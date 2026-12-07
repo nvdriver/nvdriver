@@ -17,7 +17,7 @@ def logged(function, *args):
     print(f"{function.__name__}: 0", flush=True)
 
 
-def run(cuda):
+def _bind_cuda(cuda):
     bind(cuda, {
         **MEMORY_SIGNATURES,
         "cuInit": (C.c_uint,),
@@ -25,6 +25,11 @@ def run(cuda):
         "cuCtxCreate_v2": (C.POINTER(HOST_PTR), C.c_uint, C.c_int),
         "cuCtxDestroy_v2": (HOST_PTR,),
     })
+    return cuda
+
+
+def run(cuda):
+    _bind_cuda(cuda)
     logged(cuda.cuInit, 0)
     device = C.c_int()
     logged(cuda.cuDeviceGet, C.byref(device), 0)

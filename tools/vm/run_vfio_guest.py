@@ -543,7 +543,14 @@ def workload_script(guest_cmd: str, guest_timeout: int) -> str:
 if [ -x /usr/bin/timeout ] && /usr/bin/timeout -k 1 1 /bin/busybox true 2>/dev/null; then
     /usr/bin/timeout -k {GUEST_KILL_GRACE} {guest_timeout} "$@"
 else
-    /bin/busybox timeout -s KILL {guest_timeout} "$@"
+    (
+        /bin/busybox setsid /bin/busybox timeout -s KILL {guest_timeout} "$@" &
+        group_leader=$!
+        workload_rc=0
+        wait "$group_leader" || workload_rc=$?
+        /bin/busybox kill -KILL -- "-$group_leader" 2>/dev/null || true
+        exit "$workload_rc"
+    )
 fi'''
 
 
@@ -1136,18 +1143,6 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
-                        mount_block, bool(args.extra_blk), guest_timeout=guest_seconds)
-        if [validate_device(bdf, args.no_rebind) for bdf in bdfs] != drivers:
-            raise RuntimeError("selected GPU bindings changed during guest preparation")
-        if not args.no_rebind:
-            ensure_vfio_bound(bdfs, force_unbind=args.force_unbind)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
-        print(f"ABORT: cannot prepare VFIO guest: {err}", file=sys.stderr)
-        return 1
-
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     qemu_cmd = build_qemu_cmd(
@@ -1161,8 +1156,21 @@ def main() -> int:
         rombar_off=args.rombar_off,
         romfile=args.romfile,
     )
-
     qemu_cmd[2:2] = ["--", str(HOST_TIMEOUT), "-k", str(GUEST_KILL_GRACE), str(args.timeout)]
+
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
+                        mount_block, bool(args.extra_blk), guest_timeout=guest_seconds)
+        if [validate_device(bdf, args.no_rebind) for bdf in bdfs] != drivers:
+            raise RuntimeError("selected GPU bindings changed during guest preparation")
+        if not args.no_rebind:
+            subprocess.run(["sudo", "-n", "-l", *qemu_cmd[2:]], check=True,
+                           capture_output=True, timeout=5)
+            ensure_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+        print(f"ABORT: cannot prepare VFIO guest: {err}", file=sys.stderr)
+        return 1
 
     t0 = time.monotonic()
     timed_out = False

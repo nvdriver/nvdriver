@@ -1,5 +1,6 @@
 /* CPU-only stand-in for the recorder's ioctl and memory-sampling dependencies. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -9,6 +10,26 @@
 
 enum { FAKE_FD = 555 };
 static _Thread_local int ioctl_seen;
+static _Thread_local int notify_writer = -1;
+static _Thread_local int release_writer = -1;
+
+void nv_capture_fixture_pause_write(int notify, int release)
+{
+    notify_writer = notify;
+    release_writer = release;
+}
+
+ssize_t write(int fd, const void *buffer, size_t size)
+{
+    if (notify_writer >= 0) {
+        char ready = 'r';
+        if (syscall(SYS_write, notify_writer, &ready, 1) != 1 ||
+            read(release_writer, &ready, 1) != 1)
+            abort();
+        notify_writer = -1;
+    }
+    return syscall(SYS_write, fd, buffer, size);
+}
 
 ssize_t readlink(const char *path, char *dst, size_t capacity)
 {
@@ -45,5 +66,9 @@ int ioctl(int fd, unsigned long request, ...)
     if (fd != FAKE_FD || (request & 0xff) != 0x2a)
         abort();
     ioctl_seen = 1;
+    if (getenv("NV_CAPTURE_FIXTURE_ERRNO_ONLY")) {
+        errno = EFAULT;
+        return -1;
+    }
     return 0;
 }

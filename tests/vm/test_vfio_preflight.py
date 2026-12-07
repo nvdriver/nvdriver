@@ -200,7 +200,8 @@ class VfioGuestTests(unittest.TestCase):
             root = Path(dirname)
             for name, script in {
                 "timeout": 'exit 125',
-                "busybox": 'test "$1/$2/$3/$4" = "timeout/-s/KILL/12" || exit 98\nshift 4\nexec "$@"',
+                "busybox": ('case "$1" in setsid) shift; exec "$@" ;; kill) exit 0 ;; esac\n'
+                            'test "$1/$2/$3/$4" = "timeout/-s/KILL/12" || exit 98\nshift 4\nexec "$@"'),
             }.items():
                 path = root / name
                 path.write_text(f'#!/bin/sh\n{script}\n')
@@ -209,6 +210,44 @@ class VfioGuestTests(unittest.TestCase):
             stanza = stanza.replace("/bin/busybox", str(root / "busybox"))
             result = subprocess.run(["sh", "-c", stanza], timeout=5)
             self.assertEqual(result.returncode, 7)
+
+    @unittest.skipUnless(Path("/bin/busybox").is_file(), "BusyBox fixture is unavailable")
+    def test_busybox_deadline_ends_background_work(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            stanza = run_vfio_guest.workload_script(
+                '(sleep 2; touch marker) & wait', 1,
+            ).replace("/usr/bin/timeout", str(root / "missing-timeout"))
+            result = subprocess.run(["sh", "-c", stanza], cwd=root, timeout=6, capture_output=True)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            subprocess.run(["sleep", "1.1"], check=True, timeout=3)
+            self.assertFalse((root / "marker").exists())
+
+    def test_denied_qemu_deadline_stops_before_rebinding(self):
+        with tempfile.TemporaryDirectory() as dirname:
+            root = Path(dirname)
+            (root / "taint").write_text("0\n")
+            (root / "kvm").touch()
+            paths = {"/proc/sys/kernel/tainted": root / "taint", "/dev/kvm": root / "kvm"}
+            with (
+                patch.object(sys, "argv", ["run_vfio_guest.py"]),
+                patch.object(run_vfio_guest, "ROOT", root),
+                patch.object(run_vfio_guest, "OUT", root / "target"),
+                patch.object(run_vfio_guest, "Path", side_effect=paths.__getitem__),
+                patch.object(run_vfio_guest, "validate_device", return_value="nvidia_rs"),
+                patch.object(run_vfio_guest, "build_initramfs"),
+                patch.object(run_vfio_guest, "ensure_vfio_bound") as rebind,
+                patch.object(run_vfio_guest.shutil, "which", return_value="/fixture/qemu"),
+                patch.object(run_vfio_guest.subprocess, "check_output", return_value=""),
+                patch.object(run_vfio_guest.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0),
+                    subprocess.CalledProcessError(1, ["sudo", "-n", "-l"]),
+                ]) as launcher,
+                redirect_stderr(StringIO()),
+            ):
+                self.assertEqual(run_vfio_guest.main(), 1)
+            self.assertEqual(launcher.call_args.args[0][:4], ["sudo", "-n", "-l", "--"])
+            rebind.assert_not_called()
 
     def test_stages_busybox_loader_before_mounting_host_usr(self):
         with tempfile.TemporaryDirectory() as dirname:

@@ -35,6 +35,7 @@ enum {
     RECORD_BYTES = 4 * (TOP_BYTES + NESTED_BYTES) + 6 * DEVICE_BYTES + 512,
 };
 static int capture_fd = -1;
+static int status_fd = -1;
 static int regular_output;
 static pid_t capture_owner;
 static char record[RECORD_BYTES];
@@ -52,7 +53,16 @@ static void resolve_ioctl(void) {
 
 static void report_output_error(int err) {
     if (!atomic_exchange_explicit(&output_failed, 1, memory_order_relaxed)) {
-        dprintf(STDERR_FILENO, "NV_CAPTURE_ERROR: capturing trace: %s\n", strerror(err));
+        const char *message = err == EFBIG
+            ? "NV_CAPTURE_ERROR: RM parameters exceed the 65536-byte capture limit\n"
+            : "NV_CAPTURE_ERROR: capturing trace failed\n";
+        if (err == EFAULT)
+            message = "NV_CAPTURE_ERROR: incomplete required RM snapshot\n";
+        if (status_fd >= 0) {
+            while (write(status_fd, message, strlen(message)) < 0 && errno == EINTR) {}
+        } else {
+            dprintf(STDERR_FILENO, "%s", message);
+        }
     }
 }
 
@@ -145,6 +155,21 @@ static int append_record(const char *buffer, size_t len, pid_t pid) {
 
 static void open_output(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
+    const char *status = getenv("NV_CAPTURE_STATUS");
+    if (status) {
+        status_fd = open(status, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (status_fd < 0) {
+            report_output_error(errno);
+            return;
+        }
+        struct stat output_status;
+        if (fstat(status_fd, &output_status) < 0 || !S_ISREG(output_status.st_mode)) {
+            close(status_fd);
+            status_fd = -1;
+            report_output_error(EINVAL);
+            return;
+        }
+    }
     int fd = path ? open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600)
                   : fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
     if (fd < 0) {
@@ -284,9 +309,11 @@ int ioctl(int fd, unsigned long req, ...) {
     int owns_writer = pid == capture_owner;
     char *buffer = owns_writer ? record : forked_record;
     if (owns_writer) pthread_mutex_lock(&lock);
-    if (required_output && (top_in_n != size || top_out_n != size ||
-                            (pptr && pout_n != params_size))) {
-        report_output_error(EFAULT);
+    if (rc >= 0 && required_output) {
+        if (pptr && params_size > sizeof pout)
+            report_output_error(EFBIG);
+        else if (top_in_n != size || top_out_n != size || (pptr && pout_n != params_size))
+            report_output_error(EFAULT);
     }
     if (!atomic_load_explicit(&output_failed, memory_order_relaxed)) {
         /* Fixed-width numeric fields fit the 512-byte metadata budget. */

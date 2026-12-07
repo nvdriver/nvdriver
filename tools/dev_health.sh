@@ -1,19 +1,19 @@
 #!/bin/sh
 # Health gate for the reboot-free dev loop.
 #
-#   sh tools/dev_health.sh [pre|post]
+#   sh tools/dev_health.sh [pre|pre-capture|post]
 #
 # pre  (default): safe to touch the GPU/module? No GPU node is opened.
 # post: the freshly loaded module answers (opens a node, so it runs under a timeout).
 # Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
 set -u
 if [ "$#" -gt 1 ]; then
-    echo "usage: $0 [pre|post]" >&2
+    echo "usage: $0 [pre|pre-capture|post]" >&2
     exit 2
 fi
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 MODE=${1:-pre}
-case "$MODE" in pre|post) ;; *) echo "usage: $0 [pre|post]" >&2; exit 2 ;; esac
+case "$MODE" in pre|pre-capture|post) ;; *) echo "usage: $0 [pre|pre-capture|post]" >&2; exit 2 ;; esac
 BAD=0
 fail() { echo "FAIL: $*"; BAD=1; }
 warn() { echo "warn: $*"; }
@@ -33,7 +33,8 @@ STUCK=$(ps -eLo pid=,stat=,comm= | awk '$2 ~ /^D/ && $3 ~ /nv_open_q|nvidia|nv_q
 $STUCK"
 
 # /sys/module/nvidia is nvidia_rs's own marker module; stock shows up as a PCI driver.
-if [ -d /sys/bus/pci/drivers/nvidia ]; then
+if [ -d /sys/bus/pci/drivers/nvidia ] &&
+   { [ "$MODE" != pre-capture ] || [ -d /sys/bus/pci/drivers/nvidia_rs ]; }; then
     fail "stock nvidia driver is registered; do not mix it with nvidia_rs"
 fi
 
