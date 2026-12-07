@@ -10375,12 +10375,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !gpu.props.is_virtual
                     && !gpu.props.simulation[3]
                     && !gpu.props.simulation[4]
-                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
+                    && (gpu.vbios_ecc_capable == Some(false)
+                        || (gpu.vbios_ecc_capable.is_none() && !gpu.ecc_enabled))
                 {
                     // No ECC unit record is enabled (or the VBIOS gate says the
                     // board is not ECC-capable): stock answers NOT_SUPPORTED
                     // before filling any unit status. This is the GA10x consumer
-                    // reply too, not just the pre-GSP path.
+                    // reply too, not just the pre-GSP path. Keep the GP100
+                    // exception: its VBIOS gate is Some(true), and stock answers
+                    // OK with an empty unit list when ECC is disabled there.
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
