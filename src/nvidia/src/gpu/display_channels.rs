@@ -2832,12 +2832,21 @@ impl DisplayEngineState {
     }
 
     /// Records the display GPU that owns a live channel slot.
+    ///
+    /// Idempotent for the current owner. A slot that already belongs to a
+    /// different GPU is refused rather than silently moved: the backing token
+    /// did not move, so the old GPU's drain would skip it and the new GPU's
+    /// drain would release it. Reassigning needs an explicit transfer path.
     pub fn set_channel_gpu_for(&mut self, client: u32, h_object: u32, gpu: u32) -> bool {
         let Some(index) = self.channel_index_from(client, h_object) else {
             return false;
         };
-        self.channels[index].gpu = gpu;
-        self.channels[index].gpu_assigned = true;
+        let slot = &mut self.channels[index];
+        if slot.gpu_assigned && slot.gpu != gpu {
+            return false;
+        }
+        slot.gpu = gpu;
+        slot.gpu_assigned = true;
         true
     }
 
@@ -5245,6 +5254,27 @@ mod tests {
         disp.channels[internal].gpu_assigned = true;
         assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 0);
         assert!(disp.channels[internal].active);
+    }
+
+    #[test]
+    fn gpu_assignment_refuses_a_silent_owner_change() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        disp.attach_channel_memory_for(7, 0x2001, 0x1000, 0x2000, DISP_CHANNEL_MEM_SIZE, 7)
+            .unwrap();
+
+        assert!(disp.set_channel_gpu_for(7, 0x2001, 0));
+        // Idempotent for the current owner.
+        assert!(disp.set_channel_gpu_for(7, 0x2001, 0));
+        // A second owner is refused; the backing did not move with it.
+        assert!(!disp.set_channel_gpu_for(7, 0x2001, 1));
+
+        let mut tokens = [0u64; 8];
+        assert_eq!(disp.take_gpu_memory_chunk(1, &mut tokens), 0);
+        assert!(disp.owns_channel_object_for(7, 0x2001));
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 1);
+        assert_eq!(tokens[0], 7);
     }
 
     #[test]
