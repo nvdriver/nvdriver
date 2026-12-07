@@ -149,10 +149,24 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    u64 incarnation;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     atomic_t pm_resuming;
 #endif
 };
+#ifdef NV_RS_PCI_HOST_FIXTURE
+static u64 nv_rs_pci_incarnation_seq;
+static u64 nv_rs_next_pci_incarnation(void)
+{
+    return ++nv_rs_pci_incarnation_seq;
+}
+#else
+static atomic64_t nv_rs_pci_incarnation_seq = ATOMIC64_INIT(0);
+static u64 nv_rs_next_pci_incarnation(void)
+{
+    return (u64)atomic64_inc_return(&nv_rs_pci_incarnation_seq);
+}
+#endif
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
 
 /* A failed Devinit owns at most one entry per PCI function. Keeping the
@@ -206,9 +220,17 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
 }
+u64 nv_rs_pci_incarnation(struct nv_rs_pci *p)
+{
+    return p ? p->incarnation : 0;
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
+}
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
+{
+    return p && pci_dev_is_disconnected(p->pdev);
 }
 int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
 {
@@ -674,6 +696,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 #endif
     p = kzalloc(sizeof(*p), GFP_KERNEL);
     if (!p) return -ENOMEM;
+    p->incarnation = nv_rs_next_pci_incarnation();
     p->pdev = pci_dev_get(pdev);
     error = pci_enable_device_mem(pdev);
     if (error) goto fail_reference;
@@ -817,22 +840,59 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
-static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
+int nv_rs_pci_quiesce_pdev_dma(struct pci_dev *pdev)
 {
     u16 command, status;
 
-    if (!pci_is_pcie(p->pdev))
+    if (!pdev || !pci_is_pcie(pdev))
         return -ENODEV;
-    pci_clear_master(p->pdev);
-    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
         command == U16_MAX || (command & PCI_COMMAND_MASTER))
         return -EIO;
-    if (!pci_wait_for_pending_transaction(p->pdev))
+    if (!pci_wait_for_pending_transaction(pdev))
         return -ETIMEDOUT;
-    if (pcie_capability_read_word(p->pdev, PCI_EXP_DEVSTA, &status) ||
+    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;
     return 0;
+}
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+/* Non-blocking PCI DMA drain retry for a still-registered, unbound pci_dev.
+ * Never touches config space once the device is unregistered from the PCI bus
+ * or claimed by any driver, and uses device_trylock() so it cannot deadlock
+ * with concurrent probe/remove paths holding device_lock().
+ *
+ * Returns 0 WITH device_lock(&pdev->dev) STILL HELD so the caller can mark
+ * RMAPI quiesced and release DMA/UVM backing atomically before any driver can
+ * bind `pdev` and re-enable Bus Master; caller MUST call device_unlock(&pdev->dev)
+ * whenever this returns 0. On any non-zero error, device_lock is NOT held. */
+int nv_rs_pci_trylock_quiesce_unbound_pdev(struct pci_dev *pdev)
+{
+    int error = -EBUSY;
+
+    if (!pdev)
+        return -EINVAL;
+    if (pci_dev_is_disconnected(pdev))
+        return -ENODEV;
+    if (!device_trylock(&pdev->dev))
+        return -EBUSY;
+    if (!device_is_registered(&pdev->dev) || pci_dev_is_disconnected(pdev)) {
+        error = -ENODEV;
+    } else if (!pdev->driver) {
+        error = nv_rs_pci_quiesce_pdev_dma(pdev);
+        if (error == 0)
+            return 0;
+    }
+    device_unlock(&pdev->dev);
+    return error;
+}
+#endif
+
+static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
+{
+    return nv_rs_pci_quiesce_pdev_dma(p->pdev);
 }
 
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)

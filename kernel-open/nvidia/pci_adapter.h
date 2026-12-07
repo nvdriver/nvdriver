@@ -14,7 +14,9 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
+u64 nv_rs_pci_incarnation(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
@@ -33,6 +35,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
+int nv_rs_pci_quiesce_pdev_dma(struct pci_dev *pdev);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_trylock_quiesce_unbound_pdev(struct pci_dev *pdev);
+#endif
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,

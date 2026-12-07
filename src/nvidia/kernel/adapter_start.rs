@@ -78,13 +78,15 @@ unsafe extern "C" {
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
 
-struct ApiGuard;
+pub(crate) struct ApiGuard {
+    _private: (),
+}
 
 impl ApiGuard {
-    unsafe fn acquire() -> Self {
+    pub(crate) unsafe fn acquire() -> Self {
         unsafe {
             nv_rs_rm_api_lock();
-            Self
+            Self { _private: () }
         }
     }
 }
@@ -2578,7 +2580,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            crate::rmapi_node::deactivate_runtime(pci);
+            if !crate::rmapi_node::deactivate_runtime(pci) && restore_err.is_none() {
+                restore_err = Some(-5);
+            }
             return match restore_err {
                 Some(err) => Err(err),
                 None => Ok(()),
@@ -2927,6 +2931,16 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
             open_trace_note(lease.pci_token(), 0x02);
             lease.with_open_power(|| {
                 open_trace_note(lease.pci_token(), 0x03);
+                // If an earlier runtime teardown could not confirm channel disable / runlist
+                // drain (even across PCI unbind/rebind), retry teardown via BAR0 MMIO while
+                // PCI Bus Master is still off before any path can re-enable bus mastering.
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let _api = ApiGuard::acquire();
+                    crate::rmapi_node::retry_pending_teardown_before_bus_master(
+                        lease.pci_token(),
+                    )?;
+                }
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.

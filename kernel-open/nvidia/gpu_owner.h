@@ -12,6 +12,7 @@ void nv_rs_open_trace(const char *where);
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
 bool nv_rs_is_runtime_kthread(void);
+bool nv_rs_rm_api_held_by_current(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
  * joins workers. Persistent cleanup errors deliberately prevent teardown. */
@@ -24,9 +25,16 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
+/* Variant of nv_rs_gpu_owner_remove() that optionally verifies PCI disconnect
+ * or DMA quiescence while still holding the operation lock: returns 2 when the
+ * PCI device is permanently disconnected, 1 when Bus Master DMA drained cleanly
+ * while still present, or 0 otherwise. */
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *, bool check_pci_dma);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);
+void nv_rs_gpu_owner_set_freeze_slot(struct nv_rs_gpu_owner *owner, void *slot);
+void *nv_rs_gpu_owner_take_freeze_slot(struct nv_rs_gpu_owner *owner);
 unsigned int nv_rs_gpu_owner_pending(void);
 unsigned int nv_rs_gpu_owner_retries(void);
 /* Requires a retained owner. Diagnostic for operation/removal waiters. */
@@ -75,6 +83,18 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+typedef int (*nv_rs_rpm_recover_cb_t)(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_set_rpm_recover_cb(struct nv_rs_gpu_owner *owner,
+                                        nv_rs_rpm_recover_cb_t cb);
+void nv_rs_gpu_owner_pm_resume_enter(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_pm_resume_leave(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_schedule_rpm_recovery(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_pause_rpm_recovery(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_cancel_rpm_recovery(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_clear_rpm_recovery(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_rpm_recovery_needed(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_rpm_recovery_stopping(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_recover_runtime_pm(struct nv_rs_gpu_owner *owner);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);

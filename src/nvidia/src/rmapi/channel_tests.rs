@@ -57,13 +57,21 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    /// Optional second failing call name for rollback tests (e.g. `runlist-begin` + `unbind`).
+    pub fail_extra: Option<(&'static str, NvStatus)>,
+    /// Optional per-group failure for `preempt_group(group == target)`.
+    pub fail_preempt_group: Option<(u32, NvStatus)>,
+    /// Optional per-channel failure for `disable(channel == target)`.
+    pub fail_disable_channel: Option<(u32, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
+    nvdec0_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
+    pub maxwell_big_page_64k: bool,
     instances: u64,
 }
 
@@ -86,13 +94,18 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_extra: None,
+            fail_preempt_group: None,
+            fail_disable_channel: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
             dummy: None,
             pascal_pool: None,
             ce2_runlist: None,
+            nvdec0_runlist: None,
             unavailable_userd_block: None,
+            maxwell_big_page_64k: false,
             instances: 0,
         }
     }
@@ -100,10 +113,17 @@ impl Default for RecordingEngine {
 
 impl RecordingEngine {
     fn result(&self, name: &str) -> NvStatus {
-        match self.fail {
-            Some((failing, status)) if failing == name => status,
-            _ => status::OK,
+        if let Some((failing, status)) = self.fail {
+            if failing == name {
+                return status;
+            }
         }
+        if let Some((failing, status)) = self.fail_extra {
+            if failing == name {
+                return status;
+            }
+        }
+        status::OK
     }
     pub fn word(&self, instance: u64, offset: u32) -> Option<u32> {
         self.words.get(&(instance, offset)).copied()
@@ -117,12 +137,19 @@ impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
     }
+    fn maxwell_pdb_big_page_64k(&self, _: u32) -> bool {
+        self.maxwell_big_page_64k
+    }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
     }
     fn engine_runlist(&mut self, _: u32, engine: u32) -> Option<u32> {
         self.ce2_runlist
             .filter(|_| engine == channel::ENGINE_COPY0 + 2)
+            .or_else(|| {
+                self.nvdec0_runlist
+                    .filter(|_| engine == channel::ENGINE_NVDEC0)
+            })
             .or_else(|| test_runlist(engine))
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
@@ -263,6 +290,11 @@ impl Engine for RecordingEngine {
     }
     fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
         self.log.push(format!("disable ch={channel:x}"));
+        if let Some((target, status)) = self.fail_disable_channel {
+            if target == channel {
+                return status;
+            }
+        }
         self.result("disable")
     }
     fn channel_idle(&mut self, _: u32, channel: u32) {
@@ -327,7 +359,26 @@ impl Engine for RecordingEngine {
             "preempt group={group:x} wait={} timeout={timeout_us:x?}",
             u8::from(wait)
         ));
+        if let Some((target, status)) = self.fail_preempt_group {
+            if group == target {
+                return status;
+            }
+        }
         self.result("preempt")
+    }
+    fn video_object_alloc(
+        &mut self,
+        _: u32,
+        group: u32,
+        channel: u32,
+        runlist: u32,
+        _: Instance,
+        class: u32,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "video-alloc group={group:x} ch={channel:x} rl={runlist:x} class={class:x}"
+        ));
+        self.result("video-alloc")
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -365,7 +416,7 @@ impl Engine for RecordingEngine {
         gpu: u32,
         offset: u64,
         bytes: u64,
-        runlists: &dyn RunlistOwner,
+        runlists: &mut dyn RunlistOwner,
     ) -> NvStatus {
         if let Some(rl) = self.scrub_rebuild_runlist {
             self.log.push(format!("scrub {offset:x} {bytes:x}"));
@@ -5693,6 +5744,3509 @@ fn gv11b_sysmem_userd_orphan_retained_while_retire_pending_and_released_on_recov
     );
     assert!(!world.node.classes.memory.has_system_orphan(1));
     assert_eq!(world.os.freed.iter().filter(|&&t| t == 1).count(), 1);
+}
+
+#[test]
+fn maxwell_pdb_v1_and_ramfc_words_match_580_rea() {
+    use crate::fifo::RamfcParameters;
+    use crate::rmapi::channel::PageDir;
+    use crate::rmapi::channel_image::{ramfc_words_maxwell, Op, PdbWords, RAMFC_IMAGE_BYTES};
+
+    // `_nv040835rm`: MMU v1 PDB leaves bit 10/11 clear (unlike v2 NEW_FORMAT), sets sysmem
+    // coherent aperture (2) and VOL (bit 2) when in system memory.
+    let vid_dir = PageDir {
+        address: 0x0000_0000_3f80_0000,
+        entries: 0,
+        sysmem: false,
+    };
+    let vid_pdb = PdbWords::new_v1(&vid_dir, false);
+    assert_eq!(vid_pdb.lo, 0x3f80_0000);
+    assert_eq!(vid_pdb.hi, 0);
+
+    let sys_dir = PageDir {
+        address: 0x0000_0001_2345_6000,
+        entries: 0,
+        sysmem: true,
+    };
+    let sys_pdb = PdbWords::new_v1(&sys_dir, true);
+    assert_eq!(sys_pdb.lo, 0x2345_6006 | (1 << 11));
+    assert_eq!(sys_pdb.hi, 1);
+
+    // `_nv028300rm`: writes 12 RAMFC words including `0x9c = 0x100` (FEATURE_ENABLE),
+    // and never writes Volta/Pascal-only `0xac`, `0xf4`, `0xfc`, `0x218`, `0x220`.
+    let mut mem = [0u8; RAMFC_IMAGE_BYTES];
+    for &(off, val) in &[
+        (0x48usize, 0x1111_0000u32),
+        (0x4c, 0x0004_0001),
+        (0x10, 0x0000_face),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0001),
+        (0x30, 0x7fff_f902),
+        (0xf8, 0x1000_3080),
+        (0xe8, 5),
+        (0xe4, 0),
+    ] {
+        mem[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    let params = RamfcParameters {
+        gpfifo_va: 0x1_1111_0000,
+        gpfifo_entries: 16,
+        channel_id: 5,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: None,
+        method_buffer: None,
+    };
+    let mut writes = Vec::new();
+    let rc = ramfc_words_maxwell(&mem, &params, &mut |op| {
+        if let Op::Write(slice) = op {
+            writes.extend_from_slice(slice);
+        }
+        status::OK
+    });
+    assert_eq!(rc, status::OK);
+    assert!(writes.contains(&(0x9c, 0x100)));
+    assert!(writes.contains(&(0x10, 0x0000_face)));
+    assert!(writes.contains(&(0x48, 0x1111_0000)));
+    for forbidden in [0xac, 0xf4, 0xfc, 0x218, 0x220, 0x224] {
+        assert!(!writes.iter().any(|&(off, _)| off == forbidden));
+    }
+
+    assert!(channel::is_maxwell_channel_class(
+        channel::CLASS_CHANNEL_KEPLER_B
+    ));
+    assert!(channel::is_maxwell_channel_class(
+        channel::CLASS_CHANNEL_MAXWELL
+    ));
+    assert!(!channel::is_maxwell_channel_class(
+        channel::CLASS_CHANNEL_PASCAL
+    ));
+    assert!(channel::is_legacy_8b_channel_class(
+        channel::CLASS_CHANNEL_KEPLER_B
+    ));
+    assert!(channel::is_legacy_8b_channel_class(
+        channel::CLASS_CHANNEL_PASCAL
+    ));
+    assert!(!channel::is_legacy_8b_channel_class(channel::CLASS_CHANNEL));
+}
+
+#[test]
+fn maxwell_channel_class_mismatch_is_rejected_and_pdb_propagates_big_page_size() {
+    // 1. GV100 must reject Maxwell channel classes (0xa16f, 0xb06f).
+    let mut gv100 = World::new();
+    gv100.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        gv100
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        gv100
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_KEPLER_B, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+
+    // 2. GM200 (0x120:0) accepts 0xb06f, rejects 0xa16f / 0xc36f, and propagates 64 KiB
+    // big-page selection (entries == 16384) into PDB word 0x200 bit 11 (`PDB_BIG_PAGE_64K`).
+    let mut gm200 = World::bare();
+    let mut facts = GpuFacts::new(0x1200_80a1, 0x17c8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x120, 0, 0xa1]).unwrap());
+    gm200.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = gm200.client;
+    gm200.populate(client);
+    gm200.compute_group(TSG, SHARE);
+    assert_eq!(
+        gm200
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        gm200
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_KEPLER_B, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    let _ = gm200.node.classes.set_page_directory(
+        client,
+        SPACE,
+        Some(PageDir {
+            address: 0x0000_0001_2000_0000,
+            entries: 16_384,
+            sysmem: true,
+        }),
+    );
+    let mut gm200_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    gm200_params.userd = 0;
+    gm200_params.userd_offset = 0;
+    assert_eq!(
+        gm200
+            .alloc(
+                TSG,
+                CH0,
+                channel::CLASS_CHANNEL_MAXWELL,
+                &gm200_params.bytes()
+            )
+            .0,
+        0
+    );
+    let inst_word_200 = gm200
+        .engine
+        .words
+        .iter()
+        .find_map(|(&(_, offset), &value)| (offset == 0x200).then_some(value))
+        .expect("GM200 PDB word 0x200 written");
+    assert_ne!(
+        inst_word_200 & (1 << 11),
+        0,
+        "GM20x 64 KiB page directory must set PDB_BIG_PAGE_64K (bit 11)"
+    );
+
+    // 3. GM107 (0x110:7) accepts 0xa16f, rejects 0xb06f, and keeps PDB bit 11 clear.
+    let mut gm107 = World::bare();
+    let mut facts107 = GpuFacts::new(0x1170_00a2, 0x1381_10de, 0x0000_10de, 0xa2);
+    facts107.video = v100().facts.unwrap().video;
+    facts107.swept = true;
+    facts107.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts107.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x110, 7, 0xa2]).unwrap());
+    gm107.node.gpus.set_facts(GPU, facts107).unwrap();
+    let client107 = gm107.client;
+    gm107.populate(client107);
+    gm107.compute_group(TSG, SHARE);
+    assert_eq!(
+        gm107
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_MAXWELL, &params.bytes())
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    let replacement_pdb = 0x0000_0001_2000_0000u64;
+    assert_eq!(
+        gm107.node.classes.set_page_directory(
+            client107,
+            SPACE,
+            Some(PageDir {
+                address: replacement_pdb,
+                entries: 16_384,
+                sysmem: true,
+            }),
+        ),
+        status::OK
+    );
+    assert_eq!(
+        gm107
+            .alloc(
+                TSG,
+                CH0,
+                channel::CLASS_CHANNEL_KEPLER_B,
+                &gm200_params.bytes()
+            )
+            .0,
+        0
+    );
+    let gm107_word_200 = gm107
+        .engine
+        .words
+        .iter()
+        .find_map(|(&(_, offset), &value)| (offset == 0x200).then_some(value))
+        .expect("GM107 PDB word 0x200 written");
+    let gm107_word_204 = gm107
+        .engine
+        .words
+        .iter()
+        .find_map(|(&(_, offset), &value)| (offset == 0x204).then_some(value))
+        .expect("GM107 PDB word 0x204 written");
+    let gm107_pdb_addr =
+        u64::from(gm107_word_200 & !0xfff) | (u64::from(gm107_word_204 & 0xff) << 32);
+    assert_eq!(
+        gm107_pdb_addr, replacement_pdb,
+        "GM107 channel instance must use the replacement page directory rather than World::populate's DIRECTORY"
+    );
+    assert_eq!(
+        gm107_word_200 & 0x3,
+        0x2,
+        "GM107 replacement sysmem page directory must encode coherent sysmem aperture"
+    );
+    assert_eq!(
+        gm107_word_200 & (1 << 11),
+        0,
+        "GM10x PDB must retain bit 11 clear"
+    );
+}
+
+#[test]
+fn channel_teardown_defers_retirement_when_preempt_group_times_out() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let old_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .id;
+    world.engine.take();
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("preempt ")),
+        "expected preempt_group call on teardown: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("unbind ") || entry.starts_with("instance-free ")),
+        "channel must not unbind or free its instance when TSG preempt timed out: {:?}",
+        world.engine.log
+    );
+
+    // Freeing the owning TSG while deferred preemption is pending must keep its hardware
+    // ID and engine method-buffer/TSG tracking reserved so a new group cannot hijack it.
+    world.engine.take();
+    assert_eq!(world.free(TSG), 0);
+    let free_marker = format!("method-buffers-free group={old_tsg_id:x}");
+    assert!(
+        !world.engine.log.iter().any(|e| e == &free_marker),
+        "method_buffers_free must be deferred while TSG preempt is pending: {:?}",
+        world.engine.log
+    );
+    const TSG_NEXT: u32 = 0x5c00_0055;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_NEXT,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0x1),
+            )
+            .0,
+        0
+    );
+    let next_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG_NEXT)
+        .unwrap()
+        .id;
+    assert_ne!(
+        next_tsg_id, old_tsg_id,
+        "allocate_group_id must not reuse TSG ID while deferred preemption is pending"
+    );
+
+    // Recovery while TSG preemption still fails must retry preempt and MUST NOT unbind/free.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("preempt ")),
+        "recovery must retry TSG preempt before finalizing: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("unbind ")
+                || entry.starts_with("instance-free ")
+                || entry == &free_marker),
+        "recovery must not unbind, free instance, or free TSG tracking while preempt still fails: {:?}",
+        world.engine.log
+    );
+
+    // Once TSG preemption succeeds, recovery confirms preemption, releases deferred TSG
+    // tracking, and finalizes unbind/free (making `old_tsg_id` reusable again).
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("preempt ")),
+        "expected final preempt_group retry on recovery: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|entry| entry.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|entry| entry.starts_with("instance-free "))
+            && world.engine.log.iter().any(|entry| entry == &free_marker),
+        "recovery must finalize unbind, instance-free, and deferred method_buffers_free once TSG preempt succeeds: {:?}",
+        world.engine.log
+    );
+    const TSG_REUSED: u32 = 0x5c00_0056;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_REUSED,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0x1),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(world.client, TSG_REUSED)
+            .unwrap()
+            .id,
+        old_tsg_id,
+        "TSG ID must become reusable once deferred preemption completes"
+    );
+}
+
+#[test]
+fn shared_runlist5_video_object_passes_group_id_and_ce_does_not() {
+    let mut world = World::new();
+    // Simulate GP104 runlist 5 shared by NVDEC0 and CE2.
+    world.engine.nvdec0_runlist = Some(5);
+    world.engine.ce2_runlist = Some(5);
+
+    const VIDEO_TSG: u32 = 0x5c00_0080;
+    const VIDEO_CH: u32 = 0x5c00_0081;
+    const CE_TSG: u32 = 0x5c00_0082;
+    const CE_CH: u32 = 0x5c00_0083;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                VIDEO_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_NVDEC0),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                CE_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let video_ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(
+                VIDEO_TSG,
+                VIDEO_CH,
+                channel::CLASS_CHANNEL,
+                &video_ch_params.bytes(),
+            )
+            .0,
+        0
+    );
+    let ce_ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(CE_TSG, CE_CH, channel::CLASS_CHANNEL, &ce_ch_params.bytes())
+            .0,
+        0
+    );
+
+    let video_group_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, VIDEO_TSG)
+        .unwrap()
+        .id;
+    let ce_group_id = world
+        .node
+        .classes
+        .channels
+        .group(world.client, CE_TSG)
+        .unwrap()
+        .id;
+    assert_ne!(video_group_id, ce_group_id);
+
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(VIDEO_CH, 0x5c00_0084, channel::CLASS_NVDEC, &[0; 12])
+            .0,
+        0
+    );
+    let video_prefix = format!("video-alloc group={video_group_id:x} ");
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&video_prefix) && e.contains(" rl=5 class=c3b0")),
+        "expected video-alloc with video group id on runlist 5, got: {:?}",
+        world.engine.log
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(CE_CH, 0x5c00_0085, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("video-alloc ")),
+        "CE TSG on shared runlist 5 must not emit video-alloc for any group: {:?}",
+        world.engine.log
+    );
+}
+
+/// Outside-diff #3: When a retired channel on runlist 0 still fails TSG preemption,
+/// GPU-wide `recover_retired_channels` must continue to visit and reap retired channels
+/// on other runlists (e.g. runlist 5) instead of aborting the pass early.
+#[test]
+fn recover_retired_channels_continues_past_failed_runlist_to_other_runlists() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    const TSG_RL0: u32 = 0x5c00_0090;
+    const TSG_RL5: u32 = 0x5c00_0091;
+    const CH_RL0: u32 = 0x5c00_0092;
+    const CH_RL5: u32 = 0x5c00_0093;
+
+    // Group + channel on runlist 0 (GR/compute).
+    world.compute_group(TSG_RL0, SHARE);
+    let ch0_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG_RL0, CH_RL0, channel::CLASS_CHANNEL, &ch0_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_RL0, 0x5c00_0094, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_RL0, true));
+    assert_eq!(
+        world.control(TSG_RL0, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+
+    // Group + channel on runlist 5 (CE2).
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_RL5,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch5_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_RL5, CH_RL5, channel::CLASS_CHANNEL, &ch5_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_RL5, 0x5c00_0095, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_RL5, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+
+    let grp0_id = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_RL0)
+        .unwrap()
+        .id;
+    let ch0_hw_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_RL0)
+        .unwrap()
+        .id;
+    let ch5_hw_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_RL5)
+        .unwrap()
+        .id;
+
+    // Both channels fail preemption on teardown and become `retire_pending`.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_RL0), 0);
+    assert_eq!(world.free(CH_RL5), 0);
+
+    // Now runlist 0's group STILL fails preemption, while runlist 5's group succeeds.
+    world.engine.fail = None;
+    world.engine.fail_preempt_group = Some((grp0_id, NvStatus(0x65)));
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+
+    let unbind_rl0 = format!("unbind ch={ch0_hw_id:x}");
+    let unbind_rl5 = format!("unbind ch={ch5_hw_id:x}");
+    assert!(
+        world.engine.log.iter().any(|e| e == &unbind_rl5),
+        "runlist 5 retired channel must be finalized even when runlist 0 still fails preempt: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e == &unbind_rl0),
+        "runlist 0 retired channel must stay reserved while its preempt fails: {:?}",
+        world.engine.log
+    );
+
+    // Once runlist 0 recovers, the next pass finalizes it too.
+    world.engine.fail_preempt_group = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world.engine.log.iter().any(|e| e == &unbind_rl0),
+        "runlist 0 retired channel must finalize once its preempt succeeds: {:?}",
+        world.engine.log
+    );
+}
+
+/// Inline #13: A TSG whose last CE channel failed `preempt_group` must retain its runlist
+/// lock and refuse video reclassification (`CLASS_NVDEC`/`CLASS_NVENC`) until hardware
+/// preemption confirms the original CE channel stopped.
+#[test]
+fn tsg_with_pending_ce_preempt_rejects_video_reclassification() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    world.engine.nvdec0_runlist = Some(5);
+    const TSG_H: u32 = 0x5c00_00a0;
+    const CH_CE: u32 = 0x5c00_00a1;
+    const CH_VID: u32 = 0x5c00_00a2;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_CE, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_CE, 0x5c00_00a3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // CE channel teardown fails TSG preempt and remains retired/pending on `TSG_H`'s HW group ID.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_CE), 0);
+
+    let client = world.client;
+    let grp = world.node.classes.channels.group(client, TSG_H).unwrap();
+    assert!(
+        !grp.runlist_assigned && grp.retiring_runlist.is_some(),
+        "group must clear runlist_assigned and hold retiring_runlist while a retired CE channel still awaits preemption"
+    );
+
+    // Joining an already-scheduled retiring TSG without `flag_3b0` must be rejected with a
+    // retryable status (`NV_ERR_BUSY_RETRY` / `0x03`) BEFORE allocating or writing an instance.
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_VID, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        channel::NV_ERR_BUSY_RETRY.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc ")),
+        "NV_ERR_BUSY_RETRY on a retiring TSG must not allocate a replacement instance: {:?}",
+        world.engine.log
+    );
+    // Allocating a `flag_3b0` channel on the same TSG succeeds with `runlist_set == false`,
+    // and attempting NVDEC allocation must still be rejected with `IN_USE` without invoking
+    // `video_object_alloc`.
+    let mut deferred_ch_bytes = ch_params.bytes();
+    let orig_flags = u32::from_le_bytes(deferred_ch_bytes[0x14..0x18].try_into().unwrap());
+    deferred_ch_bytes[0x14..0x18].copy_from_slice(&(orig_flags | (1 << 6)).to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_VID, channel::CLASS_CHANNEL, &deferred_ch_bytes)
+            .0,
+        0
+    );
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_VID)
+            .unwrap()
+            .runlist_set,
+        "replacement channel must not inherit runlist_set from a temporary retiring reservation"
+    );
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(CH_VID, 0x5c00_00a4, channel::CLASS_NVDEC, &[0; 12])
+            .0,
+        status::IN_USE.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("video-alloc ")),
+        "must not invoke video_object_alloc while CE preemption is still pending: {:?}",
+        world.engine.log
+    );
+
+    // Once preemption recovers, the retired CE channel finalizes cleanly.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "retired CE channel must finalize once real preemption confirms: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn deferred_preempt_channel_join_reaps_and_succeeds_on_retry_without_manual_recovery() {
+    let mut world = World::new();
+    const TSG_H: u32 = 0x5c00_00b0;
+    const CH_CE: u32 = 0x5c00_00b1;
+    const CH_RETRY: u32 = 0x5c00_00b2;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_CE, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_CE, 0x5c00_00b3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // Inject preempt failure on CH_CE free so TSG_H enters retiring_runlist.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_CE), 0);
+
+    // While preempt still fails, ordinary channel join returns NV_ERR_BUSY_RETRY without
+    // allocating any channel instance.
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_RETRY, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        channel::NV_ERR_BUSY_RETRY.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc ")),
+        "failed retry must not allocate an instance: {:?}",
+        world.engine.log
+    );
+
+    // Clear the injected fault and retry the allocation directly (WITHOUT calling
+    // recover_retired_channels): channel_alloc must reap the retired channel and succeed.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_RETRY, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    let client = world.client;
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .retiring_runlist,
+        None
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_RETRY)
+            .unwrap()
+            .enabled
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-alloc ")),
+        "direct retry must reap the retired channel and then allocate/schedule the replacement: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn schedule_retries_retiring_runlist_before_rejecting_mismatch_and_blocks_matching_unconfirmed_preempt(
+) {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    const TSG_H: u32 = 0x5c00_00c0;
+    const CH_CE: u32 = 0x5c00_00c1;
+    const CH_3B0: u32 = 0x5c00_00c2;
+    const COPY_OBJ: u32 = 0x5c00_00c3;
+    const COPY_OBJ2: u32 = 0x5c00_00c4;
+    const CH_ORD: u32 = 0x5c00_00c5;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_CE, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_CE, COPY_OBJ, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    // Initial schedule fails runlist-submit so `schedule_pending` remains set.
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x65
+    );
+    let client = world.client;
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .schedule_pending
+    );
+
+    // Retire CH_CE with preempt failing -> TSG_H holds `retiring_runlist = Some(5)`.
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_CE), 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .retiring_runlist,
+        Some(5)
+    );
+
+    // Join a `flag_3b0` replacement without a runlist assignment.
+    let mut deferred_ch_bytes = ch_params.bytes();
+    let orig_flags = u32::from_le_bytes(deferred_ch_bytes[0x14..0x18].try_into().unwrap());
+    deferred_ch_bytes[0x14..0x18].copy_from_slice(&(orig_flags | (1 << 6)).to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_3B0, channel::CLASS_CHANNEL, &deferred_ch_bytes)
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(world.client, CH_3B0, true));
+
+    // 1. Mismatched default GR0 runlist (0 != 5): schedule must retry runlist 5 FIRST,
+    //    and return INVALID_STATE only because preemption remains pending.
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == "runlist-submit rl=5" || e.starts_with("preempt group=")),
+        "schedule must attempt recovery on retiring_runlist 5 before rejecting mismatch: {:?}",
+        world.engine.log
+    );
+
+    // 2. Bind `CH_3B0` explicitly to matching retiring runlist 5 (`group.runlist_assigned = true`).
+    assert_eq!(
+        world
+            .alloc(CH_3B0, COPY_OBJ2, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .runlist_assigned
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .retiring_runlist,
+        Some(5)
+    );
+
+    // 3. Even after `flag_3b0` set `group.runlist_assigned = true`, an ordinary join
+    //    must still attempt recovery and return `NV_ERR_BUSY_RETRY` (0x03) without allocating an
+    //    instance while preemption remains unconfirmed.
+    world.engine.take();
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_ORD, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        channel::NV_ERR_BUSY_RETRY.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc ")),
+        "ordinary join must not allocate while retiring_runlist preemption is unconfirmed: {:?}",
+        world.engine.log
+    );
+
+    // 4. Matching runlist 5 alone must NOT allow `CMD_SCHEDULE` to bind, enable, or
+    //    submit `CH_3B0` while TSG preemption remains unconfirmed.
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        channel::NV_ERR_BUSY_RETRY.0
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("bind "))
+            && !world.engine.log.iter().any(|e| e.starts_with("enable ")),
+        "schedule must not bind or enable replacement while preempt is unconfirmed: {:?}",
+        world.engine.log
+    );
+    let ch_3b0 = world.node.classes.channels.channel(client, CH_3B0).unwrap();
+    assert!(!ch_3b0.bound && !ch_3b0.enabled);
+
+    // 5. Once the fault clears, `CMD_SCHEDULE` retries runlist 5, confirms retirement, and
+    //    binds/enables/submits `CH_3B0`.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_H)
+            .unwrap()
+            .retiring_runlist,
+        None
+    );
+    let ch_3b0 = world.node.classes.channels.channel(client, CH_3B0).unwrap();
+    assert!(ch_3b0.bound && ch_3b0.enabled);
+}
+
+#[test]
+fn schedule_confirmed_retiring_retry_allows_replacement_default_runlist() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    const TSG_H: u32 = 0x5c00_00d0;
+    const CH_CE: u32 = 0x5c00_00d1;
+    const CH_3B0: u32 = 0x5c00_00d2;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_CE, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_CE, 0x5c00_00d3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_CE), 0);
+
+    let mut deferred_ch_bytes = ch_params.bytes();
+    let orig_flags = u32::from_le_bytes(deferred_ch_bytes[0x14..0x18].try_into().unwrap());
+    deferred_ch_bytes[0x14..0x18].copy_from_slice(&(orig_flags | (1 << 6)).to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_3B0, channel::CLASS_CHANNEL, &deferred_ch_bytes)
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(world.client, CH_3B0, true));
+
+    // Clear fault without manual recovery: `CMD_SCHEDULE` must retry runlist 5 first, confirm
+    // retirement, and then let `CH_3B0` proceed with its default GR0 runlist (0).
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let client = world.client;
+    let grp = world.node.classes.channels.group(client, TSG_H).unwrap();
+    assert_eq!(grp.retiring_runlist, None);
+    assert_eq!(grp.runlist, 0);
+    let ch_3b0 = world.node.classes.channels.channel(client, CH_3B0).unwrap();
+    assert_eq!(ch_3b0.runlist, 0);
+    assert!(ch_3b0.runlist_set);
+    assert!(
+        ch_3b0.bound && ch_3b0.on_runlist && ch_3b0.enabled && ch_3b0.enable_staged,
+        "confirmed retirement retry must bind, enable, and stage replacement CH_3B0"
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "schedule must finalize retiring CE channel on runlist 5 before selecting GR0: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("bind ch={:x} ", ch_3b0.id)))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e == &format!("enable ch={:x}", ch_3b0.id))
+            && world.engine.log.iter().any(|e| e == "runlist-submit rl=0"),
+        "schedule must bind, enable, and submit replacement CH_3B0 on runlist 0: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn retired_channel_reap_does_not_match_reused_hw_tsg_id_pending_preempt() {
+    let mut world = World::new();
+    const TSG_A: u32 = 0x5c00_00e0;
+    const CH_A: u32 = 0x5c00_00e1;
+    const OBJ_A: u32 = 0x5c00_00e2;
+    const TSG_B: u32 = 0x5c00_00e3;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_A,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let client = world.client;
+    let hw_tsg_a = world.node.classes.channels.group(client, TSG_A).unwrap().id;
+    let gen_a = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_A)
+        .unwrap()
+        .generation;
+    let ch_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_A, CH_A, channel::CLASS_CHANNEL, &ch_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_A, OBJ_A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_A, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // Channel A retires because `unbind` fails AFTER `preempt` succeeds (`pending_preempt_group == None`).
+    world.engine.fail = Some(("unbind", status::RESOURCE_LOST));
+    assert_eq!(world.free(CH_A), 0);
+    // Free Group A -> hw TSG ID is released.
+    world.engine.fail = None;
+    assert_eq!(world.free(TSG_A), 0);
+
+    // Group B reuses the same hw TSG ID with a distinct generation and records a preempt failure.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_B,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let grp_b = world.node.classes.channels.group(client, TSG_B).unwrap();
+    assert_eq!(grp_b.id, hw_tsg_a);
+    assert_ne!(grp_b.generation, gen_a);
+
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(
+        world
+            .control(TSG_B, channel::CMD_PREEMPT, &[1, 0, 0, 0, 0, 0, 0, 0])
+            .0,
+        0x65
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_B)
+            .unwrap()
+            .pending_preempt
+    );
+
+    // Reaping Channel A must unbind & free A WITHOUT preempting Group B or clearing B's pending_preempt.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={hw_tsg_a:x}"))),
+        "reaping channel A must not preempt newer group B reusing hw TSG ID: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "channel A must unbind and free its instance: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_B)
+            .unwrap()
+            .pending_preempt,
+        "reaping channel A must preserve group B's pending_preempt state"
+    );
+}
+
+#[test]
+fn checked_unbind_failure_retains_channel_and_userd_until_recovery_succeeds() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL, &params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let first_chid = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .id;
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // 1. Immediate retirement path (`stop_channel`): `unbind` returns RESOURCE_LOST.
+    //    Channel must stay bound + retire_pending (ChID occupied, instance not freed).
+    world.engine.take();
+    world.engine.fail = Some(("unbind", status::RESOURCE_LOST));
+    assert_eq!(world.free(CH0), 0);
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind ")),
+        "expected unbind attempt on immediate free: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "must not free instance when checked unbind failed: {:?}",
+        world.engine.log
+    );
+    // Allocating a fresh channel must NOT reuse `first_chid` while unbind is unconfirmed.
+    const TSG2: u32 = 0x5c00_0051;
+    const SHARE2: u32 = 0x5c00_0052;
+    world.compute_group(TSG2, SHARE2);
+    let params2 = ChannelParams::workload(1, NOTIFIER, SHARE2);
+    assert_eq!(
+        world
+            .alloc(TSG2, CH1, channel::CLASS_CHANNEL, &params2.bytes())
+            .0,
+        0
+    );
+    let second_chid = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .unwrap()
+        .id;
+    assert_ne!(
+        second_chid, first_chid,
+        "ChID must not be reused while prior channel's checked unbind failed"
+    );
+
+    // 2. Deferred retirement path (`finalize_retired_on_runlist_with`): `unbind` still fails.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world.engine.log.iter().any(|e| e.starts_with("unbind ")),
+        "recovery must retry unbind on deferred retired channel: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "deferred retirement must retain channel while unbind still fails: {:?}",
+        world.engine.log
+    );
+
+    // 3. Once `unbind` succeeds, recovery detaches and frees the retained channel cleanly.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={first_chid:x}"))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "recovery must finalize retired channel once unbind succeeds: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn group_free_with_channel_preempt_retains_group_for_sibling_channel_unbind() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    const TSG_H: u32 = 0x5c00_00f0;
+    const CH_B: u32 = 0x5c00_00f1;
+    const CH_A: u32 = 0x5c00_00f2;
+    const COPY_OBJ: u32 = 0x5c00_00f3;
+    const COPY_OBJ_B: u32 = 0x5c00_00f5;
+    const TSG_NEXT: u32 = 0x5c00_00f4;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let client = world.client;
+    let hw_tsg = world.node.classes.channels.group(client, TSG_H).unwrap().id;
+
+    // Allocate `flag_3b0` sibling `CH_B` first (slot 0) and ordinary `CH_A` second (slot 1)
+    // so recovery visits `CH_B` (which relies on the group-level pending-preempt record) first.
+    let mut ch_b_bytes = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    let orig_flags = u32::from_le_bytes(ch_b_bytes[0x14..0x18].try_into().unwrap());
+    ch_b_bytes[0x14..0x18].copy_from_slice(&(orig_flags | (1 << 6)).to_le_bytes());
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_B, channel::CLASS_CHANNEL, &ch_b_bytes)
+            .0,
+        0
+    );
+    let ch_a_params = ChannelParams::workload(1, NOTIFIER, 0);
+    assert_eq!(
+        world
+            .alloc(TSG_H, CH_A, channel::CLASS_CHANNEL, &ch_a_params.bytes())
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_A, COPY_OBJ, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_B, COPY_OBJ_B, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let ch_b_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_B)
+        .unwrap()
+        .id;
+    let ch_a_id = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_A)
+        .unwrap()
+        .id;
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_B)
+            .unwrap()
+            .bound
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_A)
+            .unwrap()
+            .bound
+    );
+
+    // Retire `CH_A` with preempt failing (sets `CH_A.pending_preempt_group = Some(hw_tsg)`),
+    // then retire `CH_B` (`flag_3b0`, so `CH_B` stays bound with `pending_preempt_group == None`),
+    // then free `TSG_H` (`has_channel_preempt == true`).
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH_A), 0);
+    assert_eq!(world.free(CH_B), 0);
+    assert_eq!(world.free(TSG_H), 0);
+
+    // While TSG preempt still fails, recovery MUST retain the group record so `CH_B` also
+    // retries preemption and is NEVER unbound before TSG preemption is confirmed.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={hw_tsg:x} "))),
+        "expected preempt retry on retained group: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && !world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free "))
+            && !world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("method-buffers-free ")),
+        "sibling bound channel must NOT unbind or free while TSG preempt remains unconfirmed: {:?}",
+        world.engine.log
+    );
+
+    // Once preempt succeeds, recovery unbinds and frees BOTH channels and frees the group once.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_b_id:x}"))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e == &format!("unbind ch={ch_a_id:x}")),
+        "recovery must unbind both retired sibling channels once preempt confirms: {:?}",
+        world.engine.log
+    );
+    assert_eq!(
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|e| e.starts_with("instance-free "))
+            .count(),
+        2
+    );
+    assert_eq!(
+        world
+            .engine
+            .log
+            .iter()
+            .filter(|e| *e == &format!("method-buffers-free group={hw_tsg:x}"))
+            .count(),
+        1
+    );
+
+    // Hardware TSG ID is now cleanly reusable.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_NEXT,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG_NEXT)
+            .unwrap()
+            .id,
+        hw_tsg
+    );
+}
+
+#[test]
+fn schedule_rejects_flag_3b0_replacement_with_stale_runlist_resolving_to_gr0() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    let client = world.client;
+    const TSG_GR: u32 = 0x5c00_0100;
+    const CH_OLD: u32 = 0x5c00_0101;
+    const COPY_OLD: u32 = 0x5c00_0102;
+    const CH_REP: u32 = 0x5c00_0103;
+    const TSG_CE: u32 = 0x5c00_0104;
+    const CH_CE_OLD: u32 = 0x5c00_0105;
+    const COPY_CE_OLD: u32 = 0x5c00_0106;
+    const CH_CE_REP: u32 = 0x5c00_0107;
+    const CH_CE_SIB: u32 = 0x5c00_0108;
+    const COPY_CE_SIB: u32 = 0x5c00_0109;
+
+    // 1. Schedule on non-GR runlist 5, then free the sole channel so `group.runlist_assigned`
+    //    resets to `false` while `group.runlist` still holds stale `5`.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_GR,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let old_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(world.channel(TSG_GR, CH_OLD, &old_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH_OLD, COPY_OLD, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_GR, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(world.free(CH_OLD), 0);
+
+    // Allocate an unbound external-VA `flag_3b0` replacement: inherits stale `runlist == 5`
+    // with `runlist_set == false` and `context_bound == false`.
+    let mut rep_params = ChannelParams::workload(1, NOTIFIER, 0);
+    rep_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_GR, CH_REP, &rep_params).0, 0);
+    let rep_before = world.node.classes.channels.channel(client, CH_REP).unwrap();
+    assert!(rep_before.flag_3b0);
+    assert_eq!(rep_before.runlist, 5);
+    assert!(!rep_before.runlist_set);
+    assert!(!rep_before.context_bound);
+
+    // `schedule()` resolves the group's effective runlist to GR0 (0) BEFORE the
+    // `kchannelIsSchedulable` preflight and must reject with `INVALID_STATE` before
+    // binding, enabling, or submitting any member.
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_GR, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::INVALID_STATE.0
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| {
+            e.starts_with("bind ") || e.starts_with("enable ") || e.starts_with("runlist-submit ")
+        }),
+        "preflight must reject unbound GR0 replacement before staging: {:?}",
+        world.engine.log
+    );
+    let rep_rejected = world.node.classes.channels.channel(client, CH_REP).unwrap();
+    assert!(!rep_rejected.bound && !rep_rejected.enabled && !rep_rejected.on_runlist);
+
+    // Once `context_bound` is set, `schedule()` stages and submits cleanly on GR0.
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_REP, true));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_GR, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let rep_sched = world.node.classes.channels.channel(client, CH_REP).unwrap();
+    assert_eq!(rep_sched.runlist, 0);
+    assert!(rep_sched.runlist_set && rep_sched.bound && rep_sched.enabled);
+    assert!(
+        world.engine.log.iter().any(|e| e == "runlist-submit rl=0"),
+        "expected GR0 runlist submit after context bind: {:?}",
+        world.engine.log
+    );
+
+    // 2. When the group's effective runlist resolves to non-GR runlist 5 (e.g. via a copy
+    //    sibling), an external-VA `flag_3b0` replacement with `runlist_set == false` and
+    //    `context_bound == false` still stages and schedules cleanly.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_CE,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ce_old = ChannelParams::workload(2, NOTIFIER, 0);
+    assert_eq!(world.channel(TSG_CE, CH_CE_OLD, &ce_old).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH_CE_OLD,
+                COPY_CE_OLD,
+                channel::CLASS_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_CE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(world.free(CH_CE_OLD), 0);
+
+    let mut ce_rep = ChannelParams::workload(3, NOTIFIER, 0);
+    ce_rep.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_CE, CH_CE_REP, &ce_rep).0, 0);
+    let mut ce_sib = ChannelParams::workload(4, NOTIFIER, 0);
+    ce_sib.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_CE, CH_CE_SIB, &ce_sib).0, 0);
+    assert_eq!(
+        world
+            .alloc(
+                CH_CE_SIB,
+                COPY_CE_SIB,
+                channel::CLASS_COPY,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    let ce_rep_before = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_CE_REP)
+        .unwrap();
+    assert!(!ce_rep_before.runlist_set && !ce_rep_before.context_bound);
+
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_CE, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ce_rep_after = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_CE_REP)
+        .unwrap();
+    assert_eq!(ce_rep_after.runlist, 5);
+    assert!(ce_rep_after.runlist_set && ce_rep_after.bound && ce_rep_after.enabled);
+    assert!(
+        world.engine.log.iter().any(|e| e == "runlist-submit rl=5"),
+        "expected copy runlist submit without context_bound: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn schedule_rollback_unbind_and_disable_failure_retains_flag_3b0_channel_until_recovery() {
+    let mut world = World::new();
+    world.engine.ce2_runlist = Some(5);
+    let client = world.client;
+    const TSG_H: u32 = 0x5c00_0110;
+    const CH_A: u32 = 0x5c00_0111;
+    const COPY_A: u32 = 0x5c00_0112;
+    const CH_B: u32 = 0x5c00_0113;
+    const CH_C: u32 = 0x5c00_0114;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    let ch_a_params = ChannelParams::workload(0, NOTIFIER, 0);
+    assert_eq!(world.channel(TSG_H, CH_A, &ch_a_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH_A, COPY_A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    // 1. Newly staged `flag_3b0` replacement `CH_B` fails runlist preparation AND fails
+    //    `unbind` during rollback -> must keep `bound == true` so `channel_free` retains it
+    //    as `retire_pending` without freeing its instance block until recovery succeeds.
+    let mut ch_b_params = ChannelParams::workload(1, NOTIFIER, 0);
+    ch_b_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_H, CH_B, &ch_b_params).0, 0);
+    let ch_b_id = world.id(CH_B);
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("unbind", status::RESOURCE_LOST));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    let ch_b_after = world.node.classes.channels.channel(client, CH_B).unwrap();
+    assert!(
+        ch_b_after.bound && !ch_b_after.enabled && !ch_b_after.on_runlist,
+        "failed rollback unbind must preserve bound=true on flag_3b0 channel"
+    );
+
+    // Freeing `CH_B` skips HW stop (`flag_3b0`) and must retain it as `retire_pending`
+    // without calling `instance-free`.
+    world.engine.fail = Some(("unbind", status::RESOURCE_LOST));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(world.free(CH_B), 0);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "freeing flag_3b0 channel with failed rollback unbind must not free instance: {:?}",
+        world.engine.log
+    );
+
+    // Recovery while `unbind` still fails must keep the instance retained.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_b_id:x}")),
+        "expected deferred unbind retry: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "deferred recovery must not free instance while unbind fails: {:?}",
+        world.engine.log
+    );
+
+    // Once `unbind` succeeds, recovery unbinds and frees `CH_B`'s instance.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_b_id:x}"))
+            && world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with(&format!("instance-free ch={ch_b_id:x} "))),
+        "recovery must unbind and free flag_3b0 instance once unbind succeeds: {:?}",
+        world.engine.log
+    );
+
+    // 2. If rollback `disable` ALSO fails on a newly staged `flag_3b0` replacement `CH_C`,
+    //    both `enabled` and `bound` remain set and deferred recovery disables before unbinding
+    //    and freeing the instance.
+    let mut ch_c_params = ChannelParams::workload(2, NOTIFIER, 0);
+    ch_c_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG_H, CH_C, &ch_c_params).0, 0);
+    let ch_c_id = world.id(CH_C);
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::RESOURCE_LOST));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    let ch_c_after = world.node.classes.channels.channel(client, CH_C).unwrap();
+    assert!(
+        ch_c_after.enabled && ch_c_after.bound,
+        "failed rollback disable must keep enabled=true and bound=true"
+    );
+
+    world.engine.fail = Some(("disable", status::RESOURCE_LOST));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(world.free(CH_C), 0);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-free ")),
+        "freeing flag_3b0 channel with failed rollback disable must not free instance: {:?}",
+        world.engine.log
+    );
+
+    // Recovery while `disable` still fails must neither unbind nor free the instance.
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_c_id:x}")),
+        "expected deferred disable retry: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("unbind "))
+            && !world
+                .engine
+                .log
+                .iter()
+                .any(|e| e.starts_with("instance-free ")),
+        "deferred recovery must not unbind or free while disable fails: {:?}",
+        world.engine.log
+    );
+
+    // Once `disable` succeeds, recovery disables, then unbinds, then frees the instance.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    let disable_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_c_id:x}"))
+        .expect("recovery must disable channel");
+    let unbind_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("unbind ch={ch_c_id:x}"))
+        .expect("recovery must unbind channel");
+    let free_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with(&format!("instance-free ch={ch_c_id:x} ")))
+        .expect("recovery must free channel instance");
+    assert!(
+        disable_pos < unbind_pos && unbind_pos < free_pos,
+        "expected disable -> unbind -> instance-free order: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn schedule_retries_failed_rollback_disable_before_submit_only_retry() {
+    let mut world = World::new();
+    let client = world.client;
+    const TSG_H: u32 = 0x5c00_2500;
+    const CH_A: u32 = 0x5c00_2501;
+    const TSG2_H: u32 = 0x5c00_2510;
+    const CH_1: u32 = 0x5c00_2511;
+    const CH_2: u32 = 0x5c00_2512;
+    const TSG3_H: u32 = 0x5c00_2520;
+    const CH_3: u32 = 0x5c00_2521;
+
+    // 1. Single channel with `disables == 1` (e.g. after RC recovery):
+    //    `[1, 0, 0]` consumes `disables` and enables the channel, then fails runlist prep and
+    //    rollback `engine.disable` fails -> `enabled = true`, `rollback_disable_pending = true`,
+    //    `disables = 1`. A subsequent `[1, 0, 1]` submit-only retry MUST confirm `engine.disable`
+    //    before submitting and abort cleanly while `disable` keeps failing.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_H, CH_A, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_A, true));
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let ch_a_id = world.id(CH_A);
+    let ch_a_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_A)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_a_inst, 31, 1)
+        .is_some());
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1);
+        assert!(!ch.enabled);
+        assert!(!ch.rollback_disable_pending);
+    }
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1, "rollback must restore disable refcount");
+        assert!(ch.enabled, "failed rollback disable leaves hw enabled");
+        assert!(
+            ch.rollback_disable_pending,
+            "failed rollback disable must record rollback_disable_pending"
+        );
+        assert!(!ch.on_runlist);
+    }
+
+    // While `disable` still times out, `[1, 0, 1]` MUST fail without submitting the runlist.
+    world.engine.fail = Some(("disable", status::TIMEOUT));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_a_id:x}")),
+        "submit-only retry must retry failed rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-submit")),
+        "failed disable retry must abort before submitting runlist: {:?}",
+        world.engine.log
+    );
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1);
+        assert!(ch.enabled);
+        assert!(ch.rollback_disable_pending);
+        assert!(!ch.on_runlist);
+    }
+
+    // Once `disable` succeeds, `[1, 0, 1]` confirms disable BEFORE submitting, leaving
+    // `enabled = false`, `rollback_disable_pending = false`, `disables = 1`.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.control(TSG_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0, 0);
+    let dis_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_a_id:x}"))
+        .expect("submit-only retry must confirm disable");
+    let sub_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-submit"))
+        .expect("submit-only retry must submit runlist after confirmed disable");
+    assert!(
+        dis_pos < sub_pos,
+        "disable confirmation must precede runlist submission: {:?}",
+        world.engine.log
+    );
+    {
+        let ch = world.node.classes.channels.channel(client, CH_A).unwrap();
+        assert_eq!(ch.disables, 1);
+        assert!(!ch.enabled);
+        assert!(!ch.rollback_disable_pending);
+        assert!(ch.bound && ch.on_runlist);
+    }
+
+    // 2. Partial failure across 2 channels in one TSG: CH_1 disable succeeds while CH_2 times out;
+    //    CH_1 clears `rollback_disable_pending`/`enabled`, CH_2 keeps it, runlist is NOT submitted,
+    //    and once CH_2's fault clears the retry disables only CH_2 before submitting.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG2_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_1, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_1, true));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_2, true));
+    let ch_1_id = world.id(CH_1);
+    let ch_2_id = world.id(CH_2);
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_1_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_1_inst, 31, 1)
+        .is_some());
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_2)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    world.engine.fail = None;
+    world.engine.fail_extra = None;
+    world.engine.fail_disable_channel = Some((ch_2_id, status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-submit")),
+        "partial disable failure must not submit runlist: {:?}",
+        world.engine.log
+    );
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        let c2 = world.node.classes.channels.channel(client, CH_2).unwrap();
+        assert!(!c1.enabled && !c1.rollback_disable_pending && c1.disables == 1);
+        assert!(c2.enabled && c2.rollback_disable_pending && c2.disables == 1);
+    }
+
+    world.engine.fail_disable_channel = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "already-confirmed CH_1 must not be disabled twice: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_2_id:x}")),
+        "pending CH_2 must be disabled before submit: {:?}",
+        world.engine.log
+    );
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        let c2 = world.node.classes.channels.channel(client, CH_2).unwrap();
+        assert!(!c1.enabled && !c1.rollback_disable_pending && c1.disables == 1);
+        assert!(!c2.enabled && !c2.rollback_disable_pending && c2.disables == 1);
+    }
+
+    // 3. Existing retry path is preserved when rollback `disable` succeeds cleanly.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG3_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG3_H, CH_3, &ChannelParams::workload(3, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH_3, true));
+    let ch_3_id = world.id(CH_3);
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_3_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_3)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_3_inst, 31, 1)
+        .is_some());
+
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    {
+        let c3 = world.node.classes.channels.channel(client, CH_3).unwrap();
+        assert!(!c3.enabled && !c3.rollback_disable_pending && c3.disables == 1);
+    }
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_3_id:x}")),
+        "clean rollback must not emit an extra disable on submit-only retry: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn pending_rollback_disable_blocks_shared_runlist_image_until_confirmed() {
+    let mut world = World::new();
+    let client = world.client;
+    const TSG1_H: u32 = 0x5c00_2600;
+    const CH_1: u32 = 0x5c00_2601;
+    const CE_1: u32 = 0x5c00_2602;
+    const TSG2_H: u32 = 0x5c00_2610;
+    const CH_2: u32 = 0x5c00_2611;
+    const CE_2: u32 = 0x5c00_2612;
+    const TSG3_H: u32 = 0x5c00_2620;
+    const CH_3A: u32 = 0x5c00_2621;
+    const CE_3A: u32 = 0x5c00_2623;
+    const CH_3B: u32 = 0x5c00_2622;
+    const CE_3B: u32 = 0x5c00_2624;
+
+    // 1. Place CH_1 on runlist 2 (`ENGINE_COPY0 + 2`) with `disables == 1, on_runlist = true,
+    //    enabled = false` via `[1, 0, 1]`, then trigger a failed `[1, 0, 0]` rollback whose
+    //    `engine.disable` fails -> CH_1 keeps `on_runlist = true, enabled = true,
+    //    rollback_disable_pending = true`.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG1_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG1_H, CH_1, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_1, CE_1, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_1_id = world.id(CH_1);
+    let ch_1_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_1_inst, 31, 1)
+        .is_some());
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    let ch1_rl = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .runlist;
+    assert_eq!(ch1_rl, 2, "CH_1 must be bound to copy runlist 2");
+
+    // Schedule sibling group TSG2 on the same runlist.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG2_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_2, CE_2, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_2)
+            .unwrap()
+            .runlist,
+        2
+    );
+
+    // Fail runlist-begin + disable on TSG1 `[1, 0, 0]` -> CH_1 keeps `on_runlist = true` AND
+    // `rollback_disable_pending = true`.
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        assert!(c1.on_runlist && c1.enabled && c1.rollback_disable_pending && c1.disables == 1);
+    }
+
+    // (a) Direct shared image builder MUST refuse to build/submit while `rollback_disable_pending`
+    //     is set on any `on_runlist` channel.
+    world.engine.fail = Some(("disable", status::TIMEOUT));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(
+        world.node.classes.channels.submit_runlist_with_capacity(
+            &mut world.engine,
+            GPU,
+            ch1_rl,
+            64
+        ),
+        status::INVALID_STATE
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "shared image builder must abort before runlist-begin: {:?}",
+        world.engine.log
+    );
+
+    // (b) Timeslice update on sibling group TSG2 on the SAME runlist MUST retry `disable` on
+    //     CH_1 and abort without submitting or updating timeslice while `disable` fails.
+    let orig_ts = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG2_H)
+        .unwrap()
+        .timeslice_us;
+    let new_ts_bytes = 5000u64.to_le_bytes();
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(TSG2_H, channel::CMD_SET_TIMESLICE, &new_ts_bytes)
+            .0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "sibling timeslice update must attempt pending rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "sibling timeslice update must not build runlist while disable fails: {:?}",
+        world.engine.log
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG2_H)
+            .unwrap()
+            .timeslice_us,
+        orig_ts
+    );
+
+    // Once `disable` succeeds, TSG2's timeslice update confirms CH_1 disable BEFORE building
+    // the runlist and completes cleanly!
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .control(TSG2_H, channel::CMD_SET_TIMESLICE, &new_ts_bytes)
+            .0,
+        0
+    );
+    let dis_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("sibling timeslice update must confirm pending disable");
+    let begin_pos = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("runlist must be built after disable confirms");
+    assert!(dis_pos < begin_pos);
+    {
+        let c1 = world.node.classes.channels.channel(client, CH_1).unwrap();
+        assert!(!c1.enabled && !c1.rollback_disable_pending && c1.disables == 1);
+    }
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG2_H)
+            .unwrap()
+            .timeslice_us,
+        5000
+    );
+
+    // 2. Retirement reap inside `schedule` (with `retiring_runlist` set) while a sibling
+    //    `on_runlist` channel has `rollback_disable_pending = true`: reap refuses to submit while
+    //    `disable` fails (returning BUSY_RETRY without building runlist), and once `disable`
+    //    succeeds, reap confirms disable, finishes retirement, and `schedule` succeeds!
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG3_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG3_H, CH_3A, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_3A, CE_3A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    // Free CH_3A with preempt failing so TSG3 has `retiring_runlist = Some(ch1_rl)`.
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH_3A), 0);
+    world.engine.fail = None;
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG3_H)
+            .unwrap()
+            .retiring_runlist,
+        Some(ch1_rl)
+    );
+    let mut ch_3b_params = ChannelParams::workload(3, NOTIFIER, 0);
+    ch_3b_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG3_H, CH_3B, &ch_3b_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH_3B, CE_3B, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+
+    // Re-arm `rollback_disable_pending` on `on_runlist` CH_1.
+    world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+    world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    // While `disable` still fails, scheduling TSG3 must NOT submit a runlist with CH_1 unconfirmed.
+    world.engine.fail = Some(("disable", status::TIMEOUT));
+    world.engine.fail_extra = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        channel::NV_ERR_BUSY_RETRY.0
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "retirement reap must not build runlist while pending rollback disable fails: {:?}",
+        world.engine.log
+    );
+
+    // Once `disable` succeeds, scheduling TSG3 confirms CH_1's disable inside retirement reap,
+    // completes retirement, clears `retiring_runlist`, and schedules TSG3 without deadlocking!
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let reap_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("retirement reap must confirm pending rollback disable on CH_1");
+    let reap_begin = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("retirement reap must build runlist after confirming disable");
+    assert!(reap_dis < reap_begin);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG3_H)
+            .unwrap()
+            .retiring_runlist,
+        None
+    );
+}
+
+#[test]
+fn pending_rollback_disable_guards_join_ce_scrub_and_rc_recovery() {
+    use super::channel::RunlistOwner as _;
+
+    let mut world = World::new();
+    let client = world.client;
+    const TSG1_H: u32 = 0x5c00_2700;
+    const CH_1: u32 = 0x5c00_2701;
+    const CE_1: u32 = 0x5c00_2702;
+    const TSG2_H: u32 = 0x5c00_2710;
+    const CH_2A: u32 = 0x5c00_2711;
+    const CE_2A: u32 = 0x5c00_2712;
+    const CH_2B: u32 = 0x5c00_2713;
+    const TSG3_H: u32 = 0x5c00_2720;
+    const CH_3: u32 = 0x5c00_2721;
+    const CE_3: u32 = 0x5c00_2722;
+    const CH_4: u32 = 0x5c00_2731;
+
+    // 1. Bind TSG1/CH_1 and TSG2/CH_2A to copy runlist 2 (`ENGINE_COPY0 + 2`).
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG1_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG1_H, CH_1, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_1, CE_1, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_1_id = world.id(CH_1);
+    let ch_1_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_1)
+        .unwrap()
+        .instance
+        .address;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_1_inst, 31, 1)
+        .is_some());
+    assert_eq!(
+        world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 1]).0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .runlist,
+        2
+    );
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG2_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2A, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_2A, CE_2A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG2_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_2A)
+            .unwrap()
+            .runlist,
+        2
+    );
+
+    let arm_pending_rollback = |world: &mut World| {
+        world.engine.fail = Some(("runlist-begin", status::TIMEOUT));
+        world.engine.fail_extra = Some(("disable", status::TIMEOUT));
+        assert_eq!(
+            world.control(TSG1_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            status::TIMEOUT.0
+        );
+        world.engine.fail = Some(("disable", status::TIMEOUT));
+        world.engine.fail_extra = None;
+        assert!(
+            world
+                .node
+                .classes
+                .channels
+                .channel(client, CH_1)
+                .unwrap()
+                .rollback_disable_pending
+        );
+    };
+
+    // (a) Ordinary join into an already-active TSG2 on runlist 2 while CH_1's rollback disable
+    //     fails MUST return the disable error BEFORE calling `instance-alloc` (no arena leak!).
+    arm_pending_rollback(&mut world);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2B, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        status::TIMEOUT.0
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "join into active TSG must attempt pending rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("instance-alloc")),
+        "failed pre-join disable confirmation must abort before instance-alloc: {:?}",
+        world.engine.log
+    );
+    assert!(world.node.classes.channels.channel(client, CH_2B).is_none());
+
+    // Once disable recovers, the join confirms CH_1 disable BEFORE allocating CH_2B's instance
+    // and submits the updated runlist cleanly.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG2_H, CH_2B, &ChannelParams::workload(2, NOTIFIER, 0))
+            .0,
+        0
+    );
+    let join_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("join must confirm CH_1 rollback disable");
+    let join_alloc = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("instance-alloc"))
+        .expect("join must allocate instance after disable confirms");
+    assert!(join_dis < join_alloc);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    // (b) CE scrubber `RunlistOwner::submit_runlist` path retries pending rollback disables on
+    //     runlist 2 before building the runlist image.
+    arm_pending_rollback(&mut world);
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist(&mut world.engine, GPU, 2),
+        status::TIMEOUT
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("disable ch={ch_1_id:x}")),
+        "RunlistOwner::submit_runlist must retry pending rollback disable: {:?}",
+        world.engine.log
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "RunlistOwner::submit_runlist must abort before runlist-begin while disable fails: {:?}",
+        world.engine.log
+    );
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .submit_runlist(&mut world.engine, GPU, 2),
+        status::OK
+    );
+    let scrub_dis = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("disable ch={ch_1_id:x}"))
+        .expect("RunlistOwner::submit_runlist must confirm pending disable");
+    let scrub_begin = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with("runlist-begin"))
+        .expect("RunlistOwner::submit_runlist must build runlist after disable confirms");
+    assert!(scrub_dis < scrub_begin);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending
+    );
+
+    // (c) RC recovery on a faulted TSG3/CH_3 on runlist 2 while CH_1's rollback disable fails
+    //     skips rebuilding the runlist, marks CH_3 `runlist_removal_pending = true`, keeps CH_3's
+    //     ChID and instance reserved across `free(CH_3)` until CH_1's disable recovers and a
+    //     replacement runlist confirms removal.
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG3_H,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG3_H, CH_3, &ChannelParams::workload(3, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_3, CE_3, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG3_H, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let ch_3_id = world.id(CH_3);
+    let ch_3_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_3)
+        .unwrap()
+        .instance
+        .address;
+
+    arm_pending_rollback(&mut world);
+    // Fail ONLY sibling CH_1's disable so faulting CH_3 disables cleanly while CH_1's unconfirmed
+    // rollback disable still blocks replacement runlist submission.
+    world.engine.fail = None;
+    world.engine.fail_disable_channel = Some((ch_1_id, status::TIMEOUT));
+    world.engine.take();
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_3_inst, 31, 1)
+        .is_some());
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with("runlist-begin")),
+        "RC recovery must skip runlist rebuild while sibling disable fails: {:?}",
+        world.engine.log
+    );
+    {
+        let c3 = world.node.classes.channels.channel(client, CH_3).unwrap();
+        assert!(
+            !c3.enabled && c3.runlist_removal_pending && !c3.on_runlist && c3.bound,
+            "RC recovery with skipped runlist rebuild must disable CH_3 yet keep it removal-pending and bound"
+        );
+    }
+
+    // Freeing CH_3 while sibling disable still fails keeps its ChID and instance reserved as
+    // `retire_pending` and MUST NOT free its instance or reuse `ch_3_id`.
+    world.engine.take();
+    assert_eq!(world.free(CH_3), 0);
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("instance-free ch={ch_3_id:x}"))),
+        "freeing CH_3 with pending runlist removal must not free its instance: {:?}",
+        world.engine.log
+    );
+    let mut ch4_params = ChannelParams::workload(4, NOTIFIER, 0);
+    ch4_params.flags |= 1 << 6;
+    assert_eq!(world.channel(TSG3_H, CH_4, &ch4_params).0, 0);
+    assert_ne!(
+        world.id(CH_4),
+        ch_3_id,
+        "faulted CH_3's ChID must stay reserved until replacement runlist confirms"
+    );
+
+    // Clear sibling disable failure, but inject a one-time `runlist-submit` failure first:
+    // CH_1's pending disable confirms, yet CH_3 MUST remain retired (no unbind/instance-free)
+    // until a subsequent retry successfully submits `runlist-submit rl=2`.
+    world.engine.fail_disable_channel = None;
+    world.engine.fail = Some(("runlist-submit", status::TIMEOUT));
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        !world
+            .node
+            .classes
+            .channels
+            .channel(client, CH_1)
+            .unwrap()
+            .rollback_disable_pending,
+        "CH_1 pending disable should confirm before runlist-submit attempt"
+    );
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e == &format!("unbind ch={ch_3_id:x}")
+                || e.starts_with(&format!("instance-free ch={ch_3_id:x}"))),
+        "failed runlist-submit must keep CH_3 retired without unbind or instance-free: {:?}",
+        world.engine.log
+    );
+
+    // Retry once `runlist-submit` succeeds: `runlist-submit rl=2` MUST precede BOTH
+    // `unbind ch={ch_3_id:x}` and `instance-free ch={ch_3_id:x}`.
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    let rc_submit = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == "runlist-submit rl=2")
+        .expect("retirement recovery must submit replacement runlist rl=2");
+    let rc_unbind = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e == &format!("unbind ch={ch_3_id:x}"))
+        .expect("retirement recovery must unbind CH_3 after replacement runlist submit");
+    let rc_free = world
+        .engine
+        .log
+        .iter()
+        .position(|e| e.starts_with(&format!("instance-free ch={ch_3_id:x}")))
+        .expect("retirement recovery must free CH_3 instance after replacement runlist submit");
+    assert!(
+        rc_submit < rc_unbind && rc_submit < rc_free,
+        "runlist-submit rl=2 must precede both unbind and instance-free: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn rc_recovery_on_retired_instance_does_not_corrupt_sibling_retired_preempt_records() {
+    let mut world = World::new();
+    let client = world.client;
+    const TSG_A: u32 = 0x5c00_2800;
+    const CH_A: u32 = 0x5c00_2801;
+    const CE_A: u32 = 0x5c00_2802;
+    const TSG_B: u32 = 0x5c00_2810;
+    const CH_B: u32 = 0x5c00_2811;
+    const CE_B: u32 = 0x5c00_2812;
+
+    // Schedule two distinct TSGs on runlist 2 (`TSG_A` with non-zero hw group_id and `TSG_B`).
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_A,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_A, CH_A, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_A, CE_A, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_A, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_B,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_B, CH_B, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_B, CE_B, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG_B, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+
+    let tsg_a_id = world.node.classes.channels.group(client, TSG_A).unwrap().id;
+    let tsg_b_id = world.node.classes.channels.group(client, TSG_B).unwrap().id;
+    assert_ne!(tsg_a_id, tsg_b_id);
+    let ch_b_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_B)
+        .unwrap()
+        .instance
+        .address;
+    assert_ne!(tsg_b_id, 0, "CH_B must have non-zero saved TSG ID");
+
+    // Retire BOTH channels with `preempt` failing so each retired record has `client == 0,
+    // group == 0` AND its own distinct `pending_preempt_group` (`tsg_a_id` vs `tsg_b_id`).
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH_A), 0);
+    assert_eq!(world.free(CH_B), 0);
+
+    // Fault arrives on already-retired CH_B (`tsg_b_id != 0`) while preempt still fails: RC
+    // recovery must preempt `tsg_b_id` (not fallback 0) and MUST NOT overwrite retired CH_A's
+    // `pending_preempt_group` (`tsg_a_id`)!
+    world.engine.take();
+    let res = world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, ch_b_inst, 31, 1)
+        .expect("RC recovery must locate retired instance");
+    assert_eq!(res.1, tsg_b_id, "must use retired channel's saved group_id");
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={tsg_b_id:x} wait=1"))),
+        "RC on retired CH_B must preempt saved TSG {tsg_b_id:x}: {:?}",
+        world.engine.log
+    );
+
+    // Clear preempt failure and run `recover_retired_channels`: BOTH `tsg_a_id` AND `tsg_b_id`
+    // must be preempted cleanly before unbind/free (proving CH_A's saved group was preserved).
+    world.engine.fail = None;
+    world.engine.take();
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={tsg_a_id:x} wait=1"))),
+        "retired CH_A must preserve its own pending_preempt_group tsg_a_id: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={tsg_b_id:x} wait=1"))),
+        "retired CH_B must still preempt tsg_b_id: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn retired_channel_unbind_only_fault_does_not_preempt_reused_tsg_and_live_pending_preempt_blocks_schedule(
+) {
+    // Part 1: A retired channel whose preemption already succeeded (waiting ONLY on unbind)
+    // must NOT preempt a replacement TSG that later reused its hardware TSG ID if a late RC
+    // fault arrives on the retired instance.
+    let mut world = World::new();
+    let client = world.client;
+    const TSG_OLD: u32 = 0x51a0;
+    const CH_OLD: u32 = 0x51a1;
+    const CE_OLD: u32 = 0x51a2;
+    const TSG_NEW: u32 = 0x51b0;
+    const CH_NEW: u32 = 0x51b1;
+    const CE_NEW: u32 = 0x51b2;
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_OLD,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_OLD, CH_OLD, &ChannelParams::workload(0, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_OLD, CE_OLD, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_OLD, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let old_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_OLD)
+        .unwrap()
+        .id;
+    let old_ch_inst = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH_OLD)
+        .unwrap()
+        .instance
+        .address;
+
+    // Retire CH_OLD with `unbind` failing (preempt succeeds cleanly, so `pending_preempt_group`
+    // is `None`!), then free TSG_OLD so `old_tsg_id` is freed and reused by TSG_NEW while CH_OLD
+    // remains retired awaiting unbind.
+    world.engine.fail = Some(("unbind", status::TIMEOUT));
+    assert_eq!(world.free(CH_OLD), 0);
+    assert_eq!(world.free(TSG_OLD), 0);
+
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG_NEW,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, channel::ENGINE_COPY0 + 2),
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG_NEW, CH_NEW, &ChannelParams::workload(1, NOTIFIER, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH_NEW, CE_NEW, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    let new_tsg_id = world
+        .node
+        .classes
+        .channels
+        .group(client, TSG_NEW)
+        .unwrap()
+        .id;
+    assert_eq!(
+        new_tsg_id, old_tsg_id,
+        "replacement TSG must reuse freed hardware TSG ID"
+    );
+
+    // Late RC fault on retired CH_OLD (waiting only on unbind) must NOT preempt TSG_NEW!
+    world.engine.take();
+    let res = world.node.classes.channels.rc_recover_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        GPU,
+        old_ch_inst,
+        31,
+        1,
+    );
+    assert!(res.is_some());
+    assert!(
+        !world.engine.log.iter().any(|e| e.starts_with("preempt ")),
+        "unbind-only retired channel fault must never preempt replacement TSG: {:?}",
+        world.engine.log
+    );
+
+    // Part 2: If live-group RC preemption fails, `TSG_NEW` cannot be re-scheduled while its
+    // pending preemption remains unresolved (returns `BUSY_RETRY`), and once preemption succeeds
+    // the retry clears the pending state and allows re-scheduling.
+    let (new_ch_hw_id, new_ch_inst) = {
+        let ch = world.node.classes.channels.channel(client, CH_NEW).unwrap();
+        (ch.id, ch.instance.address)
+    };
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert!(world
+        .node
+        .classes
+        .channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, GPU, new_ch_inst, 31, 1)
+        .is_some());
+
+    // Re-scheduling TSG_NEW while `preempt` still fails must return BUSY_RETRY without
+    // binding or enabling the replacement channel (reaping retired channels on the shared
+    // runlist is still allowed).
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        status::BUSY_RETRY.0,
+        "group with unresolved pending preemption must not re-schedule"
+    );
+    let bind_new = format!("bind ch={new_ch_hw_id:x}");
+    let enable_new = format!("enable ch={new_ch_hw_id:x}");
+    assert!(
+        !world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&bind_new) || e.starts_with(&enable_new)),
+        "refused schedule must not bind or enable replacement channel {new_ch_hw_id:#x}: {:?}",
+        world.engine.log
+    );
+
+    // Once preemption clears, re-scheduling retries `preempt`, confirms it, and succeeds.
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(
+        world.control(TSG_NEW, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0,
+        "group must re-schedule cleanly once pending preemption confirms"
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.starts_with(&format!("preempt group={new_tsg_id:x} wait=1"))),
+        "schedule must confirm pending preempt before re-staging: {:?}",
+        world.engine.log
+    );
+}
+
+#[test]
+fn gm20x_32768_entry_root_in_64k_mode_agrees_between_switch_and_new_channel() {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    use crate::gpu::legacy_hal::mmu_v1;
+
+    let mut gm200 = World::bare();
+    let mut facts = GpuFacts::new(0x1200_80a1, 0x17c8_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x120, 0, 0xa1]).unwrap());
+    gm200.node.gpus.set_facts(GPU, facts).unwrap();
+    gm200.engine.maxwell_big_page_64k = true;
+    let client = gm200.client;
+    gm200.populate(client);
+    gm200.compute_group(TSG, SHARE);
+
+    // Oversized 32,768-entry VRAM root in 64 KiB engine mode.
+    let root_addr = 0x0000_0001_2000_0000u64;
+    let num_entries = 32_768u32;
+    assert_eq!(
+        gm200.node.classes.set_page_directory(
+            client,
+            SPACE,
+            Some(PageDir {
+                address: root_addr,
+                entries: num_entries,
+                sysmem: false,
+            }),
+        ),
+        status::OK
+    );
+
+    // Encoding produced by the root-switch path (`uvm_set_page_directory`).
+    let switch_big_64k = channel::gm20x_big_page_64k_for_entries(num_entries, true);
+    assert!(switch_big_64k);
+    let rewritten_pdb = mmu_v1::encode_inst_pdb(
+        ChipId::Gm200,
+        root_addr,
+        mmu_v1::PdeAperture::VideoMemory,
+        false,
+        switch_big_64k,
+        0,
+        (1u64 << 40) - 1,
+    );
+    assert_ne!(
+        rewritten_pdb.word_200 & (1 << 11),
+        0,
+        "rewritten GM20x channel in 64 KiB mode must set PDB bit 11"
+    );
+
+    // Newly constructed GM20x channel from the same 32,768-entry root must agree on bit 11.
+    let mut gm200_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    gm200_params.userd = 0;
+    gm200_params.userd_offset = 0;
+    assert_eq!(
+        gm200
+            .alloc(
+                TSG,
+                CH0,
+                channel::CLASS_CHANNEL_MAXWELL,
+                &gm200_params.bytes()
+            )
+            .0,
+        0
+    );
+    let new_ch_inst = gm200
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    let new_word_200 = gm200
+        .engine
+        .word(new_ch_inst, 0x200)
+        .expect("GM200 PDB word 0x200 written");
+    assert_eq!(
+        new_word_200 & (1 << 11),
+        rewritten_pdb.word_200 & (1 << 11),
+        "new GM20x channel and rewritten channel must agree on PDB bit 11 for a 32,768-entry root"
+    );
+
+    // Explicit 8,192-entry root conflicts with 64 KiB mode and yields false (`128 KiB`),
+    // while 32,768 entries in 128 KiB mode keeps bit 11 clear on both paths.
+    assert!(!channel::gm20x_big_page_64k_for_entries(8_192, true));
+    assert!(!channel::gm20x_big_page_64k_for_entries(num_entries, false));
 }
 
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record

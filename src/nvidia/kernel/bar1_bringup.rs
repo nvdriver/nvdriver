@@ -709,16 +709,18 @@ pub(crate) fn run_runtime_hold(
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
-) {
+) -> bool {
     const BAR2_BASE_RUNTIME: u32 = 0x10_0000;
     const IDENTITY_BYTES: u64 = 0x7fe0_0000; // 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000)
     let pci = guard.pci_token();
     let mut aperture = 0u64;
+    // Runtime hold requires a live BAR1 aperture; treat query errors or a zero aperture as
+    // failure so `Start::run` never reports a completed hold without a runtime session.
     if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } != 0 || aperture == 0 {
-        return;
+        return false;
     }
     let Some(pages) = pool(computed) else {
-        return;
+        return false;
     };
     let mut io = Bar1Io {
         registers: guard,
@@ -732,7 +734,7 @@ pub(crate) fn run_runtime_hold(
     let Some(storage) = Storage::zeroed(core::mem::size_of::<Space>())
         .filter(|storage| storage.aligned_for::<Space>())
     else {
-        return;
+        return false;
     };
     let space = unsafe { &mut *storage.pointer.cast::<Space>().as_ptr() };
     let inputs = space.set_inputs(bar1_setup::Inputs {
@@ -741,8 +743,13 @@ pub(crate) fn run_runtime_hold(
         mailbox: bar1_setup::mailbox_reserved(false, false, 0),
     });
     if inputs.is_err() {
-        return;
+        return false;
     }
+    // `hold_completed` reports whether activation succeeded AND teardown confirmed clean;
+    // `teardown_confirmed` gates dismantling BAR1/BAR2 identity mappings so an unconfirmed
+    // stop or failed-activation retirement retains the BAR1 window until quiescence confirms.
+    let mut hold_completed = false;
+    let mut teardown_confirmed = true;
     let mapped_va = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
@@ -767,54 +774,81 @@ pub(crate) fn run_runtime_hold(
         };
         io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         unsafe {
-            crate::rmapi_node::activate_runtime(
+            if crate::rmapi_node::activate_runtime(
                 pci,
                 main_ctx_size,
                 mapped.unwrap_or(0),
                 computed.usable,
                 nvlink_ready,
                 golden,
-            );
-            loop {
-                match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
-                    1 => {
-                        let ok = on_gr_reset(io.registers);
-                        nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
-                    }
-                    3 => {
-                        let mut cfg = [0u32; 4];
-                        nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
-                        let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
-                        nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
-                    }
-                    _ => {
-                        on_tick(io.registers);
+            ) {
+                loop {
+                    match nv_rs_runtime_park_wait(pci) {
+                        0 => break,
+                        1 => {
+                            let ok = on_gr_reset(io.registers);
+                            nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                        }
+                        3 => {
+                            let mut cfg = [0u32; 4];
+                            nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
+                            let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
+                            nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
+                        }
+                        _ => {
+                            on_tick(io.registers);
+                        }
                     }
                 }
+                teardown_confirmed = crate::rmapi_node::deactivate_runtime(pci);
+                hold_completed = teardown_confirmed;
+            } else {
+                // Activation failed (potentially after FECS scratch context bind): attempt
+                // checked retirement while the current PCI lease is still live, and keep
+                // `hold_completed = false` so startup never reports success.
+                teardown_confirmed = crate::rmapi_node::deactivate_runtime(pci);
+                hold_completed = false;
             }
-            crate::rmapi_node::deactivate_runtime(pci);
         }
         mapped
     } else {
         None
     };
-    if let Some(va) = mapped_va {
-        let _ = space.unmap(&mut io, plan, va);
-    }
-    if space.root().is_some() {
-        let _ = space.destroy(&mut io, plan);
-    }
-    let _ = bar1_setup::unbind(&mut io);
-    space.unbound();
-    for slot in 0..io.placed {
-        let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
-        if let Ok(at) = plan.entry_offset(offset) {
-            let _ = bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE);
+    if teardown_confirmed {
+        let mut cleanup_ok = true;
+        if let Some(va) = mapped_va {
+            if space.unmap(&mut io, plan, va).is_err() {
+                cleanup_ok = false;
+            }
+        }
+        if space.root().is_some() && space.destroy(&mut io, plan).is_err() {
+            cleanup_ok = false;
+        }
+        if bar1_setup::unbind(&mut io).is_err() {
+            cleanup_ok = false;
+        }
+        space.unbound();
+        for slot in 0..io.placed {
+            let offset = u64::from(BAR2_BASE_RUNTIME) + u64::from(slot) * PAGE;
+            match plan.entry_offset(offset) {
+                Ok(at) => {
+                    if bar1_setup::Io::bar2_write64(&mut io, at, bar2_setup::SPARSE_PTE).is_err() {
+                        cleanup_ok = false;
+                    }
+                }
+                Err(_) => cleanup_ok = false,
+            }
+        }
+        if io.placed != 0
+            && bar2_setup::flush_page_read(&mut io, plan)
+                .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan))
+                .is_err()
+        {
+            cleanup_ok = false;
+        }
+        if !cleanup_ok {
+            hold_completed = false;
         }
     }
-    if io.placed != 0 {
-        let _ = bar2_setup::flush_page_read(&mut io, plan)
-            .and_then(|()| bar2_setup::invalidate_bar(&mut io, plan));
-    }
+    hold_completed
 }

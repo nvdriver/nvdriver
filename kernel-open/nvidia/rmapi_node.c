@@ -4281,7 +4281,10 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        /* Do not create an identity-window mapping before or after BAR1 takeover. */
+        /* Dedicated-USERD GPUs (Maxwell GM10x/GM20x, Pascal GP100/GP104) reserve BAR1 for the
+         * USERD-only root whenever runtime_engines=1 (even before first open) so user-space
+         * BAR1 framebuffer mappings can never alias USERD across takeover. Pass
+         * runtime_engines=0 to retain BAR1 framebuffer CPU access. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                              aligned_off, aligned_len, offset,
@@ -4333,6 +4336,12 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         context->gpu >= NV_RS_RMAPI_MAX_GPUS || !nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
+    }
+    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+        /* Part of the runtime_engines=1 dedicated-USERD BAR1 contract: user-space scatter
+         * BAR1 framebuffer mappings are rejected up front on Maxwell/GP100/GP104. */
+        fput(target);
+        return NV_RS_STATUS_NOT_SUPPORTED;
     }
     sc = kvzalloc(struct_size(sc, segs, count), GFP_KERNEL);
     if (!sc) {
@@ -4607,17 +4616,63 @@ out_put:
     return rc;
 }
 
-/* Kernel-mode NvRmMapMemory (NVOS33) for BAR1 video memory (ioremap_wc). */
+/* Maxwell (GM10x/GM20x) and Pascal GP100/GP104 switch BAR1 to a dedicated
+ * USERD-only page directory while `runtime_engines=1` is active, so no general
+ * framebuffer identity window exists on BAR1. Modeset, kernel, and user-space
+ * (contiguous and scatter) BAR1 framebuffer CPU mappings are explicitly
+ * unsupported in that mode; pass `runtime_engines=0` to retain BAR1 framebuffer
+ * CPU access. */
+static bool nv_rs_rmapi_is_dedicated_userd_runtime_locked(
+    const struct nv_rs_rmapi_gpu_node *node)
+{
+    return node->pascal_userd_gpu &&
+           (node->userd_runtime_live || nv_rs_runtime_engines());
+}
+
+static struct pci_dev *nv_rs_rmapi_gpu_pci_get_bar1_identity(u32 gpu_id,
+                                                             bool *dedicated_userd_out)
+{
+    unsigned long flags;
+    struct pci_dev *pdev = NULL;
+    bool dedicated = false;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].pdev) {
+            dedicated = nv_rs_rmapi_is_dedicated_userd_runtime_locked(
+                &nv_rs_rmapi_gpu_nodes[i]);
+            if (!dedicated)
+                pdev = pci_dev_get(nv_rs_rmapi_gpu_nodes[i].pdev);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (dedicated_userd_out)
+        *dedicated_userd_out = dedicated;
+    return pdev;
+}
+
+/* Kernel-mode NvRmMapMemory (NVOS33) for BAR1 video memory (ioremap_wc).
+ * Rejects dedicated-USERD GPUs (Maxwell / GP100 / GP104) while runtime engines
+ * are enabled or live because BAR1 carries a dedicated USERD-only root with no
+ * framebuffer identity window; modeset is also rejected up front at
+ * nv_rs_rmapi_kernel_open_gpu(). */
 u32 nv_rs_rmapi_os_kernel_map_video(u32 gpu_id, u64 offset, u64 length, u64 *address)
 {
     struct pci_dev *pdev;
     resource_size_t bar1_start, bar1_len;
     void __iomem *va;
+    bool dedicated_userd = false;
     u32 rc = 0;
 
     if (!address || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
+    pdev = nv_rs_rmapi_gpu_pci_get_bar1_identity(gpu_id, &dedicated_userd);
+    if (dedicated_userd)
+        return NV_RS_STATUS_NOT_SUPPORTED;
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar1_start = pci_resource_start(pdev, 1);
@@ -4641,11 +4696,14 @@ u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *ph
 {
     struct pci_dev *pdev;
     resource_size_t bar1_start, bar1_len;
+    bool dedicated_userd = false;
     u32 rc = 0;
 
     if (!phys_out || !length)
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pdev = nv_rs_rmapi_gpu_pci_get(gpu_id);
+    pdev = nv_rs_rmapi_gpu_pci_get_bar1_identity(gpu_id, &dedicated_userd);
+    if (dedicated_userd)
+        return NV_RS_STATUS_NOT_SUPPORTED;
     if (!pdev)
         return NV_RS_STATUS_OBJECT_NOT_FOUND;
     bar1_start = pci_resource_start(pdev, 1);
@@ -6314,9 +6372,17 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic64_set(&node->idle_pstate_total_secs, 0);
         atomic64_set(&node->power_cap_mw, 0);
         atomic_set(&node->tensor_fp32_rate, 0);
-        /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
-        node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
-                                (desc->boot0 >> 20 & 0x1ff) == 0x134;
+        /* Maxwell (GM10x/GM20x) and GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
+        {
+            u32 boot_arch = (desc->boot0 >> 20) & 0x1ff;
+            node->pascal_userd_gpu = boot_arch == 0x130 ||
+                                    boot_arch == 0x134 ||
+                                    boot_arch == 0x117 ||
+                                    boot_arch == 0x118 ||
+                                    boot_arch == 0x120 ||
+                                    boot_arch == 0x124 ||
+                                    boot_arch == 0x126;
+        }
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->live = true;
@@ -6642,6 +6708,23 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        unsigned long flags;
+        bool dedicated_userd;
+
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        dedicated_userd = nv_rs_rmapi_is_dedicated_userd_runtime_locked(
+            &nv_rs_rmapi_gpu_nodes[minor]);
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (dedicated_userd) {
+            /* Modeset requires a BAR1 framebuffer identity window; dedicated-USERD
+             * GPUs (Maxwell / GP100 / GP104) replace BAR1 with a USERD-only root
+             * when runtime_engines=1 is active. Fail explicitly at the entry point. */
+            mutex_unlock(&nv_rs_rmapi_lock);
+            pr_info_ratelimited(
+                "nvidia_rs: modeset/kernel framebuffer mapping unsupported on dedicated-USERD GPU 0x%x when runtime_engines=1\n",
+                gpu_id);
+            return -EOPNOTSUPP;
+        }
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         if (owner)
             atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);

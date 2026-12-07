@@ -43,7 +43,9 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
-extern void nv_rs_uvm_drain_deferred_frees(void);
+extern void nv_rs_uvm_iface_release_storage(void);
+extern bool nv_rs_uvm_drain_deferred_frees(void);
+extern void nv_rs_uvm_reclaim_kept_trees_locked(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
                                                u64 *cancelled_inst_ptr_out,
@@ -60,21 +62,52 @@ void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
+#define NV_RS_UVM_DRAIN_MAX_RETRIES 8u
+static atomic_t nv_rs_uvm_drain_retries = ATOMIC_INIT(0);
+static atomic_t nv_rs_uvm_drain_stopping = ATOMIC_INIT(0);
+static void nv_rs_uvm_drain_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
+
 static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
+    bool still_pending;
+
     (void)work;
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_drain_deferred_frees();
+    still_pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
-}
 
-static DECLARE_WORK(nv_rs_uvm_drain_work, nv_rs_uvm_drain_work_fn);
+    if (!still_pending) {
+        atomic_set(&nv_rs_uvm_drain_retries, 0);
+    } else if (!atomic_read(&nv_rs_uvm_drain_stopping)) {
+        unsigned int attempt = (unsigned int)atomic_inc_return(&nv_rs_uvm_drain_retries);
+        if (attempt <= NV_RS_UVM_DRAIN_MAX_RETRIES) {
+            /* Bounded exponential backoff (50 ms .. 5 s) so idle clients drain
+             * deferred managed-range frees once a transient MMU stall clears
+             * without spinning while the MMU stays unresponsive. */
+            unsigned int delay_ms = 50u << (attempt - 1u);
+            if (delay_ms > 5000u)
+                delay_ms = 5000u;
+            schedule_delayed_work(&nv_rs_uvm_drain_work, msecs_to_jiffies(delay_ms));
+        }
+    }
+}
 
 void nv_rs_uvm_schedule_deferred_drain(void)
 {
-    schedule_work(&nv_rs_uvm_drain_work);
+    if (atomic_read(&nv_rs_uvm_drain_stopping))
+        return;
+    atomic_set(&nv_rs_uvm_drain_retries, 0);
+    mod_delayed_work(system_wq, &nv_rs_uvm_drain_work, 0);
+}
+
+void nv_rs_uvm_reclaim_kept_trees_rmapi_locked(void)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_reclaim_kept_trees_locked();
+    mutex_unlock(&nv_rs_uvm_lock);
 }
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
@@ -87,6 +120,8 @@ void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, size_t bytes, u64 *dma_out, void **cpu_out);
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr, size_t bytes);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -97,6 +132,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
+void nv_rs_uvm_write64_in(void *cpu_ptr, size_t limit, u32 offset, u64 val);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -223,6 +259,49 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
         dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
     else
         free_page((unsigned long)cpu_ptr);
+}
+
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev_ptr, size_t bytes, u64 *dma_out, void **cpu_out)
+{
+    struct device *dev = dev_ptr;
+    dma_addr_t dma = 0;
+    void *cpu;
+    struct page *p;
+
+    if (!dma_out || !cpu_out || bytes == 0)
+        return -EINVAL;
+    if (bytes <= PAGE_SIZE)
+        return nv_rs_uvm_alloc_pt_page_for_dev(dev_ptr, dma_out, cpu_out);
+    if (dev) {
+        cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
+        if (!cpu)
+            return -ENOMEM;
+        memset(cpu, 0, bytes);
+        *dma_out = (u64)dma;
+        *cpu_out = cpu;
+        return 0;
+    }
+    p = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(bytes));
+    if (!p)
+        return -ENOMEM;
+    *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
+    *cpu_out = page_address(p);
+    return 0;
+}
+
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr, size_t bytes)
+{
+    struct device *dev = dev_ptr;
+    if (!cpu_ptr)
+        return;
+    if (bytes <= PAGE_SIZE) {
+        nv_rs_uvm_free_pt_page_for_dev(dev_ptr, cpu_ptr, dma_addr);
+        return;
+    }
+    if (dev)
+        dma_free_coherent(dev, bytes, cpu_ptr, (dma_addr_t)dma_addr);
+    else
+        __free_pages(virt_to_page(cpu_ptr), get_order(bytes));
 }
 
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -413,6 +492,14 @@ void nv_rs_uvm_free_pt_page(void *cpu_ptr)
 void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val)
 {
     if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64)) {
+        smp_wmb();
+        WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
+    }
+}
+
+void nv_rs_uvm_write64_in(void *cpu_ptr, size_t limit, u32 offset, u64 val)
+{
+    if (cpu_ptr && limit >= sizeof(u64) && (size_t)offset <= limit - sizeof(u64)) {
         smp_wmb();
         WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
     }
@@ -702,6 +789,8 @@ static struct miscdevice nv_rs_uvm_device = {
 
 int nv_rs_uvm_node_init(void)
 {
+    atomic_set(&nv_rs_uvm_drain_stopping, 0);
+    atomic_set(&nv_rs_uvm_drain_retries, 0);
     return misc_register(&nv_rs_uvm_device);
 }
 
@@ -733,12 +822,14 @@ void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
-    cancel_work_sync(&nv_rs_uvm_drain_work);
+    atomic_set(&nv_rs_uvm_drain_stopping, 1);
+    cancel_delayed_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rmapi_node_lock();
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
-    cancel_work_sync(&nv_rs_uvm_drain_work);
+    cancel_delayed_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();
+    nv_rs_uvm_iface_release_storage();
 }

@@ -3546,10 +3546,29 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     let g = ga10x::get(gpu)?;
     let page_off = raw_va & 0xfff;
     let va_aligned = raw_va & !0xfff;
-    // Look up the live `DmaMapping` before `Node` removes it so `req_sz == 0` uses the exact
-    // recorded `mapped_size` and interior partial unmaps (which `Node` rejects) do not touch PTEs.
+    let req_device = match dev_mirror {
+        Some(dev) if dev.class == 0x2080 => dev.parent,
+        _ => node
+            .classes
+            .ancestor_device(client, raw_dev)
+            .map_or(raw_dev, |d| d.handle),
+    };
+    let explicit_space = match dma_obj.map(|m| m.backing) {
+        Some(nv_rs_core::rmapi::memory::Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
+    let req_root = node.dma_root(gpu, client, req_device, explicit_space);
+    // Look up the live `DmaMapping` belonging to the request's `(gpu, req_root)` before `Node`
+    // removes it so a request naming device B cannot clear device B's PTEs using mapping A's
+    // handles, while matching requests still use the exact recorded `mapped_size`.
     let Some(dm) = node.classes.memory.dma_mappings.iter().flatten().find(|m| {
-        m.client == client && m.dma == h_dma && m.memory == h_mem && m.base == va_aligned
+        !m.quarantined
+            && m.gpu == gpu
+            && m.root == req_root
+            && m.client == client
+            && m.dma == h_dma
+            && m.memory == h_mem
+            && m.base == va_aligned
     }) else {
         return None;
     };
@@ -3568,10 +3587,23 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         };
         aligned.min(dm.mapped_size)
     };
-    let space_id = node
+    if effective_sz == 0 {
+        return None;
+    }
+    if effective_sz < dm.mapped_size
+        && va_aligned
+            .checked_add(effective_sz)
+            .is_none_or(|nb| nb > dm.last)
+    {
+        return None;
+    }
+    let dma_rec = node
         .classes
-        .find_dma_map(client, h_dma, h_mem, va_aligned)
-        .map_or(0, |r| r.space_id);
+        .find_dma_map_for_root(client, h_dma, h_mem, va_aligned, gpu, req_root);
+    let space_id = dma_rec.map_or(0, |r| r.space_id);
+    if dma_rec.is_some_and(|r| r.permanently_frozen) {
+        return None;
+    }
     match unmap_dma_ga10x_no_flush(
         node,
         g,
@@ -3598,6 +3630,78 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
             Some(ST_NO_MEMORY)
         }
     }
+}
+
+/// Performs checked split-RM / GSP-RM page-table unmap + FB flush + TLB invalidation for
+/// `[va, va + size)` during implicit teardown (`RM_FREE` / client close) while `(client, space)`
+/// or the originating `device`'s default VAS is still alive. Returns `None` when `gpu` has no
+/// active GA10x+ GSP-RM session, `Some(true)` when unmap + FB flush + TLB invalidation all
+/// confirmed cleanly, or `Some(false)` so RM quarantines the VA span and backing until GPU
+/// quiescence.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn unmap_dma_mapping_checked(
+    gpu: u32,
+    client: u32,
+    device: u32,
+    space: u32,
+    sparse: bool,
+    va: u64,
+    size: u64,
+) -> Option<bool> {
+    let g = ga10x::get(gpu)?;
+    if size == 0 {
+        return Some(true);
+    }
+    let va_aligned = va & !0xfff;
+    let total_pages = size.div_ceil(0x1000);
+    let Some(span_bytes) = total_pages.checked_mul(0x1000) else {
+        return Some(false);
+    };
+    let Some(va_end_excl) = va_aligned.checked_add(span_bytes) else {
+        return Some(false);
+    };
+    if va_aligned <= objs::KERNEL_CTX_VA_END && va_end_excl > objs::KERNEL_CTX_VA_START {
+        // Rejected by `map_dma_ga10x_no_flush`; no GA10x PTEs were installed here.
+        return Some(true);
+    }
+    // Match `map_dma_ga10x_no_flush` and `unmap_dma_ga10x_no_flush`: prefer an explicit VAS
+    // root for `space`, and fall back ONLY to the originating `device`'s default VAS root
+    // rather than sweeping other devices' default VAS roots owned by `client`.
+    let eff_space = if space != 0 && objs::vas_root(g, client, space).is_some() {
+        space
+    } else if device != 0 {
+        if let Some(dev) = find(client, device) {
+            if dev.class == 0x2080 {
+                dev.parent
+            } else {
+                device
+            }
+        } else {
+            device
+        }
+    } else {
+        0
+    };
+    let Some(root) = objs::vas_root(g, client, eff_space) else {
+        // No live kernel-managed VAS root found on an active GSP GPU: fail closed so RM
+        // retains quarantine rather than assuming cleanup succeeded.
+        return Some(false);
+    };
+    const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
+    let mut done = 0u64;
+    let mut unmap_ok = true;
+    while done < total_pages {
+        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
+        let cur_va = va_aligned + (done << 12);
+        if g.mem.unmap4k_range_opt(root, cur_va, chunk, sparse).is_err() {
+            unmap_ok = false;
+            break;
+        }
+        done += chunk;
+    }
+    let flush_ok = g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+    Some(unmap_ok && flush_ok)
 }
 
 /// Records a host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance allocated under a GA10x subdevice
@@ -4128,6 +4232,7 @@ fn post_alloc_virtual_sparse(
             space,
             range: Some(ext),
             sparse: true,
+            permanently_frozen: false,
             ..
         } => (space, ext),
         _ => return None,
@@ -4196,6 +4301,7 @@ fn pre_free_virtual_sparse(
             space,
             range: Some(ext),
             sparse: true,
+            permanently_frozen: false,
             ..
         } => (space, ext),
         _ => return None,
@@ -6573,13 +6679,17 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
 }
 
 /// Flushes MMU TLBs on every active GSP-RM GPU (for broadcast `gpu_id == 0` flushes on
-/// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127).
-pub(crate) fn ga10x_flush_all() {
+/// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127). Returns `true` only when every
+/// active GA10x invalidation succeeded.
+pub(crate) fn ga10x_flush_all() -> bool {
+    let mut all_ok = true;
     ga10x::each_active(|g| {
         if g.mem.tlb_invalidate(0).is_err() {
             crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
+            all_ok = false;
         }
     });
+    all_ok
 }
 
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
@@ -6616,28 +6726,34 @@ pub(crate) fn ga10x_page_directory(
 }
 
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with
-/// the channel's runlist, group and context buffers; false when the channel is not a GA10x one.
+/// the channel's runlist, group and context buffers; returns `None` when the channel is not a GA10x one,
+/// `Some(INVALID_DEVICE)` / `Some(INVALID_CHANNEL)` when GPU or VA space mismatches, or `Some(OK)`.
 #[inline(never)]
 pub(crate) fn ga10x_retain_into(
+    gpu_va_space: u64,
+    expected_gpu_id: Option<u32>,
     client: u32,
     object: u32,
     out: &mut nv_rs_core::uvm::va_space::ChannelInfo,
-) -> bool {
-    let Some(m) = find(client, object) else {
-        return false;
-    };
+) -> Option<nv_rs_abi::NvStatus> {
+    let m = find(client, object)?;
     if !is_gsp_channel_class(m.class) {
-        return false;
+        return None;
     }
-    let Some(g) = ga10x::get(m.gpu) else {
-        return false;
-    };
+    if expected_gpu_id.is_some_and(|gid| m.gpu != gid) {
+        return Some(nv_rs_core::rmapi::status::INVALID_DEVICE);
+    }
+    let g = ga10x::get(m.gpu)?;
+    let vas_client = (gpu_va_space >> 32) as u32;
+    let vas_handle = gpu_va_space as u32;
+    let ch_vas = objs::channel_vas(g, client, object).unwrap_or(0);
+    if !unsafe {
+        crate::rmapi_node::space_matches_gpu_va_space(client, ch_vas, vas_client, vas_handle)
+    } {
+        return Some(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+    }
     let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
-    let Some((runlist, tsg, n)) =
-        objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)
-    else {
-        return false;
-    };
+    let (runlist, tsg, n) = objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)?;
     out.token = (u64::from(client) << 32) | u64::from(object);
     out.runlist_id = runlist;
     out.tsg = Some(tsg);
@@ -6659,13 +6775,14 @@ pub(crate) fn ga10x_retain_into(
         tsg,
         n as u32,
     );
-    true
+    Some(nv_rs_core::rmapi::status::OK)
 }
 
-/// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM. `None`:
-/// not a GA10x channel.
+/// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM.
+/// Returns `Some((rm_status, published))` (`published == true` when the RPC was already sent to GSP-RM
+/// before an error/timeout waiting for the reply), or `None` if not a GA10x channel.
 #[inline(never)]
-pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<u32> {
+pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<(u32, bool)> {
     let m = find(client, handle)?;
     if !is_gsp_channel_class(m.class) {
         return None;
@@ -6673,7 +6790,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     let g = ga10x::get(m.gpu)?;
     if resources.is_empty() {
         // a channel without a GR context (copy engines): nothing to bind (NVIDIA's UVM sends no PROMOTE_CTX either)
-        return Some(0);
+        return Some((0, false));
     }
     let sub = subdevice_of(client, m.gpu)?;
     let (mut ids, mut vas) = ([0u32; 16], [0u64; 16]);
@@ -6682,14 +6799,10 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
         ids[i] = resources[i].0;
         vas[i] = resources[i].1;
     }
-    let st = status(objs::bind_channel(
-        g,
-        client,
-        sub,
-        handle,
-        &ids[..n],
-        &vas[..n],
-    ));
+    let (st, published) = match objs::bind_channel(g, client, sub, handle, &ids[..n], &vas[..n]) {
+        Ok(st) => (st, false),
+        Err((e, published)) => (status(Err(e)), published),
+    };
     trace(
         b"UVM bind channel (channel, buffers, main VA, status)\0",
         handle,
@@ -6697,7 +6810,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
         (vas[0] >> 12) as u32,
         st,
     );
-    Some(st)
+    Some((st, published))
 }
 
 /// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
