@@ -3502,25 +3502,32 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                 }
-                                let p0_restored = if let Some(saved_p0) =
-                                    p0_restore.or_else(|| p0_touched.then_some(p0_baseline).flatten())
+                                let p0_restored = if let Some(saved_p0) = p0_restore
+                                    .or_else(|| p0_touched.then_some(p0_baseline).flatten())
+                                    .or_else(|| io.registers.retained_gv100_p0())
                                 {
                                     teardown_gv100_p0(io.registers, saved_p0)
                                 } else {
                                     true
                                 };
-                                if let Some(pending_volt) = pending_pmu_volt
+                                let pmu_volt_restored = if let Some(pending_volt) = pending_pmu_volt
                                     .or_else(|| io.registers.retained_gv100_pmu_volt())
                                 {
                                     if p0_restored {
-                                        let _ = teardown_gv100_pmu_volt(
+                                        teardown_gv100_pmu_volt(
                                             &mut io,
                                             pending_volt,
                                             pmu_volt_loaded,
-                                        );
+                                        )
                                     } else {
                                         io.registers.retain_gv100_pmu_volt(pending_volt);
+                                        false
                                     }
+                                } else {
+                                    true
+                                };
+                                if p0_restored && pmu_volt_restored {
+                                    io.registers.release_clean_gv100_recovery_slot();
                                 }
                                 runtime_video_unload(io.registers);
                             }
@@ -4804,17 +4811,19 @@ fn runtime_pmu_volt_restore_to(
     let mut steps = 0u32;
     let mut step_ok = true;
     while cur_uv > target_uv && steps < 32 {
-        let next_uv = pmu_volt::next_volt_step_uv(cur_uv, target_uv);
-        if next_uv >= cur_uv {
+        // Validate the step limit against the voltage actually encoded by
+        // `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) so an out-of-range
+        // GET reading (e.g. > 1,075 mV) never causes a > 25 mV voltage drop.
+        let Some(encoded_uv) = pmu_volt::next_safe_rollback_step_uv(cur_uv, target_uv) else {
             step_ok = false;
             break;
-        }
+        };
         let rpc = field!(io, volt_rpc_buf);
         pmu_volt::init_volt_set_voltage_rpc(
             rpc,
             pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
             0,
-            next_uv,
+            encoded_uv,
         );
         let ok = {
             let transport = field!(io, transport);
@@ -4824,7 +4833,7 @@ fn runtime_pmu_volt_restore_to(
             step_ok = false;
             break;
         }
-        cur_uv = next_uv;
+        cur_uv = encoded_uv;
         unsafe {
             nv_rs_os_busy_us(1_000);
         }

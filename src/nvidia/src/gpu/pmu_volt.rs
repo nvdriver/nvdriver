@@ -124,6 +124,27 @@ pub const fn next_volt_step_uv(current_uv: u32, target_uv: u32) -> u32 {
     }
 }
 
+/// Computes the next downward rollback voltage actually encodable by
+/// `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) while enforcing
+/// `0 < current_uv - encoded_uv <= MAX_VOLT_STEP_UV`.
+///
+/// Returns `None` if `current_uv <= clamp_safe_volt_uv(target_uv)` or if clamping
+/// to `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]` would cause a downward jump larger
+/// than `MAX_VOLT_STEP_UV` (e.g. `current_uv > MAX_SAFE_VOLT_UV + MAX_VOLT_STEP_UV`).
+#[inline]
+pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Option<u32> {
+    let clamped_target = clamp_safe_volt_uv(target_uv);
+    if current_uv <= clamped_target {
+        return None;
+    }
+    let encoded_uv = clamp_safe_volt_uv(next_volt_step_uv(current_uv, clamped_target));
+    if encoded_uv >= current_uv || current_uv - encoded_uv > MAX_VOLT_STEP_UV {
+        None
+    } else {
+        Some(encoded_uv)
+    }
+}
+
 /// Parsed VBIOS `BIT 'P'` `P[20]` `VOLT_DEVICE` entry (v1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevice {
@@ -499,6 +520,37 @@ mod tests {
             steps += 1;
         }
         assert_eq!(steps, 5); // 830 -> 855 -> 880 -> 905 -> 930 -> 950
+    }
+
+    #[test]
+    fn rollback_step_enforces_limit_on_encoded_voltage() {
+        // Out-of-range live GET reading whose clamped RPC payload would drop > 25 mV
+        // (e.g. 1_125_000 -> clamp(1_100_000) = 1_050_000, a 75 mV drop) must be rejected.
+        assert_eq!(next_safe_rollback_step_uv(1_125_000, 950_000), None);
+        assert_eq!(
+            next_safe_rollback_step_uv(MAX_SAFE_VOLT_UV + MAX_VOLT_STEP_UV + 1, 950_000),
+            None
+        );
+        // Boundary reading exactly MAX_VOLT_STEP_UV above MAX_SAFE_VOLT_UV steps cleanly to 1.05 V.
+        assert_eq!(
+            next_safe_rollback_step_uv(MAX_SAFE_VOLT_UV + MAX_VOLT_STEP_UV, 950_000),
+            Some(MAX_SAFE_VOLT_UV)
+        );
+        // In-range rollback steps match next_volt_step_uv down to target_uv.
+        let mut cur = 950_000;
+        let target = 830_000;
+        let mut steps = 0;
+        while cur > target {
+            let next = next_safe_rollback_step_uv(cur, target).expect("in-range step");
+            assert!(cur - next <= MAX_VOLT_STEP_UV);
+            assert_eq!(next, clamp_safe_volt_uv(next));
+            cur = next;
+            steps += 1;
+        }
+        assert_eq!(cur, target);
+        assert_eq!(steps, 5);
+        assert_eq!(next_safe_rollback_step_uv(830_000, 830_000), None);
+        assert_eq!(next_safe_rollback_step_uv(750_000, 830_000), None);
     }
 
     #[test]

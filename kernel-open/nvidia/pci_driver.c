@@ -684,7 +684,10 @@ void nv_rs_pci_driver_unregister(void)
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
 #endif
-    /* External GPU leases pin the module. Base-only removal may queue cleanup
-     * during exit; the owner queue waits for every pending timer/worker owner. */
+    /* External GPU leases and active/unrestored GV100 P0/VOLT recovery slots
+     * pin THIS_MODULE so rmmod returns -EBUSY until each GV100 unbinds with
+     * verified restoration (or a verified replacement card retires a stale
+     * slot). Base-only removal may still queue cleanup during exit; the owner
+     * queue waits for every pending timer/worker owner. */
     nv_rs_gpu_owner_queue_destroy();
 }

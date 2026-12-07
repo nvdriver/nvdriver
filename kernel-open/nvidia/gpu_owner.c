@@ -1273,7 +1273,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
         if (p0_rc)
-            pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; retaining recovery baseline\n",
+            pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until rebind restores or replacement card retires it\n",
                    p0_rc);
     }
     nv_rs_pci_mark_removed(owner->pci);
