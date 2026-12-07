@@ -2457,6 +2457,17 @@ impl GrFloorsweeping {
             tpc_masks,
         }
     }
+
+    /// TPC mask for a PHYSICAL GPC id, as the stock non-MIG path (`_nv041177rm`) reads it.
+    /// `tpc_masks` is packed by logical index, so count the active GPCs below `phys`.
+    /// A fused or out-of-range GPC gives 0.
+    pub fn tpc_mask_of_physical_gpc(&self, phys: u32) -> u32 {
+        if phys >= 32 || self.gpc_mask & (1u32 << phys) == 0 {
+            return 0;
+        }
+        let logical = (self.gpc_mask & ((1u32 << phys) - 1)).count_ones() as usize;
+        self.tpc_masks.get(logical).copied().unwrap_or(0)
+    }
 }
 
 /// Board-specific framebuffer topology populated from GSP-RM or hardware discovery.
@@ -2669,6 +2680,8 @@ pub struct GpuFacts {
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
     pub ce: CeState,
+    /// GP104 copy engines discovered from the live P4 FIFO table.
+    pub gp104_topology: Option<kernel_ce::Gp104Topology>,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
     pub video: Option<VideoRegion>,
@@ -2957,6 +2970,7 @@ impl GpuFacts {
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
+            gp104_topology: None,
             video: None,
             vram_total_bytes: 0,
             bars: None,
@@ -3055,6 +3069,9 @@ impl GpuFacts {
         let fuse = self
             .display_fuse
             .or_else(|| self.is_gv11b().then_some(DisplayFuse { jtag: 0, fuse: 1 }))?;
+        if let Some(topology) = self.gp104_topology {
+            return Some(Stage::Loaded(fuse, !u32::from(topology.present)));
+        }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
@@ -9282,7 +9299,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
+            | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
+            | channel::CLASS_NVENC_GP104
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT
             | event::CLASS_KERNEL_CALLBACK
@@ -10289,6 +10308,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            // On GSP-RM GPUs stock sends 0x2080e61e to GSP-RM (flags 0x44) and never applies or
+            // stores the limit in the kernel. When the route is not taken here, refuse it rather
+            // than accept it against the local (pre-GSP) bounds.
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET if gpu.uses_gsp_rm() => {
+                status::NOT_SUPPORTED
+            }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
                 let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
@@ -10663,7 +10688,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     0x0000_0200 => 0, // MID_POINT / NOMINAL
                     0x0001_0000 => 1, // CUDA_MAX (arch boost clock)
                     0x0000_0800 => 2, // FULL_DEFLECTION / BASE (arch base clock)
-                    0x0000_0400 => 3, // INFLECTION0 / BOOST (arch boost clock)
+                    0x0000_0400 => 3, // INFLECTION0 / BOOST (VBIOS TURBO_BOOST clock)
                     0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0010
                     | 0x0000_0020 | 0x0000_0040 | 0x0000_0080 | 0x0000_0100 | 0x0000_1000
                     | 0x0000_2000 | 0x0000_4000 | 0x0000_8000 | 0x0002_0000 | 0x0004_0000
@@ -10788,6 +10813,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     4,
                     crate::gpu::thermal_power::clamp_utilization_pct(pct),
                 );
+                status::OK
+            }
+            CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
+                let Some(reply) = params.get_mut(..136) else {
+                    return status::INVALID_PARAM_STRUCT;
+                };
+                // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
+                let mut caps = [0u8; 12];
+                for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    if topology.present & (1 << instance) != 0 {
+                        let Some(config) = self
+                            .os
+                            .gp104_ce_config(entry.gpu_id)
+                            .filter(|&word| !kernel_ce::register_unreadable(word))
+                        else {
+                            return status::NOT_SUPPORTED;
+                        };
+                        slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());
+                    }
+                }
+                clear(&mut reply[caps.len()..]);
+                reply[..caps.len()].copy_from_slice(&caps);
+                reply[0x80] = topology.present;
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
@@ -10993,13 +11041,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
             CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
                 Some(fs) => {
-                    let gpc_id = get(params, 0);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 4, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
-                    }
+                    put(params, 4, fs.tpc_mask_of_physical_gpc(get(params, 0)));
+                    status::OK
                 }
                 None => status::NOT_SUPPORTED,
             },
@@ -11035,15 +11078,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080014c `_nv057905rm` [A]: marks FB+0x422 if params[0] != 0, returns NV_OK.
             CMD_GPU_SET_FB_422 => status::OK,
             // 0x2080122b `_nv058182rm` [D]: per-GPC TPC mask at +0x14 for gpcId at +0x10.
+            // Non-MIG path: `_nv041177rm` reads the table by physical gpcId (0x6cec97) and gives 0
+            // for an id at or above the GPC count (0x6cec8d); `_nv057937rm` fills that table by
+            // physical index and leaves fused slots at 0 (0x61b7d3..0x61b7f7). Always NV_OK.
             CMD_GR_TPC_MASK => match &gpu.gr_fs {
                 Some(fs) => {
-                    let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
-                        put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
-                        status::OK
-                    } else {
-                        status::INVALID_ARGUMENT
-                    }
+                    put(params, 0x14, fs.tpc_mask_of_physical_gpc(get(params, 0x10)));
+                    status::OK
                 }
                 None => status::NOT_SUPPORTED,
             },
@@ -11179,13 +11220,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
+                let arch = gpu.arch();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
                 match stage {
-                    Some(stage) => kernel_ce::engines(stage, params),
+                    Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
                     // The copy-engine registers were never read from the GPU.
                     None => status::NOT_SUPPORTED,
                 }

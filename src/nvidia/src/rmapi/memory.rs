@@ -2029,6 +2029,11 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
+    fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(
@@ -2527,6 +2532,18 @@ impl<A: RmAlloc> Default for Table<A> {
 
 /// Canonical identity check for whether two memory objects share the same underlying
 /// OS pages, pinned user range, or GPU VRAM extent.
+/// Bytes of a compute object's MMIO mapping (`RM_PAGE_SIZE` in `kgrobjSetComputeMmio`).
+pub const COMPUTE_MMIO_BYTES: u64 = 0x1000;
+/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` in the Volta numbering the mapping path translates
+/// (`0xca`, `0x0f` from Turing on, see [`resolve_mapping_pte_kind`]).
+pub const KIND_SMSKED_MESSAGE_VOLTA: u8 = 0xca;
+
+/// True for a video backing of zero bytes: it names no frames, so there is nothing to pin,
+/// scrub or release (a compute object's MMIO page).
+pub const fn backing_is_empty(backing: Backing) -> bool {
+    matches!(backing, Backing::Video { bytes: 0, .. })
+}
+
 pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
     match (a, b) {
         (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {
@@ -4361,6 +4378,29 @@ pub fn resolve_mapping_pte_kind(
     Ok(pte_kind)
 }
 
+/// True when an `NVOS46` mapping of an empty backing (a compute object's MMIO page, see
+/// [`backing_is_empty`]) keeps the backing's own SMSKED_MESSAGE kind. Such a backing names
+/// no frames, so a PTE of any other kind, set through an explicit (`0x80000`) or virtual
+/// (`0x08`) kind override, would map physical VRAM page 0, which the caller does not own.
+pub fn empty_backing_kind_ok(
+    turing_plus: bool,
+    dma_flags: u32,
+    kind_override: u32,
+    backing_kind: u8,
+    virt_kind: u8,
+) -> bool {
+    let requested = resolve_mapping_pte_kind(
+        turing_plus,
+        dma_flags,
+        kind_override,
+        false,
+        backing_kind,
+        virt_kind,
+    );
+    let own = resolve_mapping_pte_kind(turing_plus, 0, 0, false, backing_kind, 0);
+    requested.is_ok() && requested == own
+}
+
 /// Resolves `(pte_kind, read_only, volatile)` for `NVOS46` (`MAP_MEMORY_DMA` / `NV00FE` `MAP`)
 /// matching `virtmemMapTo_IMPL` (`virtual_mem.c:1218-1302`) and `dmaUpdateVASpace`
 /// (`virt_mem_allocator_gm107.c:1323-1342`).
@@ -4414,6 +4454,66 @@ mod tests {
 
     fn none(_: usize) -> Option<Extent> {
         None
+    }
+
+    #[test]
+    fn empty_backing_keeps_its_smsked_kind() {
+        for turing_plus in [false, true] {
+            // Default mapping (flags 0, as stock libnvidia-glcore 580.178.04 issues it).
+            assert!(empty_backing_kind_ok(
+                turing_plus,
+                0,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Explicit override to an ordinary kind maps VRAM page 0: refused.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0x06,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Explicit override naming SMSKED_MESSAGE itself stays allowed.
+            assert!(empty_backing_kind_ok(
+                turing_plus,
+                0x8_0000,
+                0xca,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Virtual kind override to an ordinary kind: refused.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x08,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0x06
+            ));
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x08,
+                0,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0
+            ));
+            // Both overrides at once are invalid anyway.
+            assert!(!empty_backing_kind_ok(
+                turing_plus,
+                0x8_0008,
+                0xca,
+                KIND_SMSKED_MESSAGE_VOLTA,
+                0xca
+            ));
+        }
     }
 
     #[test]
