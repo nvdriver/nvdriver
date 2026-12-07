@@ -145,6 +145,87 @@ pub const fn next_safe_rollback_step_uv(current_uv: u32, target_uv: u32) -> Opti
     }
 }
 
+/// Outcome of GV100 PMU `RM_PMU_UNIT_VOLT` startup initialization and upward voltage
+/// stepping, keeping the upper-bound rollback estimate distinct from the last verified
+/// live voltage reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuVoltInitResult {
+    pub raised: bool,
+    pub volt_ambig_or_changed: bool,
+    /// Last voltage confirmed by the PMU (`measured_boot_uv`, updated only after a
+    /// `VOLT_SET_VOLTAGE` RPC returns `NvStatus::OK`), or `None` if no live PMU
+    /// reading was obtained. Safe to publish to live hwmon telemetry.
+    pub verified_uv: Option<u32>,
+    /// Upper-bound rail voltage estimate for rollback/recovery (`cur_uv.max(last_submitted_uv)`
+    /// when any `VOLT_SET_VOLTAGE` RPC was published to the FBQ, else `boot_uv`).
+    /// Never published to hwmon when a SET outcome is unknown.
+    pub rollback_uv: u32,
+    /// Baseline voltage (`boot_uv`) used as the rollback target if no prior pending
+    /// target was inherited.
+    pub orig_uv: u32,
+    /// Whether `VOLT_LOAD` succeeded during this startup pass.
+    pub loaded: bool,
+}
+
+/// Builds a [`PmuVoltInitResult`] separating the last verified rail voltage (`verified_uv`)
+/// from the conservative upper-bound rollback estimate (`rollback_uv`).
+#[inline]
+pub const fn build_pmu_volt_init_result(
+    volt_loaded: bool,
+    measured_boot_uv: Option<u32>,
+    cur_uv: u32,
+    last_submitted_uv: u32,
+    set_submitted: bool,
+    set_st: u32,
+    pwm_increased: bool,
+) -> PmuVoltInitResult {
+    let (has_boot, boot_uv) = match measured_boot_uv {
+        Some(uv) => (true, uv),
+        None => (false, BOOT_VOLT_UV),
+    };
+    let raised = volt_loaded && has_boot && set_st == 0 && pwm_increased;
+    let volt_ambig_or_changed =
+        volt_loaded && has_boot && (set_submitted || cur_uv > boot_uv || pwm_increased);
+    let verified_uv = if volt_loaded && has_boot {
+        Some(cur_uv)
+    } else {
+        None
+    };
+    let rollback_uv = if volt_loaded && has_boot && set_submitted {
+        if cur_uv > last_submitted_uv {
+            cur_uv
+        } else {
+            last_submitted_uv
+        }
+    } else {
+        boot_uv
+    };
+    PmuVoltInitResult {
+        raised,
+        volt_ambig_or_changed,
+        verified_uv,
+        rollback_uv,
+        orig_uv: boot_uv,
+        loaded: volt_loaded,
+    }
+}
+
+/// Chooses the voltage (in µV) safe to publish to live hwmon telemetry at startup:
+/// always prefer a live PMU-verified reading; otherwise publish nominal `BOOT_VOLT_UV`
+/// only when no pending rollback estimate is active (leaving hwmon untouched if a
+/// pending recovery record exists so an unverified rollback estimate is never reported).
+#[inline]
+pub const fn startup_hwmon_volt_uv(
+    verified_uv: Option<u32>,
+    has_pending_volt: bool,
+) -> Option<u32> {
+    match verified_uv {
+        Some(uv) => Some(uv),
+        None if has_pending_volt => None,
+        None => Some(BOOT_VOLT_UV),
+    }
+}
+
 /// Parsed VBIOS `BIT 'P'` `P[20]` `VOLT_DEVICE` entry (v1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosVoltDevice {
@@ -648,5 +729,85 @@ mod tests {
         assert_eq!(parsed.volt_policy_ptr, 0x3200);
         assert_eq!(GV100_VF_INIT_SEQUENCE.len(), 10);
         assert_eq!(GV100_VF_INIT_SEQUENCE[6].func_id, FUNC_VOLT_LOAD);
+    }
+
+    #[test]
+    fn first_set_timeout_keeps_rollback_estimate_out_of_verified_telemetry() {
+        // Boot rail verified at 830 mV; first SET requested 855 mV and timed out
+        // after FBQ publication, so `cur_uv` stayed at 830 mV while `last_submitted_uv`
+        // recorded 855 mV.
+        let outcome = build_pmu_volt_init_result(
+            true,
+            Some(830_000),
+            830_000,
+            855_000,
+            true,
+            0x29, // timeout
+            false,
+        );
+        assert!(!outcome.raised);
+        assert!(outcome.volt_ambig_or_changed);
+        assert_eq!(outcome.verified_uv, Some(830_000));
+        assert_eq!(outcome.rollback_uv, 855_000);
+        assert_eq!(outcome.orig_uv, 830_000);
+        assert!(outcome.loaded);
+        assert_eq!(
+            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
+            Some(830_000)
+        );
+    }
+
+    #[test]
+    fn later_set_timeout_publishes_last_verified_step_and_retains_submitted_for_recovery() {
+        // Step 1 (855 mV) returned OK -> `cur_uv = 855_000`; Step 2 (880 mV) timed out
+        // after publication -> `last_submitted_uv = 880_000`.
+        let outcome =
+            build_pmu_volt_init_result(true, Some(830_000), 855_000, 880_000, true, 0x29, true);
+        assert!(!outcome.raised);
+        assert!(outcome.volt_ambig_or_changed);
+        assert_eq!(outcome.verified_uv, Some(855_000));
+        assert_eq!(outcome.rollback_uv, 880_000);
+        assert_eq!(
+            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
+            Some(855_000)
+        );
+    }
+
+    #[test]
+    fn verified_ramp_publishes_reached_voltage_and_matches_rollback_estimate() {
+        let outcome =
+            build_pmu_volt_init_result(true, Some(830_000), 900_000, 900_000, true, 0, true);
+        assert!(outcome.raised);
+        assert!(outcome.volt_ambig_or_changed);
+        assert_eq!(outcome.verified_uv, Some(900_000));
+        assert_eq!(outcome.rollback_uv, 900_000);
+        assert_eq!(
+            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
+            Some(900_000)
+        );
+    }
+
+    #[test]
+    fn inherited_pending_rollback_without_live_read_does_not_publish_estimate() {
+        // Without a verified PMU read on this startup pass, an inherited pending
+        // rollback keeps hwmon untouched (`None`) instead of publishing the
+        // retained rollback estimate or clobbering with `BOOT_VOLT_UV`.
+        let failed_load = build_pmu_volt_init_result(
+            false,
+            None,
+            BOOT_VOLT_UV,
+            BOOT_VOLT_UV,
+            false,
+            0xffff,
+            false,
+        );
+        assert_eq!(failed_load.verified_uv, None);
+        assert_eq!(startup_hwmon_volt_uv(failed_load.verified_uv, true), None);
+        assert_eq!(
+            startup_hwmon_volt_uv(failed_load.verified_uv, false),
+            Some(BOOT_VOLT_UV)
+        );
+        assert_eq!(startup_hwmon_volt_uv(None, true), None);
+        assert_eq!(startup_hwmon_volt_uv(None, false), Some(BOOT_VOLT_UV));
     }
 }
