@@ -488,7 +488,7 @@ impl<A: RmAlloc> Table<A> {
         client: u32,
         handle: u32,
         interval_ms: u32,
-        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+        send: impl FnMut(u32, PollRequest) -> NvStatus,
     ) -> NvStatus {
         let Some(slot) = self.object_slot(client, handle) else {
             return status::INVALID_STATE;
@@ -509,25 +509,11 @@ impl<A: RmAlloc> Table<A> {
         } else {
             interval_ms
         };
-        let (global, client_original) = (b.interval_ms, o.interval_ms);
+        let client_original = o.interval_ms;
         self.set_object_interval(slot, input);
-        // shorter than the current global interval: poll at the new one
-        if global > input {
-            let st = self.send_rpc(
-                o.gpu,
-                PollRequest {
-                    mask: b.last_mask,
-                    interval_ms: input,
-                },
-                &mut send,
-            );
-            if st != status::OK {
-                self.set_object_interval(slot, client_original);
-            }
-            return st;
-        }
-        // otherwise the minimum over all objects again; when another object holds the shorter global interval or
-        // nothing changes, `send_rpc` sends nothing unless GSP-RM's state needs the repair
+        // the minimum over all objects and the union of their masks: with GSP-RM's state confirmed this is the
+        // stock request (a shorter interval is sent with `lastPolledDataMask`, which is then the union; otherwise
+        // `send_rpc` sends nothing when nothing changes), and it repairs a state a failed cleanup left behind
         let st = self.helper(o.gpu, send);
         if st != status::OK {
             self.set_object_interval(slot, client_original);
