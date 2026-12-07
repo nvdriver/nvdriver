@@ -67,7 +67,7 @@ check:
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
-	cd $(ROOT) && python3 tests/test_audit_bad_patterns.py
+	cd $(ROOT) && bash scripts/audit-bad-patterns.sh --self-test
 	cd $(ROOT) && bash scripts/audit-bad-patterns.sh --production --baseline --strict
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
