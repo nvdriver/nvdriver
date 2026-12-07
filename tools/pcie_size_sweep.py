@@ -7,17 +7,44 @@ outputs of each phase; neither these timings nor fitted slopes are hardware
 copy-engine timings. No link, clock, or driver settings are changed.
 """
 import argparse
+import ctypes
 import json
 import math
 import statistics
+import os
+import sys
+import tempfile
 from pathlib import Path
 
 
-def sweep(sizes, repeats, capture, on_record=None):
-    if len(sizes) < 3 or len(set(sizes)) != len(sizes) or any(type(n) is not int or n <= 0 or n % 4 for n in sizes):
-        raise ValueError("need at least three distinct positive word-aligned sizes")
+def validate_sizes(sizes, repeats):
+    maximum = min(sys.maxsize, ctypes.c_size_t(-1).value)
+    if (len(sizes) < 3 or any(type(n) is not int or not 0 < n <= maximum or n % 4 for n in sizes)
+            or len(set(sizes)) != len(sizes)):
+        raise ValueError("need at least three distinct positive representable word-aligned sizes")
     if type(repeats) is not int or repeats < 2 or repeats % 2:
         raise ValueError("need an even number of repeats >= 2")
+
+
+def publish_summary(path, result):
+    # Same-directory hard link publishes a fully serialized file atomically
+    # without overwriting an existing result (including a competing writer).
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".pcie-summary-", delete=False) as f:
+            temp = Path(f.name)
+            json.dump(result, f, indent=2, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.link(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def sweep(sizes, repeats, capture, on_record=None):
+    validate_sizes(sizes, repeats)
     sizes = sorted(sizes)
     results = []
     identity = None
@@ -69,6 +96,10 @@ def main():
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    try:
+        validate_sizes(args.sizes, args.repeats)
+    except ValueError as exc:
+        parser.error(str(exc))
     from perf_bench import torch, bench_pcie_and_d2d
     if torch is None or not 0 <= args.device < torch.cuda.device_count():
         parser.error("explicit CUDA device unavailable")
@@ -85,8 +116,7 @@ def main():
         result = sweep(args.sizes, args.repeats, lambda size: bench_pcie_and_d2d(d2d_bytes=size, pcie_bytes=size), retain)
         result["torch_version"] = str(torch.__version__)
         result["device_name"] = torch.cuda.get_device_name(args.device)
-    with args.output.open("x") as f:
-        json.dump(result, f, indent=2, allow_nan=False)
+    publish_summary(args.output, result)
     return 0
 
 

@@ -86,6 +86,15 @@ class TransferTest(unittest.TestCase):
         with patch.object(perf.ctypes, "CDLL", return_value=fake), patch.object(perf, "_configure_libcuda"):
             return perf.bench_pcie_and_d2d(d2d_bytes=32, pcie_bytes=12)
 
+    def test_sizes_rejected_before_native_access(self):
+        import ctypes
+        limit=min(sys.maxsize, ctypes.c_size_t(-1).value)
+        for d,h in ((limit+1,4),(8,limit+1),(True,4),(8,4.0),(0,4),(4,8),(5,4)):
+            with self.subTest(d=d,h=h), patch.object(perf.ctypes,'CDLL') as native:
+                with self.assertRaises(ValueError):
+                    perf.bench_pcie_and_d2d(d2d_bytes=d,pcie_bytes=h)
+                native.assert_not_called()
+
     def test_exact_data_and_cleanup(self):
         f = FakeCuda()
         result = self.run_mock(f)

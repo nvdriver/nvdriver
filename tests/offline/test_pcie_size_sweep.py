@@ -1,6 +1,9 @@
 import importlib.util
 from pathlib import Path
 import unittest
+import tempfile
+import json
+from unittest.mock import patch
 spec = importlib.util.spec_from_file_location('sweep', Path(__file__).resolve().parents[2] / 'tools/pcie_size_sweep.py')
 p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
@@ -42,3 +45,23 @@ class SweepTests(unittest.TestCase):
             def bad(n):
                 r=capture(n);r['transfer_evidence'][key]=value;return r
             with self.assertRaises(ValueError):p.sweep([4,8,12],2,bad)
+
+    def test_publish_is_atomic_and_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as t:
+            path=Path(t)/'result.json'
+            with self.assertRaises(ValueError):p.publish_summary(path,{'bad':float('nan')})
+            self.assertFalse(path.exists())
+            self.assertEqual(list(Path(t).iterdir()),[])
+            with patch.object(p.os,'link',side_effect=OSError('publish interrupted')):
+                with self.assertRaises(OSError):p.publish_summary(path,{'ok':1})
+            self.assertFalse(path.exists())
+            p.publish_summary(path,{'ok':1})
+            with self.assertRaises(FileExistsError):p.publish_summary(path,{'ok':2})
+            self.assertEqual(json.loads(path.read_text()),{'ok':1})
+            self.assertEqual(list(Path(t).iterdir()),[path])
+
+    def test_oversized_sweep_rejected_before_capture(self):
+        import sys
+        with patch.object(p,'validate_sizes',wraps=p.validate_sizes) as checked:
+            with self.assertRaises(ValueError):p.sweep([4,8,sys.maxsize+1],2,lambda _:self.fail('native capture'))
+            checked.assert_called_once()

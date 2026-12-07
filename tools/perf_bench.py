@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 try:
@@ -122,6 +123,13 @@ def boot_clock_hash(path=Path("/proc/sys/kernel/random/boot_id")):
 
 
 def bench_pcie_and_d2d(*, d2d_bytes=512 * 1024 * 1024, pcie_bytes=256 * 1024 * 1024) -> dict:
+    # CUDA sizes are size_t, while host buffer operations also use signed
+    # Python lengths. Reject before opening the native library or context.
+    maximum = min(sys.maxsize, ctypes.c_size_t(-1).value)
+    if (type(d2d_bytes) is not int or type(pcie_bytes) is not int
+            or not 0 < pcie_bytes <= d2d_bytes <= maximum
+            or d2d_bytes % 4 or pcie_bytes % 4):
+        raise ValueError("positive representable word-aligned transfer sizes required")
     cuda = ctypes.CDLL("libcuda.so.1")
     _configure_libcuda(cuda)
 
@@ -146,8 +154,6 @@ def bench_pcie_and_d2d(*, d2d_bytes=512 * 1024 * 1024, pcie_bytes=256 * 1024 * 1
         if cuda.cuCtxGetDevice(ctypes.byref(dev)) == 0 and cuda.cuDeviceGetPCIBusId(bus, len(bus), dev) == 0:
             bdf = bus.value.decode("ascii", errors="replace").lower()
 
-    if not (0 < pcie_bytes <= d2d_bytes and d2d_bytes % 4 == 0 and pcie_bytes % 4 == 0):
-        raise ValueError("positive word-aligned transfer sizes required")
     d_a = ctypes.c_uint64(0)
     d_b = ctypes.c_uint64(0)
     h_pinned = ctypes.c_void_p(0)
