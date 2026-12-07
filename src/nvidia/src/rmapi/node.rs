@@ -6202,7 +6202,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.detach_with(&mut NoOs, gpu_id)
     }
 
-    /// `gpuCreateRusdMemory_IMPL`'s buffer for `gpu` (`rmapi::rusd`): one zeroed, cached system-memory page set,
+    /// `gpuCreateRusdMemory_IMPL`'s buffer for `gpu` (`rmapi::rusd`): one zeroed system-memory range GSP-RM and
+    /// userspace share without a sync (`OsMemory::alloc_shared_data`),
     /// made once and kept while the GPU is listed (GSP-RM restarts relink the same buffer). `tesla` is the GPU's
     /// `bIsTesla` branding, which sets the default poll interval.
     pub fn rusd_buffer(
@@ -6214,7 +6215,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(b) = self.classes.rusd.buffer(gpu) {
             return Ok(b);
         }
-        let pages = os.alloc_pages(gpu, rusd::shared_data_pages(), 0x1000, true, 0, -1)?;
+        let pages = os.alloc_shared_data(gpu, rusd::shared_data_pages())?;
         if let Err(st) = self.classes.rusd.add_buffer(gpu, pages, tesla) {
             os.free_pages(gpu, pages, rusd::shared_data_pages(), true, 0);
             return Err(st);
