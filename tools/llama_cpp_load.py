@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import struct
 import subprocess
@@ -386,13 +387,18 @@ def profile(plan, switches, args):
     if args.prompt_cache_dir is None:
         return run(cmd)
 
-    with open_cache_directory(args.prompt_cache_dir.absolute()) as (directory, fd):
+    with (open_cache_directory(args.prompt_cache_dir.absolute()) as (directory, fd),
+          tempfile.TemporaryDirectory(dir=directory) as staging):
         options["pass_fds"] = (fd,)
         verify_checkpoint(plan)
-        cache = prompt_cache_path(directory, cmd, plan["model_identity"], args.prompt_file, env)
+        snapshot = Path(staging) / "prompt.txt"
+        shutil.copyfile(args.prompt_file, snapshot)
+        cached_command = cmd.copy()
+        cached_command[cached_command.index("--file") + 1] = str(snapshot)
+        cache = prompt_cache_path(directory, cmd, plan["model_identity"], snapshot, env)
 
         def run_cached(cache_path, *flags):
-            report = run(cmd + ["--prompt-cache", str(cache_path), *flags])
+            report = run(cached_command + ["--prompt-cache", str(cache_path), *flags])
             if cache != prompt_cache_path(directory, cmd, plan["model_identity"], args.prompt_file, env):
                 raise ValueError("prompt or runtime changed during profiling")
             return report
@@ -401,15 +407,14 @@ def profile(plan, switches, args):
             report = run_cached(cache, "--prompt-cache-ro")
             report["prompt_cache"] = "provided"
             return report
-        with tempfile.TemporaryDirectory(dir=directory) as staging:
-            pending = Path(staging) / "prompt.cache"
-            report = run_cached(pending)
-            report["prompt_cache"] = "not_written"
-            if report["passed"] and cache_file_exists(pending, staged=True):
-                verify_checkpoint(plan)
-                pending.chmod(0o600)
-                pending.replace(cache)
-                report["prompt_cache"] = "created"
+        pending = Path(staging) / "prompt.cache"
+        report = run_cached(pending)
+        report["prompt_cache"] = "not_written"
+        if report["passed"] and cache_file_exists(pending, staged=True):
+            verify_checkpoint(plan)
+            pending.chmod(0o600)
+            pending.replace(cache)
+            report["prompt_cache"] = "created"
         return report
 
 

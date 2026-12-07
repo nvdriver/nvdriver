@@ -83,6 +83,10 @@ class Transfers(unittest.TestCase):
         self.assertGreater(self.cuda.fake_count(3), 0)
         self.assertEqual(self.cuda.fake_count(7), 0)  # Attempts to release memory while copies are pending.
 
+    def test_completed_host_copies_release_buffers_without_another_context_drain(self):
+        self.assertIn("pcie_d2h_gbps", self.bench(fault=9))
+        self.check_released()
+
     def test_capture_keeps_the_successful_api_sequence(self):
         out = io.StringIO()
         with redirect_stdout(out):

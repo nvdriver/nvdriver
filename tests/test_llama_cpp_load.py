@@ -69,6 +69,17 @@ if 'LLAMA_ARG_HF_REPO' in os.environ or '--no-warmup' not in sys.argv:
 if '--file' in sys.argv:
     if int(sys.argv[sys.argv.index('-n') + 1]) <= 0:
         raise SystemExit('expected a positive generation limit')
+    if 'FIXTURE_REPLACE_PROMPT' in os.environ:
+        prompt = Path(os.environ['FIXTURE_REPLACE_PROMPT'])
+        saved = prompt.with_name('saved-prompt.txt')
+        prompt.replace(saved)
+        try:
+            prompt.write_bytes(b'different prompt')
+            runtime_prompt = Path(sys.argv[sys.argv.index('--file') + 1])
+            if runtime_prompt.read_bytes() != saved.read_bytes():
+                raise SystemExit('runtime did not read the cached prompt snapshot')
+        finally:
+            saved.replace(prompt)
     print('synthetic output')
     if '--prompt-cache-ro' in sys.argv:
         print('llama_perf_context_print: prompt eval time = 0 ms / 1 tokens (0 ms per token, inf tokens per second)', file=sys.stderr)
@@ -233,6 +244,16 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         result = self.invoke(*args, env=dict(os.environ, FIXTURE_CHANGE_DURING_RUN=str(library)))
         self.assertEqual(result.returncode, 1)
         self.assertIn("prompt or runtime changed during profiling", result.stdout)
+
+    def test_prompt_cache_uses_the_bytes_passed_to_the_runtime(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        cache = self.root / "cache"
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(cache))
+        env = dict(os.environ, FIXTURE_REPLACE_PROMPT=str(prompt))
+        self.assertEqual(json.loads(self.invoke(*args, env=env).stdout)["prompt_cache"], "created")
+        self.assertEqual(json.loads(self.invoke(*args, env=env).stdout)["prompt_cache"], "provided")
 
     def test_changed_checkpoint_cannot_read_or_publish_prompt_state(self):
         self.mock_runtime()

@@ -31,16 +31,16 @@ def bind(cuda, include_queued):
 @contextmanager
 def drained_scope(cuda, release_source):
     with ExitStack() as release:
-        submitted = False
+        needs_drain = False
 
-        def start_work():
-            nonlocal submitted
-            submitted = True
+        def set_work_pending(pending):
+            nonlocal needs_drain
+            needs_drain = pending
 
         try:
-            yield release, start_work
+            yield release, set_work_pending
         finally:
-            if submitted:
+            if needs_drain:
                 try:
                     call(cuda.cuCtxSynchronize)
                 except BaseException:
@@ -69,7 +69,7 @@ def verify_device_words(cuda, address, size, expected):
             raise RuntimeError("CUDA transfer produced incorrect device data")
 
 
-def bench_host_copies(cuda, device, host, size, stream=None):
+def bench_host_copies(cuda, device, host, size, set_work_pending, stream=None):
     C.memset(host, 0xA5, size)
     if stream is None:
         h2d = partial(call, cuda.cuMemcpyHtoD_v2, device, host, size)
@@ -79,10 +79,12 @@ def bench_host_copies(cuda, device, host, size, stream=None):
         h2d = partial(call, cuda.cuMemcpyHtoDAsync_v2, device, host, size, stream)
         d2h = partial(call, cuda.cuMemcpyDtoHAsync_v2, host, device, size, stream)
         synchronize = partial(call, cuda.cuStreamSynchronize, stream)
+    set_work_pending(True)
     h2d_gbps = measure(h2d, synchronize, 2, 10, size)
     verify_device_words(cuda, device, size, 0xA5A5A5A5)
     C.memset(host, 0x5A, size)
     d2h_gbps = measure(d2h, synchronize, 2, 10, size)
+    set_work_pending(False)
     for offset in (0, size - C.sizeof(C.c_uint32)):
         if C.c_uint32.from_address(host.value + offset).value != 0xA5A5A5A5:
             raise RuntimeError("CUDA transfer produced incorrect host data")
@@ -103,22 +105,22 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
     with ExitStack() as release_source:
         call(cuda.cuMemAlloc_v2, C.byref(src), d2d_bytes)
         release_source.callback(call, cuda.cuMemFree_v2, src)
-        with drained_scope(cuda, release_source) as (release, start_work):
+        with drained_scope(cuda, release_source) as (release, set_work_pending):
             call(cuda.cuMemAlloc_v2, C.byref(dst), d2d_bytes)
             release.callback(call, cuda.cuMemFree_v2, dst)
-            start_work()
+            set_work_pending(True)
             call(cuda.cuMemsetD32_v2, src, 0x12345678, d2d_bytes // 4)
             call(cuda.cuMemsetD32_v2, dst, 0, d2d_bytes // 4)
             call(cuda.cuCtxSynchronize)
             copy = partial(call, cuda.cuMemcpyDtoD_v2, dst, src, d2d_bytes)
             d2d = measure(copy, partial(call, cuda.cuCtxSynchronize), 3, 20, 2 * d2d_bytes)
+            set_work_pending(False)
             verify_device_words(cuda, dst.value, d2d_bytes, 0x12345678)
 
-        with drained_scope(cuda, release_source) as (release, start_work):
+        with drained_scope(cuda, release_source) as (release, set_work_pending):
             call(cuda.cuMemAllocHost_v2, C.byref(host), pcie_bytes)
             release.callback(call, cuda.cuMemFreeHost, host)
-            start_work()
-            h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes)
+            h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes, set_work_pending)
             report = {"hbm_d2d_gbps": d2d, "pcie_h2d_gbps": h2d, "pcie_d2h_gbps": d2h}
 
             if include_queued:
@@ -126,8 +128,9 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
                 call(cuda.cuStreamCreate, C.byref(stream), 1)
                 release.callback(call, cuda.cuStreamDestroy_v2, stream)
                 # Reset the destination so the queued H2D check also detects no-op copies.
+                set_work_pending(True)
                 call(cuda.cuMemsetD32_v2, src, 0, pcie_bytes // 4)
                 call(cuda.cuCtxSynchronize)
-                h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes, stream)
+                h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes, set_work_pending, stream)
                 report.update(pcie_h2d_queued_gbps=h2d, pcie_d2h_queued_gbps=d2h)
         return report

@@ -8,6 +8,7 @@ enum {
 };
 static unsigned counters[COUNTER_COUNT];
 static int fault;
+static int host_copy_synchronized;
 static void *device_live[2];
 static void *host_live;
 
@@ -27,6 +28,7 @@ void fake_reset(int selected_fault)
     free(host_live);
     host_live = NULL;
     memset(counters, 0, sizeof counters);
+    host_copy_synchronized = 0;
     fault = selected_fault;
 }
 
@@ -144,6 +146,10 @@ static int drain_pending(void)
 
 int cuCtxSynchronize(void)
 {
+    if (fault == 9 && host_copy_synchronized)
+        return 9;
+    if (host_live)
+        host_copy_synchronized = 1;
     return drain_pending();
 }
 
@@ -156,12 +162,16 @@ int cuMemcpyDtoD_v2(uint64_t dst, uint64_t src, size_t size)
 
 int cuMemcpyHtoD_v2(uint64_t dst, const void *src, size_t size)
 {
+    if (host_live && src == host_live)
+        host_copy_synchronized = 0;
     memcpy((void *)(uintptr_t)dst, src, size);
     return 0;
 }
 
 int cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t size)
 {
+    if (host_live && dst == host_live)
+        host_copy_synchronized = 0;
     if (fault != 6)
         memcpy(dst, (const void *)(uintptr_t)src, size);
     return 0;
