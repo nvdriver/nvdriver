@@ -9,7 +9,7 @@ enum {
 static unsigned counters[COUNTER_COUNT];
 static int fault;
 static int host_copy_synchronized;
-static int device_reset_pending;
+static uint64_t device_reset_pending;
 static void *device_live[2];
 static void *host_live;
 
@@ -86,7 +86,7 @@ int cuMemAlloc_v2(uint64_t *address, size_t size)
 
 int cuMemFree_v2(uint64_t address)
 {
-    if (counters[PENDING] || device_reset_pending) {
+    if (counters[PENDING] || address == device_reset_pending) {
         counters[UNSAFE_RELEASE]++;
         return 9;
     }
@@ -130,8 +130,9 @@ int cuMemFreeHost(void *address)
 
 int cuMemsetD32_v2(uint64_t address, uint32_t value, size_t count)
 {
-    if (fault == 10 && host_live) {
-        device_reset_pending = 1;
+    if ((fault == 10 && host_live) || (fault == 11 && counters[DEVICE] == 1)
+        || (fault == 12 && counters[DEVICE] == 2)) {
+        device_reset_pending = address;
         return 0;
     }
     uint32_t *words = (void *)(uintptr_t)address;

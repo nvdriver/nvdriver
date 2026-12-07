@@ -93,6 +93,13 @@ class Transfers(unittest.TestCase):
         self.assertEqual([self.cuda.fake_count(i) for i in range(4)], [1, 0, 0, 0])
         self.assertEqual(self.cuda.fake_count(7), 0)
 
+    def test_failed_d2d_fill_retains_only_the_buffer_being_filled(self):
+        for fault in (11, 12):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, "cuCtxSynchronize"):
+                self.bench(fault=fault)
+            self.assertEqual([self.cuda.fake_count(i) for i in range(4)], [1, 0, 0, 0])
+            self.assertEqual(self.cuda.fake_count(7), 0)
+
     def test_capture_keeps_the_successful_api_sequence(self):
         out = io.StringIO()
         with redirect_stdout(out):

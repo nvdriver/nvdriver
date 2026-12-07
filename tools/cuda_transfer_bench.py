@@ -70,6 +70,14 @@ def verify_device_words(cuda, address, size, expected):
             raise RuntimeError("CUDA transfer produced incorrect device data")
 
 
+def fill_device(cuda, device, value, size, owner):
+    with drained_scope(cuda, owner) as (_, set_work_pending):
+        set_work_pending(True)
+        call(cuda.cuMemsetD32_v2, device, value, size // 4)
+        call(cuda.cuCtxSynchronize)
+        set_work_pending(False)
+
+
 def bench_host_copies(cuda, device, host, size, set_work_pending, stream=None):
     C.memset(host, 0xA5, size)
     if stream is None:
@@ -106,17 +114,17 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
     with ExitStack() as release_source, ExitStack() as release_host:
         call(cuda.cuMemAlloc_v2, C.byref(src), d2d_bytes)
         release_source.callback(call, cuda.cuMemFree_v2, src)
-        with drained_scope(cuda, release_source) as (release, set_work_pending):
+        fill_device(cuda, src, 0x12345678, d2d_bytes, release_source)
+        with ExitStack() as release_destination:
             call(cuda.cuMemAlloc_v2, C.byref(dst), d2d_bytes)
-            release.callback(call, cuda.cuMemFree_v2, dst)
-            set_work_pending(True)
-            call(cuda.cuMemsetD32_v2, src, 0x12345678, d2d_bytes // 4)
-            call(cuda.cuMemsetD32_v2, dst, 0, d2d_bytes // 4)
-            call(cuda.cuCtxSynchronize)
-            copy = partial(call, cuda.cuMemcpyDtoD_v2, dst, src, d2d_bytes)
-            d2d = measure(copy, partial(call, cuda.cuCtxSynchronize), 3, 20, 2 * d2d_bytes)
-            set_work_pending(False)
-            verify_device_words(cuda, dst.value, d2d_bytes, 0x12345678)
+            release_destination.callback(call, cuda.cuMemFree_v2, dst)
+            fill_device(cuda, dst, 0, d2d_bytes, release_destination)
+            with drained_scope(cuda, release_source, release_destination) as (_, set_work_pending):
+                set_work_pending(True)
+                copy = partial(call, cuda.cuMemcpyDtoD_v2, dst, src, d2d_bytes)
+                d2d = measure(copy, partial(call, cuda.cuCtxSynchronize), 3, 20, 2 * d2d_bytes)
+                set_work_pending(False)
+                verify_device_words(cuda, dst.value, d2d_bytes, 0x12345678)
 
         call(cuda.cuMemAllocHost_v2, C.byref(host), pcie_bytes)
         release_host.callback(call, cuda.cuMemFreeHost, host)
@@ -126,11 +134,7 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
 
         if include_queued:
             # Reset only the device buffer so the queued H2D check detects no-op copies.
-            with drained_scope(cuda, release_source) as (_, set_work_pending):
-                set_work_pending(True)
-                call(cuda.cuMemsetD32_v2, src, 0, pcie_bytes // 4)
-                call(cuda.cuCtxSynchronize)
-                set_work_pending(False)
+            fill_device(cuda, src, 0, pcie_bytes, release_source)
             with drained_scope(cuda, release_source, release_host) as (release, set_work_pending):
                 stream = HOST_PTR()
                 call(cuda.cuStreamCreate, C.byref(stream), 1)
