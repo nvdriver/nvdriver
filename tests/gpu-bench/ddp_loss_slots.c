@@ -7,9 +7,11 @@ static int mean_loss_tag;
 static CUdeviceptr slots[NUM_STEPS];
 static unsigned seen;
 
-static CUresult record_launch(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
-                              unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
-                              CUstream stream, void **args, void **extra)
+/* Keep the driver callback boundary when optimizing the fixture. */
+static __attribute__((noinline)) CUresult
+record_launch(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
+              unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
+              CUstream stream, void **args, void **extra)
 {
     (void)gx; (void)gy; (void)gz;
     (void)bx; (void)by; (void)bz;
