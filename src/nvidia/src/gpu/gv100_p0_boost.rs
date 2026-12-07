@@ -2794,5 +2794,49 @@ mod tests {
             assert_eq!(rd(&mut gpu_drop, LDIV_1), saved.ldiv1);
             assert_eq!(rd(&mut gpu_drop, VID0_PWM_1), saved.vid_pwm1);
         }
+
+        // 4) Starting below the saved GPC NDIV: allow LDIV and PWM restores to succeed,
+        //    drop the Phase 3 GPC up-ramp write, assert Incomplete (proving final NAFLL
+        //    readback catches it), then allow writes and assert Restored on retry.
+        let mut gpu_up = DropSingleReg {
+            inner: MockGv100::new(BOOT0_GV100),
+            drop_offset: u32::MAX,
+        };
+        gpu_up.inner.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        gpu_up.inner.regs.insert(VID0_PWM_1, 71);
+        gpu_up.inner.regs.insert(LDIV_0, P0_LDIV_VAL);
+        gpu_up.inner.regs.insert(LDIV_1, P0_LDIV_VAL);
+        for &base in &NAFLLS {
+            gpu_up.inner.regs.insert(
+                base + NAFLL_OFF_SW_FREQ_REQ,
+                (160u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+            );
+        }
+        let up_baseline = snapshot_gv100_p0_baseline(&mut gpu_up).expect("up baseline");
+        gpu_up.inner.regs.insert(VID0_PWM_1, 62);
+        gpu_up.inner.regs.insert(
+            NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+            (124u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+        );
+        gpu_up.drop_offset = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
+        assert_eq!(
+            restore_gv100_p0(&mut gpu_up, up_baseline, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
+        // PWM and LDIVs succeeded, but GPC stayed at 124 so final readback rejected Restored.
+        assert_eq!(rd(&mut gpu_up, VID0_PWM_1), 71);
+        assert_eq!(
+            (rd(&mut gpu_up, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            124
+        );
+        gpu_up.drop_offset = u32::MAX;
+        assert_eq!(
+            restore_gv100_p0(&mut gpu_up, up_baseline, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!(
+            (rd(&mut gpu_up, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            160
+        );
     }
 }

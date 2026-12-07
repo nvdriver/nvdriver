@@ -99,6 +99,11 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
+    // cross-rebind P0/VOLT recovery authority.
+    gv100_owner_gen: u64,
+    gv100_silicon_uuid: Cell<Option<[u8; 16]>>,
+    gv100_slot_owned: Cell<bool>,
     // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
@@ -734,6 +739,78 @@ impl LockedGpuRegisters {
             nv_rs_pci_retain_devinit_dma((*gpu).pci.as_ptr());
         }
     }
+    /// Retries claiming any waiting durable GV100 recovery record for this BDF if the
+    /// probe-time fuse read failed transiently, without allocating a brand-new slot.
+    pub(crate) fn try_claim_retained_gv100_recovery(&mut self) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            if (*gpu).gv100_slot_owned.get()
+                || (*gpu).boot.boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
+            {
+                return;
+            }
+            let Some(id) = (*gpu).pci_identity else {
+                return;
+            };
+            if !has_retained_gv100_recovery_for_bdf(id) {
+                return;
+            }
+            let uuid = read_or_cached_gv100_silicon_uuid(gpu);
+            let (p0, volt, claimed) = claim_retained_gv100_recovery_on_probe(
+                id,
+                uuid,
+                (*gpu).boot.boot0,
+                (*gpu).gv100_owner_gen,
+            );
+            if claimed {
+                (*gpu).gv100_slot_owned.set(true);
+                if p0.is_some() && (*gpu).retained_gv100_p0.get().is_none() {
+                    (*gpu).retained_gv100_p0.set(p0);
+                }
+                if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
+                    (*gpu).retained_gv100_pmu_volt.set(volt);
+                }
+            }
+        }
+    }
+    /// Secures a verified 128-bit hardware silicon identity and reserves recovery capacity
+    /// in `RETAINED_GV100_RECOVERY` BEFORE any GV100 P0 clock or PMU VOLT write.
+    ///
+    /// Returns `false` if this card's silicon UUID cannot be verified or all 32 recovery
+    /// slots are occupied by other GPUs; callers must leave the GPU untuned on `false`.
+    pub(crate) fn reserve_gv100_recovery_slot(&mut self) -> bool {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            if (*gpu).boot.boot0 != nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
+                return false;
+            }
+            let Some(id) = (*gpu).pci_identity else {
+                return false;
+            };
+            if (*gpu).gv100_slot_owned.get() {
+                return is_gv100_slot_owned_by(id, (*gpu).gv100_owner_gen);
+            }
+            let Some(uuid) = read_or_cached_gv100_silicon_uuid(gpu) else {
+                return false;
+            };
+            let (ok, p0, volt) = reserve_gv100_recovery_slot_for_owner(
+                id,
+                uuid,
+                (*gpu).boot.boot0,
+                (*gpu).gv100_owner_gen,
+            );
+            if ok {
+                (*gpu).gv100_slot_owned.set(true);
+                if p0.is_some() && (*gpu).retained_gv100_p0.get().is_none() {
+                    (*gpu).retained_gv100_p0.set(p0);
+                }
+                if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
+                    (*gpu).retained_gv100_pmu_volt.set(volt);
+                }
+            }
+            ok
+        }
+    }
     pub(crate) fn retained_gv100_p0(&self) -> Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State> {
         unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_p0.get() }
     }
@@ -947,6 +1024,9 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
+                gv100_silicon_uuid: Cell::new(None),
+                gv100_slot_owned: Cell::new(false),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
             })
@@ -984,27 +1064,17 @@ impl KernelGpu {
                 return Err(-5);
             }
         }
-        let pending_p0 = self.retained_gv100_p0.get();
-        let pending_volt = self.retained_gv100_pmu_volt.get();
-        if pending_p0.is_some() || pending_volt.is_some() {
-            let dsn = if self.pci_dsn != 0 {
-                self.pci_dsn
-            } else {
-                unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) }
-            };
-            let retained = match self.pci_identity {
-                Some(id) => retain_gv100_recovery_for_identity(
-                    id,
-                    dsn,
-                    self.boot.boot0,
-                    pending_p0,
-                    pending_volt,
-                ),
-                None => false,
-            };
-            if !retained {
-                // Never free the only copy of an unrestored GV100 P0/VOLT baseline if retention failed.
-                return Err(-5);
+        // Hand off any still-owned GV100 recovery slot once if removal did not already
+        // consume it (e.g. direct close without `nv_rs_gpu_retry_gv100_p0_restore`).
+        // Because capacity is pre-reserved before any P0/VOLT write and ownership is
+        // guarded by `gv100_owner_gen`, this releases clean reservations, preserves pending
+        // state without blocking DMA teardown, and can never republish after a newer owner
+        // has claimed the slot.
+        if self.gv100_slot_owned.replace(false) {
+            let pending_p0 = self.retained_gv100_p0.take();
+            let pending_volt = self.retained_gv100_pmu_volt.take();
+            if let Some(id) = self.pci_identity {
+                handoff_gv100_recovery_at_removal(id, self.gv100_owner_gen, pending_p0, pending_volt);
             }
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
@@ -1084,6 +1154,18 @@ impl KernelGpu {
                 self.gp100_hbm_baseline,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gv100_owner_gen),
+                self.gv100_owner_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gv100_silicon_uuid),
+                self.gv100_silicon_uuid,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gv100_slot_owned),
+                self.gv100_slot_owned,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_p0),
                 self.retained_gv100_p0,
             );
@@ -1138,12 +1220,25 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 Ordering::Acquire,
             );
         }
-        let (retained_p0, retained_volt) = load_retained_gv100_recovery_verified(id, dsn, boot0);
-        if retained_p0.is_some() {
-            (*storage).retained_gv100_p0.set(retained_p0);
-        }
-        if retained_volt.is_some() {
-            (*storage).retained_gv100_pmu_volt.set(retained_volt);
+        if boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
+            && has_retained_gv100_recovery_for_bdf(id)
+        {
+            let silicon_uuid = read_or_cached_gv100_silicon_uuid(storage);
+            let (retained_p0, retained_volt, claimed) = claim_retained_gv100_recovery_on_probe(
+                id,
+                silicon_uuid,
+                boot0,
+                (*storage).gv100_owner_gen,
+            );
+            if claimed {
+                (*storage).gv100_slot_owned.set(true);
+                if retained_p0.is_some() {
+                    (*storage).retained_gv100_p0.set(retained_p0);
+                }
+                if retained_volt.is_some() {
+                    (*storage).retained_gv100_pmu_volt.set(retained_volt);
+                }
+            }
         }
         0
     }
@@ -1462,16 +1557,20 @@ fn clear_retained_gp100_baseline(id: PciIdentity) {
 #[derive(Clone, Copy)]
 struct RetainedGv100Slot {
     bdf_key: u64,
-    dsn: u64,
+    owner_gen: u64,
+    silicon_uuid: [u8; 16],
     boot0: u32,
+    reserved: bool,
     p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     pmu_volt: Option<PendingPmuVoltRestore>,
 }
 
 const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
     bdf_key: 0,
-    dsn: 0,
+    owner_gen: 0,
+    silicon_uuid: [0u8; 16],
     boot0: 0,
+    reserved: false,
     p0_baseline: None,
     pmu_volt: None,
 };
@@ -1481,9 +1580,15 @@ unsafe impl Sync for RetainedGv100Table {}
 
 /// Module-lifetime table (32 slots, matching `RETAINED_GP100_BASELINES`) preserving
 /// unrestored GV100 P0 baselines and pending PMU VOLT rollbacks across `KernelGpu`
-/// destruction and PCI removal/re-probe. Recovery on re-probe requires a verified
-/// non-zero PCIe Device Serial Number (DSN) and matching `PMC_BOOT_0` so a replacement
-/// card at the same PCI BDF can never inherit another card's P0 or voltage record.
+/// destruction and PCI removal/re-probe.
+///
+/// GV100 cards do not expose a PCIe Device Serial Number capability (`pci_get_dsn() == 0`),
+/// so physical die identity is verified via the 128-bit BAR0 silicon fuse UUID
+/// (`try_compute_gpu_uuid_from_fuses`, non-zero) plus `PMC_BOOT_0`. Capacity is reserved
+/// before any P0/VOLT write, and every slot mutation/handoff is authorized by monotonic
+/// `owner_gen` so a superseded removed owner can never republish or clear a record after
+/// a newer probe has claimed it.
+static NEXT_GV100_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
 static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
@@ -1506,101 +1611,226 @@ impl Drop for Gv100RetentionGuard {
     }
 }
 
-fn retain_gv100_recovery_for_identity(
+unsafe fn read_or_cached_gv100_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 16]> {
+    unsafe {
+        if let Some(u) = (*gpu).gv100_silicon_uuid.get() {
+            return Some(u);
+        }
+        let pci = (*gpu).pci.as_ptr();
+        let computed = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
+            let mut v = 0u32;
+            (nv_rs_pci_read32(pci, off, &mut v) == 0).then_some(v)
+        })
+        .filter(|u| *u != [0u8; 16]);
+        if computed.is_some() {
+            (*gpu).gv100_silicon_uuid.set(computed);
+        }
+        computed
+    }
+}
+
+fn has_retained_gv100_recovery_for_bdf(id: PciIdentity) -> bool {
+    let key = gp100_bdf_key(id);
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
+    slots.iter().any(|slot| slot.bdf_key == key)
+}
+
+fn is_gv100_slot_owned_by(id: PciIdentity, owner_gen: u64) -> bool {
+    let key = gp100_bdf_key(id);
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
+    slots
+        .iter()
+        .any(|slot| slot.bdf_key == key && slot.owner_gen == owner_gen && slot.reserved)
+}
+
+/// Reserves a recovery slot for `owner_gen` before any GV100 P0 or PMU VOLT write.
+///
+/// Rejects zero/unverifiable `silicon_uuid`, refuses if a newer owner superseded
+/// `owner_gen`, and returns `(false, None, None)` if all 32 slots are occupied by
+/// other BDFs so callers leave the GPU untuned instead of risking an unrecoverable close.
+fn reserve_gv100_recovery_slot_for_owner(
     id: PciIdentity,
-    dsn: u64,
+    silicon_uuid: [u8; 16],
     boot0: u32,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
-    pmu_volt: Option<PendingPmuVoltRestore>,
-) -> bool {
+    owner_gen: u64,
+) -> (
+    bool,
+    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<PendingPmuVoltRestore>,
+) {
+    if silicon_uuid == [0u8; 16] || owner_gen == 0 {
+        return (false, None, None);
+    }
     let key = gp100_bdf_key(id);
     let _guard = Gv100RetentionGuard::lock();
     let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
-    if p0_baseline.is_none() && pmu_volt.is_none() {
-        for slot in slots.iter_mut() {
-            if slot.bdf_key == key {
-                *slot = EMPTY_RETAINED_GV100;
-                break;
-            }
-        }
-        return true;
-    }
     for slot in slots.iter_mut() {
         if slot.bdf_key == key {
-            slot.dsn = dsn;
-            slot.boot0 = boot0;
-            slot.p0_baseline = p0_baseline;
-            slot.pmu_volt = pmu_volt;
-            return true;
+            if slot.owner_gen > owner_gen {
+                return (false, None, None);
+            }
+            if slot.silicon_uuid == silicon_uuid && slot.boot0 == boot0 {
+                slot.owner_gen = owner_gen;
+                slot.reserved = true;
+                return (true, slot.p0_baseline, slot.pmu_volt);
+            }
+            // Verified different physical die at the same BDF: replace stale slot.
+            *slot = RetainedGv100Slot {
+                bdf_key: key,
+                owner_gen,
+                silicon_uuid,
+                boot0,
+                reserved: true,
+                p0_baseline: None,
+                pmu_volt: None,
+            };
+            return (true, None, None);
         }
     }
     for slot in slots.iter_mut() {
         if slot.bdf_key == 0 {
             *slot = RetainedGv100Slot {
                 bdf_key: key,
-                dsn,
+                owner_gen,
+                silicon_uuid,
                 boot0,
-                p0_baseline,
-                pmu_volt,
+                reserved: true,
+                p0_baseline: None,
+                pmu_volt: None,
             };
-            return true;
+            return (true, None, None);
         }
     }
-    false
+    (false, None, None)
 }
 
-/// Imports retained GV100 P0 / PMU VOLT recovery state ONLY when the newly probed
-/// device presents a verified non-zero PCIe DSN matching the retained record and the
-/// same `PMC_BOOT_0`. Otherwise retires the stale BDF record so it is never applied to
-/// a replacement card.
-fn load_retained_gv100_recovery_verified(
+/// Claims a waiting GV100 recovery record on re-probe ONLY when `silicon_uuid` is
+/// verified non-zero and matches `slot.silicon_uuid` and `slot.boot0`.
+///
+/// - When `silicon_uuid` is `None` or `[0; 16]` (unverifiable read): keeps the verified
+///   record intact, blocks replay, and returns `(None, None, false)`.
+/// - When `silicon_uuid` is verified non-zero and matches: transfers `owner_gen` once
+///   to the new owner (invalidating any superseded old owner) and returns `(p0, volt, true)`.
+/// - When `silicon_uuid` is verified non-zero and mismatches (or `boot0` mismatches):
+///   retires the stale BDF record so a replacement card never inherits it.
+fn claim_retained_gv100_recovery_on_probe(
     id: PciIdentity,
-    dsn: u64,
+    silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
+    owner_gen: u64,
 ) -> (
     Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     Option<PendingPmuVoltRestore>,
+    bool,
 ) {
     let key = gp100_bdf_key(id);
     let _guard = Gv100RetentionGuard::lock();
     let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
     for slot in slots.iter_mut() {
         if slot.bdf_key == key {
-            if dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0 {
-                return (slot.p0_baseline, slot.pmu_volt);
+            let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
+                // Unverifiable identity: preserve the verified record and block replay.
+                return (None, None, false);
+            };
+            if slot.owner_gen > owner_gen {
+                return (None, None, false);
+            }
+            if slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+                slot.owner_gen = owner_gen;
+                slot.reserved = true;
+                return (slot.p0_baseline, slot.pmu_volt, true);
             }
             *slot = EMPTY_RETAINED_GV100;
-            return (None, None);
+            return (None, None, false);
         }
     }
-    (None, None)
+    (None, None, false)
+}
+
+/// Updates the pending payload in `owner_gen`'s reserved slot without releasing the
+/// reservation (keeping capacity guaranteed for subsequent runtime sessions on this
+/// device). A superseded or non-owning caller cannot mutate the slot.
+fn update_gv100_recovery_for_owner(
+    id: PciIdentity,
+    owner_gen: u64,
+    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    pmu_volt: Option<PendingPmuVoltRestore>,
+) -> bool {
+    let key = gp100_bdf_key(id);
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == key {
+            if slot.owner_gen != owner_gen {
+                return false;
+            }
+            slot.p0_baseline = p0_baseline;
+            slot.pmu_volt = pmu_volt;
+            return true;
+        }
+    }
+    false
+}
+
+/// Final one-time handoff when `owner_gen` leaves hardware (PCI removal or close):
+/// - If no state is pending, frees the reserved slot cleanly.
+/// - If P0 or PMU VOLT state remains pending, marks `reserved = false` and leaves the
+///   verified record durable for a matching re-probe.
+/// - If a newer owner already claimed the slot (`slot.owner_gen != owner_gen`), does
+///   nothing so a retired owner can never republish or clobber a newer owner's state.
+fn handoff_gv100_recovery_at_removal(
+    id: PciIdentity,
+    owner_gen: u64,
+    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    pmu_volt: Option<PendingPmuVoltRestore>,
+) {
+    let key = gp100_bdf_key(id);
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == key {
+            if slot.owner_gen != owner_gen {
+                return;
+            }
+            if p0_baseline.is_none() && pmu_volt.is_none() {
+                *slot = EMPTY_RETAINED_GV100;
+            } else {
+                slot.p0_baseline = p0_baseline;
+                slot.pmu_volt = pmu_volt;
+                slot.reserved = false;
+            }
+            return;
+        }
+    }
 }
 
 unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
     unsafe {
+        if !(*gpu).gv100_slot_owned.get() {
+            return false;
+        }
+        let Some(id) = (*gpu).pci_identity else {
+            return false;
+        };
         let p0 = (*gpu).retained_gv100_p0.get();
         let volt = (*gpu).retained_gv100_pmu_volt.get();
-        let Some(id) = (*gpu).pci_identity else {
-            return p0.is_none() && volt.is_none();
-        };
-        let dsn = if (*gpu).pci_dsn != 0 {
-            (*gpu).pci_dsn
-        } else {
-            nv_rs_pci_dsn((*gpu).pci.as_ptr())
-        };
-        retain_gv100_recovery_for_identity(id, dsn, (*gpu).boot.boot0, p0, volt)
+        update_gv100_recovery_for_owner(id, (*gpu).gv100_owner_gen, p0, volt)
     }
 }
 
 /// Retries restoring any retained GV100 P0 baseline during device teardown while the PCI
-/// operation mutex is held and BAR0 is still mapped, and durably persists any still-pending
-/// GV100 P0 baseline or PMU VOLT rollback in `RETAINED_GV100_RECOVERY`.
+/// operation mutex is held and BAR0 is still mapped, then hands off any remaining pending
+/// P0 baseline or PMU VOLT rollback once into `RETAINED_GV100_RECOVERY` (consuming the
+/// removing owner's local copy so a delayed final `close_resources` can never republish
+/// stale state after a re-probe) or frees the reservation when completely clean.
 ///
 /// Returns:
 /// - `0` when no GV100 P0 or PMU VOLT recovery remains pending;
-/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline retained);
+/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline handed off);
 /// - `-11` (`-EAGAIN`) when P0 clocks are restored but a raised PMU VOLT override still
-///   awaits a live PMU session to step voltage back down (rollback record retained).
+///   awaits a live PMU session to step voltage back down (rollback record handed off).
 /// # Safety
 /// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
 /// before `nv_rs_pci_mark_removed` tears down register access.
@@ -1621,9 +1851,13 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 (*storage).retained_gv100_p0.set(None);
             }
         }
-        let rem_p0 = (*storage).retained_gv100_p0.get();
-        let rem_volt = (*storage).retained_gv100_pmu_volt.get();
-        let _ = sync_durable_gv100_recovery(storage);
+        let rem_p0 = (*storage).retained_gv100_p0.take();
+        let rem_volt = (*storage).retained_gv100_pmu_volt.take();
+        if (*storage).gv100_slot_owned.replace(false) {
+            if let Some(id) = (*storage).pci_identity {
+                handoff_gv100_recovery_at_removal(id, (*storage).gv100_owner_gen, rem_p0, rem_volt);
+            }
+        }
         if rem_p0.is_some() {
             -5
         } else if rem_volt.is_some() {
@@ -2059,7 +2293,7 @@ mod pm_tests {
     }
 
     #[test]
-    fn gv100_durable_recovery_retains_p0_and_pmu_volt_independently_by_dsn() {
+    fn gv100_durable_recovery_enforces_identity_owner_gen_and_capacity() {
         let id = PciIdentity {
             domain: 0,
             bus: 0xfe,
@@ -2067,7 +2301,14 @@ mod pm_tests {
             function: 0,
             is_virtfn: false,
         };
-        let dsn = 0x1122_3344_5566_7788u64;
+        let uuid_a = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01,
+        ];
+        let uuid_b = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x02,
+        ];
         let boot0 = nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100;
         let saved_p0 = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
             vid_pwm0: nv_rs_core::gpu::gv100_p0_boost::P0_VID_PERIOD,
@@ -2081,71 +2322,122 @@ mod pm_tests {
             tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
         };
         let pending_volt = PendingPmuVoltRestore {
-            cur_uv: 800_000,
-            target_uv: 718_750,
+            cur_uv: 950_000,
+            target_uv: 830_000,
         };
 
-        // 1) Retaining both P0 and PMU VOLT survives lookup for the exact same physical GPU.
-        assert!(retain_gv100_recovery_for_identity(
+        // 1) Zero/unverifiable identity is never accepted for durable reservation.
+        assert_eq!(
+            reserve_gv100_recovery_slot_for_owner(id, [0u8; 16], boot0, 10),
+            (false, None, None)
+        );
+
+        // 2) Owner 10 reserves slot, records P0 + PMU VOLT, and hands off at removal.
+        assert_eq!(
+            reserve_gv100_recovery_slot_for_owner(id, uuid_a, boot0, 10),
+            (true, None, None)
+        );
+        assert!(update_gv100_recovery_for_owner(
             id,
-            dsn,
-            boot0,
+            10,
             Some(saved_p0),
             Some(pending_volt),
         ));
-        let (got_p0, got_volt) = load_retained_gv100_recovery_verified(id, dsn, boot0);
+        handoff_gv100_recovery_at_removal(id, 10, Some(saved_p0), Some(pending_volt));
+
+        // 3) Unverifiable re-probe (None / zero UUID) blocks replay AND preserves the verified
+        //    record; closing that non-owning probe cannot clear or overwrite the slot.
+        assert_eq!(
+            claim_retained_gv100_recovery_on_probe(id, None, boot0, 11),
+            (None, None, false)
+        );
+        handoff_gv100_recovery_at_removal(id, 11, None, None);
+        assert!(has_retained_gv100_recovery_for_bdf(id));
+
+        // 4) Matching re-probe (Owner 12) claims ownership and imports both P0 and PMU VOLT;
+        //    clearing P0 alone preserves PMU VOLT.
+        let (got_p0, got_volt, claimed) =
+            claim_retained_gv100_recovery_on_probe(id, Some(uuid_a), boot0, 12);
+        assert!(claimed);
         assert_eq!(got_p0.map(|s| s.orig_ndiv), Some([74; 4]));
         assert_eq!(got_volt, Some(pending_volt));
-
-        // 2) Clearing P0 alone (e.g. after removal-time P0 retry) MUST keep PMU VOLT pending.
-        assert!(retain_gv100_recovery_for_identity(
+        assert!(update_gv100_recovery_for_owner(
             id,
-            dsn,
-            boot0,
+            12,
             None,
-            Some(pending_volt),
+            Some(pending_volt)
         ));
-        let (got_p0, got_volt) = load_retained_gv100_recovery_verified(id, dsn, boot0);
-        assert!(got_p0.is_none());
-        assert_eq!(got_volt, Some(pending_volt));
 
-        // 3) Re-probing a replacement GPU (mismatched DSN, absent DSN, or different silicon)
-        //    must reject and retire the stale BDF record rather than inheriting it.
-        assert_eq!(
-            load_retained_gv100_recovery_verified(id, dsn ^ 1, boot0),
-            (None, None)
-        );
-        assert_eq!(
-            load_retained_gv100_recovery_verified(id, dsn, boot0),
-            (None, None)
-        );
-
-        assert!(retain_gv100_recovery_for_identity(
+        // 5) Superseded old owner (Owner 10) can NEVER republish stale P0 or clear Owner 12's slot.
+        assert!(!update_gv100_recovery_for_owner(
             id,
-            dsn,
-            boot0,
+            10,
             Some(saved_p0),
-            None,
+            None
         ));
-        assert_eq!(
-            load_retained_gv100_recovery_verified(id, 0, boot0),
-            (None, None)
-        );
+        handoff_gv100_recovery_at_removal(id, 10, Some(saved_p0), Some(pending_volt));
+        assert!(is_gv100_slot_owned_by(id, 12));
 
-        // 4) Clearing both P0 and PMU VOLT frees the durable slot cleanly.
-        assert!(retain_gv100_recovery_for_identity(
-            id,
-            dsn,
-            boot0,
-            Some(saved_p0),
-            Some(pending_volt),
-        ));
-        assert!(retain_gv100_recovery_for_identity(
-            id, dsn, boot0, None, None
-        ));
+        // Owner 12 finishes rollback cleanly and frees the slot at removal.
+        handoff_gv100_recovery_at_removal(id, 12, None, None);
+        assert!(!has_retained_gv100_recovery_for_bdf(id));
+        // Even AFTER Owner 12 freed the slot, a delayed close from Owner 10 cannot republish!
+        handoff_gv100_recovery_at_removal(id, 10, Some(saved_p0), Some(pending_volt));
+        assert!(!has_retained_gv100_recovery_for_bdf(id));
+
+        // 6) Verified replacement card (uuid_b) retires a stale uuid_a record without replaying it.
         assert_eq!(
-            load_retained_gv100_recovery_verified(id, dsn, boot0),
-            (None, None)
+            reserve_gv100_recovery_slot_for_owner(id, uuid_a, boot0, 13),
+            (true, None, None)
         );
+        handoff_gv100_recovery_at_removal(id, 13, Some(saved_p0), None);
+        assert_eq!(
+            claim_retained_gv100_recovery_on_probe(id, Some(uuid_b), boot0, 14),
+            (None, None, false)
+        );
+        assert!(!has_retained_gv100_recovery_for_bdf(id));
+
+        // 7) Full 32-slot recovery table rejects a 33rd BDF before tuning instead of failing close.
+        for i in 0u8..32 {
+            let slot_id = PciIdentity {
+                domain: 0x00ff,
+                bus: i,
+                slot: 0,
+                function: 0,
+                is_virtfn: false,
+            };
+            assert_eq!(
+                reserve_gv100_recovery_slot_for_owner(slot_id, uuid_a, boot0, 100 + u64::from(i)),
+                (true, None, None)
+            );
+        }
+        let overflow_id = PciIdentity {
+            domain: 0x00ff,
+            bus: 32,
+            slot: 0,
+            function: 0,
+            is_virtfn: false,
+        };
+        assert_eq!(
+            reserve_gv100_recovery_slot_for_owner(overflow_id, uuid_a, boot0, 200),
+            (false, None, None)
+        );
+        for i in 0u8..32 {
+            let slot_id = PciIdentity {
+                domain: 0x00ff,
+                bus: i,
+                slot: 0,
+                function: 0,
+                is_virtfn: false,
+            };
+            handoff_gv100_recovery_at_removal(slot_id, 100 + u64::from(i), None, None);
+        }
+        assert!(!has_retained_gv100_recovery_for_bdf(PciIdentity {
+            domain: 0x00ff,
+            bus: 0,
+            slot: 0,
+            function: 0,
+            is_virtfn: false,
+        }));
     }
 }
