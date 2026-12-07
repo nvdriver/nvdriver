@@ -72,10 +72,13 @@ they match stock. Stock references are to the open-gpu-kernel-modules 580.178.04
     loader) and record their behaviour as `src/nvidia/src/profile/v<release>/vectors/*.rs`.
     `tools/driver_profile.py add` generates them for each profile's release (`docs/DRIVER_PROFILES.md`). They
     are data only: generating them for a release tests nothing by itself.
-  - *Rust test coverage.* The tests of `msgq_gmc`, `gsp_gmc` and `nvkv` replay the **615.71.09** vectors
-    (`profile/v615_71_09/vectors/`, included by path) against the Rust code (`cargo test -p nv-rs-core gmc`,
-    `cargo test -p nv-rs-core nvkv`). The vectors of another profile's release are not replayed by any test
-    yet.
+  - *Rust test coverage* (`cargo test -p nv-rs-core gmc`, `cargo test -p nv-rs-core nvkv`):
+    - every profile (615.71.09, 620.85.02, 621.73.03, through `profile::with_profiles!`): the GMCAPI event and
+      drain steps of `vectors/gmcapi.rs` (`gmcapi_events_and_drains_match_every_profile`) and the system-info
+      calls of `vectors/sysinfo.rs` (the `gsp_gmc` tests), each replayed under its own profile;
+    - **615.71.09** only (`profile/v615_71_09/vectors/`, included by path): the GMCAPI request steps
+      (`gmcapi_matches_reference_trace`; 620.85.02 changed `gpuSendGmcRpc_KERNEL`, not ported yet) and the
+      `msgq_gmc` and `nvkv` vectors.
 
 ## Fuzz / property tests
 

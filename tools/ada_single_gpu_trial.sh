@@ -8,8 +8,8 @@
 #   bash tools/ada_single_gpu_trial.sh prepare      normal boot, as the desktop user (uses sudo for
 #                                                   /lib/firmware only); offline gate
 #                                                   (tools/validate_all.sh --offline, reused for the
-#                                                   same clean commit; `run` refuses without a pass
-#                                                   for the prepared revision), builds, downloads, checks
+#                                                   same clean commit and kernel; `run` refuses without a
+#                                                   pass for the prepared tree), builds, downloads, checks
 #   sudo bash tools/ada_single_gpu_trial.sh run     test boot only (see below); asks for "YES"
 #   bash tools/ada_single_gpu_trial.sh report       normal boot again; summary + tarball to share
 #   sudo bash tools/ada_single_gpu_trial.sh reboot  sysrq restart (for NO_REBOOT=1 runs over SSH)
@@ -39,6 +39,8 @@
 #   tools/cuda_parity_suite.c                          only if cuda_basic.py round-tripped its data
 #   tools/perf_bench.py (3 runs, no llama.cpp)         only if SKIP_PERF != 1 and the parity suite
 #                                                      passed; a failed perf run ends the series
+# result=pass in summary.txt means every step completed; it is no parity verdict (the stock reference results
+# are kept beside the run, in RUN/reference, for comparing afterwards).
 # The kernel log is streamed to disk the whole time. After every step: taint and stuck-task check; a
 # new oops/soft-lockup/machine-check taint or a task stuck in uninterruptible sleep stops the
 # remaining steps, and so does a timeout. A separate watchdog restarts the machine through sysrq
@@ -109,9 +111,18 @@ case "$GSP_RM" in
     615) INSMOD_ARGS="$INSMOD_ARGS ga10x_gsp_rm=615.71.09 driver_version=615.71.09" ;;
     *) echo "ABORT: GSP_RM must be 580 (580.178.04) or 615 (615.71.09)" >&2; exit 1 ;;
 esac
-# EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1"
+# EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1". The ones
+# that select the release, the userspace interface or the GPU are the mode's own and cannot be overridden.
+for _p in ${EXTRA_INSMOD:-}; do
+    case "${_p%%=*}" in
+        ga10x_gsp_rm|driver_version|gsp_abi|ga10x_gsp|pci_target)
+            echo "ABORT: EXTRA_INSMOD must not set ${_p%%=*} (GSP_RM selects the release)" >&2; exit 1 ;;
+    esac
+done
 [ -z "${EXTRA_INSMOD:-}" ] || INSMOD_ARGS="$INSMOD_ARGS $EXTRA_INSMOD"
 export GSP_RM   # the namespace child (__ns) picks the userspace by it
+NO_REBOOT=${NO_REBOOT:-0}
+export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1 either
 FW615_DIR=$FW_ROOT/nvidia/615.71.09
 FW615_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
@@ -310,13 +321,16 @@ check_userspace615() {
 
 # AGENTS.md section 1.4: tools/validate_all.sh passes on this tree before anything runs on hardware (prepare's
 # reference run included). --offline: its live step would insmod nvidia_rs here, which the trial does itself.
-# A pass is reused for the same clean commit (the gate takes long); a dirty tree is validated every time.
-# There is no way to skip it: `run` refuses unless the config records a pass for the prepared revision.
+# A pass is reused for the same clean commit and kernel (the gate takes long); a tree with uncommitted or untracked
+# files is validated every time. There is no way to skip it: `run` refuses unless the config records a pass for the
+# tree and kernel the module was built from.
 offline_gate() {
     local rev
-    rev=$(git -C "$REPO" describe --always --dirty --abbrev=12)
+    rev=$(gate_key)
     [ "${SKIP_OFFLINE_GATE:-0}" = 0 ] || die "SKIP_OFFLINE_GATE is not supported: the offline gate has to pass before any hardware run (AGENTS.md 1.4)"
-    if [ "${rev%-dirty}" = "$rev" ] && [ "$(cat "$PREP/validate.ok" 2>/dev/null)" = "passed $rev" ]; then
+    # reused only for a tree with nothing uncommitted or untracked (the build below uses the same tree) and the
+    # same target kernel
+    if [ "${rev%-dirty *}" = "$rev" ] && [ "$(cat "$PREP/validate.ok" 2>/dev/null)" = "passed $rev" ]; then
         log "== offline gate: passed before for $rev ($PREP/validate.txt)"
         return 0
     fi
@@ -326,6 +340,15 @@ offline_gate() {
         || die "the offline gate failed (see $PREP/validate.txt and $REPO/target/validate-logs/): no hardware run before it passes"
     ! grep -q '^FAIL ' "$PREP/validate.txt" || die "the offline gate reported FAIL steps (see $PREP/validate.txt)"
     printf 'passed %s\n' "$rev" > "$PREP/validate.ok"
+}
+
+# What a pass of the offline gate is bound to: the commit (`-dirty` with any uncommitted or untracked file) and the
+# kernel the module is built for.
+gate_key() {
+    local rev
+    rev=$(git -C "$REPO" describe --always --dirty --abbrev=12)
+    [ -z "$(git -C "$REPO" status --porcelain --untracked-files=normal 2>/dev/null)" ] || rev="${rev%-dirty}-dirty"
+    echo "$rev $(uname -r)"
 }
 
 worst_case_minutes() {
@@ -340,6 +363,24 @@ worst_case_minutes() {
     [ "${SKIP_PERF:-0}" = 1 ] || perf=$(( PERF_RUNS * (B_PERF + 70) ))
     echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
               + 7 * 70 + perf + 240 + 59) / 60 ))
+}
+
+# The reference run's health gate (AGENTS.md section 2): new oops/machine-check/soft-lockup taint bits or a task
+# stuck in uninterruptible sleep stop it before anything else opens /dev/nvidia*; output written so far stays.
+ref_healthy() { # ref_healthy WHEN
+    local t new stuck
+    t=$(cat /proc/sys/kernel/tainted)
+    new=$(( t & ~REF_TAINT0 & TAINT_STOP_MASK ))
+    stuck=$(stuck_pids | tr '\n' ' ')
+    { [ "$new" -eq 0 ] && [ -z "${stuck// /}" ]; } \
+        || die "kernel unhealthy $1 (tainted $t, new bits $new, stuck tasks [${stuck}]): reference run stopped; do not open /dev/nvidia* again in this boot"
+}
+# A timed-out reference step is a stop signal, not something to go past.
+ref_check() { # ref_check WHAT RC
+    case "$2" in
+        124|137) die "reference $1 timed out (rc $2): reference run stopped (partial output kept in $PREP); check the driver's health before anything else opens /dev/nvidia*" ;;
+    esac
+    ref_healthy "after the reference $1"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -449,23 +490,33 @@ prepare() {
 
     log "== reference run on the installed driver ($(head -n 1 /proc/driver/nvidia/version 2>/dev/null))"
     local cu12 rc
+    # the references are a set from this run only: none of an earlier prepare survives (the recorder appends, and
+    # SKIP_PERF=1 writes no perf files)
+    for f in $REF_FILES; do rm -f "$PREP/$f"; done
+    # AGENTS.md section 2: a healthy kernel before the installed driver is opened, and after each step
+    REF_TAINT0=$(cat /proc/sys/kernel/tainted)
+    ref_healthy "before the reference run"
     # the stock CPU-RM's FB split (reserved heap and its owners, region table, heap size), before any CUDA load
     timeout -k 10 60 python3 "$REPO/tools/probe_fb_stats.py" > "$PREP/reference-fb-stats.json" 2> "$PREP/reference-fb-stats.err"
     rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference FB stats probe failed (rc $rc)"
+    ref_check "FB stats probe" "$rc"
     # the stock driver's ioctls for the same CUDA load and nvidia-smi -q the 615 run records, in the card's
     # current ECC mode (the run's captures are compared with these)
     NV_CAPTURE_OUT="$PREP/reference-capture-cuda-basic.jsonl" LD_PRELOAD="$PREP/nv_ioctl_capture.so" \
         timeout -k 10 300 python3 "$REPO/tools/ioctl_capture/cuda_basic.py" > "$PREP/reference-cuda-basic.out" 2>&1
     rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference cuda_basic.py capture failed (rc $rc)"
+    ref_check "cuda_basic.py capture" "$rc"
     if command -v nvidia-smi > /dev/null; then
         NV_CAPTURE_OUT="$PREP/reference-capture-smi-q.jsonl" LD_PRELOAD="$PREP/nv_ioctl_capture.so" \
             timeout -k 10 120 nvidia-smi -q > "$PREP/reference-smi-q.out" 2>&1
         rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference nvidia-smi -q capture failed (rc $rc)"
+        ref_check "nvidia-smi -q capture" "$rc"
     fi
     cu12=$(ls -d "$PREP"/cu12libs/nvidia/*/lib | paste -sd: -)
     LD_LIBRARY_PATH=$cu12 timeout -k 10 900 "$PREP/cuda-parity-suite" "$PREP/native_hello.ptx" "$bdf" \
         > "$PREP/reference-parity.json" 2> "$PREP/reference-parity.err"
     rc=$?; [ "$rc" -eq 0 ] || log "WARN: reference parity run failed (rc $rc)"
+    ref_check "parity run" "$rc"
     if [ "${SKIP_PERF:-0}" != 1 ]; then
         : > "$PREP/reference-perf.jsonl"
         local t0 took
@@ -475,6 +526,7 @@ prepare() {
                 2>> "$PREP/reference-perf.err"
             rc=$?; took=$(( $(now) - t0 ))
             [ "$rc" -eq 0 ] || log "WARN: reference perf run $n failed (rc $rc)"
+            ref_check "perf run $n" "$rc"
             [ "$took" -le $(( B_PERF / 2 )) ] \
                 || log "WARN: reference perf run $n took ${took}s, more than half the trial budget of ${B_PERF}s; consider SKIP_PERF=1"
         done
@@ -490,6 +542,8 @@ prepare() {
         # the driver the reference results were recorded on: a run is compared only with its own release's
         echo "REF_DRIVER=$(ref_release)"
         echo "OFFLINE_GATE=$(cat "$PREP/validate.ok" 2>/dev/null || echo none)"
+        # the tree and kernel as they are after the build: `run` refuses unless the gate passed for exactly these
+        echo "GATE_KEY=$(gate_key)"
     } > "$CONF"
     sync  # the module, the firmware and the references on disk before the test boot
     log "prepared. Reference results: $PREP/reference-parity.json, $PREP/reference-perf.jsonl"
@@ -598,11 +652,17 @@ emergency() { # emergency RUNDIR MESSAGE
     sleep 2
     dmesg > "$1/dmesg-emergency.txt" 2>&1
     chown -R "$OWNER": "$1" 2>/dev/null
+    # NO_REBOOT=1 (a run watched over SSH): evidence only, the restart is the operator's (`reboot` subcommand)
+    if [ "${NO_REBOOT:-0}" = 1 ]; then
+        echo "$(date -Iseconds) NO_REBOOT=1: not restarting; restart with: sudo bash $SELF reboot" >> "$1/emergency.txt"
+        return 0
+    fi
     sysrq_reboot
 }
 
 # Runs detached. Disarmed only by RUNDIR/disarm (NO_REBOOT=1 finish, or an interrupt with
-# NO_REBOOT=1); on the reboot path it stays armed so a failed restart still ends in one.
+# NO_REBOOT=1); on the reboot path it stays armed so a failed restart still ends in one. With NO_REBOOT=1 an
+# overrun saves the evidence and restarts nothing.
 watchdog() { # watchdog RUNDIR
     local run=$1 hard dl t sync_pid=""
     hard=$(( $(now) + 3 * 3600 ))
@@ -788,6 +848,11 @@ finish() { # finish REASON [PASSED]; never returns. PASSED=1 only when every ste
 
 run() {
     [ "$(id -u)" = 0 ] || die "run needs root: sudo bash $SELF run"
+    # one trial per host: held (fd 9, inherited by the watchdog and the log streamer) until the machine restarts
+    # or the run ends; a second `run` stops here, before it can arm a watchdog of its own
+    command -v flock > /dev/null || die "flock (util-linux) is required"
+    exec 9> /run/nvrs-ada-trial.lock || die "cannot open /run/nvrs-ada-trial.lock"
+    flock -n 9 || die "another trial is running on this host (/run/nvrs-ada-trial.lock)"
     [ -f "$CONF" ] || die "$CONF missing; run 'bash $SELF prepare' in a normal boot first (or set NVRS_BASE)"
     local krel ko_sha m tok list b f holders
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
@@ -795,8 +860,8 @@ run() {
     sha_ok "$PREP/nvidia_rs.ko" "$ko_sha" || die "$PREP/nvidia_rs.ko changed since prepare"
     # AGENTS.md 1.4: no hardware work without a passed offline gate for the revision the module was built from
     case "$(cfg OFFLINE_GATE)" in
-        "passed $(cfg GIT_REV)") ;;
-        *) die "offline gate for this build is '$(cfg OFFLINE_GATE)', not 'passed $(cfg GIT_REV)': rerun prepare (it runs tools/validate_all.sh --offline)" ;;
+        "passed $(cfg GATE_KEY)") ;;
+        *) die "offline gate for this build is '$(cfg OFFLINE_GATE)', not 'passed $(cfg GATE_KEY)' (the tree or kernel changed during prepare?): rerun prepare (it runs tools/validate_all.sh --offline)" ;;
     esac
     list=""   # the kernel honours only the last module_blacklist= on the command line
     for tok in $(cat /proc/cmdline); do
@@ -833,6 +898,9 @@ run() {
     for f in lib/libcuda.so.1 bin/nvidia-smi cuda-parity-suite native_hello.ptx nv_ioctl_capture.so; do
         [ -e "$PREP/$f" ] || die "$PREP/$f missing; rerun prepare"
     done
+    # the benchmark is part of the run unless SKIP_PERF=1 says otherwise: never left out silently
+    [ "${SKIP_PERF:-0}" = 1 ] || [ -f "$PREP/venv-cu128/.ok" ] \
+        || die "the benchmark environment $PREP/venv-cu128 is missing (prepared with SKIP_PERF=1?): rerun prepare, or run with SKIP_PERF=1"
     holders=$(display_holders)
     [ -z "$holders" ] || die "processes hold the display (stop X / the display manager, e.g. sudo sv down <dm>):
 $holders"
@@ -898,13 +966,17 @@ EOF
     # From here on the screen is dark, so any interrupt ends in the restart path.
     trap 'finish "interrupted"' INT TERM
     # The firmware console draws into BAR1 of this GPU; stop it before the driver owns BAR1.
+    local unbound=()
     for f in /sys/class/vtconsole/vtcon*; do
         grep -qi 'frame buffer' "$f/name" 2>/dev/null || continue
         if echo 0 > "$f/bind" && [ "$(cat "$f/bind" 2>/dev/null)" = 0 ]; then
+            unbound+=("$f")
             echo "unbound console: $(cat "$f/name")" >> "$RUN/info.txt"
         else
-            # nothing has touched the GPU yet: no restart needed, but the driver must not share BAR1 with it
-            die_disarmed "could not unbind the framebuffer console $(cat "$f/name" 2>/dev/null); not loading nvidia_rs"
+            # nothing has touched the GPU yet: no restart needed, but the driver must not share BAR1 with it; the
+            # consoles this run unbound (and this one, if its write went through) are bound again for the operator
+            for b in "${unbound[@]}" "$f"; do echo 1 > "$b/bind" 2>/dev/null; done
+            die_disarmed "could not unbind the framebuffer console $(cat "$f/name" 2>/dev/null); not loading nvidia_rs (consoles bound again)"
         fi
     done
     dmesg -n 1
@@ -918,6 +990,7 @@ EOF
     command -v lspci > /dev/null && timeout -k 10 30 lspci -vv -s "$BDF" > "$RUN/lspci-after-insmod.txt" 2>&1
 
     step nodes "$B_NODES" bash -c 'for i in $(seq 60); do [ -c /dev/nvidia-rs-rmapi-ctl ] && ls /dev/nvidia-rs-rmapi-gpu[0-9]* && exit 0; sleep 1; done; ls -l /dev/nvidia-rs-* 2>&1; exit 1'
+    gate "device-node discovery"
     [ "$STEP_RC" -eq 0 ] || finish "device nodes did not appear"
 
     if [ "$GSP_RM" = 615 ]; then
@@ -931,6 +1004,10 @@ EOF
         grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-615.txt" > "$RUN/r615.txt"
         v615=$(r615_verdict "$RUN/dmesg-615.txt")
         [ "$STEP_RC" -eq 0 ] || finish "615: first open failed (nvidia-smi rc $STEP_RC); $v615"
+        # 615 evidence only with positive proof that GSP-RM 615 runs under the 615 RM API: a fallback to 580 (or
+        # a GPU that was not published by the GMC path) stops here instead of running under the 615 label
+        grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up; GPU published' "$RUN/dmesg-615.txt" \
+            || finish "615: nvidia-smi ran, but the kernel log does not confirm GSP-RM 615 with its RM API; $v615"
         step smi_L "$B_SMI" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-615-smi-L.jsonl" \
             "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI615" -L
         gate "nvidia-smi -L (615)"
@@ -950,7 +1027,8 @@ EOF
         local cuda_verdict="cuda_basic rc $STEP_RC" passed=0
         if [ "$STEP_RC" -eq 0 ] && grep -q '^roundtrip_match True' "$RUN/capture_cuda_basic.out"; then
             cuda_verdict="$cuda_verdict, host-device round trip OK"
-            # as in 580 mode: the parity suite, then the benchmark (compared with the stock 615 reference)
+            # as in 580 mode: the parity suite, then the benchmark. A pass means every step completed; the stock
+            # reference results are only kept beside the run (RUN/reference) for comparing afterwards
             local cu12 i
             cu12=$(ls -d "$PREP"/cu12libs/nvidia/*/lib 2>/dev/null | paste -sd: -)
             NS_EXTRA_LD=$cu12 step parity "$B_PARITY" "${NS[@]}" "$PREP/cuda-parity-suite" "$PREP/native_hello.ptx" "$BDF"
@@ -960,7 +1038,7 @@ EOF
             # no benchmark after a failed parity run, no further perf run after a failed one (as in 580 mode)
             if [ "$STEP_RC" -ne 0 ]; then
                 cuda_verdict="$cuda_verdict; benchmark not run"
-            elif [ "${SKIP_PERF:-0}" != 1 ] && [ -f "$PREP/venv-cu128/.ok" ]; then
+            elif [ "${SKIP_PERF:-0}" != 1 ]; then
                 for i in $(seq "$PERF_RUNS"); do
                     step "perf$i" "$B_PERF" "${NS[@]}" "$PREP/venv-cu128/bin/python" -c "$(perf_snippet)"
                     gate "perf run $i (615)"
@@ -1006,7 +1084,7 @@ EOF
     # benchmark would only load it further
     local passed=1 failed=""
     [ "$STEP_RC" -eq 0 ] || finish "the parity suite failed (rc $STEP_RC); benchmark not run"
-    if [ "${SKIP_PERF:-0}" != 1 ] && [ -f "$PREP/venv-cu128/.ok" ]; then
+    if [ "${SKIP_PERF:-0}" != 1 ]; then
         for i in $(seq "$PERF_RUNS"); do
             step "perf$i" "$B_PERF" "${NS[@]}" "$PREP/venv-cu128/bin/python" -c "$(perf_snippet)"
             gate "perf run $i"

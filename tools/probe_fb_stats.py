@@ -21,7 +21,9 @@ information` (bdf from `NV0000_CTRL_CMD_GPU_GET_PCI_INFO`, 0x21b); none of them 
 
 The sequence is the one `nvidia-smi -L` issues on the stock 615.71.09 driver (version check, client, probed and
 attached ids, register the device fd, device, subdevice), with the id and PCI queries before the device fd.
-Exit status: 0 when every query succeeded, 1 when the setup failed or no query succeeded, 2 when only some did. Layouts are those of the 615.71.09 headers (compiled
+Exit status: 0 when every query succeeded, 1 when the setup failed or no query succeeded, 2 when only some did, 3
+when its own deadline (`DEADLINE_S`, below the callers' timeout) expired; the JSON written so far is still printed.
+The deadline, like the timeout, cannot end a task in state D. Layouts are those of the 615.71.09 headers (compiled
 offsets: FB_STATS_GET 9728 bytes, cpuFbInfo +32, gspFbInfo +4880, owner entries 24 bytes from +24 with rsvdSize +16;
 FB region entries 56 bytes from +8, regionTag +52; NVOS64 48 bytes). Nothing is written to the GPU.
 """
@@ -29,6 +31,7 @@ import ctypes
 import fcntl
 import json
 import os
+import signal
 import struct
 import sys
 
@@ -161,7 +164,7 @@ def main() -> int:
                                 "compressed": compressed, "iso": iso, "protected": protected,
                                 "tag": struct.unpack_from("<I", raw, at + 52)[0]})
             out["fb_regions"] = regions
-        indices = [8, 9, 0x16, 0x10, 0x0A]
+        indices = [8, 9, 0x16, 0x10, 0x1E]  # ..., HEAP_START (NV2080_CTRL_FB_INFO_INDEX_HEAP_START)
         st, raw = control(ctl, client, sub, 0x20801303, 4 + 8 * 128,
                           struct.pack("<I", len(indices)) + b"".join(struct.pack("<II", i, 0) for i in indices))
         out["fb_info_status"] = st
@@ -197,5 +200,23 @@ def device_minor(bdf: str):
     return None
 
 
+DEADLINE_S = 45
+
+
+class DeadlineExpired(Exception):
+    pass
+
+
+def _expired(_signum, _frame):
+    raise DeadlineExpired
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    signal.signal(signal.SIGALRM, _expired)
+    signal.alarm(DEADLINE_S)
+    try:
+        rc = main()
+    except DeadlineExpired:
+        print(f"probe_fb_stats: deadline of {DEADLINE_S} s expired", file=sys.stderr)
+        rc = 3
+    raise SystemExit(rc)
