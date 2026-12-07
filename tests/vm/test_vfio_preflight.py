@@ -1,6 +1,7 @@
 """Exercise VFIO target checks without opening or binding a GPU."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import fcntl
 from io import StringIO
 import json
 import subprocess
@@ -211,17 +212,22 @@ class VfioGuestTests(unittest.TestCase):
                     self.assertIs(current["timed_out"], expected_timeout)
                     self.assertEqual(current["qemu_launch_error"], expected_error)
 
-    def test_health_refusal_preserves_previous_results_and_preparation_clears_them(self):
-        for taint in (128, 0):
-            with self.subTest(taint=taint), tempfile.TemporaryDirectory() as directory:
+    def test_preflight_and_busy_retries_preserve_results_and_owned_preparation_clears_them(self):
+        for state in ("tainted", "locked", "preparation_failure"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory, ExitStack() as active:
                 root = Path(directory)
-                (root / "taint").write_text(str(taint))
+                (root / "taint").write_text("128" if state == "tainted" else "0")
                 (root / "kvm").touch()
                 (root / "reports").mkdir()
                 report = root / "reports/vfio-guest-0000_b3_00_0-rust.json"
                 report.write_text('{"passed": true}')
                 log = report.with_suffix(".log")
                 log.write_text("previous successful run")
+                if state == "locked":
+                    lock = root / "target/0000_b3_00_0-rust/.run.lock"
+                    lock.parent.mkdir(parents=True)
+                    owner = active.enter_context(lock.open("a"))
+                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 paths = {"/proc/sys/kernel/tainted": root / "taint", "/dev/kvm": root / "kvm"}
                 with (
                     patch.object(sys, "argv", ["run_vfio_guest.py", "--no-rebind"]),
@@ -229,7 +235,7 @@ class VfioGuestTests(unittest.TestCase):
                     patch.object(run_vfio_guest, "OUT", root / "target"),
                     patch.object(run_vfio_guest, "Path", side_effect=paths.__getitem__),
                     patch.object(run_vfio_guest, "validate_device", return_value="vfio-pci"),
-                    patch.object(run_vfio_guest, "build_initramfs", side_effect=RuntimeError("fixture")),
+                    patch.object(run_vfio_guest, "build_initramfs", side_effect=RuntimeError("fixture")) as build,
                     patch.object(run_vfio_guest.shutil, "which", return_value="/fixture/qemu"),
                     patch.object(run_vfio_guest.subprocess, "check_output", return_value=""),
                     patch.object(run_vfio_guest.subprocess, "run"),
@@ -237,7 +243,8 @@ class VfioGuestTests(unittest.TestCase):
                     redirect_stderr(StringIO()),
                 ):
                     self.assertEqual(run_vfio_guest.main(), 1)
-                if taint:
+                if state != "preparation_failure":
+                    build.assert_not_called()
                     self.assertEqual(report.read_text(), '{"passed": true}')
                     self.assertEqual(log.read_text(), "previous successful run")
                 else:

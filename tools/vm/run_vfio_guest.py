@@ -14,6 +14,7 @@ Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gzip
 import json
 import lzma
@@ -1099,9 +1100,6 @@ def main() -> int:
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     out_dir = OUT / tag
-    initramfs_path = out_dir / "initramfs.cpio.gz"
-    log_out = ROOT / f"reports/vfio-guest-{tag}.log"
-    report_out = ROOT / f"reports/vfio-guest-{tag}.json"
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
@@ -1126,6 +1124,26 @@ def main() -> int:
         print(f"ABORT: host timeout with -k support is required at {HOST_TIMEOUT}", file=sys.stderr)
         return 1
 
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with (out_dir / ".run.lock").open("a") as owner:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"ABORT: another VFIO run owns the outputs for {tag}", file=sys.stderr)
+                return 1
+            return run_guest(args, bdfs, drivers, guest_seconds, out_dir)
+    except OSError as err:
+        print(f"ABORT: cannot access VFIO outputs for {tag}: {err}", file=sys.stderr)
+        return 1
+
+
+def run_guest(args, bdfs, drivers, guest_seconds, out_dir):
+    """Prepare the guest and publish its outputs while the caller holds the run lock."""
+    tag = out_dir.name
+    initramfs_path = out_dir / "initramfs.cpio.gz"
+    log_out = ROOT / f"reports/vfio-guest-{tag}.log"
+    report_out = ROOT / f"reports/vfio-guest-{tag}.json"
     try:
         report_out.parent.mkdir(parents=True, exist_ok=True)
         report_out.unlink(missing_ok=True)
@@ -1173,7 +1191,6 @@ def main() -> int:
     qemu_cmd[2:2] = ["--", str(HOST_TIMEOUT), "-k", str(GUEST_KILL_GRACE), str(args.timeout)]
 
     try:
-        out_dir.mkdir(parents=True, exist_ok=True)
         build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
                         mount_block, bool(args.extra_blk), guest_timeout=guest_seconds)
         if [validate_device(bdf, args.no_rebind) for bdf in bdfs] != drivers:
