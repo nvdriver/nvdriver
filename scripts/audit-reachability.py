@@ -27,22 +27,23 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audit_bad_patterns import (  # noqa: E402
-    MODULE_EDGE_RE, line_offsets, mask_test_tokens, production_exclusion, read_sources, test_fixtures,
-    test_mask,
+    MODULE_EDGE_RE, discover_modules, line_offsets, mask_test_tokens, production_exclusion, read_sources,
+    test_fixtures, test_mask,
 )
 
 ITEM_START = r"(?:^|(?<=[;{}]))[ \t]*(?:#\s*!?\s*\[[^]]*\]\s*)*"
 VISIBILITY = r"pub(?:\s*\([^)]*\))?\s+"
+IDENTIFIER = r"(?:r#)?[A-Za-z_]\w*"
 DEF_RE = re.compile(
     ITEM_START + rf"(?P<visibility>{VISIBILITY})(?:(?:const|unsafe|async)\s+)*"
-    r'(?:extern\s+(?:"[^"\n]*"\s+)?)?fn\s+(?P<name>[A-Za-z_]\w*)\s*[(<]',
+    rf'(?:extern\s+(?:"[^"\n]*"\s+)?)?fn\s+(?P<name>{IDENTIFIER})\s*[(<]',
     re.MULTILINE,
 )
-IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+IDENT_RE = re.compile(IDENTIFIER)
 
 IMPORT_RE = re.compile(ITEM_START + rf"(?P<public>{VISIBILITY})?use\b[^;]*;", re.MULTILINE)
-IMPORT_ALIAS_RE = re.compile(r"\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b")
-QUALIFIED_RE = re.compile(r"\b[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)+")
+IMPORT_ALIAS_RE = re.compile(rf"\b({IDENTIFIER})\s+as\s+({IDENTIFIER})\b")
+QUALIFIED_RE = re.compile(rf"\b{IDENTIFIER}(?:\s*::\s*{IDENTIFIER})+")
 
 
 def omit_imports(tokens):
@@ -51,7 +52,7 @@ def omit_imports(tokens):
     def strip_import(match):
         for name, alias in IMPORT_ALIAS_RE.findall(match[0]):
             if alias != "_":
-                aliases.append((match.start(), alias, name, bool(match["public"])))
+                aliases.append((match.start(), alias.removeprefix("r#"), name.removeprefix("r#"), bool(match["public"])))
         return re.sub(r"[^\n]", " ", match[0])
 
     return IMPORT_RE.sub(strip_import, tokens), aliases
@@ -64,6 +65,34 @@ def file_module(path):
     if path.name not in ("lib.rs", "main.rs", "mod.rs"):
         module = (*module, path.stem)
     return parts[:crate_end + 1], module
+
+
+def file_namespaces(files, root, modules):
+    """Assign namespaces from production mod declarations before using path defaults."""
+    roots, routes = modules
+    referred = {edge.target for path in files for edge in routes[path]
+                if not edge.test_only and edge.target in files}
+    namespaces = defaultdict(set)
+
+    def visit(start, crate, module):
+        pending = [(start, module, frozenset())]
+        while pending:
+            path, name, parents = pending.pop()
+            context = crate, name
+            if path in parents or context in namespaces[path]:
+                continue
+            namespaces[path].add(context)
+            for edge in routes[path]:
+                if not edge.test_only and edge.target in files:
+                    pending.append((edge.target, (*name, *edge.names), parents | {path}))
+
+    for path in sorted((files - referred) | (roots & files)):
+        crate, module = file_module(path.relative_to(root))
+        visit(path, crate, () if path in roots else module)
+    for path in sorted(files - namespaces.keys()):
+        if not namespaces[path]:
+            visit(path, *file_module(path.relative_to(root)))
+    return namespaces
 
 
 def inline_module_spans(tokens):
@@ -113,14 +142,16 @@ def scan(root: Path):
     candidates = set(root.glob("src/**/src/**/*.rs"))
     candidates |= set(root.glob("src/nvidia/kernel/**/*.rs"))
     sources = read_sources(sorted(candidates), production=True)
-    fixtures = test_fixtures(sources, root=root)
+    modules = discover_modules(sources, root)
+    fixtures = test_fixtures(sources, root=root, modules=modules)
+    visible_sources = [entry for entry in sources
+                       if not production_exclusion(entry[0], entry[1], entry[2], fixtures, root)]
+    namespaces = file_namespaces({entry[0].resolve() for entry in visible_sources}, root, modules)
     defs: dict[str, list[tuple[Path, int]]] = {}
     refs: Counter[str] = Counter()
     exports = defaultdict(set)
     files = []
-    for path, lines, uncommented, structural, mask in sources:
-        if production_exclusion(path, lines, uncommented, fixtures, root):
-            continue
+    for path, _lines, uncommented, structural, mask in visible_sources:
         visible = "\n".join(mask_test_tokens(structural, mask))
         tokens, imports = omit_imports(visible)
         without_definitions = list(tokens)
@@ -132,26 +163,27 @@ def scan(root: Path):
             start, end = match.span("name")
             if not tokens.startswith("pub", match.start("visibility")) or tokens[start:end] != match["name"]:
                 continue
-            name = match["name"]
+            name = match["name"].removeprefix("r#")
             defs.setdefault(name, []).append((relative_path, bisect_right(offsets, start)))
-            without_definitions[start:end] = " " * len(name)
-        crate, namespace = file_module(relative_path)
+            without_definitions[start:end] = " " * (end - start)
         spans = inline_module_spans(tokens)
-        local_aliases = defaultdict(set)
-        for position, alias, name, public in imports:
-            module = module_at(namespace, spans, position)
-            local_aliases[(*module, alias)].add(name)
-            if public:
-                exports[(crate, *module, alias)].add(name)
-        files.append((crate, namespace, spans, local_aliases, "".join(without_definitions)))
+        code = "".join(without_definitions)
+        for crate, namespace in namespaces[path.resolve()]:
+            local_aliases = defaultdict(set)
+            for position, alias, name, public in imports:
+                module = module_at(namespace, spans, position)
+                local_aliases[(*module, alias)].add(name)
+                if public:
+                    exports[(crate, *module, alias)].add(name)
+            files.append((crate, namespace, spans, local_aliases, code))
 
     for crate, namespace, spans, local_aliases, code in files:
-        refs.update(IDENT_RE.findall(code))
+        refs.update(name.removeprefix("r#") for name in IDENT_RE.findall(code))
         if not exports and not local_aliases:
             continue
         unqualified = list(code) if local_aliases else None
         for match in QUALIFIED_RE.finditer(code):
-            parts = IDENT_RE.findall(match[0])
+            parts = [part.removeprefix("r#") for part in IDENT_RE.findall(match[0])]
             module = module_at(namespace, spans, match.start())
             key = qualified_module(module, parts)
             refs.update(exports.get((crate, *key), ()))
@@ -160,7 +192,7 @@ def scan(root: Path):
         if unqualified is not None:
             for match in IDENT_RE.finditer("".join(unqualified)):
                 module = module_at(namespace, spans, match.start())
-                refs.update(local_aliases.get((*module, match[0]), ()))
+                refs.update(local_aliases.get((*module, match[0].removeprefix("r#")), ()))
 
     return [(name, path, line) for name, sites in sorted(defs.items()) if not refs[name]
             for path, line in sites]

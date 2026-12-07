@@ -27,10 +27,21 @@ import tomllib
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_TREES = (ROOT / "src/nvidia/src", ROOT / "src/common/abi/src")
 BASELINE_DEFAULT = ROOT / "scripts/audit-baseline.json"
+BASELINE_VERSION = 2
+
+
+class Hit(NamedTuple):
+    section: str
+    path: str
+    line: int
+    text: str
+    rule: str
+    matched_source: str
 
 # Modules that are source-tree test support, not runtime code. Their only users
 # are #[cfg(test)] modules (verified by reference search), so production mode
@@ -72,7 +83,7 @@ SECTIONS = {
         r"\bstatic\s+mut\b", r"\bmem\s*::\s*forget\b", r"\bassume_init\s*\(\s*\)",
         r"\bunwrap_unchecked\b", r"\btransmute\b",
     ],
-    "C": [r"#\s*!?\s*\[\s*allow\s*\(", r"#\s*!?\s*\[\s*ignore\b", r"#\s*!?\s*\[\s*deny\s*\("],
+    "C": [],
     "Q": [],
     "L": [r"\blet\s+Ok\s*\("],
     "I": [r"\bunsafe\b"],
@@ -82,6 +93,7 @@ STRICT_SECTIONS = ("P", "B", "U", "C", "Q")
 
 ATTRIBUTE_START_RE = re.compile(r"#\s*(?P<inner>!\s*)?\[")
 ATTRIBUTE_BRACKET_RE = re.compile(r"[\[\]]")
+ATTRIBUTE_NAME_RE = re.compile(r"\s*([A-Za-z_]\w*)\b")
 CFG_RE = re.compile(r"\s*cfg\s*\((?P<predicate>.*)\)\s*", re.DOTALL)
 IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_']")
 KEEPALIVE_CALLEE_RE = re.compile(
@@ -255,30 +267,45 @@ def lex_rust_lines(lines) -> tuple[list[str], list[str]]:
     return uncommented, structural
 
 
-def cfg_requires_test(predicate):
-    """Return true when no alternative enables the item outside tests."""
-    predicate = predicate.strip().rstrip(",").strip()
-    if predicate == "test":
-        return True
-    group = re.fullmatch(r"(all|any)\s*\((.*)\)", predicate, re.DOTALL)
-    if not group:
-        return False
-    operator, inner = group.groups()
-    parts = []
-    depth = start = 0
-    for index, char in enumerate(inner):
-        if char == "(":
+def argument_spans(source, start, end):
+    """Yield the nonempty top-level comma-separated argument spans."""
+    depth = 0
+    for index in range(start, end):
+        char = source[index]
+        if char in "([{":
             depth += 1
-        elif char == ")":
+        elif char in ")]}":
             depth -= 1
         elif char == "," and depth == 0:
-            parts.append(inner[start:index])
+            if source[start:index].strip():
+                yield start, index
             start = index + 1
-    if inner[start:].strip():
-        parts.append(inner[start:])
-    return bool(parts) and (any if operator == "all" else all)(
-        cfg_requires_test(part) for part in parts
-    )
+    if source[start:end].strip():
+        yield start, end
+
+
+def cfg_value(predicate, test):
+    """Resolve predicates that depend only on test mode and boolean operators."""
+    predicate = predicate.strip()
+    if predicate == "test":
+        return test
+    group = re.fullmatch(r"(all|any|not)\s*\((.*)\)", predicate, re.DOTALL)
+    if group is None:
+        return None
+    operator, inner = group.groups()
+    values = [cfg_value(inner[lo:hi], test) for lo, hi in argument_spans(inner, 0, len(inner))]
+    if operator == "not":
+        return not values[0] if len(values) == 1 and values[0] is not None else None
+    decisive = operator == "any"
+    if decisive in values:
+        return decisive
+    if None in values:
+        return None
+    return not decisive
+
+
+def cfg_requires_test(predicate):
+    return cfg_value(predicate, False) is False
 
 
 def line_offsets(lines):
@@ -331,8 +358,31 @@ def rust_attributes(source):
             depth += 1 if bracket[0] == "[" else -1
             if depth == 0:
                 end = bracket.end()
-                yield opening.start(), end, bool(opening["inner"]), source[opening.end():bracket.start()]
+                yield opening.start(), end, bool(opening["inner"]), opening.end(), bracket.start()
                 break
+
+
+def attribute_meta(source, start, end, conditions=()):
+    """Yield metadata from an attribute, retaining its enclosing cfg predicates."""
+    name = ATTRIBUTE_NAME_RE.match(source, start, end)
+    if name is None:
+        return
+    if name[1] != "cfg_attr":
+        yield name[1], name.start(1), end, conditions
+        return
+    content = source[name.end():end]
+    group = re.fullmatch(r"\s*\((.*)\)\s*", content, re.DOTALL)
+    if group is None:
+        return
+    begin = name.end() + group.start(1)
+    stop = name.end() + group.end(1)
+    spans = iter(argument_spans(source, begin, stop))
+    predicate = next(spans, None)
+    if predicate is None:
+        return
+    conditions = (*conditions, source[predicate[0]:predicate[1]])
+    for lo, hi in spans:
+        yield from attribute_meta(source, lo, hi, conditions)
 
 
 def inner_cfg_body(source, attribute_start):
@@ -362,13 +412,13 @@ def test_mask(lines, structural=None):
     offsets = line_offsets(structural)
     covered_end = previous_end = 0
     attribute_group_start = 0
-    for start, attr_end, inner, body in rust_attributes(source):
+    for start, attr_end, inner, body_start, body_end in rust_attributes(source):
         if start < covered_end:
             continue
         if inner or previous_end < covered_end or source[previous_end:start].strip():
             attribute_group_start = start
         previous_end = attr_end
-        cfg = CFG_RE.fullmatch(body)
+        cfg = CFG_RE.fullmatch(source[body_start:body_end])
         if cfg is None or not cfg_requires_test(cfg["predicate"]):
             if inner:
                 attribute_group_start = attr_end
@@ -448,9 +498,26 @@ def is_let_else(structural, row, column, end_row, end_column):
     return False
 
 
-def statement_text(structural, start, column=0):
-    """Return source starting at the matched binding for the RHS extractors."""
-    return "\n".join([structural[start][column:], *structural[start + 1:start + 40]])
+STATEMENT_TOKEN_RE = re.compile(r"[\[\](){};,]")
+
+
+def statement_end(source, start, through):
+    """Find the first statement or expression boundary after a matched token."""
+    depth = 0
+    for token in STATEMENT_TOKEN_RE.finditer(source, start):
+        char = token[0]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+        elif depth == 0 and token.end() >= through:
+            return token.end() if char == ";" else max(through, token.start())
+    return len(source)
+
+
+def statement_text(source, start, through):
+    """Read the matched binding through its balanced terminator."""
+    return source[start:statement_end(source, start, through)]
 
 
 def _extract_let_rhs(stmt: str) -> str | None:
@@ -512,9 +579,9 @@ def _extract_cond_let_rhs(stmt: str) -> str | None:
     return stmt[expr_start:].strip()
 
 
-def propagates_result(structural, start, until, column=0) -> bool:
+def propagates_result(source, start, through, until) -> bool:
     """True when the discarded expression itself propagates `Err` via `?`."""
-    stmt = statement_text(structural, start, column)
+    stmt = statement_text(source, start, through)
     if until == ";":
         expr = _extract_let_rhs(stmt)
     elif until == "{":
@@ -524,10 +591,10 @@ def propagates_result(structural, start, until, column=0) -> bool:
     return bool(expr and expr.rstrip().endswith("?"))
 
 
-def is_keepalive_expr(structural, start, column=0) -> bool:
+def is_keepalive_expr(source, start, through) -> bool:
     """True when `let _name = <rhs>;` binds a guard/lock call rather than
     discarding an arbitrary result that happens to mention `guard`."""
-    stmt = statement_text(structural, start, column)
+    stmt = statement_text(source, start, through)
     rhs = _extract_let_rhs(stmt)
     if not rhs:
         return False
@@ -565,11 +632,40 @@ def read_sources(files, production: bool):
     return records
 
 
+RUST_PATH_LITERAL = r'"(?:[^"\\]|\\[\s\S])*"|r(?P<hashes>#{0,255})"[\s\S]*?"(?P=hashes)'
 INCLUDE_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
 INCLUDE_RE = re.compile(
-    r'\binclude\s*!\s*([(\[{])\s*(?:"([^"\\\n]+)"|r(#{0,255})"([^"\n]+)"\3)'
-    r'\s*,?\s*([)\]}])'
+    rf"\binclude\s*!\s*(?P<open>[(\[{{])\s*(?P<literal>{RUST_PATH_LITERAL})"
+    r"\s*,?\s*(?P<close>[)\]}])"
 )
+PATH_ATTRIBUTE_RE = re.compile(rf"\s*path\s*=\s*(?P<literal>{RUST_PATH_LITERAL})\s*")
+PATH_ESCAPE_RE = re.compile(r"\\(u\{[\dA-Fa-f_]+\}|x[\dA-Fa-f]{2}|\n\s*|[\s\S])")
+
+
+def decode_rust_path(literal):
+    """Decode a Rust cooked or raw string used as a filesystem path."""
+    if literal.startswith('r'):
+        quote = literal.index('"')
+        value = literal[quote + 1:-quote]
+    else:
+        escapes = {"\\": "\\", '"': '"', "'": "'", "t": "\t", "r": "\r", "n": "\n", "0": "\0"}
+
+        def decode(match):
+            token = match[1]
+            if token.startswith("u{"):
+                return chr(int(token[2:-1].replace("_", ""), 16))
+            if token.startswith("x") and len(token) == 3:
+                return chr(int(token[1:], 16))
+            if token.startswith("\n"):
+                return ""
+            return escapes[token]
+
+        try:
+            value = PATH_ESCAPE_RE.sub(decode, literal[1:-1])
+            value.encode("utf-8")
+        except (KeyError, ValueError, UnicodeError):
+            return None
+    return value if value and "\0" not in value else None
 
 
 def follow_includes(edges, roots, *, include_test_edges):
@@ -583,53 +679,124 @@ def follow_includes(edges, roots, *, include_test_edges):
     return reached
 
 
-MODULE_EDGE_RE = re.compile(r"\bmod\s+([A-Za-z_]\w*)\s*([;{])|[{}]")
-MODULE_PATH_RE = re.compile(
-    r'#\s*\[\s*path\s*=\s*(?:"(?P<plain>[^"\\\n]+)"|r(?P<hashes>#{0,255})"'
-    r'(?P<raw>[^"\n]+)"(?P=hashes))\s*\](?:\s*#\s*\[[^\]]*\])*\s*'
-    r'(?:pub(?:\s*\([^)]*\))?\s+)?(?P<module>mod)\s+\w+\s*[;{]'
+MODULE_EDGE_RE = re.compile(r"\bmod\s+(?:r#)?([A-Za-z_]\w*)\s*([;{])|[{}]")
+MODULE_DECLARATION_RE = re.compile(
+    r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?P<keyword>mod)\s+(?:r#)?[A-Za-z_]\w*\s*[;{]"
 )
 
 
-def module_edges(path, uncommented, structural, mask, roots):
-    """Resolve module paths and identify the declarations gated to tests."""
-    if path.resolve() in roots or path.name in ("lib.rs", "main.rs", "mod.rs"):
+class ModuleEdge(NamedTuple):
+    target: Path
+    names: tuple[str, ...]
+    test_only: bool
+    override: bool
+
+
+def module_overrides(readable, source):
+    overrides = {}
+    paths = []
+    previous_end = 0
+    for start, end, inner, body_start, body_end in rust_attributes(source):
+        if inner or source[previous_end:start].strip():
+            paths = []
+        previous_end = end
+        if inner:
+            continue
+        for name, lo, hi, conditions in attribute_meta(source, body_start, body_end):
+            if name != "path":
+                continue
+            match = PATH_ATTRIBUTE_RE.fullmatch(readable, lo, hi)
+            if match is None or (path := decode_rust_path(match["literal"])) is None:
+                continue
+            predicate = "all(" + ",".join(conditions) + ")"
+            paths.append((path, cfg_value(predicate, False), cfg_value(predicate, True)))
+        module = MODULE_DECLARATION_RE.match(source, end) if paths else None
+        if module is not None:
+            overrides[module.start("keyword")] = paths.copy()
+    return overrides
+
+
+def module_choices(paths):
+    """Keep each path that could apply, including the ordinary fallback."""
+    production_override = any(production is True for _, production, _ in paths)
+    test_override = any(test is True for _, _, test in paths)
+    if not production_override or not test_override:
+        yield None, production_override
+    for name, production, test in paths:
+        if production is not False or test is not False:
+            yield name, production is False
+
+
+def module_edges(path, uncommented, structural, mask, *, sibling_base):
+    """Resolve module paths in the namespace that owns their declarations."""
+    if sibling_base or path.name in ("lib.rs", "main.rs", "mod.rs"):
         directory = path.parent
     else:
         directory = path.with_suffix("")
     offsets = line_offsets(uncommented)
-    overrides = {}
-    for match in MODULE_PATH_RE.finditer("\n".join(uncommented)):
-        row = bisect_right(offsets, match.start()) - 1
-        if structural[row][match.start() - offsets[row]] == "#":
-            overrides[match.start("module")] = match["plain"] or match["raw"]
+    source = "\n".join(structural)
+    overrides = module_overrides("\n".join(uncommented), source)
     depth = 0
     parents = []
-    for token in MODULE_EDGE_RE.finditer("\n".join(structural)):
+    for token in MODULE_EDGE_RE.finditer(source):
         name, delimiter = token.groups()
-        base = parents[-1][1] if parents else directory
-        override = overrides.get(token.start())
-        if delimiter == ";":
+        if delimiter:
             row = bisect_right(offsets, token.start()) - 1
-            if override is not None:
-                override_base = base if parents else path.parent
-                candidates = (override_base / override,)
-            else:
-                candidates = (base / f"{name}.rs", base / name / "mod.rs")
-            for candidate in candidates:
-                if candidate.is_file():
-                    yield candidate.resolve(), in_test_span(mask[row], token.start() - offsets[row])
-        elif delimiter == "{":
-            depth += 1
-            override_base = base if parents else path.parent
-            subdirectory = override_base / override if override is not None else base / name
-            parents.append((depth, subdirectory))
+            gated = in_test_span(mask[row], token.start() - offsets[row])
+            namespace = (*parents[-1][1], name) if parents else (name,)
+            bases = parents[-1][2] if parents else ((directory, False),)
+            variants = []
+            for base, parent_test in bases:
+                for override, path_test in module_choices(overrides.get(token.start(), ())):
+                    test_only = gated or parent_test or path_test
+                    override_base = base if parents else path.parent
+                    if delimiter == "{":
+                        variants.append((override_base / override if override else base / name, test_only))
+                        continue
+                    candidates = ((override_base / override,) if override
+                                  else (base / f"{name}.rs", base / name / "mod.rs"))
+                    for candidate in candidates:
+                        if candidate.is_file():
+                            yield ModuleEdge(candidate.resolve(), namespace, test_only, override is not None)
+            if delimiter == "{":
+                depth += 1
+                parents.append((depth, namespace, variants))
         elif token[0] == "{":
             depth += 1
         else:
             if parents and parents[-1][0] == depth:
                 parents.pop()
             depth -= 1
+
+
+def discover_modules(sources, root):
+    """Resolve ordinary and path-overridden modules for both audits."""
+    records = {path.resolve(): (uncommented, structural, mask)
+               for path, _lines, uncommented, structural, mask in sources}
+    roots = crate_roots(set(records), root)
+    pending = [(path, path in roots) for path in records]
+    edges = {}
+    ordinary = set()
+    overridden = set()
+    while pending:
+        path, sibling_base = pending.pop()
+        key = path, sibling_base
+        if key in edges:
+            continue
+        edges[key] = tuple(module_edges(path, *records[path], sibling_base=sibling_base))
+        for edge in edges[key]:
+            if not edge.override:
+                ordinary.add(edge.target)
+            elif edge.target in records:
+                overridden.add(edge.target)
+                pending.append((edge.target, True))
+    selected = {}
+    for path in records:
+        routes = edges.get((path, True), ())
+        if path not in overridden or path in ordinary:
+            routes = (*edges.get((path, False), ()), *routes)
+        selected[path] = tuple(dict.fromkeys(routes))
+    return roots, selected
 
 
 def crate_roots(paths, root):
@@ -651,19 +818,19 @@ def crate_roots(paths, root):
     return {path.resolve() for path in roots}
 
 
-def test_fixtures(sources, root: Path = ROOT):
+def test_fixtures(sources, root: Path = ROOT, modules=None):
     """Return module and include files reached only from test code."""
     edges = defaultdict(list)
     referenced = set()
     production_sources = set()
     test_roots = set()
-    roots = crate_roots({record[0] for record in sources}, root)
+    roots, routes = discover_modules(sources, root) if modules is None else modules
     for path, _lines, uncommented, structural, mask in sources:
         source = path.relative_to(root).as_posix()
         is_test = is_test_file(path) or source in TEST_SUPPORT
         if not is_test:
             production_sources.add(source)
-        for target, test_only in module_edges(path, uncommented, structural, mask, roots):
+        for target, _namespace, test_only, _override in routes[path.resolve()]:
             if target.is_relative_to(root):
                 target_rel = target.relative_to(root).as_posix()
                 edges[source].append((target_rel, is_test or test_only))
@@ -677,9 +844,12 @@ def test_fixtures(sources, root: Path = ROOT):
         for m in INCLUDE_RE.finditer("\n".join(uncommented)):
             i = bisect_right(offsets, m.start()) - 1
             col = m.start() - offsets[i]
-            if INCLUDE_DELIMITERS[m[1]] != m[5] or not structural[i].startswith("include", col):
+            if INCLUDE_DELIMITERS[m["open"]] != m["close"] or not structural[i].startswith("include", col):
                 continue
-            target = (path.parent / (m[2] or m[4])).resolve()
+            filename = decode_rust_path(m["literal"])
+            if filename is None:
+                continue
+            target = (path.parent / filename).resolve()
             try:
                 target_rel = target.relative_to(root).as_posix()
             except ValueError:
@@ -734,6 +904,7 @@ TOML_TOKEN_RE = re.compile(
 )
 TOML_DEPENDENCY_KINDS = {"dependencies", "build-dependencies", "dev-dependencies"}
 TOML_GIT_PINS = {"rev", "tag", "branch"}
+TOML_SOURCE_OVERRIDES = {"patch", "replace"}
 
 
 def toml_key_path(key):
@@ -803,7 +974,7 @@ def inline_toml_fields(value):
             depth -= 1
 
 
-def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
+def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[Hit]:
     """Check dependency versions and git sources, including patched sources."""
     relative = manifest.relative_to(root).as_posix()
     source = manifest.read_text(encoding="utf-8")
@@ -821,16 +992,17 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
         if not isinstance(decoded, str):
             return
         lineno = bisect_right(offsets, position)
-        if field == "version" and decoded == "*" and entry[0] != "patch":
-            q_hits.append(("Q", relative, lineno, lines[lineno - 1].strip(), "wildcard"))
+        identity = json.dumps([*entry, field, decoded])
+        if (field == "version" and decoded.strip() in {"*", "x", "X"}
+                and entry[0] not in TOML_SOURCE_OVERRIDES):
+            q_hits.append(Hit("Q", relative, lineno, lines[lineno - 1].strip(), "wildcard", identity))
         elif field == "git" and decoded:
-            git_entries[entry].append(lineno)
+            git_entries[entry].append((lineno, identity))
         elif field in TOML_GIT_PINS and decoded:
             pinned.add(entry)
 
     def check_dependency(keys, depth, value, key_at, value_at):
-        is_inline_table = len(keys) == depth + 1 or keys == ("patch",)
-        if is_inline_table and value.startswith("{"):
+        if len(keys) == depth + 1 and value.startswith("{"):
             for key_offset, key, value_offset, raw in inline_toml_fields(value):
                 check_dependency((*keys, *toml_key_path(key)), depth, raw,
                                  value_at + key_offset, value_at + value_offset)
@@ -843,6 +1015,23 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
             name = keys[-1] if len(keys) == depth + 3 else "version"
             check_field(keys[:depth + 2], name, value, key_at)
 
+    def inspect_declaration(keys, value, key_at, value_at):
+        parent = (keys in {("workspace",), ("target",), ("patch",)}
+                  or keys[0] == "target" and len(keys) == 2)
+        if parent and value.startswith("{"):
+            for key_offset, key, value_offset, raw in inline_toml_fields(value):
+                inspect_declaration((*keys, *toml_key_path(key)), raw,
+                                    value_at + key_offset, value_at + value_offset)
+            return
+        depth = {"workspace": 1, "target": 2, "patch": 1}.get(keys[0], 0)
+        if keys[0] in TOML_SOURCE_OVERRIDES:
+            check_dependency(keys, depth, value, key_at, value_at)
+        elif len(keys) > depth:
+            kind = keys[depth].replace("_", "-")
+            if kind in TOML_DEPENDENCY_KINDS:
+                canonical_keys = (*keys[:depth], kind, *keys[depth + 1:])
+                check_dependency(canonical_keys, depth, value, key_at, value_at)
+
     for start, statement in toml_statements(source):
         if statement.lstrip().startswith("["):
             header = TOML_TABLE_RE.fullmatch(statement)
@@ -851,14 +1040,12 @@ def scan_cargo_manifest(manifest: Path, root: Path = ROOT) -> list[tuple]:
         field = TOML_FIELD_RE.fullmatch(statement)
         if not field:
             continue
-        keys = (*table, *toml_key_path(field[1]))
-        depth = {"workspace": 1, "target": 2, "patch": 1}.get(keys[0], 0)
-        if keys[0] == "patch" or (len(keys) > depth and keys[depth] in TOML_DEPENDENCY_KINDS):
-            check_dependency(keys, depth, field[2], start + field.start(1), start + field.start(2))
+        inspect_declaration((*table, *toml_key_path(field[1])), field[2],
+                            start + field.start(1), start + field.start(2))
 
     for entry in git_entries.keys() - pinned:
-        for lineno in git_entries[entry]:
-            q_hits.append(("Q", relative, lineno, lines[lineno - 1].strip(), "unpinned git"))
+        for lineno, identity in git_entries[entry]:
+            q_hits.append(Hit("Q", relative, lineno, lines[lineno - 1].strip(), "unpinned git", identity))
     q_hits.sort(key=lambda item: item[2])
     return q_hits
 
@@ -879,7 +1066,7 @@ def source_matches(pattern, source, offsets, mask, waived_rows):
 def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
     """Return (section -> pattern counts, list of hits, stats)."""
     by_pattern = {section: Counter() for section in SECTIONS}
-    hits = []  # (section, relative_path, lineno, text, pattern)
+    hits = []
     named_hits = []
     sources = read_sources(source_files(src_trees), production)
     fixtures = test_fixtures(sources, root=root) if production else set()
@@ -894,6 +1081,7 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
         relative = path.relative_to(root).as_posix()
         structural = mask_test_tokens(structural, mask)
         source = "\n".join(structural)
+        visible = "\n".join(mask_test_tokens(uncommented, mask))
         offsets = line_offsets(structural)
         waived_rows = {i for i, line in enumerate(lines) if is_waived(line, uncommented[i])}
         file_hits = []
@@ -902,27 +1090,55 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
             for pattern in patterns:
                 label = pattern.pattern
                 for row, col, end_row, end_col in source_matches(pattern, source, offsets, mask, waived_rows):
+                    start, end = offsets[row] + col, offsets[end_row] + end_col
                     if section == "L" and not is_let_else(structural, row, col, end_row, end_col):
                         continue
                     # Only propagation by the matched expression preserves its error.
-                    if label == DISCARD_BINDING and propagates_result(structural, row, ";", col):
+                    if label == DISCARD_BINDING and propagates_result(source, start, end, ";"):
                         continue
-                    if label in CONDITIONAL_BINDINGS and propagates_result(structural, row, "{", col):
+                    if label in CONDITIONAL_BINDINGS and propagates_result(source, start, end, "{"):
                         continue
                     if label in DISCARD_CONVERSIONS and USED_CONVERSION.match(
                         statement_prefix(structural, row, col, member_access=True)
                     ):
                         continue
+                    identity = visible[start:end]
+                    if section in STRICT_SECTIONS:
+                        prefix = statement_prefix(structural, row, col, member_access=True)
+                        begin = start - len(prefix)
+                        identity = visible[begin:statement_end(source, begin, end)].strip()
                     by_pattern[section][label] += 1
-                    file_hits.append((section, relative, row + 1, lines[row].strip(), label))
+                    file_hits.append(Hit(section, relative, row + 1, lines[row].strip(), label, identity))
+
+        for attr_start, attr_end, _inner, body_start, body_end in rust_attributes(source):
+            for name, start, end, conditions in attribute_meta(source, body_start, body_end):
+                if name not in {"allow", "ignore", "deny"}:
+                    continue
+                tail = source[start + len(name):end].lstrip()
+                if name == "ignore":
+                    if tail and not tail.startswith(("(", "=")):
+                        continue
+                elif not tail.startswith("("):
+                    continue
+                if production and any(cfg_requires_test(predicate) for predicate in conditions):
+                    continue
+                row = bisect_right(offsets, start if conditions else attr_start) - 1
+                end_row = bisect_right(offsets, end - 1) - 1
+                if any(i in waived_rows for i in range(row, end_row + 1)):
+                    continue
+                by_pattern["C"][name] += 1
+                file_hits.append(Hit("C", relative, row + 1, lines[row].strip(), name,
+                                     visible[attr_start:attr_end].strip()))
 
         # A named binding keeps a guard alive across the enclosing scope.
-        for row, col, _, _ in source_matches(NAMED_DISCARD_BINDING, source, offsets, mask, waived_rows):
-            if is_keepalive_expr(structural, row, col) or propagates_result(structural, row, ";", col):
+        for row, col, end_row, end_col in source_matches(NAMED_DISCARD_BINDING, source, offsets, mask, waived_rows):
+            start, end = offsets[row] + col, offsets[end_row] + end_col
+            if is_keepalive_expr(source, start, end) or propagates_result(source, start, end, ";"):
                 continue
             label = "let _named = (non-guard)"
             by_pattern["B"][label] += 1
-            named_hits.append(("B", relative, row + 1, lines[row].strip(), label))
+            identity = visible[start:statement_end(source, start, end)].strip()
+            named_hits.append(Hit("B", relative, row + 1, lines[row].strip(), label, identity))
         hits.extend(sorted(file_hits, key=lambda hit: hit[2]))
 
     hits.extend(named_hits)
@@ -940,19 +1156,20 @@ def scan(production: bool, root: Path = ROOT, src_trees=SRC_TREES):
 
 
 def baseline_key(hit):
-    section, path, _lineno, text, _pattern = hit
-    return section, path, text
+    return hit.section, hit.path, hit.rule, hit.matched_source
 
 
 def load_baseline(path: Path):
     data = json.loads(path.read_text())
+    if data.get("version") != BASELINE_VERSION:
+        raise ValueError(f"expected audit baseline version {BASELINE_VERSION}")
     counts = Counter()
-    for section, file, text, count in data["hits"]:
-        if not all(isinstance(value, str) for value in (section, file, text)):
-            raise ValueError("baseline entries must have a section, file and source text")
+    for section, file, rule, text, count in data["hits"]:
+        if not all(isinstance(value, str) for value in (section, file, rule, text)):
+            raise ValueError("baseline entries must have a section, file, rule and matched source")
         if type(count) is not int or count < 1:
             raise ValueError("baseline counts must be positive integers")
-        counts[(section, file, text)] = count
+        counts[(section, file, rule, text)] = count
     return counts, data
 
 
@@ -961,9 +1178,9 @@ def write_baseline(path: Path, hits, production: bool):
         baseline_key(h) for h in hits if h[0] in STRICT_SECTIONS
     )
     payload = {
-        "version": 1,
+        "version": BASELINE_VERSION,
         "production": production,
-        "hits": [[s, f, t, c] for (s, f, t), c in sorted(counts.items())],
+        "hits": [[*key, count] for key, count in sorted(counts.items())],
     }
     replacement = None
     try:
@@ -987,7 +1204,7 @@ def compute_baseline_totals(totals, new_counts):
     new_totals = {s: 0 for s in totals}
     known_totals = dict(totals)
     if new_counts is not None:
-        for (s, _path, _text), count in new_counts.items():
+        for (s, _path, _rule, _text), count in new_counts.items():
             if s in new_totals:
                 new_totals[s] += count
         for s in totals:
@@ -1010,7 +1227,7 @@ def print_section(section, by_pattern, hits, new_counts, baseline, report_hits):
     new_count = 0
     if new_counts is not None:
         new_count = sum(
-            count for (sec, _p, _t), count in new_counts.items() if sec == section
+            count for (sec, _p, _r, _t), count in new_counts.items() if sec == section
         )
     suffix = ""
     if new_counts is not None:
@@ -1030,12 +1247,12 @@ def print_section(section, by_pattern, hits, new_counts, baseline, report_hits):
             seen[key] += 1
             if seen[key] > known[key]:
                 shown.append(h)
-        for _s, path, lineno, text, _pat in shown:
-            print(f"      {path}:{lineno}: {text}")
+        for hit in shown:
+            print(f"      {hit.path}:{hit.line}: {hit.text}")
     elif report_hits:
         shown = [h for h in hits if h[0] == section]
-        for _s, path, lineno, text, _pat in shown:
-            print(f"      {path}:{lineno}: {text}")
+        for hit in shown:
+            print(f"      {hit.path}:{hit.line}: {hit.text}")
 
 
 def run_reachability(reach: Path, strict: bool):
@@ -1077,6 +1294,10 @@ def main(argv=None) -> int:
         return 2
 
     try:
+        if args.production and (args.strict or args.write_baseline):
+            missing = [str(tree) for tree in SRC_TREES if not tree.is_dir()]
+            if missing:
+                raise OSError(f"missing required Rust source trees {', '.join(missing)}")
         by_pattern, hits, stats = scan(args.production)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as err:
         print(f"error: could not read audit input: {err}", file=sys.stderr)
@@ -1161,10 +1382,13 @@ def main(argv=None) -> int:
                 print("FAIL: new strict-section hits present")
             if stale:
                 print(f"FAIL: remove unused allowances from {args.baseline_file}")
-                for (section, file, line), count in sorted(stale.items()):
-                    print(f"      [{section}] {file} (-{count}) {line}")
+                for (section, file, rule, occurrence), count in sorted(stale.items()):
+                    print(f"      [{section}] {file} (-{count}) {rule} {occurrence!r}")
             return 1
-        print("OK (no new strict-section hits)")
+        if new_counts or stale:
+            print(f"Baseline differs ({sum(new_counts.values())} new, {sum(stale.values())} unused)")
+        else:
+            print("OK (strict-section findings match the baseline)")
         return 0
 
     print(
