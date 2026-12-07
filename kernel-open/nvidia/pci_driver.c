@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
+#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
+#include <linux/notifier.h>
 #include <linux/pm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/wait.h>
@@ -31,6 +34,11 @@ extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+extern void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void);
+#endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -75,8 +83,371 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
-#ifdef CONFIG_PCI_IOV
+
+/* Deferred auto-reattach for PCI functions whose probe/bind was rejected while
+ * an earlier binding's retained cleanup still held BAR0. All driver-targeted
+ * device_driver_attach(&nv_rs_driver.driver, &pdev->dev) calls run on
+ * nv_rs_reattach_wq outside every nv_rs_* lock; nv_rs_reattach_attach_lock
+ * serializes worker attach attempts (never acquired inside probe or notifiers);
+ * nv_rs_reattach_lock is a pure leaf mutex so bus notifiers never deadlock on
+ * bus_notifier rwsem or device_lock. */
 static struct pci_driver nv_rs_driver;
+static atomic_t nv_rs_exiting = ATOMIC_INIT(0);
+static struct workqueue_struct *nv_rs_reattach_wq;
+static DEFINE_MUTEX(nv_rs_reattach_attach_lock);
+static DEFINE_MUTEX(nv_rs_reattach_lock);
+static LIST_HEAD(nv_rs_reattach_list);
+static LIST_HEAD(nv_rs_reattach_dev_list);
+static u64 nv_rs_next_reattach_seq;
+static struct task_struct *nv_rs_reattach_active_task;
+static struct pci_dev *nv_rs_reattach_active_pdev;
+static u64 nv_rs_reattach_active_seq;
+static struct pci_dev *nv_rs_reattach_reject_pdev;
+static bool nv_rs_pci_bus_nb_registered;
+
+struct nv_rs_reattach_dev {
+    struct list_head node;
+    struct pci_dev *pdev;
+    u64 seq;
+    bool reject_active_reattach;
+};
+
+struct nv_rs_reattach_item {
+    struct delayed_work dwork;
+    struct list_head node;
+    struct pci_dev *pdev;
+    u64 expected_seq;
+    bool cancelled;
+};
+
+static u64 nv_rs_reattach_next_seq_locked(void)
+{
+    if (++nv_rs_next_reattach_seq == 0)
+        nv_rs_next_reattach_seq = 1;
+    return nv_rs_next_reattach_seq;
+}
+
+static struct nv_rs_reattach_dev *nv_rs_reattach_find_dev_locked(struct pci_dev *pdev)
+{
+    struct nv_rs_reattach_dev *entry;
+
+    list_for_each_entry(entry, &nv_rs_reattach_dev_list, node) {
+        if (entry->pdev == pdev)
+            return entry;
+    }
+    return NULL;
+}
+
+static u64 nv_rs_reattach_dev_seq_locked(struct pci_dev *pdev)
+{
+    struct nv_rs_reattach_dev *entry = nv_rs_reattach_find_dev_locked(pdev);
+
+    return entry ? entry->seq : 0;
+}
+
+/* Called under device_lock(&pdev->dev) during nv_rs_probe() when a retained
+ * lease defers probe. Records the binding-state sequence active at probe time
+ * so any later bind/unbind invalidates this deferred reattach request. */
+u64 nv_rs_pci_reattach_capture_seq(struct pci_dev *pdev)
+{
+    struct nv_rs_reattach_dev *entry, *alloc = NULL;
+    u64 seq = 0;
+
+    if (!pdev || atomic_read(&nv_rs_exiting) || pci_dev_is_disconnected(pdev))
+        return 0;
+    mutex_lock(&nv_rs_reattach_lock);
+    if (!atomic_read(&nv_rs_exiting)) {
+        entry = nv_rs_reattach_find_dev_locked(pdev);
+        if (entry)
+            seq = entry->seq;
+    }
+    mutex_unlock(&nv_rs_reattach_lock);
+    if (seq != 0)
+        return seq;
+
+    alloc = kzalloc(sizeof(*alloc), GFP_KERNEL);
+    if (!alloc)
+        return 0;
+    INIT_LIST_HEAD(&alloc->node);
+    alloc->pdev = pdev;
+
+    mutex_lock(&nv_rs_reattach_lock);
+    if (!atomic_read(&nv_rs_exiting)) {
+        entry = nv_rs_reattach_find_dev_locked(pdev);
+        if (entry) {
+            seq = entry->seq;
+        } else {
+            alloc->seq = nv_rs_reattach_next_seq_locked();
+            list_add_tail(&alloc->node, &nv_rs_reattach_dev_list);
+            seq = alloc->seq;
+            alloc = NULL;
+        }
+    }
+    mutex_unlock(&nv_rs_reattach_lock);
+    kfree(alloc);
+    return seq;
+}
+
+static void nv_rs_reattach_work_fn(struct work_struct *work)
+{
+    struct nv_rs_reattach_item *item =
+        container_of(to_delayed_work(work), struct nv_rs_reattach_item, dwork);
+    struct pci_dev *pdev;
+    u64 expected_seq;
+    bool run;
+
+    mutex_lock(&nv_rs_reattach_lock);
+    run = !item->cancelled && !atomic_read(&nv_rs_exiting);
+    list_del_init(&item->node);
+    pdev = item->pdev;
+    expected_seq = item->expected_seq;
+    mutex_unlock(&nv_rs_reattach_lock);
+
+    kfree(item);
+    if (run && expected_seq != 0 &&
+        device_is_registered(&pdev->dev) && !pci_dev_is_disconnected(pdev)) {
+        bool do_attach = false;
+
+        mutex_lock(&nv_rs_reattach_attach_lock);
+        mutex_lock(&nv_rs_reattach_lock);
+        if (!atomic_read(&nv_rs_exiting) &&
+            nv_rs_reattach_dev_seq_locked(pdev) == expected_seq) {
+            nv_rs_reattach_active_task = current;
+            nv_rs_reattach_active_pdev = pdev;
+            nv_rs_reattach_active_seq = expected_seq;
+            nv_rs_reattach_reject_pdev = NULL;
+            do_attach = true;
+        }
+        mutex_unlock(&nv_rs_reattach_lock);
+
+        if (do_attach &&
+            device_is_registered(&pdev->dev) && !pci_dev_is_disconnected(pdev)) {
+            int rc = device_driver_attach(&nv_rs_driver.driver, &pdev->dev);
+            if (rc < 0 && rc != -ENODEV && rc != -EBUSY && rc != -EAGAIN)
+                dev_warn(&pdev->dev, "deferred auto-reattach probe failed (%d)\n", rc);
+        }
+
+        mutex_lock(&nv_rs_reattach_lock);
+        if (do_attach) {
+            struct nv_rs_reattach_dev *dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+            if (dev_entry)
+                dev_entry->reject_active_reattach = false;
+            if (nv_rs_reattach_reject_pdev == pdev)
+                nv_rs_reattach_reject_pdev = NULL;
+        }
+        nv_rs_reattach_active_task = NULL;
+        nv_rs_reattach_active_pdev = NULL;
+        nv_rs_reattach_active_seq = 0;
+        mutex_unlock(&nv_rs_reattach_lock);
+        mutex_unlock(&nv_rs_reattach_attach_lock);
+    }
+    pci_dev_put(pdev);
+}
+
+void nv_rs_pci_schedule_reattach(struct pci_dev *pdev, u64 expected_seq)
+{
+    struct nv_rs_reattach_item *item, *existing;
+
+    if (!pdev || expected_seq == 0 ||
+        atomic_read(&nv_rs_exiting) || pci_dev_is_disconnected(pdev))
+        return;
+    item = kzalloc(sizeof(*item), GFP_KERNEL);
+    if (!item)
+        return;
+    INIT_DELAYED_WORK(&item->dwork, nv_rs_reattach_work_fn);
+    INIT_LIST_HEAD(&item->node);
+
+    mutex_lock(&nv_rs_reattach_lock);
+    if (atomic_read(&nv_rs_exiting) || !nv_rs_reattach_wq ||
+        nv_rs_reattach_dev_seq_locked(pdev) != expected_seq) {
+        mutex_unlock(&nv_rs_reattach_lock);
+        kfree(item);
+        return;
+    }
+    list_for_each_entry(existing, &nv_rs_reattach_list, node) {
+        if (existing->pdev == pdev && !existing->cancelled) {
+            existing->expected_seq = expected_seq;
+            mutex_unlock(&nv_rs_reattach_lock);
+            kfree(item);
+            return;
+        }
+    }
+    item->pdev = pci_dev_get(pdev);
+    item->expected_seq = expected_seq;
+    list_add_tail(&item->node, &nv_rs_reattach_list);
+    if (!queue_delayed_work(nv_rs_reattach_wq, &item->dwork, 0)) {
+        list_del(&item->node);
+        mutex_unlock(&nv_rs_reattach_lock);
+        pci_dev_put(pdev);
+        kfree(item);
+        return;
+    }
+    mutex_unlock(&nv_rs_reattach_lock);
+}
+
+static bool nv_rs_reattach_should_reject_locked(struct pci_dev *pdev)
+{
+    struct nv_rs_reattach_dev *dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+    bool reject = (nv_rs_reattach_reject_pdev == pdev) ||
+                  (dev_entry && dev_entry->reject_active_reattach);
+
+    if (!reject &&
+        nv_rs_reattach_active_task == current &&
+        nv_rs_reattach_active_pdev == pdev &&
+        nv_rs_reattach_dev_seq_locked(pdev) != nv_rs_reattach_active_seq) {
+        reject = true;
+    }
+    if (dev_entry)
+        dev_entry->reject_active_reattach = false;
+    if (nv_rs_reattach_reject_pdev == pdev)
+        nv_rs_reattach_reject_pdev = NULL;
+    return reject;
+}
+
+static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+    struct device *dev = data;
+    struct pci_dev *pdev;
+    struct nv_rs_reattach_item *item, *tmp;
+    struct nv_rs_reattach_dev *dev_entry = NULL;
+    LIST_HEAD(to_free);
+    bool remove_dev;
+
+    (void)nb;
+    if (!dev)
+        return NOTIFY_DONE;
+    /* really_probe() invokes BUS_NOTIFY_BIND_DRIVER synchronously on the
+     * attaching task AFTER acquiring device_lock(&pdev->dev) and BEFORE
+     * pci_call_probe() can hand off local_pci_probe() via work_on_cpu() to
+     * another kernel worker task. Evaluate sequence staleness here while
+     * current still identifies nv_rs_reattach_work_fn() so nv_rs_probe()
+     * enforces it reliably even across NUMA CPU handoff. */
+    if (action == BUS_NOTIFY_BIND_DRIVER) {
+        pdev = to_pci_dev(dev);
+        mutex_lock(&nv_rs_reattach_lock);
+        dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+        if (current == nv_rs_reattach_active_task &&
+            pdev == nv_rs_reattach_active_pdev) {
+            bool stale = !dev_entry || dev_entry->seq != nv_rs_reattach_active_seq;
+            if (dev_entry)
+                dev_entry->reject_active_reattach = stale;
+            nv_rs_reattach_reject_pdev = stale ? pdev : NULL;
+        } else {
+            if (dev_entry)
+                dev_entry->reject_active_reattach = false;
+            if (nv_rs_reattach_reject_pdev == pdev)
+                nv_rs_reattach_reject_pdev = NULL;
+        }
+        mutex_unlock(&nv_rs_reattach_lock);
+        return NOTIFY_DONE;
+    }
+    switch (action) {
+    case BUS_NOTIFY_BOUND_DRIVER:
+    case BUS_NOTIFY_UNBOUND_DRIVER:
+        remove_dev = false;
+        break;
+    case BUS_NOTIFY_DEL_DEVICE:
+    case BUS_NOTIFY_REMOVED_DEVICE:
+        remove_dev = true;
+        break;
+    default:
+        return NOTIFY_DONE;
+    }
+    pdev = to_pci_dev(dev);
+    nv_rs_pci_cancel_retained_reattach(pdev);
+    mutex_lock(&nv_rs_reattach_lock);
+    dev_entry = nv_rs_reattach_find_dev_locked(pdev);
+    if (dev_entry) {
+        if (remove_dev) {
+            list_del(&dev_entry->node);
+        } else {
+            dev_entry->seq = nv_rs_reattach_next_seq_locked();
+            dev_entry->reject_active_reattach = false;
+            dev_entry = NULL;
+        }
+    }
+    if (nv_rs_reattach_reject_pdev == pdev)
+        nv_rs_reattach_reject_pdev = NULL;
+    list_for_each_entry_safe(item, tmp, &nv_rs_reattach_list, node) {
+        if (item->pdev == pdev) {
+            item->cancelled = true;
+            if (cancel_delayed_work(&item->dwork))
+                list_move_tail(&item->node, &to_free);
+        }
+    }
+    mutex_unlock(&nv_rs_reattach_lock);
+    kfree(dev_entry);
+    list_for_each_entry_safe(item, tmp, &to_free, node) {
+        list_del(&item->node);
+        pci_dev_put(item->pdev);
+        kfree(item);
+    }
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block nv_rs_pci_bus_nb = {
+    .notifier_call = nv_rs_pci_bus_notify,
+};
+
+static int nv_rs_reattach_init(void)
+{
+    int error;
+
+    atomic_set(&nv_rs_exiting, 0);
+    nv_rs_reattach_wq = alloc_ordered_workqueue("nv_rs_reattach", 0);
+    if (!nv_rs_reattach_wq)
+        return -ENOMEM;
+    error = bus_register_notifier(&pci_bus_type, &nv_rs_pci_bus_nb);
+    if (error) {
+        destroy_workqueue(nv_rs_reattach_wq);
+        nv_rs_reattach_wq = NULL;
+        return error;
+    }
+    nv_rs_pci_bus_nb_registered = true;
+    return 0;
+}
+
+static void nv_rs_reattach_stop_and_destroy(void)
+{
+    struct workqueue_struct *wq;
+    struct nv_rs_reattach_item *item, *tmp;
+    struct nv_rs_reattach_dev *dev_entry, *dev_tmp;
+    LIST_HEAD(to_free);
+    LIST_HEAD(devs_to_free);
+
+    atomic_set(&nv_rs_exiting, 1);
+    if (nv_rs_pci_bus_nb_registered) {
+        bus_unregister_notifier(&pci_bus_type, &nv_rs_pci_bus_nb);
+        nv_rs_pci_bus_nb_registered = false;
+    }
+    mutex_lock(&nv_rs_reattach_lock);
+    list_for_each_entry_safe(item, tmp, &nv_rs_reattach_list, node) {
+        item->cancelled = true;
+        if (cancel_delayed_work(&item->dwork))
+            list_move_tail(&item->node, &to_free);
+    }
+    wq = nv_rs_reattach_wq;
+    nv_rs_reattach_wq = NULL;
+    mutex_unlock(&nv_rs_reattach_lock);
+
+    list_for_each_entry_safe(item, tmp, &to_free, node) {
+        list_del(&item->node);
+        pci_dev_put(item->pdev);
+        kfree(item);
+    }
+    if (wq)
+        destroy_workqueue(wq);
+
+    mutex_lock(&nv_rs_reattach_lock);
+    list_splice_init(&nv_rs_reattach_dev_list, &devs_to_free);
+    nv_rs_reattach_reject_pdev = NULL;
+    mutex_unlock(&nv_rs_reattach_lock);
+    list_for_each_entry_safe(dev_entry, dev_tmp, &devs_to_free, node) {
+        list_del(&dev_entry->node);
+        kfree(dev_entry);
+    }
+}
+#ifdef CONFIG_PCI_IOV
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
@@ -135,6 +506,17 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     struct nv_rs_probe_info info;
     int error;
     (void)id;
+    if (atomic_read(&nv_rs_exiting)) return -ENODEV;
+    /* When invoked by nv_rs_reattach_work_fn() via device_driver_attach(), enforce
+     * the sequence check evaluated under device_lock(&pdev->dev) during
+     * BUS_NOTIFY_BIND_DRIVER so stale deferred reattaches are rejected even when
+     * pci_call_probe() dispatches local_pci_probe() via work_on_cpu(). */
+    mutex_lock(&nv_rs_reattach_lock);
+    if (nv_rs_reattach_should_reject_locked(pdev)) {
+        mutex_unlock(&nv_rs_reattach_lock);
+        return -ENODEV;
+    }
+    mutex_unlock(&nv_rs_reattach_lock);
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
 #ifdef CONFIG_PCI_IOV
     if (nv_rs_sriov_teardown_pending(pdev)) {
@@ -250,7 +632,22 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+#ifndef NV_RS_PCI_TEST_EDU
+    struct nv_rs_pci *pci = NULL;
+    u32 gpu_id = U32_MAX;
+    u8 gpu_uuid[16];
+    bool has_uuid = false;
+#endif
     if (!owner) return;
+#ifndef NV_RS_PCI_TEST_EDU
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (pci) {
+        gpu_id = nv_rs_pci_gpu_id(pci);
+        if (gpu_id != U32_MAX)
+            has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, gpu_uuid);
+        nv_rs_pci_put(pci);
+    }
+#endif
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
@@ -285,7 +682,20 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* Stop and drain any bridge BAR0 poller targeting this GPU BEFORE
+     * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0.
+     * When incomplete teardown or a retained Pascal/GM107 flush page remains on
+     * a still-connected GPU, nv_rs_gpu_owner_remove_quiesce retains a binding-
+     * scoped retry owner and returns 0 so retry_worker finishes teardown before
+     * marking quiesced and releasing retained UVM backing. */
+    if (has_uuid)
+        nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
+    (void)nv_rs_gpu_owner_remove_quiesce(owner, true, &gpu_id, gpu_uuid, &has_uuid);
+    nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
+#else
     nv_rs_gpu_owner_remove(owner);
+#endif
     nv_rs_open_trace("remove-exit");
 }
 
@@ -647,13 +1057,20 @@ static struct pci_driver nv_rs_driver = {
 int nv_rs_pci_driver_register(void)
 {
     int error;
+    nv_rs_gpu_owner_set_unloading(false);
+    error = nv_rs_reattach_init();
+    if (error)
+        return error;
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_wq = alloc_ordered_workqueue("nv_rs_sriov", 0);
-    if (!nv_rs_sriov_wq)
+    if (!nv_rs_sriov_wq) {
+        nv_rs_reattach_stop_and_destroy();
         return -ENOMEM;
+    }
 #endif
     error = nv_rs_gpu_owner_queue_init();
     if (error) {
+        nv_rs_reattach_stop_and_destroy();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
@@ -661,6 +1078,7 @@ int nv_rs_pci_driver_register(void)
     }
     error = pci_register_driver(&nv_rs_driver);
     if (error) {
+        nv_rs_reattach_stop_and_destroy();
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
 #endif
@@ -669,6 +1087,8 @@ int nv_rs_pci_driver_register(void)
     }
     error = nv_rs_platform_driver_register();
     if (error) {
+        nv_rs_gpu_owner_set_unloading(true);
+        nv_rs_reattach_stop_and_destroy();
         pci_unregister_driver(&nv_rs_driver);
 #ifdef CONFIG_PCI_IOV
         nv_rs_sriov_drain_and_destroy_wq();
@@ -680,11 +1100,14 @@ int nv_rs_pci_driver_register(void)
 void nv_rs_pci_driver_unregister(void)
 {
     nv_rs_platform_driver_unregister();
+    nv_rs_gpu_owner_set_unloading(true);
+    nv_rs_reattach_stop_and_destroy();
     pci_unregister_driver(&nv_rs_driver);
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
 #endif
-    /* External GPU leases pin the module. Base-only removal may queue cleanup
-     * during exit; the owner queue waits for every pending timer/worker owner. */
+    /* External GPU leases and active runtime / unresolved hardware cleanup pin
+     * the module, so only clean idle owners reach exit; wait for every pending
+     * timer/worker owner before destroying the cleanup workqueue. */
     nv_rs_gpu_owner_queue_destroy();
 }

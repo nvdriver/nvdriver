@@ -21,6 +21,7 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/delay.h>
 #include <linux/pm_runtime.h>
 #include <linux/vgaarb.h>
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
@@ -28,6 +29,18 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#if defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_EDU)
+#ifndef NV_RS_PCI_FIXTURE_REATTACH_HOOK
+static inline u64 nv_rs_pci_reattach_capture_seq(struct pci_dev *pdev) { (void)pdev; return 1u; }
+static inline void nv_rs_pci_schedule_reattach(struct pci_dev *pdev, u64 expected_seq)
+{
+    (void)pdev;
+    (void)expected_seq;
+}
+#endif
+#else
+#include "pci_driver.h"
+#endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
@@ -144,8 +157,21 @@ struct nv_rs_pci {
     struct kref refs;
     bool removed;
     struct nv_rs_pci *next_retained;
+    bool retained_in_list;
+    bool retained_module_pin;
+    bool reattach_on_release;
+    u64 reattach_seq;
     bool devinit_dma_retained;
     bool devinit_dma_drained;
+    bool pascal_flush_retained;
+    bool pascal_flush_cleared;
+    bool detached_teardown_retained;
+    bool detached_teardown_done;
+    bool pascal_flush_teardown_ready;
+    bool pascal_flush_gm107_halt;
+    bool removed_teardown_active;
+    u32 pascal_flush_reg;
+    u32 pascal_flush_gm107_mask;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -154,16 +180,25 @@ struct nv_rs_pci {
 #endif
 };
 static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
+static bool nv_rs_pci_confirm_unbound_d0_locked(struct nv_rs_pci *p);
+static int nv_rs_pci_finish_detached_cleanup_locked(struct nv_rs_pci *p, u32 flush_reg,
+                                                    bool clear_flush,
+                                                    u32 gm107_clear_mask,
+                                                    bool gm107_halt_gr);
 
-/* A failed Devinit owns at most one entry per PCI function. Keeping the
- * registry on the old lease requires no allocation on the failure path. */
+/* A failed Devinit or retained Pascal flush page owns at most one entry per PCI
+ * function. Keeping the registry on the old lease requires no allocation on the
+ * failure path. */
 static DEFINE_MUTEX(retained_lock);
 static struct nv_rs_pci *retained_pci;
 
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
-    bool retained = p->devinit_dma_retained;
+    bool retained = p->retained_in_list;
+    bool module_pinned = p->retained_module_pin;
+    bool reattach = false;
+    u64 reattach_seq = 0;
     /* Retained DMA was drained or disconnected. A new driver may own MASTER. */
     if (!retained)
         pci_clear_master(p->pdev);
@@ -182,12 +217,16 @@ static void nv_rs_pci_release(struct kref *ref)
                 break;
             }
         }
+        reattach = p->reattach_on_release;
+        reattach_seq = p->reattach_seq;
         mutex_unlock(&retained_lock);
-        dev_info(&p->pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");
+        dev_info(&p->pdev->dev, "Retained DMA cleanup complete; BAR0 released\n");
     }
+    if (reattach)
+        nv_rs_pci_schedule_reattach(p->pdev, reattach_seq);
     pci_dev_put(p->pdev);
     kfree(p);
-    if (retained)
+    if (module_pinned)
         module_put(THIS_MODULE);
 }
 bool nv_rs_pci_get(struct nv_rs_pci *p)
@@ -209,6 +248,10 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
     return !p || READ_ONCE(p->removed) || pci_dev_is_disconnected(p->pdev);
+}
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
+{
+    return p && pci_dev_is_disconnected(p->pdev);
 }
 int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes)
 {
@@ -295,11 +338,34 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
 {
     struct nv_rs_pci *old;
+    u64 reattach_seq = 0;
     int error = 0;
 
     mutex_lock(&retained_lock);
     for (old = retained_pci; old; old = old->next_retained) {
         if (old->pdev == pdev) {
+            /* Capture the binding-state sequence under device_lock (held by probe)
+             * WITHOUT nesting retained_lock -> nv_rs_reattach_lock. */
+            if (reattach_seq == 0) {
+                mutex_unlock(&retained_lock);
+                reattach_seq = nv_rs_pci_reattach_capture_seq(pdev);
+                mutex_lock(&retained_lock);
+                for (old = retained_pci; old; old = old->next_retained) {
+                    if (old->pdev == pdev)
+                        break;
+                }
+                if (!old) {
+                    mutex_unlock(&retained_lock);
+                    return 0;
+                }
+            }
+            /* Record reattach intent and binding-state sequence under retained_lock
+             * before releasing it so nv_rs_pci_release() is guaranteed to see both
+             * even if old's kref already hit zero and release is waiting for retained_lock. */
+            if (reattach_seq != 0) {
+                old->reattach_on_release = true;
+                old->reattach_seq = reattach_seq;
+            }
             if (!nv_rs_pci_get(old)) {
                 mutex_unlock(&retained_lock);
                 return -EAGAIN;
@@ -314,10 +380,37 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     mutex_lock(&old->access);
     if (!old->removed)
         error = -EBUSY;
-    else if (!old->devinit_dma_drained && !pci_dev_is_disconnected(pdev)) {
-        error = nv_rs_pci_quiesce_dma_locked(old);
-        if (!error)
-            WRITE_ONCE(old->devinit_dma_drained, true);
+    else if (!pci_dev_is_disconnected(pdev)) {
+        if (old->devinit_dma_retained && !old->devinit_dma_drained) {
+            error = nv_rs_pci_quiesce_dma_locked(old);
+            if (!error)
+                WRITE_ONCE(old->devinit_dma_drained, true);
+        }
+        if (!error && old->pascal_flush_retained && !old->pascal_flush_cleared) {
+            if (!old->pascal_flush_teardown_ready) {
+                error = -EBUSY;
+            } else {
+                error = nv_rs_pci_finish_detached_cleanup_locked(
+                    old, old->pascal_flush_reg, true, old->pascal_flush_gm107_mask,
+                    old->pascal_flush_gm107_halt);
+                if (!error) {
+                    WRITE_ONCE(old->pascal_flush_cleared, true);
+                    if (old->detached_teardown_retained)
+                        WRITE_ONCE(old->detached_teardown_done, true);
+                }
+            }
+        }
+        if (!error && old->detached_teardown_retained && !old->detached_teardown_done) {
+            if (!old->pascal_flush_teardown_ready) {
+                error = -EBUSY;
+            } else {
+                error = nv_rs_pci_finish_detached_cleanup_locked(
+                    old, 0, false, old->pascal_flush_gm107_mask,
+                    old->pascal_flush_gm107_halt);
+                if (!error)
+                    WRITE_ONCE(old->detached_teardown_done, true);
+            }
+        }
     }
     mutex_unlock(&old->access);
     nv_rs_pci_put(old);
@@ -847,6 +940,137 @@ int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
     return error;
 }
 
+static bool nv_rs_pci_is_pri_error(u32 v)
+{
+    return v == U32_MAX || (v & 0xfff00000u) == 0xbad00000u;
+}
+
+/* Confirm via PCI config space (under device_lock + p->access) that a removed
+ * function is physically in D0 with MEM decode enabled before issuing BAR0
+ * MMIO. Linux pci_device_remove() resets pdev->current_state to PCI_UNKNOWN
+ * after driver remove(), so reading PCI_COMMAND and PCI_PM_CTRL directly
+ * verifies live D0 state across Linux 5.15-7.2 without mutating power state. */
+static bool nv_rs_pci_confirm_unbound_d0_locked(struct nv_rs_pci *p)
+{
+    u16 cmd = 0;
+
+    if (!p || !p->pdev || pci_dev_is_disconnected(p->pdev))
+        return false;
+    if (READ_ONCE(p->pdev->current_state) == PCI_D3cold)
+        return false;
+    if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
+        cmd == U16_MAX || (cmd & PCI_COMMAND_MEMORY) == 0)
+        return false;
+    if (p->pdev->pm_cap) {
+        u16 pmcsr = 0;
+
+        if (pci_read_config_word(p->pdev, p->pdev->pm_cap + PCI_PM_CTRL, &pmcsr) !=
+                PCIBIOS_SUCCESSFUL ||
+            pmcsr == U16_MAX || (pmcsr & PCI_PM_CTRL_STATE_MASK) != 0)
+            return false;
+    } else {
+        pci_power_t state = READ_ONCE(p->pdev->current_state);
+        u16 vid = 0;
+
+        if (state != PCI_D0 && state != PCI_UNKNOWN)
+            return false;
+        if (pci_read_config_word(p->pdev, PCI_VENDOR_ID, &vid) != PCIBIOS_SUCCESSFUL ||
+            vid == U16_MAX || vid != p->pdev->vendor)
+            return false;
+    }
+    return true;
+}
+
+static int nv_rs_pci_finish_detached_cleanup_locked(struct nv_rs_pci *p, u32 flush_reg,
+                                                    bool clear_flush,
+                                                    u32 gm107_clear_mask,
+                                                    bool gm107_halt_gr)
+{
+    int error;
+    u32 idle, rb;
+
+    if (clear_flush || gm107_clear_mask != 0) {
+        if (!p->bar0 || p->length < 4)
+            return -EIO;
+        if (clear_flush &&
+            ((flush_reg & 3u) || flush_reg > p->length - 4 || 0x88004u > p->length - 4))
+            return -EIO;
+        if (!nv_rs_pci_confirm_unbound_d0_locked(p))
+            return -EIO;
+    }
+    if (gm107_clear_mask != 0) {
+        u32 pmc;
+
+        if (0x200u > p->length - 4 ||
+            (gm107_halt_gr &&
+             (0x409614u > p->length - 4 ||
+              0x409100u > p->length - 4 ||
+              0x41a100u > p->length - 4)))
+            return -EIO;
+        pmc = readl(p->bar0 + 0x200u);
+        if (nv_rs_pci_is_pri_error(pmc))
+            return -EIO;
+        if (gm107_halt_gr && (pmc & (1u << 12)) != 0) {
+            bool halted = false;
+            unsigned int attempt;
+
+            writel(0x70u, p->bar0 + 0x409614u);
+            for (attempt = 0; attempt < 20u; attempt++) {
+                u32 fecs = readl(p->bar0 + 0x409100u);
+                u32 gpccs = readl(p->bar0 + 0x41a100u);
+
+                if (!nv_rs_pci_is_pri_error(fecs) &&
+                    !nv_rs_pci_is_pri_error(gpccs) &&
+                    (fecs & 0x10u) != 0 &&
+                    (gpccs & 0x10u) != 0) {
+                    halted = true;
+                    break;
+                }
+                udelay(5);
+            }
+            if (!halted)
+                return -EIO;
+        }
+        if (gm107_halt_gr || (pmc & gm107_clear_mask) != 0) {
+            writel(pmc & ~gm107_clear_mask, p->bar0 + 0x200u);
+            udelay(20);
+            rb = readl(p->bar0 + 0x200u);
+            if (nv_rs_pci_is_pri_error(rb) || (rb & gm107_clear_mask) != 0)
+                return -EIO;
+        }
+    }
+    error = nv_rs_pci_quiesce_dma_locked(p);
+    if (error)
+        return error;
+    if (clear_flush) {
+        idle = readl(p->bar0 + 0x88004u);
+        if (nv_rs_pci_is_pri_error(idle) || (idle & 4u) != 0)
+            return -EIO;
+        writel(0u, p->bar0 + flush_reg);
+        rb = readl(p->bar0 + flush_reg);
+        if (rb != 0u)
+            return -EIO;
+    }
+    return 0;
+}
+
+static void nv_rs_pci_link_retained(struct nv_rs_pci *p, bool require_module_pin)
+{
+    mutex_lock(&retained_lock);
+    if (!p->retained_in_list) {
+        if (require_module_pin) {
+            __module_get(THIS_MODULE);
+            p->retained_module_pin = true;
+        } else {
+            p->retained_module_pin = try_module_get(THIS_MODULE);
+        }
+        p->retained_in_list = true;
+        p->next_retained = retained_pci;
+        retained_pci = p;
+    }
+    mutex_unlock(&retained_lock);
+}
+
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
 {
     /* Called under the same GPU operation lock that serializes removal. */
@@ -854,13 +1078,298 @@ void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *p)
         return;
     /* The first-open GPU lease already pins this module. Transfer an extra
      * pin to cleanup so rmmod reports busy before module_exit can wait. */
-    __module_get(THIS_MODULE);
     p->devinit_dma_retained = true;
-    mutex_lock(&retained_lock);
-    p->next_retained = retained_pci;
-    retained_pci = p;
-    mutex_unlock(&retained_lock);
+    nv_rs_pci_link_retained(p, true);
     dev_warn(&p->pdev->dev, "Devinit DMA retained; unbind to drain before module unload\n");
+}
+
+void nv_rs_pci_retain_pascal_flush(struct nv_rs_pci *p, u32 flush_reg,
+                                   u32 gm107_clear_mask, bool gm107_halt_gr,
+                                   bool teardown_ready)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    p->pascal_flush_retained = true;
+    p->pascal_flush_cleared = false;
+    p->pascal_flush_reg = flush_reg;
+    p->pascal_flush_gm107_mask |= gm107_clear_mask;
+    p->pascal_flush_gm107_halt |= gm107_halt_gr;
+    p->pascal_flush_teardown_ready = teardown_ready;
+    mutex_unlock(&p->access);
+    /* Take a module pin only when not already unloading (MODULE_STATE_GOING);
+     * during unload nv_rs_gpu_owner_queue_destroy waits on pending_owners. */
+    nv_rs_pci_link_retained(p, false);
+    dev_warn(&p->pdev->dev, "Pascal flush page retained past removal; retrying quiesce and clear\n");
+}
+
+void nv_rs_pci_retain_detached_teardown(struct nv_rs_pci *p,
+                                        u32 gm107_clear_mask, bool gm107_halt_gr,
+                                        bool teardown_ready)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    p->detached_teardown_retained = true;
+    p->detached_teardown_done = false;
+    p->pascal_flush_gm107_mask |= gm107_clear_mask;
+    p->pascal_flush_gm107_halt |= gm107_halt_gr;
+    p->pascal_flush_teardown_ready = teardown_ready;
+    mutex_unlock(&p->access);
+    nv_rs_pci_link_retained(p, false);
+    dev_warn(&p->pdev->dev, "Incomplete GPU teardown retained past removal; retrying quiesce\n");
+}
+
+bool nv_rs_pci_retain_quiesce_mark(struct nv_rs_pci *p)
+{
+    bool pinned = false;
+
+    if (!p)
+        return false;
+    mutex_lock(&retained_lock);
+    if (p->retained_in_list) {
+        pinned = p->retained_module_pin;
+    } else if (try_module_get(THIS_MODULE)) {
+        p->retained_module_pin = true;
+        p->retained_in_list = true;
+        p->next_retained = retained_pci;
+        retained_pci = p;
+        pinned = true;
+    }
+    mutex_unlock(&retained_lock);
+    return pinned;
+}
+
+void nv_rs_pci_cancel_retained_reattach(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *cur;
+
+    if (!pdev)
+        return;
+    mutex_lock(&retained_lock);
+    for (cur = retained_pci; cur; cur = cur->next_retained) {
+        if (cur->pdev == pdev) {
+            cur->reattach_on_release = false;
+            cur->reattach_seq = 0;
+        }
+    }
+    mutex_unlock(&retained_lock);
+}
+
+int nv_rs_pci_drain_removed_pascal_flush(struct nv_rs_pci *p, u32 flush_reg,
+                                         u32 gm107_clear_mask, bool gm107_halt_gr,
+                                         bool teardown_ready)
+{
+    int error = -EBUSY;
+
+    if (!p || !READ_ONCE(p->removed))
+        return -EBUSY;
+    if (pci_dev_is_disconnected(p->pdev))
+        return 2;
+    if (!teardown_ready)
+        return -EBUSY;
+
+    /* Fast path when probe's nv_rs_pci_recover_retained() already drained and
+     * cleared the retained flush register / detached teardown and any required
+     * GM107 reset bits under device_lock. Serialize check with p->access so
+     * mask reads are coherent. */
+    mutex_lock(&p->access);
+    if (p->pascal_flush_retained) {
+        if (flush_reg == 0) {
+            mutex_unlock(&p->access);
+            return -EINVAL;
+        }
+        if (p->pascal_flush_cleared &&
+            p->pascal_flush_reg == flush_reg &&
+            (gm107_clear_mask & ~p->pascal_flush_gm107_mask) == 0 &&
+            (!gm107_halt_gr || p->pascal_flush_gm107_halt)) {
+            mutex_unlock(&p->access);
+            return 0;
+        }
+    } else if (p->detached_teardown_retained) {
+        if (p->detached_teardown_done &&
+            (gm107_clear_mask & ~p->pascal_flush_gm107_mask) == 0 &&
+            (!gm107_halt_gr || p->pascal_flush_gm107_halt)) {
+            mutex_unlock(&p->access);
+            return 0;
+        }
+    } else {
+        mutex_unlock(&p->access);
+        return -EIO;
+    }
+    mutex_unlock(&p->access);
+
+    /* remove() / probe() run under device_lock; never block waiting for them.
+     * Retry only while the PCI function is unbound. */
+    if (device_trylock(&p->pdev->dev)) {
+        if (pci_dev_is_disconnected(p->pdev)) {
+            error = 2;
+        } else if (!p->pdev->driver) {
+            mutex_lock(&p->access);
+            if (p->pascal_flush_retained && flush_reg == 0) {
+                error = -EINVAL;
+            } else if (!p->pascal_flush_retained && !p->detached_teardown_retained) {
+                error = -EIO;
+            } else {
+                bool clear_flush = p->pascal_flush_retained && flush_reg != 0;
+                bool already_done = clear_flush
+                    ? (p->pascal_flush_cleared && p->pascal_flush_reg == flush_reg)
+                    : p->detached_teardown_done;
+
+                p->pascal_flush_teardown_ready = true;
+                if (!already_done) {
+                    if (clear_flush)
+                        p->pascal_flush_reg = flush_reg;
+                    p->pascal_flush_gm107_mask |= gm107_clear_mask;
+                    p->pascal_flush_gm107_halt |= gm107_halt_gr;
+                }
+                if (already_done &&
+                    (gm107_clear_mask & ~p->pascal_flush_gm107_mask) == 0 &&
+                    (!gm107_halt_gr || p->pascal_flush_gm107_halt)) {
+                    error = 0;
+                } else {
+                    u32 effective_mask = p->pascal_flush_gm107_mask | gm107_clear_mask;
+                    bool effective_halt = p->pascal_flush_gm107_halt || gm107_halt_gr;
+
+                    error = nv_rs_pci_finish_detached_cleanup_locked(
+                        p, flush_reg, clear_flush, effective_mask, effective_halt);
+                    if (!error) {
+                        if (clear_flush) {
+                            p->pascal_flush_reg = flush_reg;
+                            WRITE_ONCE(p->pascal_flush_cleared, true);
+                        }
+                        if (p->detached_teardown_retained)
+                            WRITE_ONCE(p->detached_teardown_done, true);
+                        p->pascal_flush_gm107_mask = effective_mask;
+                        p->pascal_flush_gm107_halt = effective_halt;
+                    }
+                }
+            }
+            mutex_unlock(&p->access);
+        }
+        device_unlock(&p->pdev->dev);
+    }
+    return error;
+}
+
+int nv_rs_pci_removed_teardown_begin(struct nv_rs_pci *p)
+{
+    int error = -EBUSY;
+
+    if (!p || !READ_ONCE(p->removed))
+        return -EBUSY;
+    if (pci_dev_is_disconnected(p->pdev))
+        return 2;
+    if (!device_trylock(&p->pdev->dev))
+        return -EBUSY;
+    if (pci_dev_is_disconnected(p->pdev)) {
+        device_unlock(&p->pdev->dev);
+        return 2;
+    }
+    if (!p->pdev->driver) {
+        mutex_lock(&p->access);
+        if ((p->pascal_flush_retained || p->detached_teardown_retained) &&
+            p->bar0 &&
+            nv_rs_pci_confirm_unbound_d0_locked(p)) {
+            p->removed_teardown_active = true;
+            error = 0;
+        } else {
+            error = -EIO;
+        }
+        mutex_unlock(&p->access);
+    }
+    if (error != 0)
+        device_unlock(&p->pdev->dev);
+    return error;
+}
+
+int nv_rs_pci_removed_teardown_end_and_drain(struct nv_rs_pci *p, u32 flush_reg,
+                                             u32 gm107_clear_mask, bool gm107_halt_gr,
+                                             bool teardown_ready)
+{
+    int error = -EBUSY;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    p->removed_teardown_active = false;
+    if (pci_dev_is_disconnected(p->pdev)) {
+        error = 2;
+    } else if (p->pascal_flush_retained && flush_reg == 0) {
+        error = -EINVAL;
+    } else if (!p->pascal_flush_retained && !p->detached_teardown_retained) {
+        error = -EIO;
+    } else if (teardown_ready) {
+        bool clear_flush = p->pascal_flush_retained && flush_reg != 0;
+        bool already_done = clear_flush
+            ? (p->pascal_flush_cleared && p->pascal_flush_reg == flush_reg)
+            : p->detached_teardown_done;
+
+        p->pascal_flush_teardown_ready = true;
+        if (!already_done) {
+            if (clear_flush)
+                p->pascal_flush_reg = flush_reg;
+            p->pascal_flush_gm107_mask |= gm107_clear_mask;
+            p->pascal_flush_gm107_halt |= gm107_halt_gr;
+        }
+        if (already_done &&
+            (gm107_clear_mask & ~p->pascal_flush_gm107_mask) == 0 &&
+            (!gm107_halt_gr || p->pascal_flush_gm107_halt)) {
+            error = 0;
+        } else {
+            u32 effective_mask = p->pascal_flush_gm107_mask | gm107_clear_mask;
+            bool effective_halt = p->pascal_flush_gm107_halt || gm107_halt_gr;
+
+            error = nv_rs_pci_finish_detached_cleanup_locked(
+                p, flush_reg, clear_flush, effective_mask, effective_halt);
+            if (!error) {
+                if (clear_flush) {
+                    p->pascal_flush_reg = flush_reg;
+                    WRITE_ONCE(p->pascal_flush_cleared, true);
+                }
+                if (p->detached_teardown_retained)
+                    WRITE_ONCE(p->detached_teardown_done, true);
+                p->pascal_flush_gm107_mask = effective_mask;
+                p->pascal_flush_gm107_halt = effective_halt;
+            }
+        }
+    }
+    mutex_unlock(&p->access);
+    device_unlock(&p->pdev->dev);
+    return error;
+}
+
+static int nv_rs_pci_access_removed(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
+{
+    int error = 0;
+
+    if (!p || !value || (offset & 3))
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (!p->removed || (!p->pascal_flush_retained && !p->detached_teardown_retained) ||
+        !p->removed_teardown_active || !p->bar0 || pci_dev_is_disconnected(p->pdev)) {
+        error = -ENODEV;
+    } else if (!nv_rs_pci_confirm_unbound_d0_locked(p)) {
+        error = -EIO;
+    } else if (p->length < 4 || offset > p->length - 4) {
+        error = -ERANGE;
+    } else if (write) {
+        writel(*value, p->bar0 + offset);
+    } else {
+        *value = readl(p->bar0 + offset);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
+int nv_rs_pci_read32_removed(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    return nv_rs_pci_access_removed(p, offset, value, false);
+}
+
+int nv_rs_pci_write32_removed(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return nv_rs_pci_access_removed(p, offset, &value, true);
 }
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 {

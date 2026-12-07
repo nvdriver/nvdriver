@@ -23,16 +23,35 @@
 #include "firmware_store.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_rmapi_retry_incomplete_teardown(struct nv_rs_pci *pci);
+extern bool nv_rs_gpu_reclaim_pascal_flush(struct nv_rs_pci *pci, bool teardown_ok, int pci_quiesce);
+extern int nv_rs_gpu_retry_reclaim_pascal_flush(struct nv_rs_pci *pci);
+extern bool nv_rs_gpu_has_unresolved_cleanup(struct nv_rs_pci *pci);
+extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected, unsigned long pci_token);
+extern bool nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+extern void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void);
+extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
+extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
+#endif
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
     struct mutex operation;
     atomic_t operation_waiters;
+    atomic_t runtime_module_pinned;
+    atomic_t diag_module_pinned;
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
     bool registered,owns_pci;
+    bool detached_cleanup_pending;
+    bool rm_quiesce_mark_pending;
+    bool rm_quiesce_disconnected;
+    bool detached_cleanup_has_uuid;
+    u32 detached_cleanup_gpu_id;
+    u8 detached_cleanup_uuid[16];
     struct mutex runtime_lock;
     struct completion runtime_ready;
     struct completion runtime_stop;
@@ -799,11 +818,38 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
+/* Acquire at most one owner-scoped THIS_MODULE pin for a specific reason
+ * (runtime engines vs unresolved diagnostic/hardware cleanup) so runtime
+ * startup rollback never drops a pin held for unresolved cleanup.
+ * Returns 1 if this call acquired a new pin, 0 if already pinned, -ENODEV if
+ * the module is already unloading. */
+static int nv_rs_gpu_owner_pin_reason(atomic_t *reason_pin)
+{
+    if (!reason_pin)
+        return -EINVAL;
+    if (atomic_read(reason_pin) != 0)
+        return 0;
+    if (!try_module_get(THIS_MODULE))
+        return -ENODEV;
+    if (atomic_cmpxchg(reason_pin, 0, 1) != 0) {
+        module_put(THIS_MODULE);
+        return 0;
+    }
+    return 1;
+}
+
+static void nv_rs_gpu_owner_unpin_reason(atomic_t *reason_pin)
+{
+    if (reason_pin && atomic_xchg(reason_pin, 0) != 0)
+        module_put(THIS_MODULE);
+}
+
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_pci *pci;
     struct task_struct *task;
-    int err, slot = -1, i;
+    int err, pin_rc, slot = -1, i;
+    bool took_pin;
     if (!owner || !runtime_engines)
         return 0;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
@@ -833,6 +879,17 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return -EBUSY;
     }
+    /* Pin THIS_MODULE for runtime startup before activating runtime engines so
+     * rmmod returns -EBUSY until the GPU is unbound and hardware teardown/PCI
+     * drain converges cleanly (keeping a viable cleanup owner on any timeout). */
+    pin_rc = nv_rs_gpu_owner_pin_reason(&owner->runtime_module_pinned);
+    if (pin_rc < 0) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return pin_rc;
+    }
+    took_pin = pin_rc > 0;
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
@@ -861,6 +918,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     if (slot < 0) {
         mutex_unlock(&runtime_owner_lock);
         atomic_dec(&owner->runtime_starting);
+        if (took_pin)
+            nv_rs_gpu_owner_unpin_reason(&owner->runtime_module_pinned);
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -876,6 +935,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         mutex_unlock(&runtime_owner_lock);
         err = PTR_ERR(task);
         atomic_dec(&owner->runtime_starting);
+        if (took_pin)
+            nv_rs_gpu_owner_unpin_reason(&owner->runtime_module_pinned);
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
@@ -894,6 +955,16 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         kthread_stop(task);
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
+        if (took_pin) {
+#ifndef NV_RS_PCI_TEST_EDU
+            /* If the failed bring-up left unresolved hardware cleanup, transfer
+             * ownership to diag_module_pinned while runtime_module_pinned is still
+             * held so rmmod remains blocked until unbind and cleanup converge. */
+            if (owner->pci && nv_rs_gpu_has_unresolved_cleanup(owner->pci))
+                (void)nv_rs_gpu_owner_pin_reason(&owner->diag_module_pinned);
+#endif
+            nv_rs_gpu_owner_unpin_reason(&owner->runtime_module_pinned);
+        }
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
@@ -1058,7 +1129,16 @@ void nv_rs_gpu_registry_unlock(unsigned long flags)
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);
+static atomic_t nv_rs_unloading = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(owner_wait);
+void nv_rs_gpu_owner_set_unloading(bool unloading)
+{
+    atomic_set(&nv_rs_unloading, unloading ? 1 : 0);
+}
+bool nv_rs_gpu_owner_is_unloading(void)
+{
+    return atomic_read(&nv_rs_unloading) != 0;
+}
 bool nv_rs_gpu_module_get(void) { return try_module_get(THIS_MODULE); }
 void nv_rs_gpu_module_put(void) { module_put(THIS_MODULE); }
 unsigned int nv_rs_gpu_owner_pending(void) { return atomic_read(&pending_owners); }
@@ -1082,16 +1162,44 @@ static void unlock_operation(void *opaque)
     struct nv_rs_gpu_owner *owner=opaque;
     mutex_unlock(&owner->operation);
 }
+#ifndef NV_RS_PCI_TEST_EDU
+static void anon_reclaim_worker(struct work_struct *work)
+{
+    (void)work;
+    nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
+    module_put(THIS_MODULE);
+}
+static DECLARE_WORK(anon_reclaim_work, anon_reclaim_worker);
+#endif
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
+    bool put_runtime_mod = atomic_xchg(&owner->runtime_module_pinned, 0) != 0;
+    bool put_diag_mod = atomic_xchg(&owner->diag_module_pinned, 0) != 0;
     kfree(owner->gpu);
     kfree(owner->open_device.name);
     /* Probe failures do not consume the caller's PCI lease. The DMA context
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
-    if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
+    if (atomic_dec_and_test(&pending_owners)) {
+#ifndef NV_RS_PCI_TEST_EDU
+        /* Trigger lock-free deferred reclamation of any anonymous retained UVM
+         * backing when the final GPU owner drops asynchronously (e.g., on late
+         * chardev close after PCI remove). try_module_get pins cleanup_queue
+         * alive until anon_reclaim_worker finishes. */
+        if (try_module_get(THIS_MODULE)) {
+            struct workqueue_struct *wq = READ_ONCE(cleanup_queue);
+            if (!wq || !queue_work(wq, &anon_reclaim_work))
+                module_put(THIS_MODULE);
+        }
+#endif
+        wake_up_all(&owner_wait);
+    }
     kfree(owner);
+    if (put_runtime_mod)
+        module_put(THIS_MODULE);
+    if (put_diag_mod)
+        module_put(THIS_MODULE);
 }
 static void schedule_retry(void *opaque)
 {
@@ -1103,8 +1211,48 @@ static void schedule_retry(void *opaque)
 static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->detached_cleanup_pending || owner->rm_quiesce_mark_pending) {
+        if (owner->detached_cleanup_pending) {
+            int reclaim_rc = nv_rs_gpu_retry_reclaim_pascal_flush(owner->pci);
+            if (reclaim_rc <= 0) {
+                /* Keep this cleanup owner alive while THIS_MODULE is pinned by
+                 * owner->runtime_module_pinned / owner->diag_module_pinned and the
+                 * retained PCI lease: never abandon BAR0 or free DMA backing before
+                 * drain or permanent disconnect. */
+                schedule_retry(owner);
+                return;
+            }
+            owner->detached_cleanup_pending = false;
+            owner->rm_quiesce_disconnected = (reclaim_rc == 2);
+            owner->rm_quiesce_mark_pending =
+                (owner->detached_cleanup_gpu_id != U32_MAX);
+        }
+        if (owner->rm_quiesce_mark_pending) {
+            if (!nv_rs_rmapi_mark_gpu_quiesced(owner->detached_cleanup_gpu_id,
+                                               owner->rm_quiesce_disconnected,
+                                               (unsigned long)owner->pci)) {
+                schedule_retry(owner);
+                return;
+            }
+            owner->rm_quiesce_mark_pending = false;
+            if (owner->detached_cleanup_has_uuid) {
+                /* Independent module-owned retry in uvm_iface_exports.c tracks any
+                 * UUID whose purge returns false after RM records quiescence. */
+                (void)nv_rs_uvm_release_retained_backing_uuid(owner->detached_cleanup_uuid);
+            }
+        }
+        /* Hand off the retained driver base reference; may destroy owner. */
+        nv_rs_gpu_release_driver(owner->gpu);
+        nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
+        return;
+    }
+#endif
     /* This call may destroy owner and work; no access after handoff. */
     nv_rs_gpu_retry_cleanup(owner->gpu);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
+#endif
 }
 int nv_rs_gpu_owner_queue_init(void)
 {
@@ -1142,6 +1290,8 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->operation);
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
+    atomic_set(&owner->runtime_module_pinned, 0);
+    atomic_set(&owner->diag_module_pinned, 0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
@@ -1198,6 +1348,7 @@ static int open_gpu(struct inode *inode, struct file *file)
         return 0;
     }
     if (READ_ONCE(owner->runtime_task) != NULL ||
+        atomic_read(&owner->runtime_starting) > 0 ||
         smp_load_acquire(&owner->runtime_stopping) ||
         smp_load_acquire(&owner->aer_recovering))
         return -EBUSY;
@@ -1205,7 +1356,14 @@ static int open_gpu(struct inode *inode, struct file *file)
     /* misc_open holds its registration lock through this callback.
      * Remove joins the callback before retiring and freeing the owner. */
     nv_rs_open_trace("glue-enter");
-    return nv_rs_gpu_first_open(&owner->key);
+    {
+        int rc = nv_rs_gpu_first_open(&owner->key);
+#ifndef NV_RS_PCI_TEST_EDU
+        if (owner->pci && nv_rs_gpu_has_unresolved_cleanup(owner->pci))
+            (void)nv_rs_gpu_owner_pin_reason(&owner->diag_module_pinned);
+#endif
+        return rc;
+    }
 }
 
 static const struct file_operations gpu_open_operations = {
@@ -1243,10 +1401,19 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
     return error;
 }
 
-void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci_dma,
+                                   u32 *gpu_id_inout, u8 *uuid_inout, bool *has_uuid_inout)
 {
+    int pci_quiesce = 0;
+#ifndef NV_RS_PCI_TEST_EDU
+    u32 post_gpu_id = U32_MAX;
+    u8 local_uuid[16];
+    bool have_uuid = false;
+    bool teardown_ok = false;
+#endif
+
     if (!owner)
-        return;
+        return 0;
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);
@@ -1258,7 +1425,7 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             /* A live slot may still reference this storage. Preserve its
              * driver base rather than releasing an inconsistent registration. */
             pr_err("nvidia_rs: retaining GPU after registry retirement error %d\n",error);
-            return;
+            return 0;
         }
         owner->registered=false;
     }
@@ -1267,13 +1434,93 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
      * by a running sequence may be held here. Hardware quiescence is a separate
      * prerequisite, not a consequence of this process-context mutex. */
     wait_operation(owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->pci) {
+        teardown_ok = nv_rs_rmapi_retry_incomplete_teardown(owner->pci);
+        post_gpu_id = nv_rs_pci_gpu_id(owner->pci);
+    }
+#endif
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
     }
+    if (check_pci_dma && owner->pci) {
+        if (nv_rs_pci_is_disconnected(owner->pci))
+            pci_quiesce = 2;
+        else if (nv_rs_pci_quiesce_dma(owner->pci) == 0)
+            pci_quiesce = 1;
+    }
+#ifndef NV_RS_PCI_TEST_EDU
+    if (owner->pci &&
+        !nv_rs_gpu_reclaim_pascal_flush(owner->pci, teardown_ok, pci_quiesce))
+        owner->detached_cleanup_pending = true;
+#endif
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* All in-flight first-open/runtime sequences on this owner have now drained,
+     * and owner->pci's BAR0 mapping is still live until nv_rs_gpu_release_driver().
+     * Resolve any UUID registered by a racing first-open and run a final remove
+     * notification so BAR0 cannot be republished into pci_iounmap(). */
+    if (has_uuid_inout && *has_uuid_inout && uuid_inout) {
+        memcpy(local_uuid, uuid_inout, sizeof(local_uuid));
+        have_uuid = true;
+    }
+    {
+        u32 resolved_id = (gpu_id_inout && *gpu_id_inout != U32_MAX) ? *gpu_id_inout : post_gpu_id;
+
+        if (gpu_id_inout && resolved_id != U32_MAX)
+            *gpu_id_inout = resolved_id;
+        if (!have_uuid && resolved_id != U32_MAX &&
+            nv_rs_uvm_bridge_gpu_uuid_by_id(resolved_id, local_uuid)) {
+            have_uuid = true;
+            if (uuid_inout)
+                memcpy(uuid_inout, local_uuid, sizeof(local_uuid));
+            if (has_uuid_inout)
+                *has_uuid_inout = true;
+        }
+        if (have_uuid)
+            nv_rs_uvm_notify_gpu_remove_uuid(local_uuid);
+        if (owner->detached_cleanup_pending) {
+            /* Keep this owner alive on cleanup_queue until any detached Pascal/GM107
+             * flush page or incomplete engine teardown is safely quiesced or
+             * permanently disconnected, followed by Stage-2 RM quiescence recording. */
+            owner->detached_cleanup_has_uuid = have_uuid;
+            owner->detached_cleanup_gpu_id = resolved_id;
+            if (have_uuid)
+                memcpy(owner->detached_cleanup_uuid, local_uuid, sizeof(owner->detached_cleanup_uuid));
+            schedule_retry(owner);
+            return 0;
+        }
+        if (check_pci_dma && pci_quiesce > 0 && resolved_id != U32_MAX) {
+            if (nv_rs_rmapi_mark_gpu_quiesced(resolved_id, pci_quiesce == 2,
+                                              (unsigned long)owner->pci)) {
+                if (have_uuid)
+                    (void)nv_rs_uvm_release_retained_backing_uuid(local_uuid);
+            } else if (owner->pci && nv_rs_pci_retain_quiesce_mark(owner->pci)) {
+                /* Transient OOM recording RM quiescence after PCI DMA already drained:
+                 * module is pinned via the retained PCI lease so Stage 2 retries cleanly
+                 * on cleanup_queue without repeating PCI teardown or stalling unload. */
+                owner->rm_quiesce_mark_pending = true;
+                owner->rm_quiesce_disconnected = (pci_quiesce == 2);
+                owner->detached_cleanup_has_uuid = have_uuid;
+                owner->detached_cleanup_gpu_id = resolved_id;
+                if (have_uuid)
+                    memcpy(owner->detached_cleanup_uuid, local_uuid,
+                           sizeof(owner->detached_cleanup_uuid));
+                schedule_retry(owner);
+                return 0;
+            }
+        }
+    }
+#endif
     nv_rs_gpu_release_driver(owner->gpu);
+    return pci_quiesce;
+}
+
+void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
+{
+    (void)nv_rs_gpu_owner_remove_quiesce(owner, false, NULL, NULL, NULL);
 }

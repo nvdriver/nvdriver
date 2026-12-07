@@ -13,8 +13,11 @@ bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
 bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
+void nv_rs_gpu_owner_set_unloading(bool unloading);
+bool nv_rs_gpu_owner_is_unloading(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
- * joins workers. Persistent cleanup errors deliberately prevent teardown. */
+ * joins workers. Live runtime / unresolved hardware cleanup pins THIS_MODULE
+ * so module exit is only entered once no BAR0/DMA cleanup remains unresolved. */
 void nv_rs_gpu_owner_queue_destroy(void);
 /* Takes the caller's PCI lease only on success; engine/IRQ state is quiescent. */
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
@@ -24,6 +27,13 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
+/* Variant of nv_rs_gpu_owner_remove() that retries any incomplete teardown and
+ * optionally verifies PCI disconnect or DMA quiescence while still holding the
+ * operation lock, then runs a final UVM remove notification before releasing
+ * the PCI lease/BAR0 mapping: returns 2 when permanently disconnected, 1 when
+ * Bus Master DMA drained cleanly while present, or 0 otherwise. */
+int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *, bool check_pci_dma,
+                                   u32 *gpu_id_inout, u8 *uuid_inout, bool *has_uuid_inout);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);

@@ -579,6 +579,11 @@ fn map_peer_bar1(
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    // SysmemPageTree encodes MMU v2/v3 entries only; refuse Maxwell GPUs defensively so
+    // v2 global-buffer PTEs are never written into a Maxwell VA space.
+    if unsafe { rmapi_node::gpu_is_maxwell(tree.gpu_id) } {
+        return false;
+    }
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -854,6 +859,11 @@ impl Backend for KernelUvmBackend {
         }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
+        // Native Rust UVM MMU v1 page trees are provided separately; refuse Maxwell GPUs here
+        // instead of creating an MMU v2 SysmemPageTree that cannot serve Maxwell channels.
+        if unsafe { rmapi_node::gpu_is_maxwell(gpu_id) } {
+            return Ok(Err(status::NOT_SUPPORTED));
+        }
         if alloc_tree(token, gpu_id).is_none() {
             return Ok(Err(status::NO_MEMORY));
         }
@@ -1187,8 +1197,18 @@ impl Backend for KernelUvmBackend {
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
-                Ok(found) => found,
-                Err(st) => return Ok(st),
+                nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup::Found {
+                    runlist_id,
+                    group_id,
+                    chid,
+                    inst_addr,
+                    ctx_vram,
+                    ctx_size,
+                } => (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size),
+                nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup::Missing(st)
+                | nv_rs_core::uvm::interface_dispatch::RetainedChannelLookup::ContextCloneError(
+                    st,
+                ) => return Ok(st),
             };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
