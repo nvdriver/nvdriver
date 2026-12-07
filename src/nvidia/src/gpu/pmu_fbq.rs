@@ -115,6 +115,9 @@ impl Queue {
 pub trait Io {
     type Timeout;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
+    /// Write a 32-bit BAR0 register. An `Err` guarantees no hardware store
+    /// (`writel`) was issued (e.g. removed device, alignment, or range check
+    /// failed pre-store); `Ok(())` means the store was issued.
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
     /// Copy out of the mapped surface.
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus>;
@@ -356,8 +359,8 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
-    /// True when the most recent `execute*` call attempted the queue-head
-    /// doorbell write (`queue.head()`), false when it returned before publication.
+    /// True when the most recent `execute*` call completed the queue-head
+    /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
 }
 
@@ -401,8 +404,8 @@ impl Transport {
         self.failed
     }
 
-    /// Returns whether the most recent `execute*` call attempted to publish its
-    /// command via the queue-head doorbell write (so the PMU may have observed it).
+    /// Returns whether the most recent `execute*` call completed its queue-head
+    /// doorbell store (`Io::write32` returned `Ok(())`), so the PMU may have observed it.
     pub fn last_execute_published(&self) -> bool {
         self.last_execute_published
     }
@@ -679,8 +682,8 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        self.last_execute_published = true;
         io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        self.last_execute_published = true;
         self.pending = Some(Pending {
             queue,
             sequence,

@@ -4773,25 +4773,31 @@ fn runtime_pmu_volt_init_and_scale(
     let (load_st, diag_load_st) = runtime_pmu_volt_load(io, None);
     let volt_loaded = load_st == 0 && diag_load_st == 0;
 
-    // 2) Query current boot rail 0 (LOGIC) voltage (`_nv060955rm`, unit=0x0e, func=4).
-    //    Require a verified baseline inside `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]` before
-    //    issuing any `VOLT_SET_VOLTAGE` RPC so the saved rollback target always has a
-    //    supported inverse in `next_volt_step_uv` / `init_volt_set_voltage_rpc` (800 mV floor).
-    let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-    let get_st = match {
-        let transport = field!(io, transport);
-        transport.execute(io, &mut get_rpc)
-    } {
-        Ok(st) => st.0,
-        Err(st) => st.0,
-    };
-    let measured_boot_uv = if get_st == 0 {
-        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
-        (pmu_volt::MIN_SAFE_VOLT_UV..=pmu_volt::MAX_SAFE_VOLT_UV)
-            .contains(&uv)
-            .then_some(uv)
+    // 2) Query current boot rail 0 (LOGIC) voltage (`_nv060955rm`, unit=0x0e, func=4)
+    //    only when VOLT_LOAD succeeded so a failed setup never risks timing out a GET and
+    //    poisoning the shared FBQ transport. Require a verified baseline inside
+    //    `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]` before issuing any `VOLT_SET_VOLTAGE` RPC
+    //    so the saved rollback target always has a supported inverse (800 mV floor).
+    let (get_st, measured_boot_uv) = if volt_loaded {
+        let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+        let st = match {
+            let transport = field!(io, transport);
+            transport.execute(io, &mut get_rpc)
+        } {
+            Ok(st) => st.0,
+            Err(st) => st.0,
+        };
+        let measured = if st == 0 {
+            let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
+            (pmu_volt::MIN_SAFE_VOLT_UV..=pmu_volt::MAX_SAFE_VOLT_UV)
+                .contains(&uv)
+                .then_some(uv)
+        } else {
+            None
+        };
+        (st, measured)
     } else {
-        None
+        (0xffffu32, None)
     };
     let boot_uv = measured_boot_uv.unwrap_or(pmu_volt::BOOT_VOLT_UV);
 

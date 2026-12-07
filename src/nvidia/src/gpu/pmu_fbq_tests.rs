@@ -661,9 +661,18 @@ fn a_failed_wait_leaves_no_pending_request() {
     );
     assert_eq!(transport.pending, None);
     assert!(transport.last_execute_published());
+
+    // A subsequent pre-publication failure on the same Transport must reset the flag.
+    let mut short = [0u8; 8];
+    assert_eq!(
+        transport.execute(&mut broken, &mut short),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(!transport.last_execute_published());
 }
 
-/// Fails either the queue-head read (pre-publication) or doorbell write (ambiguous publication).
+/// Fails either the queue-head read or the doorbell write before any store occurs
+/// (matching `Io::write32`'s pre-store error contract).
 struct FailDoorbell {
     inner: Model,
     fail_head_read: bool,
@@ -727,16 +736,17 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
     );
     assert!(!transport.last_execute_published());
 
+    // Per `Io::write32`'s contract, an `Err` guarantees no doorbell store reached hardware.
     let (model2, mut transport2) = ready();
-    let mut at_doorbell = FailDoorbell {
+    let mut pre_store_write_err = FailDoorbell {
         inner: model2,
         fail_head_read: false,
         fail_head_write: true,
     };
     let mut request2 = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
-        transport2.execute(&mut at_doorbell, &mut request2),
+        transport2.execute(&mut pre_store_write_err, &mut request2),
         Err(NvStatus(0x40))
     );
-    assert!(transport2.last_execute_published());
+    assert!(!transport2.last_execute_published());
 }
