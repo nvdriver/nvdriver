@@ -334,7 +334,7 @@ impl Engine for RecordingEngine {
     }
     fn video_object_alloc(&mut self, _: u32, _: u32, _: u32, _: Instance, class: u32) -> NvStatus {
         self.log.push(format!("video-alloc {class:x}"));
-        status::OK
+        self.result("video-alloc")
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -4221,6 +4221,37 @@ fn gp104_video_objects_use_advertised_engines() {
             world.alloc(CH0, handle, class, &params).0,
             status::INVALID_CLASS.0
         );
+        // Fail a constructor on a different runlist, then reuse the same handle.
+        let failed_class = if class == channel::CLASS_NVDEC_GP104 {
+            channel::CLASS_NVENC_GP104
+        } else {
+            channel::CLASS_NVDEC_GP104
+        };
+        put(&mut params, 8, 0);
+        let group_before = world
+            .node
+            .classes
+            .channels
+            .group(world.client, TSG)
+            .unwrap();
+        world.engine.fail = Some(("video-alloc", status::NO_MEMORY));
+        assert_eq!(
+            world.alloc(CH0, handle, failed_class, &params).0,
+            status::NO_MEMORY.0
+        );
+        let table = &world.node.classes.channels;
+        assert!(table.object(world.client, handle).is_none());
+        assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+        let group = table.group(world.client, TSG).unwrap();
+        assert_eq!(
+            (group.runlist, group.runlist_assigned),
+            (group_before.runlist, group_before.runlist_assigned)
+        );
+        assert_eq!(
+            world.engine.take(),
+            [format!("video-alloc {failed_class:x}")]
+        );
+        world.engine.fail = None;
         put(&mut params, 8, instance);
         assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
         let object = world

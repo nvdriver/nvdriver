@@ -10806,7 +10806,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let mut caps = [0u8; 12];
                 for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     if topology.present & (1 << instance) != 0 {
-                        let Some(config) = self.os.gp104_ce_config(entry.gpu_id) else {
+                        let Some(config) = self
+                            .os
+                            .gp104_ce_config(entry.gpu_id)
+                            .filter(|&word| !kernel_ce::register_unreadable(word))
+                        else {
                             return status::NOT_SUPPORTED;
                         };
                         slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());

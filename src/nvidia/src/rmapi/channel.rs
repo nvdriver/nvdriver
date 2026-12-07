@@ -2423,6 +2423,16 @@ impl<A: RmAlloc> Table<A> {
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
     /// channel or an unassigned group, of its group.
     fn set_runlist(&mut self, client: u32, channel: u32, runlist: u32) -> NvStatus {
+        self.set_runlist_after(client, channel, runlist, || status::OK)
+    }
+
+    fn set_runlist_after(
+        &mut self,
+        client: u32,
+        channel: u32,
+        runlist: u32,
+        construct: impl FnOnce() -> NvStatus,
+    ) -> NvStatus {
         let Some(current) = self.channel(client, channel) else {
             return status::INVALID_ARGUMENT;
         };
@@ -2430,13 +2440,20 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         let members = self.member_count(client, current.group);
-        if let Some(group) = self.group_mut(client, current.group) {
-            if members == 1 || !group.runlist_assigned {
-                group.runlist = runlist;
-                group.runlist_assigned = true;
-            } else if group.runlist != runlist {
-                return status::INVALID_STATE;
-            }
+        let group = self.group_mut(client, current.group);
+        if group
+            .as_ref()
+            .is_some_and(|group| members != 1 && group.runlist_assigned && group.runlist != runlist)
+        {
+            return status::INVALID_STATE;
+        }
+        let result = construct();
+        if result != status::OK {
+            return result;
+        }
+        if let Some(group) = group {
+            group.runlist = runlist;
+            group.runlist_assigned = true;
         }
         let channel = self.channel_mut(client, channel).expect("found above");
         channel.runlist = runlist;
@@ -2533,7 +2550,14 @@ impl<A: RmAlloc> Table<A> {
         let Some(slot_idx) = self.objects.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        let result = self.set_runlist(request.client, request.parent, runlist);
+        let result = self.set_runlist_after(request.client, request.parent, runlist, || {
+            match request.class {
+                CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC => {
+                    engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class)
+                }
+                _ => status::OK,
+            }
+        });
         if result != status::OK {
             return result;
         }
@@ -2567,15 +2591,6 @@ impl<A: RmAlloc> Table<A> {
                     first_in_group,
                 },
             );
-            if result != status::OK {
-                return result;
-            }
-        } else if matches!(
-            request.class,
-            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
-        ) {
-            let result =
-                engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
                 return result;
             }

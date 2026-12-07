@@ -52,7 +52,7 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
 ];
 const GRCE_SHARED: u32 = 1 << 30;
 const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
-fn register_unreadable(word: u32) -> bool {
+pub(crate) fn register_unreadable(word: u32) -> bool {
     word == u32::MAX || word >> 20 == 0xbad
 }
 
