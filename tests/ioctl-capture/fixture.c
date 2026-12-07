@@ -21,6 +21,12 @@ void nv_capture_fixture_pause_write(int notify, int release)
 
 ssize_t write(int fd, const void *buffer, size_t size)
 {
+    static const char status_prefix[] = "NV_CAPTURE_";
+    if (getenv("NV_CAPTURE_FIXTURE_FAIL_STATUS") && size >= sizeof status_prefix - 1 &&
+        memcmp(buffer, status_prefix, sizeof status_prefix - 1) == 0) {
+        errno = ENOSPC;
+        return -1;
+    }
     if (notify_writer >= 0) {
         char ready = 'r';
         if (syscall(SYS_write, notify_writer, &ready, 1) != 1 ||

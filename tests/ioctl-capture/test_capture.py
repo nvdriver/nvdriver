@@ -73,6 +73,20 @@ class CaptureTests(unittest.TestCase):
                                     timeout=20, capture_output=True, check=True)
             self.assertIn(b"NV_CAPTURE_ERROR:", result.stderr)
             self.assertEqual(trace.read_text(), "")
+            status = work / "status"
+            status.touch()
+            supervised = dict(env, NV_CAPTURE_STATUS=str(status))
+            result = subprocess.run([workload, "small-only"], env=supervised, timeout=5,
+                                    capture_output=True, check=True)
+            self.assertEqual(result.stderr, b"")
+            self.assertEqual(status.read_text(), "NV_CAPTURE_OK\n")
+            trace.unlink()
+            status.write_text("")
+            result = subprocess.run([workload, "small-only"],
+                                    env=dict(supervised, NV_CAPTURE_FIXTURE_FAIL_STATUS="1"),
+                                    timeout=5, capture_output=True, check=True)
+            self.assertIn(b"NV_CAPTURE_ERROR:", result.stderr)
+            self.assertEqual(status.read_text(), "")
             for mode, payloads in (
                 ("fork-handlers", [(0x11, 16), (0xdd, 8), (0xee, 8)]),
                 ("fork-contended", [(0x11, 16), (0xee, 8), (0x77, 8)]),
@@ -145,7 +159,14 @@ class CaptureTests(unittest.TestCase):
                                         env=env, timeout=10, capture_output=True)
             self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
             self.assertTrue(trace.is_symlink())
-            subprocess.run(command + ['printf "{}\\n" > "$NV_CAPTURE_OUT"; echo retained'],
+            completed_record = ('printf "{}\\n" > "$NV_CAPTURE_OUT"; '
+                                'printf "NV_CAPTURE_OK\\n" > "$NV_CAPTURE_STATUS"; ')
+            for script in ('printf "{}\\n" > "$NV_CAPTURE_OUT"',
+                           completed_record + 'echo "NV_CAPTURE_ERROR: simulated" >&2'):
+                result = subprocess.run(command + [script], env=env, timeout=10, capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(trace.is_symlink())
+            subprocess.run(command + [completed_record + 'echo retained'],
                            env=env, timeout=10, check=True, capture_output=True)
             self.assertFalse(trace.is_symlink())
             self.assertEqual(trace.read_text(), "{}\n")
@@ -157,7 +178,7 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual((captures / "sample.stdout").read_text(), "retained\n")
             self.assertEqual((captures / "sample.stderr").read_text(), "")
             failed_logs = list(captures.glob("sample.failed.*/stderr"))
-            self.assertEqual(len(failed_logs), 3)
+            self.assertEqual(len(failed_logs), 5)
             rejected_log = next(path for path in failed_logs if path.read_text() == "error\n")
             self.assertIn(str(rejected_log.parent.relative_to(work)), rejected.stderr.decode())
 
@@ -169,7 +190,7 @@ class CaptureTests(unittest.TestCase):
             )
             mv.chmod(0o700)
             partial = subprocess.run(command + [
-                'printf "changed\\n" > "$NV_CAPTURE_OUT"; echo changed; echo changed >&2',
+                completed_record + 'echo changed; echo changed >&2',
             ], env=env, timeout=10, capture_output=True)
             self.assertEqual(partial.returncode, 2, partial.stderr)
             self.assertEqual(trace.read_text(), "{}\n")
@@ -183,7 +204,7 @@ class CaptureTests(unittest.TestCase):
                 'case "$target" in *.stderr) kill -TERM "$PPID" ;; esac\n'
             )
             interrupted = subprocess.run(command + [
-                'printf "changed\\n" > "$NV_CAPTURE_OUT"; echo changed; echo changed >&2',
+                completed_record + 'echo changed; echo changed >&2',
             ], env=env, timeout=10, capture_output=True)
             self.assertEqual(interrupted.returncode, 2, interrupted.stderr)
             self.assertEqual(trace.read_text(), "{}\n")
@@ -191,13 +212,19 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual((captures / "sample.stderr").read_text(), "")
             mv.unlink()
 
-            still_writing = subprocess.run(command + [
-                'printf "changed\\n" > "$NV_CAPTURE_OUT"; sleep 2 >/dev/null 2>&1 &',
-            ], env=dict(env, NV_CAPTURE_TIMEOUT="1"), timeout=10, capture_output=True)
-            self.assertEqual(still_writing.returncode, 1, still_writing.stderr)
-            self.assertEqual(trace.read_text(), "{}\n")
-            self.assertTrue(any("writer remained active" in state.read_text()
-                                for state in captures.glob("sample.failed.*/status")))
+            for child in (
+                'sleep 2 >/dev/null 2>&1 &',
+                'exec 7>>"$NV_CAPTURE_OUT"; flock -s 7 || exit; '
+                '(exec 8<&-; sleep 2; echo late >&7) >/dev/null 2>&1 &',
+            ):
+                still_writing = subprocess.run(command + [completed_record + child],
+                                               env=dict(env, NV_CAPTURE_TIMEOUT="1"),
+                                               timeout=10, capture_output=True)
+                self.assertEqual(still_writing.returncode, 1, still_writing.stderr)
+                self.assertEqual(trace.read_text(), "{}\n")
+            active_failures = [state for state in captures.glob("sample.failed.*/status")
+                               if "writer remained active" in state.read_text()]
+            self.assertEqual(len(active_failures), 2)
 
 
 if __name__ == "__main__":

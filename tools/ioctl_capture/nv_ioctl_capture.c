@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -46,9 +47,18 @@ static pthread_once_t output_once = PTHREAD_ONCE_INIT;
 static atomic_ulong seq;
 static int (*real_ioctl)(int, unsigned long, ...);
 static atomic_int output_failed;
+static atomic_int first_record_written;
 
 static void resolve_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
+}
+
+static int write_status(const char *message) {
+    if (status_fd < 0) return 0;
+    size_t size = strlen(message);
+    ssize_t written;
+    do written = write(status_fd, message, size); while (written < 0 && errno == EINTR);
+    return written >= 0 && (size_t)written == size;
 }
 
 static void report_output_error(int err) {
@@ -58,11 +68,8 @@ static void report_output_error(int err) {
             : "NV_CAPTURE_ERROR: capturing trace failed\n";
         if (err == EFAULT)
             message = "NV_CAPTURE_ERROR: incomplete required RM snapshot\n";
-        if (status_fd >= 0) {
-            while (write(status_fd, message, strlen(message)) < 0 && errno == EINTR) {}
-        } else {
+        if (!write_status(message))
             dprintf(STDERR_FILENO, "%s", message);
-        }
     }
 }
 
@@ -185,6 +192,13 @@ static void open_output(void) {
     regular_output = S_ISREG(st.st_mode);
     if (path && !regular_output) {
         report_output_error(EINVAL);
+        close(fd);
+        return;
+    }
+    /* Pin a shared lock to the open trace descriptor itself. A forked
+     * process that retains the descriptor can still append to the trace. */
+    if (status_fd >= 0 && flock(fd, LOCK_SH | LOCK_NB) < 0) {
+        report_output_error(errno);
         close(fd);
         return;
     }
@@ -331,7 +345,11 @@ int ioctl(int fd, unsigned long req, ...) {
         }
         dst = literal(dst, "\"}\n");
         int write_err = append_record(buffer, (size_t)(dst - buffer), pid);
-        if (write_err) report_output_error(write_err);
+        if (write_err) {
+            report_output_error(write_err);
+        } else if (status_fd >= 0 && !atomic_exchange_explicit(&first_record_written, 1, memory_order_relaxed)) {
+            if (!write_status("NV_CAPTURE_OK\n")) report_output_error(EIO);
+        }
     }
     if (owns_writer) pthread_mutex_unlock(&lock);
     pthread_setcancelstate(cancel_state, NULL);

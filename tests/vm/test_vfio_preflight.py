@@ -20,7 +20,7 @@ class VfioPreflightTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name) / "devices"
         self.device = self.root / self.bdf
         self.members = self.device / "iommu_group/devices"
         (self.members / self.bdf).mkdir(parents=True)
@@ -97,6 +97,26 @@ class VfioPreflightTests(unittest.TestCase):
             run.assert_called_once()
             write.assert_not_called()
 
+    def test_denied_bind_command_is_detected_before_any_pci_write(self):
+        self.bind_fixture("nvidia")
+        drivers = self.root.parent / "drivers"
+        bind = drivers / "vfio-pci/bind"
+        bind.parent.mkdir(parents=True)
+        bind.touch()
+
+        def sudo(command, *, input, **_kwargs):
+            self.assertEqual(command[:3], ["sudo", "-n", "tee"])
+            self.assertEqual(input, "")
+            if command[-1] == str(bind):
+                raise subprocess.CalledProcessError(1, command)
+
+        with patch.object(run_vfio_guest.subprocess, "run", side_effect=sudo) as runner:
+            with self.assertRaises(subprocess.CalledProcessError):
+                run_vfio_guest.ensure_vfio_bound([self.bdf], force_unbind=True)
+        self.assertEqual([call.args[0][-1] for call in runner.call_args_list],
+                         [str(drivers / "nvidia/unbind"), str(self.device / "driver_override"), str(bind)])
+
+
 class VfioGuestTests(unittest.TestCase):
     def test_workload_deadline_reserves_boot_and_shutdown_time(self):
         self.assertEqual(run_vfio_guest.workload_timeout(125, None), 90)
@@ -134,36 +154,46 @@ class VfioGuestTests(unittest.TestCase):
         self.assertIsNone(run_vfio_guest.guest_result(start + end + good)[2])
         self.assertEqual(run_vfio_guest.guest_result(start + '{"passed": false}\n' + good + end),
                          (0, True, {"passed": False}))
+        self.assertEqual(run_vfio_guest.guest_result(start + '{"\\u0070assed": false}\n' + good + end),
+                         (0, True, {"passed": False}))
+        self.assertEqual(run_vfio_guest.guest_result(start + '{"\\u0070assed":}\n' + good + end),
+                         (None, True, None))
         self.assertEqual(run_vfio_guest.guest_result(start + good + '{"passed": true, "codec": "hevc"}\n' + end),
                          (0, True, {"passed": True, "codec": "hevc"}))
 
-    def test_qemu_launch_failure_replaces_a_stale_success_report(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "taint").write_text("0\n")
-            (root / "kvm").touch()
-            (root / "reports").mkdir()
-            report = root / "reports/vfio-guest-0000_b3_00_0-rust.json"
-            report.write_text('{"passed": true}')
-            paths = {"/proc/sys/kernel/tainted": root / "taint", "/dev/kvm": root / "kvm"}
-            with (
-                patch.object(sys, "argv", ["run_vfio_guest.py", "--no-rebind"]),
-                patch.object(run_vfio_guest, "ROOT", root),
-                patch.object(run_vfio_guest, "OUT", root / "target"),
-                patch.object(run_vfio_guest, "Path", side_effect=paths.__getitem__),
-                patch.object(run_vfio_guest, "validate_device", return_value="vfio-pci"),
-                patch.object(run_vfio_guest, "build_initramfs"),
-                patch.object(run_vfio_guest.shutil, "which", return_value="/fixture/qemu"),
-                patch.object(run_vfio_guest.subprocess, "check_output", return_value=""),
-                patch.object(run_vfio_guest.subprocess, "run", side_effect=[
-                    subprocess.CompletedProcess([], 0), FileNotFoundError("synthetic missing launcher"),
-                ]),
-                redirect_stdout(StringIO()),
-            ):
-                self.assertEqual(run_vfio_guest.main(), 1)
-            current = json.loads(report.read_text())
-            self.assertIs(current["passed"], False)
-            self.assertIn("synthetic missing launcher", current["qemu_launch_error"])
+    def test_qemu_failure_replaces_a_stale_success_report(self):
+        for launcher_result, expected_timeout, expected_error in (
+            (FileNotFoundError("synthetic missing launcher"), False, "synthetic missing launcher"),
+            (subprocess.CompletedProcess([], -9, "", ""), True, None),
+        ):
+            with self.subTest(launcher_result=launcher_result):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "taint").write_text("0\n")
+                    (root / "kvm").touch()
+                    (root / "reports").mkdir()
+                    report = root / "reports/vfio-guest-0000_b3_00_0-rust.json"
+                    report.write_text('{"passed": true}')
+                    paths = {"/proc/sys/kernel/tainted": root / "taint", "/dev/kvm": root / "kvm"}
+                    with (
+                        patch.object(sys, "argv", ["run_vfio_guest.py", "--no-rebind"]),
+                        patch.object(run_vfio_guest, "ROOT", root),
+                        patch.object(run_vfio_guest, "OUT", root / "target"),
+                        patch.object(run_vfio_guest, "Path", side_effect=paths.__getitem__),
+                        patch.object(run_vfio_guest, "validate_device", return_value="vfio-pci"),
+                        patch.object(run_vfio_guest, "build_initramfs"),
+                        patch.object(run_vfio_guest.shutil, "which", return_value="/fixture/qemu"),
+                        patch.object(run_vfio_guest.subprocess, "check_output", return_value=""),
+                        patch.object(run_vfio_guest.subprocess, "run", side_effect=[
+                            subprocess.CompletedProcess([], 0), launcher_result,
+                        ]),
+                        redirect_stdout(StringIO()),
+                    ):
+                        self.assertEqual(run_vfio_guest.main(), 1)
+                    current = json.loads(report.read_text())
+                    self.assertIs(current["passed"], False)
+                    self.assertIs(current["timed_out"], expected_timeout)
+                    self.assertEqual(current["qemu_launch_error"], expected_error)
 
     def test_aborted_preflight_and_preparation_remove_previous_results(self):
         for taint in (128, 0):
@@ -210,6 +240,22 @@ class VfioGuestTests(unittest.TestCase):
             stanza = stanza.replace("/bin/busybox", str(root / "busybox"))
             result = subprocess.run(["sh", "-c", stanza], timeout=5)
             self.assertEqual(result.returncode, 7)
+
+    @unittest.skipUnless(Path("/bin/busybox").is_file() and Path("/usr/bin/timeout").is_file(),
+                         "GNU timeout and BusyBox fixtures are required")
+    def test_gnu_timeout_cleans_up_background_work_and_preserves_the_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for command, status in (
+                ("(sleep 2; touch marker) & exit 7", 7),
+                ("(trap '' TERM; sleep 2; touch marker) & wait", 124),
+            ):
+                with self.subTest(status=status):
+                    stanza = run_vfio_guest.workload_script(command, 1)
+                    result = subprocess.run(["sh", "-c", stanza], cwd=root, timeout=5, capture_output=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    subprocess.run(["sleep", "2"], check=True, timeout=3)
+                    self.assertFalse((root / "marker").exists())
 
     @unittest.skipUnless(Path("/bin/busybox").is_file(), "BusyBox fixture is unavailable")
     def test_busybox_deadline_ends_background_work(self):

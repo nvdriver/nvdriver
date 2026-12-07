@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -355,9 +356,11 @@ def pci_driver(device: Path) -> str | None:
     return driver.resolve().name if driver.exists() else None
 
 
-def write_sysfs(path: Path, value: str) -> None:
+def write_sysfs(path: Path, value: str | None) -> None:
+    # A sysfs attribute changes on write. Empty input probes the exact
+    # delegated sudo command and writable open without calling write(2).
     subprocess.run(
-        ["sudo", "-n", "tee", str(path)], input=value + "\n", text=True,
+        ["sudo", "-n", "tee", str(path)], input="" if value is None else value + "\n", text=True,
         stdout=subprocess.DEVNULL, check=True, timeout=20,
     )
 
@@ -380,16 +383,25 @@ def ensure_vfio_bound(bdfs: Sequence[str] | str, *, force_unbind: bool = False) 
         subprocess.run(["sudo", "-n", "modprobe", "vfio-pci"], check=True, timeout=20)
         if not bind_path.is_file():
             raise RuntimeError(f"VFIO PCI driver is unavailable: {bind_path}")
+
+    changes = []
     for member, driver in drivers.items():
         if driver == "vfio-pci":
             continue
         if driver:
-            write_sysfs(pci_drivers / driver / "unbind", member)
-        write_sysfs(PCI_DEVICES / member / "driver_override", "vfio-pci")
+            changes.append((pci_drivers / driver / "unbind", member, None))
+        changes.append((PCI_DEVICES / member / "driver_override", "vfio-pci", None))
+        changes.append((bind_path, member, member))
+
+    # Authenticate every needed command before the first unbind, including
+    # requests for later IOMMU groups. An allowed command may require a password.
+    for path in dict.fromkeys(path for path, _, _ in changes):
+        write_sysfs(path, None)
+    for path, value, binding in changes:
         try:
-            write_sysfs(bind_path, member)
+            write_sysfs(path, value)
         except subprocess.CalledProcessError:
-            if pci_driver(PCI_DEVICES / member) != "vfio-pci":
+            if binding is None or pci_driver(PCI_DEVICES / binding) != "vfio-pci":
                 raise
 
 
@@ -540,18 +552,18 @@ def workload_timeout(host_seconds: int, guest_seconds: int | None) -> int:
 
 def workload_script(guest_cmd: str, guest_timeout: int) -> str:
     return f'''set -- /bin/sh -c {shlex.quote(guest_cmd)}
-if [ -x /usr/bin/timeout ] && /usr/bin/timeout -k 1 1 /bin/busybox true 2>/dev/null; then
-    /usr/bin/timeout -k {GUEST_KILL_GRACE} {guest_timeout} "$@"
-else
-    (
+(
+    if [ -x /usr/bin/timeout ] && /usr/bin/timeout -k 1 1 /bin/busybox true 2>/dev/null; then
+        /bin/busybox setsid /usr/bin/timeout -k {GUEST_KILL_GRACE} {guest_timeout} "$@" &
+    else
         /bin/busybox setsid /bin/busybox timeout -s KILL {guest_timeout} "$@" &
-        group_leader=$!
-        workload_rc=0
-        wait "$group_leader" || workload_rc=$?
-        /bin/busybox kill -KILL -- "-$group_leader" 2>/dev/null || true
-        exit "$workload_rc"
-    )
-fi'''
+    fi
+    group_leader=$!
+    workload_rc=0
+    wait "$group_leader" || workload_rc=$?
+    /bin/busybox kill -KILL -- "-$group_leader" 2>/dev/null || true
+    exit "$workload_rc"
+)'''
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False,
@@ -1021,7 +1033,7 @@ def guest_result(output: str) -> tuple[int | None, bool, dict | None]:
     rmmod_ok = len(unloads) == 1 and unloads[0][0] > end and unloads[0][1] == "NV_RS_VFIO_RMMOD_OK"
     suite = None
     for line in lines[start + 1:end]:
-        if not line.startswith("{") or '"passed"' not in line:
+        if not line.startswith("{"):
             continue
         try:
             result = json.loads(line)
@@ -1182,7 +1194,7 @@ def main() -> int:
                               timeout=args.timeout + GUEST_KILL_GRACE + 10)
         serial, diagnostics = proc.stdout, proc.stderr
         rc = proc.returncode
-        timed_out = rc in (124, 137)
+        timed_out = rc in (124, 128 + signal.SIGKILL, -signal.SIGKILL)
     except subprocess.TimeoutExpired as e:
         timed_out = True
         serial = (e.stdout or b"").decode(errors="replace")

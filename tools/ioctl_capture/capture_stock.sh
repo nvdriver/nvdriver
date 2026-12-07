@@ -170,12 +170,20 @@ run)
         LD_PRELOAD="$(pwd)/$shim" "$@" \
         > "$build/stdout" 2> "$build/stderr"
     status=$?
-    remaining=$(awk -v start="$started" -v limit="$duration" \
-        '{left = start + limit - $1; printf "%.3f", (left > 0 ? left : 0)}' /proc/uptime) || exit 2
+    capture_remaining() {
+        awk -v start="$started" -v limit="$duration" \
+            '{left = start + limit - $1; printf "%.3f", (left > 0 ? left : 0)}' /proc/uptime
+    }
     exec 8<"$build/writers" || exit 2
+    exec 7<"$trace" || exit 2
     writers_done=1
-    if ! flock -x -w "$remaining" 8; then
-        writers_done=0
+    remaining=$(capture_remaining) || exit 2
+    flock -x -w "$remaining" 8 || writers_done=0
+    remaining=$(capture_remaining) || exit 2
+    if [ "$writers_done" -eq 1 ]; then
+        flock -x -w "$remaining" 7 || writers_done=0
+    fi
+    if [ "$writers_done" -eq 0 ]; then
         printf '%s\n' 'capture writer remained active at the deadline' >> "$build/status"
     fi
     records=0
@@ -192,8 +200,13 @@ run)
             fi
             ;;
     esac
-    if [ "$result" -eq 0 ] && { [ "$records" -eq 0 ] || [ "$writers_done" -eq 0 ] || [ -s "$build/status" ]; }; then
-        result=1
+    if [ "$result" -eq 0 ]; then
+        grep -F -- 'NV_CAPTURE_ERROR:' "$build/stderr" >/dev/null
+        diagnostics=$?
+        if [ "$records" -eq 0 ] || [ "$writers_done" -eq 0 ] || [ "$diagnostics" -ne 1 ] ||
+            ! awk '$0 != "NV_CAPTURE_OK" { bad = 1 } END { exit (bad || NR == 0) }' "$build/status"; then
+            result=1
+        fi
     fi
     if [ "$result" -ne 0 ]; then
         failed=$(mktemp -d "$out.failed.XXXXXXXX") || exit 2
