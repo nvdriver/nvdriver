@@ -89,6 +89,44 @@ stat() {
             self.assertEqual(set(lines), {f"sudo umount {root / name}" for name in
                 ("nvidia0", "nvidia1", "nvidia2", "nvidiactl", "nvidia-uvm", "nvidia-modeset")})
 
+    def test_permission_only_policy_requires_reload_success(self):
+        code = "sudo() { if [ \"$1\" = udevadm ]; then return 1; fi; cat >/dev/null; }; "
+        code += "if nvdriver_configure_udev 0 /unused; then echo accepted; else echo refused; fi"
+        self.assertEqual(self.run_policy(code), ["refused"])
+        code = "sudo() { if [ \"$1\" = udevadm ]; then return 0; fi; cat >/dev/null; }; "
+        code += "if nvdriver_configure_udev 0 /unused; then echo accepted; else echo refused; fi"
+        self.assertEqual(self.run_policy(code), ["accepted"])
+
+    def test_target_binding_is_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "drivers/nvidia_rs").mkdir(parents=True)
+            (root / "drivers/nvidia").mkdir()
+            for bdf, driver in (("0000:01:00.0", "nvidia_rs"), ("0000:02:00.0", "nvidia")):
+                d = root / "devices" / bdf
+                d.mkdir(parents=True)
+                (d / "driver").symlink_to(root / "drivers" / driver)
+            code = 'for bdf in 0000:01:00.0 0000:02:00.0 0000:03:00.0; do if nvdriver_verify_target "$1" "$bdf"; then echo bound; else echo not-bound; fi; done'
+            self.assertEqual(self.run_policy(code, root), ["bound", "not-bound", "not-bound"])
+
+    def test_ambiguous_live_persistence_fails_before_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "nvidia_rs").mkdir()
+            self.assertEqual(self.run_policy('if nvdriver_guard_live_persistence 0 "$1"; then echo accepted; else echo refused; fi', root), ['refused'])
+            self.assertEqual(self.run_policy('if nvdriver_guard_live_persistence 1 "$1"; then echo accepted; else echo refused; fi', root), ['accepted'])
+            self.assertEqual(self.run_policy('systemctl() { return 1; }; if nvdriver_guard_live_persistence 0 "$1"; then echo accepted; else echo refused; fi', root), ['accepted'])
+            (root / "nvidia_rs").rmdir()
+            self.assertEqual(self.run_policy('if nvdriver_guard_live_persistence 0 "$1"; then echo accepted; else echo refused; fi', root), ['accepted'])
+
+    def test_installer_checks_before_teardown_and_after_load(self):
+        source = (ROOT / 'install.sh').read_text()
+        self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
+        self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
+        self.assertIn('for arg in "'+chr(36)+'{target_args[@]}"; do', source)
+        self.assertIn('target='+chr(36)+'{arg#pci_target=}', source)
+        self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))
+
     def test_no_action_for_missing_or_non_mounts(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(self.run_policy(

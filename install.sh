@@ -175,6 +175,14 @@ if sb_enabled; then
   done
 fi
 
+nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
+
+# In coexistence mode, require permission-only rules before teardown. The
+# later legacy configuration block must not repeat this adoption step.
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" = "0" ]; then
+  nvdriver_configure_udev 0 /etc/udev/rules.d/70-nvdriver.rules
+fi
+
 echo "== unload =="
 nvdriver_stop_persistenced "$UNLOAD_STOCK"
 nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
@@ -308,10 +316,9 @@ EOF
   } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
 fi
 
-if [ "$CONFIGURE_UDEV" = "1" ]; then
+if [ "$CONFIGURE_UDEV" = "1" ] && [ "$PUBLISH_CHAR_ALIASES" != "0" ]; then
   echo "== configure udev permissions (real bind-mounted /dev/nvidia* nodes via systemd) =="
-  nvdriver_udev_rules "$PUBLISH_CHAR_ALIASES" | sudo tee /etc/udev/rules.d/70-nvdriver.rules >/dev/null
-  sudo udevadm control --reload-rules 2>/dev/null || true
+  nvdriver_configure_udev "$PUBLISH_CHAR_ALIASES" /etc/udev/rules.d/70-nvdriver.rules
 fi
 
 if [ "$BIND_DEV_NODES" = "1" ] && command -v systemctl >/dev/null 2>&1; then
@@ -391,6 +398,24 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   exit 1
 }
+# Only report successful binding when the explicit single-device target
+# really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
+if [ "$UNLOAD_STOCK" = "0" ]; then
+  read -r -a target_args <<< "$MODPROBE_ARGS"
+  for arg in "${target_args[@]}"; do
+    case "$arg" in
+      pci_target=*)
+        target=${arg#pci_target=}
+        if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
+          nvdriver_verify_target /sys/bus/pci "$target" || {
+            echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
+            exit 1
+          }
+        fi
+        ;;
+    esac
+  done
+fi
 echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2

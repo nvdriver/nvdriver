@@ -144,13 +144,27 @@ What `./install.sh` does automatically:
 For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
 `BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
 test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
-Use a real PCI BDF in place of the placeholder. Shared stock device-node
+Use a real PCI BDF in place of the placeholder. `pci_target` only selects a
+probe candidate; it does not transfer a device already owned by stock NVIDIA.
+Before proceeding, use a dedicated idle test GPU whose ownership has been
+safely prepared independently, preferably in an isolated VFIO guest. Do not
+unbind the active desktop GPU or a GPU with live clients. Check the target's
+`/sys/bus/pci/devices/<PCI-BDF>/driver` link before installation; after installation,
+verify that it points to `nvidia_rs`. A single explicit BDF in coexistence mode
+is now checked after module loading; module `srcversion` alone is not evidence
+of target binding. The namespace launcher does not transfer ownership.
+Shared stock device-node
 aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
-but nvdriver node permissions are still configured. An explicit
+but nvdriver node permissions are still configured. Permission-only udev
+rules must reload successfully before teardown; stale rules are not accepted. An explicit
 `PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
 The installer does not stop stock persistence or detach unrelated standard
 NVIDIA device-node mounts in this mode. It can still reload the nvdriver
-module and detach its own live mounts. This does not guarantee simultaneous
+module and detach its own live mounts. If nvdriver is already loaded and
+the systemd persistence service is active, coexistence installation stops
+before teardown because daemon ownership is not established by the installer.
+Prepare an independently idle test environment and resolve that ownership
+first; the installer does not stop a stock-owned daemon automatically. This does not guarantee simultaneous
 stock and nvdriver CUDA userspace compatibility; use the existing isolated
 device-node/userspace approach (`tools/rmapi_namespace_launcher.py`) for testing, and check for stale configuration
 from a previous full-replacement installation before proceeding.

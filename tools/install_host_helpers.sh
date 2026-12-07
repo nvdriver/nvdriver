@@ -86,3 +86,41 @@ SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
 SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
 }
+
+# A permission-only policy must be adopted before any new nvdriver device
+# event. Do not silently keep a stale stock-alias-publishing udev policy.
+# If a prior replacement install left nvdriver loaded, do not assume an
+# active persistence daemon belongs to stock. This is a conservative preflight
+# for an ambiguous live transition, not a restriction on fresh coexistence.
+nvdriver_guard_live_persistence() {
+  local unload_stock="$1" module_root="$2"
+  if [ "$unload_stock" = "0" ] && [ -d "$module_root/nvidia_rs" ] &&
+     systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+    echo "ABORT: nvdriver is already loaded and persistence is active; ownership must be resolved before teardown." >&2
+    echo "Verify the daemon holds no nvdriver device references and use an independently prepared idle test environment before retrying." >&2
+    return 1
+  fi
+  return 0
+}
+
+nvdriver_configure_udev() {
+  local aliases="$1" rules="$2"
+  nvdriver_udev_rules "$aliases" | sudo tee "$rules" >/dev/null || return 1
+  if ! sudo udevadm control --reload-rules; then
+    if [ "$aliases" = "0" ]; then
+      echo "ABORT: udev did not reload permission-only rules; verify adoption before proceeding." >&2
+      return 1
+    fi
+    echo "WARN: udev rule reload failed; verify device permissions." >&2
+  fi
+  return 0
+}
+
+# Read-only ownership check, not a transfer of PCI ownership.
+nvdriver_verify_target() {
+  local pci_root="$1" bdf="$2" driver
+  [[ "$bdf" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]] || return 1
+  bdf=$(printf %s "$bdf" | tr A-F a-f)
+  driver=$(readlink -f -- "$pci_root/devices/$bdf/driver") || return 1
+  [ "$driver" = "$pci_root/drivers/nvidia_rs" ] && [ -d "$driver" ]
+}
