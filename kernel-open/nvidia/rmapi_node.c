@@ -68,6 +68,7 @@
 #include "ioctl_policy.h"
 #include "pci_adapter.h"
 #include "registry_adapter.h"
+#include "rm_caps_shim.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
@@ -996,30 +997,18 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
-#ifdef CONFIG_PROC_FS
-#ifndef NV_RS_PCI_TEST_EDU
-extern bool nv_rs_ga10x_gsp_enabled(void);
-#endif
-#ifdef LINUX_COMPILER
-#define NV_RS_COMPILER_STRING LINUX_COMPILER
-#else
-#define NV_RS_COMPILER_STRING "gcc version " __VERSION__
-#endif
-
-static struct proc_dir_entry *nv_rs_proc_nvidia;
-static struct proc_dir_entry *nv_rs_proc_gpus;
-static struct proc_dir_entry *nv_rs_proc_caps;
-static struct proc_dir_entry *nv_rs_proc_caps_mig;
-static struct proc_dir_entry *nv_rs_proc_nvidia_caps;
-
 /* Minimal "nvidia-caps" character device matching NVIDIA 580.178.04 nv-caps.c.
  * NVML reads /proc/driver/nvidia/capabilities/mig/{config,monitor} and looks up
  * the "nvidia-caps" major in /proc/devices; exposing the procfs capability files
  * without registering this chrdev causes NVML to abort with "GPU access blocked". */
 #define NV_RS_CAPS_MINOR_COUNT             8192u
 #define NV_RS_CAP_MINOR_NVLINK_FABRIC_MGMT 0u
+#ifndef NV_RS_CAP_MINOR_MIG_CONFIG
 #define NV_RS_CAP_MINOR_MIG_CONFIG         1u
+#endif
+#ifndef NV_RS_CAP_MINOR_MIG_MONITOR
 #define NV_RS_CAP_MINOR_MIG_MONITOR        2u
+#endif
 #define NV_RS_CAP_MIG_MAX_GPUS             32u
 #define NV_RS_CAP_MIG_MAX_GIS              15u
 #define NV_RS_CAP_MIG_MAX_CIS              8u
@@ -1058,7 +1047,7 @@ static int nv_rs_caps_chrdev_init(void)
 
     BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT != 4323u);
     BUILD_BUG_ON(NV_RS_CAP_MINOR_FABRIC_IMEX_MGMT >= NV_RS_CAPS_MINOR_COUNT);
-    if (nv_rs_caps_registered)
+    if (READ_ONCE(nv_rs_caps_registered))
         return 0;
     rc = alloc_chrdev_region(&nv_rs_caps_devno, 0, NV_RS_CAPS_MINOR_COUNT, "nvidia-caps");
     if (rc < 0)
@@ -1070,18 +1059,56 @@ static int nv_rs_caps_chrdev_init(void)
         unregister_chrdev_region(nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
         return rc;
     }
-    nv_rs_caps_registered = true;
+    WRITE_ONCE(nv_rs_caps_registered, true);
     return 0;
 }
 
 static void nv_rs_caps_chrdev_exit(void)
 {
-    if (!nv_rs_caps_registered)
+    if (!READ_ONCE(nv_rs_caps_registered))
         return;
+    WRITE_ONCE(nv_rs_caps_registered, false);
     cdev_del(&nv_rs_caps_cdev);
     unregister_chrdev_region(nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
-    nv_rs_caps_registered = false;
 }
+
+static void nv_rs_caps_init_if_allowed(void)
+{
+    struct path existing;
+
+#ifndef NV_RS_PCI_TEST_EDU
+    if (!nv_rs_runtime_engines())
+        return;
+#endif
+    if (kern_path("/sys/module/nvidia_caps", LOOKUP_FOLLOW, &existing) == 0) {
+        path_put(&existing);
+        pr_info("nvidia_rs: nvidia_caps module already loaded; skipping nvidia-caps chrdev\n");
+        return;
+    }
+    if (kern_path("/proc/driver/nvidia-caps", LOOKUP_FOLLOW, &existing) == 0) {
+        path_put(&existing);
+        pr_info("nvidia_rs: /proc/driver/nvidia-caps already exists; skipping nvidia-caps chrdev\n");
+        return;
+    }
+    if (nv_rs_caps_chrdev_init() != 0)
+        pr_warn("nvidia_rs: failed to register nvidia-caps chrdev\n");
+}
+
+#ifdef CONFIG_PROC_FS
+#ifndef NV_RS_PCI_TEST_EDU
+extern bool nv_rs_ga10x_gsp_enabled(void);
+#endif
+#ifdef LINUX_COMPILER
+#define NV_RS_COMPILER_STRING LINUX_COMPILER
+#else
+#define NV_RS_COMPILER_STRING "gcc version " __VERSION__
+#endif
+
+static struct proc_dir_entry *nv_rs_proc_nvidia;
+static struct proc_dir_entry *nv_rs_proc_gpus;
+static struct proc_dir_entry *nv_rs_proc_caps;
+static struct proc_dir_entry *nv_rs_proc_caps_mig;
+static struct proc_dir_entry *nv_rs_proc_nvidia_caps;
 
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
@@ -1836,10 +1863,7 @@ static void nv_rs_proc_init(void)
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
     proc_create("gpu-prio", 0666, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
-    if (kern_path("/proc/driver/nvidia-caps", LOOKUP_FOLLOW, &existing) == 0) {
-        path_put(&existing);
-        pr_info("nvidia_rs: /proc/driver/nvidia-caps already exists; skipping nvidia-caps chrdev\n");
-    } else if (nv_rs_caps_chrdev_init() == 0) {
+    if (READ_ONCE(nv_rs_caps_registered)) {
         nv_rs_proc_caps = proc_mkdir("capabilities", nv_rs_proc_nvidia);
         if (nv_rs_proc_caps) {
             proc_create_single_data("fabric-imex-mgmt", 0444, nv_rs_proc_caps,
@@ -1864,8 +1888,6 @@ static void nv_rs_proc_init(void)
             proc_create_single("sys-minors", 0444, nv_rs_proc_nvidia_caps,
                                nv_rs_proc_caps_sys_minors_show);
         }
-    } else {
-        pr_warn("nvidia_rs: failed to register nvidia-caps chrdev; skipping capabilities procfs\n");
     }
 }
 
@@ -1882,7 +1904,6 @@ static void nv_rs_proc_exit(void)
         nv_rs_proc_caps = NULL;
         nv_rs_proc_caps_mig = NULL;
     }
-    nv_rs_caps_chrdev_exit();
 }
 #else
 static inline void nv_rs_proc_init(void) {}
@@ -7673,6 +7694,22 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
     return owner;
 }
 
+u32 nv_rs_rmapi_os_acquire_cap(u32 cap_kind, u64 cap_descriptor, u64 *token_out);
+u32 nv_rs_rmapi_os_acquire_cap(u32 cap_kind, u64 cap_descriptor, u64 *token_out)
+{
+    return nv_rs_caps_acquire_fd(READ_ONCE(nv_rs_caps_registered),
+                                 &nv_rs_caps_fops,
+                                 cap_kind,
+                                 cap_descriptor,
+                                 token_out);
+}
+
+void nv_rs_rmapi_os_release_cap(u64 token);
+void nv_rs_rmapi_os_release_cap(u64 token)
+{
+    nv_rs_caps_release_token(token);
+}
+
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;
@@ -8336,7 +8373,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
-    bool owner_resolved = false;
+    bool owner_resolved = false, copy_out_failed = false;
+    u8 smc_seq_le[8] = { 0 };
+    struct nv_rs_smc_alloc_track smc_track = { 0 };
     struct nv_rs_rmapi_access access = { 0 };
     struct nv_rs_dmabuf_pending dmabuf_pending = { 0 };
     u32 gpu_access;
@@ -8509,9 +8548,16 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
-                                 gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count);
+    if (nv_rs_caps_is_smc_alloc(request.command, request.size, top, nested != NULL)) {
+        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                     gpu_access, request.command, top, request.size, params, length,
+                                     smc_seq_le, sizeof(smc_seq_le), writes, &write_count);
+        nv_rs_caps_record_smc_alloc(result, top, smc_seq_le, &smc_track);
+    } else {
+        result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                     gpu_access, request.command, top, request.size, params, length,
+                                     nested, nested_len, writes, &write_count);
+    }
     {
         bool has_nice_tsgs = (request.command == 0x2a || request.command == 0x2b) &&
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -8564,21 +8610,38 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (copy_to_user(u64_to_user_ptr(writes[index].address), src,
                          writes[index].length)) {
             nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+            copy_out_failed = true;
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len))
+    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
-    if (length && copy_to_user(u64_to_user_ptr(address), params, length))
+        copy_out_failed = true;
+    }
+    if (length && copy_to_user(u64_to_user_ptr(address), params, length)) {
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
+        copy_out_failed = true;
+    }
 copy_top:
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
     if (copy_to_user(user, top, request.size)) {
+        copy_out_failed = true;
         result = -EFAULT;
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
     } else {
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
+    }
+    {
+        u8 rb_top[16];
+        if (nv_rs_caps_build_smc_rollback(copy_out_failed, &smc_track, rb_top)) {
+            u32 rb_wc = 0;
+            mutex_lock(&nv_rs_rmapi_lock);
+            nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
+                                0u, NV_RS_ESC_ROLLBACK_SMC_ALLOC, rb_top, sizeof(rb_top),
+                                NULL, 0, NULL, 0, writes, &rb_wc);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
     }
 out:
     kvfree(nested);
@@ -9647,8 +9710,10 @@ int nv_rs_rmapi_node_init(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, false);
 #endif
     nv_rs_rmapi_state = state;
+    nv_rs_caps_init_if_allowed();
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
+        nv_rs_caps_chrdev_exit();
         nv_rs_rmapi_state = NULL;
         if (nv_rs_ext_release_wq) {
             destroy_workqueue(nv_rs_ext_release_wq);
@@ -9815,6 +9880,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_compat_class = NULL;
     }
     misc_deregister(&nv_rs_rmapi_device);
+    nv_rs_caps_chrdev_exit();
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */

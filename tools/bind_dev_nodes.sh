@@ -124,10 +124,15 @@ case "$MODE" in
             bind_one /dev/nvidia-rs-modeset /dev/nvidia-modeset
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
-        if [ -n "$caps_major" ]; then
+        if [ -n "$caps_major" ] && [ ! -d /sys/module/nvidia_caps ]; then
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"
+                if [ "$minor" = "2" ]; then
+                    cap_mode=0444
+                else
+                    cap_mode=0400
+                fi
                 if [ -L "$cap_node" ] || { [ -e "$cap_node" ] && [ ! -c "$cap_node" ]; }; then
                     rm -f "$cap_node"
                 fi
@@ -139,7 +144,9 @@ case "$MODE" in
                     fi
                 fi
                 if [ ! -c "$cap_node" ]; then
-                    mknod -m 444 "$cap_node" c "$caps_major" "$minor"
+                    mknod -m "$cap_mode" "$cap_node" c "$caps_major" "$minor"
+                    chown root:root "$cap_node"
+                    chmod "$cap_mode" "$cap_node"
                 fi
             done
         fi
@@ -149,7 +156,7 @@ case "$MODE" in
             [ -e "$dst" ] || continue
             unbind_one "$dst"
         done
-        if [ ! -d /sys/module/nvidia ] && [ -d /dev/nvidia-caps ]; then
+        if [ ! -d /sys/module/nvidia ] && [ ! -d /sys/module/nvidia_caps ] && [ -d /dev/nvidia-caps ]; then
             for cap_node in /dev/nvidia-caps/nvidia-cap1 /dev/nvidia-caps/nvidia-cap2 /dev/nvidia-caps/nvidia-cap4323; do
                 [ -c "$cap_node" ] && rm -f "$cap_node"
             done

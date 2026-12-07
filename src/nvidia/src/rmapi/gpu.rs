@@ -114,6 +114,8 @@ pub const CLASS_AMP_NVJPG: u32 = 0xc4d1;
 pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 pub const CLASS_SEMAPHORE_SURFACE: u32 = 0x00da;
+pub const CLASS_AMPERE_SMC_CONFIG_SESSION: u32 = 0xc639;
+pub const CLASS_AMPERE_SMC_MONITOR_SESSION: u32 = 0xc640;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
@@ -4630,6 +4632,9 @@ pub enum Kind {
     /// `instance` is the subdevice instance.
     Subdevice,
     BinaryApi,
+    /// 0xc639 / 0xc640 SMC session; `instance` holds the class ID and its capability token
+    /// and rollback sequence live in `GpuClasses::smc_sessions`.
+    SmcSession,
     /// 0x2 (`NV01_CONTEXT_DMA`); `instance` holds the backing `hMemory` handle.
     ContextDma,
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
@@ -4686,6 +4691,14 @@ pub struct Entry {
     /// Core/Window/WindowImm/CursorImm channels `0xc*7d`/`0xc*7e`/`0xc*7b`/`0xc*7a`), allowing
     /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x7e`) flip/awaken callbacks to bind to them.
     pub is_notifier: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmcSessionEntry {
+    pub client: u32,
+    pub handle: u32,
+    pub cap_token: u64,
+    pub alloc_seq: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -4983,8 +4996,10 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    smc_sessions: Slab<SmcSessionEntry, 0, A>,
     next_waiter_order: u64,
     next_semsurf_id: u32,
+    next_smc_alloc_seq: u64,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
@@ -5026,8 +5041,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            smc_sessions: Slab::new(),
             next_waiter_order: 0,
             next_semsurf_id: 1,
+            next_smc_alloc_seq: 0,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
@@ -6834,6 +6851,59 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_entry(&mut self, client: u32, handle: u32) -> Option<Entry> {
         self.remove(client, handle)
     }
+    pub fn next_smc_alloc_seq(&mut self) -> u64 {
+        let mut seq = self.next_smc_alloc_seq.wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        self.next_smc_alloc_seq = seq;
+        seq
+    }
+    pub fn smc_session(&self, client: u32, handle: u32) -> Option<SmcSessionEntry> {
+        self.smc_sessions
+            .iter()
+            .flatten()
+            .find(|s| s.client == client && s.handle == handle)
+            .copied()
+    }
+    pub fn smc_session_seq(&self, client: u32, handle: u32) -> Option<u64> {
+        let s = self.smc_session(client, handle)?;
+        (s.alloc_seq != 0).then_some(s.alloc_seq)
+    }
+    pub fn release_smc_session(&mut self, client: u32, handle: u32, os: &mut dyn OsMemory) {
+        for slot in self.smc_sessions.iter_mut() {
+            if slot.is_some_and(|s| s.client == client && s.handle == handle) {
+                if let Some(s) = slot.take() {
+                    if s.cap_token != 0 {
+                        os.release_rm_cap(s.cap_token);
+                    }
+                }
+            }
+        }
+    }
+    pub fn release_client_smc_caps(&mut self, client: u32, os: &mut dyn OsMemory) {
+        if client == 0 {
+            return;
+        }
+        for slot in self.smc_sessions.iter_mut() {
+            if slot.is_some_and(|s| s.client == client) {
+                if let Some(s) = slot.take() {
+                    if s.cap_token != 0 {
+                        os.release_rm_cap(s.cap_token);
+                    }
+                }
+            }
+        }
+    }
+    pub fn release_all_smc_caps(&mut self, os: &mut dyn OsMemory) {
+        for slot in self.smc_sessions.iter_mut() {
+            if let Some(s) = slot.take() {
+                if s.cap_token != 0 {
+                    os.release_rm_cap(s.cap_token);
+                }
+            }
+        }
+    }
     pub fn has_client_gpu_backing_ref(&self, client: u32, gpu_id: u32) -> bool {
         if client == 0 || gpu_id == 0 {
             return false;
@@ -6858,6 +6928,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         for slot in self.p2p_links.iter_mut() {
+            if slot.is_some_and(|entry| entry.client == client) {
+                *slot = None;
+            }
+        }
+        for slot in self.smc_sessions.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client) {
                 *slot = None;
             }
@@ -7015,6 +7090,7 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// Device: the allocation prologue `_nv054074rm`, then the constructor `_nv022139rm`.
+    #[inline(never)]
     fn device(&mut self, object: &ObjectRef, params: &[u8], scope: &Scope) -> NvStatus {
         // Prologue: the device class needs its parameter block and a GPU that
         // gpumgrGetGpu returns (an initialized one) for the device instance.
@@ -7091,6 +7167,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// Subdevice (`_nv057381rm`): an instance below 8 that the device does not have yet.
+    #[inline(never)]
     fn subdevice(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let Some(device) = self.classes.find(object.client, object.parent) else {
             return status::INVALID_OBJECT_PARENT;
@@ -7131,6 +7208,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x90f1 under a device or a subdevice (`vaspace::construct`).
+    #[inline(never)]
     fn va_space(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self
             .classes
@@ -7177,6 +7255,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x503b (`NV50_P2P`, `NV503B_ALLOC_PARAMETERS`, 72 bytes; `_nv049876rm`).
+    #[inline(never)]
     fn p2p_object(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         if params.len() < 72 {
             return status::INVALID_ARGUMENT;
@@ -7265,6 +7344,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x503c under a subdevice (`_nv059452rm`).
+    #[inline(never)]
     fn third_party_p2p(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let result = vaspace::p2p_type(params);
         if result != status::OK {
@@ -7377,6 +7457,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
+    #[inline(never)]
     fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
@@ -7515,6 +7596,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x3e (`memory::system`): pages of the operating system.
+    #[inline(never)]
     fn system_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
@@ -7652,6 +7734,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x50a0 (`memory::virtual_memory`): a range of an RM-managed address space.
+    #[inline(never)]
     fn virtual_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
@@ -7895,6 +7978,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0x71 as `NV_ESC_RM_ALLOC_MEMORY` builds it: a pinned page array (descriptor type 1)
     /// whose token is the descriptor. Any other request for the class is not established.
+    #[inline(never)]
     fn os_descriptor_memory(
         &mut self,
         object: &ObjectRef,
@@ -8058,6 +8142,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xa06c under a device (`channel::Table::group_alloc`).
+    #[inline(never)]
     fn channel_group(&mut self, object: &ObjectRef, params: &[u8], scope: &Scope) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
@@ -8095,6 +8180,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x9067 under a group (`channel::Table::share_alloc`).
+    #[inline(never)]
     fn context_share(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
@@ -8130,6 +8216,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xc36f under a group or a device (`channel::Table::channel_alloc`).
+    #[inline(never)]
     fn gpfifo_channel(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
@@ -8250,6 +8337,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xc3c0 and 0xc3b5 under a channel (`channel::Table::object_alloc`).
+    #[inline(never)]
     fn engine_object(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
@@ -8305,6 +8393,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
+    #[inline(never)]
     fn event(
         &mut self,
         object: &ObjectRef,
@@ -8709,6 +8798,80 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
+    fn construct_smc_session(
+        &mut self,
+        object: &ObjectRef,
+        params: &[u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if params.len() < 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let cap_desc = u64::from_le_bytes([
+            params[0], params[1], params[2], params[3], params[4], params[5], params[6], params[7],
+        ]);
+        let cap = if object.class == CLASS_AMPERE_SMC_CONFIG_SESSION {
+            memory::RmSysCap::SmcConfig
+        } else {
+            memory::RmSysCap::SmcMonitor
+        };
+        let cap_token = match self.os.acquire_rm_cap(cap, cap_desc) {
+            Ok(token) => token,
+            Err(st) if st == status::NOT_SUPPORTED => {
+                if !scope.caller.admin {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                0
+            }
+            Err(st) => return st,
+        };
+        let Some(smc_slot) = self.classes.smc_sessions.alloc_slot() else {
+            if cap_token != 0 {
+                self.os.release_rm_cap(cap_token);
+            }
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        // `0xc639` and `0xc640` are client-root (`0x37a701`) system-level MIG capability sessions;
+        // their params carry only `capDescriptor`, so `gpu_id` is 0 by design and cleanup is
+        // client/owner-scoped.
+        let gpu_id = 0;
+        let alloc_seq = self.classes.next_smc_alloc_seq();
+        let st = self.classes.insert(Entry {
+            client: object.client,
+            handle: object.handle,
+            parent: object.parent,
+            kind: Kind::SmcSession,
+            gpu_id,
+            instance: object.class,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        });
+        if st != status::OK {
+            if cap_token != 0 {
+                self.os.release_rm_cap(cap_token);
+            }
+            return st;
+        }
+        self.classes.smc_sessions[smc_slot] = Some(SmcSessionEntry {
+            client: object.client,
+            handle: object.handle,
+            cap_token,
+            alloc_seq,
+        });
+        status::OK
+    }
+
+    #[inline(never)]
     fn construct_semsurf(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
         let gpu_id = self
             .classes
@@ -8859,6 +9022,125 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.classes.release_semsurf_ref(semsurf_id, self.os);
         }
         st
+    }
+
+    #[inline(never)]
+    fn construct_user_shared_data(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        // a GPU run by GSP-RM 615 maps its one RUSD buffer, whose poll requests the kernel side sends
+        // (`rmapi::rusd`); every other GPU keeps the path below
+        if let Some(st) = self.shared_data(object) {
+            return st;
+        }
+        let initial_mask = if params.len() >= 8 {
+            u64::from_le_bytes([
+                params[0], params[1], params[2], params[3], params[4], params[5], params[6],
+                params[7],
+            ])
+        } else {
+            0
+        };
+        let shared_rusd = self.device_above(object).and_then(|d| {
+            self.engine
+                .user_shared_data_backing(d.gpu_id)
+                .map(|t| (d.gpu_id, t))
+        });
+        let st = if let Some((gpu_id, shared_tok)) = shared_rusd {
+            if !self.classes.memory.has_room() {
+                status::INSUFFICIENT_RESOURCES
+            } else {
+                let shared_backing = Backing::System {
+                    pages: shared_tok,
+                    contiguous: true,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: true,
+                };
+                let already_held = self.classes.memory.has_backing_ref(gpu_id, shared_backing);
+                let ret_st = if already_held {
+                    status::OK
+                } else {
+                    self.os.retain_shared_pages(shared_tok)
+                };
+                if ret_st != status::OK {
+                    ret_st
+                } else {
+                    let rc = self.memory_entry(
+                        object,
+                        memory::Object {
+                            client: object.client,
+                            handle: object.handle,
+                            gpu: gpu_id,
+                            size: 0x4000,
+                            backing: shared_backing,
+                            p2p: 0,
+                            duped: false,
+                        },
+                    );
+                    if rc != status::OK && !already_held {
+                        self.os.release_shared_pages(shared_tok);
+                    }
+                    rc
+                }
+            }
+        } else {
+            let mut synth = [0u8; memory::PARAMS];
+            put(&mut synth, 0, 0x4e56_5253);
+            put(&mut synth, 24, 0x2a00_0000);
+            put(&mut synth, 64, 0x4000);
+            self.system_memory(object, &mut synth)
+        };
+        if st != status::OK {
+            return st;
+        }
+        let Some(device) = self.device_above(object) else {
+            return status::OK;
+        };
+        let gpu_id = device.gpu_id;
+        let Some(slot) = self.classes.user_shared_data_polls.ensure_slot() else {
+            if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
+                if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                    memory::release(&mem, self.os);
+                }
+            }
+            let _ = self.classes.remove(object.client, object.handle);
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        *slot = Some(UserSharedDataPoll {
+            client: object.client,
+            handle: object.handle,
+            gpu_id,
+            polled_data_mask: initial_mask,
+        });
+        let is_rusd_arch = self
+            .gpus
+            .facts_mut(gpu_id)
+            .is_some_and(|f| f.arch()[0] >= 0x170);
+        if shared_rusd.is_some()
+            && is_rusd_arch
+            && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+        {
+            let union_mask = self.user_shared_data_poll_union(gpu_id);
+            let poll_st = self
+                .engine
+                .request_user_shared_data_poll(gpu_id, union_mask);
+            if poll_st == status::OK {
+                self.clear_rusd_poll_pending(gpu_id);
+            } else if initial_mask != 0 {
+                self.set_rusd_poll_pending(gpu_id);
+                self.remove_user_shared_data_poll(object.client, object.handle);
+                if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
+                    if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                        memory::release(&mem, self.os);
+                    }
+                }
+                let _ = self.classes.remove(object.client, object.handle);
+                return poll_st;
+            } else {
+                self.set_rusd_poll_pending(gpu_id);
+            }
+        }
+        status::OK
     }
 }
 
@@ -9075,6 +9357,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) / `AMPERE_SMC_MONITOR_SESSION` (`0xc640`).
+            CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
+                self.construct_smc_session(object, params, scope)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -9237,125 +9523,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // `NV_MEMORY_EXPORT` (`0x00e0`).
             0x00e0 => self.child(object, Kind::BinaryApi),
             // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
-            memory::CLASS_USER_SHARED_DATA => {
-                // a GPU run by GSP-RM 615 maps its one RUSD buffer, whose poll requests the kernel side sends
-                // (`rmapi::rusd`); every other GPU keeps the path below
-                if let Some(st) = self.shared_data(object) {
-                    return st;
-                }
-                let initial_mask = if params.len() >= 8 {
-                    u64::from_le_bytes([
-                        params[0], params[1], params[2], params[3], params[4], params[5],
-                        params[6], params[7],
-                    ])
-                } else {
-                    0
-                };
-                let shared_rusd = self.device_above(object).and_then(|d| {
-                    self.engine
-                        .user_shared_data_backing(d.gpu_id)
-                        .map(|t| (d.gpu_id, t))
-                });
-                let st = if let Some((gpu_id, shared_tok)) = shared_rusd {
-                    if !self.classes.memory.has_room() {
-                        status::INSUFFICIENT_RESOURCES
-                    } else {
-                        let shared_backing = Backing::System {
-                            pages: shared_tok,
-                            contiguous: true,
-                            cache: 0,
-                            gpu_cacheable: false,
-                            kernel_mapped: false,
-                            shared: true,
-                        };
-                        let already_held =
-                            self.classes.memory.has_backing_ref(gpu_id, shared_backing);
-                        let ret_st = if already_held {
-                            status::OK
-                        } else {
-                            self.os.retain_shared_pages(shared_tok)
-                        };
-                        if ret_st != status::OK {
-                            ret_st
-                        } else {
-                            let rc = self.memory_entry(
-                                object,
-                                memory::Object {
-                                    client: object.client,
-                                    handle: object.handle,
-                                    gpu: gpu_id,
-                                    size: 0x4000,
-                                    backing: shared_backing,
-                                    p2p: 0,
-                                    duped: false,
-                                },
-                            );
-                            if rc != status::OK && !already_held {
-                                self.os.release_shared_pages(shared_tok);
-                            }
-                            rc
-                        }
-                    }
-                } else {
-                    let mut synth = [0u8; memory::PARAMS];
-                    put(&mut synth, 0, 0x4e56_5253);
-                    put(&mut synth, 24, 0x2a00_0000);
-                    put(&mut synth, 64, 0x4000);
-                    self.system_memory(object, &mut synth)
-                };
-                if st != status::OK {
-                    return st;
-                }
-                let Some(device) = self.device_above(object) else {
-                    return status::OK;
-                };
-                let gpu_id = device.gpu_id;
-                let Some(slot) = self.classes.user_shared_data_polls.ensure_slot() else {
-                    if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
-                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            memory::release(&mem, self.os);
-                        }
-                    }
-                    let _ = self.classes.remove(object.client, object.handle);
-                    return status::INSUFFICIENT_RESOURCES;
-                };
-                *slot = Some(UserSharedDataPoll {
-                    client: object.client,
-                    handle: object.handle,
-                    gpu_id,
-                    polled_data_mask: initial_mask,
-                });
-                let is_rusd_arch = self
-                    .gpus
-                    .facts_mut(gpu_id)
-                    .is_some_and(|f| f.arch()[0] >= 0x170);
-                if shared_rusd.is_some()
-                    && is_rusd_arch
-                    && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id))
-                {
-                    let union_mask = self.user_shared_data_poll_union(gpu_id);
-                    let poll_st = self
-                        .engine
-                        .request_user_shared_data_poll(gpu_id, union_mask);
-                    if poll_st == status::OK {
-                        self.clear_rusd_poll_pending(gpu_id);
-                    } else if initial_mask != 0 {
-                        self.set_rusd_poll_pending(gpu_id);
-                        self.remove_user_shared_data_poll(object.client, object.handle);
-                        if let Some(mem) = self.classes.memory.remove(object.client, object.handle)
-                        {
-                            if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                                memory::release(&mem, self.os);
-                            }
-                        }
-                        let _ = self.classes.remove(object.client, object.handle);
-                        return poll_st;
-                    } else {
-                        self.set_rusd_poll_pending(gpu_id);
-                    }
-                }
-                status::OK
-            }
+            memory::CLASS_USER_SHARED_DATA => self.construct_user_shared_data(object, params),
             memory::CLASS_SUBDEVICE_MASTER => {
                 self.register_window(object, 0, 0x1000, false, false, false)
             }
@@ -9397,6 +9565,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             .find(object.client, object.handle)
             .map(|entry| entry.kind)
         {
+            Some(Kind::SmcSession) => {
+                self.classes
+                    .release_smc_session(object.client, object.handle, self.os);
+            }
             Some(Kind::Event) => {
                 if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
                     if ev.callback_fn != 0 {
@@ -9809,6 +9981,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
         }
         if object.client == object.handle {
+            self.classes.release_client_smc_caps(object.client, self.os);
             self.classes.remove_client(object.client);
             return;
         }

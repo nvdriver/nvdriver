@@ -9,7 +9,7 @@ done
 cp "$ROOT/kernel-open/nvidia/firmware_store.h" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/"
 # RM API control node: the production adapter, driven from guest userspace.
-cp "$ROOT/kernel-open/nvidia/rmapi_node.c" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/rmapi_plat_io.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_p2p.c" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_policy.h" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/rmapi_node.c" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/rmapi_plat_io.h" "$ROOT/kernel-open/nvidia/rm_caps_shim.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_p2p.c" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_policy.h" "$OUT/"
 gcc -O1 -Wall -Wextra -Werror -static -o "$OUT/rmapi_user_test" "$ROOT/tests/vm/rmapi_user_test.c"
 cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.c" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
 cp "$ROOT/tests/vm/rom_cpu_test.c" "$ROOT/tests/vm/fault_word_test.c" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"

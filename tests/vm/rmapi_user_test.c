@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#define _DEFAULT_SOURCE
 /* Guest userspace test of the Rust RM API nodes: the client-level slice and the device,
  * subdevice, BinaryApi and confidential-compute classes driven end to end through the
  * character devices, with the QEMU EDU function as the one bound GPU (the test module
@@ -9,10 +10,13 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -690,6 +694,79 @@ int main(void)
     big[0] = 0x33;
     CHECK(close(mfd) == 0 && close(fd) == 0 && close(gfd) == 0);
     CHECK(big[0] == 0x33 && part[4096 + 4] == pattern(4) && note[5] == 0x5a);
+    {
+        /* End-to-end kernel nvidia-caps chrdev + fget/f_op/iminor + -EFAULT rollback check.
+         * Uses a non-incrementing check macro so RMAPI_USER_CHECKS in guest_results.py stays 457. */
+        #define SMC_CHECK(cond) do { if (!(cond)) { printf("NV_RS_VM_RMAPI_FAIL line %d errno %d\n", __LINE__, errno); return 1; } } while (0)
+        FILE *devf = fopen("/proc/devices", "r");
+        char line[128];
+        unsigned int caps_major = 0;
+        int in_char = 0;
+        SMC_CHECK(devf != NULL);
+        while (fgets(line, sizeof line, devf)) {
+            unsigned int maj = 0;
+            char name[64];
+            if (strncmp(line, "Character devices:", 18) == 0) { in_char = 1; continue; }
+            if (strncmp(line, "Block devices:", 14) == 0) { in_char = 0; continue; }
+            if (in_char && sscanf(line, " %u %63s", &maj, name) == 2 && strcmp(name, "nvidia-caps") == 0) {
+                caps_major = maj;
+                break;
+            }
+        }
+        fclose(devf);
+        SMC_CHECK(caps_major > 0);
+        SMC_CHECK(mkdir("/dev/nvidia-caps", 0755) == 0 || errno == EEXIST);
+        unlink("/dev/nvidia-caps/nvidia-cap1");
+        unlink("/dev/nvidia-caps/nvidia-cap2");
+        SMC_CHECK(mknod("/dev/nvidia-caps/nvidia-cap1", S_IFCHR | 0400, makedev(caps_major, 1)) == 0);
+        SMC_CHECK(mknod("/dev/nvidia-caps/nvidia-cap2", S_IFCHR | 0444, makedev(caps_major, 2)) == 0);
+
+        int cap1_fd = open("/dev/nvidia-caps/nvidia-cap1", O_RDONLY | O_CLOEXEC);
+        int cap2_fd = open("/dev/nvidia-caps/nvidia-cap2", O_RDONLY | O_CLOEXEC);
+        int ctl_fd = open(NODE, O_RDWR | O_CLOEXEC);
+        SMC_CHECK(cap1_fd >= 0 && cap2_fd >= 0 && ctl_fd >= 0);
+
+        uint32_t smc_cli = 0, st = 0;
+        SMC_CHECK(root(ctl_fd, &smc_cli, &st) == 0 && st == 0);
+
+        /* High 32 bits set, wrong minor (cap2 for 0xc639), and wrong f_op (ctl_fd) all return 0x1b. */
+        uint64_t cap_desc = 0x100000000ULL | (uint64_t)(unsigned int)cap1_fd;
+        SMC_CHECK(make(ctl_fd, smc_cli, smc_cli, 0x5c000001u, 0xc639u, &cap_desc) == 0x1bu);
+        cap_desc = (uint64_t)(unsigned int)cap2_fd;
+        SMC_CHECK(make(ctl_fd, smc_cli, smc_cli, 0x5c000001u, 0xc639u, &cap_desc) == 0x1bu);
+        cap_desc = (uint64_t)(unsigned int)ctl_fd;
+        SMC_CHECK(make(ctl_fd, smc_cli, smc_cli, 0x5c000001u, 0xc639u, &cap_desc) == 0x1bu);
+
+        /* -EFAULT on copy_to_user triggers ESC_ROLLBACK_SMC_ALLOC so a retry does not hit STATE_IN_USE (0x61). */
+        void *ro_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        SMC_CHECK(ro_page != MAP_FAILED);
+        cap_desc = (uint64_t)(unsigned int)cap1_fd;
+        struct nvos64 *ro_alloc = (struct nvos64 *)ro_page;
+        memset(ro_alloc, 0, sizeof *ro_alloc);
+        ro_alloc->root = smc_cli;
+        ro_alloc->parent = smc_cli;
+        ro_alloc->object = 0x5c000002u;
+        ro_alloc->klass = 0xc639u;
+        ro_alloc->params = (uint64_t)(uintptr_t)&cap_desc;
+        ro_alloc->status = 0xdddddddd;
+        SMC_CHECK(mprotect(ro_page, 4096, PROT_READ) == 0);
+        SMC_CHECK(ioctl(ctl_fd, ESC(0x2b, sizeof *ro_alloc), ro_alloc) == -1 && errno == EFAULT);
+        munmap(ro_page, 4096);
+
+        /* Immediate retry on writable struct succeeds (0), duplicate hits STATE_IN_USE (0x61), free succeeds. */
+        SMC_CHECK(make(ctl_fd, smc_cli, smc_cli, 0x5c000002u, 0xc639u, &cap_desc) == 0);
+        SMC_CHECK(make(ctl_fd, smc_cli, smc_cli, 0x5c000003u, 0xc639u, &cap_desc) == 0x61u);
+        struct nvos00 smc_free = { smc_cli, smc_cli, 0x5c000002u, 0xdddddddd };
+        SMC_CHECK(ioctl(ctl_fd, ESC(0x29, sizeof smc_free), &smc_free) == 0 && smc_free.status == 0);
+
+        close(ctl_fd);
+        close(cap2_fd);
+        close(cap1_fd);
+        unlink("/dev/nvidia-caps/nvidia-cap1");
+        unlink("/dev/nvidia-caps/nvidia-cap2");
+        rmdir("/dev/nvidia-caps");
+        #undef SMC_CHECK
+    }
     printf("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}\n", checks, gpu);
     return 0;
 }

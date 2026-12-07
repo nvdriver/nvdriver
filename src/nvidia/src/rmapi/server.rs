@@ -716,6 +716,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
+        if src.is_some_and(|r| Self::is_non_shareable_smc_class(r.class)) {
+            return false;
+        }
         self.may_share_from(caller, src_client, src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -748,6 +751,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        if Self::is_non_shareable_smc_class(res.class) {
+            return Err(status::INVALID_ARGUMENT);
+        }
         if !self.may_share_from(caller, client, Some(&res)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
@@ -759,6 +765,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
     pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
         self.share_check(caller, client, handle).map(|_| ())
+    }
+
+    #[inline]
+    const fn is_non_shareable_smc_class(class: u32) -> bool {
+        matches!(class, 0xc639 | 0xc640)
     }
 
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
@@ -785,6 +796,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        if Self::is_non_shareable_smc_class(src.class) {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -896,6 +910,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
+        if Self::is_non_shareable_smc_class(res.class) {
+            return status::INVALID_ARGUMENT;
+        }
         // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
         // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
         // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
@@ -1715,12 +1732,77 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let Some((client, handle)) = deferred_nested {
             self.free_object(client, handle, objects);
         }
+        // Zero-allocation OOM fallback: if `self.order.try_push` failed to grow under kernel OOM,
+        // `target` (or parts of its subtree) stayed live. Sweep leaf-first in place so resources
+        // and OS capability tokens are never leaked.
+        if let Some(ancestor) = target {
+            for _ in 0..self.resources.len() {
+                if self.resources[ancestor].is_none() {
+                    break;
+                }
+                let mut pick = None;
+                for s in 0..self.resources.len() {
+                    if let Some(res) = self.resources[s] {
+                        if self.is_in_subtree(s, ancestor) {
+                            if res.child_count == 0 {
+                                pick = Some(s);
+                                break;
+                            }
+                            if pick.is_none() {
+                                pick = Some(s);
+                            }
+                        }
+                    }
+                }
+                let Some(s) = pick else {
+                    break;
+                };
+                if let Some(res) = self.resources[s] {
+                    let obj = res.object();
+                    let nested = objects.nested_free(&obj);
+                    let _ = self.remove_resource_at(s);
+                    objects.destruct(&obj);
+                    if let Some(nh) = nested {
+                        if let Some(ns) = self.resource_slot(obj.client, nh) {
+                            if let Some(nres) = self.remove_resource_at(ns) {
+                                objects.destruct(&nres.object());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
         let client = self.clients[client_slot].expect("client slot is live");
         self.build_free_order(client.handle, None, objects);
         self.destroy_listed(None, objects);
+        // Zero-allocation OOM fallback for client teardown when `self.order` could not grow.
+        for _ in 0..self.resources.len() {
+            let mut pick = None;
+            for s in 0..self.resources.len() {
+                if let Some(res) = self.resources[s] {
+                    if res.client == client.handle {
+                        if res.child_count == 0 {
+                            pick = Some(s);
+                            break;
+                        }
+                        if pick.is_none() {
+                            pick = Some(s);
+                        }
+                    }
+                }
+            }
+            let Some(s) = pick else {
+                break;
+            };
+            if let Some(res) = self.resources[s] {
+                let obj = res.object();
+                let _ = self.remove_resource_at(s);
+                objects.destruct(&obj);
+            }
+        }
         objects.destruct(&ObjectRef {
             client: client.handle,
             handle: client.handle,

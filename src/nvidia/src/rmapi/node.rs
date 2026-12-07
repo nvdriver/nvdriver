@@ -385,6 +385,10 @@ pub struct Nested {
 /// copy by its parameter-size limit; the bound here only limits the adapter's buffer).
 pub const CHANNEL_LIST_MAX: u32 = 0x1000;
 
+/// Internal kernel escape used by `nv_rs_rmapi_ioctl` to roll back a newly committed
+/// SMC session by `(client, object, expected_seq)` when reply copy-out faults.
+pub const ESC_ROLLBACK_SMC_ALLOC: u32 = 0xffff_c639;
+
 fn control_request(top: &[u8]) -> Control {
     Control {
         client: word(top, 0),
@@ -494,8 +498,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
+            0x2b => {
+                top.len() >= 16
+                    && !matches!(
+                        word(top, 12),
+                        super::gpu::CLASS_AMPERE_SMC_CONFIG_SESSION
+                            | super::gpu::CLASS_AMPERE_SMC_MONITOR_SESSION
+                    )
+            }
             0x34 => {
                 top.len() >= 20
+                    && !self
+                        .classes
+                        .find(word(top, 12), word(top, 16))
+                        .is_some_and(|e| {
+                            e.kind == Kind::SmcSession
+                                || matches!(
+                                    e.instance,
+                                    super::gpu::CLASS_AMPERE_SMC_CONFIG_SESSION
+                                        | super::gpu::CLASS_AMPERE_SMC_MONITOR_SESSION
+                                )
+                        })
                     && self
                         .server
                         .may_dup_from(caller, word(top, 12), word(top, 16))
@@ -990,6 +1013,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             nested: &mut [],
         };
         let _ = self.server.free(&caller, client, object, &mut bound);
+    }
+
+    /// Rolls back a committed SMC session only if `(client, object)` still belongs to
+    /// `owner` and carries the exact `expected_seq` stamped when that ioctl committed it,
+    /// leaving any same-handle replacement untouched.
+    pub fn rollback_smc_alloc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        owner: u64,
+        client: u32,
+        object: u32,
+        expected_seq: u64,
+    ) -> bool {
+        if expected_seq == 0
+            || self.server.client_owner(client) != Some(owner)
+            || self.classes.smc_session_seq(client, object) != Some(expected_seq)
+        {
+            return false;
+        }
+        self.drop_failed_alloc(os, owner, client, object);
+        if self.classes.smc_session_seq(client, object) == Some(expected_seq) {
+            if let Some(entry) = self.classes.remove_entry(client, object) {
+                if entry.kind == Kind::SmcSession {
+                    self.classes.release_smc_session(client, object, os);
+                }
+            }
+            self.server.remove_resource(client, object);
+        }
+        self.classes.smc_session_seq(client, object) != Some(expected_seq)
+            && self.server.object(client, object).is_none()
     }
 
     /// Mirrors a GSP-RM-allocated channel hierarchy object (`0xa06c`, `0x9067`, `0xc36f..=0xcb6f`)
@@ -5188,7 +5241,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return;
             }
         }
-        let _ = self.classes.remove_entry(client, object);
+        if let Some(entry) = self.classes.remove_entry(client, object) {
+            if entry.kind == Kind::SmcSession {
+                self.classes.release_smc_session(client, object, os);
+            }
+        }
         if let Some(mem) = self.classes.memory.remove(client, object) {
             self.classes.release_unreferenced(&mem, os);
         }
@@ -5508,6 +5565,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(entry) = self.classes.find(client, h_object) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if entry.kind == Kind::SmcSession
+            || matches!(
+                class,
+                super::gpu::CLASS_AMPERE_SMC_CONFIG_SESSION
+                    | super::gpu::CLASS_AMPERE_SMC_MONITOR_SESSION
+            )
+        {
+            return status::INVALID_ARGUMENT;
+        }
         let mem = if entry.kind == Kind::Memory {
             self.classes.memory.find(client, h_object)
         } else {
@@ -5566,8 +5632,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(slot_idx) = self.exports.find_slot(fd_owner, index) else {
             return Err(status::INVALID_PARAMETER);
         };
-        if self.exports.slots[slot_idx].is_none() {
+        let Some(exp_ref) = self.exports.slots[slot_idx].as_ref() else {
             return Err(status::INVALID_PARAMETER);
+        };
+        if exp_ref.entry.kind == Kind::SmcSession
+            || matches!(
+                exp_ref.class,
+                super::gpu::CLASS_AMPERE_SMC_CONFIG_SESSION
+                    | super::gpu::CLASS_AMPERE_SMC_MONITOR_SESSION
+            )
+        {
+            return Err(status::INVALID_ARGUMENT);
         }
         let st = self.ensure_server_device(caller, dst_client, dst_parent);
         if st != status::OK {
@@ -5795,10 +5870,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let max_objects = u16::from_le_bytes([params[8], params[9]]);
                 let num_objects = u16::from_le_bytes([params[0x84c], params[0x84d]]);
                 let index = u16::from_le_bytes([params[0x84e], params[0x84f]]);
+                if num_objects > 512 {
+                    return status::INVALID_PARAMETER;
+                }
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                if self.exports.find_fd(fd_owner).is_none() {
+                let created_fd = self.exports.find_fd(fd_owner).is_none();
+                if created_fd {
                     if max_objects == 0 {
                         return status::INVALID_PARAMETER;
                     }
@@ -5813,17 +5892,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         return st;
                     }
                 }
-                if num_objects > 512 {
-                    return status::INVALID_PARAMETER;
-                }
                 let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
                     return status::INVALID_PARAMETER;
                 };
                 let fd_max = self.exports.fds[fd_idx].map_or(0, |f| f.max_objects);
                 if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
+                    if created_fd {
+                        self.exports.purge_owner(fd_owner);
+                    }
                     return status::OUT_OF_RANGE;
                 }
                 let mut i = 0u16;
+                let mut committed_any = false;
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
                     if h_obj != 0 {
@@ -5836,8 +5916,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             h_obj,
                         );
                         if st != status::OK {
+                            if created_fd && !committed_any {
+                                self.exports.purge_owner(fd_owner);
+                            }
                             return st;
                         }
+                        committed_any = true;
                     }
                     i += 1;
                 }
@@ -6383,6 +6467,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         bound.drain_pending_unmap_cleanups();
         freed
+    }
+
+    /// Cleans up host-side state for a GSP-forwarded `RM_FREE(client)` after GSP succeeds,
+    /// releasing any remaining SMC session capability tokens before clearing `self.classes`.
+    pub fn on_forwarded_client_free(&mut self, os: &mut dyn OsMemory, client: u32) {
+        self.gpu_nice.remove_client(client);
+        self.classes.release_client_smc_caps(client, os);
+        self.classes.remove_client(client);
     }
 }
 

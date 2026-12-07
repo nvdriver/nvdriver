@@ -1369,8 +1369,7 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_client(client);
-            (&mut *ptr).classes.remove_client(client);
+            (&mut *ptr).on_forwarded_client_free(&mut KernelOs, client);
         }
     }
 }
@@ -3960,6 +3959,35 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             gpu_access,
             pinned: false,
         };
+        if escape == nv_rs_core::rmapi::node::ESC_ROLLBACK_SMC_ALLOC {
+            if top.len() == 16 {
+                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let object = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
+                let seq = u64::from_le_bytes([
+                    top[8], top[9], top[10], top[11], top[12], top[13], top[14], top[15],
+                ]);
+                let _ = (&mut *node).rollback_smc_alloc(&mut KernelOs, owner, client, object, seq);
+                return 0;
+            }
+            return EINVAL;
+        }
+        let mut smc_seq_out = if escape == 0x2b
+            && matches!(top.len(), 0x20 | 0x30)
+            && nested_length == 8
+            && !nested.is_null()
+            && matches!(
+                u32::from_le_bytes([top[12], top[13], top[14], top[15]]),
+                0xc639 | 0xc640
+            ) {
+            Some(block(nested, 8))
+        } else {
+            None
+        };
+        let (nested, nested_length) = if smc_seq_out.is_some() {
+            (ptr::null_mut(), 0)
+        } else {
+            (nested, nested_length)
+        };
         if escape == ESC_CHECK_VERSION_STR {
             // rm_perform_version_check; nv.c accepts it on the control node only.
             return if control_node {
@@ -4473,6 +4501,28 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             ptr::write(writes.add(index), out_write);
         }
         ptr::write(write_count, pending.count as u32);
+        if let Some(seq_out) = smc_seq_out.as_deref_mut() {
+            let seq = if value == 0
+                && nv_rs_core::rmapi::node::status_offset(escape, top.len()).is_some_and(|st_off| {
+                    top.len() >= st_off + 4
+                        && u32::from_le_bytes([
+                            top[st_off],
+                            top[st_off + 1],
+                            top[st_off + 2],
+                            top[st_off + 3],
+                        ]) == 0
+                }) {
+                let client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+                let object = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                (&*node)
+                    .classes
+                    .smc_session_seq(client, object)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            seq_out.copy_from_slice(&seq.to_le_bytes());
+        }
         value
     }
 }
@@ -4514,6 +4564,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
+            (&mut *node).classes.release_all_smc_caps(&mut KernelOs);
             ptr::drop_in_place(node);
             return 0;
         }

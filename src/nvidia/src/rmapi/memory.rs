@@ -2026,6 +2026,14 @@ pub struct MappingContext {
     pub caching: u32,
 }
 
+/// System capability identifiers matching 580.178.04 `osRmCapAcquire` (`os/capability.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RmSysCap {
+    SmcConfig = 2,
+    SmcMonitor = 3,
+}
+
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
@@ -2122,6 +2130,16 @@ pub trait OsMemory {
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
         None
     }
+    /// Validates and retains a kernel capability fd (`osRmCapAcquire` in 580.178.04).
+    fn acquire_rm_cap(
+        &mut self,
+        _cap: RmSysCap,
+        _cap_descriptor: u64,
+    ) -> Result<OsToken, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Releases a capability token acquired by [`Self::acquire_rm_cap`].
+    fn release_rm_cap(&mut self, _token: OsToken) {}
     /// Hardware: a CPU mapping of video memory through BAR1 (`kbusMapFbAperture`); the
     /// address `NV_ESC_RM_MAP_MEMORY` returns.
     fn map_video(
