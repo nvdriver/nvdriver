@@ -1,7 +1,7 @@
 {
  "version": 1,
  "production": true,
- "upstream_commit": "cf955f9748a4b19c2e935bd78a22fc06e87e6a40",
+ "upstream_commit": "ef53b5aca509e3510000a639fd57fffdd1dcb3e8",
  "hits": [
   ["B", "src/nvidia/src/events.rs", ".map_err(|_| EventError::Capacity)?;", 1],
   ["B", "src/nvidia/src/fifo/ids.rs", ".map_err(|_| Error::Capacity)?;", 1],
@@ -457,6 +457,7 @@
   ["P", "src/nvidia/src/rmapi/event.rs", "let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());", 1],
   ["P", "src/nvidia/src/rmapi/event.rs", "let func = u64::from_le_bytes(params[16..24].try_into().unwrap());", 1],
   ["P", "src/nvidia/src/rmapi/event.rs", "u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())", 1],
+  ["P", "src/nvidia/src/rmapi/gpu.rs", "gpu_info_v2_with_pdi(gpu.gp100_pdi.unwrap_or_default(), params)", 1],
   ["P", "src/nvidia/src/rmapi/gpu.rs", "let list_ptr = u64::from_le_bytes(params[8..16].try_into().unwrap());", 1],
   ["P", "src/nvidia/src/rmapi/gpu.rs", "let ptr = u64::from_le_bytes(params[16..24].try_into().unwrap());", 1],
   ["P", "src/nvidia/src/rmapi/gpu.rs", "u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())", 1],
