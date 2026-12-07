@@ -1,0 +1,35 @@
+import importlib.util
+from pathlib import Path
+import unittest
+spec = importlib.util.spec_from_file_location('sweep', Path(__file__).resolve().parents[2] / 'tools/pcie_size_sweep.py')
+p = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p)
+
+
+def capture(size):
+    return {'transfer_evidence': {'pci_bdf': '0000:01:00.0', 'boot_id_sha256': 'a'*64,
+        'round_trip_verified': True, 'd2d_verified': True,
+        'phases': [{'name': n, 'bytes_per_copy': size, 'samples': [{'elapsed_s': 1e-6+size/1e9}]} for n in ('h2d','d2h','d2d')]}}
+
+
+class SweepTests(unittest.TestCase):
+    def test_balanced_order_and_units(self):
+        sizes=[]
+        def record(n):
+            sizes.append(n)
+            return capture(n)
+        result=p.sweep([4,8,12],2,record)
+        self.assertEqual(sizes,[4,8,12,12,8,4])
+        self.assertEqual(len(result['raw']),6)
+        self.assertAlmostEqual(result['summary'][0]['payload_GBps'],4/(1e-6+4e-9)/1e9)
+
+    def test_invalid_inputs(self):
+        for sizes,repeats in [([4,8],2),([4,4,8],2),([3,8,12],2),([4,8,12],3)]:
+            with self.assertRaises(ValueError):
+                p.sweep(sizes,repeats,capture)
+
+    def test_changed_device_or_failed_copy(self):
+        for key,value in [('pci_bdf',None),('round_trip_verified',False),('d2d_verified',False)]:
+            def bad(n):
+                r=capture(n);r['transfer_evidence'][key]=value;return r
+            with self.assertRaises(ValueError):p.sweep([4,8,12],2,bad)
