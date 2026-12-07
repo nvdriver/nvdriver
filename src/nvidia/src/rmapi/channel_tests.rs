@@ -41,6 +41,9 @@ fn test_runlist(engine: u32) -> Option<u32> {
     match engine {
         1 | 9 | 10 => Some(0),
         11..=16 => Some(engine - 9),
+        0x13 => Some(1),
+        0x1b => Some(2),
+        0x1c => Some(4),
         _ => None,
     }
 }
@@ -328,6 +331,10 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn video_object_alloc(&mut self, _: u32, _: u32, _: u32, _: Instance, class: u32) -> NvStatus {
+        self.log.push(format!("video-alloc {class:x}"));
+        status::OK
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -4174,6 +4181,60 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
         world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn gp104_video_objects_use_advertised_engines() {
+    for (class, instance, engine, descriptor) in [
+        (0xc2b0, 0, 0x13, 0x8f99_e100),
+        (0xc2b7, 0, 0x1b, 0xe97b_6c00),
+        (0xc2b7, 1, 0x1c, 0xe97b_6c01),
+    ] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.populate(world.client);
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    TSG,
+                    channel::CLASS_GROUP,
+                    &group_params(0, SPACE, 1)
+                )
+                .0,
+            0
+        );
+        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                .0,
+            0
+        );
+        world.engine.take();
+        let mut params = [0u8; 12];
+        put(&mut params, 8, 2);
+        let handle = 0x5c00_0050;
+        assert_eq!(
+            world.alloc(CH0, handle, class, &params).0,
+            status::INVALID_CLASS.0
+        );
+        put(&mut params, 8, instance);
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
+        let object = world
+            .node
+            .classes
+            .channels
+            .object(world.client, handle)
+            .unwrap();
+        assert_eq!(
+            (object.engine, object.engine_descriptor),
+            (engine, descriptor)
+        );
+        assert_eq!(world.engine.take(), [format!("video-alloc {class:x}")]);
+    }
 }
 
 #[test]

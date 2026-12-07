@@ -54,7 +54,9 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
 #[inline]
@@ -2489,7 +2491,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC => {
+            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2500,7 +2502,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC => {
+            CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2568,7 +2570,10 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC_GP104 | CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {

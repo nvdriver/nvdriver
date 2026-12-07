@@ -73,7 +73,9 @@ impl Gp104Topology {
     pub(crate) fn caps(self, instance: u32, config: u32) -> u16 {
         // Callers enumerate GP104's six class-bearing CE descriptors.
         let graphics = self.graphics & (1 << instance) != 0;
-        let shared = graphics && config & 8u32.rotate_left(instance * 8) != 0;
+        // Each of the two GRCE selectors has a shared flag in bit 3 of its byte.
+        let shared =
+            graphics && instance < GRCE_COUNT as u32 && config & (8 << (instance * 8)) != 0;
         let selected = config & 7 == instance || (config >> 8) & 7 == instance;
         0x03e0 | u16::from(graphics) | (u16::from(shared || selected) << 1)
     }
@@ -410,8 +412,23 @@ mod tests {
         let count = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
         let ids = &block[4..4 + 4 * count];
         for id in [0x13u32, 0x1b, 0x1c, 0x1d] {
-            assert!(ids.chunks_exact(4).any(|word| word == id.to_le_bytes()));
+            assert!(ids.as_chunks::<4>().0.contains(&id.to_le_bytes()));
         }
+    }
+
+    #[test]
+    fn gp104_shared_flags_only_apply_to_the_two_grce_selectors() {
+        let topology = Gp104Topology {
+            present: 0x3f,
+            graphics: 0x3f,
+        };
+        // Both selectors point at CE5. Set bit 3 in all four bytes.
+        let config = 0x0808_0d0d;
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(|i| topology.caps(i, config)),
+            [0x3e3, 0x3e3, 0x3e1, 0x3e1, 0x3e1, 0x3e3]
+        );
+        assert_eq!(topology.caps(5, 0x0808_0c0c), 0x3e1);
     }
 
     #[test]

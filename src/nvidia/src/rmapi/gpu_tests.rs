@@ -680,6 +680,10 @@ fn gp104_engine_queries_match_p4_native_hello() {
         (rc, word(&top, 28))
     };
     assert_eq!(run(&mut os, &mut caps), (0, status::NOT_SUPPORTED.0));
+    assert_eq!(caps, [0xa5; 136]);
+    os.ce_reads.push((0xb300, 9));
+    assert_eq!(run(&mut os, &mut caps), (0, status::NOT_SUPPORTED.0));
+    assert_eq!(caps, [0xa5; 136]);
     os.ce_reads.extend([(0xb300, 9); 4]);
     assert_eq!(run(&mut os, &mut caps), (0, 0));
     assert!(os.ce_reads.is_empty());

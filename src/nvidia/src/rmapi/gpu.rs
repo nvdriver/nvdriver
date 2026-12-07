@@ -9288,7 +9288,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
+            | channel::CLASS_NVDEC_GP104
             | channel::CLASS_NVDEC
+            | channel::CLASS_NVENC_GP104
             | channel::CLASS_NVENC => self.engine_object(object, params),
             event::CLASS_OS_EVENT
             | event::CLASS_KERNEL_CALLBACK
@@ -10800,17 +10802,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let Some(reply) = params.get_mut(..136) else {
                     return status::INVALID_PARAM_STRUCT;
                 };
-                clear(reply);
-                for instance in 0..6u32 {
+                // Stock reads 0x104034 for each present CE. Publish after all reads succeed.
+                let mut caps = [0u8; 12];
+                for (instance, slot) in caps.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     if topology.present & (1 << instance) != 0 {
                         let Some(config) = self.os.gp104_ce_config(entry.gpu_id) else {
                             return status::NOT_SUPPORTED;
                         };
-                        let offset = 2 * instance as usize;
-                        reply[offset..offset + 2]
-                            .copy_from_slice(&topology.caps(instance, config).to_le_bytes());
+                        slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());
                     }
                 }
+                clear(&mut reply[caps.len()..]);
+                reply[..caps.len()].copy_from_slice(&caps);
                 reply[0x80] = topology.present;
                 status::OK
             }
