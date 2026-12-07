@@ -2046,8 +2046,13 @@ pub struct DispChannelSlot {
     /// RM client (tests/internal). Scoped `_for` lookups never match it: the
     /// wildcard sentinel is an owner identity here, not a lookup wildcard.
     pub internal: bool,
-    /// GPU whose display engine owns this slot (0 for internal/test slots).
+    /// GPU whose display engine owns this slot. Meaningful only when
+    /// `gpu_assigned` is true; a freshly allocated slot starts unowned.
     pub gpu: u32,
+    /// True once [`DisplayEngineState::set_channel_gpu_for`] recorded an owner.
+    /// Kept separate from `gpu` so GPU ID 0 is distinguishable from "not yet
+    /// assigned", which the per-GPU drain must not treat as its own.
+    pub gpu_assigned: bool,
     pub h_object: u32,
     /// Monotonic allocation id for this slot lifetime. RM handles are per
     /// client and may be recycled, so `(client, h_object)` alone does not
@@ -2134,6 +2139,7 @@ impl DisplayEngineState {
                 client: 0,
                 internal: false,
                 gpu: 0,
+                gpu_assigned: false,
                 h_object: 0,
                 alloc_seq: 0,
                 rm_class: 0,
@@ -2422,6 +2428,7 @@ impl DisplayEngineState {
             client,
             internal,
             gpu: 0,
+            gpu_assigned: false,
             h_object,
             alloc_seq: self.next_alloc_seq,
             rm_class,
@@ -2830,17 +2837,23 @@ impl DisplayEngineState {
             return false;
         };
         self.channels[index].gpu = gpu;
+        self.channels[index].gpu_assigned = true;
         true
     }
 
     /// Chunked per-GPU teardown: clears at most `out.len()` live slots owned
     /// by `gpu` and writes each backing token into `out`.
+    ///
+    /// Only slots whose owner was recorded by [`Self::set_channel_gpu_for`] are
+    /// candidates: a fresh slot carries `gpu == 0` because it is unassigned,
+    /// not because GPU 0 owns it. Internal (handle-only) slots are never
+    /// cleared by a GPU drain.
     pub fn take_gpu_memory_chunk(&mut self, gpu: u32, out: &mut [u64]) -> usize {
         let mut written = 0usize;
         let mut i = 0usize;
         while i < MAX_DISP_CHANNEL_SLOTS && written < out.len() {
             let slot = &self.channels[i];
-            if slot.active && slot.gpu == gpu {
+            if slot.active && !slot.internal && slot.gpu_assigned && slot.gpu == gpu {
                 out[written] = slot.mem_alloc;
                 self.channels[i] = DispChannelSlot::default();
                 written += 1;
@@ -5201,6 +5214,37 @@ mod tests {
         assert!(!disp.owns_channel_object_for(1, 0x11));
         assert!(disp.owns_channel_object_for(2, 0x10));
         assert_eq!(disp.take_client_memory_chunk(1, &mut tokens), 0);
+    }
+
+    #[test]
+    fn gpu_teardown_needs_an_assigned_owner_and_skips_internal_slots() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        disp.attach_channel_memory_for(7, 0x2001, 0x1000, 0x2000, DISP_CHANNEL_MEM_SIZE, 7)
+            .unwrap();
+
+        let mut tokens = [0u64; 8];
+        // A freshly allocated slot is unassigned, so GPU 0 does not own it.
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 0);
+        assert!(disp.owns_channel_object_for(7, 0x2001));
+
+        // Explicit GPU 0 ownership is distinct from "unassigned".
+        assert!(disp.set_channel_gpu_for(7, 0x2001, 0));
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 1);
+        assert_eq!(tokens[0], 7);
+        assert!(!disp.owns_channel_object_for(7, 0x2001));
+
+        // Internal (handle-only) slots stay outside every GPU drain even if a
+        // caller forces the ownership fields.
+        disp.alloc_object(0x2002, 0xc67d, 0, 0).unwrap();
+        let internal = (0..MAX_DISP_CHANNEL_SLOTS)
+            .find(|&i| disp.channels[i].active && disp.channels[i].h_object == 0x2002)
+            .expect("internal slot");
+        disp.channels[internal].gpu = 0;
+        disp.channels[internal].gpu_assigned = true;
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 0);
+        assert!(disp.channels[internal].active);
     }
 
     #[test]
