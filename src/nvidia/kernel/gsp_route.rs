@@ -7352,6 +7352,11 @@ fn rusd_send(gpu: u32, req: rusd::PollRequest) -> nv_rs_abi::NvStatus {
 
 /// [`rusd_send`] on a GPU the caller already holds.
 fn rusd_send_on(g: &mut Ga10xGpu, req: rusd::PollRequest) -> nv_rs_abi::NvStatus {
+    // a GSP-RM without the buffer (INIT refused, or not linked again yet) gets no poll requests: refused, so the
+    // table's confirmed state stays as it was and the next `rusd_link` sends the objects' aggregate
+    if !g.rusd_linked {
+        return nv_rs_abi::NvStatus(ST_INVALID_STATE);
+    }
     let mut p = rusd::set_data_poll_params(req);
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
     let r = g.rm_control(c, s, rusd::cmd_set_data_poll(), &mut p);
