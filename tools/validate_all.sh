@@ -87,7 +87,7 @@ else
     step guest python3 tools/vm/run_guest.py
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
-step result_gate python3 tests/vm/test_result_gate.py
+step result_gate sh -c 'python3 tests/vm/test_result_gate.py && python3 tests/vm/test_vfio_preparation.py'
 # A fresh tree needs the compat32 probe before the live control test can run.
 if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
