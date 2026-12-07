@@ -181,8 +181,9 @@ def parse_llama_bench(rows) -> dict:
         if key in results or type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0:
             raise ValueError(f"invalid or duplicate llama-bench result for {key}")
         results[key] = round(rate, 2)
-    if len(results) != len(expected):
-        raise ValueError("llama-bench omitted a required timing result")
+    missing = [metric for metric in expected.values() if metric not in results]
+    if missing:
+        raise ValueError(f"llama-bench missing requested results: {', '.join(missing)}")
     return results
 
 
@@ -199,7 +200,10 @@ def bench_llama_cpp() -> dict:
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
-    return parse_llama_bench(json.loads(proc.stdout))
+    try:
+        return parse_llama_bench(json.loads(proc.stdout))
+    except ValueError as err:
+        raise RuntimeError(str(err)) from err
 
 
 def main(argv=None) -> int:

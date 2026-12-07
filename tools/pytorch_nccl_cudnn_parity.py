@@ -165,6 +165,7 @@ def _collectives_match_expected(items: list[dict], world_size: int) -> bool:
         and result["all_reduce_digest"] == all_reduce
         and result["broadcast_digest"] == broadcast
         and result["all_gather_digest"] == all_gather
+        and result["reduce_scatter_val"] == rank_sum * (rank + 1)
         and result["reduce_scatter_digest"] == _expected_f32_digest(
             [rank_sum * (rank + 1)] * REDUCE_SCATTER_CHUNK_SIZE
         )

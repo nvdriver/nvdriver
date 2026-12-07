@@ -117,11 +117,19 @@ class TorchMath(unittest.TestCase):
             self.assertTrue(Path(store).parent.is_dir())
             self.assertIs(queue, results)
             rendezvous_paths.append(store)
-            common = {name: "fixture" for name in ("all_reduce_digest", "broadcast_digest",
-                                                  "all_gather_digest", "ddp_weight_digest")}
+            digest = parity._expected_f32_digest
+            common = {
+                "all_reduce_digest": digest([3] * parity.ALL_REDUCE_SIZE),
+                "broadcast_digest": digest(list(range(parity.BROADCAST_SIZE))),
+                "all_gather_digest": digest([3] * parity.ALL_GATHER_CHUNK_SIZE
+                                            + [13] * parity.ALL_GATHER_CHUNK_SIZE),
+                "ddp_weight_digest": "fixture",
+            }
             results.get.side_effect = [
-                dict(common, rank=0, all_reduce_val=3.0, reduce_scatter_val=3.0),
-                dict(common, rank=1, all_reduce_val=3.0, reduce_scatter_val=last_row),
+                dict(common, rank=0, reduce_scatter_val=3.0,
+                     reduce_scatter_digest=digest([3] * parity.REDUCE_SCATTER_CHUNK_SIZE)),
+                dict(common, rank=1, reduce_scatter_val=last_row,
+                     reduce_scatter_digest=digest([6] * parity.REDUCE_SCATTER_CHUNK_SIZE)),
             ]
 
         with (
