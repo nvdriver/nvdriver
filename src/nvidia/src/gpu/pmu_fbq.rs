@@ -356,6 +356,9 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
+    /// True when the most recent `execute*` call attempted the queue-head
+    /// doorbell write (`queue.head()`), false when it returned before publication.
+    last_execute_published: bool,
 }
 
 impl Default for Transport {
@@ -376,6 +379,7 @@ impl Default for Transport {
             rejected_messages: 0,
             detach_pending: false,
             interrupt_entry: None,
+            last_execute_published: false,
         }
     }
 }
@@ -395,6 +399,12 @@ impl Transport {
 
     pub fn has_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Returns whether the most recent `execute*` call attempted to publish its
+    /// command via the queue-head doorbell write (so the PMU may have observed it).
+    pub fn last_execute_published(&self) -> bool {
+        self.last_execute_published
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -626,6 +636,7 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
+        self.last_execute_published = false;
         if self.failed {
             return Err(INVALID_STATE);
         }
@@ -668,6 +679,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
+        self.last_execute_published = true;
         io.write32(queue.head(), (index + 1) % ELEMENTS)?;
         self.pending = Some(Pending {
             queue,
