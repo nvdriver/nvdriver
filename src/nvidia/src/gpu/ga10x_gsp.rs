@@ -1568,6 +1568,21 @@ pub const fn pci_config_mirror_for_family(
     }
 }
 
+/// [`pci_config_mirror_for_family`] for a decoded boot ID. `GspFirmwareChipFamily::from_boot_id`
+/// folds Rubin (arch `0x1c`) into `Gb20x`, but 580.178.04 has no Rubin, so the GB20x evidence
+/// does not cover it and Rubin keeps `(0, 0)`.
+pub const fn pci_config_mirror_for_boot(boot: &crate::gpu::chip_arch::BootId) -> (u32, u32) {
+    if matches!(
+        boot.arch_family(),
+        Some(crate::gpu::chip_arch::ArchFamily::Rubin)
+    ) {
+        return (0, 0);
+    }
+    pci_config_mirror_for_family(crate::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(
+        boot,
+    ))
+}
+
 /// `HYPERVISOR_TYPE` enum values from 580.178.04 `nv-hypervisor.h:31-38`.
 /// Note that `0` is `OS_HYPERVISOR_XEN` — bare metal MUST send `HYPERVISOR_UNKNOWN` (`4`).
 pub const HYPERVISOR_XEN: u32 = 0;
@@ -2467,6 +2482,17 @@ mod tests {
         let (img2, c2, d2, m2) = parse_riscv_bootloader(&raw).unwrap();
         assert_eq!(img2, &raw);
         assert_eq!((c2, d2, m2), (0, 0, 0));
+    }
+
+    #[test]
+    fn pci_config_mirror_for_boot_keeps_rubin_at_zero() {
+        use crate::gpu::chip_arch::BootId;
+        // GB206 as read on silicon: PMC_BOOT_0 0x1b6000a1, PMC_BOOT_42 0x1b6a1000 (arch 0x1b, impl 6).
+        let gb206 = BootId::from_pmc_boot(0x1b60_00a1, 0x1b6a_1000);
+        assert_eq!(pci_config_mirror_for_boot(&gb206), (0x09_2000, 0x1000));
+        // Rubin (arch 0x1c) folds into GspFirmwareChipFamily::Gb20x, but 580.178.04 has no Rubin.
+        let rubin = BootId::from_pmc_boot(0, 0x1c0a_1000);
+        assert_eq!(pci_config_mirror_for_boot(&rubin), (0, 0));
     }
 
     #[test]

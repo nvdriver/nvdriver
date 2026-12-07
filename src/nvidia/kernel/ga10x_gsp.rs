@@ -2473,7 +2473,7 @@ impl Ga10xGsp {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
             return Err(ENODEV);
         }
-        let (mirror_base, mirror_size) = fw::pci_config_mirror_for_family(self.fw_family);
+        let (mirror_base, mirror_size) = fw::pci_config_mirror_for_boot(&self.boot_id);
         let bdf = (u64::from(info.domain) << 32)
             | u64::from(info.dev_id & 0xff00)
             | u64::from((info.dev_id >> 3) & 0x1f);
