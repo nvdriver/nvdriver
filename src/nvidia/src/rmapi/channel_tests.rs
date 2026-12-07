@@ -41,9 +41,6 @@ fn test_runlist(engine: u32) -> Option<u32> {
     match engine {
         1 | 9 | 10 => Some(0),
         11..=16 => Some(engine - 9),
-        0x13 => Some(1),
-        0x1b => Some(2),
-        0x1c => Some(4),
         _ => None,
     }
 }
@@ -331,27 +328,6 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
-    }
-    fn video_object_alloc(
-        &mut self,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: Instance,
-        class: u32,
-        context: &mut Option<u64>,
-    ) -> NvStatus {
-        let operation = if context.is_some() {
-            "video-reuse"
-        } else {
-            "video-alloc"
-        };
-        self.log.push(format!("{operation} {class:x}"));
-        let result = self.result(operation);
-        if result == status::OK {
-            *context = Some(0x1000);
-        }
-        result
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -4201,105 +4177,47 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
-fn gp104_video_objects_use_advertised_engines() {
-    for (class, instance, engine, descriptor) in [
-        (0xc2b0, 0, 0x13, 0x8f99_e100),
-        (0xc2b7, 0, 0x1b, 0xe97b_6c00),
-        (0xc2b7, 1, 0x1c, 0xe97b_6c01),
+fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.populate(world.client);
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 1)
+            )
+            .0,
+        0
+    );
+    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+            .0,
+        0
+    );
+    world.engine.take();
+    let handle = 0x5c00_0050;
+    for (class, instance, expected) in [
+        (channel::CLASS_NVDEC_GP104, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 0, status::NOT_SUPPORTED),
+        (channel::CLASS_NVENC_GP104, 1, status::NOT_SUPPORTED),
+        (channel::CLASS_NVDEC_GP104, 1, status::INVALID_CLASS),
+        (channel::CLASS_NVENC_GP104, 2, status::INVALID_CLASS),
     ] {
-        let mut world = World::bare();
-        let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
-        facts.video = v100().facts.unwrap().video;
-        world.node.gpus.set_facts(GPU, facts).unwrap();
-        world.populate(world.client);
-        assert_eq!(
-            world
-                .alloc(
-                    DEVICE,
-                    TSG,
-                    channel::CLASS_GROUP,
-                    &group_params(0, SPACE, 1)
-                )
-                .0,
-            0
-        );
-        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
-        assert_eq!(
-            world
-                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
-                .0,
-            0
-        );
-        world.engine.take();
         let mut params = [0u8; 12];
-        put(&mut params, 8, 2);
-        let handle = 0x5c00_0050;
-        assert_eq!(
-            world.alloc(CH0, handle, class, &params).0,
-            status::INVALID_CLASS.0
-        );
-        // Fail a constructor on a different runlist, then reuse the same handle.
-        let failed_class = if class == channel::CLASS_NVDEC_GP104 {
-            channel::CLASS_NVENC_GP104
-        } else {
-            channel::CLASS_NVDEC_GP104
-        };
-        put(&mut params, 8, 0);
-        let group_before = world
-            .node
-            .classes
-            .channels
-            .group(world.client, TSG)
-            .unwrap();
-        world.engine.fail = Some(("video-alloc", status::NO_MEMORY));
-        assert_eq!(
-            world.alloc(CH0, handle, failed_class, &params).0,
-            status::NO_MEMORY.0
-        );
+        put(&mut params, 8, instance);
+        assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
         let table = &world.node.classes.channels;
         assert!(table.object(world.client, handle).is_none());
         assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
-        let group = table.group(world.client, TSG).unwrap();
-        assert_eq!(
-            (group.runlist, group.runlist_assigned),
-            (group_before.runlist, group_before.runlist_assigned)
-        );
-        assert_eq!(
-            world.engine.take(),
-            [format!("video-alloc {failed_class:x}")]
-        );
-        world.engine.fail = None;
-        put(&mut params, 8, instance);
-        assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
-        let object = world
-            .node
-            .classes
-            .channels
-            .object(world.client, handle)
-            .unwrap();
-        assert_eq!(
-            (object.engine, object.engine_descriptor),
-            (engine, descriptor)
-        );
-        assert_eq!(world.engine.take(), [format!("video-alloc {class:x}")]);
-        assert_eq!(world.alloc(CH0, handle + 1, class, &params).0, 0);
-        assert_eq!(world.engine.take(), [format!("video-reuse {class:x}")]);
-        assert_eq!(world.free(handle + 1), 0);
-        assert_eq!(world.free(handle), 0);
-        world.engine.take();
-        assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
-        assert_eq!(world.engine.take(), [format!("video-reuse {class:x}")]);
-
-        assert_eq!(world.free(CH0), 0);
-        assert_eq!(
-            world
-                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
-                .0,
-            0
-        );
-        world.engine.take();
-        assert_eq!(world.alloc(CH0, handle, class, &params).0, 0);
-        assert_eq!(world.engine.take(), [format!("video-alloc {class:x}")]);
+        assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+        assert!(world.engine.take().is_empty());
     }
 }
 

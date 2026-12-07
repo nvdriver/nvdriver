@@ -523,9 +523,9 @@ pub trait Engine {
     fn gr_clear_sibling(&mut self, _gpu: u32, _group: u32, _instance: Instance) {}
 
     /// Precondition: FECS and GPCCS running (does not exist yet; needs levels 7 to 9).
-    /// Commits a 4 KiB Falcon engine context to the channel instance block
-    /// (`_nv028382rm` -> `_nv019334rm`, words `0x210`/`0x214` and `0xac` bit 16).
-    /// GP104 keeps the backing address in the channel for subsequent video objects.
+    /// Called when allocating a video engine object (`CLASS_NVDEC` / `CLASS_NVENC`) on a channel
+    /// (`_nv028382rm` -> `_nv019334rm`): allocates and commits the 4 KiB Falcon engine context
+    /// buffer into the channel's instance block (`0x210`/`0x214` and `0xac` bit 16).
     fn video_object_alloc(
         &mut self,
         _gpu: u32,
@@ -533,7 +533,6 @@ pub trait Engine {
         _runlist: u32,
         _instance: Instance,
         _class: u32,
-        _context: &mut Option<u64>,
     ) -> NvStatus {
         status::OK
     }
@@ -1160,8 +1159,6 @@ pub struct Channel {
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
-    /// VRAM backing shared by video objects bound to this GP104 channel.
-    video_context: Option<u64>,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
     /// Physical channel +0x378: bound, enabled, member of the submitted runlist.
@@ -2231,7 +2228,6 @@ impl<A: RmAlloc> Table<A> {
             entries,
             physical,
             context_bound: false,
-            video_context: None,
             disables: 0,
             bound: false,
             enabled: false,
@@ -2427,16 +2423,6 @@ impl<A: RmAlloc> Table<A> {
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
     /// channel or an unassigned group, of its group.
     fn set_runlist(&mut self, client: u32, channel: u32, runlist: u32) -> NvStatus {
-        self.set_runlist_after(client, channel, runlist, |_| status::OK)
-    }
-
-    fn set_runlist_after(
-        &mut self,
-        client: u32,
-        channel: u32,
-        runlist: u32,
-        construct: impl FnOnce(&mut Channel) -> NvStatus,
-    ) -> NvStatus {
         let Some(current) = self.channel(client, channel) else {
             return status::INVALID_ARGUMENT;
         };
@@ -2444,23 +2430,17 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         }
         let members = self.member_count(client, current.group);
-        if self
-            .group(client, current.group)
-            .is_some_and(|group| members != 1 && group.runlist_assigned && group.runlist != runlist)
-        {
-            return status::INVALID_STATE;
+        if let Some(group) = self.group_mut(client, current.group) {
+            if members == 1 || !group.runlist_assigned {
+                group.runlist = runlist;
+                group.runlist_assigned = true;
+            } else if group.runlist != runlist {
+                return status::INVALID_STATE;
+            }
         }
         let channel = self.channel_mut(client, channel).expect("found above");
-        let result = construct(channel);
-        if result != status::OK {
-            return result;
-        }
         channel.runlist = runlist;
         channel.runlist_set = true;
-        if let Some(group) = self.group_mut(client, current.group) {
-            group.runlist = runlist;
-            group.runlist_assigned = true;
-        }
         status::OK
     }
 
@@ -2538,6 +2518,10 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
+        // GP104 advertises these classes, but has no supported video constructor.
+        if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+            return status::NOT_SUPPORTED;
+        }
         // kfifoRunlistSetIdByEngine.
         let Some(runlist) = engine.engine_runlist(ch_gpu, engine_type) else {
             return status::INVALID_ARGUMENT;
@@ -2553,14 +2537,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(slot_idx) = self.objects.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        let result = self.set_runlist_after(request.client, request.parent, runlist, |channel| {
-            let context = match request.class {
-                CLASS_NVDEC_GP104 | CLASS_NVENC_GP104 => &mut channel.video_context,
-                CLASS_NVDEC | CLASS_NVENC => &mut None,
-                _ => return status::OK,
-            };
-            engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class, context)
-        });
+        let result = self.set_runlist(request.client, request.parent, runlist);
         if result != status::OK {
             return result;
         }
@@ -2594,6 +2571,12 @@ impl<A: RmAlloc> Table<A> {
                     first_in_group,
                 },
             );
+            if result != status::OK {
+                return result;
+            }
+        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+            let result =
+                engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
                 return result;
             }
@@ -4961,7 +4944,6 @@ mod unit_tests {
                 on_runlist: false,
                 enable_staged: false,
                 context_bound: false,
-                video_context: None,
                 rm_group: 0,
                 retire_pending: false,
             });
@@ -5233,7 +5215,6 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             context_bound: false,
-            video_context: None,
             rm_group: 0,
             retire_pending: false,
         });
@@ -5417,7 +5398,6 @@ mod unit_tests {
             on_runlist: false,
             enable_staged: false,
             context_bound: false,
-            video_context: None,
             rm_group: 0,
             retire_pending: false,
         });
@@ -5645,7 +5625,6 @@ mod unit_tests {
                 on_runlist: true,
                 enable_staged: true,
                 context_bound: false,
-                video_context: None,
                 rm_group: 0,
                 retire_pending: false,
             });
@@ -5888,7 +5867,6 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
-            video_context: None,
             rm_group: 0,
             retire_pending: false,
         });
@@ -5964,7 +5942,6 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
-            video_context: None,
             rm_group: 0,
             retire_pending: false,
         });
@@ -6295,7 +6272,6 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
-            video_context: None,
             rm_group: 0,
             retire_pending: false,
         });
@@ -6336,7 +6312,6 @@ mod unit_tests {
             on_runlist: true,
             enable_staged: true,
             context_bound: false,
-            video_context: None,
             rm_group: 0,
             retire_pending: false,
         });
