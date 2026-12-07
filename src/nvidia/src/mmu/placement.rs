@@ -1485,6 +1485,93 @@ pub fn bar1_levels<const N: usize>(
     Ok(levels)
 }
 
+/// `NV_XVE_REV_ID` (`0x88008`): PCI revision and class code word.
+pub const PCI_CLASS_REGISTER: u32 = 0x8_8008;
+
+/// Failure returned by [`verify_vga_display_class`], identifying whether the
+/// MMIO read itself failed (`Io`) or returned a PRI/bus error signature
+/// (`BadRegisterWord`) along with the offending register offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayVerifyError {
+    Io { errno: i32, register: u32 },
+    BadRegisterWord(u32),
+}
+
+impl DisplayVerifyError {
+    #[inline]
+    pub const fn errno(self) -> i32 {
+        match self {
+            Self::Io { errno, .. } => errno,
+            Self::BadRegisterWord(_) => -95,
+        }
+    }
+}
+
+/// Verified PCI class and (for VGA-class `0x030000` boards) NvDisplay fuse
+/// classification captured once during `stage::pre_init` before `mc_reset` /
+/// `mc_load` mutate engine state, and reused verbatim by `compute_placement`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedDisplayClass {
+    /// Raw `NV_XVE_REV_ID` / `PCI_CLASS_REGISTER` (`0x88008`) word.
+    pub pci_class: u32,
+    /// `Some(true)` on a `0x030000` VGA board with `NV_FUSE_STATUS_OPT_DISPLAY`
+    /// bit 0 == 0 (display unfused); `Some(false)` on a `0x030000` board with
+    /// bit 0 == 1 (fused off); `None` on non-VGA boards (e.g. headless 3D
+    /// controllers `0x030200`) where the display fuse is not queried.
+    pub vga_display_present: Option<bool>,
+}
+
+impl VerifiedDisplayClass {
+    /// Value for `mc_reset` / `mc_load`'s `gpu_1f70_190a` input: `Some(false)`
+    /// keeps `PMC_ENABLE` bit 30 (`PDISP`) enabled when VGA display is unfused;
+    /// `None` otherwise.
+    #[inline]
+    pub const fn mc_gpu_1f70_190a(self) -> Option<bool> {
+        match self.vga_display_present {
+            Some(true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+/// Verifies `PCI_CLASS_REGISTER` (`0x88008`) and, for VGA-class (`0x030000`)
+/// boards, `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04`) before engine reset/load
+/// mutates hardware state.
+///
+/// Fails closed (`Err`) on unreadable registers or PRI/bus error signatures
+/// (`0xbadXXXXX` or `u32::MAX`) so an unreadable display fuse is never
+/// silently treated as display-absent before `mc_reset` / `mc_load` could
+/// clear `PDISP`.
+pub fn verify_vga_display_class<F: FnOnce() -> Result<u32, i32>>(
+    pci_class: Result<u32, i32>,
+    read_display_fuse: F,
+) -> Result<VerifiedDisplayClass, DisplayVerifyError> {
+    let class = pci_class.map_err(|errno| DisplayVerifyError::Io {
+        errno,
+        register: PCI_CLASS_REGISTER,
+    })?;
+    if class == u32::MAX || (class >> 20) == 0xbad {
+        return Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER));
+    }
+    if class >> 8 != 0x03_0000 {
+        return Ok(VerifiedDisplayClass {
+            pci_class: class,
+            vga_display_present: None,
+        });
+    }
+    let opt_disp = read_display_fuse().map_err(|errno| DisplayVerifyError::Io {
+        errno,
+        register: DISPLAY_FUSE,
+    })?;
+    if opt_disp == u32::MAX || (opt_disp >> 20) == 0xbad {
+        return Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE));
+    }
+    Ok(VerifiedDisplayClass {
+        pci_class: class,
+        vga_display_present: Some((opt_disp & 1) == 0),
+    })
+}
+
 #[cfg(test)]
 #[path = "placement_tests.rs"]
 mod tests;

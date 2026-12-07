@@ -2692,8 +2692,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 };
                                 let mut gpc_clamp_notice =
                                     nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new();
+                                let mut p0_baseline = None;
+                                let mut p0_touched = false;
                                 let mut p0_restore = None;
                                 let mut p0_boost_khz = None;
+                                let mut boost_dirty = false;
                                 let gpc_step = {
                                     let registers = &mut *io.registers;
                                     gpc_clamp_notice.retune_with_cap(
@@ -2703,6 +2706,17 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         0,
                                         false,
                                         |ndiv| {
+                                            if p0_baseline.is_none() {
+                                                p0_baseline =
+                                                    nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
+                                                        registers,
+                                                    );
+                                            }
+                                            if p0_baseline.is_none() {
+                                                boost_dirty = true;
+                                                return None;
+                                            }
+                                            p0_touched = true;
                                             match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                 registers,
                                                 ndiv,
@@ -2715,6 +2729,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     xbar_to_khz,
                                                 } => {
                                                     let eff_ndiv = saved.cur_gpc_ndiv;
+                                                    let saved = match p0_baseline {
+                                                        Some(base) => saved.with_baseline(base),
+                                                        None => saved,
+                                                    };
                                                     p0_restore = Some(saved);
                                                     p0_boost_khz = Some((
                                                         gpc_from_khz,
@@ -2723,7 +2741,10 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     ));
                                                     Some(eff_ndiv)
                                                 }
-                                                _ => None,
+                                                _ => {
+                                                    boost_dirty = true;
+                                                    None
+                                                }
                                             }
                                         },
                                     )
@@ -2847,13 +2868,27 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     let mut retune_khz = None;
                                     let mut retune_saved = None;
                                     let mut retune_failed = false;
-                                    let gpc_step = gpc_clamp_notice.retune_with_cap(
+                                    let retry_dirty = boost_dirty
+                                        && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active;
+                                    let gpc_step = gpc_clamp_notice.retune_with_cap_dirty(
                                         new_req_gpc,
                                         volt_raised,
                                         tick_volt_cap,
                                         applied_gpc_ndiv,
                                         boost_active,
+                                        retry_dirty,
                                         |ndiv| {
+                                            if p0_baseline.is_none() {
+                                                p0_baseline =
+                                                    nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
+                                                        regs,
+                                                    );
+                                            }
+                                            if p0_baseline.is_none() {
+                                                retune_failed = true;
+                                                return None;
+                                            }
+                                            p0_touched = true;
                                             if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                                 saved,
                                                 gpc_from_khz,
@@ -2877,6 +2912,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     );
                                     if gpc_step.retuned {
                                         applied_gpc_ndiv = gpc_step.applied;
+                                        boost_dirty = false;
                                         if let Some(ref mut st) = p0_restore {
                                             st.max_gpc_ndiv = gpc_step.applied;
                                             st.cur_gpc_ndiv = gpc_step.applied;
@@ -2884,9 +2920,13 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 st.cur_vid_duty = saved.cur_vid_duty;
                                             }
                                         } else if let Some(saved) = retune_saved {
-                                            p0_restore = Some(saved);
+                                            p0_restore = Some(match p0_baseline {
+                                                Some(base) => saved.with_baseline(base),
+                                                None => saved,
+                                            });
                                         }
                                     } else if retune_failed {
+                                        boost_dirty = true;
                                         if let Some(ref mut st) = p0_restore {
                                             st.sync_after_failed_boost(regs);
                                         }
@@ -3050,7 +3090,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // `applied_gpc_ndiv` (#367). Only run once an initial P0
                                     // boost has captured a teardown restore snapshot.
                                     if p0_restore.is_some() {
-                                        let mut idle_applied: Option<(u16, u32)> = None;
+                                        let mut idle_applied: Option<(pmu_pmgr::IdlePstateMode, u16, u32)> = None;
                                         let mut idle_failed = false;
                                         let _ = idle_gov.tick_tracking_live_ndiv(
                                             unsafe { nv_rs_idle_pstate() },
@@ -3060,7 +3100,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             idle_ndiv,
                                             active_ndiv,
                                             p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
-                                            |_mode, target_ndiv| {
+                                            |mode, target_ndiv| {
+                                                p0_touched = true;
                                                 if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
                                                     saved,
                                                     ..
@@ -3069,8 +3110,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     target_ndiv,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
-                                                    idle_applied =
-                                                        Some((saved.cur_gpc_ndiv, saved.cur_vid_duty));
+                                                    idle_applied = Some((
+                                                        mode,
+                                                        saved.cur_gpc_ndiv,
+                                                        saved.cur_vid_duty,
+                                                    ));
                                                     true
                                                 } else {
                                                     idle_failed = true;
@@ -3079,10 +3123,14 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             },
                                         );
                                         if let Some(ref mut st) = p0_restore {
-                                            if let Some((cur_ndiv, duty)) = idle_applied {
+                                            if let Some((mode, cur_ndiv, duty)) = idle_applied {
                                                 st.cur_gpc_ndiv = cur_ndiv;
                                                 st.cur_vid_duty = duty;
+                                                if mode == pmu_pmgr::IdlePstateMode::Active {
+                                                    boost_dirty = false;
+                                                }
                                             } else if idle_failed {
+                                                boost_dirty = true;
                                                 st.sync_after_failed_boost(regs);
                                             }
                                         }
@@ -3138,24 +3186,42 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         let pl_gpc =
                                             power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);
                                         if pl_gpc != applied_gpc_ndiv && pl_gpc > 0 {
-                                            if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                                saved,
-                                                ..
-                                            } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                                regs,
-                                                pl_gpc,
-                                                |us| unsafe { nv_rs_os_busy_us(us) },
-                                            ) {
-                                                let eff_gpc = saved.cur_gpc_ndiv;
-                                                applied_gpc_ndiv = eff_gpc;
-                                                if let Some(ref mut st) = p0_restore {
-                                                    st.cur_gpc_ndiv = eff_gpc;
-                                                    st.cur_vid_duty = saved.cur_vid_duty;
+                                            if p0_baseline.is_none() {
+                                                p0_baseline =
+                                                    nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
+                                                        regs,
+                                                    );
+                                            }
+                                            if p0_baseline.is_none() {
+                                                boost_dirty = true;
+                                            } else {
+                                                p0_touched = true;
+                                                if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                                                    saved,
+                                                    ..
+                                                } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
+                                                    regs,
+                                                    pl_gpc,
+                                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                                ) {
+                                                    let eff_gpc = saved.cur_gpc_ndiv;
+                                                    applied_gpc_ndiv = eff_gpc;
+                                                    boost_dirty = false;
+                                                    if let Some(ref mut st) = p0_restore {
+                                                        st.cur_gpc_ndiv = eff_gpc;
+                                                        st.cur_vid_duty = saved.cur_vid_duty;
+                                                    } else {
+                                                        p0_restore = Some(match p0_baseline {
+                                                            Some(base) => saved.with_baseline(base),
+                                                            None => saved,
+                                                        });
+                                                    }
                                                 } else {
-                                                    p0_restore = Some(saved);
+                                                    boost_dirty = true;
+                                                    if let Some(ref mut st) = p0_restore {
+                                                        st.sync_after_failed_boost(regs);
+                                                    }
                                                 }
-                                            } else if let Some(ref mut st) = p0_restore {
-                                                st.sync_after_failed_boost(regs);
                                             }
                                         }
                                     }
@@ -3383,7 +3449,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         );
                                     }
                                 }
-                                if let Some(saved_p0) = p0_restore {
+                                if let Some(saved_p0) =
+                                    p0_restore.or_else(|| p0_touched.then_some(p0_baseline).flatten())
+                                {
                                     nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                                         io.registers,
                                         saved_p0,

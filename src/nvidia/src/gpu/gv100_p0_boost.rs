@@ -283,9 +283,35 @@ impl P0GpcClampNotice {
         boost_active: bool,
         write: F,
     ) -> P0GpcRetune {
+        self.retune_with_cap_dirty(
+            requested,
+            volt_raised,
+            boot_volt_cap,
+            applied,
+            boost_active,
+            false,
+            write,
+        )
+    }
+
+    /// Variant of [`Self::retune_with_cap`] that also re-issues `write` when `dirty` is
+    /// `true` even if `target == applied`, so a failed boost that lowered fabric clocks
+    /// before failing retries all four NAFLL domains on the Active path without clobbering
+    /// the applied baseline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retune_with_cap_dirty<F: FnOnce(u16) -> Option<u16>>(
+        &mut self,
+        requested: u16,
+        volt_raised: bool,
+        boot_volt_cap: u16,
+        applied: u16,
+        boost_active: bool,
+        dirty: bool,
+        write: F,
+    ) -> P0GpcRetune {
         let (target, pre_clamped) =
             clamp_p0_gpc_ndiv_for_volt_cap(requested, volt_raised, boot_volt_cap);
-        let written = if target != applied && target > 0 {
+        let written = if (target != applied || dirty) && target > 0 {
             write(target)
         } else {
             None
@@ -298,7 +324,7 @@ impl P0GpcClampNotice {
         if !clamped {
             self.reported = 0;
         }
-        let in_effect = retuned || (applied == target && boost_active);
+        let in_effect = retuned || (!dirty && applied == target && boost_active);
         let report_clamp = clamped && in_effect && self.reported != requested;
         if report_clamp {
             self.reported = requested;
@@ -378,6 +404,22 @@ pub struct SavedP0State {
 }
 
 impl SavedP0State {
+    /// Returns a copy of `self` preserving the untouched pre-first-write teardown baseline
+    /// (`vid_pwm0`, `vid_pwm1`, `ldiv0`, `ldiv1`, `orig_ndiv`) captured in `baseline`, while
+    /// keeping `self`'s newly boosted live tracking fields (`max_gpc_ndiv`, `cur_gpc_ndiv`,
+    /// `cur_vid_duty`, `tier`).
+    #[inline]
+    pub const fn with_baseline(self, baseline: Self) -> Self {
+        Self {
+            vid_pwm0: baseline.vid_pwm0,
+            vid_pwm1: baseline.vid_pwm1,
+            ldiv0: baseline.ldiv0,
+            ldiv1: baseline.ldiv1,
+            orig_ndiv: baseline.orig_ndiv,
+            ..self
+        }
+    }
+
     /// Reconciles cached live boost state after a failed runtime `boost_gv100_p0` call:
     /// marks `cur_vid_duty` unknown so `thermal_tick_gv100_p0` will re-verify and reprogram
     /// `VID0_PWM` on the next readable tick, and refreshes `cur_gpc_ndiv` from hardware in
@@ -392,6 +434,55 @@ impl SavedP0State {
             }
         }
     }
+}
+
+/// Captures the GPU's untouched pre-boost VBIOS hardware state (`VID0_PWM_0/1`,
+/// `LDIV_0/1`, and all four NAFLL `orig_ndiv`s) before any P0 clock or voltage write.
+///
+/// Retaining this snapshot before the first boost attempt ensures that even if the first
+/// attempt lowers a clock or writes `VID0_PWM` before failing, teardown can still restore
+/// the untouched hardware state and a later successful retry inherits the true baseline.
+pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0State> {
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
+        return None;
+    }
+    let mut orig_ndiv = [0u16; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
+        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+            return None;
+        }
+        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
+        if is_bus_error(req) {
+            return None;
+        }
+        orig_ndiv[i] = ((req >> 4) & 0x1ff) as u16;
+        i += 1;
+    }
+    let vid_pwm0 = rd(regs, VID0_PWM_0);
+    let vid_pwm1 = rd(regs, VID0_PWM_1);
+    let ldiv0 = rd(regs, LDIV_0);
+    let ldiv1 = rd(regs, LDIV_1);
+    if is_bus_error(vid_pwm0)
+        || is_bus_error(vid_pwm1)
+        || is_bus_error(ldiv0)
+        || is_bus_error(ldiv1)
+    {
+        return None;
+    }
+    let cur_gpc_ndiv = orig_ndiv[3];
+    Some(SavedP0State {
+        vid_pwm0,
+        vid_pwm1,
+        ldiv0,
+        ldiv1,
+        orig_ndiv,
+        max_gpc_ndiv: cur_gpc_ndiv,
+        cur_gpc_ndiv,
+        cur_vid_duty: VID_DUTY_UNKNOWN,
+        tier: ThermalTier::Full,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,12 +881,17 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     Some((temp_c, ndiv_to_khz(next_ndiv)))
 }
 
-/// Restores GV100 NAFLL clocks FIRST, then derived LDIVs, then boot core voltage.
+/// Restores GV100 NAFLL clocks, derived LDIVs, and boot core voltage in voltage-safe order:
+///
+/// 1. Ramp DOWN any NAFLL domain above `saved.orig_ndiv` before changing voltage or LDIVs.
+/// 2. Restore derived LDIVs (when SYS ramped cleanly) and `VID0_PWM` (when every domain ramped
+///    cleanly), settling `VR_SETTLE_US`.
+/// 3. Only after `VID0_PWM` is confirmed restored, ramp UP any NAFLL domain sitting below
+///    `saved.orig_ndiv` (for example after a failed downclock attempt or idle P-state).
 ///
 /// If reading one NAFLL domain hits a transient bus error, defers ramping that domain until
 /// a healthy register read supplies its real current NDIV (never assuming a stale boosted
-/// NDIV that could raise clocks above an idle-governed voltage); core VID voltage is lowered
-/// only once every NAFLL domain is confirmed restored to `saved.orig_ndiv`.
+/// NDIV that could raise clocks above an idle-governed voltage).
 #[inline(never)]
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -817,9 +913,9 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         i += 1;
     }
 
-    // Lower clocks FIRST before lowering voltage; continue ramping readable
-    // domains even if one NAFLL domain hits a bus error so partial clock/LDIV
-    // teardown still completes while keeping the voltage-drop guard intact.
+    // Phase 1: Lower any clocks above `saved.orig_ndiv` FIRST before changing voltage;
+    // continue ramping readable domains even if one NAFLL domain hits a bus error so
+    // partial clock/LDIV teardown still completes while keeping the voltage-drop guard intact.
     let mut failed = [false; 4];
     loop {
         let mut any_moved = false;
@@ -839,16 +935,10 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 cur[idx] = ((req >> 4) & 0x1ff) as u16;
                 cur_known[idx] = true;
             }
-            if cur[idx] != saved.orig_ndiv[idx] {
-                let next = if cur[idx] < saved.orig_ndiv[idx] {
-                    cur[idx]
-                        .saturating_add(RAMP_STEP_NDIV)
-                        .min(saved.orig_ndiv[idx])
-                } else {
-                    cur[idx]
-                        .saturating_sub(RAMP_STEP_NDIV)
-                        .max(saved.orig_ndiv[idx])
-                };
+            if cur[idx] > saved.orig_ndiv[idx] {
+                let next = cur[idx]
+                    .saturating_sub(RAMP_STEP_NDIV)
+                    .max(saved.orig_ndiv[idx]);
                 if !write_nafll_ndiv(regs, NAFLLS[idx], next) {
                     failed[idx] = true;
                 } else {
@@ -864,13 +954,17 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         delay_us(RAMP_DELAY_US);
     }
 
-    if !is_bus_error(saved.ldiv0) {
-        wr(regs, LDIV_0, saved.ldiv0);
+    // Phase 2: Restore LDIVs (only if SYS reached <= orig_ndiv[2]) and VID0_PWM
+    // (only if every domain is confirmed <= orig_ndiv).
+    if !failed[2] {
+        if !is_bus_error(saved.ldiv0) {
+            wr(regs, LDIV_0, saved.ldiv0);
+        }
+        if !is_bus_error(saved.ldiv1) {
+            wr(regs, LDIV_1, saved.ldiv1);
+        }
     }
-    if !is_bus_error(saved.ldiv1) {
-        wr(regs, LDIV_1, saved.ldiv1);
-    }
-    if !failed[0]
+    let vid_restored = if !failed[0]
         && !failed[1]
         && !failed[2]
         && !failed[3]
@@ -878,6 +972,36 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             == VidWriteResult::Applied
     {
         delay_us(VR_SETTLE_US);
+        true
+    } else {
+        false
+    };
+
+    // Phase 3: Only after `saved.vid_pwm` is restored and settled, ramp UP any domain
+    // that was lowered below `saved.orig_ndiv` so we never raise clocks on a lowered rail.
+    if vid_restored {
+        loop {
+            let mut any_moved = false;
+            let mut idx = 0usize;
+            while idx < 4 {
+                if !failed[idx] && cur[idx] < saved.orig_ndiv[idx] {
+                    let next = cur[idx]
+                        .saturating_add(RAMP_STEP_NDIV)
+                        .min(saved.orig_ndiv[idx]);
+                    if !write_nafll_ndiv(regs, NAFLLS[idx], next) {
+                        failed[idx] = true;
+                    } else {
+                        cur[idx] = next;
+                        any_moved = true;
+                    }
+                }
+                idx += 1;
+            }
+            if !any_moved {
+                break;
+            }
+            delay_us(RAMP_DELAY_US);
+        }
     }
 }
 
@@ -2101,5 +2225,273 @@ mod tests {
         }
         assert_eq!(rd(&mut gpu, VID0_PWM_0), 0x0000_0360);
         assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x0000_0000);
+    }
+
+    #[test]
+    fn dirty_retune_restores_all_four_fabric_domains_after_failed_pre_voltage_ramp() {
+        // 1) Start boosted at NDIV 172 (XBAR=184, NVD=180, SYS=188, GPC=172, duty=71).
+        struct FailAfterSettle<'a> {
+            inner: MockGv100,
+            fail: &'a core::cell::Cell<bool>,
+        }
+        impl RegisterIo for FailAfterSettle<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail.get() && (offset == VID0_PWM_0 || offset == VID0_PWM_1) {
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let fail = core::cell::Cell::new(false);
+        let mut gpu = FailAfterSettle {
+            inner: MockGv100::new(BOOT0_GV100),
+            fail: &fail,
+        };
+        let baseline = snapshot_gv100_p0_baseline(&mut gpu).expect("boot baseline");
+        let P0BoostStatus::Boosted { saved, .. } =
+            boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {})
+        else {
+            panic!("expected initial boost");
+        };
+        let mut p0_restore = Some(saved.with_baseline(baseline));
+        let mut applied_gpc_ndiv = 172u16;
+        let mut boost_dirty = false;
+        let mut notice = P0GpcClampNotice::new();
+
+        // 2) Live downclock to 124 lowers XBAR/NVD/SYS to 142 and GPC to 124 before writing
+        //    duty 62, then fails on post-settle + rollback bus error.
+        let mut failed_down = false;
+        let step1 = notice.retune_with_cap_dirty(
+            124,
+            false,
+            172,
+            applied_gpc_ndiv,
+            p0_restore.is_some(),
+            boost_dirty,
+            |ndiv| match boost_gv100_p0(&mut gpu, ndiv, |us| {
+                if us == VR_SETTLE_US {
+                    fail.set(true);
+                }
+            }) {
+                P0BoostStatus::Boosted { saved, .. } => Some(saved.cur_gpc_ndiv),
+                _ => {
+                    failed_down = true;
+                    None
+                }
+            },
+        );
+        assert!(!step1.retuned);
+        assert!(failed_down);
+        assert_eq!(applied_gpc_ndiv, 172);
+        boost_dirty = true;
+        p0_restore
+            .as_mut()
+            .unwrap()
+            .sync_after_failed_boost(&mut gpu);
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            142
+        );
+
+        // 3) Request returns to 172 (matching `applied_gpc_ndiv`) once VID reads recover.
+        //    Because `boost_dirty` is true, `retune_with_cap_dirty` MUST re-issue
+        //    `boost_gv100_p0`, restoring XBAR=184, NVD=180, SYS=188, and GPC=172 while
+        //    keeping the original boot `orig_ndiv` snapshot intact.
+        fail.set(false);
+        let mut retry_saved = None;
+        let step2 = notice.retune_with_cap_dirty(
+            172,
+            false,
+            172,
+            applied_gpc_ndiv,
+            p0_restore.is_some(),
+            boost_dirty,
+            |ndiv| match boost_gv100_p0(&mut gpu, ndiv, |_| {}) {
+                P0BoostStatus::Boosted { saved, .. } => {
+                    let eff = saved.cur_gpc_ndiv;
+                    retry_saved = Some(saved);
+                    Some(eff)
+                }
+                _ => None,
+            },
+        );
+        assert!(step2.retuned);
+        assert_eq!(step2.applied, 172);
+        applied_gpc_ndiv = step2.applied;
+        boost_dirty = false;
+        if let Some(ref mut st) = p0_restore {
+            st.max_gpc_ndiv = step2.applied;
+            st.cur_gpc_ndiv = step2.applied;
+            st.cur_vid_duty = retry_saved.unwrap().cur_vid_duty;
+        }
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            P0_XBAR_NDIV as u32
+        );
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            P0_NVD_NDIV as u32
+        );
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            P0_SYS_NDIV as u32
+        );
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            172
+        );
+        assert_eq!(p0_restore.unwrap().orig_ndiv, [74; 4]);
+
+        // Once cleared, a steady tick at 172 does not rewrite.
+        let steady = notice.retune_with_cap_dirty(
+            172,
+            false,
+            172,
+            applied_gpc_ndiv,
+            true,
+            boost_dirty,
+            |_| panic!("no redundant boost expected once dirty flag cleared"),
+        );
+        assert!(!steady.retuned);
+    }
+
+    #[test]
+    fn baseline_snapshot_preserved_when_first_attempt_lowers_clocks_and_fails() {
+        // Pre-boost hardware starts above boot clocks (e.g. XBAR/NVD/SYS/GPC = 160, duty = 71).
+        // First boost attempt requests 124 (duty 62), lowers clocks in Step 0, then fails
+        // on post-settle readback. The pre-write baseline must restore the untouched 160/71
+        // state on teardown AND be inherited if a later retry succeeds.
+        struct FailOncePostSettle<'a> {
+            inner: MockGv100,
+            fail: &'a core::cell::Cell<bool>,
+        }
+        impl RegisterIo for FailOncePostSettle<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail.get() && (offset == VID0_PWM_0 || offset == VID0_PWM_1) {
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let fail = core::cell::Cell::new(false);
+        let mut gpu = FailOncePostSettle {
+            inner: MockGv100::new(BOOT0_GV100),
+            fail: &fail,
+        };
+        gpu.inner.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        gpu.inner.regs.insert(VID0_PWM_1, 71);
+        for &base in &NAFLLS {
+            gpu.inner.regs.insert(
+                base + NAFLL_OFF_SW_FREQ_REQ,
+                (160u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+            );
+        }
+
+        let baseline = snapshot_gv100_p0_baseline(&mut gpu).expect("pre-write baseline");
+        assert_eq!(baseline.orig_ndiv, [160; 4]);
+        assert_eq!(baseline.vid_pwm0, P0_VID_PERIOD);
+        assert_eq!(baseline.vid_pwm1, 71);
+
+        // First attempt lowers clocks to [142, 142, 142, 124], writes duty 62, then fails.
+        let st = boost_gv100_p0(&mut gpu, 124, |us| {
+            if us == VR_SETTLE_US {
+                fail.set(true);
+            }
+        });
+        assert_eq!(st, P0BoostStatus::NafllNotReady(VID0_PWM_1));
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            124
+        );
+
+        // Teardown directly from `baseline` (when no retry ever succeeded):
+        // 1) If VID0_PWM cannot be restored, teardown MUST NOT ramp clocks UP onto the lowered rail.
+        restore_gv100_p0(&mut gpu, baseline, |_| {});
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            124
+        );
+        // 2) Once VID0_PWM recovers, teardown raises VID0_PWM back to 71 BEFORE ramping
+        //    any domain UP to 160.
+        fail.set(false);
+        let mut vid_raised_before_ramp_up = false;
+        let mut saw_ramp_up_after_vid = false;
+        struct OrderCheck<'a, 'b> {
+            inner: &'a mut FailOncePostSettle<'b>,
+            vid_raised: &'a mut bool,
+            ramp_up_after_vid: &'a mut bool,
+        }
+        impl RegisterIo for OrderCheck<'_, '_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == VID0_PWM_1 && (value & 0xfff) == 71 {
+                    *self.vid_raised = true;
+                }
+                if NAFLLS.iter().any(|&b| offset == b + NAFLL_OFF_SW_FREQ_REQ) {
+                    assert!(
+                        *self.vid_raised,
+                        "teardown must raise VID0_PWM before ramping clocks UP"
+                    );
+                    *self.ramp_up_after_vid = true;
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        {
+            let mut checked = OrderCheck {
+                inner: &mut gpu,
+                vid_raised: &mut vid_raised_before_ramp_up,
+                ramp_up_after_vid: &mut saw_ramp_up_after_vid,
+            };
+            restore_gv100_p0(&mut checked, baseline, |_| {});
+        }
+        assert!(vid_raised_before_ramp_up && saw_ramp_up_after_vid);
+        for &base in &NAFLLS {
+            assert_eq!(
+                (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                160
+            );
+        }
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), 71);
+
+        // Now repeat a failed attempt and verify a later successful retry inherits `baseline`
+        // instead of capturing the already-modified [142, 142, 142, 124]/62 state.
+        let st2 = boost_gv100_p0(&mut gpu, 124, |us| {
+            if us == VR_SETTLE_US {
+                fail.set(true);
+            }
+        });
+        assert_eq!(st2, P0BoostStatus::NafllNotReady(VID0_PWM_1));
+        fail.set(false);
+        let P0BoostStatus::Boosted { saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {}) else {
+            panic!("expected retry boost");
+        };
+        assert_ne!(saved.orig_ndiv, [160; 4]);
+        let retained = saved.with_baseline(baseline);
+        assert_eq!(retained.orig_ndiv, [160; 4]);
+        assert_eq!(retained.vid_pwm0, P0_VID_PERIOD);
+        assert_eq!(retained.vid_pwm1, 71);
+        assert_eq!(retained.cur_gpc_ndiv, 172);
+
+        // Teardown with `retained` restores the untouched pre-first-write clocks and VID0_PWM.
+        restore_gv100_p0(&mut gpu, retained, |_| {});
+        for &base in &NAFLLS {
+            assert_eq!(
+                (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                160
+            );
+        }
+        assert_eq!(rd(&mut gpu, VID0_PWM_0), P0_VID_PERIOD);
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), 71);
     }
 }

@@ -643,7 +643,10 @@ fn placement_error_code(error: placement::Error) -> u32 {
 /// objects this path does not construct (`HiddenConfig::GV100_FIRST_OPEN`),
 /// and no retired page inside the top of the internal heap region.
 #[inline(never)]
-fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placement, i32> {
+fn compute_placement(
+    guard: &mut LockedGpuRegisters,
+    verified_display: Option<placement::VerifiedDisplayClass>,
+) -> Result<placement::Placement, i32> {
     let pci = guard.pci_token();
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
     let refuse = |reason, detail| {
@@ -652,29 +655,35 @@ fn compute_placement(guard: &mut LockedGpuRegisters) -> Result<placement::Placem
         note(NOTE_BAR2_STAGE, 0xffff_0001);
         Err(-95)
     };
-    let class = guard.read(PCI_CLASS_REGISTER)?;
+    let verified = match verified_display {
+        Some(v) => v,
+        None => match placement::verify_vga_display_class(guard.read(PCI_CLASS_REGISTER), || {
+            guard.read(placement::DISPLAY_FUSE)
+        }) {
+            Ok(v) => v,
+            Err(placement::DisplayVerifyError::BadRegisterWord(reg)) => {
+                return refuse(REFUSAL_REGISTER_WORD, reg);
+            }
+            Err(placement::DisplayVerifyError::Io { errno, .. }) => return Err(errno),
+        },
+    };
+    let class = verified.pci_class;
     note(NOTE_PLACEMENT_CLASS, class);
     let base_class = class >> 8;
     if base_class != 0x03_0200 && base_class != 0x03_0000 {
         return refuse(REFUSAL_NOT_3D_CONTROLLER, class);
     }
-    // VGA-class GV100 SKUs (e.g. Quadro GV100 0x1dba, TITAN V 0x1d81) carry an
-    // NvDisplay v03_00 engine unless fused off in NV_FUSE_STATUS_OPT_DISPLAY
-    // (0x21c04 bit 0). Headless 3D controllers (0x030200, Tesla V100) take the
-    // exact original path without reading display registers.
-    let (display, vga_workspace) = if base_class == 0x03_0000 {
-        let opt_display = guard.read(placement::DISPLAY_FUSE)?;
-        if opt_display >> 20 == 0xbad {
-            return refuse(REFUSAL_REGISTER_WORD, placement::DISPLAY_FUSE);
-        }
-        if opt_display & 1 == 0 {
+    // Reuse the VGA display classification verified during pre_init before mc_reset /
+    // mc_load ran so display-aware placement is always consistent with PDISP state.
+    let (display, vga_workspace) = match verified.vga_display_present {
+        Some(true) => {
             let vga = guard.read(placement::VGA_WORKSPACE_BASE)?;
+            if vga == u32::MAX || vga >> 20 == 0xbad {
+                return refuse(REFUSAL_REGISTER_WORD, placement::VGA_WORKSPACE_BASE);
+            }
             (Some(placement::DisplayReservation::GV100), Some(vga))
-        } else {
-            (None, None)
         }
-    } else {
-        (None, None)
+        Some(false) | None => (None, None),
     };
     let mut io = PlacementIo {
         registers: guard,
@@ -984,6 +993,7 @@ fn bar2_setup_run(
 fn bar2_bringup(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
+    verified_display: Option<placement::VerifiedDisplayClass>,
     upper: Option<&mut Upper<'_>>,
     bar1: Option<&mut Option<Result<(), i32>>>,
 ) -> Result<Option<placement::InternalHeap<4>>, i32> {
@@ -996,7 +1006,7 @@ fn bar2_bringup(
     }
     .map_err(|error| error.kernel)?
     .map_err(|_| -95)?;
-    let computed = compute_placement(guard)?;
+    let computed = compute_placement(guard, verified_display)?;
     let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
     let inputs = bar2_setup::Inputs {
         visible_limit: computed.ranges.visible_limit,
@@ -1115,6 +1125,7 @@ struct StageOwner<'a> {
     bar1_option: bool,
     pci_token: *mut core::ffi::c_void,
     probed_gpu: stage::ProbedGpu,
+    verified_display: Option<placement::VerifiedDisplayClass>,
     gpu_1f70_190a: Option<bool>,
     gpu_52fc: bool,
     gpu_6d29: bool,
@@ -1159,6 +1170,7 @@ impl<'a> StageOwner<'a> {
                 init_attempted: false,
                 init_status: NvStatus::OK,
             },
+            verified_display: None,
             gpu_1f70_190a: None,
             gpu_52fc: false,
             gpu_6d29: false,
@@ -1247,13 +1259,25 @@ impl<'a> StageOwner<'a> {
         // On VGA-class GV100 boards with display not fused off (`0x21c04` bit 0 == 0),
         // stock 580.178.04 instantiates OBJDISP (`gpu+0x1f70`) with `+0x190a == 0`,
         // keeping `PMC_ENABLE` bit 30 (`PDISP`) enabled across `mc_reset` and `mc_load`.
-        let pci_class = guard.read(PCI_CLASS_REGISTER).unwrap_or(0);
-        self.gpu_1f70_190a = if pci_class >> 8 == 0x03_0000 {
-            let opt_disp = guard.read(placement::DISPLAY_FUSE).unwrap_or(1);
-            ((opt_disp >> 20) != 0xbad && (opt_disp & 1) == 0).then_some(false)
-        } else {
-            None
-        };
+        // Verify PCI class and (for VGA) display fuse once before mutating any engine
+        // state, failing closed on unreadable/PRI-error registers so PDISP is never
+        // cleared on a display-equipped board, and reuse the verified result in
+        // `compute_placement`.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let verified_display = match placement::verify_vga_display_class(
+                guard.read(PCI_CLASS_REGISTER),
+                || guard.read(placement::DISPLAY_FUSE),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.stage_errno = Some(err.errno());
+                    return Err(NvStatus(0x40));
+                }
+            };
+            self.verified_display = Some(verified_display);
+            self.gpu_1f70_190a = verified_display.mc_gpu_1f70_190a();
+        }
         let saved = match guard.read(mc_load::PMC_ENABLE) {
             Ok(v) => v,
             Err(errno) => {
@@ -1355,6 +1379,7 @@ impl<'a> StageOwner<'a> {
             Some(bar2_bringup(
                 self.lease,
                 guard,
+                self.verified_display,
                 if self.level >= 7 {
                     Some(&mut upper)
                 } else {

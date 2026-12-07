@@ -845,3 +845,64 @@ fn quadro_gv100_display_placement_and_bar2_plan() {
     let vga_oob = (0x0009_0000u32 << 8) | 0x8;
     assert_eq!(vga_workspace_extra_bytes(32 * 1024, vga_oob), 0x1_0000);
 }
+
+#[test]
+fn verify_vga_display_class_fails_closed_before_engine_transition() {
+    // Headless 3D controller (Tesla V100 `0x030200`): never reads DISPLAY_FUSE.
+    let v100 = verify_vga_display_class(Ok(0x0302_00a1), || {
+        panic!("3D controller must not query DISPLAY_FUSE")
+    })
+    .unwrap();
+    assert_eq!(v100.pci_class, 0x0302_00a1);
+    assert_eq!(v100.vga_display_present, None);
+    assert_eq!(v100.mc_gpu_1f70_190a(), None);
+
+    // VGA-class Quadro GV100 (`0x030000`) with unfused display (`bit 0 == 0`): preserves PDISP.
+    let quadro = verify_vga_display_class(Ok(0x0300_00a1), || Ok(0)).unwrap();
+    assert_eq!(quadro.pci_class, 0x0300_00a1);
+    assert_eq!(quadro.vga_display_present, Some(true));
+    assert_eq!(quadro.mc_gpu_1f70_190a(), Some(false));
+
+    // VGA-class board with display fused off (`bit 0 == 1`): headless placement, PDISP off.
+    let fused = verify_vga_display_class(Ok(0x0300_00a1), || Ok(1)).unwrap();
+    assert_eq!(fused.vga_display_present, Some(false));
+    assert_eq!(fused.mc_gpu_1f70_190a(), None);
+
+    // Unreadable / PRI-error / bus-error PCI class or DISPLAY_FUSE must fail closed
+    // instead of silently treating a VGA board as display-absent, and report the
+    // exact offending register offset.
+    assert_eq!(
+        verify_vga_display_class(Err(-5), || Ok(0)),
+        Err(DisplayVerifyError::Io {
+            errno: -5,
+            register: PCI_CLASS_REGISTER,
+        })
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0xbad0_0001), || Ok(0)),
+        Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER))
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(u32::MAX), || Ok(0)),
+        Err(DisplayVerifyError::BadRegisterWord(PCI_CLASS_REGISTER))
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0x0300_00a1), || Err(-5)),
+        Err(DisplayVerifyError::Io {
+            errno: -5,
+            register: DISPLAY_FUSE,
+        })
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0x0300_00a1), || Ok(0xbadf_0100)),
+        Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE))
+    );
+    assert_eq!(
+        verify_vga_display_class(Ok(0x0300_00a1), || Ok(u32::MAX)),
+        Err(DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE))
+    );
+    assert_eq!(
+        DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE).errno(),
+        -95
+    );
+}
