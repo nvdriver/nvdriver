@@ -87,6 +87,12 @@ class Transfers(unittest.TestCase):
         self.assertIn("pcie_d2h_gbps", self.bench(fault=9))
         self.check_released()
 
+    def test_failed_queued_reset_retains_only_the_device_buffer(self):
+        with self.assertRaisesRegex(RuntimeError, "cuCtxSynchronize"):
+            self.bench(fault=10, queued=True)
+        self.assertEqual([self.cuda.fake_count(i) for i in range(4)], [1, 0, 0, 0])
+        self.assertEqual(self.cuda.fake_count(7), 0)
+
     def test_capture_keeps_the_successful_api_sequence(self):
         out = io.StringIO()
         with redirect_stdout(out):

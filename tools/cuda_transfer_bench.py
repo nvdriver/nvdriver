@@ -29,7 +29,7 @@ def bind(cuda, include_queued):
 
 
 @contextmanager
-def drained_scope(cuda, release_source):
+def drained_scope(cuda, *owners):
     with ExitStack() as release:
         needs_drain = False
 
@@ -46,7 +46,8 @@ def drained_scope(cuda, release_source):
                 except BaseException:
                     # Queued work may still reference the allocations.
                     release.pop_all()
-                    release_source.pop_all()
+                    for owner in owners:
+                        owner.pop_all()
                     raise
 
 
@@ -102,7 +103,7 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
     cuda = C.CDLL("libcuda.so.1")
     bind(cuda, include_queued)
     src, dst, host = DEVICE_PTR(), DEVICE_PTR(), HOST_PTR()
-    with ExitStack() as release_source:
+    with ExitStack() as release_source, ExitStack() as release_host:
         call(cuda.cuMemAlloc_v2, C.byref(src), d2d_bytes)
         release_source.callback(call, cuda.cuMemFree_v2, src)
         with drained_scope(cuda, release_source) as (release, set_work_pending):
@@ -117,20 +118,23 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
             set_work_pending(False)
             verify_device_words(cuda, dst.value, d2d_bytes, 0x12345678)
 
-        with drained_scope(cuda, release_source) as (release, set_work_pending):
-            call(cuda.cuMemAllocHost_v2, C.byref(host), pcie_bytes)
-            release.callback(call, cuda.cuMemFreeHost, host)
+        call(cuda.cuMemAllocHost_v2, C.byref(host), pcie_bytes)
+        release_host.callback(call, cuda.cuMemFreeHost, host)
+        with drained_scope(cuda, release_source, release_host) as (_, set_work_pending):
             h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes, set_work_pending)
-            report = {"hbm_d2d_gbps": d2d, "pcie_h2d_gbps": h2d, "pcie_d2h_gbps": d2h}
+        report = {"hbm_d2d_gbps": d2d, "pcie_h2d_gbps": h2d, "pcie_d2h_gbps": d2h}
 
-            if include_queued:
-                stream = HOST_PTR()
-                call(cuda.cuStreamCreate, C.byref(stream), 1)
-                release.callback(call, cuda.cuStreamDestroy_v2, stream)
-                # Reset the destination so the queued H2D check also detects no-op copies.
+        if include_queued:
+            # Reset only the device buffer so the queued H2D check detects no-op copies.
+            with drained_scope(cuda, release_source) as (_, set_work_pending):
                 set_work_pending(True)
                 call(cuda.cuMemsetD32_v2, src, 0, pcie_bytes // 4)
                 call(cuda.cuCtxSynchronize)
+                set_work_pending(False)
+            with drained_scope(cuda, release_source, release_host) as (release, set_work_pending):
+                stream = HOST_PTR()
+                call(cuda.cuStreamCreate, C.byref(stream), 1)
+                release.callback(call, cuda.cuStreamDestroy_v2, stream)
                 h2d, d2h = bench_host_copies(cuda, src.value, host, pcie_bytes, set_work_pending, stream)
                 report.update(pcie_h2d_queued_gbps=h2d, pcie_d2h_queued_gbps=d2h)
         return report
