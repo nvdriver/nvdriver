@@ -190,19 +190,19 @@ void nv_rs_dma_context_leaked(struct nv_rs_dma_context *ctx)
              "nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its device reference are kept\n",
              nv_rs_dma_context_live(ctx));
 }
-void nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
+int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
 {
     struct nv_rs_pci *pci;
     unsigned int i, live = 0;
     int quiesce_err;
-    if (!ctx) return;
+    if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock);
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i)
         if (ctx->slots[i].cpu) ++live;
     pci = ctx->pci;
     if (!pci) {
         mutex_unlock(&ctx->lock);
-        return;
+        return 0;
     }
     /* Verify PCIe DMA quiescence (bus master cleared + pending transactions
      * drained) before releasing the PCI lease. If quiescence cannot be
@@ -214,7 +214,7 @@ void nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
         dev_warn(ctx->device,
                  "nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n",
                  live);
-        return;
+        return quiesce_err;
     }
     ctx->pci = NULL;
     ctx->pci_abandoned = true;
@@ -224,6 +224,7 @@ void nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
              live);
     nv_rs_pci_dma_release(pci);
     nv_rs_pci_put(pci);
+    return 0;
 }
 static struct nv_rs_dma_slot *lookup(struct nv_rs_dma_context *ctx,
                                      const struct nv_rs_dma_backing *backing)

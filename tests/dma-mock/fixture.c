@@ -96,16 +96,16 @@ static void abandon_pci_on_quarantine(void)
  CHECK(nv_rs_dma_map(c,&b,&m)==0);
  /* If PCIe DMA quiescence fails, abandon_pci must fail closed and retain the PCI lease. */
  mock_quiesce_error=-ETIMEDOUT;
- nv_rs_dma_context_abandon_pci(c);
+ CHECK(nv_rs_dma_context_abandon_pci(c)==-ETIMEDOUT);
  CHECK(device.refs==2&&device.dma_users==1&&c->pci==&device&&!c->pci_abandoned);
  CHECK(mock_live_allocations==before+1);
  /* Once PCIe DMA quiescence succeeds, abandoning the PCI lease keeps allocations live while dropping device.refs/dma_users (#739). */
  mock_quiesce_error=0;
- nv_rs_dma_context_abandon_pci(c);
+ CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  CHECK(device.refs==1&&device.dma_users==0&&c->pci==NULL&&c->pci_abandoned);
  CHECK(mock_live_allocations==before+1);
  /* Idempotent second call must not underflow refs; further allocates/force_close must fail with -ENODEV. */
- nv_rs_dma_context_abandon_pci(c);
+ CHECK(nv_rs_dma_context_abandon_pci(c)==0);
  CHECK(device.refs==1&&device.dma_users==0);
  { struct nv_rs_dma_backing b2; unsigned int freed=0;
    CHECK(nv_rs_dma_allocate(c,4096,4096,&b2)==-ENODEV);

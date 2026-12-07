@@ -3413,10 +3413,15 @@ impl Ga10xGsp {
         }
     }
 
-    pub(crate) fn abandon_dma_pci(&mut self) {
-        if self.dma_open {
-            self.dma.abandon_pci();
+    pub(crate) fn abandon_dma_pci(&mut self) -> bool {
+        if !self.dma_open {
+            return true;
+        }
+        if self.dma.abandon_pci().is_ok() {
             self.dma_open = false;
+            true
+        } else {
+            false
         }
     }
 }
