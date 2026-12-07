@@ -1534,6 +1534,36 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_find(
     }
 }
 
+/// Bounded, read-only prefix check under the C UVM DMA-ledger mutex.
+/// A negative return is a known mismatch; a short prefix requires the
+/// original mapping path. No mapping is installed or pinned here.
+/// # Safety
+/// Caller holds the UVM DMA-ledger mutex and keeps `cpu_pages` valid for
+/// `count` pointers, with the managed-range lifetime locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_cached_prefix(
+    cpu_pages: *const *mut c_void,
+    gpu_id: u32,
+    first_dma: u64,
+    count: u32,
+) -> i32 {
+    if cpu_pages.is_null() || count == 0 || count > 32 {
+        return -1;
+    }
+    let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
+    match ledger.cached_contiguous_prefix(
+        slots.as_slice(),
+        gpu_id,
+        first_dma,
+        count as usize,
+        |i| unsafe { ptr::read(cpu_pages.add(i)) as usize },
+    ) {
+        Ok(n) => n as i32,
+        Err(_) => -1,
+    }
+}
+
 /// Inserts a UVM CPU-to-DMA mapping record in O(1) average time.
 /// Returns:
 /// - `0`: inserted

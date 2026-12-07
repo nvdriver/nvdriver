@@ -1919,6 +1919,147 @@ mod tests {
     }
 
     #[test]
+    fn cached_dma_contiguity_falls_back_in_order_and_bounds_batches() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let base = 0x200000;
+        for miss in 1..=512usize {
+            let mut probe_calls = 0;
+            let mut translated = Vec::new();
+            assert!(check_cached_dma_contiguity(
+                base,
+                512,
+                true,
+                |start, expected, count| {
+                    probe_calls += 1;
+                    assert_eq!(expected, base + start as u64 * 4096);
+                    assert!(count <= 32);
+                    Some(miss.saturating_sub(start).min(count))
+                },
+                |i| {
+                    translated.push(i);
+                    Some(base + i as u64 * 4096)
+                }
+            ));
+            assert_eq!(translated, (miss..512).collect::<Vec<_>>());
+            assert!(probe_calls <= 16);
+        }
+        for bad in 1..512usize {
+            assert!(!check_cached_dma_contiguity(
+                base,
+                512,
+                true,
+                |start, _, count| {
+                    if (start..start + count).contains(&bad) {
+                        None
+                    } else {
+                        Some(count)
+                    }
+                },
+                |_| panic!("known mismatch must not map")
+            ));
+            assert!(!check_cached_dma_contiguity(
+                base,
+                512,
+                false,
+                |_, _, _| panic!("disabled"),
+                |i| {
+                    if i == bad {
+                        None
+                    } else {
+                        Some(base + i as u64 * 4096)
+                    }
+                }
+            ));
+        }
+        assert!(!check_cached_dma_contiguity(
+            base,
+            512,
+            true,
+            |_, _, count| Some(count + 1),
+            |_| None
+        ));
+    }
+
+    #[test]
+    fn uvm_cached_contiguous_prefix_is_read_only_bounded_and_gpu_specific() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let mut ledger = UvmCpuDmaLedger::new();
+        let mut slots = Vec::new();
+        for i in 0..64usize {
+            for gpu in [1, 2] {
+                let rec = UvmCpuDmaRecord {
+                    cpu_ptr: 0x1000 * (i + 1),
+                    page: i + 1,
+                    gpu_id: gpu,
+                    dev: gpu as usize,
+                    dma: 0x200000 * u64::from(gpu) + 4096 * i as u64,
+                };
+                slots.push(UvmCpuDmaSlot::new_pending(rec));
+                let idx = slots.len() - 1;
+                assert!(ledger.link_appended(&mut slots, idx));
+            }
+        }
+        let cpu = |i| 0x1000 * (i + 1);
+        for n in 0..=64 {
+            assert_eq!(
+                ledger.cached_contiguous_prefix(&slots, 1, 0x200000, n, cpu),
+                Ok(n.min(32))
+            );
+            assert_eq!(
+                ledger.cached_contiguous_prefix(&slots, 2, 0x200000, n, cpu),
+                if n == 0 { Ok(0) } else { Err(0) }
+            );
+        }
+        for missing in 0..32 {
+            assert_eq!(
+                ledger.cached_contiguous_prefix(&slots, 1, 0x200000, 32, |i| if i == missing {
+                    0
+                } else {
+                    cpu(i)
+                }),
+                Err(missing)
+            );
+            assert_eq!(
+                ledger.cached_contiguous_prefix(&slots, 1, 0x200000, 32, |i| if i == missing {
+                    cpu(i + 1)
+                } else {
+                    cpu(i)
+                }),
+                Err(missing)
+            );
+            assert_eq!(
+                ledger.cached_contiguous_prefix(&slots, 1, 0x200000, 32, |i| if i == missing {
+                    0x1000000
+                } else {
+                    cpu(i)
+                }),
+                Ok(missing)
+            );
+        }
+        assert_eq!(
+            ledger.cached_contiguous_prefix(&slots, 1, 0, 32, cpu),
+            Err(0)
+        );
+        assert_eq!(
+            ledger.cached_contiguous_prefix(&slots, 1, u64::MAX - 1, 32, cpu),
+            Err(0)
+        );
+        assert_eq!(ledger.live_count(), 128);
+        let dead = ledger.detach_for_dev(&mut slots, 1);
+        assert_ne!(dead, 0);
+        assert_eq!(
+            ledger.cached_contiguous_prefix(&slots, 1, 0x200000, 32, cpu),
+            Ok(0)
+        );
+        assert_eq!(
+            ledger.cached_contiguous_prefix(&slots, 2, 0x400000, 32, cpu),
+            Ok(32)
+        );
+    }
+
+    #[test]
     fn uvm_cpu_dma_ledger_handles_races_page_free_hot_unplug_and_drain() {
         extern crate alloc;
         use alloc::vec::Vec;
@@ -3341,6 +3482,58 @@ mod sysmem_memtype_tests {
 /// (`DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 10)`) previously maintained in C.
 pub const UVM_DMA_BUCKETS: usize = 1024;
 
+/// Check a large mapping using at most 32 cached lookups per lock acquisition.
+/// `probe` returns a matching prefix, or `None` for a definite mismatch.
+/// A short prefix resumes the original single-page translation in order.
+/// No mapping survives this check; lifetime and synchronization remain the
+/// caller's responsibility. The first page was already translated by caller.
+#[inline]
+pub fn check_cached_dma_contiguity(
+    base_dma: u64,
+    pages: usize,
+    use_cached: bool,
+    mut probe: impl FnMut(usize, u64, usize) -> Option<usize>,
+    mut translate: impl FnMut(usize) -> Option<u64>,
+) -> bool {
+    if base_dma == 0 || pages == 0 {
+        return false;
+    }
+    let mut start = 1;
+    if use_cached {
+        while start < pages {
+            let count = (pages - start).min(32);
+            let Some(expected) = (start as u64)
+                .checked_mul(4096)
+                .and_then(|v| base_dma.checked_add(v))
+            else {
+                return false;
+            };
+            let Some(matched) = probe(start, expected, count) else {
+                return false;
+            };
+            if matched > count {
+                return false;
+            }
+            start += matched;
+            if matched != count {
+                break;
+            }
+        }
+    }
+    for i in start..pages {
+        let Some(expected) = (i as u64)
+            .checked_mul(4096)
+            .and_then(|v| base_dma.checked_add(v))
+        else {
+            return false;
+        };
+        if translate(i) != Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
 /// One UVM CPU-page-to-GPU-DMA mapping record owned by [`UvmCpuDmaLedger`] (#142).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3427,6 +3620,40 @@ impl UvmCpuDmaLedger {
             cur = slot.next;
         }
         None
+    }
+
+    /// Matching prefix of cached, contiguous DMA addresses. `Ok(n)` means
+    /// n matches followed by end of batch or a cache miss; `Err(n)` means
+    /// n matches followed by a definite null or non-contiguous address.
+    /// A miss is not a failure: the original mapping path must handle it.
+    /// The caller serializes access; no mapping or lifetime is extended.
+    pub fn cached_contiguous_prefix(
+        &self,
+        slots: &[UvmCpuDmaSlot],
+        gpu_id: u32,
+        first_dma: u64,
+        count: usize,
+        mut cpu_at: impl FnMut(usize) -> usize,
+    ) -> Result<usize, usize> {
+        let count = count.min(32);
+        if first_dma == 0 {
+            return Err(0);
+        }
+        for i in 0..count {
+            let Some(expected) = first_dma.checked_add(i as u64 * 4096) else {
+                return Err(i);
+            };
+            let cpu = cpu_at(i);
+            if cpu == 0 {
+                return Err(i);
+            }
+            match self.find(slots, cpu, gpu_id) {
+                Some(dma) if dma == expected => (),
+                Some(_) => return Err(i),
+                None => return Ok(i),
+            }
+        }
+        Ok(count)
     }
 
     /// Inserts `rec` into a recycled free slot in O(1) average time unless `(cpu_ptr, gpu_id)`

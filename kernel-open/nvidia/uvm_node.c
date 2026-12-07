@@ -169,6 +169,7 @@ struct nv_rs_uvm_cpu_dma_record {
 };
 
 extern bool nv_rs_uvm_dma_find(void *cpu_ptr, u32 gpu_id, u64 *dma_out);
+extern int nv_rs_uvm_dma_cached_prefix(void *const *cpu_pages, u32 gpu_id, u64 first_dma, u32 count);
 extern int nv_rs_uvm_dma_insert(void *cpu_ptr, struct page *page, u32 gpu_id,
                                 struct device *dev, u64 dma, u64 *existing_dma_out);
 extern bool nv_rs_uvm_dma_pop_cpu(void *cpu_ptr, struct nv_rs_uvm_cpu_dma_record *out);
@@ -325,6 +326,21 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     put_page(page);
     put_device(dev);
     return rc == 1 ? existing : 0;
+}
+
+/* Read-only batch of already mapped pages, never creates a DMA mapping.
+ * The outer fault-service locks retain the existing range/engine lifetime;
+ * this leaf mutex is acquired in the same order as cpu_to_dma(). */
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count);
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    int matched;
+    if (!cpu_pages || !count || count > 32)
+        return -1;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    matched = nv_rs_uvm_dma_cached_prefix(cpu_pages, gpu_id, first_dma, count);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    return matched;
 }
 
 static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
