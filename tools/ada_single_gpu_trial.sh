@@ -879,6 +879,10 @@ run() {
     # running meanwhile cannot swap the module that was checked and authorised.
     local stage
     stage=$(mktemp -d /run/nvrs-ada-trial.XXXXXX) || die "cannot create a staging directory under /run"
+    # removed on every exit of this process (a refusal, a die, finish); insmod has read the module by then, and a
+    # sysrq restart clears /run anyway. The path is fixed now, so the trap does not depend on the local's scope.
+    # shellcheck disable=SC2064
+    trap "rm -rf -- '$stage'" EXIT
     cp "$CONF" "$stage/config" && cp "$PREP/nvidia_rs.ko" "$stage/nvidia_rs.ko" \
         || die "cannot copy the prepared config and module into $stage"
     CONF=$stage/config
