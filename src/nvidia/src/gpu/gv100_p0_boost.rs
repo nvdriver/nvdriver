@@ -1014,12 +1014,35 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         delay_us(RAMP_DELAY_US);
     }
 
-    // Phase 2: Restore LDIVs (only if SYS reached <= orig_ndiv[2]) and VID0_PWM
-    // (only if every domain is confirmed <= orig_ndiv and readback verifies the saved
-    // period and duty with the trigger bit clear).
+    // Confirm every non-failed domain actually reads back <= saved.orig_ndiv before Phase 2
+    // lowers LDIVs or VID0_PWM so a silently dropped NAFLL down-ramp store cannot undervolt it.
+    let mut idx = 0usize;
+    while idx < 4 {
+        if !failed[idx] {
+            let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
+            if is_bus_error(req) {
+                failed[idx] = true;
+            } else {
+                let live = ((req >> 4) & 0x1ff) as u16;
+                cur[idx] = live;
+                if live > saved.orig_ndiv[idx] {
+                    failed[idx] = true;
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // Phase 2: Restore LDIVs (only if SYS reached <= orig_ndiv[2], confirming via readback)
+    // and VID0_PWM (only if every domain is confirmed <= orig_ndiv and readback verifies the
+    // saved period and duty with the trigger bit clear).
     let ldiv_restored = if !failed[2] {
-        let ok0 = !is_bus_error(saved.ldiv0) && regs.write32(LDIV_0, saved.ldiv0).is_ok();
-        let ok1 = !is_bus_error(saved.ldiv1) && regs.write32(LDIV_1, saved.ldiv1).is_ok();
+        let ok0 = !is_bus_error(saved.ldiv0)
+            && regs.write32(LDIV_0, saved.ldiv0).is_ok()
+            && rd(regs, LDIV_0) == saved.ldiv0;
+        let ok1 = !is_bus_error(saved.ldiv1)
+            && regs.write32(LDIV_1, saved.ldiv1).is_ok()
+            && rd(regs, LDIV_1) == saved.ldiv1;
         ok0 && ok1
     } else {
         false
@@ -1064,14 +1087,22 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         }
     }
 
-    if vid_restored
-        && ldiv_restored
-        && !failed[0]
-        && !failed[1]
-        && !failed[2]
-        && !failed[3]
-        && cur == saved.orig_ndiv
-    {
+    // Read back all four NAFLL domains before reporting `Restored` so a silently ignored
+    // store in Phase 1 or Phase 3 cannot discard the baseline prematurely.
+    let mut naflls_confirmed = !failed[0] && !failed[1] && !failed[2] && !failed[3];
+    if naflls_confirmed {
+        let mut idx = 0usize;
+        while idx < 4 {
+            let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
+            if is_bus_error(req) || (((req >> 4) & 0x1ff) as u16) != saved.orig_ndiv[idx] {
+                naflls_confirmed = false;
+                break;
+            }
+            idx += 1;
+        }
+    }
+
+    if vid_restored && ldiv_restored && naflls_confirmed {
         P0RestoreOutcome::Restored
     } else {
         P0RestoreOutcome::Incomplete
@@ -2714,6 +2745,54 @@ mod tests {
                 (rd(&mut gpu_in_place, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
                 160
             );
+        }
+
+        // 3) Silently dropped LDIV_0, LDIV_1, or NAFLL restore writes must return Incomplete
+        //    instead of reporting Restored without verifying register readback.
+        struct DropSingleReg {
+            inner: MockGv100,
+            drop_offset: u32,
+        }
+        impl RegisterIo for DropSingleReg {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == self.drop_offset {
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        for drop_offset in [LDIV_0, LDIV_1, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ] {
+            let mut gpu_drop = DropSingleReg {
+                inner: MockGv100::new(BOOT0_GV100),
+                drop_offset: u32::MAX,
+            };
+            let P0BoostStatus::Boosted { saved, .. } =
+                boost_gv100_p0(&mut gpu_drop, DEFAULT_P0_GPC_NDIV, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            let boosted_pwm1 = rd(&mut gpu_drop, VID0_PWM_1);
+            gpu_drop.drop_offset = drop_offset;
+            assert_eq!(
+                restore_gv100_p0(&mut gpu_drop, saved, |_| {}),
+                P0RestoreOutcome::Incomplete
+            );
+            if drop_offset == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ {
+                // Dropped NAFLL down-ramp must NOT lower VID0_PWM underneath the high clock!
+                assert_eq!(rd(&mut gpu_drop, VID0_PWM_1), boosted_pwm1);
+            }
+            // Once writes recover, retrying restore succeeds and confirms Restored.
+            gpu_drop.drop_offset = u32::MAX;
+            assert_eq!(
+                restore_gv100_p0(&mut gpu_drop, saved, |_| {}),
+                P0RestoreOutcome::Restored
+            );
+            assert_eq!(rd(&mut gpu_drop, LDIV_0), saved.ldiv0);
+            assert_eq!(rd(&mut gpu_drop, LDIV_1), saved.ldiv1);
+            assert_eq!(rd(&mut gpu_drop, VID0_PWM_1), saved.vid_pwm1);
         }
     }
 }

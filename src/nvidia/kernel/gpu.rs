@@ -5,7 +5,7 @@ use core::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
@@ -69,6 +69,15 @@ pub(crate) enum DevinitProgress {
     DmaRetained,
 }
 
+/// Pending GV100 PMU VOLT rollback state when an operator-requested `v100_p0_volt_uv`
+/// override raised the LOGIC rail and teardown could not safely finish stepping it back
+/// down to `target_uv` (e.g. because P0 clock restore stayed incomplete or a PMU RPC failed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingPmuVoltRestore {
+    pub cur_uv: u32,
+    pub target_uv: u32,
+}
+
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
@@ -83,15 +92,17 @@ pub struct KernelGpu {
     architecture: u32,
     implementation: u32,
     pci_identity: Option<PciIdentity>,
+    pci_dsn: u64,
     // Only the actual operation mutex grants mutable access while leases live.
     // The opaque CPU graph contains no GpuLease back to its own containing GPU.
     software: UnsafeCell<Option<SoftwareOwner>>,
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
-    // Retained GV100 P0 baseline when a session teardown could not confirm full
-    // clock/LDIV/VID0_PWM restoration, so a subsequent session or device removal can retry.
+    // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
+    // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
+    retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -728,16 +739,37 @@ impl LockedGpuRegisters {
     }
     pub(crate) fn retain_gv100_p0(&mut self, saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State) {
         unsafe {
-            (*self.registers.gpu.raw.as_ptr())
-                .retained_gv100_p0
-                .set(Some(saved));
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_p0.set(Some(saved));
+            sync_durable_gv100_recovery(gpu);
         }
     }
     pub(crate) fn clear_retained_gv100_p0(&mut self) {
         unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_p0.set(None);
+            sync_durable_gv100_recovery(gpu);
+        }
+    }
+    pub(crate) fn retained_gv100_pmu_volt(&self) -> Option<PendingPmuVoltRestore> {
+        unsafe {
             (*self.registers.gpu.raw.as_ptr())
-                .retained_gv100_p0
-                .set(None);
+                .retained_gv100_pmu_volt
+                .get()
+        }
+    }
+    pub(crate) fn retain_gv100_pmu_volt(&mut self, pending: PendingPmuVoltRestore) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_pmu_volt.set(Some(pending));
+            sync_durable_gv100_recovery(gpu);
+        }
+    }
+    pub(crate) fn clear_retained_gv100_pmu_volt(&mut self) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_pmu_volt.set(None);
+            sync_durable_gv100_recovery(gpu);
         }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
@@ -912,9 +944,11 @@ impl KernelGpu {
                 architecture,
                 implementation,
                 pci_identity: None,
+                pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
                 retained_gv100_p0: Cell::new(None),
+                retained_gv100_pmu_volt: Cell::new(None),
             })
         }
     }
@@ -934,13 +968,42 @@ impl KernelGpu {
     fn close_resources(&mut self) -> Result<(), i32> {
         let pending_hbm = self.gp100_hbm_baseline.load(Ordering::Acquire);
         if pending_hbm != 0 {
-            let dsn = unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) };
+            let dsn = if self.pci_dsn != 0 {
+                self.pci_dsn
+            } else {
+                unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) }
+            };
             let retained = match self.pci_identity {
-                Some(id) => retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm),
+                Some(id) => {
+                    retain_gp100_baseline_for_identity(id, dsn, self.boot.boot0, pending_hbm)
+                }
                 None => false,
             };
             if !retained {
                 // Never free the only copy of an unrestored stock coefficient if retention failed.
+                return Err(-5);
+            }
+        }
+        let pending_p0 = self.retained_gv100_p0.get();
+        let pending_volt = self.retained_gv100_pmu_volt.get();
+        if pending_p0.is_some() || pending_volt.is_some() {
+            let dsn = if self.pci_dsn != 0 {
+                self.pci_dsn
+            } else {
+                unsafe { nv_rs_pci_dsn(self.pci.as_ptr()) }
+            };
+            let retained = match self.pci_identity {
+                Some(id) => retain_gv100_recovery_for_identity(
+                    id,
+                    dsn,
+                    self.boot.boot0,
+                    pending_p0,
+                    pending_volt,
+                ),
+                None => false,
+            };
+            if !retained {
+                // Never free the only copy of an unrestored GV100 P0/VOLT baseline if retention failed.
                 return Err(-5);
             }
         }
@@ -1014,6 +1077,7 @@ impl KernelGpu {
                 ptr::addr_of_mut!((*storage).pci_identity),
                 self.pci_identity,
             );
+            ptr::write(ptr::addr_of_mut!((*storage).pci_dsn), self.pci_dsn);
             ptr::write(ptr::addr_of_mut!((*storage).software), self.software);
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
@@ -1022,6 +1086,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_p0),
                 self.retained_gv100_p0,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gv100_pmu_volt),
+                self.retained_gv100_pmu_volt,
             );
         }
     }
@@ -1059,6 +1127,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         };
         (*storage).pci_identity = Some(id);
         let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
+        (*storage).pci_dsn = dsn;
         let boot0 = (*storage).boot.boot0;
         let retained = load_retained_gp100_baseline_verified(id, dsn, boot0);
         if retained != 0 {
@@ -1068,6 +1137,13 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+        }
+        let (retained_p0, retained_volt) = load_retained_gv100_recovery_verified(id, dsn, boot0);
+        if retained_p0.is_some() {
+            (*storage).retained_gv100_p0.set(retained_p0);
+        }
+        if retained_volt.is_some() {
+            (*storage).retained_gv100_pmu_volt.set(retained_volt);
         }
         0
     }
@@ -1383,16 +1459,153 @@ fn clear_retained_gp100_baseline(id: PciIdentity) {
     }
 }
 
-/// Retries restoring any retained GP100 HBMPLL stock baseline during device teardown
-/// while the PCI operation mutex is held and BAR0 is still mapped.
-/// Returns `0` when no restore was pending or restore succeeded, or `-5` (`-EIO`) when
-/// restore failed (in which case the stock coefficient is persisted in `RETAINED_GP100_BASELINES`
-/// so it outlives `KernelGpu` storage across removal/re-probe).
+#[derive(Clone, Copy)]
+struct RetainedGv100Slot {
+    bdf_key: u64,
+    dsn: u64,
+    boot0: u32,
+    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    pmu_volt: Option<PendingPmuVoltRestore>,
+}
+
+const EMPTY_RETAINED_GV100: RetainedGv100Slot = RetainedGv100Slot {
+    bdf_key: 0,
+    dsn: 0,
+    boot0: 0,
+    p0_baseline: None,
+    pmu_volt: None,
+};
+
+struct RetainedGv100Table(UnsafeCell<[RetainedGv100Slot; 32]>);
+unsafe impl Sync for RetainedGv100Table {}
+
+/// Module-lifetime table (32 slots, matching `RETAINED_GP100_BASELINES`) preserving
+/// unrestored GV100 P0 baselines and pending PMU VOLT rollbacks across `KernelGpu`
+/// destruction and PCI removal/re-probe. Recovery on re-probe requires a verified
+/// non-zero PCIe Device Serial Number (DSN) and matching `PMC_BOOT_0` so a replacement
+/// card at the same PCI BDF can never inherit another card's P0 or voltage record.
+static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
+static RETAINED_GV100_RECOVERY: RetainedGv100Table =
+    RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
+
+struct Gv100RetentionGuard;
+impl Gv100RetentionGuard {
+    fn lock() -> Self {
+        while RETAINED_GV100_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for Gv100RetentionGuard {
+    fn drop(&mut self) {
+        RETAINED_GV100_LOCK.store(false, Ordering::Release);
+    }
+}
+
+fn retain_gv100_recovery_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    pmu_volt: Option<PendingPmuVoltRestore>,
+) -> bool {
+    let key = gp100_bdf_key(id);
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
+    if p0_baseline.is_none() && pmu_volt.is_none() {
+        for slot in slots.iter_mut() {
+            if slot.bdf_key == key {
+                *slot = EMPTY_RETAINED_GV100;
+                break;
+            }
+        }
+        return true;
+    }
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == key {
+            slot.dsn = dsn;
+            slot.boot0 = boot0;
+            slot.p0_baseline = p0_baseline;
+            slot.pmu_volt = pmu_volt;
+            return true;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == 0 {
+            *slot = RetainedGv100Slot {
+                bdf_key: key,
+                dsn,
+                boot0,
+                p0_baseline,
+                pmu_volt,
+            };
+            return true;
+        }
+    }
+    false
+}
+
+/// Imports retained GV100 P0 / PMU VOLT recovery state ONLY when the newly probed
+/// device presents a verified non-zero PCIe DSN matching the retained record and the
+/// same `PMC_BOOT_0`. Otherwise retires the stale BDF record so it is never applied to
+/// a replacement card.
+fn load_retained_gv100_recovery_verified(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+) -> (
+    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<PendingPmuVoltRestore>,
+) {
+    let key = gp100_bdf_key(id);
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GV100_RECOVERY.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.bdf_key == key {
+            if dsn != 0 && slot.dsn == dsn && slot.boot0 == boot0 {
+                return (slot.p0_baseline, slot.pmu_volt);
+            }
+            *slot = EMPTY_RETAINED_GV100;
+            return (None, None);
+        }
+    }
+    (None, None)
+}
+
+unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
+    unsafe {
+        let p0 = (*gpu).retained_gv100_p0.get();
+        let volt = (*gpu).retained_gv100_pmu_volt.get();
+        let Some(id) = (*gpu).pci_identity else {
+            return p0.is_none() && volt.is_none();
+        };
+        let dsn = if (*gpu).pci_dsn != 0 {
+            (*gpu).pci_dsn
+        } else {
+            nv_rs_pci_dsn((*gpu).pci.as_ptr())
+        };
+        retain_gv100_recovery_for_identity(id, dsn, (*gpu).boot.boot0, p0, volt)
+    }
+}
+
+/// Retries restoring any retained GV100 P0 baseline during device teardown while the PCI
+/// operation mutex is held and BAR0 is still mapped, and durably persists any still-pending
+/// GV100 P0 baseline or PMU VOLT rollback in `RETAINED_GV100_RECOVERY`.
+///
+/// Returns:
+/// - `0` when no GV100 P0 or PMU VOLT recovery remains pending;
+/// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline retained);
+/// - `-11` (`-EAGAIN`) when P0 clocks are restored but a raised PMU VOLT override still
+///   awaits a live PMU session to step voltage back down (rollback record retained).
 /// # Safety
 /// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
 /// before `nv_rs_pci_mark_removed` tears down register access.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelGpu) -> i32 {
+pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGpu) -> i32 {
     unsafe {
         if !valid(storage) {
             return -22;
@@ -1407,6 +1620,33 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
             {
                 (*storage).retained_gv100_p0.set(None);
             }
+        }
+        let rem_p0 = (*storage).retained_gv100_p0.get();
+        let rem_volt = (*storage).retained_gv100_pmu_volt.get();
+        let _ = sync_durable_gv100_recovery(storage);
+        if rem_p0.is_some() {
+            -5
+        } else if rem_volt.is_some() {
+            -11
+        } else {
+            0
+        }
+    }
+}
+
+/// Retries restoring any retained GP100 HBMPLL stock baseline during device teardown
+/// while the PCI operation mutex is held and BAR0 is still mapped.
+/// Returns `0` when no restore was pending or restore succeeded, or `-5` (`-EIO`) when
+/// restore failed (in which case the stock coefficient is persisted in `RETAINED_GP100_BASELINES`
+/// so it outlives `KernelGpu` storage across removal/re-probe).
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelGpu) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
         }
         let baseline = (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).load(Ordering::Acquire);
         if baseline == 0 {
@@ -1816,5 +2056,96 @@ mod pm_tests {
             assert!(!pm.is_suspended());
             assert_eq!(pm.transitions(), cycle);
         }
+    }
+
+    #[test]
+    fn gv100_durable_recovery_retains_p0_and_pmu_volt_independently_by_dsn() {
+        let id = PciIdentity {
+            domain: 0,
+            bus: 0xfe,
+            slot: 0,
+            function: 0,
+            is_virtfn: false,
+        };
+        let dsn = 0x1122_3344_5566_7788u64;
+        let boot0 = nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100;
+        let saved_p0 = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
+            vid_pwm0: nv_rs_core::gpu::gv100_p0_boost::P0_VID_PERIOD,
+            vid_pwm1: 0x50,
+            ldiv0: 0x8710_0001,
+            ldiv1: 0x8710_0001,
+            orig_ndiv: [74; 4],
+            max_gpc_ndiv: 190,
+            cur_gpc_ndiv: 190,
+            cur_vid_duty: 0x50,
+            tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
+        };
+        let pending_volt = PendingPmuVoltRestore {
+            cur_uv: 800_000,
+            target_uv: 718_750,
+        };
+
+        // 1) Retaining both P0 and PMU VOLT survives lookup for the exact same physical GPU.
+        assert!(retain_gv100_recovery_for_identity(
+            id,
+            dsn,
+            boot0,
+            Some(saved_p0),
+            Some(pending_volt),
+        ));
+        let (got_p0, got_volt) = load_retained_gv100_recovery_verified(id, dsn, boot0);
+        assert_eq!(got_p0.map(|s| s.orig_ndiv), Some([74; 4]));
+        assert_eq!(got_volt, Some(pending_volt));
+
+        // 2) Clearing P0 alone (e.g. after removal-time P0 retry) MUST keep PMU VOLT pending.
+        assert!(retain_gv100_recovery_for_identity(
+            id,
+            dsn,
+            boot0,
+            None,
+            Some(pending_volt),
+        ));
+        let (got_p0, got_volt) = load_retained_gv100_recovery_verified(id, dsn, boot0);
+        assert!(got_p0.is_none());
+        assert_eq!(got_volt, Some(pending_volt));
+
+        // 3) Re-probing a replacement GPU (mismatched DSN, absent DSN, or different silicon)
+        //    must reject and retire the stale BDF record rather than inheriting it.
+        assert_eq!(
+            load_retained_gv100_recovery_verified(id, dsn ^ 1, boot0),
+            (None, None)
+        );
+        assert_eq!(
+            load_retained_gv100_recovery_verified(id, dsn, boot0),
+            (None, None)
+        );
+
+        assert!(retain_gv100_recovery_for_identity(
+            id,
+            dsn,
+            boot0,
+            Some(saved_p0),
+            None,
+        ));
+        assert_eq!(
+            load_retained_gv100_recovery_verified(id, 0, boot0),
+            (None, None)
+        );
+
+        // 4) Clearing both P0 and PMU VOLT frees the durable slot cleanly.
+        assert!(retain_gv100_recovery_for_identity(
+            id,
+            dsn,
+            boot0,
+            Some(saved_p0),
+            Some(pending_volt),
+        ));
+        assert!(retain_gv100_recovery_for_identity(
+            id, dsn, boot0, None, None
+        ));
+        assert_eq!(
+            load_retained_gv100_recovery_verified(id, dsn, boot0),
+            (None, None)
+        );
     }
 }
