@@ -17,9 +17,14 @@
 #include <asm/video.h>
 #endif
 #ifdef CONFIG_X86
+#include <asm/processor.h>
 #include <asm/tsc.h>
 #endif
 #include "pci_adapter.h"
+
+static int gsp_passthru = -1;
+module_param(gsp_passthru, int, 0444);
+MODULE_PARM_DESC(gsp_passthru, "GspSystemInfo.bIsPassthru: -1 = detect (default; x86 hypervisor flag, 0 on other architectures), 0 or 1 = force");
 
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);
@@ -108,14 +113,56 @@ struct nv_rs_ga10x_pci_info {
     u64 page_size;
     u32 domain;
     u32 link_cap;
+    u32 hypervisor_type;
     u8 is_passthru;
-    u8 pad2[7];
+    u8 oor_arch;
+    u8 upstream_l0s_unsupported;
+    u8 upstream_l1_unsupported;
+    u8 upstream_address_valid;
+    u8 fhb_revision_id;
+    u16 fhb_device_id;
+    u16 fhb_vendor_id;
+    u16 fhb_subdevice_id;
+    u16 fhb_subvendor_id;
+    u8 pad2[6];
 };
+
+/* Match 580.178.04 hypervisor.c:_hypervisorDetection_HVM & nv-hypervisor.h:
+ * 0 = XEN, 1 = VMWARE, 2 = HYPERV, 3 = KVM, 4 = OS_HYPERVISOR_UNKNOWN (bare metal). */
+static u32 nv_rs_ga10x_detect_hypervisor(void)
+{
+#ifdef CONFIG_X86
+    u32 base, leaf = 0, detected = 4u;
+    if (!boot_cpu_has(X86_FEATURE_HYPERVISOR))
+        return 4u;
+    for (base = 0x40000000u; base < 0x40001000u; base += 0x100u) {
+        u32 eax = 0, sig[3] = { 0, 0, 0 };
+        cpuid(base, &eax, &sig[0], &sig[1], &sig[2]);
+        if (memcmp(sig, "XenVMMXenVMM", 12) == 0 && base > leaf) {
+            leaf = base;
+            detected = 0u;
+        } else if (memcmp(sig, "VMwareVMware", 12) == 0 && base > leaf) {
+            leaf = base;
+            detected = 1u;
+        } else if (memcmp(sig, "Microsoft Hv", 12) == 0 && base > leaf) {
+            leaf = base;
+            detected = 2u;
+        } else if (memcmp(sig, "KVMKVMKVM\0\0\0", 12) == 0 && base > leaf) {
+            leaf = base;
+            detected = 3u;
+        }
+    }
+    return detected;
+#else
+    return 4u;
+#endif
+}
 
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
+    struct pci_dev *fhb = NULL;
     u16 cmd = 0;
     u32 devcap = 0;
     int i;
@@ -138,23 +185,66 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     if (pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP, &devcap) == 0)
         out->flr_supported = (devcap & PCI_EXP_DEVCAP_FLR) ? 1u : 0u;
     out->bar0_64b = (pci_resource_flags(pdev, 0) & IORESOURCE_MEM_64) ? 1u : 0u;
-    out->behind_bridge = (pdev->bus && pdev->bus->self) ? 1u : 0u;
+    if (pdev->bus && pdev->bus->self) {
+        struct pci_dev *bridge = pdev->bus->self;
+        bool intervening_bridge =
+            !pci_is_pcie(bridge) || (pci_pcie_type(bridge) != PCI_EXP_TYPE_ROOT_PORT);
+        out->behind_bridge = 1u;
+        out->upstream_address_valid = 1u;
+        /* Match chipset_pcie.c:1313-1356: only derive upstream ASPM disable flags
+         * when an intervening bridge/switch separates the root port from the GPU. */
+        if (intervening_bridge) {
+            u32 up_lnkcap = 0;
+            if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &up_lnkcap) == 0) {
+                out->upstream_l0s_unsupported = (up_lnkcap & 0x400u) ? 0u : 1u;
+                out->upstream_l1_unsupported = (up_lnkcap & 0x800u) ? 0u : 1u;
+            } else {
+                out->upstream_l0s_unsupported = 1u;
+                out->upstream_l1_unsupported = 1u;
+            }
+        }
+    }
+    fhb = pci_get_domain_bus_and_slot(pci_domain_nr(pdev->bus), 0, PCI_DEVFN(0, 0));
+    if (fhb) {
+        out->fhb_device_id = fhb->device;
+        out->fhb_vendor_id = fhb->vendor;
+        out->fhb_subdevice_id = fhb->subsystem_device;
+        out->fhb_subvendor_id = fhb->subsystem_vendor;
+        out->fhb_revision_id = fhb->revision;
+        pci_dev_put(fhb);
+    }
     out->dev_id = pci_dev_id(pdev);
     out->max_user_va = TASK_SIZE;
     out->page_size = PAGE_SIZE;
     out->domain = (u32)pci_domain_nr(pdev->bus);
     pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &out->link_cap);
+#if defined(CONFIG_X86_64)
+    out->oor_arch = 0u; /* OOR_ARCH_X86_64 */
+#elif defined(CONFIG_ARM64)
+    out->oor_arch = 3u; /* OOR_ARCH_AARCH64 */
+#else
+    out->oor_arch = 4u; /* OOR_ARCH_NONE */
+#endif
+    out->hypervisor_type = nv_rs_ga10x_detect_hypervisor();
 #ifdef CONFIG_X86
     out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
 #endif
+    if (gsp_passthru >= 0)
+        out->is_passthru = gsp_passthru != 0;
     return 0;
 }
 
 /* Populate GspSystemInfo.acpiMethodData (0xa0..0x344) and bIsPrimary (0x380),
  * matching Linux nouveau r570_gsp_acpi_info / r570_gsp_set_system_info for
  * mobile/Optimus GPUs. */
+static int gsp_primary = -1;
+module_param(gsp_primary, int, 0444);
+MODULE_PARM_DESC(gsp_primary, "GspSystemInfo.bIsPrimary: -1 = detect (default), 0 or 1 = force");
+
 static bool nv_rs_ga10x_is_primary(struct pci_dev *pdev)
 {
+    if (gsp_primary >= 0)
+        return gsp_primary != 0;
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
     return video_is_primary_device(&pdev->dev);
 #else
@@ -302,6 +392,22 @@ int nv_rs_ga10x_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 co
 int nv_rs_ga10x_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count)
 {
     return nv_rs_pci_bar0_fill32(pci, offset, value, count);
+}
+
+int nv_rs_ga10x_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
+                                     u64 step_bytes, u64 flags, u32 count);
+int nv_rs_ga10x_bar0_write_vram_ptes(struct nv_rs_pci *pci, u64 offset, u64 phys_start,
+                                     u64 step_bytes, u64 flags, u32 count)
+{
+    return nv_rs_pci_bar0_write_vram_ptes(pci, offset, phys_start, step_bytes, flags, count);
+}
+
+int nv_rs_ga10x_bar0_write_sysmem_ptes(struct nv_rs_pci *pci, u64 offset, const u64 *dmas,
+                                       u64 flags, u32 count);
+int nv_rs_ga10x_bar0_write_sysmem_ptes(struct nv_rs_pci *pci, u64 offset, const u64 *dmas,
+                                       u64 flags, u32 count)
+{
+    return nv_rs_pci_bar0_write_sysmem_ptes(pci, offset, dmas, flags, count);
 }
 
 bool nv_rs_os_capable_admin(void);

@@ -151,6 +151,10 @@ pub type DefaultAlloc = NoAlloc;
 /// Growable slot table with optional compile-time cap (`CAP == 0` means unbounded).
 pub struct Slab<T, const CAP: usize = 0, A: RmAlloc = DefaultAlloc> {
     slots: A::Slots<T>,
+    /// Next slot index likely to be free (O(1) allocation when removals use `clear_slot`).
+    free_hint: usize,
+    /// Allocations since `alloc_slot` last looked behind `free_hint`.
+    since_search: usize,
 }
 
 impl<T, const CAP: usize, A: RmAlloc> Default for Slab<T, CAP, A> {
@@ -163,12 +167,22 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     pub const fn new() -> Self {
         Self {
             slots: A::Slots::<T>::EMPTY,
+            free_hint: 0,
+            since_search: 0,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
         self.slots.as_slice().len()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<T>
+    where
+        T: Copy,
+    {
+        self.slots.as_slice().get(index).copied().flatten()
     }
 
     #[inline]
@@ -223,7 +237,56 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
     /// Returns the index of a free (`None`) slot, growing the backing slab if needed.
     /// Returns `None` if `CAP != 0` is reached or memory allocation fails.
     pub fn alloc_slot(&mut self) -> Option<usize> {
-        self.alloc_slot_from(0)
+        let len = self.slots.as_slice().len();
+        let hint = self.free_hint.min(len);
+        self.since_search += 1;
+        if let Some(rel) = self.slots.as_slice()[hint..]
+            .iter()
+            .position(Option::is_none)
+        {
+            let idx = hint + rel;
+            self.free_hint = idx + 1;
+            return Some(idx);
+        }
+        // Slots that were cleared in place (`*slot = None`) are behind the hint. Looking for them costs up to `len`, so
+        // it waits until half as many allocations were made since the last time: O(1) amortized, and the slab stays
+        // within twice the most slots ever in use.
+        let search = self.since_search > len / 2;
+        if search {
+            self.since_search = 0;
+            if let Some(idx) = self.free_before(hint) {
+                return Some(idx);
+            }
+        }
+        if CAP == 0 || len < CAP {
+            if let Some(idx) = self.slots.push_none() {
+                self.free_hint = idx + 1;
+                return Some(idx);
+            }
+        }
+        if search {
+            return None;
+        }
+        self.free_before(hint)
+    }
+
+    /// The first free slot before `hint`, which then becomes the start of the next search.
+    fn free_before(&mut self, hint: usize) -> Option<usize> {
+        let idx = self.slots.as_slice()[..hint]
+            .iter()
+            .position(Option::is_none)?;
+        self.free_hint = idx + 1;
+        Some(idx)
+    }
+
+    /// Removes and returns the value at `idx`, updating the O(1) free-slot hint.
+    #[inline]
+    pub fn clear_slot(&mut self, idx: usize) -> Option<T> {
+        let taken = self.slots.as_mut_slice().get_mut(idx)?.take();
+        if taken.is_some() && idx < self.free_hint {
+            self.free_hint = idx;
+        }
+        taken
     }
 
     /// Like `alloc_slot`, but begins searching for a free (`None`) slot at `start_hint`
@@ -245,6 +308,22 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         let idx = self.alloc_slot()?;
         self.slots.as_mut_slice()[idx] = Some(value);
         Some(idx)
+    }
+
+    /// Ensures at least `extra` free (`None`) slots exist in the slab before mutating state.
+    /// Returns `false` if `CAP != 0` would be exceeded or allocation fails.
+    pub fn reserve_extra(&mut self, extra: usize) -> bool {
+        let mut free = self.slots.as_slice().iter().filter(|s| s.is_none()).count();
+        while free < extra {
+            if CAP != 0 && self.slots.as_slice().len() >= CAP {
+                return false;
+            }
+            if self.slots.push_none().is_none() {
+                return false;
+            }
+            free += 1;
+        }
+        true
     }
 
     /// Reserves space and returns a mutable reference to a free (`None`) slot.
@@ -369,5 +448,185 @@ impl<T, A: RmAlloc> IndexMut<usize> for DynVec<T, A> {
     #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         &mut self.items.as_mut_slice()[index]
+    }
+}
+
+/// Number of hash buckets for [`HandleIndex`] (power of two; 16 KiB lazily heap-allocated).
+const HANDLE_INDEX_BUCKETS: usize = 4096;
+
+/// O(1) chained hash index mapping `(u32, u32) -> slab_slot`, backed by two lazily-allocated
+/// [`DynVec`] tables. Zero stack footprint, zero changes to stored entry structs, and seamless
+/// fallback to linear scan if allocation fails.
+pub struct HandleIndex<A: RmAlloc = DefaultAlloc> {
+    buckets: DynVec<u32, A>,
+    next: DynVec<u32, A>,
+    disabled: bool,
+}
+
+impl<A: RmAlloc> Default for HandleIndex<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: RmAlloc> HandleIndex<A> {
+    pub const fn new() -> Self {
+        Self {
+            buckets: DynVec::new(),
+            next: DynVec::new(),
+            disabled: false,
+        }
+    }
+
+    #[inline(always)]
+    fn bucket(k0: u32, k1: u32) -> usize {
+        let h = k0
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(k1.wrapping_mul(0x85eb_ca77));
+        ((h ^ (h >> 16)) as usize) & (HANDLE_INDEX_BUCKETS - 1)
+    }
+
+    /// Returns `true` when the index is populated and authoritative for all live entries.
+    #[inline(always)]
+    pub fn is_active(&self) -> bool {
+        !self.disabled && self.buckets.len() == HANDLE_INDEX_BUCKETS
+    }
+
+    /// Inserts `slot` under key `(k0, k1)`. On OOM, disables the index so callers fall back
+    /// cleanly to scanning the backing `Slab`.
+    pub fn insert(&mut self, k0: u32, k1: u32, slot: usize) {
+        if self.disabled {
+            return;
+        }
+        if self.buckets.is_empty() {
+            for _ in 0..HANDLE_INDEX_BUCKETS {
+                if !self.buckets.try_push(0) {
+                    self.disabled = true;
+                    return;
+                }
+            }
+        }
+        while self.next.len() <= slot {
+            if !self.next.try_push(0) {
+                self.disabled = true;
+                return;
+            }
+        }
+        let b = Self::bucket(k0, k1);
+        let head = self.buckets[b];
+        self.next[slot] = head;
+        self.buckets[b] = (slot as u32) + 1;
+    }
+
+    /// Unlinks `slot` from bucket `(k0, k1)`.
+    pub fn remove(&mut self, k0: u32, k1: u32, slot: usize) {
+        if !self.is_active() || slot >= self.next.len() {
+            return;
+        }
+        let b = Self::bucket(k0, k1);
+        let target = (slot as u32) + 1;
+        let head = self.buckets[b];
+        if head == target {
+            self.buckets[b] = self.next[slot];
+            self.next[slot] = 0;
+            return;
+        }
+        let mut cur = head;
+        let mut guard = self.next.len() + 1;
+        while cur != 0 && guard > 0 {
+            guard -= 1;
+            let idx = (cur - 1) as usize;
+            if idx >= self.next.len() {
+                break;
+            }
+            let nxt = self.next[idx];
+            if nxt == target {
+                self.next[idx] = self.next[slot];
+                self.next[slot] = 0;
+                return;
+            }
+            cur = nxt;
+        }
+    }
+
+    /// Walks the chain for `(k0, k1)` and returns the first slot where `matches(slot)` is true.
+    /// Caller must check `self.is_active()` first (or fall back to linear scan when inactive).
+    #[inline]
+    pub fn find(&self, k0: u32, k1: u32, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+        let b = Self::bucket(k0, k1);
+        let mut cur = self.buckets[b];
+        let mut guard = self.next.len() + 1;
+        while cur != 0 && guard > 0 {
+            guard -= 1;
+            let slot = (cur - 1) as usize;
+            if matches(slot) {
+                return Some(slot);
+            }
+            if slot >= self.next.len() {
+                break;
+            }
+            cur = self.next[slot];
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_cleared_in_place_are_reused() {
+        // One at a time, as the waiter of a fence that signals before the next one is made.
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..1000 {
+            let idx = slab.insert(value).unwrap();
+            assert_eq!(slab[idx], Some(value));
+            slab[idx] = None;
+        }
+        assert_eq!(slab.len(), 1);
+
+        // Up to 100 in use, the oldest cleared first.
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..10_000u32 {
+            slab.insert(value).unwrap();
+            for slot in slab.iter_mut() {
+                if slot.is_some_and(|old| old + 100 <= value) {
+                    *slot = None;
+                }
+            }
+        }
+        assert_eq!(slab.count(), 100);
+        assert!(slab.len() <= 200, "{}", slab.len());
+    }
+
+    #[test]
+    fn a_nearly_full_slab_is_not_searched_every_time() {
+        let mut slab: Slab<u32> = Slab::new();
+        for value in 0..1024 {
+            slab.insert(value).unwrap();
+        }
+        // The last slot is cleared in place and replaced. An index that does not go up means a search from the start.
+        let (mut last, mut searches) = (1023, 0);
+        for value in 0..10_000 {
+            slab[last] = None;
+            let idx = slab.insert(value).unwrap();
+            searches += usize::from(idx <= last);
+            last = idx;
+        }
+        assert!(searches <= 20, "{searches}");
+        assert!(slab.len() <= 2048, "{}", slab.len());
+    }
+
+    #[test]
+    fn a_full_capped_slab_refuses_and_reuses() {
+        let mut slab: Slab<u32, 4> = Slab::new();
+        for value in 0..4 {
+            assert!(slab.insert(value).is_some());
+        }
+        assert_eq!(slab.insert(4), None);
+        slab[1] = None;
+        assert_eq!(slab.insert(5), Some(1));
+        assert_eq!(slab.insert(6), None);
     }
 }
