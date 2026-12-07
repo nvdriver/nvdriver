@@ -1149,3 +1149,76 @@ fn quadro_gv100_256mib_bar1_init_bar2_error_releases_all_levels() {
         assert!(!space.is_bound());
     }
 }
+
+#[test]
+fn resolve_modeset_bar1_window_keeps_failed_runtime_map_distinct_from_legacy_aperture() {
+    let pci_bar1 = 0x27cb_0000_0000u64;
+    let bar1_256m = 256 * 1024 * 1024;
+    let id_base = 2 * 1024 * 1024;
+    let id_252m = 252 * 1024 * 1024;
+
+    // Verified 256 MiB Quadro GV100 BAR1 identity map: exposes `[pci_bar1 + 2 MiB, +252 MiB)`.
+    assert_eq!(
+        resolve_modeset_bar1_window(
+            pci_bar1,
+            bar1_256m,
+            RuntimeBar1Window::Mapped {
+                base: id_base,
+                bytes: id_252m,
+            },
+        ),
+        (pci_bar1 + id_base, id_252m)
+    );
+
+    // Failed/unestablished runtime identity map on a 256 MiB BAR1 board must report 0 mapped
+    // bytes so modeset refuses BAR1-mappable allocations instead of using raw PCI BAR1.
+    assert_eq!(
+        resolve_modeset_bar1_window(pci_bar1, bar1_256m, RuntimeBar1Window::Unmapped),
+        (pci_bar1, 0)
+    );
+
+    // Zero-length or missing-BAR mapped descriptors also fail closed.
+    assert_eq!(
+        resolve_modeset_bar1_window(
+            pci_bar1,
+            bar1_256m,
+            RuntimeBar1Window::Mapped {
+                base: id_base,
+                bytes: 0,
+            },
+        ),
+        (pci_bar1, 0)
+    );
+    assert_eq!(
+        resolve_modeset_bar1_window(
+            0,
+            bar1_256m,
+            RuntimeBar1Window::Mapped {
+                base: id_base,
+                bytes: id_252m,
+            },
+        ),
+        (0, 0)
+    );
+    assert_eq!(
+        resolve_modeset_bar1_window(
+            u64::MAX - 0x1000,
+            bar1_256m,
+            RuntimeBar1Window::Mapped {
+                base: id_base,
+                bytes: id_252m,
+            },
+        ),
+        (0, 0)
+    );
+
+    // Valid legacy pre-Volta aperture retains raw PCI BAR1 base and size (or `(0, 0)` if absent).
+    assert_eq!(
+        resolve_modeset_bar1_window(pci_bar1, bar1_256m, RuntimeBar1Window::LegacyAperture),
+        (pci_bar1, bar1_256m)
+    );
+    assert_eq!(
+        resolve_modeset_bar1_window(0, bar1_256m, RuntimeBar1Window::LegacyAperture),
+        (0, 0)
+    );
+}

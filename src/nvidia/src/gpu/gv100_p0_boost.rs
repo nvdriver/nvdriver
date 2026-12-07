@@ -99,29 +99,56 @@ pub const fn vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
     Some(300_000u32.saturating_add(duty.saturating_mul(1_000_000) / period))
 }
 
-/// Computes a conservative all-domain (`XBAR`/`NVD`/`SYS`/`GPC`) NDIV ceiling when the live
-/// GV100 `VID0_PWM` rail sits below Tesla V100's `0x43 / 0xa0` (`718.75 mV`) boot reference.
+/// Classification of a live `(VID0_PWM_0, VID0_PWM_1)` reading against Tesla V100's
+/// [`V100_BOOT_RAIL_UV`] (`0x43 / 0xa0`, `718.75 mV`) boot reference.
 ///
-/// Returns `None` when the rail is at or above [`V100_BOOT_RAIL_UV`] (preserving existing
-/// Tesla V100 and PMU-VOLT-raised behavior bit-for-bit) or when `VID0_PWM` is uninitialized.
+/// Keeping [`RailCap::Unknown`] distinct from [`RailCap::Nominal`] ensures an unverified
+/// or invalid PWM reading (bus error, `period == 0`, `duty == 0`, or `duty > period`)
+/// never selects nominal P0 fabric/GPC targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailCap {
+    /// Verified live rail at or above [`V100_BOOT_RAIL_UV`]: nominal V100 P0 targets allowed.
+    Nominal,
+    /// Verified live rail below [`V100_BOOT_RAIL_UV`]: all four NAFLL domains cap at `.0`.
+    Derated(u16),
+    /// Bus error or invalid PWM duty/period: voltage rail cannot be verified.
+    Unknown,
+}
+
+/// Classifies a live `(VID0_PWM_0, VID0_PWM_1)` reading into [`RailCap`].
+///
 /// Below `718.75 mV` (e.g. Quadro GV100 per-die VBIOS bins `0x3b..0x3f` = `668.75..693.75 mV`),
 /// derates by 6 NDIV (45 MHz) per 6.25 mV PWM step (`7.2 MHz/mV`), floored at
 /// [`MIN_SAFE_GPC_NDIV`] (`74` = `555.0 MHz`).
 #[inline]
-pub const fn boot_volt_lower_rail_cap(pwm0: u32, pwm1: u32) -> Option<u16> {
+pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
     let Some(rail_uv) = vid_pwm_to_rail_uv(pwm0, pwm1) else {
-        return None;
+        return RailCap::Unknown;
     };
     if rail_uv >= V100_BOOT_RAIL_UV {
-        return None;
+        return RailCap::Nominal;
     }
     let deficit_uv = V100_BOOT_RAIL_UV - rail_uv;
     let drop_ndiv = deficit_uv.saturating_mul(24).saturating_add(24_999) / 25_000;
     let cap = (BOOT_VOLT_MAX_GPC_NDIV as u32).saturating_sub(drop_ndiv);
     if cap <= MIN_SAFE_GPC_NDIV as u32 {
-        Some(MIN_SAFE_GPC_NDIV)
+        RailCap::Derated(MIN_SAFE_GPC_NDIV)
     } else {
-        Some(cap as u16)
+        RailCap::Derated(cap as u16)
+    }
+}
+
+/// Computes a conservative all-domain (`XBAR`/`NVD`/`SYS`/`GPC`) NDIV ceiling when the live
+/// GV100 `VID0_PWM` rail sits below Tesla V100's `0x43 / 0xa0` (`718.75 mV`) boot reference.
+///
+/// Returns `Some(cap)` only when the rail is verified below [`V100_BOOT_RAIL_UV`]. Callers
+/// that must distinguish an unverified/invalid reading from a verified nominal rail should
+/// call [`classify_boot_rail_cap`] directly.
+#[inline]
+pub const fn boot_volt_lower_rail_cap(pwm0: u32, pwm1: u32) -> Option<u16> {
+    match classify_boot_rail_cap(pwm0, pwm1) {
+        RailCap::Derated(cap) => Some(cap),
+        RailCap::Nominal | RailCap::Unknown => None,
     }
 }
 
@@ -545,22 +572,22 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped and
     // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`.
     // Cap ALL FOUR NAFLL domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for
-    // the live rail so fabric clocks never overdrive an unraised lower-voltage rail.
+    // the live rail, and withhold the clock increase entirely if the post-write PWM
+    // reading is a bus error or carries an invalid duty/period (`RailCap::Unknown`).
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
-    if is_bus_error(live_pwm0) || is_bus_error(live_pwm1) {
-        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
-    }
-    let (eff_xbar, eff_nvd, eff_sys, eff_gpc) = match boot_volt_lower_rail_cap(live_pwm0, live_pwm1)
-    {
-        Some(cap) => (
+    let (eff_xbar, eff_nvd, eff_sys, eff_gpc) = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
+        RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
+        RailCap::Derated(cap) => (
             P0_XBAR_NDIV.min(cap),
             P0_NVD_NDIV.min(cap),
             P0_SYS_NDIV.min(cap),
             target_gpc_ndiv.min(cap),
         ),
-        None => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
+        RailCap::Unknown => {
+            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+        }
     };
 
     let saved = SavedP0State {
@@ -1703,5 +1730,125 @@ mod tests {
                 report_clamp: false,
             }
         );
+    }
+
+    #[test]
+    fn unknown_post_write_vid_pwm_withholds_boost_instead_of_selecting_nominal_clocks() {
+        // Explicit 3-way classification keeps unknown/invalid PWM distinct from verified nominal.
+        assert_eq!(classify_boot_rail_cap(0xa0, 0x43), RailCap::Nominal);
+        assert_eq!(classify_boot_rail_cap(0xa0, 0x50), RailCap::Nominal);
+        assert_eq!(classify_boot_rail_cap(0xa0, 0x3b), RailCap::Derated(124));
+        assert_eq!(classify_boot_rail_cap(0x360, 0), RailCap::Unknown);
+        assert_eq!(classify_boot_rail_cap(0, 0x43), RailCap::Unknown);
+        assert_eq!(classify_boot_rail_cap(0xa0, 0x1ff), RailCap::Unknown);
+        assert_eq!(classify_boot_rail_cap(u32::MAX, 0x43), RailCap::Unknown);
+        assert_eq!(classify_boot_rail_cap(0xa0, 0xbad0_0001), RailCap::Unknown);
+
+        // 1) PRIV-locked boards with non-bus-error invalid duty/period (duty==0, period==0,
+        //    or duty > period) must abort with NafllNotReady and leave all 4 NAFLLs & LDIVs
+        //    at boot defaults instead of ramping XBAR/NVD/SYS/GPC to nominal P0 clocks.
+        struct PrivLockedInvalidVid {
+            inner: MockGv100,
+        }
+        impl RegisterIo for PrivLockedInvalidVid {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == VID0_PWM_0 || offset == VID0_PWM_1 {
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        for (pwm0, pwm1) in [(0x360u32, 0u32), (0, 0x43), (0xa0, 0x1ff)] {
+            let mut gpu = PrivLockedInvalidVid {
+                inner: MockGv100::new(BOOT0_GV100),
+            };
+            gpu.inner.regs.insert(VID0_PWM_0, pwm0);
+            gpu.inner.regs.insert(VID0_PWM_1, pwm1);
+            assert_eq!(
+                boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {}),
+                P0BoostStatus::NafllNotReady(VID0_PWM_1),
+                "expected invalid PWM ({pwm0:#x}, {pwm1:#x}) to withhold boost"
+            );
+            for &base in &NAFLLS {
+                assert_eq!(
+                    (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    74,
+                    "NAFLL {base:#x} must remain at boot NDIV on invalid PWM ({pwm0:#x}, {pwm1:#x})"
+                );
+            }
+            assert_eq!(rd(&mut gpu, LDIV_0), 0x8710_0001);
+            assert_eq!(rd(&mut gpu, LDIV_1), 0x8710_0001);
+        }
+
+        // 2) Pre-write kernel read observed a low-voltage Quadro rail (0x3b -> cap 124),
+        //    but post-settle readback returned a non-bus-error invalid duty/period: must
+        //    withhold boost (never ramp XBAR/NVD/SYS to nominal 184/180/188) and roll back
+        //    VID0_PWM to the saved boot values.
+        struct PostSettleInvalidVid<'a> {
+            inner: MockGv100,
+            armed: &'a core::cell::Cell<bool>,
+            post_reads: u32,
+            bad_pwm0: u32,
+            bad_pwm1: u32,
+        }
+        impl RegisterIo for PostSettleInvalidVid<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.armed.get() && self.post_reads < 2 {
+                    if offset == VID0_PWM_0 {
+                        self.post_reads += 1;
+                        return Ok(self.bad_pwm0);
+                    }
+                    if offset == VID0_PWM_1 {
+                        self.post_reads += 1;
+                        return Ok(self.bad_pwm1);
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        for (bad0, bad1) in [(0x360u32, 0u32), (0, 0x43), (0xa0, 0x1ff)] {
+            let armed = core::cell::Cell::new(false);
+            let mut gpu = PostSettleInvalidVid {
+                inner: MockGv100::new(BOOT0_GV100),
+                armed: &armed,
+                post_reads: 0,
+                bad_pwm0: bad0,
+                bad_pwm1: bad1,
+            };
+            gpu.inner.regs.insert(VID0_PWM_0, 0xa0);
+            gpu.inner.regs.insert(VID0_PWM_1, 0x3b);
+            let cap =
+                boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1));
+            assert_eq!(cap, 124);
+            let st = boost_gv100_p0(&mut gpu, cap, |us| {
+                if us == VR_SETTLE_US {
+                    armed.set(true);
+                }
+            });
+            assert_eq!(
+                st,
+                P0BoostStatus::NafllNotReady(VID0_PWM_1),
+                "expected post-settle invalid PWM ({bad0:#x}, {bad1:#x}) to withhold boost"
+            );
+            assert_eq!(gpu.post_reads, 2);
+            for &base in &NAFLLS {
+                assert_eq!(
+                    (rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    74,
+                    "NAFLL {base:#x} must stay at boot NDIV on post-settle invalid PWM"
+                );
+            }
+            assert_eq!(rd(&mut gpu, LDIV_0), 0x8710_0001);
+            assert_eq!(rd(&mut gpu, LDIV_1), 0x8710_0001);
+            // Rollback restored the original pre-write VID0_PWM_0/1 values.
+            assert_eq!(rd(&mut gpu, VID0_PWM_0), 0xa0);
+            assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x3b);
+        }
     }
 }
