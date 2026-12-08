@@ -6,6 +6,7 @@
 use super::chip_arch::{ArchFamily, ChipProfile};
 use super::gsp_boot::GspFirmwareChipFamily;
 use super::gsp_rpc::GspAbiVersion;
+use crate::le::idx;
 
 /// Expected `.fwversion` string embedded in NVIDIA 580.178.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
@@ -504,40 +505,7 @@ pub enum Error {
     MissingShstrtab,
 }
 
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if core::hint::black_box(a[i]) != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn u16_le(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
-}
-
-fn u32_le(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-fn u64_le(bytes: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        bytes[off],
-        bytes[off + 1],
-        bytes[off + 2],
-        bytes[off + 3],
-        bytes[off + 4],
-        bytes[off + 5],
-        bytes[off + 6],
-        bytes[off + 7],
-    ])
-}
+use crate::le::idx::eq as bytes_eq;
 
 /// Bounds-checked borrowed view over an ELF64 GSP-RM firmware image.
 #[derive(Clone, Copy, Debug)]
@@ -561,10 +529,10 @@ impl<'a> GspFirmware<'a> {
         if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
             return Err(Error::UnsupportedElf);
         }
-        let shoff = usize::try_from(u64_le(bytes, 40)).map_err(|_| Error::BadSectionTable)?;
-        let shentsize = usize::from(u16_le(bytes, 58));
-        let shnum = usize::from(u16_le(bytes, 60));
-        let shstrndx = usize::from(u16_le(bytes, 62));
+        let shoff = usize::try_from(idx::u64(bytes, 40)).map_err(|_| Error::BadSectionTable)?;
+        let shentsize = usize::from(idx::u16(bytes, 58));
+        let shnum = usize::from(idx::u16(bytes, 60));
+        let shstrndx = usize::from(idx::u16(bytes, 62));
         if shentsize != ELF64_SHDR_BYTES || shnum == 0 || shnum > MAX_SECTIONS || shstrndx >= shnum
         {
             return Err(Error::BadSectionTable);
@@ -580,30 +548,30 @@ impl<'a> GspFirmware<'a> {
         }
         for i in 0..shnum {
             let hdr = shoff + i * ELF64_SHDR_BYTES;
-            let sh_type = u32_le(bytes, hdr + 4);
+            let sh_type = idx::u32(bytes, hdr + 4);
             // SHT_NULL (0) and SHT_NOBITS (8) have no file payload.
             if sh_type == 0 || sh_type == 8 {
                 continue;
             }
             let off =
-                usize::try_from(u64_le(bytes, hdr + 24)).map_err(|_| Error::BadSectionBounds)?;
+                usize::try_from(idx::u64(bytes, hdr + 24)).map_err(|_| Error::BadSectionBounds)?;
             let sz =
-                usize::try_from(u64_le(bytes, hdr + 32)).map_err(|_| Error::BadSectionBounds)?;
+                usize::try_from(idx::u64(bytes, hdr + 32)).map_err(|_| Error::BadSectionBounds)?;
             let end = off.checked_add(sz).ok_or(Error::BadSectionBounds)?;
             if end > bytes.len() {
                 return Err(Error::BadSectionBounds);
             }
         }
         let str_hdr = shoff + shstrndx * ELF64_SHDR_BYTES;
-        let shstr_type = u32_le(bytes, str_hdr + 4);
+        let shstr_type = idx::u32(bytes, str_hdr + 4);
         if shstr_type != 3 {
             // Must be SHT_STRTAB (3); reject SHT_NULL / SHT_NOBITS / other sections.
             return Err(Error::MissingShstrtab);
         }
         let shstr_off =
-            usize::try_from(u64_le(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
+            usize::try_from(idx::u64(bytes, str_hdr + 24)).map_err(|_| Error::MissingShstrtab)?;
         let shstr_size =
-            usize::try_from(u64_le(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
+            usize::try_from(idx::u64(bytes, str_hdr + 32)).map_err(|_| Error::MissingShstrtab)?;
         if shstr_size == 0
             || shstr_off
                 .checked_add(shstr_size)
@@ -625,14 +593,26 @@ impl<'a> GspFirmware<'a> {
         self.shnum
     }
 
-    fn section_name(&self, sh_name: u32) -> Option<&'a [u8]> {
+    fn section_name_matches(&self, sh_name: u32, target: &[u8]) -> bool {
         let start = sh_name as usize;
         if start >= self.shstr_size {
-            return None;
+            return false;
         }
         let tail = &self.bytes[self.shstr_off + start..self.shstr_off + self.shstr_size];
-        let len = tail.iter().position(|&b| b == 0)?;
-        Some(&tail[..len])
+        // An exact name must have a NUL immediately after the target, with no
+        // earlier NUL. Never scan an arbitrarily long unrelated name.
+        if tail.get(target.len()) != Some(&0) {
+            return false;
+        }
+        let mut i = 0;
+        while i < target.len() {
+            let byte = core::hint::black_box(tail[i]);
+            if byte == 0 || byte != target[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Looks up a section by exact ASCII name (e.g. `".fwimage"`, `".fwsignature_tu10x"`).
@@ -640,17 +620,15 @@ impl<'a> GspFirmware<'a> {
         let target = name.as_bytes();
         for i in 0..self.shnum {
             let hdr = self.shoff + i * ELF64_SHDR_BYTES;
-            let sh_type = u32_le(self.bytes, hdr + 4);
+            let sh_type = idx::u32(self.bytes, hdr + 4);
             if sh_type == 0 || sh_type == 8 {
                 continue;
             }
-            let sh_name = u32_le(self.bytes, hdr);
-            if let Some(sec_name) = self.section_name(sh_name) {
-                if bytes_eq(sec_name, target) {
-                    let off = u64_le(self.bytes, hdr + 24) as usize;
-                    let sz = u64_le(self.bytes, hdr + 32) as usize;
-                    return Some(&self.bytes[off..off + sz]);
-                }
+            let sh_name = idx::u32(self.bytes, hdr);
+            if self.section_name_matches(sh_name, target) {
+                let off = idx::u64(self.bytes, hdr + 24) as usize;
+                let sz = idx::u64(self.bytes, hdr + 32) as usize;
+                return Some(&self.bytes[off..off + sz]);
             }
         }
         None
@@ -767,6 +745,38 @@ mod tests {
         push_shdr(&mut buf, 21, 1, off_sig, sig.len());
         push_shdr(&mut buf, 40, 3, off_str, shstrtab.len());
         buf
+    }
+
+    #[test]
+    fn section_names_match_only_exact_terminated_bytes() {
+        let raw = build_fake_gsp_elf();
+        let fw = GspFirmware::parse(&raw).unwrap();
+        assert_eq!(fw.section(".fwimage"), Some(&b"GSP_IMAGE_PAYLOAD"[..]));
+        for name in [
+            ".fw",
+            ".fwimage\0",
+            ".fwimage\0.fwversion",
+            ".fwimagex",
+            "\0",
+        ] {
+            assert_eq!(fw.section(name), None);
+        }
+        assert!(fw.section_name_matches(0, b""));
+        assert!(!fw.section_name_matches(u32::MAX, b""));
+        assert!(!fw.section_name_matches(fw.shstr_size as u32, b""));
+        // The last name cannot match if the terminating byte lies beyond the
+        // string table, even when the ELF contains a zero just after it.
+        let mut bad = raw.clone();
+        bad[fw.shstr_off + fw.shstr_size - 1] = b'x';
+        let bad = GspFirmware::parse(&bad).unwrap();
+        assert_eq!(bad.section(".shstrtab"), None);
+        assert_eq!(bad.fwimage(), fw.fwimage());
+        let mut names = raw.clone();
+        let off = fw.shstr_off;
+        names[off + 2] = 0;
+        let names = GspFirmware::parse(&names).unwrap();
+        assert!(!names.section_name_matches(1, b".\0wimage"));
+        assert!(names.section_name_matches(1, b"."));
     }
 
     #[test]

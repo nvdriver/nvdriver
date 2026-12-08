@@ -17,14 +17,7 @@ fn get(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-#[inline(always)]
-fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    buf[offset] = bytes[0];
-    buf[offset + 1] = bytes[1];
-    buf[offset + 2] = bytes[2];
-    buf[offset + 3] = bytes[3];
-}
+use crate::le::idx::put_u32 as put;
 
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
@@ -252,6 +245,53 @@ pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<b
     }
 }
 
+/// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
+/// data + 0x30 (envytools `envy_bios_parse_bit_i`, field `unk30`). It is the `chipSku` that
+/// `NV2080_CTRL_CMD_GPU_GET_CHIP_DETAILS` puts between the PCI device id and the chip revision
+/// (`GPU_PART_NUMBER_FMT` "%04X-%s-%X%X", `NV2080_MAX_CHIP_SKU_LENGTH` = 4). Returns the SKU
+/// NUL-terminated, or `None` unless the three characters are ASCII alphanumerics (a blank
+/// field, or bytes of a PRI error word).
+pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
+    let sku = info.get(0x30..0x33)?;
+    if !sku.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    Some([sku[0], sku[1], sku[2], 0])
+}
+
+/// Reads the chip SKU ([`chip_sku_from_bit_i`]) through the PROM window: the first BIT `'i'`
+/// token with data version 2 and at least 0x33 data bytes.
+#[inline(never)]
+pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
+    const TOKEN_INFO: u8 = 0x69;
+    const SKU_END: u32 = 0x33;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_INFO || prom_u8(&mut rd32, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(&mut rd32, p + 2));
+        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
+        if size < SKU_END {
+            continue;
+        }
+        if dptr == 0 || dptr > PROM_BYTES - SKU_END {
+            return None;
+        }
+        let mut info = [0u8; SKU_END as usize];
+        let mut j = 0x30u32;
+        while j < SKU_END {
+            info[j as usize] = prom_u8(&mut rd32, dptr + j);
+            j += 1;
+        }
+        return chip_sku_from_bit_i(&info);
+    }
+    None
+}
+
 /// Finds the BIT header (`ff b8 "BIT" 00`) in the first 4 KiB of the PROM and returns
 /// `(bit_offset, header_bytes, token_bytes, token_count)` when the header is usable and its
 /// 8-bit checksum (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes.
@@ -295,6 +335,9 @@ fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u3
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosP0Clocks {
     pub base_gpc_khz: u32,
+    /// Clock for virtual P-state 0x400: the TURBO_BOOST entry (header byte 7), as stock does.
+    /// Stock returns NOT_SUPPORTED when that index is not valid. The BOOST and CUDA_MAX
+    /// fallbacks are not from stock.
     pub boost_gpc_khz: u32,
     pub cuda_max_gpc_khz: u32,
     pub p0_mclk_khz: u32,
@@ -499,9 +542,9 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
             let vver = prom_u8(&mut rd32, vptr);
             let vhsz = u32::from(prom_u8(&mut rd32, vptr + 1));
             let vbsz = u32::from(prom_u8(&mut rd32, vptr + 2));
-            let vccnt = u32::from(prom_u8(&mut rd32, vptr + 3));
+            let vbcnt = u32::from(prom_u8(&mut rd32, vptr + 3)); // entry count
             let vcsz = u32::from(prom_u8(&mut rd32, vptr + 4));
-            let vbcnt = u32::from(prom_u8(&mut rd32, vptr + 5));
+            let vccnt = u32::from(prom_u8(&mut rd32, vptr + 5)); // clocks per entry
             let vstride = vbsz.saturating_add(vcsz.saturating_mul(vccnt));
             if matches!(vver, 0x20 | 0x21)
                 && vhsz >= 11
@@ -540,10 +583,10 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                 let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
 
                 vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
-                vp_boost_gpc = if raw_boost != 0 {
-                    raw_boost
-                } else if raw_turbo != 0 {
+                vp_boost_gpc = if raw_turbo != 0 {
                     raw_turbo
+                } else if raw_boost != 0 {
+                    raw_boost
                 } else {
                     raw_cuda
                 };
@@ -701,12 +744,18 @@ pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
 /// GPU part number, 16 bytes): `"1DB5-896-A1"`.
 #[inline(never)]
 pub fn gpu_part_number(device_id: u16, params: &mut [u8]) -> NvStatus {
+    gpu_part_number_with_sku(device_id, *b"896\0", params)
+}
+
+/// 0x208001a4 with the chip SKU given (`chipSku`, NUL-terminated), revision A1.
+#[inline(never)]
+pub fn gpu_part_number_with_sku(device_id: u16, chip_sku: [u8; 4], params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     put(params, 0x00, u32::from(device_id));
-    put(params, 0x04, 0x0036_3938); // "896\0"
+    params[0x04..0x08].copy_from_slice(&chip_sku);
     put(params, 0x08, 0x0000_000a); // major rev A
     put(params, 0x0c, 0x0000_0001); // minor rev 1
     status::OK
@@ -766,6 +815,82 @@ pub fn gpu_inforom_object_version(params: &mut [u8]) -> NvStatus {
     params[3] = major;
     params[4] = minor;
     status::OK
+}
+
+/// 0x2080013f `NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO` on a Tesla P100 PCIe 16 GB, from the
+/// InfoROM OBD object of its flash file system (`gpu::gp100_inforom`). The fields of
+/// `NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS` (`ctrl2080gpu.h`) up to `board699PartNumber`
+/// are, in order and size, the fields of `INFOROM_OBD_OBJECT_V1_XX` after its 8-byte header
+/// (`ifrstruct.h`), so they are copied as they are: buildDate 0x00, marketingName 0x04,
+/// serialNumber 0x1c, memory fields 0x2c..0x47, productPartNumber 0x47 ("Board Part
+/// Number"), boardRevision 0x5b, boardType 0x5e, board699PartNumber 0x5f.
+/// board965PartNumber (0x73) is not in a v1 OBD and stays 0. `NOT_SUPPORTED` without an
+/// intact OBD.
+#[inline(never)]
+pub fn gp100_oem_board_info(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 136 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let Some(obd) = inforom.and_then(|ir| ir.obd()) else {
+        return status::NOT_SUPPORTED;
+    };
+    let mut i = 0usize;
+    while i < 0x73 {
+        params[i] = core::hint::black_box(obd[8 + i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x20800156 `NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION` on a Tesla P100 PCIe 16 GB: the
+/// IMG version string of the flash file system; `NOT_SUPPORTED` without an intact IMG.
+#[inline(never)]
+pub fn gp100_inforom_image_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    let mut version = [0u8; 16];
+    if !inforom.is_some_and(|ir| ir.image_version_into(&mut version)) {
+        return status::NOT_SUPPORTED;
+    }
+    let mut i = 0usize;
+    while i < 16 {
+        params[i] = core::hint::black_box(version[i]);
+        i += 1;
+    }
+    status::OK
+}
+
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB: the
+/// version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
+/// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
+/// nvidia-smi shows as N/A.
+#[inline(never)]
+pub fn gp100_inforom_object_version(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 5 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let tag = [params[0], params[1], params[2]];
+    match inforom.and_then(|ir| ir.object_version(&tag)) {
+        Some((version, subversion)) => {
+            params[3] = version;
+            params[4] = subversion;
+            status::OK
+        }
+        None => status::OBJECT_NOT_FOUND,
+    }
 }
 
 /// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes).
@@ -1457,6 +1582,27 @@ pub struct PwrLimits {
     pub max_mw: u32,
 }
 
+impl PwrLimits {
+    /// A usable envelope: a nonzero minimum and `min <= default <= max`.
+    pub const fn is_ordered(&self) -> bool {
+        self.min_mw != 0 && self.min_mw <= self.default_mw && self.default_mw <= self.max_mw
+    }
+
+    /// The limit that follows `current` into this envelope: the envelope's default when `keep_default` (no
+    /// operator override was set), otherwise `current` clamped to `[min, max]`.
+    pub const fn retarget(&self, current: u32, keep_default: bool) -> u32 {
+        if keep_default {
+            self.default_mw
+        } else if current < self.min_mw {
+            self.min_mw
+        } else if current > self.max_mw {
+            self.max_mw
+        } else {
+            current
+        }
+    }
+}
+
 pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: PMGR_PWR_LIMIT_MIN_MW,
     default_mw: PMGR_PWR_LIMIT_DEFAULT_MW,
@@ -1501,12 +1647,23 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Returns the power policy envelope for `[arch, imp, rev]` and the PCI device/vendor word.
-/// The envelope is the board's: only the Tesla P100 PCIe 16 GB (10de:15f8) differs from
-/// [`pwr_limits_for_arch`]; other GP100 boards (not observed) keep it.
+/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
+/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
+/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 100_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
+
+/// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
+/// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
-    if arch[0] == 0x130 && arch[1] == 0 && pci_device_id >> 16 == 0x15f8 {
+    let dev = pci_device_id >> 16;
+    if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+        GV100_PCIE_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
     }
@@ -2789,9 +2946,9 @@ mod tests {
                 rom[vp] = 0x20; // ver 2.0
                 rom[vp + 1] = 18; // hsz
                 rom[vp + 2] = 1; // bsz
-                rom[vp + 3] = 10; // ccnt
+                rom[vp + 3] = 2; // entry count
                 rom[vp + 4] = 4; // csz
-                rom[vp + 5] = 2; // bcnt
+                rom[vp + 5] = 10; // clocks per entry
                 rom[vp + 6] = 0; // RATED_TDP -> vp[0]
                 rom[vp + 7] = 1; // TURBO_BOOST -> vp[1]
                 rom[vp + 8] = 0; // BOOST -> vp[0]
@@ -2829,25 +2986,26 @@ mod tests {
             })
         );
 
-        // 2. GTX 1080 Ti (GP102, clocksHAL=1, VPSTATE 2.0): Base 1480 MHz, BOOST 1480 MHz, CUDA_MAX 1607 MHz, P0 MCLK 5505 MHz.
+        // 2. Synthetic Pascal table (not a real board dump): base 1480 MHz, TURBO_BOOST and
+        // CUDA_MAX 1607 MHz.
         let ti = build_rom(1, 2960, 3164, 5505, Some(2960), Some(3214));
         assert_eq!(
             read_rom(&ti),
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_480_000,
-                boost_gpc_khz: 1_480_000,
+                boost_gpc_khz: 1_607_000,
                 cuda_max_gpc_khz: 1_607_000,
                 p0_mclk_khz: 5_505_000,
             })
         );
 
-        // 3. Tesla V100 (GV100, clocksHAL=3 -> 1x GPCCLK, MCLK at clk[2]): Base 1290 MHz, BOOST 1290 MHz, CUDA_MAX 1530 MHz, MCLK 877 MHz.
+        // 3. Synthetic Tesla V100: clocksHAL=3 uses GPCCLK directly, so TURBO_BOOST is 1530 MHz.
         let v100 = build_rom(3, 555, 1530, 877, Some(1290), Some(1530));
         assert_eq!(
             read_rom(&v100),
             Some(VbiosP0Clocks {
                 base_gpc_khz: 1_290_000,
-                boost_gpc_khz: 1_290_000,
+                boost_gpc_khz: 1_530_000,
                 cuda_max_gpc_khz: 1_530_000,
                 p0_mclk_khz: 877_000,
             })
@@ -2865,6 +3023,108 @@ mod tests {
 
         // 6. Empty / un-POSTed PROM safely returns None.
         assert_eq!(read_prom_vbios_p0_clocks(|_| 0xffff_ffff), None);
+
+        // In these Pascal PROM dumps the table ends at the pointer in BIT 'P'+0x44.
+        // Each 41-byte entry holds a P-state byte and ten four-byte clocks, with GPC2 first.
+        // Entry MCLK is a fallback. P-state 5.0 supplies MCLK in all three cases.
+        let put_vpstate =
+            |rom: &mut [u8; 0x3000], hdr: &[u8], n: usize, ents: &[(u8, u16, usize, u16)]| {
+                rom[0x220 + 0x38..0x220 + 0x3c].copy_from_slice(&0x1400u32.to_le_bytes());
+                let vp = 0x1c00usize;
+                rom[vp..vp + hdr.len()].copy_from_slice(hdr);
+                let first = vp + usize::from(hdr[1]);
+                for k in 0..n {
+                    rom[first + k * 41] = 0xff;
+                }
+                for (k, &(ps, gpc2, mclk_idx, mclk)) in ents.iter().enumerate() {
+                    let e = first + k * 41;
+                    rom[e] = ps;
+                    rom[e + 1..e + 5].copy_from_slice(&u32::from(gpc2).to_le_bytes());
+                    if mclk != 0 {
+                        let off = e + 1 + 4 * mclk_idx;
+                        rom[off..off + 4].copy_from_slice(&u32::from(mclk).to_le_bytes());
+                    }
+                }
+            };
+
+        // 7. Tesla P40, clocksHAL=2 with MCLK at clk[2].
+        let mut p40v = build_rom(2, 1139, 3062, 3615, None, None);
+        put_vpstate(
+            &mut p40v,
+            &[
+                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x03, 0x02, 0xff, 0xff, 0x01, 0xff, 0xff,
+                0xff, 0xff,
+            ],
+            15,
+            &[
+                (0x0f, 2607, 2, 3615),
+                (0x0f, 3062, 0, 0),
+                (0x0f, 2607, 0, 0),
+                (0x0f, 3062, 0, 0),
+            ],
+        );
+        assert_eq!(
+            read_rom(&p40v),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_303_500,
+                boost_gpc_khz: 1_531_000,
+                cuda_max_gpc_khz: 1_531_000,
+                p0_mclk_khz: 3_615_000,
+            })
+        );
+
+        // 8. GTX 1080 Ti, using HAL 1 for this fixture. Stock reports 1_607_000 kHz.
+        // The source of the extra 50 MHz in the GPC2 domain is unknown.
+        let mut tiv = build_rom(1, 2961, 3164, 5505, None, None);
+        put_vpstate(
+            &mut tiv,
+            &[
+                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x03, 0x08, 0xff, 0xff, 0xff,
+                0xff, 0xff,
+            ],
+            15,
+            &[
+                (0x0f, 2961, 3, 5505),
+                (0x0f, 2961, 0, 0),
+                (0x0f, 3164, 0, 0),
+                (0x07, 0, 0, 0),
+            ],
+        );
+        assert_eq!(
+            read_rom(&tiv),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_480_500,
+                boost_gpc_khz: 1_582_000,
+                cuda_max_gpc_khz: 1_582_000,
+                p0_mclk_khz: 5_505_000,
+            })
+        );
+
+        // 9. Tesla P100 has equal counts and distinct BOOST and TURBO_BOOST entries.
+        let mut p100 = build_rom(1, 2379, 2657, 715, None, None);
+        put_vpstate(
+            &mut p100,
+            &[
+                0x20, 0x12, 0x01, 0x0a, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x04, 0x06, 0x03, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff,
+            ],
+            10,
+            &[
+                (0x0f, 2379, 3, 715),
+                (0x0f, 2379, 0, 0),
+                (0x0f, 2657, 0, 0),
+                (0x0f, 2657, 0, 0),
+            ],
+        );
+        assert_eq!(
+            read_rom(&p100),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_189_500,
+                boost_gpc_khz: 1_328_500,
+                cuda_max_gpc_khz: 1_328_500,
+                p0_mclk_khz: 715_000,
+            })
+        );
     }
 
     #[test]

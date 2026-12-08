@@ -12,18 +12,37 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 
 | Architecture Family | `PMC_BOOT_42` Arch | Representative GPUs (580.178.04 / 620.70.06) | Boot Path | MMU Format | Original NVIDIA Driver | `nvidia_rs.ko` Status |
 |---|---|---|---|---|---|---|
-| **Maxwell 1** | `0x11` | GM107, GM108 (GTX 750/750 Ti, Quadro K620/K2200) | Pre-GSP | V1 | Supported | **HAL + Unicorn-verified offline** *(untested on physical silicon)* |
-| **Maxwell 2** | `0x12` | GM200, GM204, GM206 (GTX 960–980 Ti, Titan X, Tesla M40/M60) | Pre-GSP | V1 | Supported | **HAL + Unicorn-verified offline** *(untested on physical silicon)* |
-| **Pascal** | `0x13` | GP100, GP102, GP104, GP106, GP107, GP108 (Tesla P100/P40/P4, GTX 1050–1080 Ti) | Pre-GSP | V2 | Supported | **HAL + Unicorn-verified offline** *(untested on physical silicon)* |
-| **Volta** | `0x14` | **GV100 (Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100, Titan V)** | Pre-GSP | V2 | Supported | **LIVE PHYSICAL SILICON VERIFIED (0-diff)** on 8× V100-SXM2-32GB |
+| **Maxwell 1** | `0x11` | GM107, GM108 (GTX 750/750 Ti, Quadro K620/K2200, GeForce 940MX) | Pre-GSP | V1 | Supported | **HAL and offline oracle coverage.** The Tesla M10 field report reached `nvidia-smi`. GTX 750 GR initialization and GM108 940MX cold POST are covered in the [open PR hardware reports](../README.md#hardware-results-from-open-pull-requests). [#245](https://github.com/nvdriver/nvdriver/issues/245) |
+| **Maxwell 2** | `0x12` | GM200, GM204, GM206 (GTX 960–980 Ti, Titan X, Tesla M40/M60) | Pre-GSP | V1 | Supported | **Partial hardware bring-up.** GTX 970 VRAM sizing was tested on GM204. Tesla M40 experimental CUDA is covered in the [open PR hardware reports](../README.md#hardware-results-from-open-pull-requests). [#617](https://github.com/nvdriver/nvdriver/pull/617) |
+| **Pascal** | `0x13` | GP100, GP102, GP104, GP106, GP107, GP108 (Tesla P100/P40/P4, GTX 1050–1080 Ti) | Pre-GSP | V2 | Supported | **Partial hardware coverage.** Tesla P100 has GP100 hardware reports. Pascal CUDA coverage varies by device and branch, including the Tesla P4 draft. See the [per-device matrix](../README.md#gpu-support-matrix) and [open PR hardware reports](../README.md#hardware-results-from-open-pull-requests). [#1](https://github.com/nvdriver/nvdriver/issues/1), [#141](https://github.com/nvdriver/nvdriver/issues/141) |
+| **Volta** | `0x14` | **GV100 (Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100 32GB, Titan V)** | Pre-GSP | V2 | Supported | **LIVE PHYSICAL SILICON VERIFIED (0-diff)** on 8× V100-SXM2-32GB; **live replacement-hardware verified** on 6× Quadro GV100 32GB (`10de:1dba`, VGA class `0x030000`, 256 MiB BAR1, display-aware placement, NVDEC VPR scrub, per-rail boot-voltage NAFLL cap, NVLink 2.0, `nvidia-smi`, `hwmon`, CUDA SAXPY + 27.46 GiB VRAM sweeps, sustained idle soak & clean unload/reload alongside 2× Tesla V100-PCIE-16GB) |
 | **Turing** | `0x16` | TU102, TU104, TU106, TU116, TU117 (Tesla T4, RTX 2060–2080 Ti, GTX 1650–1660 Ti) | GSP-RM (`gsp_tu10x.bin`) | V2 | Supported | **Community-reported `[O]` on RTX 2060 (TU106, [issue #436](https://github.com/nvdriver/nvdriver/issues/436))** — GSP-RM boot + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock); see the [README GPU Support Matrix](../README.md#gpu-support-matrix) for per-model status |
-| **Ampere** | `0x17` | GA100 (`gsp_tu10x.bin`), GA102–GA107 (`gsp_ga10x.bin`) (A100, A10/A30/A40, RTX A4500, RTX 3050–3090 Ti) | GSP-RM | V2 | Supported | **Community-reported `[O]` on RTX A4500 (`GA102GL`, [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) / [issue #504](https://github.com/nvdriver/nvdriver/issues/504))** — GSP-RM boot/unload, `nvidia-smi`, `hwmon`, 4 MiB CUDA HtoD/DtoH round trip verified byte-for-byte, and `llama bench` throughput parity (plus RTX 3090 / 3080 Ti / 3050M reports); see the [README GPU Support Matrix](../README.md#gpu-support-matrix) for per-model status |
+| **Ampere** | `0x17` | GA100 (`gsp_tu10x.bin`), GA102–GA107 (`gsp_ga10x.bin`) (A100, A10/A30/A40, RTX A4500, RTX 3050–3090 Ti) | GSP-RM | V2 | Supported | **Community-reported `[O]` on RTX A4500 (`GA102GL`, [field report](FIELD-REPORT-rtx-a4500-ga102gl.md) / [issue #504](https://github.com/nvdriver/nvdriver/issues/504))** — GSP-RM boot/unload, `nvidia-smi`, `hwmon`, 4 MiB CUDA HtoD/DtoH round trip verified byte-for-byte, and `llama bench` throughput parity (plus RTX 3090 / 3080 Ti / 3050M reports). **GA100 `[O]` on one A100 PCIe 40 GB in a VFIO guest** — GSP-RM 580.178.04 boot and unload, `nvidia-smi`, and the CUDA parity suite: every check and digest equals stock, and both fail only `primary_ctx_ok`; `total_mem` (385 MiB less), `async_engine_count` (7 vs 3) and `pageable_memory_access` (0 vs 1) differ; A800 and A30 not tested; see the [README GPU Support Matrix](../README.md#gpu-support-matrix) for per-model status |
 | **Hopper** | `0x18` | GH100 (H100, H200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
-| **Ada Lovelace** | `0x19` | AD102–AD107 (L4, L40/L40S, RTX 4060–4090, RTX 6000 Ada) | GSP-RM (`gsp_ga10x.bin`) | V2 | Supported | **Community-reported `[O]` on RTX 4090 (AD102, [issue #236](https://github.com/nvdriver/nvdriver/issues/236) / [logs](https://github.com/nvdriver/nvdriver/issues/236#issuecomment-7347513418); not maintainer-verified)** — `nvidia-smi` + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock) with `ga10x_gsp=1`, manual prerequisite: Resizable BAR / BAR1 >= 512 MiB (`install.sh` does not configure this yet), and AD102 boot ucode extracted from the 580.x `open-gpu-kernel-modules` `kernel-open/nvidia/nv-kernel.o_binary` (not the proprietary `kernel/` object) |
+| **Ada Lovelace** | `0x19` | AD102–AD107 (L4, L40/L40S, RTX 4060–4090, RTX 6000 Ada) | GSP-RM (`gsp_ga10x.bin`) | V2 | Supported | **Live physical silicon verified on RTX 4060 (`AD107`, `10de:2882`, [#1026](https://github.com/nvdriver/nvdriver/pull/1026), [#1027](https://github.com/nvdriver/nvdriver/pull/1027), [logs in #1042](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463))** — auto `580.196.07` GSP-RM boot, `nvidia-smi`, `hwmon`, `77/77` CUDA parity suite + UVM + H.264/HEVC/AV1 NVENC/NVDEC (bit-identical vs stock `580.196.07`), offscreen Vulkan 1.4 3D `VkGraphicsPipeline` (`0x30de46beb4c76a0d`) & EGL/GBM OpenGL ES 3.2 (`0xc17554c0c8fdbc65`) bit-identical rendering, standalone `nvidia_rs_modeset` + `nvidia_rs_drm` HDMI-A-2 `3440×1440@50Hz` KMS/fbdev (0 `Xid 56`, HW DISP vblanks), Weston 16 DRM Wayland compositor (GL renderer `NVIDIA GeForce RTX 4060/PCIe/SSE2`, HW cursor + explicit sync), and clean 4-module unload. **Community-reported `[O]` on RTX 4090 (AD102, [issue #236](https://github.com/nvdriver/nvdriver/issues/236) / [logs](https://github.com/nvdriver/nvdriver/issues/236#issuecomment-7347513418); not maintainer-verified)** — `nvidia-smi` + `37/37` CUDA parity checks (`25/25` bit-identical digests vs stock) with `ga10x_gsp=1`, manual prerequisite: Resizable BAR / BAR1 >= 512 MiB (`install.sh` does not configure this yet), and AD102 boot ucode extracted from the 580.x `open-gpu-kernel-modules` `kernel-open/nvidia/nv-kernel.o_binary` (not the proprietary `kernel/` object) |
 | **Blackwell 1** | `0x1a` | GB100, GB102, GB10B (B100, B200, GB200) | GSP-RM (`gsp_ga10x.bin`) | V3 | Supported | **GSP-RM loader + MMU V3 + HALs wired & Unicorn-verified offline** *(untested on physical silicon)* |
-| **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5070–5090, RTX PRO Blackwell) | GSP-RM (`620.70.06` MCTP/NVDM default, `580` compat) | V3 | Supported | **GSP-RM 620.70.06 loader + MMU V3 + HALs wired & verified offline** *(untested on physical silicon)* |
+| **Blackwell 2** | `0x1b` | GB202, GB203, GB205, GB206, GB207, GB20B (RTX 5050–5090, RTX PRO Blackwell) | GSP-RM (`620.70.06` MCTP/NVDM default, `580` compat) | V3 | Supported | **Partial hardware coverage.** Two RTX 5060 Ti cards ran CUDA workloads and direct PCIe P2P on [jimdawdy-hub/nvdriver at `a7d6b73`](https://github.com/jimdawdy-hub/nvdriver/tree/a7d6b73bef722254cfbb895e8247f586dece4552) with 16 GiB BAR1 per card. The peer-enabled model suites failed with 256 MiB windows on the same build. RTX 5070 Vulkan transfer and compute and RTX 5070 Ti fbcon are covered in the [open PR hardware reports](../README.md#hardware-results-from-open-pull-requests). [#430](https://github.com/nvdriver/nvdriver/issues/430), [#499](https://github.com/nvdriver/nvdriver/issues/499) |
 | **Rubin** | `0x1c` | GR100 | GSP-RM (`620.70.06` MCTP/NVDM) | V3 | Supported (620.x) | **Arch profile + GSP-RM 620.70.06 wired & verified offline** *(untested on physical silicon)* |
 | **Tegra SoC** | `soc != 0` | T194 (Jetson AGX Xavier, `GV11B` `0x15b`) / T234 / T264 (Jetson Orin / Thor) | SoC | — | Tegra builds | **T194: opt-in `tegra_gv11b=1` platform driver + offline HALs wired (`#385`, `#468`–`#470`, `#601`, `#602`); silicon bring-up pending.** **T234 / T264: not supported** |
+
+**GSP-RM 615.71.09 on Ada (`ga10x_gsp_rm=615`).** Replacement-driver hardware runs on one RTX 4090 (AD102) on the
+`nv615` branch, against the stock 615.71.09 open kernel module and its installed userspace (`HANDOFF.md`, trials
+615-2 to 615-8): GSP-RM 615 boot and unload, `nvidia-smi` / `-L` / `-q`, a CUDA round trip with the 615 `libcuda`, and
+the CUDA parity suite with every digest equal to the stock 615 reference (differences: `pageable_memory_access`,
+`total_mem` 414 MiB smaller). Known gaps: display class `0x73`, `MEMACCT_GET_IMPL`, the hwmon mirror (off in 615
+mode). RUSD (`0xde`: one per-GPU buffer GSP-RM writes, poll mask union, `rmapi::rusd`; in 615 mode, 580 mode keeps
+the zeroed per-object `0xde` buffer) and HOST_GET_CAPS_V2 from the CPU-RM side were added after trial 615-9 and ran
+in trial 615-12 below: the RUSD buffer linked to GSP-RM and its objects and `0xde0001` control answered with status
+0 (`nvidia-smi -q` reports the power draw from it), and HOST_GET_CAPS_V2 (`0x00801402`) returned stock's reply
+(`[0, 0, 0]`). The form merged with master (`nv615-renew`:
+one ABI selector, one CPU-RM info rule for both releases, the R620 translations limited to 580 GSP-RM, the 615
+values from the 615.71.09 driver profile) ran on the RTX 4090 in trial 615-12 (built from `b65014b5-dirty`, recorded in `d17ead5a`: `cuda_basic` round trip,
+CUDA parity suite with every digest equal to stock apart from the two known differences above, perf) and in a
+580-mode regression run (built from `f0b61a1d-dirty`, recorded in `4d429d37`: all steps passed). The PR 619 review
+fixes after that (615 event drain, RUSD lifetime and copies, per-GPU boot guard re-armed after a clean stop, queue memory failures,
+status record length) are checked offline only; a second 615 boot after suspend/resume has not run on hardware.
+The form on master (the driver-profile framework, #692 and later, with the CodeRabbit review changes made while
+upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
 
 ---
 
@@ -66,6 +85,40 @@ Measured on the exact same physical Tesla V100-SXM2-32GB (`0000:b3:00.0`) inside
 | **PCIe Pinned H2D / D2H** (256 MiB) | `12.39 / 13.16 GB/s` | `12.37 / 13.16 GB/s` | **`12.36 / 13.16 GB/s`** | **100% parity** |
 | **`llama.cpp` Token Gen (`tg128`, 135M)** | `516.84 tok/s` | `461.38 tok/s` | **`498.70 tok/s`** | **96.5% parity** *(+BAR1 WC `196b9e5`: eager `7.07 µs`, graph `80.20 µs`)* |
 | **2-GPU NVLink 2.0 NV2 P2P** (64 MiB) | `47.80 / 48.14 GB/s` | — | **`40.05 GB/s` unidir / `79.40 GB/s` bidir** | **+10.5% unidir / +10.0% bidir (`03a3e5d`, `INITPLL=0x20` + MINION eq + MIF credits)** |
+
+---
+
+## Head-to-Head Performance Benchmark (AD107 GeForce RTX 4060)
+
+Measured on the exact same physical GeForce RTX 4060 (`AD107`, `10de:2882`, `8 GiB` GDDR6) inside identical disposable VFIO VMs against stock NVIDIA **580.196.07** ([#1026](https://github.com/nvdriver/nvdriver/pull/1026), [#1027](https://github.com/nvdriver/nvdriver/pull/1027), [recorded logs](https://github.com/nvdriver/nvdriver/pull/1042#issuecomment-7533208463)):
+
+### Out-of-the-Box Default (No `nvidia-persistenced`)
+
+In default Linux CLI/batch operation without `nvidia-persistenced`, stock `nvidia.ko` tears down and re-boots GSP-RM between process exits, whereas `nvidia_rs.ko` keeps GSP-RM resident across processes:
+
+| Benchmark | Proprietary `580.196.07` (default) | `nvidia_rs.ko` (default) | `nvidia_rs.ko` vs. Proprietary |
+|---|---:|---:|---:|
+| **Cold CUDA Init** (`cuInit` + primary ctx + sync, 3 runs; sorted samples in parentheses) | `1,632.8 ms` *(`1,631.1 / 1,632.8 / 1,710.5 ms`)* | **`167.0 ms`** *(`165.1 / 167.0 / 1,711.6 ms`)* | **9.8× faster median (-89.8%)** |
+| **CUDA Parity Suite** (77/77 checks, multi-proc) | `5,526.2 ms` | **`2,253.5 ms`** | **2.45× faster (-59.2%)** |
+| **1080p NVENC** (300 frames, RAM-backed, `h264` / `hevc` / `av1`, `p4`) | `98.2 / 99.6 / 99.4 fps` | **`218.6 / 220.5 / 219.3 fps`** | **2.21×–2.23× faster** *(bit-identical)* |
+| **1080p NVDEC** (300 frames, RAM-backed, `h264` / `hevc` / `av1`) | `107.2 / 118.2 / 118.3 fps` | **`266.7 / 332.1 / 339.0 fps`** | **2.49×–2.87× faster** *(bit-identical)* |
+| **Full Guest Workflow Wall Time** (compute + parity + 3-codec video) | `31.35 s` | **`16.52 s`** | **1.90× faster (-47.3%)** |
+
+### Warm GPU Apples-to-Apples (Stock Holding `/dev/nvidia0` Open)
+
+With a persistence holder keeping stock `580.196.07` GSP-RM resident across runs:
+
+| Benchmark | Proprietary `580.196.07` (warm) | `nvidia_rs.ko` (default) | Parity vs. Proprietary |
+|---|---:|---:|---:|
+| **VRAM STREAM Triad** (384 MiB) | `253.76 GB/s` | **`253.61 GB/s`** | **99.94%** |
+| **VRAM D2D Copy** (256 MiB) | `251.20 GB/s` | **`251.25 GB/s`** | **100.02%** |
+| **PCIe Pinned H2D / D2H** (256 MiB) | `13.17 / 13.21 GB/s` | **`13.15 / 13.20 GB/s`** | **99.9%** |
+| **Raw PTX Tensor MMA** (FP16→FP32 / FP16→FP16) | `34.37 / 68.67 TFLOPS` | **`34.38 / 68.67 TFLOPS`** | **100.0%** *(AD107 PLM-locked `0xffffff8f`)* |
+| **cuBLAS GEMM** (`4096³`, FP16→FP16 / FP16→FP32 / FP32) | `53.33 / 33.70 / 8.17 TFLOPS` | **`52.41 / 32.57 / 7.48 TFLOPS`** | **98.3% / 96.6% / 91.6%** |
+| **CUDA Graph 50-op Replay** | `41.49 µs` | **`43.20 µs`** | **96.0%** |
+| **CUDA Parity Suite** (77/77 checks) | `2,126.7 ms` | **`2,253.5 ms`** | **94.4%** *(0 diffs)* |
+| **1080p NVENC** (300 frames, `h264` / `hevc` / `av1`) | `231.2 / 231.2 / 233.1 fps` | **`218.6 / 220.5 / 219.3 fps`** | **94.1%–95.4%** *(bit-identical)* |
+| **1080p NVDEC** (300 frames, `h264` / `hevc` / `av1`) | `285.4 / 367.9 / 353.4 fps` | **`266.7 / 332.1 / 339.0 fps`** | **90.3%–95.9%** *(bit-identical)* |
 
 ---
 

@@ -36,6 +36,11 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
 MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+# Only standalone installs reserve the stock UVM sysfs name. A supplied
+# uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
+if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
+  MODPROBE_ARGS="uvm_sysfs_compat=1 $MODPROBE_ARGS"
+fi
 INSTALL_VOLTA_FOREVER=${INSTALL_VOLTA_FOREVER:-auto}
 SKIP_VOLTA_FOREVER=${SKIP_VOLTA_FOREVER:-0}
 VOLTA_FOREVER_VERSION=${VOLTA_FOREVER_VERSION:-0.1.6}
@@ -219,15 +224,28 @@ echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+  pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
+  pre_gsp_families=(gv100 gm20x gp100 gp10x)
+  missing_families=()
+  for family in "${pre_gsp_families[@]}"; do
+    if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
+      missing_families+=("$family")
+    fi
+  done
+  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
+    missing_families=(all)
+  fi
+  if [ "${#missing_families[@]}" -gt 0 ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
-        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
-        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
-          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
+        for family in "${missing_families[@]}"; do
+          echo "Extracting pre-GSP firmware ($family) from $cand ..."
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
+            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+        done
         break
       fi
     done
