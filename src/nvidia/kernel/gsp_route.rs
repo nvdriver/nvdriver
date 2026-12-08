@@ -3580,6 +3580,21 @@ pub(crate) fn post(
                 }
             }
         }
+        // NV_ESC_RM_ALLOC_OBJECT (NVOS05: hRoot, hParent, hNew, hClass, status at +0x10) allocates through the same
+        // server path as 0x2b, without parameters. NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED take optional ones
+        // (`RS_OPTIONAL` in resource_list.h), so their GSP-RM object is made here as for 0x2b, with the same rollback.
+        0x28 if top.len() >= 0x14 => {
+            let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
+            if rd(top, 0x10) != 0 || !matches!(class, 0x2081 | 0x2082) {
+                return;
+            }
+            if let Some(st) = post_alloc(node, client, parent, object, class, &mut [], owner) {
+                if st != 0 {
+                    node.drop_failed_alloc(os, owner, client, object);
+                    wr(top, 0x10, st);
+                }
+            }
+        }
         0x29 if top.len() >= 16 => {
             if rd(top, 12) != 0 {
                 clear_pre_unmapped_dma();
