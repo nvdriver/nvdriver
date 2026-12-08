@@ -89,7 +89,9 @@ mod kernel_alloc {
     /// `nv_rs_rmapi_kvzalloc`/`nv_rs_rmapi_kvfree`, which count the RM API
     /// node's live allocations.
     pub struct RmapiHeap;
-    impl Heap for RmapiHeap {
+    // SAFETY: `kvzalloc(GFP_KERNEL)` behind a live-allocation counter: exclusive
+    // zeroed memory or NULL, aligned to at least 8 bytes; `kvfree` from any thread.
+    unsafe impl Heap for RmapiHeap {
         const INITIAL_CAP: usize = 16;
         #[inline]
         fn alloc(bytes: usize) -> *mut c_void {
