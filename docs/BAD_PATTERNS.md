@@ -128,7 +128,8 @@ source location. The committed wiring inventories record an earlier scan.
 
 The production check with `--baseline --strict` rejects new strict findings
 and unused allowances. Baseline version 2 records the rule and matched source
-of each occurrence without using line numbers. Remove the listed allowances
+without using line numbers. Rust lint entries also include the owning declaration.
+Remove the listed allowances
 when fixing existing findings. The baseline records occurrences verified
 against upstream `b0b7ff9`. Restore a missing baseline from an approved
 revision. The kernel validation follow-up wires the gate into `make check`

@@ -27,8 +27,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from audit_bad_patterns import (  # noqa: E402
-    MODULE_EDGE_RE, discover_modules, line_offsets, mask_test_tokens, production_exclusion, read_sources,
-    test_fixtures, test_mask,
+    argument_spans, discover_modules, inline_module_spans, line_offsets, mask_test_tokens,
+    module_at, production_exclusion, read_sources, source_entries, test_fixtures, test_mask,
 )
 
 ITEM_START = r"(?:^|(?<=[;{}]))[ \t]*(?:#\s*!?\s*\[[^]]*\]\s*)*"
@@ -41,18 +41,39 @@ DEF_RE = re.compile(
 )
 IDENT_RE = re.compile(IDENTIFIER)
 
-IMPORT_RE = re.compile(ITEM_START + rf"(?P<public>{VISIBILITY})?use\b[^;]*;", re.MULTILINE)
-IMPORT_ALIAS_RE = re.compile(rf"\b({IDENTIFIER})\s+as\s+({IDENTIFIER})\b")
+IMPORT_RE = re.compile(ITEM_START + rf"(?P<public>{VISIBILITY})?use\b(?P<tree>[^;]*);", re.MULTILINE)
+IMPORT_PATH = rf"(?:::)?{IDENTIFIER}(?:\s*::\s*{IDENTIFIER})*"
+IMPORT_BINDING_RE = re.compile(rf"(?P<path>{IMPORT_PATH})(?:\s+as\s+(?P<alias>{IDENTIFIER}))?")
 QUALIFIED_RE = re.compile(rf"\b{IDENTIFIER}(?:\s*::\s*{IDENTIFIER})+")
+
+
+def import_bindings(tree, prefix=()):
+    """Return named import bindings with their complete use paths."""
+    tree = tree.strip()
+    if "{" in tree and tree.endswith("}"):
+        begin = tree.index("{")
+        group = tree[:begin].strip()
+        if group:
+            prefix = (*prefix, *(name.removeprefix("r#") for name in IDENT_RE.findall(group)))
+        for lo, hi in argument_spans(tree, begin + 1, len(tree) - 1):
+            yield from import_bindings(tree[lo:hi], prefix)
+        return
+    match = IMPORT_BINDING_RE.fullmatch(tree)
+    if match is None:
+        return
+    parts = tuple(name.removeprefix("r#") for name in IDENT_RE.findall(match["path"]))
+    target = prefix if parts == ("self",) and prefix else (*prefix, *parts)
+    alias = (match["alias"] or target[-1]).removeprefix("r#")
+    if alias != "_":
+        yield alias, target
 
 
 def omit_imports(tokens):
     aliases = []
 
     def strip_import(match):
-        for name, alias in IMPORT_ALIAS_RE.findall(match[0]):
-            if alias != "_":
-                aliases.append((match.start(), alias.removeprefix("r#"), name.removeprefix("r#"), bool(match["public"])))
+        aliases.extend((match.start(), alias, target, bool(match["public"]))
+                       for alias, target in import_bindings(match["tree"]))
         return re.sub(r"[^\n]", " ", match[0])
 
     return IMPORT_RE.sub(strip_import, tokens), aliases
@@ -68,56 +89,40 @@ def file_module(path):
 
 
 def file_namespaces(files, root, modules):
-    """Assign namespaces from production mod declarations before using path defaults."""
-    roots, routes = modules
-    referred = {edge.target for edges in routes.values() for edge in edges
-                if not edge.test_only and edge.target in files}
+    """Follow active module routes within the identity of each crate root."""
+    roots, routes, _ = modules
+    entries, _ = source_entries(files, root, modules)
     namespaces = defaultdict(set)
+    visited = set()
 
-    def visit(start, crate, module):
-        pending = [(start, module, frozenset())]
+    def visit(start, sibling_base, crate, module):
+        pending = [(start, sibling_base, module, frozenset())]
         while pending:
-            path, name, parents = pending.pop()
-            context = crate, name
-            if path in parents or context in namespaces[path]:
+            path, siblings, name, parents = pending.pop()
+            context = path, siblings, crate, name
+            if path in parents or context in visited:
                 continue
-            namespaces[path].add(context)
-            for edge in routes[path]:
-                if not edge.test_only and edge.target in routes:
-                    pending.append((edge.target, (*name, *edge.names), parents | {path}))
+            visited.add(context)
+            namespaces[path].add((crate, name))
+            for edge in routes.get((path, siblings), ()):
+                if not edge.test_only:
+                    pending.append((edge.target, edge.sibling_base, (*name, *edge.names), parents | {path}))
 
-    for path in sorted((files - referred) | (roots & routes.keys())):
-        crate, module = file_module(path.relative_to(root))
-        visit(path, crate, () if path in roots else module)
+    def visit_orphan(path, siblings):
+        tree, module = file_module(path.relative_to(root))
+        library = root.joinpath(*tree, "lib.rs")
+        binary = root.joinpath(*tree, "main.rs")
+        crate = binary if library not in roots and binary in roots else library
+        visit(path, siblings, crate, module)
+
+    for path, siblings in sorted(entries):
+        if path in roots:
+            visit(path, siblings, path, ())
+        else:
+            visit_orphan(path, siblings)
     for path in sorted(files - namespaces.keys()):
-        if not namespaces[path]:
-            visit(path, *file_module(path.relative_to(root)))
+        visit_orphan(path, False)
     return namespaces
-
-
-def inline_module_spans(tokens):
-    depth = 0
-    parents = []
-    spans = []
-    for token in MODULE_EDGE_RE.finditer(tokens):
-        name, delimiter = token.groups()
-        if delimiter == "{":
-            depth += 1
-            parents.append((depth, name, token.end()))
-        elif token[0] == "{":
-            depth += 1
-        elif token[0] == "}":
-            if parents and parents[-1][0] == depth:
-                namespace = tuple(parent[1] for parent in parents)
-                _, _, start = parents.pop()
-                spans.append((start, token.start(), namespace))
-            depth -= 1
-    return spans
-
-
-def module_at(file_namespace, spans, position):
-    return (*file_namespace, *next((namespace for begin, end, namespace in spans
-                                   if begin <= position < end), ()))
 
 
 def qualified_module(namespace, parts):
@@ -144,12 +149,15 @@ def scan(root: Path):
     sources = read_sources(sorted(candidates), production=True)
     modules = discover_modules(sources, root)
     fixtures = test_fixtures(sources, root=root, modules=modules)
-    visible_sources = [entry for entry in sources
-                       if not production_exclusion(entry[0], entry[1], entry[2], fixtures, root)]
-    namespaces = file_namespaces({entry[0].resolve() for entry in visible_sources}, root, modules)
+    candidates = {entry[0].resolve() for entry in sources}
+    namespaces = file_namespaces(candidates, root.resolve(), modules)
+    _, _, records = modules
+    visible_sources = [entry for path, entry in records.items() if path in namespaces
+                       and not production_exclusion(entry[0], entry[1], entry[2], fixtures, root)]
     defs: dict[str, list[tuple[Path, int]]] = {}
     refs: Counter[str] = Counter()
-    exports = defaultdict(set)
+    bindings = defaultdict(set)
+    exports = set()
     files = []
     for path, _lines, uncommented, structural, mask in visible_sources:
         visible = "\n".join(mask_test_tokens(structural, mask))
@@ -164,35 +172,50 @@ def scan(root: Path):
             if not tokens.startswith("pub", match.start("visibility")) or tokens[start:end] != match["name"]:
                 continue
             name = match["name"].removeprefix("r#")
-            defs.setdefault(name, []).append((relative_path, bisect_right(offsets, start)))
+            if path.resolve() in candidates:
+                defs.setdefault(name, []).append((relative_path, bisect_right(offsets, start)))
             without_definitions[start:end] = " " * (end - start)
         spans = inline_module_spans(tokens)
         code = "".join(without_definitions)
         for crate, namespace in namespaces[path.resolve()]:
-            local_aliases = defaultdict(set)
-            for position, alias, name, public in imports:
+            import_modules = set()
+            for position, alias, target, public in imports:
                 module = module_at(namespace, spans, position)
-                local_aliases[(*module, alias)].add(name)
+                key = (crate, *module, alias)
+                bindings[key].add((crate, *qualified_module(module, target)))
                 if public:
-                    exports[(crate, *module, alias)].add(name)
-            files.append((crate, namespace, spans, local_aliases, code))
+                    exports.add(key)
+                import_modules.add(module)
+            files.append((crate, namespace, spans, import_modules, code))
 
-    for crate, namespace, spans, local_aliases, code in files:
+    for crate, namespace, spans, import_modules, code in files:
         refs.update(name.removeprefix("r#") for name in IDENT_RE.findall(code))
-        if not exports and not local_aliases:
-            continue
-        unqualified = list(code) if local_aliases else None
+        unqualified = list(code) if import_modules else None
+        references = set()
         for match in QUALIFIED_RE.finditer(code):
             parts = [part.removeprefix("r#") for part in IDENT_RE.findall(match[0])]
             module = module_at(namespace, spans, match.start())
-            key = qualified_module(module, parts)
-            refs.update(exports.get((crate, *key), ()))
+            key = (crate, *qualified_module(module, parts))
+            if key in exports:
+                references.add(key)
             if unqualified is not None:
                 unqualified[match.start():match.end()] = " " * len(match[0])
         if unqualified is not None:
             for match in IDENT_RE.finditer("".join(unqualified)):
                 module = module_at(namespace, spans, match.start())
-                refs.update(local_aliases.get((*module, match[0].removeprefix("r#")), ()))
+                key = (crate, *module, match[0].removeprefix("r#"))
+                if module in import_modules and key in bindings:
+                    references.add(key)
+
+        pending = list(references)
+        seen = set(references)
+        while pending:
+            for target in bindings.get(pending.pop(), ()):
+                if target in seen:
+                    continue
+                seen.add(target)
+                refs[target[-1]] += 1
+                pending.append(target)
 
     return [(name, path, line) for name, sites in sorted(defs.items()) if not refs[name]
             for path, line in sites]
