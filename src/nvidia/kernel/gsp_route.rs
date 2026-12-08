@@ -7060,57 +7060,71 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
-/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1 (`Ga10xMem::bar1_take`), as a
-/// typed lease. `None`: not a GA10x GPU. Give it back with [`bar1_give_lease`].
+/// Maps the two BAR1 allocator errors the FFI can report to an RM status.
+fn bar1_status(error: i32) -> nv_rs_abi::NvStatus {
+    match error {
+        crate::ga10x_gsp::ENOSPC => nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES,
+        crate::ga10x_gsp::EINVAL => nv_rs_core::rmapi::status::INVALID_ADDRESS,
+        _ => nv_rs_core::rmapi::status::NOT_READY,
+    }
+}
+
+/// Where `gpu`'s video memory `[phys, phys + bytes)` is in BAR1 (`Ga10xMem::bar1_take_key`), as a
+/// typed lease carrying its generation-checked [`nv_rs_abi::LeaseKey`]. `None`: not a GA10x GPU.
+/// Give it back with [`bar1_give_lease`] or [`bar1_give_key`].
 pub(crate) fn bar1_take_lease(
     gpu: u32,
     phys: u64,
     bytes: u64,
 ) -> Option<Result<nv_rs_abi::Bar1Lease, nv_rs_abi::NvStatus>> {
     let g = ga10x::get(gpu)?;
-    let offset = match g.mem.bar1_take(phys, bytes) {
-        Ok(offset) => offset,
-        Err(error) => {
-            let status = match error {
-                crate::ga10x_gsp::ENOSPC => nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES,
-                crate::ga10x_gsp::EINVAL => nv_rs_core::rmapi::status::INVALID_ADDRESS,
-                _ => nv_rs_core::rmapi::status::NOT_READY,
-            };
-            return Some(Err(status));
-        }
+    let (key, offset) = match g.mem.bar1_take_key(gpu, phys, bytes) {
+        Ok(taken) => taken,
+        Err(error) => return Some(Err(bar1_status(error))),
     };
     let Some(io_phys) = g.mem.bar1_phys.checked_add(offset) else {
-        g.mem.bar1_give(offset, bytes);
+        let _ = g.mem.bar1_give_key(key);
         return Some(Err(nv_rs_core::rmapi::status::INVALID_ADDRESS));
     };
     Some(Ok(nv_rs_abi::Bar1Lease {
         gpu,
+        key: key.0,
         offset,
         io_phys,
         bytes,
     }))
 }
 
-/// Ends a lease taken by [`bar1_take_lease`]. The lease's `gpu`, `io_phys` and
-/// `bytes` must be the values the take returned.
-pub(crate) fn bar1_give_lease(lease: nv_rs_abi::Bar1Lease) {
-    if let Some(g) = ga10x::get(lease.gpu) {
-        if let Some(offset) = lease.io_phys.checked_sub(g.mem.bar1_phys) {
-            g.mem.bar1_give(offset, lease.bytes);
-        }
+/// Ends a lease by its key. A zero key is a non-BAR1 mapping and is a no-op; a
+/// stale, already-given, or wrong-GPU key is `INVALID_STATE`.
+pub(crate) fn bar1_give_key(key: nv_rs_abi::LeaseKey) -> Result<(), nv_rs_abi::NvStatus> {
+    if key == nv_rs_abi::LeaseKey::NONE {
+        return Ok(());
     }
+    let Some(g) = ga10x::get(key.gpu()) else {
+        return Err(nv_rs_core::rmapi::status::NOT_READY);
+    };
+    g.mem
+        .bar1_give_key(key)
+        .map_err(|_| nv_rs_core::rmapi::status::INVALID_STATE)
 }
 
-/// Offset-only form of [`bar1_take_lease`] for kernel callers that store the BAR1
-/// offset rather than the typed lease.
+/// Ends a lease taken by [`bar1_take_lease`].
+pub(crate) fn bar1_give_lease(lease: nv_rs_abi::Bar1Lease) -> Result<(), nv_rs_abi::NvStatus> {
+    bar1_give_key(lease.key())
+}
+
+/// Offset-only form for kernel callers that store the BAR1 offset rather than a
+/// keyed lease. It does not create a key-table entry.
 pub(crate) fn bar1_take(
     gpu: u32,
     phys: u64,
     bytes: u64,
 ) -> Option<Result<u64, nv_rs_abi::NvStatus>> {
-    match bar1_take_lease(gpu, phys, bytes)? {
-        Ok(lease) => Some(Ok(lease.offset)),
-        Err(status) => Some(Err(status)),
+    let g = ga10x::get(gpu)?;
+    match g.mem.bar1_take(phys, bytes) {
+        Ok(offset) => Some(Ok(offset)),
+        Err(error) => Some(Err(bar1_status(error))),
     }
 }
 

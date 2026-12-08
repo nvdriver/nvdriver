@@ -29,10 +29,6 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
-/// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
-/// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
-const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
-
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
 
@@ -578,7 +574,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     handle: u32,
 ) -> nv_rs_abi::NvStatus {
     unsafe extern "C" {
-        fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+        fn nv_rs_rmapi_os_ctl_fd_context(descriptor: i32) -> *mut core::ffi::c_void;
         fn nv_rs_os_tgid() -> u32;
         fn nv_rs_os_capable_admin() -> bool;
     }
@@ -587,11 +583,13 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
         if ptr.is_null() {
             return nv_rs_core::rmapi::status::INVALID_STATE;
         }
-        // 0: not a control-node descriptor of this process. Kernel-internal clients are
-        // created with owner 0, so that must not compare equal to anything.
-        let owner = match nv_rs_rmapi_os_ctl_fd_owner(control_fd) {
-            0 => u64::MAX,
-            owner => owner,
+        // NULL: not a control-node descriptor of this process. Kernel-internal
+        // clients are created with owner 0, so that must not compare equal to anything.
+        let owner = match unsafe {
+            memory_os::file_context_owner(nv_rs_rmapi_os_ctl_fd_context(control_fd))
+        } {
+            Some(owner) => owner,
+            None => u64::MAX,
         };
         let caller = Caller {
             owner,
@@ -4825,28 +4823,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
     }
 }
 
-/// The file identified by `owner` was released: its clients are freed.
+/// The file behind `context` was released: its clients are freed. The owner
+/// comes from the live `FileContext`, never from a token the caller supplies.
 ///
 /// # Safety
-/// `node` was initialized; the caller holds the node mutex.
+/// `node` was initialized; the caller holds the node mutex; `context` is a live
+/// pointer from `nv_rs_file_context_new`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_close(
+    node: *mut Node,
+    context: *mut core::ffi::c_void,
+) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
-        if owner == CLOSE_SHUTDOWN_OWNER {
-            #[cfg(not(nv_rs_edu_guest))]
-            {
-                crate::ga10x::end_all();
-                crate::gsp_bringup::teardown_all_gsp_sessions();
-                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
-                build_versions::clear();
-                RMAPI_NODE_PTR = ptr::null_mut();
-            }
-            ptr::drop_in_place(node);
-            return 0;
-        }
+        let Some(owner) = (unsafe { memory_os::file_context_owner(context) }) else {
+            return EINVAL;
+        };
         #[cfg(not(nv_rs_edu_guest))]
         crate::gsp_route::close(&mut (*node).gpu_nice, owner);
         #[cfg(not(nv_rs_edu_guest))]
@@ -4867,6 +4861,30 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         {
             (&mut *node).close_with(&mut KernelOs, owner) as i32
         }
+    }
+}
+
+/// Drops all dynamic RM slabs before `nv_rs_rmapi_state` is freed at node exit.
+///
+/// # Safety
+/// `node` was initialized; every file is released and the caller holds the node
+/// mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_close_shutdown(node: *mut Node) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::ga10x::end_all();
+            crate::gsp_bringup::teardown_all_gsp_sessions();
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
+            build_versions::clear();
+            RMAPI_NODE_PTR = ptr::null_mut();
+        }
+        ptr::drop_in_place(node);
+        0
     }
 }
 
@@ -5967,13 +5985,14 @@ fn dmabuf_bar1_offset(gpu: u32, vram_start: u64, size: u64) -> Result<u64, u32> 
 /// [`Table::pin_export`]: nv_rs_core::rmapi::memory::Table::pin_export
 ///
 /// # Safety
-/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `out` and `pin` are writable;
-/// `ranges` is writable for `max_ranges` entries.
+/// `node` was initialized; the caller holds `nv_rs_rmapi_lock`; `context` is a live pointer
+/// from `nv_rs_file_context_new`; `control_context` is null or such a pointer; `out` and `pin`
+/// are writable; `ranges` is writable for `max_ranges` entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
     node: *mut Node,
-    owner: u64,
-    control_owner: u64,
+    context: *mut core::ffi::c_void,
+    control_context: *mut core::ffi::c_void,
     admin: bool,
     h_client: u32,
     h_memory: u32,
@@ -5995,6 +6014,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         if size == 0 || ((offset | size) & 0xfff) != 0 {
             return status::INVALID_ARGUMENT.0;
         }
+        // C can only name the file it holds: the owner comes from the live
+        // `FileContext`, never from a token the caller could guess.
+        let Some(owner) = (unsafe { memory_os::file_context_owner(context) }) else {
+            return status::INVALID_ARGUMENT.0;
+        };
+        let control_owner = if control_context.is_null() {
+            0
+        } else {
+            match unsafe { memory_os::file_context_owner(control_context) } {
+                Some(owner) => owner,
+                None => return status::INVALID_ARGUMENT.0,
+            }
+        };
         let Some(client_owner) = (&*node).server.client_owner(h_client) else {
             return status::INVALID_CLIENT.0;
         };

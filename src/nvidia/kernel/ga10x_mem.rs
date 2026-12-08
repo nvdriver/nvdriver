@@ -20,6 +20,8 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use nv_rs_abi::LeaseKey;
+use nv_rs_core::gpu::bar1_lease::Bar1LeaseTable;
 use nv_rs_core::gpu::bar1_pages::{Bar1Pages, Render, PAGES, PAGE_SHIFT, REGIONS, REGION_SHIFT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
@@ -116,6 +118,10 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
+/// Concurrent key-leases tracked per GPU. A file mapping is one lease; 1024 is
+/// far above the number of files that map BAR1 at once on these cards.
+const BAR1_LEASE_SLOTS: usize = 1024;
+
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,
@@ -149,6 +155,8 @@ pub(crate) struct Ga10xMem {
     bar1_tables: u64,
     /// The 2 MiB after the pages, kept for `zero`: where they are in BAR1. 0: no pages.
     bar1_spare: u64,
+    /// Key-leases currently held through the C shim. All-zero is empty.
+    bar1_leases: Bar1LeaseTable<BAR1_LEASE_SLOTS>,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
@@ -935,6 +943,39 @@ impl Ga10xMem {
     pub fn bar1_give(&mut self, offset: u64, bytes: u64) {
         if let Some(o) = offset.checked_sub(self.bar1_mapped) {
             self.bar1_pages.put(o, bytes);
+        }
+    }
+
+    /// Takes a BAR1 window and records it under a generation-checked [`LeaseKey`].
+    /// The returned offset is the same value `bar1_take` returns.
+    #[inline(never)]
+    pub fn bar1_take_key(
+        &mut self,
+        gpu: u32,
+        phys: u64,
+        bytes: u64,
+    ) -> Result<(LeaseKey, u64), i32> {
+        let offset = self.bar1_take(phys, bytes)?;
+        match self.bar1_leases.take(gpu, offset, bytes) {
+            Ok(key) => Ok((key, offset)),
+            Err(_) => {
+                // The key table is full: give the window back rather than leak it.
+                self.bar1_give(offset, bytes);
+                Err(ENOSPC)
+            }
+        }
+    }
+
+    /// Ends a [`LeaseKey`] lease. A stale, double-given, wrong-GPU, or out-of-range
+    /// key is `EINVAL`; the allocator window is left untouched in that case.
+    #[inline(never)]
+    pub fn bar1_give_key(&mut self, key: LeaseKey) -> Result<(), i32> {
+        match self.bar1_leases.give(key) {
+            Ok((offset, bytes)) => {
+                self.bar1_give(offset, bytes);
+                Ok(())
+            }
+            Err(_) => Err(EINVAL),
         }
     }
 

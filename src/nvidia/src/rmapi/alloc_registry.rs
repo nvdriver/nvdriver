@@ -5,12 +5,34 @@
 //! tombstone, and page-budget globals so `LIST_POISON` double-unlink bugs (#118,
 //! #126) and refcount underflows/overflows are impossible by construction.
 
+use core::num::NonZeroUsize;
+
+/// The C allocation record a page/DMA registry entry belongs to. Non-zero by
+/// construction: a missing allocation cannot be confused with a real pointer,
+/// and the registries compare one typed key instead of raw `usize` addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AllocPtr(NonZeroUsize);
+
+impl AllocPtr {
+    pub fn new(value: usize) -> Option<Self> {
+        NonZeroUsize::new(value).map(Self)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0.get()
+    }
+
+    pub fn as_ptr<T>(self) -> *mut T {
+        self.get() as *mut T
+    }
+}
+
 /// One tracked OS memory allocation record owned by the registry until its
 /// reference count reaches zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocRecord {
     pub token: u64,
-    pub ptr: usize,
+    pub ptr: AllocPtr,
     pub count: u64,
     /// What the record took from the budget, at most `count`. A record riding on a shared-file extent's charge
     /// carries the pages of the page array it allocates (`nv_rs_rmapi_page_array_pages`), and the first record of an
@@ -372,7 +394,8 @@ impl AllocLedger {
         map_charge: u64,
         user_pinned: bool,
     ) -> Option<u64> {
-        if ptr == 0 || count == 0 {
+        let ptr = AllocPtr::new(ptr)?;
+        if count == 0 {
             return None;
         }
         // A free below the hint moves it back, so a long-lived hole pattern can rescan; a free
@@ -529,7 +552,7 @@ impl AllocLedger {
     /// Looks up a live (`!freed`) allocation by `token`, returning its C pointer.
     pub fn find_live(&self, slots: &[Option<AllocRecord>], token: u64) -> usize {
         match Self::slot_of(token).and_then(|i| slots.get(i)) {
-            Some(Some(rec)) if !rec.freed && rec.token == token => rec.ptr,
+            Some(Some(rec)) if !rec.freed && rec.token == token => rec.ptr.get(),
             _ => 0,
         }
     }
@@ -543,7 +566,7 @@ impl AllocLedger {
                     return 0;
                 };
                 rec.users = next;
-                rec.ptr
+                rec.ptr.get()
             }
             _ => 0,
         }
@@ -560,7 +583,7 @@ impl AllocLedger {
                     return 0;
                 };
                 rec.users = next;
-                rec.ptr
+                rec.ptr.get()
             }
             _ => 0,
         }
@@ -577,7 +600,7 @@ impl AllocLedger {
             return false;
         }
         for rec in slots.iter_mut().flatten() {
-            if rec.ptr == ptr {
+            if rec.ptr.get() == ptr {
                 let Some(next) = rec.users.checked_add(1) else {
                     return false;
                 };
@@ -616,7 +639,7 @@ impl AllocLedger {
             return none;
         }
         rec.freed = true;
-        let ptr = rec.ptr;
+        let ptr = rec.ptr.get();
         if rec.users <= 1 {
             let charge = rec.charge;
             *slot = None;
@@ -652,7 +675,7 @@ impl AllocLedger {
             return 0;
         };
         self.free_hint = self.free_hint.min(idx);
-        rec.ptr
+        rec.ptr.get()
     }
 
     /// Drops one reference for `token` without marking it `freed`. If `users` reaches 0
@@ -676,7 +699,7 @@ impl AllocLedger {
         if rec.token != token {
             return none;
         }
-        let ptr = rec.ptr;
+        let ptr = rec.ptr.get();
         if rec.users <= 1 {
             let charge = rec.charge;
             *slot = None;
@@ -706,7 +729,7 @@ impl AllocLedger {
             let Some(rec) = slot else {
                 continue;
             };
-            if rec.ptr != ptr {
+            if rec.ptr.get() != ptr {
                 continue;
             }
             if rec.users <= 1 {
@@ -727,7 +750,7 @@ impl AllocLedger {
         for (idx, slot) in slots.iter_mut().enumerate() {
             if let Some(rec) = slot.take() {
                 self.free_hint = self.free_hint.min(idx);
-                return Some((rec.ptr, rec.charge));
+                return Some((rec.ptr.get(), rec.charge));
             }
         }
         None
@@ -746,7 +769,7 @@ impl AllocLedger {
 /// `struct list_head dma_maps` / `struct list_head link` in `rmapi_node.c`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapRecord {
-    pub alloc_ptr: usize,
+    pub alloc_ptr: AllocPtr,
     pub gpu_id: u32,
     pub dev_ptr: usize,
     pub dm_ptr: usize,
@@ -807,7 +830,7 @@ impl DmaMapLedger {
             let Some(rec) = slots[i] else {
                 return 0;
             };
-            if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+            if rec.alloc_ptr.get() == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                 return rec.dm_ptr;
             }
         }
@@ -829,7 +852,7 @@ impl DmaMapLedger {
             match slots[i] {
                 None => return None,
                 Some(rec)
-                    if rec.alloc_ptr == alloc_ptr
+                    if rec.alloc_ptr.get() == alloc_ptr
                         && rec.gpu_id == gpu_id
                         && rec.dev_ptr == dev_ptr =>
                 {
@@ -872,7 +895,7 @@ impl DmaMapLedger {
             let Some(rec) = slots[i] else {
                 return true;
             };
-            if rec.alloc_ptr == alloc_ptr
+            if rec.alloc_ptr.get() == alloc_ptr
                 && rec.dm_ptr != exclude_dm_ptr
                 && (needs_sync || rec.needs_sync)
             {
@@ -890,14 +913,17 @@ impl DmaMapLedger {
         dm_ptr: usize,
         needs_sync: bool,
     ) -> Result<(), DmaMapInsertError> {
-        if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
+        let Some(alloc_ptr_key) = AllocPtr::new(alloc_ptr) else {
+            return Err(DmaMapInsertError::Invalid);
+        };
+        if dev_ptr == 0 || dm_ptr == 0 {
             return Err(DmaMapInsertError::Invalid);
         }
         for i in Self::probe(slots.len(), alloc_ptr) {
             match slots[i] {
                 None => {
                     slots[i] = Some(DmaMapRecord {
-                        alloc_ptr,
+                        alloc_ptr: alloc_ptr_key,
                         gpu_id,
                         dev_ptr,
                         dm_ptr,
@@ -905,7 +931,7 @@ impl DmaMapLedger {
                     });
                     return Ok(());
                 }
-                Some(rec) if rec.alloc_ptr == alloc_ptr => {
+                Some(rec) if rec.alloc_ptr.get() == alloc_ptr => {
                     if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                         return Err(DmaMapInsertError::Duplicate);
                     }
@@ -937,7 +963,7 @@ impl DmaMapLedger {
             let Some(rec) = slots[i] else {
                 break;
             };
-            if rec.alloc_ptr == alloc_ptr {
+            if rec.alloc_ptr.get() == alloc_ptr {
                 if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                     target = Some(i);
                 } else {
@@ -984,7 +1010,7 @@ impl DmaMapLedger {
             let Some(rec) = slots[i].as_mut() else {
                 break;
             };
-            if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+            if rec.alloc_ptr.get() == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
                 let transitioned = rec.needs_sync;
                 rec.needs_sync = false;
                 return Some(transitioned);
@@ -1020,7 +1046,7 @@ impl DmaMapLedger {
         old.iter().flatten().all(|r| {
             Self::insert_with_sync(
                 new,
-                r.alloc_ptr,
+                r.alloc_ptr.get(),
                 r.gpu_id,
                 r.dev_ptr,
                 r.dm_ptr,
@@ -1044,7 +1070,7 @@ impl DmaMapLedger {
             let Some(rec) = slots[j] else {
                 return removed;
             };
-            let home = Self::home(len, rec.alloc_ptr);
+            let home = Self::home(len, rec.alloc_ptr.get());
             if (hole + len - home) % len < (j + len - home) % len {
                 slots[hole] = slots[j].take();
                 hole = j;
@@ -1062,7 +1088,9 @@ impl DmaMapLedger {
         for i in Self::probe(slots.len(), alloc_ptr) {
             match slots[i] {
                 None => return None,
-                Some(rec) if rec.alloc_ptr == alloc_ptr => return Self::remove_at_record(slots, i),
+                Some(rec) if rec.alloc_ptr.get() == alloc_ptr => {
+                    return Self::remove_at_record(slots, i)
+                }
                 Some(_) => {}
             }
         }
@@ -1110,7 +1138,7 @@ impl DmaMapLedger {
         let end = high.iter().position(Option::is_none);
         let mut visit = |run: &[Option<DmaMapRecord>]| {
             for rec in run.iter().flatten() {
-                if rec.alloc_ptr == alloc_ptr && rec.dm_ptr != 0 {
+                if rec.alloc_ptr.get() == alloc_ptr && rec.dm_ptr != 0 {
                     cb(rec.dm_ptr);
                 }
             }
@@ -1128,6 +1156,25 @@ impl DmaMapLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alloc_ptr_is_nonzero_and_roundtrips() {
+        assert!(AllocPtr::new(0).is_none());
+        let key = AllocPtr::new(0xb300_1000).expect("non-zero C pointer");
+        assert_eq!(key.get(), 0xb300_1000);
+        assert_eq!(key.as_ptr::<u8>() as usize, 0xb300_1000);
+    }
+
+    #[test]
+    fn dma_record_stores_the_typed_allocation_key() {
+        let mut slots = [None; 4];
+        assert!(DmaMapLedger::insert(&mut slots, 0x1000, 1, 0xd1, 0xa1));
+        let record = DmaMapLedger::pop_for_alloc_record(&mut slots, 0x1000).expect("registered");
+        assert_eq!(record.alloc_ptr.get(), 0x1000);
+        assert_eq!(record.dm_ptr, 0xa1);
+        // A null allocation pointer is refused before a record can hold it.
+        assert!(!DmaMapLedger::insert(&mut slots, 0, 1, 0xd2, 0xa2));
+    }
 
     #[test]
     fn insert_charges_only_what_the_caller_asks_for() {
@@ -1899,48 +1946,6 @@ mod tests {
     }
 
     #[test]
-    fn file_mapping_ledger_enforces_one_shot_publish_and_clean_release() {
-        let mut slots = [None; 4];
-        assert!(FileMappingLedger::insert_alloc(&mut slots, 0x10, 0xaa00, 3, 1, 0).is_ok());
-        // Second publish on same file owner is rejected as already-in-use (Err(true)).
-        assert_eq!(
-            FileMappingLedger::insert_io(&mut slots, 0x10, 0xf000, 0x1000, 3, 2),
-            Err(true)
-        );
-        let rec = FileMappingLedger::get(&slots, 0x10).unwrap();
-        assert!(!rec.is_io);
-        assert_eq!(rec.alloc_ptr, 0xaa00);
-        assert_eq!(rec.page_index, 3);
-
-        // IO mapping on a different file owner succeeds.
-        assert!(FileMappingLedger::insert_io(&mut slots, 0x20, 0xe000_0000, 0x2000, 2, 6).is_ok());
-        let io = FileMappingLedger::get(&slots, 0x20).unwrap();
-        assert!(io.is_io);
-        assert_eq!(io.io_phys, 0xe000_0000);
-        assert_eq!(io.io_bytes, 0x2000);
-
-        // Remove returns the record once and clears the slot.
-        assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), Some(rec));
-        assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), None);
-        assert_eq!(FileMappingLedger::get(&slots, 0x10), None);
-
-        // Scatter IO mapping attaches a non-zero C scatter pointer with is_io=true and io_phys=0.
-        assert!(
-            FileMappingLedger::insert_io_scatter(&mut slots, 0x30, 0xbb00, 0x6000, 3, 2).is_ok()
-        );
-        assert_eq!(
-            FileMappingLedger::insert_io_scatter(&mut slots, 0x30, 0xcc00, 0x2000, 3, 2),
-            Err(true)
-        );
-        let sc = FileMappingLedger::get(&slots, 0x30).unwrap();
-        assert!(sc.is_io);
-        assert_eq!(sc.alloc_ptr, 0xbb00);
-        assert_eq!(sc.io_phys, 0);
-        assert_eq!(sc.io_bytes, 0x6000);
-        assert_eq!(FileMappingLedger::remove(&mut slots, 0x30), Some(sc));
-    }
-
-    #[test]
     fn gpu_slot_ledger_tracks_generation_hot_unplug_bar_bounds_and_numa() {
         let mut ledger = GpuSlotLedger::new();
         let gen0 = ledger
@@ -2418,13 +2423,6 @@ mod tests {
         );
         assert_eq!(ledger.validate_bar1_map(0, gen0, 0x2000, 0, 0x2000), None);
 
-        // FileMappingLedger rejects physical address overflow.
-        let mut fm = [None; 2];
-        assert_eq!(
-            FileMappingLedger::insert_io(&mut fm, 0x10, u64::MAX - 0x10, 0x100, 1, 6),
-            Err(false)
-        );
-
         // DmaMapLedger rejects duplicate (alloc_ptr, gpu_id, dev_ptr).
         let mut dm = [None; 4];
         assert!(DmaMapLedger::insert(&mut dm, 0x1000, 1, 0xd1, 0xa1));
@@ -2535,7 +2533,7 @@ mod tests {
             let expected: Vec<_> = slots
                 .iter()
                 .flatten()
-                .filter(|r| r.alloc_ptr == ptr && r.dm_ptr != 0)
+                .filter(|r| r.alloc_ptr.get() == ptr && r.dm_ptr != 0)
                 .map(|r| r.dm_ptr)
                 .collect();
             let mut actual = Vec::new();
@@ -2572,7 +2570,7 @@ mod tests {
             while DmaMapLedger::pop_for_alloc(&mut slots, ptr) != 0 {
                 compare(&slots, ptr);
                 for r in slots.iter().flatten() {
-                    compare(&slots, r.alloc_ptr);
+                    compare(&slots, r.alloc_ptr.get());
                 }
             }
             compare(&slots, ptr);
@@ -2859,7 +2857,7 @@ mod tests {
         // Removing the bounced record via `pop_for_dev_record` reports `needs_sync == true`
         // and clears `has_any_needs_sync`.
         let popped = DmaMapLedger::pop_for_dev_record(&mut slots, 0xd2).unwrap();
-        assert_eq!(popped.alloc_ptr, alloc_b);
+        assert_eq!(popped.alloc_ptr.get(), alloc_b);
         assert_eq!(popped.dm_ptr, 0xb2);
         assert!(popped.needs_sync);
         assert!(!DmaMapLedger::has_any_needs_sync(&slots));
@@ -2894,7 +2892,7 @@ mod tests {
     }
 }
 
-/// One-shot per-file mmap context record owned by [`FileMappingLedger`].
+/// One-shot per-file mmap context record owned by `FileContext`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileMappingRecord {
@@ -2906,124 +2904,18 @@ pub struct FileMappingRecord {
     pub protection: u32,
     pub caching: u32,
     pub is_io: bool,
+    pub key: u64,
 }
 
-/// Pure `#![no_std]` one-shot per-file mapping context ledger replacing
-/// `struct nv_rs_rmapi_mapping` inside `struct nv_rs_rmapi_file` in `rmapi_node.c`.
-pub struct FileMappingLedger;
+#[cfg(test)]
+mod file_mapping_layout {
+    use super::FileMappingRecord;
+    use core::mem::{offset_of, size_of};
 
-impl FileMappingLedger {
-    /// Attaches a system-memory allocation mapping context to `owner`.
-    /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
-    /// or `Err(false)` if `slots` is full and must be grown.
-    pub fn insert_alloc(
-        slots: &mut [Option<FileMappingRecord>],
-        owner: u64,
-        alloc_ptr: usize,
-        page_index: u64,
-        protection: u32,
-        caching: u32,
-    ) -> Result<(), bool> {
-        if owner == 0 || alloc_ptr == 0 {
-            return Err(false);
-        }
-        if slots.iter().flatten().any(|r| r.owner == owner) {
-            return Err(true);
-        }
-        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(false)?;
-        *slot = Some(FileMappingRecord {
-            owner,
-            alloc_ptr,
-            page_index,
-            io_phys: 0,
-            io_bytes: 0,
-            protection,
-            caching,
-            is_io: false,
-        });
-        Ok(())
-    }
-
-    /// Attaches a BAR0/BAR1 IO mapping context to `owner`.
-    /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
-    /// or `Err(false)` if `slots` is full and must be grown.
-    pub fn insert_io(
-        slots: &mut [Option<FileMappingRecord>],
-        owner: u64,
-        io_phys: u64,
-        io_bytes: u64,
-        protection: u32,
-        caching: u32,
-    ) -> Result<(), bool> {
-        if owner == 0 || io_bytes == 0 || io_phys.checked_add(io_bytes).is_none() {
-            return Err(false);
-        }
-        if slots.iter().flatten().any(|r| r.owner == owner) {
-            return Err(true);
-        }
-        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(false)?;
-        *slot = Some(FileMappingRecord {
-            owner,
-            alloc_ptr: 0,
-            page_index: 0,
-            io_phys,
-            io_bytes,
-            protection,
-            caching,
-            is_io: true,
-        });
-        Ok(())
-    }
-
-    /// Attaches a scatter-gather BAR1 IO mapping context (`scatter_ptr` owned by C,
-    /// `io_bytes` total aligned span) to `owner`.
-    /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
-    /// or `Err(false)` if `slots` is full and must be grown.
-    pub fn insert_io_scatter(
-        slots: &mut [Option<FileMappingRecord>],
-        owner: u64,
-        scatter_ptr: usize,
-        io_bytes: u64,
-        protection: u32,
-        caching: u32,
-    ) -> Result<(), bool> {
-        if owner == 0 || scatter_ptr == 0 || io_bytes == 0 {
-            return Err(false);
-        }
-        if slots.iter().flatten().any(|r| r.owner == owner) {
-            return Err(true);
-        }
-        let slot = slots.iter_mut().find(|s| s.is_none()).ok_or(false)?;
-        *slot = Some(FileMappingRecord {
-            owner,
-            alloc_ptr: scatter_ptr,
-            page_index: 0,
-            io_phys: 0,
-            io_bytes,
-            protection,
-            caching,
-            is_io: true,
-        });
-        Ok(())
-    }
-
-    pub fn get(slots: &[Option<FileMappingRecord>], owner: u64) -> Option<FileMappingRecord> {
-        slots.iter().flatten().find(|r| r.owner == owner).copied()
-    }
-
-    pub fn remove(
-        slots: &mut [Option<FileMappingRecord>],
-        owner: u64,
-    ) -> Option<FileMappingRecord> {
-        for slot in slots.iter_mut() {
-            if let Some(rec) = *slot {
-                if rec.owner == owner {
-                    *slot = None;
-                    return Some(rec);
-                }
-            }
-        }
-        None
+    #[test]
+    fn c_layout() {
+        assert_eq!(size_of::<FileMappingRecord>(), 64);
+        assert_eq!(offset_of!(FileMappingRecord, key), 56);
     }
 }
 

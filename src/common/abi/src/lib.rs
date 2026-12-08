@@ -2,6 +2,8 @@
 //! Pointer-shaped fields are opaque integers. Codecs never access caller addresses.
 #![no_std]
 #![forbid(unsafe_code)]
+pub mod kernel;
+pub use kernel::{Bar1Lease, LeaseKey};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
     Length { expected: usize, actual: usize },
@@ -33,18 +35,6 @@ impl NvStatus {
     pub const NOT_SUPPORTED: Self = Self(0x56);
     pub const STATE_IN_USE: Self = Self(0x63);
 }
-/// A BAR1 window lease. `offset` is within BAR1, `io_phys` the bus address the
-/// kernel mapping uses, and `bytes` the leased length. The C caller stores it and
-/// hands it back verbatim.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct Bar1Lease {
-    pub gpu: u32,
-    pub offset: u64,
-    pub io_phys: u64,
-    pub bytes: u64,
-}
-
 pub const RM_CONTROL_IOCTL: u32 = 0xc020462a;
 pub const RM_ALLOC_IOCTL: u32 = 0xc030462b;
 pub const RM_FREE_IOCTL: u32 = 0xc0104629;
@@ -59,6 +49,14 @@ pub struct PciInfo {
     pub function: u8,
     pub vendor_id: u16,
     pub device_id: u16,
+}
+impl PciInfo {
+    pub const OFFSET_DOMAIN: usize = 0;
+    pub const OFFSET_BUS: usize = 4;
+    pub const OFFSET_SLOT: usize = 5;
+    pub const OFFSET_FUNCTION: usize = 6;
+    pub const OFFSET_VENDOR_ID: usize = 8;
+    pub const OFFSET_DEVICE_ID: usize = 10;
 }
 impl Wire for PciInfo {
     const SIZE: usize = 12;
@@ -98,6 +96,11 @@ pub struct IoctlXfer {
     pub size: u32,
     pub ptr: u64,
 }
+impl IoctlXfer {
+    pub const OFFSET_CMD: usize = 0;
+    pub const OFFSET_SIZE: usize = 4;
+    pub const OFFSET_PTR: usize = 8;
+}
 impl Wire for IoctlXfer {
     const SIZE: usize = 16;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -129,6 +132,18 @@ pub struct CardInfo {
     pub fb_size: u64,
     pub minor_number: u32,
     pub dev_name: [u8; 10],
+}
+impl CardInfo {
+    pub const OFFSET_VALID: usize = 0;
+    pub const OFFSET_PCI_INFO: usize = 4;
+    pub const OFFSET_GPU_ID: usize = 16;
+    pub const OFFSET_INTERRUPT_LINE: usize = 20;
+    pub const OFFSET_REG_ADDRESS: usize = 24;
+    pub const OFFSET_REG_SIZE: usize = 32;
+    pub const OFFSET_FB_ADDRESS: usize = 40;
+    pub const OFFSET_FB_SIZE: usize = 48;
+    pub const OFFSET_MINOR_NUMBER: usize = 56;
+    pub const OFFSET_DEV_NAME: usize = 60;
 }
 impl Wire for CardInfo {
     const SIZE: usize = 72;
@@ -186,6 +201,12 @@ pub struct AllocOsEvent {
     pub fd: u32,
     pub status: u32,
 }
+impl AllocOsEvent {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_DEVICE: usize = 4;
+    pub const OFFSET_FD: usize = 8;
+    pub const OFFSET_STATUS: usize = 12;
+}
 impl Wire for AllocOsEvent {
     const SIZE: usize = 16;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -218,6 +239,12 @@ pub struct FreeOsEvent {
     pub h_device: u32,
     pub fd: u32,
     pub status: u32,
+}
+impl FreeOsEvent {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_DEVICE: usize = 4;
+    pub const OFFSET_FD: usize = 8;
+    pub const OFFSET_STATUS: usize = 12;
 }
 impl Wire for FreeOsEvent {
     const SIZE: usize = 16;
@@ -252,6 +279,12 @@ pub struct StatusCode {
     pub slot: u8,
     pub status: u32,
 }
+impl StatusCode {
+    pub const OFFSET_DOMAIN: usize = 0;
+    pub const OFFSET_BUS: usize = 4;
+    pub const OFFSET_SLOT: usize = 5;
+    pub const OFFSET_STATUS: usize = 8;
+}
 impl Wire for StatusCode {
     const SIZE: usize = 12;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -283,6 +316,11 @@ pub struct RmApiVersion {
     pub cmd: u32,
     pub reply: u32,
     pub version_string: [u8; 64],
+}
+impl RmApiVersion {
+    pub const OFFSET_CMD: usize = 0;
+    pub const OFFSET_REPLY: usize = 4;
+    pub const OFFSET_VERSION_STRING: usize = 8;
 }
 impl Wire for RmApiVersion {
     const SIZE: usize = 72;
@@ -317,6 +355,10 @@ pub struct QueryDeviceIntr {
     pub intr_status: u32,
     pub status: u32,
 }
+impl QueryDeviceIntr {
+    pub const OFFSET_INTR_STATUS: usize = 0;
+    pub const OFFSET_STATUS: usize = 4;
+}
 impl Wire for QueryDeviceIntr {
     const SIZE: usize = 8;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -341,6 +383,9 @@ impl Wire for QueryDeviceIntr {
 pub struct SysParams {
     pub memblock_size: u64,
 }
+impl SysParams {
+    pub const OFFSET_MEMBLOCK_SIZE: usize = 0;
+}
 impl Wire for SysParams {
     const SIZE: usize = 8;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -359,6 +404,9 @@ impl Wire for SysParams {
 #[repr(C)]
 pub struct RegisterFd {
     pub ctl_fd: i32,
+}
+impl RegisterFd {
+    pub const OFFSET_CTL_FD: usize = 0;
 }
 impl Wire for RegisterFd {
     const SIZE: usize = 4;
@@ -389,6 +437,20 @@ pub struct ExportDmaBuf {
     pub offsets: [u64; 128],
     pub sizes: [u64; 128],
     pub status: u32,
+}
+impl ExportDmaBuf {
+    pub const OFFSET_FD: usize = 0;
+    pub const OFFSET_H_CLIENT: usize = 4;
+    pub const OFFSET_TOTAL_OBJECTS: usize = 8;
+    pub const OFFSET_NUM_OBJECTS: usize = 12;
+    pub const OFFSET_INDEX: usize = 16;
+    pub const OFFSET_TOTAL_SIZE: usize = 24;
+    pub const OFFSET_MAPPING_TYPE: usize = 32;
+    pub const OFFSET_ALLOW_MMAP: usize = 33;
+    pub const OFFSET_HANDLES: usize = 36;
+    pub const OFFSET_OFFSETS: usize = 552;
+    pub const OFFSET_SIZES: usize = 1576;
+    pub const OFFSET_STATUS: usize = 2600;
 }
 impl Wire for ExportDmaBuf {
     const SIZE: usize = 2608;
@@ -461,6 +523,10 @@ pub struct WaitOpenComplete {
     pub rc: i32,
     pub adapter_status: u32,
 }
+impl WaitOpenComplete {
+    pub const OFFSET_RC: usize = 0;
+    pub const OFFSET_ADAPTER_STATUS: usize = 4;
+}
 impl Wire for WaitOpenComplete {
     const SIZE: usize = 8;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -487,6 +553,15 @@ pub struct RmControl {
     pub params: u64,
     pub params_size: u32,
     pub status: u32,
+}
+impl RmControl {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_OBJECT: usize = 4;
+    pub const OFFSET_CMD: usize = 8;
+    pub const OFFSET_FLAGS: usize = 12;
+    pub const OFFSET_PARAMS: usize = 16;
+    pub const OFFSET_PARAMS_SIZE: usize = 24;
+    pub const OFFSET_STATUS: usize = 28;
 }
 impl Wire for RmControl {
     const SIZE: usize = 32;
@@ -534,6 +609,17 @@ pub struct RmAlloc {
     pub params_size: u32,
     pub flags: u32,
     pub status: u32,
+}
+impl RmAlloc {
+    pub const OFFSET_H_ROOT: usize = 0;
+    pub const OFFSET_H_PARENT: usize = 4;
+    pub const OFFSET_H_NEW: usize = 8;
+    pub const OFFSET_CLASS: usize = 12;
+    pub const OFFSET_PARAMS: usize = 16;
+    pub const OFFSET_RIGHTS: usize = 24;
+    pub const OFFSET_PARAMS_SIZE: usize = 32;
+    pub const OFFSET_FLAGS: usize = 36;
+    pub const OFFSET_STATUS: usize = 40;
 }
 impl Wire for RmAlloc {
     const SIZE: usize = 48;
@@ -583,6 +669,12 @@ pub struct RmFree {
     pub h_object: u32,
     pub status: u32,
 }
+impl RmFree {
+    pub const OFFSET_H_ROOT: usize = 0;
+    pub const OFFSET_H_PARENT: usize = 4;
+    pub const OFFSET_H_OBJECT: usize = 8;
+    pub const OFFSET_STATUS: usize = 12;
+}
 impl Wire for RmFree {
     const SIZE: usize = 16;
     fn decode(bytes: &[u8]) -> Result<Self, WireError> {
@@ -604,6 +696,567 @@ impl Wire for RmFree {
         bytes[0..4].copy_from_slice(&self.h_root.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.h_object.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.status.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos33 {
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_memory: u32,
+    pub flags: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub linear_address: u64,
+    pub status: u32,
+    pub flags2: u32,
+    pub descriptor: u32,
+    pub reserved: u32,
+}
+impl Nvos33 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_DEVICE: usize = 4;
+    pub const OFFSET_H_MEMORY: usize = 8;
+    pub const OFFSET_FLAGS: usize = 12;
+    pub const OFFSET_OFFSET: usize = 16;
+    pub const OFFSET_LENGTH: usize = 24;
+    pub const OFFSET_LINEAR_ADDRESS: usize = 32;
+    pub const OFFSET_STATUS: usize = 40;
+    pub const OFFSET_FLAGS2: usize = 44;
+    pub const OFFSET_DESCRIPTOR: usize = 48;
+    pub const OFFSET_RESERVED: usize = 52;
+}
+impl Wire for Nvos33 {
+    const SIZE: usize = 56;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_device = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_memory = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let length = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let linear_address = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let flags2 = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        let descriptor = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        let reserved = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_device,
+            h_memory,
+            flags,
+            offset,
+            length,
+            linear_address,
+            status,
+            flags2,
+            descriptor,
+            reserved,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_device.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.length.to_le_bytes());
+        bytes[32..40].copy_from_slice(&self.linear_address.to_le_bytes());
+        bytes[40..44].copy_from_slice(&self.status.to_le_bytes());
+        bytes[44..48].copy_from_slice(&self.flags2.to_le_bytes());
+        bytes[48..52].copy_from_slice(&self.descriptor.to_le_bytes());
+        bytes[52..56].copy_from_slice(&self.reserved.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos46 {
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_dma: u32,
+    pub h_memory: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub flags: u32,
+    pub flags2: u32,
+    pub kind_override: u32,
+    pub reserved: u32,
+    pub dma_offset: u64,
+    pub status: u32,
+    pub reserved2: u32,
+}
+impl Nvos46 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_DEVICE: usize = 4;
+    pub const OFFSET_H_DMA: usize = 8;
+    pub const OFFSET_H_MEMORY: usize = 12;
+    pub const OFFSET_OFFSET: usize = 16;
+    pub const OFFSET_LENGTH: usize = 24;
+    pub const OFFSET_FLAGS: usize = 32;
+    pub const OFFSET_FLAGS2: usize = 36;
+    pub const OFFSET_KIND_OVERRIDE: usize = 40;
+    pub const OFFSET_RESERVED: usize = 44;
+    pub const OFFSET_DMA_OFFSET: usize = 48;
+    pub const OFFSET_STATUS: usize = 56;
+    pub const OFFSET_RESERVED2: usize = 60;
+}
+impl Wire for Nvos46 {
+    const SIZE: usize = 64;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_device = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_dma = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let h_memory = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let offset = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let length = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[32..36].try_into().unwrap());
+        let flags2 = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        let kind_override = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let reserved = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        let dma_offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
+        let reserved2 = u32::from_le_bytes(bytes[60..64].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_device,
+            h_dma,
+            h_memory,
+            offset,
+            length,
+            flags,
+            flags2,
+            kind_override,
+            reserved,
+            dma_offset,
+            status,
+            reserved2,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_device.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_dma.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.length.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.flags2.to_le_bytes());
+        bytes[40..44].copy_from_slice(&self.kind_override.to_le_bytes());
+        bytes[44..48].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes[48..56].copy_from_slice(&self.dma_offset.to_le_bytes());
+        bytes[56..60].copy_from_slice(&self.status.to_le_bytes());
+        bytes[60..64].copy_from_slice(&self.reserved2.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos54 {
+    pub h_client: u32,
+    pub h_object: u32,
+    pub cmd: u32,
+    pub flags: u32,
+    pub params: u64,
+    pub params_size: u32,
+    pub status: u32,
+}
+impl Nvos54 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_OBJECT: usize = 4;
+    pub const OFFSET_CMD: usize = 8;
+    pub const OFFSET_FLAGS: usize = 12;
+    pub const OFFSET_PARAMS: usize = 16;
+    pub const OFFSET_PARAMS_SIZE: usize = 24;
+    pub const OFFSET_STATUS: usize = 28;
+}
+impl Wire for Nvos54 {
+    const SIZE: usize = 32;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_object = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let cmd = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let params = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let params_size = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_object,
+            cmd,
+            flags,
+            params,
+            params_size,
+            status,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.cmd.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.params.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.params_size.to_le_bytes());
+        bytes[28..32].copy_from_slice(&self.status.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos34 {
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_memory: u32,
+    pub flags: u32,
+    pub linear_address: u64,
+    pub status: u32,
+    pub reserved: u32,
+}
+impl Nvos34 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_DEVICE: usize = 4;
+    pub const OFFSET_H_MEMORY: usize = 8;
+    pub const OFFSET_FLAGS: usize = 12;
+    pub const OFFSET_LINEAR_ADDRESS: usize = 16;
+    pub const OFFSET_STATUS: usize = 24;
+    pub const OFFSET_RESERVED: usize = 28;
+}
+impl Wire for Nvos34 {
+    const SIZE: usize = 32;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_device = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_memory = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let linear_address = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let reserved = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_device,
+            h_memory,
+            flags,
+            linear_address,
+            status,
+            reserved,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_device.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.linear_address.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.status.to_le_bytes());
+        bytes[28..32].copy_from_slice(&self.reserved.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos47 {
+    pub h_client: u32,
+    pub h_device: u32,
+    pub h_dma: u32,
+    pub h_memory: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub dma_offset: u64,
+    pub size: u64,
+    pub status: u32,
+    pub reserved2: u32,
+}
+impl Nvos47 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_DEVICE: usize = 4;
+    pub const OFFSET_H_DMA: usize = 8;
+    pub const OFFSET_H_MEMORY: usize = 12;
+    pub const OFFSET_FLAGS: usize = 16;
+    pub const OFFSET_RESERVED: usize = 20;
+    pub const OFFSET_DMA_OFFSET: usize = 24;
+    pub const OFFSET_SIZE: usize = 32;
+    pub const OFFSET_STATUS: usize = 40;
+    pub const OFFSET_RESERVED2: usize = 44;
+}
+impl Wire for Nvos47 {
+    const SIZE: usize = 48;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_device = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_dma = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let h_memory = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let reserved = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let dma_offset = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let size = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let reserved2 = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_device,
+            h_dma,
+            h_memory,
+            flags,
+            reserved,
+            dma_offset,
+            size,
+            status,
+            reserved2,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_device.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_dma.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.dma_offset.to_le_bytes());
+        bytes[32..40].copy_from_slice(&self.size.to_le_bytes());
+        bytes[40..44].copy_from_slice(&self.status.to_le_bytes());
+        bytes[44..48].copy_from_slice(&self.reserved2.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos55 {
+    pub h_client: u32,
+    pub h_parent: u32,
+    pub h_object_new: u32,
+    pub h_client_src: u32,
+    pub h_object_src: u32,
+    pub reserved: u32,
+    pub status: u32,
+}
+impl Nvos55 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_PARENT: usize = 4;
+    pub const OFFSET_H_OBJECT_NEW: usize = 8;
+    pub const OFFSET_H_CLIENT_SRC: usize = 12;
+    pub const OFFSET_H_OBJECT_SRC: usize = 16;
+    pub const OFFSET_RESERVED: usize = 20;
+    pub const OFFSET_STATUS: usize = 24;
+}
+impl Wire for Nvos55 {
+    const SIZE: usize = 28;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_parent = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_object_new = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let h_client_src = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let h_object_src = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let reserved = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_parent,
+            h_object_new,
+            h_client_src,
+            h_object_src,
+            reserved,
+            status,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_parent.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_object_new.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.h_client_src.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.h_object_src.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.status.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos57 {
+    pub h_client: u32,
+    pub h_object: u32,
+    pub target: u32,
+    pub access_mask: u32,
+    pub share_type: u16,
+    pub action: u8,
+    pub reserved: u8,
+    pub status: u32,
+}
+impl Nvos57 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_OBJECT: usize = 4;
+    pub const OFFSET_TARGET: usize = 8;
+    pub const OFFSET_ACCESS_MASK: usize = 12;
+    pub const OFFSET_SHARE_TYPE: usize = 16;
+    pub const OFFSET_ACTION: usize = 18;
+    pub const OFFSET_RESERVED: usize = 19;
+    pub const OFFSET_STATUS: usize = 20;
+}
+impl Wire for Nvos57 {
+    const SIZE: usize = 24;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_object = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let target = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let access_mask = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let share_type = u16::from_le_bytes(bytes[16..18].try_into().unwrap());
+        let action = u8::from_le_bytes(bytes[18..19].try_into().unwrap());
+        let reserved = u8::from_le_bytes(bytes[19..20].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_object,
+            target,
+            access_mask,
+            share_type,
+            action,
+            reserved,
+            status,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_object.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.target.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.access_mask.to_le_bytes());
+        bytes[16..18].copy_from_slice(&self.share_type.to_le_bytes());
+        bytes[18..19].copy_from_slice(&self.action.to_le_bytes());
+        bytes[19..20].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.status.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos39 {
+    pub h_client: u32,
+    pub h_subdev: u32,
+    pub h_object_new: u32,
+    pub h_class: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub h_memory: u32,
+    pub offset: u64,
+    pub limit: u64,
+    pub status: u32,
+    pub reserved2: u32,
+}
+impl Nvos39 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_SUBDEV: usize = 4;
+    pub const OFFSET_H_OBJECT_NEW: usize = 8;
+    pub const OFFSET_H_CLASS: usize = 12;
+    pub const OFFSET_FLAGS: usize = 16;
+    pub const OFFSET_RESERVED: usize = 20;
+    pub const OFFSET_H_MEMORY: usize = 24;
+    pub const OFFSET_OFFSET: usize = 32;
+    pub const OFFSET_LIMIT: usize = 40;
+    pub const OFFSET_STATUS: usize = 48;
+    pub const OFFSET_RESERVED2: usize = 52;
+}
+impl Wire for Nvos39 {
+    const SIZE: usize = 56;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_subdev = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_object_new = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let h_class = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let reserved = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let h_memory = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let offset = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let limit = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        let reserved2 = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_subdev,
+            h_object_new,
+            h_class,
+            flags,
+            reserved,
+            h_memory,
+            offset,
+            limit,
+            status,
+            reserved2,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_subdev.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_object_new.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.h_class.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.flags.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.h_memory.to_le_bytes());
+        bytes[32..40].copy_from_slice(&self.offset.to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.limit.to_le_bytes());
+        bytes[48..52].copy_from_slice(&self.status.to_le_bytes());
+        bytes[52..56].copy_from_slice(&self.reserved2.to_le_bytes());
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Nvos49 {
+    pub h_client: u32,
+    pub h_channel: u32,
+    pub h_ctx_dma: u32,
+    pub status: u32,
+}
+impl Nvos49 {
+    pub const OFFSET_H_CLIENT: usize = 0;
+    pub const OFFSET_H_CHANNEL: usize = 4;
+    pub const OFFSET_H_CTX_DMA: usize = 8;
+    pub const OFFSET_STATUS: usize = 12;
+}
+impl Wire for Nvos49 {
+    const SIZE: usize = 16;
+    fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        check(bytes, Self::SIZE)?;
+        let h_client = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let h_channel = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let h_ctx_dma = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let status = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        Ok(Self {
+            h_client,
+            h_channel,
+            h_ctx_dma,
+            status,
+        })
+    }
+    fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> {
+        check(bytes, Self::SIZE)?;
+        bytes.fill(0);
+        bytes[0..4].copy_from_slice(&self.h_client.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.h_channel.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.h_ctx_dma.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.status.to_le_bytes());
         Ok(())
     }
@@ -716,6 +1369,102 @@ mod tests {
         assert_eq!(offset_of!(RmFree, h_parent), 4);
         assert_eq!(offset_of!(RmFree, h_object), 8);
         assert_eq!(offset_of!(RmFree, status), 12);
+        assert_eq!(size_of::<Nvos33>(), 56);
+        assert_eq!(align_of::<Nvos33>(), 8);
+        assert_eq!(offset_of!(Nvos33, h_client), 0);
+        assert_eq!(offset_of!(Nvos33, h_device), 4);
+        assert_eq!(offset_of!(Nvos33, h_memory), 8);
+        assert_eq!(offset_of!(Nvos33, flags), 12);
+        assert_eq!(offset_of!(Nvos33, offset), 16);
+        assert_eq!(offset_of!(Nvos33, length), 24);
+        assert_eq!(offset_of!(Nvos33, linear_address), 32);
+        assert_eq!(offset_of!(Nvos33, status), 40);
+        assert_eq!(offset_of!(Nvos33, flags2), 44);
+        assert_eq!(offset_of!(Nvos33, descriptor), 48);
+        assert_eq!(offset_of!(Nvos33, reserved), 52);
+        assert_eq!(size_of::<Nvos46>(), 64);
+        assert_eq!(align_of::<Nvos46>(), 8);
+        assert_eq!(offset_of!(Nvos46, h_client), 0);
+        assert_eq!(offset_of!(Nvos46, h_device), 4);
+        assert_eq!(offset_of!(Nvos46, h_dma), 8);
+        assert_eq!(offset_of!(Nvos46, h_memory), 12);
+        assert_eq!(offset_of!(Nvos46, offset), 16);
+        assert_eq!(offset_of!(Nvos46, length), 24);
+        assert_eq!(offset_of!(Nvos46, flags), 32);
+        assert_eq!(offset_of!(Nvos46, flags2), 36);
+        assert_eq!(offset_of!(Nvos46, kind_override), 40);
+        assert_eq!(offset_of!(Nvos46, reserved), 44);
+        assert_eq!(offset_of!(Nvos46, dma_offset), 48);
+        assert_eq!(offset_of!(Nvos46, status), 56);
+        assert_eq!(offset_of!(Nvos46, reserved2), 60);
+        assert_eq!(size_of::<Nvos54>(), 32);
+        assert_eq!(align_of::<Nvos54>(), 8);
+        assert_eq!(offset_of!(Nvos54, h_client), 0);
+        assert_eq!(offset_of!(Nvos54, h_object), 4);
+        assert_eq!(offset_of!(Nvos54, cmd), 8);
+        assert_eq!(offset_of!(Nvos54, flags), 12);
+        assert_eq!(offset_of!(Nvos54, params), 16);
+        assert_eq!(offset_of!(Nvos54, params_size), 24);
+        assert_eq!(offset_of!(Nvos54, status), 28);
+        assert_eq!(size_of::<Nvos34>(), 32);
+        assert_eq!(align_of::<Nvos34>(), 8);
+        assert_eq!(offset_of!(Nvos34, h_client), 0);
+        assert_eq!(offset_of!(Nvos34, h_device), 4);
+        assert_eq!(offset_of!(Nvos34, h_memory), 8);
+        assert_eq!(offset_of!(Nvos34, flags), 12);
+        assert_eq!(offset_of!(Nvos34, linear_address), 16);
+        assert_eq!(offset_of!(Nvos34, status), 24);
+        assert_eq!(offset_of!(Nvos34, reserved), 28);
+        assert_eq!(size_of::<Nvos47>(), 48);
+        assert_eq!(align_of::<Nvos47>(), 8);
+        assert_eq!(offset_of!(Nvos47, h_client), 0);
+        assert_eq!(offset_of!(Nvos47, h_device), 4);
+        assert_eq!(offset_of!(Nvos47, h_dma), 8);
+        assert_eq!(offset_of!(Nvos47, h_memory), 12);
+        assert_eq!(offset_of!(Nvos47, flags), 16);
+        assert_eq!(offset_of!(Nvos47, reserved), 20);
+        assert_eq!(offset_of!(Nvos47, dma_offset), 24);
+        assert_eq!(offset_of!(Nvos47, size), 32);
+        assert_eq!(offset_of!(Nvos47, status), 40);
+        assert_eq!(offset_of!(Nvos47, reserved2), 44);
+        assert_eq!(size_of::<Nvos55>(), 28);
+        assert_eq!(align_of::<Nvos55>(), 4);
+        assert_eq!(offset_of!(Nvos55, h_client), 0);
+        assert_eq!(offset_of!(Nvos55, h_parent), 4);
+        assert_eq!(offset_of!(Nvos55, h_object_new), 8);
+        assert_eq!(offset_of!(Nvos55, h_client_src), 12);
+        assert_eq!(offset_of!(Nvos55, h_object_src), 16);
+        assert_eq!(offset_of!(Nvos55, reserved), 20);
+        assert_eq!(offset_of!(Nvos55, status), 24);
+        assert_eq!(size_of::<Nvos57>(), 24);
+        assert_eq!(align_of::<Nvos57>(), 4);
+        assert_eq!(offset_of!(Nvos57, h_client), 0);
+        assert_eq!(offset_of!(Nvos57, h_object), 4);
+        assert_eq!(offset_of!(Nvos57, target), 8);
+        assert_eq!(offset_of!(Nvos57, access_mask), 12);
+        assert_eq!(offset_of!(Nvos57, share_type), 16);
+        assert_eq!(offset_of!(Nvos57, action), 18);
+        assert_eq!(offset_of!(Nvos57, reserved), 19);
+        assert_eq!(offset_of!(Nvos57, status), 20);
+        assert_eq!(size_of::<Nvos39>(), 56);
+        assert_eq!(align_of::<Nvos39>(), 8);
+        assert_eq!(offset_of!(Nvos39, h_client), 0);
+        assert_eq!(offset_of!(Nvos39, h_subdev), 4);
+        assert_eq!(offset_of!(Nvos39, h_object_new), 8);
+        assert_eq!(offset_of!(Nvos39, h_class), 12);
+        assert_eq!(offset_of!(Nvos39, flags), 16);
+        assert_eq!(offset_of!(Nvos39, reserved), 20);
+        assert_eq!(offset_of!(Nvos39, h_memory), 24);
+        assert_eq!(offset_of!(Nvos39, offset), 32);
+        assert_eq!(offset_of!(Nvos39, limit), 40);
+        assert_eq!(offset_of!(Nvos39, status), 48);
+        assert_eq!(offset_of!(Nvos39, reserved2), 52);
+        assert_eq!(size_of::<Nvos49>(), 16);
+        assert_eq!(align_of::<Nvos49>(), 4);
+        assert_eq!(offset_of!(Nvos49, h_client), 0);
+        assert_eq!(offset_of!(Nvos49, h_channel), 4);
+        assert_eq!(offset_of!(Nvos49, h_ctx_dma), 8);
+        assert_eq!(offset_of!(Nvos49, status), 12);
     }
     #[test]
     fn malformed_lengths_and_roundtrip() {
@@ -794,5 +1543,50 @@ mod tests {
         let mut out = [0; 16];
         value.encode(&mut out).unwrap();
         assert_eq!(RmFree::decode(&out).unwrap(), value);
+        assert!(Nvos33::decode(&[0; 55]).is_err());
+        let value = Nvos33::decode(&[0xa5; 56]).unwrap();
+        let mut out = [0; 56];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos33::decode(&out).unwrap(), value);
+        assert!(Nvos46::decode(&[0; 63]).is_err());
+        let value = Nvos46::decode(&[0xa5; 64]).unwrap();
+        let mut out = [0; 64];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos46::decode(&out).unwrap(), value);
+        assert!(Nvos54::decode(&[0; 31]).is_err());
+        let value = Nvos54::decode(&[0xa5; 32]).unwrap();
+        let mut out = [0; 32];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos54::decode(&out).unwrap(), value);
+        assert!(Nvos34::decode(&[0; 31]).is_err());
+        let value = Nvos34::decode(&[0xa5; 32]).unwrap();
+        let mut out = [0; 32];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos34::decode(&out).unwrap(), value);
+        assert!(Nvos47::decode(&[0; 47]).is_err());
+        let value = Nvos47::decode(&[0xa5; 48]).unwrap();
+        let mut out = [0; 48];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos47::decode(&out).unwrap(), value);
+        assert!(Nvos55::decode(&[0; 27]).is_err());
+        let value = Nvos55::decode(&[0xa5; 28]).unwrap();
+        let mut out = [0; 28];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos55::decode(&out).unwrap(), value);
+        assert!(Nvos57::decode(&[0; 23]).is_err());
+        let value = Nvos57::decode(&[0xa5; 24]).unwrap();
+        let mut out = [0; 24];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos57::decode(&out).unwrap(), value);
+        assert!(Nvos39::decode(&[0; 55]).is_err());
+        let value = Nvos39::decode(&[0xa5; 56]).unwrap();
+        let mut out = [0; 56];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos39::decode(&out).unwrap(), value);
+        assert!(Nvos49::decode(&[0; 15]).is_err());
+        let value = Nvos49::decode(&[0xa5; 16]).unwrap();
+        let mut out = [0; 16];
+        value.encode(&mut out).unwrap();
+        assert_eq!(Nvos49::decode(&out).unwrap(), value);
     }
 }

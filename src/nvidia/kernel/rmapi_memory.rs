@@ -14,14 +14,50 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
     pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
-    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, GpuSlotLedger,
-    PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
-    UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
+    DmaMapLedger, DmaMapRecord, FileMappingRecord, GpuSlotLedger, PinnedRangeCache, PinnedSources,
+    SysmemPageAttrs, SysmemPagePool, SysmemUncached, UvmCpuDmaLedger, UvmCpuDmaRecord,
+    UvmCpuDmaSlot,
 };
+use nv_rs_core::rmapi::file_context::{FileContext, FileMapError};
 use nv_rs_core::rmapi::memory::{Extent, MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
+use crate::foreign::{ForeignAlloc, ForeignBox};
 use crate::kernel_vec::KernelVec;
+
+// `kvzalloc`/`kvfree`, the kernel slab the foreign boxes live in.
+unsafe extern "C" {
+    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
+    fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+}
+
+/// The kernel allocator behind [`ForeignBox`] for C-held contexts.
+struct KvAlloc;
+
+impl ForeignAlloc for KvAlloc {
+    fn alloc(
+        bytes: core::num::NonZeroUsize,
+        align: core::num::NonZeroUsize,
+    ) -> Option<core::ptr::NonNull<u8>> {
+        // SAFETY: `kvzalloc` returns zeroed memory of `bytes` bytes or NULL.
+        let raw = core::ptr::NonNull::new(unsafe { nv_rs_uvm_kvzalloc(bytes.get()) })?.cast::<u8>();
+        if raw.as_ptr() as usize % align.get() != 0 {
+            // SAFETY: `raw` came from `nv_rs_uvm_kvzalloc` just above.
+            unsafe { nv_rs_uvm_kvfree(raw.as_ptr().cast()) };
+            return None;
+        }
+        Some(raw)
+    }
+
+    fn free(
+        ptr: core::ptr::NonNull<u8>,
+        _bytes: core::num::NonZeroUsize,
+        _align: core::num::NonZeroUsize,
+    ) {
+        // SAFETY: `ptr` came from `nv_rs_uvm_kvzalloc` and is freed once.
+        unsafe { nv_rs_uvm_kvfree(ptr.as_ptr().cast()) };
+    }
+}
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
@@ -181,7 +217,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
-    fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_ctl_fd_context(descriptor: i32) -> *mut c_void;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
@@ -386,9 +422,10 @@ impl OsMemory for KernelOs {
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
-        // SAFETY: node mutex held; C helper validates fd via fget/fput.
-        let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
-        (owner != 0).then_some(owner)
+        // SAFETY: node mutex held; C helper validates fd via fget/fput and the
+        // returned context stays live while the lock is held.
+        let context = unsafe { nv_rs_rmapi_os_ctl_fd_context(fd) };
+        unsafe { file_context_owner(context) }
     }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(
@@ -1134,7 +1171,7 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_for_each(
     };
     let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
     for rec in slots.iter().flatten() {
-        unsafe { cb(rec.ptr as *mut c_void, ctx) };
+        unsafe { cb(rec.ptr.get() as *mut c_void, ctx) };
     }
 }
 
@@ -1178,14 +1215,11 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
         DMA_MAP_COUNT = 0;
         DMA_MAP_NEEDS_SYNC_COUNT = 0;
     }
-    let file_maps = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
-    file_maps.clear_and_free();
 }
 
 static mut DMA_MAP_SLOTS: KernelVec<Option<DmaMapRecord>> = KernelVec::new();
 static mut DMA_MAP_COUNT: usize = 0;
 static mut DMA_MAP_NEEDS_SYNC_COUNT: usize = 0;
-static mut FILE_MAP_SLOTS: KernelVec<Option<FileMappingRecord>> = KernelVec::new();
 static mut GPU_SLOTS: GpuSlotLedger = GpuSlotLedger::new();
 
 #[unsafe(no_mangle)]
@@ -1356,7 +1390,7 @@ pub unsafe extern "C" fn nv_rs_dma_reg_entry_at(
         return false;
     };
     if !out_alloc_ptr.is_null() {
-        unsafe { *out_alloc_ptr = rec.alloc_ptr as *mut c_void };
+        unsafe { *out_alloc_ptr = rec.alloc_ptr.get() as *mut c_void };
     }
     if !out_dev_ptr.is_null() {
         unsafe { *out_dev_ptr = rec.dev_ptr as *mut c_void };
@@ -1436,110 +1470,181 @@ pub unsafe extern "C" fn nv_rs_dma_reg_for_each_alloc(
     });
 }
 
-fn insert_file_map(
-    mut insert: impl FnMut(&mut [Option<FileMappingRecord>]) -> Result<(), bool>,
-) -> i32 {
-    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
-    match insert(slots.as_mut_slice()) {
+type FileContextBox = ForeignBox<FileContext, KvAlloc>;
+
+/// `EINVAL`/`ENOMEM` for the file-context calls; C treats any non-zero as failure.
+const FILE_MAP_EINVAL: i32 = -22;
+const FILE_MAP_ENOMEM: i32 = -12;
+
+fn insert_result(result: Result<(), FileMapError>) -> i32 {
+    match result {
         Ok(()) => 0,
-        Err(true) => 1,
-        Err(false) => {
-            if slots.push(None).is_none() {
-                return -12;
-            }
-            match insert(slots.as_mut_slice()) {
-                Ok(()) => 0,
-                Err(true) => 1,
-                Err(false) => -12,
-            }
-        }
+        Err(FileMapError::InUse) => 1,
+        Err(FileMapError::Invalid) => FILE_MAP_EINVAL,
     }
 }
 
-/// Inserts a system-memory file mapping context for `owner`.
-/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+unsafe fn file_context_mut<'a>(context: *mut c_void) -> Option<&'a mut FileContext> {
+    // SAFETY: the caller guarantees a live context pointer and exclusive access
+    // for the call (the C shim holds the node lock).
+    unsafe { FileContextBox::borrow_mut(context) }
+}
+
+/// The owner token of a live C-held file context. `None` for null or a pointer
+/// that cannot be borrowed.
+///
+/// # Safety
+/// `context` must be null or a live pointer from `nv_rs_file_context_new`.
+pub(crate) unsafe fn file_context_owner(context: *mut c_void) -> Option<u64> {
+    // SAFETY: the caller guarantees a live context pointer.
+    unsafe { FileContextBox::borrow(context) }.map(FileContext::owner)
+}
+
+/// Allocates the Rust half of one open file and stores its opaque pointer in
+/// `*out`. Returns 0, `-EINVAL`, or `-ENOMEM`.
+///
+/// # Safety
+/// `out` must be valid for one pointer write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_context_new(owner: u64, out: *mut *mut c_void) -> i32 {
+    if out.is_null() || owner == 0 {
+        return FILE_MAP_EINVAL;
+    }
+    let Some(context) = FileContextBox::new(FileContext::new(owner)) else {
+        return FILE_MAP_ENOMEM;
+    };
+    // SAFETY: checked non-null above; the caller owns the slot.
+    unsafe { out.write(context.into_foreign()) };
+    0
+}
+
+/// Frees the Rust half of one open file. A null pointer is a no-op.
+///
+/// # Safety
+/// `context` must be null or a pointer from `nv_rs_file_context_new` that has
+/// not been freed, and no reference into it may be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_context_free(context: *mut c_void) {
+    // SAFETY: the caller hands the one pointer back exactly once.
+    drop(unsafe { FileContextBox::from_foreign(context) });
+}
+
+/// Attaches a system-memory mapping. 0, 1 (`STATE_IN_USE`), or `-EINVAL`.
+///
+/// # Safety
+/// `context` must be a live pointer from `nv_rs_file_context_new`, exclusively
+/// borrowed for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
-    owner: u64,
+    context: *mut c_void,
     alloc_ptr: *mut c_void,
     page_index: u64,
     protection: u32,
     caching: u32,
 ) -> i32 {
-    insert_file_map(|slots| {
-        FileMappingLedger::insert_alloc(
-            slots,
-            owner,
-            alloc_ptr as usize,
-            page_index,
-            protection,
-            caching,
-        )
-    })
+    let Some(context) = (unsafe { file_context_mut(context) }) else {
+        return FILE_MAP_EINVAL;
+    };
+    insert_result(context.insert_alloc(alloc_ptr as usize, page_index, protection, caching))
 }
 
-/// Inserts a BAR0/BAR1 IO file mapping context for `owner`.
-/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+/// Attaches a BAR0/BAR1 IO mapping with its lease key. 0, 1, or `-EINVAL`.
+///
+/// # Safety
+/// `context` must be a live pointer from `nv_rs_file_context_new`, exclusively
+/// borrowed for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_insert_io(
-    owner: u64,
+    context: *mut c_void,
     io_phys: u64,
     io_bytes: u64,
+    key: u64,
     protection: u32,
     caching: u32,
 ) -> i32 {
-    insert_file_map(|slots| {
-        FileMappingLedger::insert_io(slots, owner, io_phys, io_bytes, protection, caching)
-    })
+    let Some(context) = (unsafe { file_context_mut(context) }) else {
+        return FILE_MAP_EINVAL;
+    };
+    insert_result(context.insert_io(io_phys, io_bytes, key, protection, caching))
 }
 
-/// Inserts a scatter-gather BAR1 IO file mapping context for `owner`.
-/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+/// Attaches a scatter-gather BAR1 IO mapping. 0, 1, or `-EINVAL`.
+///
+/// # Safety
+/// `context` must be a live pointer from `nv_rs_file_context_new`, exclusively
+/// borrowed for the call, and `scatter_ptr` must stay owned by C.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_insert_io_scatter(
-    owner: u64,
+    context: *mut c_void,
     scatter_ptr: *mut c_void,
     io_bytes: u64,
     protection: u32,
     caching: u32,
 ) -> i32 {
-    insert_file_map(|slots| {
-        FileMappingLedger::insert_io_scatter(
-            slots,
-            owner,
-            scatter_ptr as usize,
-            io_bytes,
-            protection,
-            caching,
-        )
-    })
+    let Some(context) = (unsafe { file_context_mut(context) }) else {
+        return FILE_MAP_EINVAL;
+    };
+    insert_result(context.insert_io_scatter(scatter_ptr as usize, io_bytes, protection, caching))
 }
 
+/// Copies the mapping record out. `false` when there is none.
+///
+/// # Safety
+/// `context` must be a live pointer from `nv_rs_file_context_new`; `out` must
+/// be null or valid for one write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_file_map_get(owner: u64, out: *mut FileMappingRecord) -> bool {
-    let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
-    match FileMappingLedger::get(slots.as_slice(), owner) {
-        Some(rec) => {
-            if !out.is_null() {
-                unsafe { *out = rec };
-            }
-            true
-        }
-        None => false,
+pub unsafe extern "C" fn nv_rs_file_map_get(
+    context: *mut c_void,
+    out: *mut FileMappingRecord,
+) -> bool {
+    // SAFETY: the caller guarantees the context is live and shared-borrowable.
+    let Some(record) = (unsafe { FileContextBox::borrow(context) }).and_then(FileContext::mapping)
+    else {
+        return false;
+    };
+    if !out.is_null() {
+        // SAFETY: checked non-null; the caller owns the storage.
+        unsafe { out.write(record) };
     }
+    true
 }
 
+/// Takes the mapping record out, once. `false` when there is none.
+///
+/// # Safety
+/// `context` must be a live pointer from `nv_rs_file_context_new`, exclusively
+/// borrowed for the call; `out` must be null or valid for one write.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRecord) -> bool {
-    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
-    match FileMappingLedger::remove(slots.as_mut_slice(), owner) {
-        Some(rec) => {
-            if !out.is_null() {
-                unsafe { *out = rec };
-            }
-            true
-        }
-        None => false,
+pub unsafe extern "C" fn nv_rs_file_map_take(
+    context: *mut c_void,
+    out: *mut FileMappingRecord,
+) -> bool {
+    let Some(context) = (unsafe { file_context_mut(context) }) else {
+        return false;
+    };
+    let Some(record) = context.take() else {
+        return false;
+    };
+    if !out.is_null() {
+        // SAFETY: checked non-null; the caller owns the storage.
+        unsafe { out.write(record) };
+    }
+    true
+}
+
+/// Removes the mapping and returns the C-owned pointer to free, or NULL.
+///
+/// # Safety
+/// `context` must be a live pointer from `nv_rs_file_context_new`, exclusively
+/// borrowed for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_remove(context: *mut c_void) -> *mut c_void {
+    let Some(context) = (unsafe { file_context_mut(context) }) else {
+        return ptr::null_mut();
+    };
+    match context.take() {
+        Some(record) if !record.is_io => record.alloc_ptr as *mut c_void,
+        _ => ptr::null_mut(),
     }
 }
 
@@ -1564,6 +1669,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     let taken =
         crate::gsp_route::bar1_take_lease(gpu, phys, bytes).unwrap_or(Ok(nv_rs_abi::Bar1Lease {
             gpu,
+            key: 0,
             offset: phys,
             io_phys: crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + phys),
             bytes,
@@ -1571,6 +1677,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     #[cfg(nv_rs_edu_guest)]
     let taken: Result<nv_rs_abi::Bar1Lease, NvStatus> = Ok(nv_rs_abi::Bar1Lease {
         gpu,
+        key: 0,
         offset: phys,
         io_phys: 0,
         bytes,
@@ -1585,38 +1692,30 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
     }
 }
 
-/// Ends a lease returned by `nv_rs_rmapi_bar1_take`. `gpu`, `io_phys` and `bytes`
-/// must be the values from that lease; any other address is ignored. The caller holds
-/// the node lock.
+/// Ends a lease returned by `nv_rs_rmapi_bar1_take` by its generation-checked
+/// `LeaseKey`. A zero key is a non-BAR1 mapping and is a no-op; a stale or
+/// double-given key returns `INVALID_STATE`. The caller holds the node lock.
 ///
 /// # Safety
-/// `io_phys` and `bytes` must name a live lease returned by
-/// `nv_rs_rmapi_bar1_take`, and the caller must hold the node lock.
+/// `key` must be a live key returned by `nv_rs_rmapi_bar1_take` (or zero), and
+/// the caller must hold the node lock.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
+pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(key: u64) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let lease = nv_rs_abi::Bar1Lease {
-            gpu,
-            offset: 0,
-            io_phys,
-            bytes,
-        };
-        crate::gsp_route::bar1_give_lease(lease);
+        match crate::gsp_route::bar1_give_key(nv_rs_abi::LeaseKey(key)) {
+            Ok(()) => 0,
+            Err(status) => status.0,
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        // The guest take path hands out io_phys 0 only; no BAR1 window exists there.
-        let _ = (gpu, io_phys, bytes);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_file_map_remove(owner: u64) -> *mut c_void {
-    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
-    match FileMappingLedger::remove(slots.as_mut_slice(), owner) {
-        Some(rec) if !rec.is_io => rec.alloc_ptr as *mut c_void,
-        _ => ptr::null_mut(),
+        // The guest take path hands out key 0 only; a real key cannot exist here.
+        if key == 0 {
+            0
+        } else {
+            nv_rs_core::rmapi::status::INVALID_ARGUMENT.0
+        }
     }
 }
 

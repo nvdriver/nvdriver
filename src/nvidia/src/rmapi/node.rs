@@ -26,7 +26,9 @@ use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects,
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::{self, GpuTable, EINVAL, ENOMEM};
-use nv_rs_abi::NvStatus;
+use nv_rs_abi::{
+    NvStatus, Nvos33, Nvos34, Nvos39, Nvos46, Nvos47, Nvos49, Nvos54, Nvos55, Nvos57, RmFree, Wire,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "release the MAP pin or transfer it to pending cleanup"]
@@ -394,13 +396,25 @@ pub struct Nested {
 pub const CHANNEL_LIST_MAX: u32 = 0x1000;
 
 fn control_request(top: &[u8]) -> Control {
+    let Ok(request) = Nvos54::decode(top) else {
+        // `escape::route` already accepted exactly this size; keep a caller-owned
+        // fallback instead of panicking on a block that cannot be decoded.
+        return Control {
+            client: 0,
+            object: 0,
+            cmd: 0,
+            flags: 0,
+            params_size: 0,
+            pointer_nonnull: false,
+        };
+    };
     Control {
-        client: word(top, 0),
-        object: word(top, 4),
-        cmd: word(top, 8),
-        flags: word(top, 12),
-        params_size: word(top, 24),
-        pointer_nonnull: quad(top, 16) != 0,
+        client: request.h_client,
+        object: request.h_object,
+        cmd: request.cmd,
+        flags: request.flags,
+        params_size: request.params_size,
+        pointer_nonnull: request.params != 0,
     }
 }
 
@@ -1134,11 +1148,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         caller: &Caller,
         top: &mut [u8],
     ) -> NvStatus {
-        let dst_client = word(top, 0);
-        let dst_parent = word(top, 4);
-        let mut dst_handle = word(top, 8);
-        let src_client = word(top, 12);
-        let src_handle = word(top, 16);
+        let Ok(dup) = Nvos55::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let dst_client = dup.h_client;
+        let dst_parent = dup.h_parent;
+        let mut dst_handle = dup.h_object_new;
+        let src_client = dup.h_client_src;
+        let src_handle = dup.h_object_src;
         let Some(src_entry) = self.classes.find(src_client, src_handle) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -1233,28 +1250,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
     fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
-        let client = word(top, 0);
-        let handle = word(top, 4);
-        // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
-        // type (u16 @ +16), action (u8 @ +18; +19 is padding).
-        let target = word(top, 8);
-        let type_action = word(top, 16);
-        let share_type = (type_action & 0xffff) as u16;
-        let action = ((type_action >> 16) & 0xff) as u16;
-        self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+        let Ok(share) = Nvos57::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        self.server.share_resource(
+            caller,
+            share.h_client,
+            share.h_object,
+            share.target,
+            share.share_type,
+            u16::from(share.action),
+        )
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
     fn map_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &mut [u8]) -> NvStatus {
-        let (client, device, handle) = (word(top, 0), word(top, 4), word(top, 8));
-        let (mut offset, mut length) = (quad(top, 16), quad(top, 24));
+        let Ok(map) = Nvos33::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let (client, device, handle) = (map.h_client, map.h_device, map.h_memory);
+        let (mut offset, mut length) = (map.offset, map.length);
         let is_kernel = caller.is_kernel();
-        let descriptor = if is_kernel { 0 } else { word(top, 48) as i32 };
-        let sent = word(top, 44);
+        let descriptor = if is_kernel { 0 } else { map.descriptor as i32 };
+        let sent = map.flags2;
         // The dispatcher forces the caching type to the default before the call.
-        set_word(top, 44, memory::map_flags_sent(sent));
+        set_word(top, Nvos33::OFFSET_FLAGS2, memory::map_flags_sent(sent));
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
@@ -1376,8 +1397,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(address) => address,
                         Err(status) => return status,
                     };
-                    top[32..40].copy_from_slice(&address.to_le_bytes());
-                    set_word(top, 44, flags);
+                    set_quad(top, Nvos33::OFFSET_LINEAR_ADDRESS, address);
+                    set_word(top, Nvos33::OFFSET_FLAGS2, flags);
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
                         memory: handle,
@@ -1408,8 +1429,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(address) => address,
                     Err(status) => return status,
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
-                set_word(top, 44, flags);
+                set_quad(top, Nvos33::OFFSET_LINEAR_ADDRESS, address);
+                set_word(top, Nvos33::OFFSET_FLAGS2, flags);
                 // rm_create_mmap_context: the page of the allocation behind the address,
                 // then the context the later mmap consumes.
                 let base = address & !0xfff;
@@ -1532,13 +1553,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_quad(top, Nvos33::OFFSET_LINEAR_ADDRESS, address);
                 if target.kind == Kind::Channel {
-                    set_word(top, 44, flags);
+                    set_word(top, Nvos33::OFFSET_FLAGS2, flags);
                 } else {
                     // A BAR1 mapping is reflected and write-combined (observed on the original:
                     // the workload's request 0xc0000 comes back as 0x010d0000).
-                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                    set_word(
+                        top,
+                        Nvos33::OFFSET_FLAGS2,
+                        flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15,
+                    );
                 }
                 let record = memory::Mapping {
                     client,
@@ -1596,10 +1621,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_quad(top, Nvos33::OFFSET_LINEAR_ADDRESS, address);
                 // Register mappings return caching type 6 (default/uncached; observed on
                 // 0xc361 and 0x90e6 in rmapi-userspace.md).
-                set_word(top, 44, flags & !(7 << 23) | (6 << 23));
+                set_word(top, Nvos33::OFFSET_FLAGS2, flags & !(7 << 23) | (6 << 23));
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
@@ -1620,7 +1645,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `NV_ESC_RM_UNMAP_MEMORY` (NVOS34): the mapping is named by the object and the
     /// address; the device handle and the flags of the request are not looked at.
     fn unmap_memory(&mut self, os: &mut dyn OsMemory, caller: &Caller, top: &[u8]) -> NvStatus {
-        let (client, handle, address) = (word(top, 0), word(top, 8), quad(top, 16));
+        let Ok(unmap) = Nvos34::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let (client, handle, address) = (unmap.h_client, unmap.h_memory, unmap.linear_address);
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
@@ -1706,21 +1734,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         caller: &Caller,
         top: &mut [u8],
     ) -> NvStatus {
-        let client = word(top, 0);
-        let dma = word(top, 8);
-        let handle = word(top, 12);
+        let Ok(map) = Nvos46::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let client = map.h_client;
+        let dma = map.h_dma;
+        let handle = map.h_memory;
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
         if self.server.object(client, handle).is_none() {
             return status::OBJECT_NOT_FOUND;
         }
-        let mem_offset = quad(top, 0x10);
-        let req_len = quad(top, 0x18);
-        let flags = word(top, 0x20);
-        let _flags2 = word(top, 0x24);
-        let kind_override = word(top, 0x28);
-        let in_va = quad(top, 0x30);
+        let mem_offset = map.offset;
+        let req_len = map.length;
+        let flags = map.flags;
+        let _flags2 = map.flags2;
+        let kind_override = map.kind_override;
+        let in_va = map.dma_offset;
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
@@ -1734,7 +1765,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        let dev_handle = word(top, 4);
+        let dev_handle = map.h_device;
         let explicit_dma_gpu = self
             .classes
             .memory
@@ -3054,7 +3085,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let pending_client = if plan.dma_sparse { plan.client } else { 0 };
         let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
         if st == status::OK {
-            top[0x30..0x38].copy_from_slice(&plan.out_va.to_le_bytes());
+            set_quad(top, Nvos46::OFFSET_DMA_OFFSET, plan.out_va);
             if plan.map_len_aligned != 0 {
                 let record = crate::rmapi::gpu::DmaMapRecord {
                     client: plan.client,
@@ -3298,14 +3329,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         caller: &Caller,
         top: &[u8],
     ) -> NvStatus {
-        let client = word(top, 0);
+        let Ok(unmap) = Nvos47::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let client = unmap.h_client;
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        let dma = word(top, 8);
-        let memory = word(top, 12);
-        let in_va = quad(top, 0x18);
-        let size = quad(top, 0x20);
+        let dma = unmap.h_dma;
+        let memory = unmap.h_memory;
+        let in_va = unmap.dma_offset;
+        let size = unmap.size;
         let (va_space_handle, virt_range) =
             match self.classes.memory.find(client, dma).map(|m| m.backing) {
                 Some(Backing::Virtual { space, range, .. }) => (space, range),
@@ -4037,17 +4071,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         caller: &Caller,
         top: &mut [u8],
     ) -> NvStatus {
-        let h_client = word(top, 0);
+        let Ok(dma) = Nvos39::decode(top) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let h_client = dma.h_client;
         if self.server.client_owner(h_client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
-        let h_subdev = word(top, 4);
-        let h_new = word(top, 8);
-        let h_class = word(top, 12);
-        let flags = word(top, 16);
-        let h_memory = word(top, 24);
-        let offset = quad(top, 32);
-        let limit = quad(top, 40);
+        let h_subdev = dma.h_subdev;
+        let h_new = dma.h_object_new;
+        let h_class = dma.h_class;
+        let flags = dma.flags;
+        let h_memory = dma.h_memory;
+        let offset = dma.offset;
+        let limit = dma.limit;
         let Some(mem_obj) = self.server.object(h_client, h_memory) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -4636,8 +4673,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
-                let client_h = word(top, 0);
-                let obj_h = word(top, 8);
+                let Ok(free) = RmFree::decode(top) else {
+                    return status::INVALID_ARGUMENT.0 as i32;
+                };
+                let client_h = free.h_root;
+                let obj_h = free.h_object;
                 let rm_group = bound
                     .classes
                     .channels
@@ -4826,9 +4866,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // requires a valid `hChannel` (+0x04) and returns NOT_SUPPORTED while hardware display
             // hash-table bind is unavailable.
             escape::RM_BIND_CONTEXT_DMA => {
-                let h_client = word(top, 0);
-                let h_channel = word(top, 4);
-                let h_ctx_dma = word(top, 8);
+                let Ok(bind) = Nvos49::decode(top) else {
+                    return status::INVALID_ARGUMENT.0 as i32;
+                };
+                let h_client = bind.h_client;
+                let h_channel = bind.h_channel;
+                let h_ctx_dma = bind.h_ctx_dma;
                 if self.server.client_owner(h_client) != Some(caller.owner) {
                     status::INVALID_CLIENT
                 } else {

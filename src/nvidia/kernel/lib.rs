@@ -41,9 +41,11 @@ mod fifo_methods;
 mod fifo_ramfc;
 #[allow(dead_code)]
 mod fifo_reset;
-#[allow(dead_code)]
 mod firmware;
 mod firmware_pack;
+#[allow(dead_code)]
+#[path = "../../common/foreign/lib.rs"]
+mod foreign;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x;
 #[cfg(not(nv_rs_edu_guest))]

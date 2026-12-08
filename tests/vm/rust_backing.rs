@@ -19,6 +19,8 @@ mod dma;
 mod fifo_bringup;
 #[path = "../../src/nvidia/kernel/firmware_pack.rs"]
 mod firmware_pack;
+#[path = "../../src/common/foreign/lib.rs"]
+mod foreign;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]
