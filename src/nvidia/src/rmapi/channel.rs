@@ -455,6 +455,11 @@ pub trait Engine {
     /// (0x80030001 for the default timeslice and one channel). BAR2 write. Level 6.
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus;
 
+    /// Schedule a device-owned channel directly, retaining the RM group for preemption.
+    fn runlist_standalone(&mut self, gpu: u32, _group: u32, entry: [u32; 4]) -> NvStatus {
+        self.runlist_channel(gpu, entry)
+    }
+
     /// One 16-byte channel entry: `[USERD_LO | USERD_TARGET << 6 | INST_TARGET << 4 |
     /// RUNQUEUE << 1, USERD_HI, INST_LO | channel, INST_HI]`. BAR2 write. Level 6.
     fn runlist_channel(&mut self, gpu: u32, entry: [u32; 4]) -> NvStatus;
@@ -1379,6 +1384,7 @@ impl RunlistFallbackSlot {
 
 #[derive(Clone, Copy)]
 struct RunlistGroupScratch {
+    standalone: bool,
     header: [u32; 4],
     id: u32,
     interleave_level: u8,
@@ -2789,10 +2795,12 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_CLASS;
         }
         // GM107 and GP104 advertise these classes, but have no supported video constructor.
+        // GP107 supports Pascal NVENC (`0xc2b7`) through `video_object_alloc`.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
-        ) {
+            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104
+        ) || (request.class == CLASS_NVENC_GP104 && !engine.uses_gp107_ramfc(ch_gpu))
+        {
             return status::NOT_SUPPORTED;
         }
         // kfifoRunlistSetIdByEngine.
@@ -2847,7 +2855,10 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if matches!(
+            request.class,
+            CLASS_NVDEC | CLASS_NVENC_GP104 | CLASS_NVENC
+        ) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
@@ -2947,6 +2958,10 @@ impl<A: RmAlloc> Table<A> {
         (low_mult, med_mult, high_mult)
     }
 
+    fn standalone_entry(encoder: bool, count: usize, rm_group: u32) -> bool {
+        encoder && count == 1 && rm_group != 0
+    }
+
     fn emit_runlist_group(
         &self,
         engine: &mut dyn Engine,
@@ -2960,12 +2975,20 @@ impl<A: RmAlloc> Table<A> {
             .filter(listed)
             .count();
         let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-        let result = engine.runlist_group(
-            gpu,
-            image::runlist_header(timeout, scale, count as u32, group.id),
-        );
-        if result != status::OK {
-            return result;
+        let encoder =
+            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
+        let standalone = self
+            .members(group.client, group.handle)
+            .find(listed)
+            .is_some_and(|ch| Self::standalone_entry(encoder, count, ch.rm_group));
+        if !standalone {
+            let result = engine.runlist_group(
+                gpu,
+                image::runlist_header(timeout, scale, count as u32, group.id),
+            );
+            if result != status::OK {
+                return result;
+            }
         }
         let mut prev_ch: Option<u32> = None;
         loop {
@@ -2990,7 +3013,11 @@ impl<A: RmAlloc> Table<A> {
             ) else {
                 return status::INVALID_STATE;
             };
-            let result = engine.runlist_channel(gpu, entry);
+            let result = if standalone {
+                engine.runlist_standalone(gpu, group.id, entry)
+            } else {
+                engine.runlist_channel(gpu, entry)
+            };
             if result != status::OK {
                 return result;
             }
@@ -3043,6 +3070,13 @@ impl<A: RmAlloc> Table<A> {
         group: &RunlistGroupScratch,
         channels: &[RunlistChannelScratch],
     ) -> NvStatus {
+        if group.standalone {
+            return engine.runlist_standalone(
+                gpu,
+                group.id,
+                channels[group.ch_start as usize].entry,
+            );
+        }
         let result = engine.runlist_group(gpu, group.header);
         if result != status::OK {
             return result;
@@ -3220,6 +3254,8 @@ impl<A: RmAlloc> Table<A> {
         let mut groups_scratch: DynVec<RunlistGroupScratch, A> = DynVec::new();
         let mut channels_scratch: DynVec<RunlistChannelScratch, A> = DynVec::new();
         let mut scratch_ok = true;
+        let encoder =
+            engine.uses_gp107_ramfc(gpu) && engine.engine_runlist(gpu, 0x1b) == Some(runlist);
 
         for group in self.groups.iter().flatten() {
             if group.gpu != gpu {
@@ -3227,11 +3263,13 @@ impl<A: RmAlloc> Table<A> {
             }
             let ch_start = channels_scratch.len();
             let mut ch_count = 0usize;
+            let mut standalone = false;
             for ch in self.members(group.client, group.handle) {
                 if !ch.on_runlist || ch.runlist != runlist {
                     continue;
                 }
                 ch_count += 1;
+                standalone = Self::standalone_entry(encoder, ch_count, ch.rm_group);
                 if scratch_ok {
                     let Some(entry) = image::runlist_entry_with_aperture(
                         ch.userd,
@@ -3259,6 +3297,7 @@ impl<A: RmAlloc> Table<A> {
                 );
                 let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
                 if !groups_scratch.try_push(RunlistGroupScratch {
+                    standalone,
                     header: image::runlist_header(timeout, scale, ch_count as u32, group.id),
                     id: group.id,
                     interleave_level: group.interleave_level,
@@ -3270,7 +3309,7 @@ impl<A: RmAlloc> Table<A> {
             }
             min_il = min_il.min(group.interleave_level);
             max_il = max_il.max(group.interleave_level);
-            let group_entries = 1usize + ch_count;
+            let group_entries = usize::from(!standalone) + ch_count;
             uniform_entries = uniform_entries.saturating_add(group_entries);
             match group.interleave_level {
                 0 => {

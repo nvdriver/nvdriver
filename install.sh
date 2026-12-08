@@ -268,7 +268,7 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
     missing_families=(all)
   fi
   missing_gp107=()
-  for pack in gp107-acr gp107-pmu; do
+  for pack in gp107-acr gp107-pmu gp107-nvenc; do
     if [ ! -f "$pre_gsp_dir/$pack.fw" ]; then
       missing_gp107+=("$pack")
     fi
@@ -291,7 +291,8 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
         done
         if [ -f "$pre_gsp_dir/gv100.fw" ] &&
            [ -f "$pre_gsp_dir/gp107-acr.fw" ] &&
-           [ -f "$pre_gsp_dir/gp107-pmu.fw" ]; then
+           [ -f "$pre_gsp_dir/gp107-pmu.fw" ] &&
+           [ -f "$pre_gsp_dir/gp107-nvenc.fw" ]; then
           break
         fi
       fi

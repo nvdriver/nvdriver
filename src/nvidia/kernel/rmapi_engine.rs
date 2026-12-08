@@ -6110,6 +6110,15 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    fn set_encoder_scheduler_mask(&self, mask: u32) -> Result<(), NvStatus> {
+        self.pci_write32_checked(SCHED_DISABLE_REG, mask)?;
+        self.flush_bus_checked()?;
+        if self.read_pri_register(SCHED_DISABLE_REG as u32) == Some(mask) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        }
+    }
     fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> bool {
         for _ in 0..50_000 {
             let Some(value) = self.read_pri_register(reg as u32) else {
@@ -8018,9 +8027,9 @@ impl Engine for LiveEngine {
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
             0x13 => Some(1),
-            // The signed GP107 CUDA path has no verified encoder runlist or
-            // firmware setup. Reject encoder allocation before submitting DMA.
-            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => None,
+            0x1b..=0x1d if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp107)) => {
+                (engine == 0x1b && self.gp107_graphics.as_ref()?.encoder_ready).then_some(2)
+            }
             0x1b => Some(2),
             0x26 => Some(3),
             0x1c => Some(4),
@@ -8707,6 +8716,14 @@ impl Engine for LiveEngine {
         st
     }
 
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        let chid = entry[2] & 0xfff;
+        if !self.record_tsg(group, self.runlist_active as u8, chid) {
+            return status::NO_MEMORY;
+        }
+        self.runlist_channel(gpu, entry)
+    }
+
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
             let words = if self.arch_mode.is_pascal() {
@@ -8935,7 +8952,7 @@ impl Engine for LiveEngine {
         channel: u32,
         runlist: u32,
         instance: Instance,
-        _class: u32,
+        class: u32,
     ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::OK;
@@ -8946,15 +8963,45 @@ impl Engine for LiveEngine {
         //    (0xac |= 0x1_0000), so a bus-loss or preemption timeout never leaks `ctx_phys`
         //    or leaves orphaned page-table entries.
         let rl_bit = 1u32 << (runlist & 31);
-        let sched = self.rd32(SCHED_DISABLE_REG);
-        if sched == u32::MAX {
-            return NvStatus(0x65); // NV_ERR_TIMEOUT
+        let nvenc0 = self.arch_mode == EngineArchMode::Pascal(ChipId::Gp107)
+            && class == nv_rs_core::rmapi::channel::CLASS_NVENC_GP104
+            && runlist == 2;
+        let sched = if nvenc0 {
+            match self.pci_read32_checked(SCHED_DISABLE_REG) {
+                Ok(mask) if mask != u32::MAX && mask >> 20 != 0xbad => mask,
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+        } else {
+            let mask = self.rd32(SCHED_DISABLE_REG);
+            if mask == u32::MAX {
+                return NvStatus(0x65); // NV_ERR_TIMEOUT
+            }
+            mask
+        };
+        if nvenc0 {
+            // Teardown must drain this runlist even if setup loses BAR0 before
+            // the channel or its engine object can be published.
+            self.used_runlists |= rl_bit;
+            if let Err(st) = self.set_encoder_scheduler_mask(sched | rl_bit)
+                .and_then(|()| self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit))
+            {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(st);
+            }
+        } else {
+            self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
+            self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         }
-        self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-        self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
         let mut preempted = false;
         for _ in 0..50_000 {
-            let v = self.rd32(RUNLIST_PREEMPT_REG);
+            let v = if nvenc0 {
+                let Some(value) = self.read_pri_register(RUNLIST_PREEMPT_REG as u32) else {
+                    break;
+                };
+                value
+            } else {
+                self.rd32(RUNLIST_PREEMPT_REG)
+            };
             if v == u32::MAX {
                 break;
             }
@@ -8965,6 +9012,9 @@ impl Engine for LiveEngine {
             unsafe { nv_rs_os_busy_us(1) };
         }
         if !preempted {
+            if nvenc0 {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(NvStatus(0x65));
+            }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
                 self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
@@ -8975,6 +9025,9 @@ impl Engine for LiveEngine {
         // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
+            if nvenc0 {
+                return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
+            }
             let cur_sched = self.rd32(SCHED_DISABLE_REG);
             if cur_sched != u32::MAX {
                 self.wr32(SCHED_DISABLE_REG, cur_sched & !rl_bit);
@@ -9007,10 +9060,33 @@ impl Engine for LiveEngine {
         } else {
             ((ctx_phys as u32) & !0xfff, ((ctx_phys >> 32) as u32) & 0xff)
         };
+        if nvenc0 {
+            // _nv027695rm selects the NVENC0 context slot for engine 0xe97b6c00.
+            // Keep scheduling disabled on an ambiguous write to either half.
+            let slot = instance.address + 0x290;
+            let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
+            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
+                return st;
+            }
+            if let Err(st) = self.flush_bus_checked() {
+                return st;
+            }
+            match self.pramin_read64_checked(slot) {
+                Ok(value) if value == pointer => {}
+                Ok(_) => return status::INVALID_STATE,
+                Err(st) => return st,
+            }
+        }
         self.pramin_write32(instance.address + 0x210, wfi_lo);
         self.pramin_write32(instance.address + 0x214, wfi_hi);
         let ramfc_ac = self.pramin_read32(instance.address + 0xac);
         self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
+        if nvenc0 {
+            return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            };
+        }
         self.flush_bus();
         self.wr32(SCHED_DISABLE_REG, sched & !rl_bit);
         self.flush_bus();
@@ -11202,6 +11278,13 @@ impl Engine for LiveEnginePool {
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn runlist_standalone(&mut self, gpu: u32, group: u32, entry: [u32; 4]) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.runlist_standalone(gpu, group, entry),
             None => status::INVALID_STATE,
         }
     }
