@@ -701,11 +701,73 @@ class RunQemuTimeoutTests(unittest.TestCase):
         self.assertEqual(
             helper_calls,
             [
+                ["sudo", "-n", "kill", "-0", str(os.getpid())],
                 ["sudo", "-n", "kill", f"-{vfio.signal.SIGTERM.value}", "--", "-4242"],
                 ["sudo", "-n", "pkill", "-KILL", "-P", "4242"],
                 ["sudo", "-n", "kill", f"-{vfio.signal.SIGKILL.value}", "--", "-4242"],
             ],
         )
+
+    def test_sudo_preflight_refuses_launch_without_kill_privilege(self) -> None:
+        denied = subprocess.CompletedProcess(
+            ["sudo", "-n", "kill", "-0", str(os.getpid())],
+            1,
+            "",
+            "sudo: a password is required",
+        )
+        with (
+            mock.patch.object(vfio.os, "geteuid", return_value=1000),
+            mock.patch.object(vfio.subprocess, "run", return_value=denied),
+            mock.patch.object(vfio.subprocess, "Popen") as mock_popen,
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                vfio.run_qemu_with_timeout(
+                    ["sudo", "-n", "qemu-system-x86_64"],
+                    timeout=0.1,
+                    grace_seconds=0.1,
+                )
+            self.assertIn("sudo -n kill cleanup privilege", str(ctx.exception))
+            mock_popen.assert_not_called()
+
+    def test_keyboard_interrupt_terminates_process_group_and_reraises(self) -> None:
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 5151
+        fake_proc.communicate.side_effect = [
+            KeyboardInterrupt(),
+            ("", ""),
+        ]
+        with (
+            mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(vfio.os, "killpg") as mock_killpg,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                vfio.run_qemu_with_timeout(["qemu-system-x86_64"], timeout=5.0, grace_seconds=0.1)
+        mock_killpg.assert_called_once_with(5151, vfio.signal.SIGTERM)
+
+    def test_final_timeout_fallback_preserves_partial_output_and_bounds_wait(self) -> None:
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 6262
+        fake_proc.communicate.side_effect = [
+            subprocess.TimeoutExpired(["qemu"], 0.1, output=b"boot ", stderr=b""),
+            subprocess.TimeoutExpired(["qemu"], 0.1, output=b"boot mid ", stderr=b""),
+            subprocess.TimeoutExpired(["qemu"], 0.1, output=b"boot mid tail\xff", stderr=b" err"),
+        ]
+        fake_proc.wait.side_effect = subprocess.TimeoutExpired(["qemu"], 0.1)
+
+        with (
+            mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(vfio.os, "killpg", side_effect=PermissionError("denied")),
+        ):
+            timed_out, rc, out = vfio.run_qemu_with_timeout(
+                ["qemu-system-x86_64"], timeout=0.1, grace_seconds=0.1
+            )
+
+        self.assertTrue(timed_out)
+        self.assertIsNone(rc)
+        self.assertIn("boot mid tail\ufffd err", out)
+        self.assertIn("WARNING: failed to reap timed-out process 6262", out)
+        self.assertIn("denied", out)
+        fake_proc.wait.assert_called_once_with(timeout=0.1)
 
 
 if __name__ == "__main__":

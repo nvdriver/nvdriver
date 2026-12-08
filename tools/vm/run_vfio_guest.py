@@ -1082,20 +1082,31 @@ def run_self_check() -> int:
     return 0
 
 
+def _decode_pipe_chunk(data: Optional[object]) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return str(data)
+
+
 def run_qemu_with_timeout(
     qemu_cmd: Sequence[str],
     *,
     timeout: float,
     grace_seconds: float = 2.0,
 ) -> Tuple[bool, Optional[int], str]:
-    """Run QEMU in its own session and terminate its process tree on timeout.
+    """Run QEMU in its own session and terminate its process tree on timeout or interrupt.
 
     When already running as root, strip the leading ``sudo -n`` so QEMU is the
-    direct session leader instead of a child behind sudo. On timeout, signal the
-    process group with SIGTERM first (so sudo forwards shutdown even under
-    ``Defaults use_pty``) and fall back to SIGKILL (plus sudo child pkill when
-    running under sudo) before reaping, ensuring ``/dev/vfio/*`` is released
-    before returning.
+    direct session leader instead of a child behind sudo. When launching under
+    ``sudo -n``, verify passwordless ``sudo -n kill`` cleanup privilege before
+    starting QEMU. On timeout or exceptional exit (such as ``KeyboardInterrupt``),
+    signal the process group with SIGTERM first (so sudo forwards shutdown even
+    under ``Defaults use_pty``) and fall back to SIGKILL (plus sudo child pkill
+    when running under sudo) before reaping with a bounded wait, preserving any
+    partial output so ``/dev/vfio/*`` is released and timeout reports are always
+    written.
     """
     cmd = list(qemu_cmd)
     used_sudo = len(cmd) >= 2 and cmd[0] == "sudo" and cmd[1] == "-n"
@@ -1103,11 +1114,44 @@ def run_qemu_with_timeout(
         cmd = cmd[2:]
         used_sudo = False
 
-    def _run_sudo_helper(args: List[str]) -> None:
+    if used_sudo:
         try:
-            subprocess.run(args, capture_output=True, check=False, timeout=5)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            probe = subprocess.run(
+                ["sudo", "-n", "kill", "-0", str(os.getpid())],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(
+                f"cannot verify sudo -n kill cleanup privileges before launching QEMU: {exc}"
+            ) from exc
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout or "").strip()
+            raise RuntimeError(
+                "refusing to launch QEMU under sudo -n without passwordless "
+                f"sudo -n kill cleanup privilege (exit {probe.returncode}): {detail}"
+            )
+
+    signal_errors: List[str] = []
+
+    def _run_sudo_helper(args: List[str]) -> bool:
+        try:
+            res = subprocess.run(
+                args, capture_output=True, text=True, check=False, timeout=5
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            signal_errors.append(f"{' '.join(args)}: {exc}")
+            return False
+        if res.returncode == 0:
+            return True
+        detail = (res.stderr or res.stdout or "").strip()
+        # Exit 1 with "No such process" (kill) or empty output (pkill no match) means already gone.
+        if res.returncode == 1 and ("no such process" in detail.lower() or (args[2] == "pkill" and not detail)):
+            return True
+        signal_errors.append(f"{' '.join(args)} (rc={res.returncode}): {detail}")
+        return False
 
     def _signal_pgid(pgid: int, sig: signal.Signals) -> None:
         if used_sudo:
@@ -1115,12 +1159,50 @@ def run_qemu_with_timeout(
                 # Under sudo `Defaults use_pty`, the child runs in its own session;
                 # kill direct children before SIGKILLing sudo itself.
                 _run_sudo_helper(["sudo", "-n", "pkill", "-KILL", "-P", str(pgid)])
-            _run_sudo_helper(["sudo", "-n", "kill", f"-{sig.value}", "--", f"-{pgid}"])
-            return
+            if _run_sudo_helper(["sudo", "-n", "kill", f"-{sig.value}", "--", f"-{pgid}"]):
+                return
         try:
             os.killpg(pgid, sig)
-        except (ProcessLookupError, PermissionError):
+        except ProcessLookupError:
             pass
+        except PermissionError as exc:
+            signal_errors.append(f"os.killpg({pgid}, {sig.name}): {exc}")
+
+    def _terminate_and_reap(
+        proc: subprocess.Popen[str],
+        initial_exc: Optional[subprocess.TimeoutExpired],
+    ) -> str:
+        _signal_pgid(proc.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=grace_seconds)
+            return (stdout or "") + (stderr or "")
+        except subprocess.TimeoutExpired as exc2:
+            _signal_pgid(proc.pid, signal.SIGKILL)
+            try:
+                stdout, stderr = proc.communicate(timeout=grace_seconds)
+                return (stdout or "") + (stderr or "")
+            except subprocess.TimeoutExpired as exc3:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                reap_note = ""
+                try:
+                    proc.wait(timeout=grace_seconds)
+                except subprocess.TimeoutExpired:
+                    err_detail = "; ".join(signal_errors) if signal_errors else "process did not exit after SIGKILL"
+                    reap_note = (
+                        f"\n[run_vfio_guest] WARNING: failed to reap timed-out process "
+                        f"{proc.pid} within {grace_seconds}s ({err_detail})\n"
+                    )
+                partial = ""
+                for candidate in (exc3, exc2, initial_exc):
+                    if candidate is not None:
+                        chunk = _decode_pipe_chunk(candidate.stdout) + _decode_pipe_chunk(candidate.stderr)
+                        if chunk:
+                            partial = chunk
+                            break
+                return partial + reap_note
 
     proc = subprocess.Popen(
         cmd,
@@ -1134,22 +1216,12 @@ def run_qemu_with_timeout(
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         return False, proc.returncode, (stdout or "") + (stderr or "")
-    except subprocess.TimeoutExpired:
-        _signal_pgid(proc.pid, signal.SIGTERM)
-        try:
-            stdout, stderr = proc.communicate(timeout=grace_seconds)
-        except subprocess.TimeoutExpired:
-            _signal_pgid(proc.pid, signal.SIGKILL)
-            try:
-                stdout, stderr = proc.communicate(timeout=grace_seconds)
-            except subprocess.TimeoutExpired:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if proc.stderr is not None:
-                    proc.stderr.close()
-                proc.wait()
-                stdout, stderr = "", ""
-        return True, None, (stdout or "") + (stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        out = _terminate_and_reap(proc, exc)
+        return True, None, out
+    except BaseException:
+        _terminate_and_reap(proc, None)
+        raise
 
 
 def main() -> int:
