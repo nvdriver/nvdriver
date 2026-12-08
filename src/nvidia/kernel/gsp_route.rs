@@ -7756,13 +7756,22 @@ fn rusd_refresh_gpu(node: &mut Node, gpu: u32) {
     let mut io = ShadowPages(base);
     let n = rusd::refresh_shadow(&mut io);
     if n != 0 {
-        // the shadow's instPowerUsage and temperatures[GPU] timestamps after the copy
+        // what the power and thermal readers see: the shadow's avgPowerUsage, instPowerUsage, powerPolicyStatus and
+        // temperatures[GPU] timestamps after the copy
+        let ts = |offset| rusd::ShadowIo::load(&io, offset) as u32;
         trace(
-            b"RUSD shadow refresh (gpu, blocks copied, inst power ts lo, gpu temp ts lo)\0",
+            b"RUSD shadow refresh (gpu, blocks copied, gpu temp ts lo, power policy ts lo)\0",
             gpu,
             n,
-            rusd::ShadowIo::load(&io, 2496) as u32,
-            rusd::ShadowIo::load(&io, 2312) as u32,
+            ts(2312),
+            ts(2520),
+        );
+        trace(
+            b"RUSD shadow refresh (gpu, avg power ts lo, inst power ts lo)\0",
+            gpu,
+            ts(2472),
+            ts(2496),
+            0,
         );
     }
 }
