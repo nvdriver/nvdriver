@@ -2917,8 +2917,12 @@ impl Ga10xGsp {
     /// into RISC-V, LibOS arguments in its mailboxes, SEC2 started to reload GSP-RM, wait for
     /// `NV_PGC6_BSI_SECURE_SCRATCH_14_BOOT_STAGE_3_HANDOFF`, SEC2 mailbox0 must be 0, `FALCON_OS` = the bootloader's
     /// `appVersion` (0), RISC-V active.
+    ///
+    /// `end` is the caller's absolute deadline (ns, `u64::MAX`: none). The handoff wait gets `timeout_us`, capped to
+    /// what is left until `end` when the wait starts (after the reset and the SEC2 start); a passed deadline is a
+    /// timeout.
     #[inline(never)]
-    fn core_resume(&mut self, timeout_us: u64) -> Result<(), i32> {
+    fn core_resume(&mut self, timeout_us: u64, end: u64) -> Result<(), i32> {
         self.reset_riscv()?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);
         self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
@@ -2927,7 +2931,12 @@ impl Ga10xGsp {
         } else {
             self.fwr(SEC2, 0x100, 2);
         }
-        if !poll_sleep(timeout_us, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
+        let now = now_ns();
+        if now >= end {
+            return Err(ETIMEDOUT);
+        }
+        let us = timeout_us.min((end - now) / 1000);
+        if !poll_sleep(us, || self.rd(0x11_80f8) & 0x0400_0000 != 0) {
             return Err(ETIMEDOUT);
         }
         if self.frd(SEC2, 0x040) != 0 {
@@ -3045,7 +3054,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
-                    self.core_resume(2_000_000)?;
+                    self.core_resume(2_000_000, u64::MAX)?;
                     counts[3] += 1;
                 }
             }
@@ -4452,8 +4461,10 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn core_resume(&mut self) -> Result<(), u32> {
-        let us = self.budget()?;
-        self.0.core_resume(us).map_err(|e| {
+        // a deadline that has already passed fails before the reset; the handoff wait itself is capped to what is
+        // left when it starts
+        self.budget()?;
+        self.0.core_resume(GPU_TIMEOUT_US, self.1).map_err(|e| {
             if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {

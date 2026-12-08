@@ -9421,6 +9421,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0x9067
                 | 0x902d
                 | 0x9072
+                // NV2082_BINAPI_PRIVILEGED (`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`, like NV2081_BINAPI); the server's
+                // class flags have already refused a caller without administrator rights
+                | 0x2082
                 | 0xa140
                 | 0xcd40
                 | 0xc46f
