@@ -580,11 +580,25 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
 }
 
 #[inline]
-fn clear_nvenc_overflow_for_mirror(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
+fn drop_mirror_slot(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
+    slot: usize,
+    client: u32,
+    e: Mirror,
+) {
+    clear_mirror_slot(slot);
+    if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+        gpu_nice.remove_object(client, e.object);
+    }
     if let Some(g) = g {
-        g.clear_nvenc_overflow_object(client, object);
-    } else if let Some(g_host) = ga10x::get(gpu) {
-        g_host.clear_nvenc_overflow_object(client, object);
+        if e.class == 0x2080 {
+            g.clear_nvenc_overflow_object(client, e.object);
+        }
+        if release_fw {
+            objs::obj_free(g, client, e.object);
+        }
     }
 }
 
@@ -605,12 +619,15 @@ fn try_unlock_nvenc_acquire(
         && g.acquire_nvenc_overflow(client, object)
 }
 
-/// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries); their kernel-side
-/// state goes too when `release` (GSP-RM confirmed the free).
+/// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries).
+/// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
+/// present; firmware-owned kernel-side state goes via `objs::obj_free` only when `release_fw` is
+/// `true` (GSP-RM confirmed the free).
 #[inline(never)]
 fn drop_subtree(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
     gpu: u32,
     client: u32,
     object: u32,
@@ -625,16 +642,7 @@ fn drop_subtree(
             && e.object == object
             && e.class != CLASS_ROOT
         {
-            clear_mirror_slot(i);
-            if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
-                gpu_nice.remove_object(client, object);
-            }
-            if e.class == 0x2080 {
-                clear_nvenc_overflow_for_mirror(g.as_deref_mut(), gpu, client, object);
-            }
-            if let Some(g) = g.as_deref_mut() {
-                objs::obj_free(g, client, object);
-            }
+            drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
         }
     }
     loop {
@@ -648,16 +656,7 @@ fn drop_subtree(
             let parent_present = (e.parent == client && find_root(gpu, client).is_some())
                 || find(client, e.parent).is_some_and(|p| p.gpu == gpu);
             if !parent_present {
-                clear_mirror_slot(i);
-                if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
-                    gpu_nice.remove_object(client, e.object);
-                }
-                if e.class == 0x2080 {
-                    clear_nvenc_overflow_for_mirror(g.as_deref_mut(), gpu, client, e.object);
-                }
-                if let Some(g) = g.as_deref_mut() {
-                    objs::obj_free(g, client, e.object);
-                }
+                drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
                 changed = true;
             }
         }
@@ -2939,13 +2938,14 @@ pub(crate) fn post(
                             // GSP-RM may still use it, so that stays (a leak, not a reuse)
                             drop_subtree(
                                 &mut node.gpu_nice,
-                                if r == Ok(0) { Some(g) } else { None },
+                                Some(g),
+                                r == Ok(0),
                                 m.gpu,
                                 root,
                                 object,
                             );
                         }
-                        None => drop_subtree(&mut node.gpu_nice, None, m.gpu, root, object),
+                        None => drop_subtree(&mut node.gpu_nice, None, false, m.gpu, root, object),
                     }
                 } else {
                     ga10x::each_active(|g| {
@@ -3074,7 +3074,14 @@ fn post_dup_object(
         && objs::vas_dup(g, src_client, src_handle, dst_client, dst_handle).is_err()
     {
         let _ = g.rm_free(dst_client, dst_parent, dst_handle);
-        drop_subtree(&mut node.gpu_nice, None, src_m.gpu, dst_client, dst_handle);
+        drop_subtree(
+            &mut node.gpu_nice,
+            Some(g),
+            false,
+            src_m.gpu,
+            dst_client,
+            dst_handle,
+        );
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_NO_MEMORY);
     }
@@ -4777,7 +4784,7 @@ fn post_alloc(
                 if k.map(|(st, _)| st) != Ok(0) {
                     // both go: GSP-RM's object and the mirror
                     let _ = g.rm_free(client, parent, object);
-                    drop_subtree(&mut node.gpu_nice, Some(g), par.gpu, client, object);
+                    drop_subtree(&mut node.gpu_nice, Some(g), true, par.gpu, client, object);
                     return Some(status(k.map(|(st, _)| st)).max(ST_INVALID_STATE));
                 }
                 if let Ok((0, root)) = k {
@@ -5152,7 +5159,7 @@ fn free_memory_users(
             if r != Ok(0) {
                 return Some(status(r));
             }
-            drop_subtree(gpu_nice, Some(&mut *g), gpu, client, chan);
+            drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
             objs::obj_free(g, client, chan);
         }
     }
@@ -6372,7 +6379,8 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
         );
         drop_subtree(
             &mut node.gpu_nice,
-            if r == Ok(0) { Some(&mut *g) } else { None },
+            Some(&mut *g),
+            r == Ok(0),
             gpu,
             m.client,
             m.object,
