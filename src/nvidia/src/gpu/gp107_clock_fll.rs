@@ -92,7 +92,9 @@ pub fn serialize_group(
     }
     let clock = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Clock)?;
     let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x10, 6, 15)?;
-    if header.len() != 6 || stride != 15 || header[4..6] != [0, 0] {
+    // GP102 (P40) FLL tables carry non-zero header[4..6] (0x4004) and fill
+    // record[8] with 0xff; neither field is consumed by the serializer below.
+    if header.len() != 6 || stride != 15 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let zero = core::hint::black_box(0);
@@ -113,7 +115,6 @@ pub fn serialize_group(
             || record[5] == u8::MAX
             || record[6] == u8::MAX
             || record[7] & 0x1f == 0
-            || record[8] != 0
             || record[11..13] == [0, 0]
         {
             return Err(NvStatus::NOT_SUPPORTED);

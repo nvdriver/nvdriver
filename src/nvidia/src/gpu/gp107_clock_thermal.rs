@@ -30,7 +30,12 @@ fn invalid() -> NvStatus {
 
 fn thermal_table<'a>(rom: &'a [u8], token: &[u8], pointer: usize) -> Result<&'a [u8], NvStatus> {
     let p = token.get(pointer..pointer + 4).ok_or_else(invalid)?;
-    let offset = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize;
+    let mut offset = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize;
+    // GP102 VBIOS stores data-section pointers (PROM >= 0x10800) with a 0x10800
+    // bias; image-section pointers stay below the 0xf200 image size and pass raw.
+    if offset >= 0x10000 {
+        offset += 0x10800;
+    }
     rom.get(offset..)
         .filter(|_| offset != 0)
         .ok_or_else(invalid)

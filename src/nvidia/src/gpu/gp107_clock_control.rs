@@ -26,10 +26,13 @@ pub fn serialize_group(
         return Err(bit.status);
     }
     let clock = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Clock)?;
-    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 42)?;
-    if header.len() != 6 || stride != 42 {
+    // GP102 (P40) controller records are 34 bytes (vs GP107 42) and carry extra
+    // mode fields at 7,8,18..24 that the legacy serializer does not consume.
+    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 34)?;
+    if header.len() != 6 || (stride != 42 && stride != 34) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    let wide = stride == 42;
     let zero = core::hint::black_box(0);
     for byte in out.iter_mut() {
         *byte = core::hint::black_box(zero);
@@ -44,7 +47,9 @@ pub fn serialize_group(
             || record[3] != 1
             || record[5] != 1
             || record.iter().enumerate().any(|(offset, value)| {
-                *value != 0 && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
+                *value != 0
+                    && !matches!(offset, 0 | 1 | 2 | 3 | 5 | 0x1a | 0x1b | 0x22 | 0x26)
+                    && !(stride == 34 && matches!(offset, 7 | 8 | 18 | 19 | 20 | 21 | 22 | 23 | 24))
             })
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -72,8 +77,8 @@ pub fn serialize_group(
         row[0xc] = record[0x1a];
         row[0xd] = record[0x1b];
         row[0x39] = record[5];
-        row[0x3a] = record[0x22];
-        row[0x3e] = record[0x26];
+        row[0x3a] = if wide { record[0x22] } else { 0 };
+        row[0x3e] = if wide { record[0x26] } else { 0 };
         mask |= 1 << index;
     }
     if mask == 0 {

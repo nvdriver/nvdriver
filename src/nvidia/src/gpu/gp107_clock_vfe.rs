@@ -130,7 +130,12 @@ impl<'a> ClockVfe<'a> {
             .ok_or_else(invalid)?
             .try_into()
             .map_err(|_| invalid())?;
-        let table = table(rom, u32::from_le_bytes(pointer) as usize)?;
+        // GP102 data-section pointer bias (see gp107_clock_thermal::thermal_table).
+        let mut cvb = u32::from_le_bytes(pointer) as usize;
+        if cvb >= 0x10000 {
+            cvb += 0x10800;
+        }
+        let table = table(rom, cvb)?;
         let &[0x30, 7, 0x19, variables, 0x18, equations, polling_period_ms, ..] = table else {
             return Err(unsupported());
         };

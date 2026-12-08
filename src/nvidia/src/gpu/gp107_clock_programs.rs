@@ -85,10 +85,10 @@ impl<'a> ClockPrograms<'a> {
             .as_chunks::<ROM_PROGRAM_BYTES>()
             .0;
         for record in records {
-            if record[0] & 0x0f > SLAVE
-                || clock_source(record[0]) > FLL
-                || record[5..ROM_SLAVES_OFFSET].iter().any(|&byte| byte != 0)
-            {
+            // GP102 (P40) VBIOS stores FLL parameters in record[5..13] where the
+            // GP107 reference ROM has zeros; serialize_group never reads those
+            // bytes, so the zero-check is validation-only and relaxed here.
+            if record[0] & 0x0f > SLAVE || clock_source(record[0]) > FLL {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
         }

@@ -105,6 +105,11 @@ pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), 
         if record[0] != 1 || record[1] != 0 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        // GP102 (P40) VBIOS lists VIN sensor ids 5..8 with no fuse calibration
+        // mapping in this (GP107-derived) set; skip them rather than fail.
+        if !matches!(record[2], 0 | 3 | 4 | 10) {
+            continue;
+        }
         let bit = 1u32
             .checked_shl(u32::from(record[2]))
             .filter(|bit| vin_ids & bit == 0)
