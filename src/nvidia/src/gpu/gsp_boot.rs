@@ -404,6 +404,38 @@ pub struct GspFamilyWprParams {
 
 /// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
 pub const GB20X_PMU_RESERVED: u64 = 0x192_0000;
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 in 620.73.04 (`kpmuReservedMemoryBackingStoreSizeGet_bdab1d`): 9 MiB.
+pub const GB20X_PMU_RESERVED_R620: u64 = 0x90_0000;
+/// `kgspGetNonWprHeapSize` on GB202..GB207 in 620.73.04 (`3 MiB + CrashCat queue`).
+pub const GB20X_NON_WPR_HEAP_R620: u64 = 0x135_0000;
+/// `kgspGetFwHeapSize` extra bytes above the 96 MiB client alloc + per-GB scaling on GB202..GB207 in 620.73.04:
+/// `7 MiB (OS carveout) + 18 MiB (base RM) + 55 MiB (ucode reclaim)` = `80 MiB`.
+pub const GB20X_HEAP_EXTRA_R620: u32 = 0x500_0000;
+
+/// Returns the WPR2 & boot parameters for `profile`, adjusting `Blackwell2` and GMCAPI releases (`gmc`).
+pub const fn wpr_params_for_boot(
+    profile: &super::chip_arch::ChipProfile,
+    vgpu_host: bool,
+    gmc: bool,
+) -> GspFamilyWprParams {
+    use super::chip_arch::ArchFamily;
+    let mut p = wpr_params_for_profile(profile, vgpu_host);
+    if !gmc {
+        return p;
+    }
+    let is_gb_tegra = matches!(
+        profile.family,
+        ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
+    ) && profile.boot42_impl == 0xb;
+    if matches!(profile.family, ArchFamily::Blackwell2) && !is_gb_tegra {
+        p.heap_extra_bytes = GB20X_HEAP_EXTRA_R620;
+        p.non_wpr_heap_size = GB20X_NON_WPR_HEAP_R620;
+        p.pmu_reserved_size = GB20X_PMU_RESERVED_R620;
+    } else {
+        p.heap_extra_bytes = p.heap_extra_bytes.saturating_add(0x40_0000);
+    }
+    p
+}
 
 /// Returns the exact stock 580.178.04 `_nv005920rm` WPR2 & boot parameters for `profile`.
 pub const fn wpr_params_for_profile(
@@ -1564,6 +1596,21 @@ mod tests {
                 0
             ),
             134 << 20
+        );
+        let p_gb202_gmc = wpr_params_for_boot(&gb202, false, true);
+        assert_eq!(p_gb202_gmc.non_wpr_heap_size, GB20X_NON_WPR_HEAP_R620);
+        assert_eq!(p_gb202_gmc.pmu_reserved_size, GB20X_PMU_RESERVED_R620);
+        assert_eq!(
+            calculate_wpr_heap_size(
+                16 << 30,
+                0,
+                p_gb202_gmc.heap_min_mb,
+                p_gb202_gmc.heap_max_mb,
+                p_gb202_gmc.heap_max_mb,
+                p_gb202_gmc.heap_extra_bytes,
+                0
+            ),
+            178 << 20
         );
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);

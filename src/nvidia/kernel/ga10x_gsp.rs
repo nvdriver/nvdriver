@@ -145,6 +145,25 @@ const RPC_TIMEOUT_MS: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
+fn gmc_gb202_fw_path<'a>(buf: &'a mut [u8; 64], prefix: &str) -> Option<&'a str> {
+    let ver = nv_rs_core::profile::current().version.as_bytes();
+    let dir = b"nvidia/gb202/gsp/";
+    let p = prefix.as_bytes();
+    let ext = b".bin";
+    let total = dir.len() + p.len() + 1 + ver.len() + ext.len();
+    if total > buf.len() {
+        return None;
+    }
+    let mut off = 0;
+    for chunk in [dir, p, b"-", ver, ext] {
+        for &b in chunk {
+            buf[off] = b;
+            off += 1;
+        }
+    }
+    core::str::from_utf8(&buf[..off]).ok()
+}
+
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
 /// takes it.
 fn profile_fw(z: &'static [u8]) -> &'static [u8] {
@@ -184,8 +203,6 @@ const GPU_TIMEOUT_US: u64 = 4_000_000;
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
 const NV_ERR_TIMEOUT: u32 = 0x65;
-/// `OS_HYPERVISOR_UNKNOWN` (`nv-hypervisor.h`): what `hypervisorGetHypervisorType` returns on bare metal.
-const OS_HYPERVISOR_UNKNOWN: u32 = 4;
 
 fn fw_errno(e: fw::Error) -> i32 {
     match e {
@@ -1474,7 +1491,12 @@ impl Ga10xGsp {
             self.boot_manifest = u.manifest_offset;
             return Ok(());
         }
-        let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
+        let mut path_buf = [0u8; 64];
+        let path = if self.gmc && self.fw_family == GspFirmwareChipFamily::Gb20x {
+            gmc_gb202_fw_path(&mut path_buf, "bootloader").ok_or(EINVAL)?
+        } else {
+            nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family)
+        };
         let (data, size, handle) = self.request_fw_path(path)?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
         let res = (|| {
@@ -2910,9 +2932,14 @@ impl Ga10xGsp {
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if self.gmc && self.fw_family != GspFirmwareChipFamily::Ad10x {
+        if self.gmc
+            && !matches!(
+                self.fw_family,
+                GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x
+            )
+        {
             self.error(
-                b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
+                b"gmc: a GMCAPI driver profile is for AD10x or GB20x only (PMC_BOOT_0)\0",
                 u64::from(boot0),
                 0,
                 0,
@@ -3246,9 +3273,15 @@ impl Ga10xGsp {
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let pmu =
-            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_boot(&profile, false, self.gmc)
+                .pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let path = nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE;
+        let mut path_buf = [0u8; 64];
+        let path = if self.gmc {
+            gmc_gb202_fw_path(&mut path_buf, "fmc").ok_or(EINVAL)?
+        } else {
+            nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE
+        };
         let (data, size, handle) = self.request_fw_path(path)?;
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
@@ -3323,9 +3356,21 @@ impl Ga10xGsp {
         self.fmc.alloc_into(&mut self.dma, fmc.image.len() as u64)?;
         self.fmc.write(&mut self.dma, 0, fmc.image)?;
         self.fmc_args.alloc_into(&mut self.dma, GSP_PAGE)?;
-        fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
+        let args_len = if self.gmc {
+            fsp::write_fmc_args_gmc(
+                packet,
+                wpr_meta_dma,
+                self.libos.addr(),
+                self.sysmem_flush.addr(),
+            )
+            .map_err(fw_errno)?;
+            256
+        } else {
+            fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
+            fsp::FMC_ARGS_BYTES
+        };
         self.fmc_args
-            .write(&mut self.dma, 0, &packet[..fsp::FMC_ARGS_BYTES])?;
+            .write(&mut self.dma, 0, &packet[..args_len])?;
         fsp::write_cot_packet(
             packet,
             &fmc,
@@ -3383,10 +3428,10 @@ impl Ga10xGsp {
         if self.is_fmc_boot() {
             use nv_rs_core::gpu::gsp_boot::{
                 calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-                wpr_params_for_profile, Gh100WprInputs,
+                wpr_params_for_boot, Gh100WprInputs,
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-            let wp = wpr_params_for_profile(&profile, false);
+            let wp = wpr_params_for_boot(&profile, false, self.gmc);
             let heap_size = calculate_wpr_heap_size(
                 self.layout.fb_size,
                 0,
@@ -4672,11 +4717,21 @@ impl Ga10xGsp {
             max_user_va: info.max_user_va,
             core_logic: Some(gsp_gmc::CoreLogic {
                 flags: 1, // clPdbProperties bit 0, as on the 580 path
+                fhb: gsp_gmc::BusInfo {
+                    device_id: info.fhb_device_id,
+                    vendor_id: info.fhb_vendor_id,
+                    subdevice_id: info.fhb_subdevice_id,
+                    subvendor_id: info.fhb_subvendor_id,
+                    revision_id: info.fhb_revision_id,
+                },
                 ..gsp_gmc::CoreLogic::default()
             }),
             host_page_size: info.page_size as u32,
-            hypervisor_type: OS_HYPERVISOR_UNKNOWN,
+            hypervisor_type: info.hypervisor_type,
             gpu_behind_bridge: info.behind_bridge != 0,
+            upstream_l0s_unsupported: info.upstream_l0s_unsupported != 0,
+            upstream_l1_unsupported: info.upstream_l1_unsupported != 0,
+            upstream_address_valid: info.upstream_address_valid != 0,
             is_passthru: info.is_passthru != 0,
             is_primary: primary,
             driver_version: gsp_gmc::driver_version(),

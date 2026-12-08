@@ -25,6 +25,7 @@ pub enum Eng {
     Bus,
     Sw,
     HdaCodec,
+    Sec2,
     KernelMemorySystem,
     KernelDisplay,
     ConfCompute,
@@ -65,7 +66,7 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         | Eng::KernelMemorySystem
         | Eng::ConfCompute
         | Eng::KernelDisplay => true,
-        Eng::HdaCodec => false,
+        Eng::HdaCodec | Eng::Sec2 => false,
         Eng::Gr(t) => t == GR0 || engines.in_fifo(t),
         Eng::Ce(t) => engines.in_fifo(t),
         Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => engines.in_caps(t),

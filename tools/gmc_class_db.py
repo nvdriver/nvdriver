@@ -23,11 +23,14 @@ from gmc_facts import checkout  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 # chip name -> PMC_BOOT_42 architecture | implementation
-CHIPS = {"AD102": 0x192, "AD103": 0x193, "AD104": 0x194, "AD106": 0x196, "AD107": 0x197}
+CHIPS = {
+    "AD102": 0x192, "AD103": 0x193, "AD104": 0x194, "AD106": 0x196, "AD107": 0x197,
+    "GB202": 0x1b2, "GB203": 0x1b3, "GB205": 0x1b5, "GB206": 0x1b6, "GB207": 0x1b7,
+}
 # engine descriptor kinds -> Rust `Eng` variants (an unknown kind fails the extraction)
 KINDS = {
     "ENG_GPU": "Gpu", "ENG_KERNEL_FIFO": "KernelFifo", "ENG_DMA": "Dma", "ENG_BUS": "Bus", "ENG_SW": "Sw",
-    "ENG_HDACODEC": "HdaCodec", "ENG_KERNEL_MEMORY_SYSTEM": "KernelMemorySystem",
+    "ENG_HDACODEC": "HdaCodec", "ENG_SEC2": "Sec2", "ENG_KERNEL_MEMORY_SYSTEM": "KernelMemorySystem",
     "ENG_KERNEL_DISPLAY": "KernelDisplay", "ENG_CONF_COMPUTE": "ConfCompute", "ENG_GR": "Gr", "ENG_CE": "Ce",
     "ENG_NVDEC": "Nvdec", "ENG_NVENC": "Nvenc", "ENG_NVJPEG": "Nvjpeg", "ENG_OFA": "Ofa",
 }
@@ -75,7 +78,7 @@ def extract(tree: Path):
     def descriptors(name):
         rows = []
         for i in items(name):
-            m = re.fullmatch(r"\{\s*([A-Z0-9_]+)\s*,\s*([A-Z_]+)\s*(?:\(\s*(\d+)\s*\))?\s*\}", i)
+            m = re.fullmatch(r"\{\s*([A-Z0-9_]+)\s*,\s*([A-Z0-9_]+)\s*(?:\(\s*(\d+)\s*\))?\s*\}", i)
             if not m:
                 sys.exit(f"{name}: entry not understood: {i}")
             rows.append(m.groups())
