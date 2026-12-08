@@ -5,6 +5,7 @@
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -12,6 +13,7 @@
 #include <linux/namei.h>
 #include <linux/pci.h>
 #include <linux/sched.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/utsname.h>
@@ -94,7 +96,8 @@ static bool nv_rs_fw_custom_path(char *buf, size_t len)
  * /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware. Each is tried
  * with the file itself and the compressed forms this kernel's loader decompresses (.zst with
  * CONFIG_FW_LOADER_COMPRESS_ZSTD, .xz with CONFIG_FW_LOADER_COMPRESS_XZ, or with CONFIG_FW_LOADER_COMPRESS before
- * 5.19, which meant XZ only). */
+ * 5.19, which meant XZ only). The paths are resolved against init's root, as request_firmware() opens them
+ * (kernel_read_file_from_path_initns), not against the root of the process whose open boots the GPU. */
 bool nv_rs_firmware_installed(const u8 *name);
 bool nv_rs_firmware_installed(const u8 *name)
 {
@@ -110,7 +113,7 @@ bool nv_rs_firmware_installed(const u8 *name)
     };
     const char *release = init_utsname()->release;
     char *full, *custom;
-    struct path path;
+    struct path root, path;
     bool found = false;
     size_t i, j;
 
@@ -125,6 +128,9 @@ bool nv_rs_firmware_installed(const u8 *name)
     }
     if (!nv_rs_fw_custom_path(custom, PATH_MAX))
         custom[0] = '\0';
+    task_lock(&init_task);
+    get_fs_root(init_task.fs, &root);
+    task_unlock(&init_task);
     for (i = 0; i < 5 && !found; i++) {
         for (j = 0; j < ARRAY_SIZE(suffixes) && !found; j++) {
             int n;
@@ -151,12 +157,13 @@ bool nv_rs_firmware_installed(const u8 *name)
             }
             if (n >= PATH_MAX)
                 continue;
-            if (kern_path(full, LOOKUP_FOLLOW, &path) == 0) {
+            if (vfs_path_lookup(root.dentry, root.mnt, full, LOOKUP_FOLLOW, &path) == 0) {
                 found = d_is_reg(path.dentry);
                 path_put(&path);
             }
         }
     }
+    path_put(&root);
     kfree(custom);
     kfree(full);
     return found;

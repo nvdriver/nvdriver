@@ -610,6 +610,11 @@ impl Ga10xGpu {
         }
     }
 
+    /// The GSP-RM transport is up (`Ga10xGsp::running`): no transport error has taken it out of service.
+    fn transport_running(&self) -> bool {
+        !self.gsp.is_null() && unsafe { (*self.gsp).running }
+    }
+
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
@@ -1801,6 +1806,20 @@ impl Ga10xGpu {
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
+        }
+        // the optional controls above only log a refusal, but a transport error on any of them (an EXEC_HS_BINARY
+        // that failed while their replies were drained, a status queue that could not be read) stops the GSP-RM
+        // transport: the GPU is then not published, and the caller tears it down
+        if !self.transport_running() {
+            ga10x_gsp::error(
+                self.pci,
+                b"kernel-side RM setup: GSP-RM transport stopped during setup\0",
+                0,
+                0,
+                0,
+                0,
+            );
+            return Err(ENODEV);
         }
         Ok(())
     }

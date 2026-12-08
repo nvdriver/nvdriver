@@ -1147,6 +1147,15 @@ impl Ga10xGsp {
         }
         Ok((m0, m1))
     }
+    /// The steps of [`Self::run`] that can fail before any firmware starts: the signature patch of a ucode that
+    /// `hs_run` loads (a no-op once patched). Callers run it before they set `launch_reached`, so a missing
+    /// signature match is reported as a failure before launch.
+    fn run_prepare(&mut self, which: u8) -> Result<(), i32> {
+        if self.turing() || (which >= 2 && self.fwsec_is_v2) {
+            return Ok(());
+        }
+        self.hs_patch(which)
+    }
     #[inline(never)]
     fn run(
         &mut self,
@@ -2586,7 +2595,7 @@ impl Ga10xGsp {
                     }
                 }
                 StatusRecord::GmcEvent { command, size } => {
-                    if self.gmc_event_gmc(command, size).is_err() {
+                    if self.gmc_event_gmc(command, size, u64::MAX).is_err() {
                         break; // the transport was taken out of service
                     }
                     drained += 1;
@@ -3087,6 +3096,7 @@ impl Ga10xGsp {
         } else {
             self.fwsec_build(fw::FWSEC_CMD_FRTS, 3)?;
         }
+        self.run_prepare(3)?;
         if self.turing() {
             self.setup_sysmem_flush()?;
         }
@@ -3470,6 +3480,10 @@ impl Ga10xGsp {
         let build_res = self.booter_build_from_blob(3, blob, true);
         unsafe { nv_rs_firmware_release(handle) };
         build_res?;
+        if let Err(e) = self.run_prepare(3) {
+            self.frts.buf.free(&mut self.dma);
+            return Err(e);
+        }
         self.launch_reached = true;
         let run_res = self.run(3, SEC2, 0, Some(0));
         self.frts.buf.free(&mut self.dma);
@@ -4378,7 +4392,20 @@ fn status_payload(elem: &[u8]) -> &[u8] {
 const ELEM_GMC_DATA: usize = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES;
 
 /// `EXEC_HS_BINARY` on the GSP falcon: register access and the HAL steps of `kgspLoadAndExecuteHsBinary_GA102`.
-struct GspHs<'a>(&'a mut Ga10xGsp);
+/// The second field is the absolute deadline (ns) of the drain that dispatched the request: every wait gets at most
+/// `GPU_TIMEOUT_US` and never more than the drain has left, and a passed deadline is a timeout.
+struct GspHs<'a>(&'a mut Ga10xGsp, u64);
+
+impl GspHs<'_> {
+    /// The wait budget in microseconds: `GPU_TIMEOUT_US`, capped to what is left until the drain deadline.
+    fn budget(&self) -> Result<u64, u32> {
+        let now = now_ns();
+        if now >= self.1 {
+            return Err(NV_ERR_TIMEOUT);
+        }
+        Ok(GPU_TIMEOUT_US.min((self.1 - now) / 1000))
+    }
+}
 
 impl gsp_gmc::HsFalconIo for GspHs<'_> {
     fn rd(&mut self, addr: u32) -> u32 {
@@ -4388,16 +4415,18 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         self.0.wr(addr, value)
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
+        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.rd(addr) & mask == value) {
+        if poll_sleep(us, || g.rd(addr) & mask == value) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
         }
     }
     fn wait_processor_suspend(&mut self) -> Result<(), u32> {
+        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.gsp_suspended()) {
+        if poll_sleep(us, || g.gsp_suspended()) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
@@ -4414,15 +4443,17 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
+        let us = self.budget()?;
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x100) & 0x10 != 0) {
+        if poll_sleep(us, || g.frd(GSP, 0x100) & 0x10 != 0) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
         }
     }
     fn core_resume(&mut self) -> Result<(), u32> {
-        self.0.core_resume(GPU_TIMEOUT_US).map_err(|e| {
+        let us = self.budget()?;
+        self.0.core_resume(us).map_err(|e| {
             if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
@@ -4708,7 +4739,9 @@ impl Ga10xGsp {
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
                 StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
-                StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
+                StatusRecord::GmcEvent { command, size } => {
+                    self.gmc_event_gmc(command, size, end)?
+                }
                 StatusRecord::OversizedGmcEvent { command, size } => {
                     self.oversized_gmc_event(command, size)?
                 }
@@ -4819,8 +4852,11 @@ impl Ga10xGsp {
     /// only at its end), so no later RPC may be sent to it. The reference only logs here ("GMCAPI event failed") and
     /// relies on its RPC timeout and GPU recovery handling, which nvidia_rs does not have; every later request would
     /// otherwise wait out its timeout under `nv_rs_rmapi_lock`.
+    ///
+    /// `end` is the absolute deadline (ns) of the drain that took the record (`u64::MAX`: none): the binary's waits
+    /// are capped to it, and one that runs out fails the request like any other timeout, on the path above.
     #[inline(never)]
-    fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
+    fn gmc_event_gmc(&mut self, command: u32, size: u32, end: u64) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the GMCAPI header's data length must fit the event's own record (and so the element)
         let room = status_payload(elem)
@@ -4846,7 +4882,7 @@ impl Ga10xGsp {
                     u64::from(p.ucode_imem_size) << 32 | u64::from(p.ucode_dmem_size),
                     u64::from(p.engine_id_mask) << 32 | u64::from(p.ucode_id),
                 );
-                match gsp_gmc::exec_hs_binary(&mut GspHs(self), &p) {
+                match gsp_gmc::exec_hs_binary(&mut GspHs(self, end), &p) {
                     Ok(()) => self.note(
                         b"gmc: EXEC_HS_BINARY done, GSP core resumed (mailbox0)\0",
                         u64::from(self.frd(GSP, 0x040)),
@@ -5444,8 +5480,28 @@ pub(crate) fn boot(
             0,
         );
     }
-    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    // a GMCAPI profile boots AD10x only: refuse any other family before the DMA context and bus mastering, so the
+    // refusal leaves the device as it was (`init` checks the same again)
+    let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
+    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);
     let family = GspFirmwareChipFamily::from_boot_id(&boot_id);
+    if g.gmc && family != GspFirmwareChipFamily::Ad10x {
+        error(
+            pci,
+            b"gmc: a GMCAPI driver profile is for AD10x only (PMC_BOOT_0)\0",
+            u64::from(boot0),
+            0,
+            0,
+            0,
+        );
+        return Err(BootFailure {
+            error: EOPNOTSUPP,
+            dma_leaked: false,
+            pending_hbm: 0,
+            launch_reached: false,
+            retained: None,
+        });
+    }
     if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
         error(
             pci,
