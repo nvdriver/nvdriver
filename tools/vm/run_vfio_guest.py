@@ -1090,11 +1090,34 @@ def _decode_pipe_chunk(data: Optional[object]) -> str:
     return str(data)
 
 
+def verify_sudo_cleanup_privileges() -> None:
+    """Verify passwordless ``sudo -n kill`` cleanup privilege before detaching any GPU."""
+    try:
+        probe = subprocess.run(
+            ["sudo", "-n", "kill", "-0", str(os.getpid())],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"cannot verify sudo -n kill cleanup privileges before launching QEMU: {exc}"
+        ) from exc
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout or "").strip()
+        raise RuntimeError(
+            "refusing to launch QEMU under sudo -n without passwordless "
+            f"sudo -n kill cleanup privilege (exit {probe.returncode}): {detail}"
+        )
+
+
 def run_qemu_with_timeout(
     qemu_cmd: Sequence[str],
     *,
     timeout: float,
     grace_seconds: float = 2.0,
+    verify_sudo: bool = True,
 ) -> Tuple[bool, Optional[int], str]:
     """Run QEMU in its own session and terminate its process tree on timeout or interrupt.
 
@@ -1114,25 +1137,8 @@ def run_qemu_with_timeout(
         cmd = cmd[2:]
         used_sudo = False
 
-    if used_sudo:
-        try:
-            probe = subprocess.run(
-                ["sudo", "-n", "kill", "-0", str(os.getpid())],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError(
-                f"cannot verify sudo -n kill cleanup privileges before launching QEMU: {exc}"
-            ) from exc
-        if probe.returncode != 0:
-            detail = (probe.stderr or probe.stdout or "").strip()
-            raise RuntimeError(
-                "refusing to launch QEMU under sudo -n without passwordless "
-                f"sudo -n kill cleanup privilege (exit {probe.returncode}): {detail}"
-            )
+    if used_sudo and verify_sudo:
+        verify_sudo_cleanup_privileges()
 
     signal_errors: List[str] = []
 
@@ -1298,6 +1304,8 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
+    if os.geteuid() != 0:
+        verify_sudo_cleanup_privileges()
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
@@ -1317,7 +1325,7 @@ def main() -> int:
     )
 
     t0 = time.monotonic()
-    timed_out, rc, out = run_qemu_with_timeout(qemu_cmd, timeout=args.timeout)
+    timed_out, rc, out = run_qemu_with_timeout(qemu_cmd, timeout=args.timeout, verify_sudo=False)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.write_text(out)

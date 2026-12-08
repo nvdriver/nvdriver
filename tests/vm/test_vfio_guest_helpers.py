@@ -640,11 +640,23 @@ class RunQemuTimeoutTests(unittest.TestCase):
             self.assertIsNone(rc)
             self.assertIn("booted", out)
             child_pid = int(pid_file.read_text().strip())
+
+            def _is_running(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                try:
+                    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    # Process state sits immediately after the closing ')' of comm.
+                    state = stat.rsplit(")", 1)[1].strip().split()[0]
+                    return state != "Z"
+                except (OSError, IndexError):
+                    return False
+
             alive = True
             for _ in range(20):
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
+                if not _is_running(child_pid):
                     alive = False
                     break
                 vfio.time.sleep(0.05)
