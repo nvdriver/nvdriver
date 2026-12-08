@@ -12,6 +12,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
+#include <linux/sysfs.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -757,9 +758,25 @@ static struct miscdevice nv_rs_uvm_device = {
     .mode = 0666,
 };
 
+static bool uvm_sysfs_compat;
+module_param(uvm_sysfs_compat, bool, 0444);
+MODULE_PARM_DESC(uvm_sysfs_compat,
+                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+static bool nv_rs_sysfs_nvidia_uvm_linked;
+
 int nv_rs_uvm_node_init(void)
 {
-    return misc_register(&nv_rs_uvm_device);
+    struct kobject *module = &THIS_MODULE->mkobj.kobj;
+    int status = misc_register(&nv_rs_uvm_device);
+
+    if (status)
+        return status;
+
+    /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
+    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
+        nv_rs_sysfs_nvidia_uvm_linked =
+            sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
+    return 0;
 }
 
 static void nv_rs_uvm_drain_cpu_dma_ht(void)
@@ -788,6 +805,10 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 
 void nv_rs_uvm_node_exit(void)
 {
+    if (nv_rs_sysfs_nvidia_uvm_linked) {
+        sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_uvm");
+        nv_rs_sysfs_nvidia_uvm_linked = false;
+    }
     nv_rs_uvm_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
