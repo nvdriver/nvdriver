@@ -36,8 +36,12 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
     fn nv_rs_rmapi_os_release_retained(token: u64);
     fn nv_rs_rmapi_os_abandon_pages(token: u64);
-    fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
-    -> u32;
+    fn nv_rs_rmapi_os_alloc_rusd(
+        gpu_id: u32,
+        count: u64,
+        token_out: *mut u64,
+        dma_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_lock_user_pages(
         address: u64,
         count: u64,
@@ -83,6 +87,7 @@ unsafe extern "C" {
         length: u64,
         descriptor: i32,
         address: *mut u64,
+        file: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_video_scatter(
         gpu_id: u32,
@@ -91,6 +96,7 @@ unsafe extern "C" {
         count: usize,
         descriptor: i32,
         address: *mut u64,
+        file: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, length: u64, address: *mut u64)
         -> u32;
@@ -391,15 +397,37 @@ impl OsMemory for KernelOs {
         offset: u64,
         length: u64,
         descriptor: i32,
-    ) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
+    ) -> Result<(u64, u64), NvStatus> {
+        let (mut address, mut file) = (0u64, 0u64);
+        #[cfg(not(nv_rs_edu_guest))]
+        if super::pascal_userd_bar1_active(gpu) {
+            // The dedicated root has no general framebuffer identity mapping.
+            return Err(status::NOT_SUPPORTED);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let bar1_offset = if crate::ga10x::get(gpu).is_some() {
+            // The GA10x allocator translates the VRAM offset itself.
+            offset
+        } else {
+            // Identity-mapped GPUs still need the unmapped-window, bounds and
+            // doorbell-slot checks.
+            bar1_window_offset(gpu, offset, length)?
+        };
+        #[cfg(nv_rs_edu_guest)]
         let bar1_offset = bar1_window_offset(gpu, offset, length)?;
-        // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
+        // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
         match unsafe {
-            nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address)
+            nv_rs_rmapi_os_map_video(
+                gpu,
+                bar1_offset,
+                length,
+                descriptor,
+                &mut address,
+                &mut file,
+            )
         } {
-            0 => Ok(address),
+            0 => Ok((address, file)),
             error => Err(NvStatus(error)),
         }
     }
@@ -421,8 +449,8 @@ impl OsMemory for KernelOs {
         gpu: u32,
         extents: &[Extent],
         descriptor: i32,
-    ) -> Result<u64, NvStatus> {
-        let mut address = 0u64;
+    ) -> Result<(u64, u64), NvStatus> {
+        let (mut address, mut file) = (0u64, 0u64);
         #[cfg(not(nv_rs_edu_guest))]
         if super::pascal_userd_bar1_active(gpu) || super::bar1_identity_unmapped(gpu) {
             // The dedicated root or failed runtime BAR1 setup has no framebuffer identity mapping.
@@ -465,9 +493,10 @@ impl OsMemory for KernelOs {
                 extents.len(),
                 descriptor,
                 &mut address,
+                &mut file,
             )
         } {
-            0 => Ok(address),
+            0 => Ok((address, file)),
             error => Err(NvStatus(error)),
         }
     }
@@ -663,6 +692,14 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn take_video_window(&mut self, gpu: u32, phys: u64, length: u64) -> Result<u64, NvStatus> {
+        crate::gsp_route::bar1_take(gpu, phys, length).unwrap_or(Ok(phys))
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn give_video_window(&mut self, gpu: u32, window: u64, length: u64) {
+        crate::gsp_route::bar1_give(gpu, window, length);
+    }
     fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;
         // Same identity-window rule as kernel_map_video.
@@ -761,7 +798,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_can_admit(
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    ledger.can_admit(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+    ledger.can_admit(
+        count,
+        user_pinned,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    )
 }
 
 /// Admits `count` pages and keeps them reserved until `nv_rs_alloc_reg_insert` takes the reservation over or
@@ -776,7 +820,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_reserve(
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
-    ledger.reserve(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+    ledger.reserve(
+        count,
+        user_pinned,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    )
 }
 
 /// Admits the encoded addresses of a record's first per-device DMA map beside the record whose admission is being
@@ -836,7 +887,8 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     out_target: *mut u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max) else {
+    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max)
+    else {
         return false;
     };
     if !out_target.is_null() {
@@ -1485,6 +1537,74 @@ pub unsafe extern "C" fn nv_rs_file_map_take(owner: u64, out: *mut FileMappingRe
     }
 }
 
+/// For `nv_rs_rmapi_os_map_video` and its scatter variant: one extent of video memory,
+/// already offset by the GPU's identity base, as a BAR1 lease. The caller stores the
+/// returned lease and hands it back to `nv_rs_rmapi_bar1_give`.
+///
+/// # Safety
+/// `lease` must be valid for one `Bar1Lease` write, and the caller must hold the node
+/// lock. The lease is only valid until it is given back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+    lease: *mut nv_rs_abi::Bar1Lease,
+) -> u32 {
+    if lease.is_null() {
+        return nv_rs_core::rmapi::status::INVALID_POINTER.0;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    let taken =
+        crate::gsp_route::bar1_take_lease(gpu, phys, bytes).unwrap_or(Ok(nv_rs_abi::Bar1Lease {
+            gpu,
+            offset: phys,
+            io_phys: crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + phys),
+            bytes,
+        }));
+    #[cfg(nv_rs_edu_guest)]
+    let taken: Result<nv_rs_abi::Bar1Lease, NvStatus> = Ok(nv_rs_abi::Bar1Lease {
+        gpu,
+        offset: phys,
+        io_phys: 0,
+        bytes,
+    });
+    match taken {
+        Ok(value) => {
+            // SAFETY: checked non-null above; the caller owns the lease storage.
+            unsafe { lease.write(value) };
+            0
+        }
+        Err(error) => error.0,
+    }
+}
+
+/// Ends a lease returned by `nv_rs_rmapi_bar1_take`. `gpu`, `io_phys` and `bytes`
+/// must be the values from that lease; any other address is ignored. The caller holds
+/// the node lock.
+///
+/// # Safety
+/// `io_phys` and `bytes` must name a live lease returned by
+/// `nv_rs_rmapi_bar1_take`, and the caller must hold the node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let lease = nv_rs_abi::Bar1Lease {
+            gpu,
+            offset: 0,
+            io_phys,
+            bytes,
+        };
+        crate::gsp_route::bar1_give_lease(lease);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        // The guest take path hands out io_phys 0 only; no BAR1 window exists there.
+        let _ = (gpu, io_phys, bytes);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_remove(owner: u64) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
@@ -1644,10 +1764,7 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_push(page: *mut c_void) -> bool {
 /// Transfers up to 32 hottest pages into caller-owned output storage.
 /// The C caller holds the pool mutex and clears every returned page outside it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(
-    out: *mut *mut c_void,
-    limit: u32,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(out: *mut *mut c_void, limit: u32) -> u32 {
     if out.is_null() || limit == 0 || limit > 32 {
         return 0;
     }
@@ -1932,10 +2049,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
 /// Drain a bounded batch of initialized output records under the existing
 /// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
-    out: *mut UvmCpuDmaRecord,
-    capacity: u32,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(out: *mut UvmCpuDmaRecord, capacity: u32) -> u32 {
     if out.is_null() || capacity == 0 || capacity > 16 {
         return 0;
     }

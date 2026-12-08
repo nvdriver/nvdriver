@@ -220,7 +220,7 @@ impl OsMemory for Recorder {
     fn flush_gpu_cache(&mut self, _: u32) {
         self.flushes += 1;
     }
-    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
         Err(status::NO_MEMORY)
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}

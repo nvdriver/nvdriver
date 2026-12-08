@@ -279,6 +279,15 @@ impl<T, const CAP: usize, A: RmAlloc> Slab<T, CAP, A> {
         Some(idx)
     }
 
+    /// Makes sure that the next insertion has a slot and cannot fail.
+    pub fn reserve(&mut self) -> bool {
+        let Some(idx) = self.alloc_slot() else {
+            return false;
+        };
+        self.free_hint = idx;
+        true
+    }
+
     /// Removes and returns the value at `idx`, updating the O(1) free-slot hint.
     #[inline]
     pub fn clear_slot(&mut self, idx: usize) -> Option<T> {

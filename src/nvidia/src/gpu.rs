@@ -17,6 +17,7 @@ pub mod acr_unload;
 pub mod acr_wpr_region;
 pub mod ada_tensor_unlock;
 pub mod bar0_poll;
+pub mod bar1_pages;
 pub mod base_load;
 pub mod base_post_load;
 pub mod base_pre_init;

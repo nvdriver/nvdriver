@@ -351,10 +351,7 @@ pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
 /// Classifies `gpu_id`'s runtime BAR1 identity state for [`modeset_bar1_window`], keeping
 /// a failed or unestablished Volta/GSP identity map distinct from a legacy pre-Volta aperture.
 #[cfg(not(nv_rs_edu_guest))]
-fn runtime_bar1_window(
-    gpu_id: u32,
-    boot0: u32,
-) -> nv_rs_core::mmu::bar1_setup::RuntimeBar1Window {
+fn runtime_bar1_window(gpu_id: u32, boot0: u32) -> nv_rs_core::mmu::bar1_setup::RuntimeBar1Window {
     use nv_rs_core::mmu::bar1_setup::RuntimeBar1Window;
     if let Some(e) = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) } {
         return match e.arch_mode {
@@ -2146,7 +2143,8 @@ pub(crate) unsafe fn activate_runtime(
             refresh_invalidated_ce_states(node);
         }
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
-            f.gv100_gr_static_info_loaded = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
+            f.gv100_gr_static_info_loaded =
+                (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -2282,13 +2280,11 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+            use nv_rs_core::gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId};
 
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            let profile = profile_for_arch_impl(
-                (boot_id.boot0_arch >> 4) as u8,
-                boot_id.boot0_impl as u8,
-            );
+            let profile =
+                profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
             let live_mclk_khz = match profile.map(|p| p.id) {
                 Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
@@ -2463,13 +2459,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(page.as_mut_slice());
                     let acpi_fetch = |pg: u32, dst: &mut [u8]| {
                         let mut st = 0xffffu32;
-                        let rc = nv_rs_rom_acpi_read(
-                            pci,
-                            pg,
-                            4096,
-                            dst.as_mut_ptr().cast(),
-                            &mut st,
-                        );
+                        let rc =
+                            nv_rs_rom_acpi_read(pci, pg, 4096, dst.as_mut_ptr().cast(), &mut st);
                         rc == 0 && st == 0
                     };
                     let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
@@ -3391,12 +3382,7 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
 /// and publishes `default_mw` to hwmon/rmapi when no user power limit has been set yet.
 #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
 #[inline]
-pub(crate) fn set_gpu_vbios_power_limits(
-    gpu_id: u32,
-    min_mw: u32,
-    default_mw: u32,
-    max_mw: u32,
-) {
+pub(crate) fn set_gpu_vbios_power_limits(gpu_id: u32, min_mw: u32, default_mw: u32, max_mw: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, true) {
         // Publish `min`/`default` before `max` (Release) so readers loading `max` first
         // with Acquire observe a consistent triplet.
@@ -3496,11 +3482,7 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
 /// when set, otherwise the captured VBIOS `PWR_POLICY` default or board fallback default.
 /// Preserves `limit_mw == 0` as the no-override sentinel.
 #[inline]
-pub(crate) fn gpu_reported_power_cap_mw(
-    gpu_id: u32,
-    arch: [u32; 3],
-    pci_device_id: u32,
-) -> u32 {
+pub(crate) fn gpu_reported_power_cap_mw(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) -> u32 {
     let user_lim = gpu_power_limit_mw(gpu_id);
     if user_lim != 0 {
         user_lim
@@ -3512,11 +3494,7 @@ pub(crate) fn gpu_reported_power_cap_mw(
 /// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
 /// limit when available, otherwise the board-derived fallback (`pwr_limits_for_board`).
 #[inline]
-pub(crate) fn gpu_default_power_limit_mw(
-    gpu_id: u32,
-    arch: [u32; 3],
-    pci_device_id: u32,
-) -> u32 {
+pub(crate) fn gpu_default_power_limit_mw(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) -> u32 {
     gpu_vbios_power_limits(gpu_id)
         .map(|l| l.default_mw)
         .unwrap_or_else(|| {
@@ -3876,6 +3854,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
+            modeset_holds_retire(&mut *node, gpu_id);
             let _ = crate::ga10x::end(gpu_id, true);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
@@ -4170,6 +4149,68 @@ static MODESET_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 static mut MODESET_VRAM_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
     [0; nv_rs_core::rmapi::memory::PARAMS];
 
+// A GA10x allocation `modeset_vram_alloc` made BAR1-mappable outside the 1:1 part of a short window holds a BAR1 range
+// until `modeset_vram_free`. The hold is a kernel mapping record of the allocation, `window` = (gpu, BAR1 offset, bytes).
+
+/// Records the range `at` the allocation `handle` holds. False: no room for the record.
+#[cfg(not(nv_rs_edu_guest))]
+fn modeset_hold_add(node: &mut Node, gpu: u32, handle: u32, at: u64, bytes: u64) -> bool {
+    node.classes
+        .memory
+        .add_mapping(nv_rs_core::rmapi::memory::Mapping {
+            client: MODESET_VRAM_CLIENT,
+            memory: handle,
+            address: at,
+            video: true,
+            kernel: true,
+            phys_only: true,
+            kernel_io: false,
+            userd_cookie: 0,
+            window: (gpu, at, bytes),
+        })
+        .is_ok()
+}
+
+/// Gives back the range held for `handle`, if any.
+#[cfg(not(nv_rs_edu_guest))]
+fn modeset_hold_end(node: &mut Node, handle: u32) {
+    node.classes
+        .memory
+        .drop_mappings(MODESET_VRAM_CLIENT, handle, |m| {
+            crate::gsp_route::bar1_give(m.window.0, m.window.1, m.window.2);
+        });
+}
+
+/// A GPU is going away, and its BAR1 window with it: its holds end without giving anything back, so that an allocation
+/// freed later cannot give a range back to a GPU probed again at the same address.
+#[cfg(not(nv_rs_edu_guest))]
+fn modeset_holds_retire(node: &mut Node, gpu: u32) {
+    for slot in node.classes.memory.mappings.iter_mut() {
+        if slot.is_some_and(|m| m.client == MODESET_VRAM_CLIENT && m.window.0 == gpu) {
+            *slot = None;
+        }
+    }
+}
+
+/// Where a held range shows the video memory `[vram, end)` in BAR1.
+#[cfg(not(nv_rs_edu_guest))]
+fn modeset_hold_find(node: &Node, gpu: u32, vram: u64, end: u64) -> Option<u64> {
+    let memory = &node.classes.memory;
+    memory.mappings.iter().flatten().find_map(|m| {
+        let (owner, at, bytes) = m.window;
+        if m.client != MODESET_VRAM_CLIENT || owner != gpu || bytes == 0 {
+            return None;
+        }
+        let nv_rs_core::rmapi::memory::Backing::Video { offset, .. } =
+            memory.find(MODESET_VRAM_CLIENT, m.memory)?.backing
+        else {
+            return None;
+        };
+        (offset <= vram && offset.checked_add(bytes).is_some_and(|e| end <= e))
+            .then(|| at + (vram - offset))
+    })
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)> {
@@ -4216,7 +4257,8 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
 /// share the exact same VRAM heap accounting.
 ///
 /// `flags & 1 != 0` (`BAR1_MAPPABLE`) constrains the allocation to
-/// `[heap_base, min(client_last, bar1_mapped - 1)]`.
+/// `[heap_base, min(client_last, bar1_mapped - 1)]`, except on a GA10x GPU, whose BAR1 window takes it wherever it is and
+/// holds that range until [`modeset_vram_free`].
 /// `flags & 2 != 0` selects generic block-linear `pte_kind` (`0x06` Turing+, `0xfe` pre-Turing).
 ///
 /// # Safety
@@ -4248,11 +4290,16 @@ pub(crate) unsafe fn modeset_vram_alloc(
             return -19; // -ENODEV
         };
         let bar1_req = (flags & 1) != 0;
+        let ga10x = crate::ga10x::get(gpu_id).is_some();
         let region_last = if bar1_req {
-            if bar1_phys_base == 0 || bar1_mapped == 0 {
+            if bar1_phys_base == 0 || (bar1_mapped == 0 && !ga10x) {
                 return -12; // -ENOMEM
             }
-            client_last.min(bar1_mapped.saturating_sub(1))
+            if ga10x {
+                client_last
+            } else {
+                client_last.min(bar1_mapped.saturating_sub(1))
+            }
         } else {
             client_last
         };
@@ -4344,16 +4391,33 @@ pub(crate) unsafe fn modeset_vram_alloc(
             return -12; // -ENOMEM
         }
 
-        let is_bar1 = bar1_phys_base != 0
-            && bar1_mapped != 0
+        let in_identity = bar1_mapped != 0
             && granted
                 .offset
                 .checked_add(granted.size)
                 .is_some_and(|end| end <= bar1_mapped);
+        // The 1:1 part (all of a full-size BAR1) shows it already: nothing to hold.
+        let held = if ga10x && bar1_req && !in_identity {
+            match crate::gsp_route::bar1_take(gpu_id, granted.offset, granted.size) {
+                Some(Ok(at)) if modeset_hold_add(node, gpu_id, handle, at, granted.size) => {
+                    Some(at)
+                }
+                taken => {
+                    if let Some(Ok(at)) = taken {
+                        crate::gsp_route::bar1_give(gpu_id, at, granted.size);
+                    }
+                    let _ = node.classes.memory.remove(MODESET_VRAM_CLIENT, handle);
+                    return -12; // -ENOMEM
+                }
+            }
+        } else {
+            None
+        };
+        let is_bar1 = held.is_some() || (bar1_phys_base != 0 && in_identity);
         *out = crate::modeset_ffi::NvRsModesetVramAlloc {
             vram_offset: granted.offset,
             bar1_phys: if is_bar1 {
-                bar1_phys_base.saturating_add(granted.offset)
+                bar1_phys_base.saturating_add(held.unwrap_or(granted.offset))
             } else {
                 0
             },
@@ -4390,6 +4454,7 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
         let node = &mut *node_ptr;
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
             if gpu_id == 0 || obj.gpu == gpu_id {
+                modeset_hold_end(node, handle);
                 let _ = node.classes.memory.remove(MODESET_VRAM_CLIENT, handle);
             }
         }
@@ -4494,6 +4559,12 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         else {
             return -19; // -ENODEV
         };
+        if let Some(at) =
+            modeset_hold_find(&*node_ptr, gpu_id, vram_offset, end).filter(|_| bar1_phys_base != 0)
+        {
+            *out_bar1_phys = bar1_phys_base.saturating_add(at);
+            return 0;
+        }
         if bar1_phys_base == 0 || bar1_mapped == 0 || end > bar1_mapped {
             return -34; // -ERANGE
         }
@@ -4625,7 +4696,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
                     if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
-                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -4643,7 +4717,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
                     .is_some_and(|m| {
-                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                     });
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
@@ -4848,7 +4925,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
                 if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
                     if (&*node).server.client_owner(h_client) == Some(owner)
-                        && matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        && matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                         && crate::gsp_bringup::has_session_for(m.gpu)
                     {
                         top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
@@ -4866,7 +4946,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
                     )
                     .is_some_and(|m| {
-                        matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
+                        matches!(
+                            m.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
                     });
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
@@ -5493,8 +5576,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 #[cfg(nv_rs_edu_guest)]
                 {
                     let gpus = &mut (&mut *node).gpus;
-                    if let Some(f) = gpus.gpu_id_of_minor(minor).and_then(|id| gpus.facts_mut(id)) {
-                        f.gv100_gr_static_info_loaded = f.is_gv100() && f.pci_device_id == 0x11e8_1234;
+                    if let Some(f) = gpus
+                        .gpu_id_of_minor(minor)
+                        .and_then(|id| gpus.facts_mut(id))
+                    {
+                        f.gv100_gr_static_info_loaded =
+                            f.is_gv100() && f.pci_device_id == 0x11e8_1234;
                     }
                 }
                 // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
