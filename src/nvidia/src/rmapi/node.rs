@@ -5475,85 +5475,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         bytes: u64,
         pte_kind: u8,
     ) -> NvStatus {
-        let Some(owner) = self.server.client_owner(client) else {
-            return status::INVALID_CLIENT;
+        let backing = Backing::Video {
+            offset,
+            bytes,
+            page: 0x1_0000,
+            pte_kind,
+            scatter_id: 0,
         };
-        let caller = Caller {
-            owner,
-            pid: 0,
-            admin: true,
-            gpu_access: u32::MAX,
-            pinned: false,
-        };
-        let st = self.ensure_server_device(&caller, client, device);
-        if st != status::OK {
-            return st;
-        }
-        let mut h = handle;
-        if let Err(st) = self.server.import_resource(
-            &caller,
+        self.register_external(
             client,
             device,
-            &mut h,
+            handle,
+            gpu_id,
             memory::CLASS_VIDEO,
             0xed948f,
-            false,
-        ) {
-            return st;
-        }
-        if self
-            .classes
-            .memory
-            .insert(memory::Object {
-                client,
-                handle: h,
-                gpu: gpu_id,
-                size: bytes,
-                backing: Backing::Video {
-                    offset,
-                    bytes,
-                    page: 0x1_0000,
-                    pte_kind,
-                    scatter_id: 0,
-                },
-                p2p: 0,
-                duped: true,
-            })
-            .is_err()
-        {
-            self.server.remove_resource(client, h);
-            return status::INSUFFICIENT_RESOURCES;
-        }
-        if self
-            .classes
-            .insert_entry(crate::rmapi::gpu::Entry {
-                client,
-                handle: h,
-                parent: device,
-                kind: Kind::Memory,
-                gpu_id,
-                instance: 0,
-                cache_instance: None,
-                watchdog: Default::default(),
-                va_mode: 0,
-                va_plain: false,
-                default_va_geometry: false,
-                dma_offset: 0,
-                dma_limit: 0,
-                default_pdb: None,
-                default_space_id: 0,
-                ctxdma_flags: 0,
-                ctxdma_offset: 0,
-                ctxdma_limit: 0,
-                is_notifier: false,
-            })
-            .is_err()
-        {
-            let _ = self.classes.memory.remove(client, h);
-            self.server.remove_resource(client, h);
-            return status::INSUFFICIENT_RESOURCES;
-        }
-        status::OK
+            bytes,
+            backing,
+            true,
+        )
     }
 
     /// Registers externally backed system/DMA pages (e.g. an imported PRIME DMA-BUF
@@ -5574,6 +5513,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if bytes == 0 || (bytes & 0xfff) != 0 {
             return status::INVALID_ARGUMENT;
         }
+        let backing = Backing::UserPages {
+            lock: token,
+            pages: token,
+            writable: true,
+        };
+        self.register_external(
+            client,
+            device,
+            handle,
+            gpu_id,
+            memory::CLASS_OS_DESCRIPTOR,
+            0xb3dacd,
+            bytes,
+            backing,
+            false,
+        )
+    }
+
+    /// The registration both [`Self::register_external_video_memory`] and [`Self::register_external_user_pages`]
+    /// do: as an admin caller of the client's owner, the device on the server, the `class` resource under `device`
+    /// (`import_resource`, with RM's `internal_class`), then the memory object (`bytes` of `backing`) and its class entry; a table that
+    /// is full undoes what was added (`NV_ERR_INSUFFICIENT_RESOURCES`).
+    #[allow(clippy::too_many_arguments)]
+    fn register_external(
+        &mut self,
+        client: u32,
+        device: u32,
+        handle: u32,
+        gpu_id: u32,
+        class: u32,
+        internal_class: u32,
+        bytes: u64,
+        backing: Backing,
+        duped: bool,
+    ) -> NvStatus {
         let Some(owner) = self.server.client_owner(client) else {
             return status::INVALID_CLIENT;
         };
@@ -5594,8 +5568,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             client,
             device,
             &mut h,
-            memory::CLASS_OS_DESCRIPTOR,
-            0xb3dacd,
+            class,
+            internal_class,
             false,
         ) {
             return st;
@@ -5608,13 +5582,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 handle: h,
                 gpu: gpu_id,
                 size: bytes,
-                backing: Backing::UserPages {
-                    lock: token,
-                    pages: token,
-                    writable: true,
-                },
+                backing,
                 p2p: 0,
-                duped: false,
+                duped,
             })
             .is_err()
         {
