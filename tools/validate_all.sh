@@ -89,7 +89,14 @@ if [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
 else
     [ -x target/compat32-rust-driver ] || python3 tools/build_compat32_probe.py --node /dev/nvidia-rsctl --out target/compat32-rust-driver >"$LOGS/compat32_build.log" 2>&1
-    step live sudo -n python3 tools/run_live_control.py
+    # Use the selected credential source only for the isolated live control test.
+    if [ -n "${NV_RS_SUDO_PASSWORD_FILE:-}" ]; then
+        step live sh -c 'exec sudo -S -p "" python3 tools/run_live_control.py < "$1"' sh "$NV_RS_SUDO_PASSWORD_FILE"
+    elif [ -n "${NV_RS_SUDO_ASKPASS:-}" ]; then
+        step live env "SUDO_ASKPASS=$NV_RS_SUDO_ASKPASS" sudo -A python3 tools/run_live_control.py
+    else
+        step live sudo -n python3 tools/run_live_control.py
+    fi
 fi
 grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
