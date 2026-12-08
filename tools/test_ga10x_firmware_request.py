@@ -558,7 +558,7 @@ const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 mod attach {
     use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, GSP_PAGE};
+                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
