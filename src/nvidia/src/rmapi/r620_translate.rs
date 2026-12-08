@@ -15,6 +15,7 @@
 //! `0x2080_a618`) are intentionally excluded rather than guessed.
 
 use crate::gpu::ga10x_gsp::{copy, zero};
+use crate::le::idx;
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;
@@ -139,7 +140,11 @@ pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> 
     if v580_reply.len() < CHANNEL_580_CID + 4 || r620_out.len() < CHANNEL_620_CID + 4 {
         return Err(status::INVALID_ARGUMENT.0);
     }
-    wr32(r620_out, CHANNEL_620_CID, rd32(v580_reply, CHANNEL_580_CID));
+    wr32(
+        r620_out,
+        CHANNEL_620_CID,
+        idx::u32(v580_reply, CHANNEL_580_CID),
+    );
     Ok(())
 }
 
@@ -168,8 +173,8 @@ pub fn channel_alloc_r620_to_580(r620_in: &[u8], v580_out: &mut [u8]) -> Result<
     );
     // R580 has one VA space field and R620 two: a caller that named only the handle-based one keeps
     // its VA space instead of being given the kernel-side one.
-    if rd32(v580_out, CHANNEL_VASPACE) == 0 {
-        let handle = rd32(r620_in, CHANNEL_620_HANDLE_VASPACE);
+    if idx::u32(v580_out, CHANNEL_VASPACE) == 0 {
+        let handle = idx::u32(r620_in, CHANNEL_620_HANDLE_VASPACE);
         if handle != 0 {
             wr32(v580_out, CHANNEL_VASPACE, handle);
         }
@@ -216,11 +221,6 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
     }
-}
-
-#[inline]
-fn rd32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 #[inline]
@@ -488,7 +488,7 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
     if r620_in.len() != SIZE_620_GPU_GET_INFO_V2 {
         return Err(status::INVALID_ARGUMENT.0);
     }
-    let count = rd32(r620_in, 0) as usize;
+    let count = idx::u32(r620_in, 0) as usize;
     if count == 0 || count > GPU_INFO_V2_MAX_620 {
         return Err(status::INVALID_ARGUMENT.0);
     }
@@ -500,7 +500,7 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
     };
     let mut i = 0usize;
     while i < count {
-        let idx = rd32(r620_in, 4 + i * 8);
+        let idx = idx::u32(r620_in, 4 + i * 8);
         if idx > GPU_INFO_INDEX_MAX_620 {
             return Err(status::INVALID_ARGUMENT.0);
         }
@@ -533,7 +533,7 @@ pub fn gpu_info_v2_encode_batch(
         if plan.is_forwarded(orig) {
             if seen >= start && seen < start + n {
                 let j = seen - start;
-                let idx = rd32(r620_in, 4 + orig * 8);
+                let idx = idx::u32(r620_in, 4 + orig * 8);
                 wr32(v580_out, 4 + j * 8, idx);
             }
             seen += 1;
@@ -559,7 +559,7 @@ pub fn gpu_info_v2_decode_batch(
         if plan.is_forwarded(orig) {
             if seen >= start && seen < start + n {
                 let j = seen - start;
-                let data = rd32(v580_in, 4 + j * 8 + 4);
+                let data = idx::u32(v580_in, 4 + j * 8 + 4);
                 wr32(r620_out, 4 + orig * 8 + 4, data);
             }
             seen += 1;
@@ -574,7 +574,7 @@ pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8]) {
     let count = plan.total_count as usize;
     let mut i = 0usize;
     while i < count {
-        let idx = rd32(r620_out, 4 + i * 8);
+        let idx = idx::u32(r620_out, 4 + i * 8);
         if idx > GPU_INFO_INDEX_MAX_580 && idx <= GPU_INFO_INDEX_MAX_620 {
             wr32(r620_out, 4 + i * 8 + 4, 0);
         }
@@ -605,7 +605,7 @@ pub fn gr_info_plan(count: usize, nested: &[u8]) -> Result<GrInfoPlan, u32> {
     };
     let mut i = 0usize;
     while i < count {
-        let idx = rd32(nested, i * 8);
+        let idx = idx::u32(nested, i * 8);
         if idx > GR_INFO_INDEX_MAX_620 {
             return Err(status::INVALID_ARGUMENT.0);
         }
@@ -639,7 +639,7 @@ pub fn gr_info_encode_batch(
         if (plan.forwarded_mask & (1u64 << orig)) != 0 {
             if seen >= start && seen < start + n {
                 let j = seen - start;
-                wr32(v2_out, 4 + j * 8, rd32(nested, orig * 8));
+                wr32(v2_out, 4 + j * 8, idx::u32(nested, orig * 8));
             }
             seen += 1;
         }
@@ -665,7 +665,7 @@ pub fn gr_info_decode_batch(
         if (plan.forwarded_mask & (1u64 << orig)) != 0 {
             if seen >= start && seen < start + n {
                 let j = seen - start;
-                wr32(nested, orig * 8 + 4, rd32(v2_in, 4 + j * 8 + 4));
+                wr32(nested, orig * 8 + 4, idx::u32(v2_in, 4 + j * 8 + 4));
             }
             seen += 1;
         }
@@ -679,7 +679,7 @@ pub fn gr_info_fill_r620_only(plan: &GrInfoPlan, nested: &mut [u8]) {
     let total = plan.total_count as usize;
     let mut i = 0usize;
     while i < total {
-        let idx = rd32(nested, i * 8);
+        let idx = idx::u32(nested, i * 8);
         if idx > GR_INFO_INDEX_MAX_580 && idx <= GR_INFO_INDEX_MAX_620 {
             wr32(nested, i * 8 + 4, 0);
         }
@@ -717,32 +717,32 @@ mod tests {
         channel_alloc_r620_to_580(&r620, &mut v580).unwrap();
 
         // Unshifted prefix.
-        assert_eq!(rd32(&v580, 0x00), 0x4e4d_0001);
-        assert_eq!(rd32(&v580, 0x14), 0x0020_0510);
+        assert_eq!(idx::u32(&v580, 0x00), 0x4e4d_0001);
+        assert_eq!(idx::u32(&v580, 0x14), 0x0020_0510);
         // The handle-based VA space fills the single R580 field.
-        assert_eq!(rd32(&v580, CHANNEL_VASPACE), 0x90f1_0007);
+        assert_eq!(idx::u32(&v580, CHANNEL_VASPACE), 0x90f1_0007);
         // The USERD handle R620 wrote at +0x24 is what `gsp_route::channel`'s +0x20 read needs.
-        assert_eq!(rd32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
-        assert_eq!(rd32(&v580, CHANNEL_580_USERD_OFFSETS), 0x0000_0400);
-        assert_eq!(rd32(&v580, 0x80), 4);
-        assert_eq!(rd32(&v580, CHANNEL_580_CID), 0xdead_0000);
-        assert_eq!(rd32(&v580, 0x8c), 0x4e4d_00e1);
-        assert_eq!(rd32(&v580, 0x90), 0x0000_1234);
-        assert_eq!(rd32(&v580, 0x168), 0x0000_00aa);
+        assert_eq!(idx::u32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
+        assert_eq!(idx::u32(&v580, CHANNEL_580_USERD_OFFSETS), 0x0000_0400);
+        assert_eq!(idx::u32(&v580, 0x80), 4);
+        assert_eq!(idx::u32(&v580, CHANNEL_580_CID), 0xdead_0000);
+        assert_eq!(idx::u32(&v580, 0x8c), 0x4e4d_00e1);
+        assert_eq!(idx::u32(&v580, 0x90), 0x0000_1234);
+        assert_eq!(idx::u32(&v580, 0x168), 0x0000_00aa);
         // R580 has no `tpcConfigID` follow-on and no `hHandleVASpace`: the tail padding stays 0.
-        assert_eq!(rd32(&v580, 0x16c), 0);
+        assert_eq!(idx::u32(&v580, 0x16c), 0);
 
         // A caller that named the pointer-based VA space keeps it.
         wr32(&mut r620, 0x00, 0);
         wr32(&mut r620, CHANNEL_VASPACE, 0x90f1_0009);
         channel_alloc_r620_to_580(&r620, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, CHANNEL_VASPACE), 0x90f1_0009);
+        assert_eq!(idx::u32(&v580, CHANNEL_VASPACE), 0x90f1_0009);
 
         // Both unset stays 0 (the kernel then supplies its own device VA space).
         wr32(&mut r620, CHANNEL_VASPACE, 0);
         wr32(&mut r620, CHANNEL_620_HANDLE_VASPACE, 0);
         channel_alloc_r620_to_580(&r620, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, CHANNEL_VASPACE), 0);
+        assert_eq!(idx::u32(&v580, CHANNEL_VASPACE), 0);
 
         // A short buffer is refused instead of read out of bounds.
         assert_eq!(
@@ -757,17 +757,17 @@ mod tests {
         // A 0x170-byte source (R620 struct read without its 4-byte `tpcConfigID` tail) still
         // carries every field that translates.
         assert_eq!(channel_alloc_r620_to_580(&r620[..0x170], &mut v580), Ok(()));
-        assert_eq!(rd32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
-        assert_eq!(rd32(&v580, 0x80), 4);
-        assert_eq!(rd32(&v580, 0x90), 0x0000_1234);
+        assert_eq!(idx::u32(&v580, CHANNEL_580_USERD_HANDLES), 0x4e4d_00a1);
+        assert_eq!(idx::u32(&v580, 0x80), 4);
+        assert_eq!(idx::u32(&v580, 0x90), 0x0000_1234);
 
         // `cid` returned by R580 GSP-RM at +0x84 maps back to R620 +0x8c without disturbing +0x84.
         wr32(&mut v580, CHANNEL_580_CID, 0x0000_002a);
         wr32(&mut r620, CHANNEL_580_CID, 0xdead_beef);
         wr32(&mut r620, CHANNEL_620_CID, 0);
         assert_eq!(channel_alloc_580_cid_to_r620(&v580, &mut r620), Ok(()));
-        assert_eq!(rd32(&r620, CHANNEL_620_CID), 0x0000_002a);
-        assert_eq!(rd32(&r620, CHANNEL_580_CID), 0xdead_beef);
+        assert_eq!(idx::u32(&r620, CHANNEL_620_CID), 0x0000_002a);
+        assert_eq!(idx::u32(&r620, CHANNEL_580_CID), 0xdead_beef);
         assert!(is_channel_alloc_class(0xc56f));
         assert!(is_channel_alloc_class(0xca6f));
         assert!(!is_channel_alloc_class(0x2080));
@@ -813,13 +813,13 @@ mod tests {
 
         let mut v580 = [0u8; SIZE_580_DISP_GET_ACTIVE];
         encode_single_req(CMD_DISP_SYSTEM_GET_ACTIVE, &r620, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, 4), 3);
-        assert_eq!(rd32(&v580, 8), 1);
+        assert_eq!(idx::u32(&v580, 4), 3);
+        assert_eq!(idx::u32(&v580, 8), 1);
 
         wr32(&mut v580, 12, 0x400);
         decode_single_reply(CMD_DISP_SYSTEM_GET_ACTIVE, &v580, &mut r620).unwrap();
-        assert_eq!(rd32(&r620, 12), 0x400);
-        assert_eq!(rd32(&r620, 16), 0);
+        assert_eq!(idx::u32(&r620, 12), 0x400);
+        assert_eq!(idx::u32(&r620, 16), 0);
     }
 
     #[test]
@@ -829,12 +829,12 @@ mod tests {
 
         let mut v580 = [0xff_u8; SIZE_580_GPU_GET_NAME];
         encode_single_req(CMD_GPU_GET_NAME_STRING, &r620, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, 0), 0);
+        assert_eq!(idx::u32(&v580, 0), 0);
 
         let name = b"NVIDIA RTX A4500\0";
         v580[4..4 + name.len()].copy_from_slice(name);
         decode_single_reply(CMD_GPU_GET_NAME_STRING, &v580, &mut r620).unwrap();
-        assert_eq!(rd32(&r620, 0), 0);
+        assert_eq!(idx::u32(&r620, 0), 0);
         assert!(r620[4..].starts_with(name));
     }
 
@@ -846,8 +846,8 @@ mod tests {
 
         let mut v580 = vec![0u8; SIZE_580_GPU_ECC_STATUS];
         encode_single_req(CMD_GPU_QUERY_ECC_STATUS, &r620, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, ECC_UNITS_BYTES_580 + 4), 1);
-        assert_eq!(rd32(&v580, ECC_UNITS_BYTES_580 + 8), 0x1234_5678);
+        assert_eq!(idx::u32(&v580, ECC_UNITS_BYTES_580 + 4), 1);
+        assert_eq!(idx::u32(&v580, ECC_UNITS_BYTES_580 + 8), 0x1234_5678);
 
         wr32(&mut v580, 0, 0x0001_0101); // unit 0 enabled/scrub/supported
         wr32(&mut v580, 35 * 40, 0x0001_0001); // unit 35
@@ -855,15 +855,15 @@ mod tests {
         v580[ECC_UNITS_BYTES_580 + 1] = 2; // uncorrectableError
 
         decode_single_reply(CMD_GPU_QUERY_ECC_STATUS, &v580, &mut r620).unwrap();
-        assert_eq!(rd32(&r620, 0), 0x0001_0101);
-        assert_eq!(rd32(&r620, 35 * 40), 0x0001_0001);
+        assert_eq!(idx::u32(&r620, 0), 0x0001_0101);
+        assert_eq!(idx::u32(&r620, 35 * 40), 0x0001_0001);
         assert!(r620[ECC_UNITS_BYTES_580..ECC_UNITS_BYTES_620]
             .iter()
             .all(|&b| b == 0));
         assert_eq!(r620[ECC_UNITS_BYTES_620], 1);
         assert_eq!(r620[ECC_UNITS_BYTES_620 + 1], 2);
-        assert_eq!(rd32(&r620, ECC_UNITS_BYTES_620 + 4), 1);
-        assert_eq!(rd32(&r620, ECC_UNITS_BYTES_620 + 8), 0x1234_5678);
+        assert_eq!(idx::u32(&r620, ECC_UNITS_BYTES_620 + 4), 1);
+        assert_eq!(idx::u32(&r620, ECC_UNITS_BYTES_620 + 8), 0x1234_5678);
     }
 
     #[test]
@@ -888,13 +888,13 @@ mod tests {
         decode_single_reply(CMD_GPU_GET_SKYLINE_INFO, &v580, &mut r620).unwrap();
         assert_eq!(&r620[0..12], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         assert!(r620[12..64].iter().all(|&b| b == 0));
-        assert_eq!(rd32(&r620, 64), 0x1111_2222);
-        assert_eq!(rd32(&r620, 68), 4);
-        assert_eq!(rd32(&r620, 72), 0x3333_4444);
-        assert_eq!(rd32(&r620, 8 * 76 + 64), 0x5555_6666);
-        assert_eq!(rd32(&r620, 8 * 76 + 68), 7);
-        assert_eq!(rd32(&r620, 8 * 76 + 72), 0x7777_8888);
-        assert_eq!(rd32(&r620, 684), 9);
+        assert_eq!(idx::u32(&r620, 64), 0x1111_2222);
+        assert_eq!(idx::u32(&r620, 68), 4);
+        assert_eq!(idx::u32(&r620, 72), 0x3333_4444);
+        assert_eq!(idx::u32(&r620, 8 * 76 + 64), 0x5555_6666);
+        assert_eq!(idx::u32(&r620, 8 * 76 + 68), 7);
+        assert_eq!(idx::u32(&r620, 8 * 76 + 72), 0x7777_8888);
+        assert_eq!(idx::u32(&r620, 684), 9);
     }
 
     #[test]
@@ -906,8 +906,8 @@ mod tests {
 
         let mut v580 = vec![0u8; SIZE_580_GLOBAL_SM_ORDER];
         encode_single_req(CMD_GR_GET_GLOBAL_SM_ORDER, &r620, &mut v580).unwrap();
-        assert_eq!(rd32(&v580, SM_ORDER_ROUTE_OFFSET_580), 0xdead_beef);
-        assert_eq!(rd32(&v580, SM_ORDER_ROUTE_OFFSET_580 + 8), 0xcafe_babe);
+        assert_eq!(idx::u32(&v580, SM_ORDER_ROUTE_OFFSET_580), 0xdead_beef);
+        assert_eq!(idx::u32(&v580, SM_ORDER_ROUTE_OFFSET_580 + 8), 0xcafe_babe);
 
         // Fill SM 0 and SM 511 in 580 layout (9 u16s per entry).
         let sm0: [u16; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -939,8 +939,8 @@ mod tests {
         );
         assert_eq!(read_u16(&r620, SM_ORDER_TAIL_620), 56);
         assert_eq!(read_u16(&r620, SM_ORDER_TAIL_620 + 2), 28);
-        assert_eq!(rd32(&r620, SM_ORDER_ROUTE_OFFSET_620), 0xdead_beef);
-        assert_eq!(rd32(&r620, SM_ORDER_ROUTE_OFFSET_620 + 8), 0xcafe_babe);
+        assert_eq!(idx::u32(&r620, SM_ORDER_ROUTE_OFFSET_620), 0xdead_beef);
+        assert_eq!(idx::u32(&r620, SM_ORDER_ROUTE_OFFSET_620 + 8), 0xcafe_babe);
     }
 
     #[test]
@@ -964,19 +964,19 @@ mod tests {
         );
 
         decode_single_reply(CMD_NVLINK_GET_STATUS, &v580, &mut r620).unwrap();
-        assert_eq!(rd32(&r620, 0), 0x0f);
+        assert_eq!(idx::u32(&r620, 0), 0x0f);
         assert_eq!(r620[8], 2); // 620 MAX_MASK_SIZE
-        assert_eq!(rd32(&r620, 16), 0x0f);
-        assert_eq!(rd32(&r620, 24), 0);
+        assert_eq!(idx::u32(&r620, 16), 0x0f);
+        assert_eq!(idx::u32(&r620, 24), 0);
         assert_eq!(r620[32], 1);
         assert_eq!(r620[33], 1);
         assert_eq!(r620[34], 0);
-        assert_eq!(rd32(&r620, NVLINK_LINKS_OFFSET_620), 0x1180);
+        assert_eq!(idx::u32(&r620, NVLINK_LINKS_OFFSET_620), 0x1180);
         assert_eq!(
-            rd32(&r620, NVLINK_LINKS_OFFSET_620 + NVLINK_LINK_INFO_620),
+            idx::u32(&r620, NVLINK_LINKS_OFFSET_620 + NVLINK_LINK_INFO_620),
             0x2290
         );
-        assert_eq!(rd32(&r620, 27_688), 0);
+        assert_eq!(idx::u32(&r620, 27_688), 0);
         assert_eq!(r620[27_696], 0);
     }
 
@@ -1016,19 +1016,19 @@ mod tests {
 
         let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
         gpu_info_v2_encode_batch(&plan, 0, 70, &r620, &mut v580);
-        assert_eq!(rd32(&v580, 0), 70);
+        assert_eq!(idx::u32(&v580, 0), 70);
         for j in 0..70u32 {
-            assert_eq!(rd32(&v580, 4 + j as usize * 8), j);
+            assert_eq!(idx::u32(&v580, 4 + j as usize * 8), j);
             wr32(&mut v580, 4 + j as usize * 8 + 4, 0x1000 + j);
         }
         gpu_info_v2_decode_batch(&plan, 0, 70, &v580, &mut r620);
         gpu_info_v2_fill_r620_only(&plan, &mut r620);
 
         for i in 0..70u32 {
-            assert_eq!(rd32(&r620, 4 + i as usize * 8 + 4), 0x1000 + i);
+            assert_eq!(idx::u32(&r620, 4 + i as usize * 8 + 4), 0x1000 + i);
         }
         for i in 70..73u32 {
-            assert_eq!(rd32(&r620, 4 + i as usize * 8 + 4), 0);
+            assert_eq!(idx::u32(&r620, 4 + i as usize * 8 + 4), 0);
         }
     }
 
@@ -1045,7 +1045,7 @@ mod tests {
         let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
         // Batch 1: 0..70
         gpu_info_v2_encode_batch(&plan, 0, 70, &r620, &mut v580);
-        assert_eq!(rd32(&v580, 0), 70);
+        assert_eq!(idx::u32(&v580, 0), 70);
         for j in 0..70usize {
             wr32(&mut v580, 4 + j * 8 + 4, 42);
         }
@@ -1053,14 +1053,14 @@ mod tests {
 
         // Batch 2: 70..73
         gpu_info_v2_encode_batch(&plan, 70, 73, &r620, &mut v580);
-        assert_eq!(rd32(&v580, 0), 3);
+        assert_eq!(idx::u32(&v580, 0), 3);
         for j in 0..3usize {
             wr32(&mut v580, 4 + j * 8 + 4, 99);
         }
         gpu_info_v2_decode_batch(&plan, 70, 73, &v580, &mut r620);
 
-        assert_eq!(rd32(&r620, 4 + 69 * 8 + 4), 42);
-        assert_eq!(rd32(&r620, 4 + 72 * 8 + 4), 99);
+        assert_eq!(idx::u32(&r620, 4 + 69 * 8 + 4), 42);
+        assert_eq!(idx::u32(&r620, 4 + 72 * 8 + 4), 99);
 
         // Invalid index (> 0x48) rejected.
         wr32(&mut r620, 4, 0x49);
@@ -1085,20 +1085,20 @@ mod tests {
 
         let mut v2 = vec![0u8; SIZE_580_GR_INFO_V2];
         gr_info_encode_batch(&plan, 0, 58, &nested, &route, &mut v2);
-        assert_eq!(rd32(&v2, 0), 58);
+        assert_eq!(idx::u32(&v2, 0), 58);
         assert_eq!(&v2[472..488], &route);
         for j in 0..58u32 {
-            assert_eq!(rd32(&v2, 4 + j as usize * 8), j);
+            assert_eq!(idx::u32(&v2, 4 + j as usize * 8), j);
             wr32(&mut v2, 4 + j as usize * 8 + 4, 0x2000 + j);
         }
         gr_info_decode_batch(&plan, 0, 58, &v2, &mut nested);
         gr_info_fill_r620_only(&plan, &mut nested);
 
         for i in 0..58u32 {
-            assert_eq!(rd32(&nested, i as usize * 8 + 4), 0x2000 + i);
+            assert_eq!(idx::u32(&nested, i as usize * 8 + 4), 0x2000 + i);
         }
         for i in 58..63u32 {
-            assert_eq!(rd32(&nested, i as usize * 8 + 4), 0);
+            assert_eq!(idx::u32(&nested, i as usize * 8 + 4), 0);
         }
 
         // Invalid index (> 0x3e) rejected.

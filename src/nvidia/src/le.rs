@@ -30,3 +30,79 @@ pub(crate) fn u32(bytes: &[u8], offset: usize) -> u32 {
 pub(crate) fn u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(array(bytes, offset))
 }
+
+/// Little-endian accessors that index the slice directly, so an offset past the end panics
+/// (a `UD2` in the kernel build) exactly like the open-coded `bytes[off]` reads they replace.
+/// Use these where the caller has already sized the buffer and a short one is a driver bug;
+/// use the zero-fill readers above for untrusted data. The copy and zero loops go byte by byte
+/// through `black_box` so the kernel object never calls `memcpy`/`memset`.
+pub mod idx {
+    /// Read a `u16` at `off`.
+    #[inline]
+    pub fn u16(bytes: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([bytes[off], bytes[off + 1]])
+    }
+
+    /// Read a `u32` at `off`.
+    #[inline]
+    pub fn u32(bytes: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    }
+
+    /// Read a `u64` at `off`.
+    #[inline]
+    pub fn u64(bytes: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    }
+
+    /// Write `v` as a little-endian `u32` at `off`.
+    #[inline]
+    pub fn put_u32(bytes: &mut [u8], off: usize, v: u32) {
+        let b = v.to_le_bytes();
+        bytes[off] = b[0];
+        bytes[off + 1] = b[1];
+        bytes[off + 2] = b[2];
+        bytes[off + 3] = b[3];
+    }
+
+    /// Write `v` as a little-endian `u64` at `off`.
+    #[inline]
+    pub fn put_u64(bytes: &mut [u8], off: usize, v: u64) {
+        let b = v.to_le_bytes();
+        let mut i = 0usize;
+        while i < 8 {
+            bytes[off + i] = b[i];
+            i += 1;
+        }
+    }
+
+    /// Copy `min(dst.len(), src.len())` bytes from the start of `src` to the start of `dst`.
+    #[inline]
+    pub fn copy(dst: &mut [u8], src: &[u8]) {
+        let n = dst.len().min(src.len());
+        let mut i = 0usize;
+        while i < n {
+            dst[i] = core::hint::black_box(src[i]);
+            i += 1;
+        }
+    }
+
+    /// Zero every byte of `dst`.
+    #[inline]
+    pub fn zero(dst: &mut [u8]) {
+        let mut i = 0usize;
+        while i < dst.len() {
+            dst[i] = core::hint::black_box(0);
+            i += 1;
+        }
+    }
+}
