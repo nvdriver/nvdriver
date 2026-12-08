@@ -2971,7 +2971,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 256U)) {
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 320U)) {
 			hs->hw_active = false;
 			return -EBUSY;
 		}
@@ -4976,7 +4976,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
-						 &kms_dev->core_put, 16U)) {
+						 &kms_dev->core_put, 64U)) {
 				mutex_unlock(&nv_rs_kms_lock);
 				kms_close_device(kms_dev);
 				return -EBUSY;

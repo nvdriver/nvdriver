@@ -3189,9 +3189,10 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		goto err_drm_put;
 
 	/* Publish nv_dev before fbdev setup so nv_rs_drm_cb_vblank() can deliver
-	 * vblank events to CRTCs brought up by drm_client_setup(). Hold a temporary
-	 * DRM device reference across setup and logging so a concurrent gpu_remove
-	 * cannot free nv_dev/drm_dev underneath us. */
+	 * vblank events to CRTCs brought up by drm_client_setup(). Hold
+	 * nv_rs_drm_reg_lock across fbdev setup so nv_rs_drm_cb_gpu_remove() cannot
+	 * finish drm_dev_unplug() before fbdev registers its DRM client, and hold a
+	 * temporary DRM device reference across setup and logging. */
 	{
 		struct drm_device *drm_dev = nv_dev->dev;
 		u32 num_heads = nv_dev->num_heads;
@@ -3266,6 +3267,10 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	struct nv_rs_drm_device *nv_dev, *found = NULL;
 	struct drm_device *dev = NULL;
 
+	/* Serialize with nv_rs_drm_register_gpu() so drm_dev_unplug() never races
+	 * ahead of nv_rs_drm_setup_fbdev(). Do not hold nv_rs_drm_list_lock across
+	 * unplug/shutdown because nv_rs_drm_cb_vblank() needs it for teardown flips. */
+	mutex_lock(&nv_rs_drm_reg_lock);
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && !nv_dev->removing) {
@@ -3279,8 +3284,10 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
-	if (!found)
+	if (!found) {
+		mutex_unlock(&nv_rs_drm_reg_lock);
 		return;
+	}
 
 	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
@@ -3293,6 +3300,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_del_init(&found->link);
 	mutex_unlock(&nv_rs_drm_list_lock);
+	mutex_unlock(&nv_rs_drm_reg_lock);
 
 	if (dev) {
 		drm_dev_put(dev); /* temporary ref */
