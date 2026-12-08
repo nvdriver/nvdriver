@@ -174,7 +174,11 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
             return;
         }
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                base,
+                last,
+                huge_pages: true,
+            });
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
@@ -1672,6 +1676,101 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
+/// The GPU uses Maxwell 2-level MMU v1 page tables (UVM page tree format).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_uses_mmu_v1(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|eng| eng.uses_mmu_v1())
+    }
+}
+
+/// [`gpu_uses_mmu_v1`] for the GPU behind an RM API minor.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_minor_uses_mmu_v1(minor: u8) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr)
+            .gpus
+            .gpu_id_of_minor(u32::from(minor))
+            .is_some_and(|gpu_id| gpu_uses_mmu_v1(gpu_id))
+    }
+}
+
+/// Maxwell UVM page tables: zeroed VRAM from the engine's internal arena.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_alloc_zeroed(gpu_id: u32, bytes: u64) -> Option<u64> {
+    unsafe {
+        let eng = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)?;
+        eng.alloc_vram_zeroed(bytes)
+    }
+}
+
+/// Maxwell UVM page tables: returns pages from `legacy_vram_alloc_zeroed`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_free(gpu_id: u32, phys: u64, bytes: u64) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.free_vram(phys, bytes);
+        }
+    }
+}
+
+/// Maxwell UVM page tables: one 64-bit entry written through PRAMIN.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_write64(gpu_id: u32, phys: u64, value: u64) {
+    unsafe {
+        if let Some(eng) = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id) {
+            eng.vram_write64(phys, value);
+        }
+    }
+}
+
+/// Maxwell UVM page tables: one 64-bit entry read through PRAMIN.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_vram_read64(gpu_id: u32, phys: u64) -> Option<u64> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|eng| eng.vram_read64(phys).ok())
+    }
+}
+
+/// Maxwell: no sysmem flush page programmed yet (`0x100c10` = 0).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_needs_flush_page(gpu_id: u32) -> bool {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|eng| eng.uses_mmu_v1() && eng.rd32(0x10_0c10) == 0)
+    }
+}
+
+/// Maxwell: programs the sysmem flush page bus address.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_set_flush_page(gpu_id: u32, bus: u64) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.wr32(0x10_0c10, (bus >> 8) as u32);
+            eng.note(0x4d58_0030, (bus >> 8) as u32);
+        }
+    }
+}
+
+/// Maxwell: the shared GR patch list page `(va, phys)` mapped into each UVM space.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_patch_page(gpu_id: u32) -> Option<(u64, u64)> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|eng| eng.legacy_patch_page())
+    }
+}
+
 /// Resolves the GPU id of a channel object without mutating its context-bound state.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
@@ -1884,6 +1983,7 @@ pub(crate) unsafe fn activate_runtime(
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: video_last,
+                huge_pages: true,
             });
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
@@ -2140,6 +2240,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    golden: crate::rmapi_engine::LegacyGolden<'_>,
 ) -> Result<(), i32> {
     unsafe {
         unsafe extern "C" {
@@ -2172,6 +2273,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            golden,
         )?;
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
@@ -2196,6 +2298,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: legacy_video_last,
+                // GM200 runs without 2 MiB pages (GMMU v1); other chips keep them
+                // until run on this path.
+                huge_pages: profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200,
             });
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
@@ -2374,6 +2479,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
+            // Maxwell: the flush page goes while the engine can still clear 0x100c10.
+            crate::uvm_node::release_flush_page(gpu_id);
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -3671,6 +3778,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         let region = nv_rs_core::rmapi::memory::VideoRegion {
             base: heap_base,
             last: region_last,
+            huge_pages: true,
         };
         let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
         let mut i = 0usize;

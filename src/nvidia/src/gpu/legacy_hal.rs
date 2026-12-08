@@ -171,12 +171,16 @@ pub mod chip {
         }
 
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
-        /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
+        /// (`_nv016827rm` with `_nv016824rm` GM200/GM204 or `_nv016823rm` GM206, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
                 Self::Gm107 | Self::Gm108 => None,
-                Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
+                // OBJACR slot 0x1e8: `_nv016824rm` (bundle 0x1143248) on GM200/GM204,
+                // `_nv016823rm` (0x1143200) on GM206 (HAL setter `_nv005947rm` traced for chips
+                // 0x1a/0x1b/0x1c). The production HS signatures differ; debug ones are equal.
+                Self::Gm200 | Self::Gm204 => Some((0x0114_32b8, 0x0114_3248)),
+                Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
                     Some((0x0114_3150, 0x0114_3150))
@@ -1328,6 +1332,37 @@ pub mod pre_gsp_boot {
     pub const FECS_FALCON_BASE: u32 = 0x0040_9000;
     pub const GPCCS_FALCON_BASE: u32 = 0x0041_a000;
 
+    /// GM200 (HAL chip `0x1a`) GR light-secure inputs in `gm20x.fw`, looked up with
+    /// `Pack::descriptor`. Selected by the original setters `_nv005889rm` (GR slot `0x12b0`,
+    /// `_nv032818rm`), `_nv005875rm` (FECS slots `0xb8`/`0x130`/`0x138`) and `_nv005879rm`
+    /// (GPCCS signature slot `0xc8`; BL and metadata shared with GV100).
+    pub mod gm200_gr_ls {
+        /// GR netlist; regions 0/1 FECS data/inst, 2/3 GPCCS data/inst.
+        pub const NETLIST: u32 = 0x0114_82b8;
+        pub const FECS_SIGNATURE: u32 = 0x0114_8ac8;
+        pub const FECS_BOOT_LOADER: u32 = 0x0114_92f0;
+        pub const FECS_METADATA: u32 = 0x0114_93f8;
+        pub const GPCCS_SIGNATURE: u32 = 0x0114_9c80;
+        pub const GPCCS_BOOT_LOADER: u32 = 0x0114_a478;
+        pub const GPCCS_METADATA: u32 = 0x0114_a568;
+        /// Versioned LSF signature size and the offset of its Falcon id field.
+        pub const SIGNATURE_BYTES: usize = 192;
+        pub const SIGNATURE_FALCON_ID_OFFSET: usize = 72;
+    }
+
+    /// GM200 PMU light-secure RTOS, selected by the PMU HAL setter `_nv006035rm` for HAL chip
+    /// 0x1a (and 0x1b): slot 0x318 `_nv052096rm` returns bundle 0x1143790 (tag 0x23 image,
+    /// tag 0x12 descriptor in the 0x290 layout `lsf_entry::Loader` reads), slot 0x378
+    /// `_nv052121rm` the signature. In the original the ACR bootstraps this PMU and the PMU
+    /// loads FECS/GPCCS (every other client is lazy).
+    pub mod gm200_pmu_ls {
+        pub const BUNDLE: u32 = 0x0114_3790;
+        pub const IMAGE: u32 = 0x0114_f668;
+        pub const DESCRIPTOR: u32 = 0x0114_f650;
+        pub const SIGNATURE: u32 = 0x0114_b0d8;
+        pub const FALCON_ID: u32 = 0;
+    }
+
     pub const NV_PPWR_FALCON_ENGINE: u32 = 0x0010_a3c0;
 
     // Falcon register offsets (`_nv028456rm`)
@@ -1680,7 +1715,10 @@ pub mod pre_gsp_boot {
 /// - `_nv028126rm`: `fifoRunlistSchedDisable_GM107` (`0x262c = 1 << runlist_id`)
 /// - `_nv027684rm`: `fifoCcsrBind_GM107` (`0x800000 + chid * 8`)
 /// - `_nv027719rm`: `fifoCcsrUnbind_GM107` (`0x800000 + chid * 8 = 0`)
-/// - `_nv027818rm`: `fifoCcsrEnable_GM107` (`0x800004 + chid * 8 |= 0x100`)
+/// - `_nv027818rm`: `0x800004 + chid * 8 |= 0x100`. Bit 8 is FORCE_CTX_RELOAD, not
+///   the enable: it was named `fifoCcsrEnable_GM107` here first. The enable
+///   is `_nv040207rm` (`|= 0x400`, ENABLE_SET), the pair of `_nv040204rm`.
+/// - `_nv040207rm`: `0x800004 + chid * 8 |= 0x400` (ENABLE_SET)
 /// - `_nv040204rm`: `fifoCcsrDisable_GM107` (`0x800004 + chid * 8 |= 0x800`)
 /// - `_nv027717rm`: `fifoCcsrGetStatus_GM107` (`0x800004 + chid * 8`)
 /// - `_nv027896rm`: `fifoPbdmaGpBase_GM107` (`pbdma_id * 0x2000 + 0x40048`)
@@ -1701,7 +1739,11 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
+    /// Written by `ccsr_enable_mmio` (`_nv027818rm`); the bit is FORCE_CTX_RELOAD.
     pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    pub const NV_PCCSR_CHANNEL_FORCE_CTX_RELOAD: u32 = 0x0000_0100;
+    /// `_nv040207rm`: the bit that enables the channel (bit 10).
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET_BIT: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -1778,6 +1820,9 @@ pub mod fifo {
     /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
     ///   bits `23:16` = `tsg_length`
     /// - word1: bits `11:0` = `tsg_id`
+    ///
+    /// Kept for GM107/GM204/GM206, which have not been run with
+    /// [`encode_runlist_tsg_gm200`]; GM200 never accepted this layout.
     pub const fn encode_runlist_tsg_v1(
         tsg_id: u32,
         tsg_length: u8,
@@ -1790,6 +1835,35 @@ pub mod fifo {
             | ((tsg_length as u32) << 16);
         let w1 = tsg_id & 0x0fff;
         [w0, w1]
+    }
+
+    /// Encode an 8-byte GM200 TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG),
+    /// the nvgpu gk20a/gm20b/gp10b and nouveau `gk110_runl_insert_cgrp` layout:
+    /// - word0: bits `11:0` = `tsg_id`, bit 13 = `TYPE_TSG`, bits `17:14` = timeslice scale,
+    ///   bits `25:18` = timeslice timeout, bits `31:26` = `tsg_length` (channels)
+    /// - word1: 0
+    ///
+    /// Proven on the M40 (test channel, 2026-12-05 runs 14..37). The earlier
+    /// layout ([`encode_runlist_tsg_v1`]) was never accepted by GM200. Used on GM200
+    /// only until the other Maxwell chips are run with it.
+    ///
+    /// Returns `None` when a field does not fit (id >= 4096, length >= 64,
+    /// scale >= 16) instead of silently truncating it.
+    pub const fn encode_runlist_tsg_gm200(
+        tsg_id: u32,
+        tsg_length: u8,
+        timeslice_scale: u8,
+        timeslice_timeout: u8,
+    ) -> Option<[u32; 2]> {
+        if tsg_id >= 0x1000 || tsg_length >= 64 || timeslice_scale >= 16 {
+            return None;
+        }
+        let w0 = tsg_id
+            | 0x2000
+            | ((timeslice_scale as u32) << 14)
+            | ((timeslice_timeout as u32) << 18)
+            | ((tsg_length as u32) << 26);
+        Some([w0, 0])
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -1876,11 +1950,21 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
+    /// Exact `_nv027818rm`: `0x800004 + chid * 8 |= 0x100`. Despite the name this
+    /// sets FORCE_CTX_RELOAD and does not enable the channel (M40, 2026-12-05:
+    /// CCSR bit 0 stayed clear); see [`ccsr_enable_set_mmio`].
     pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
             val: cur_status | NV_PCCSR_CHANNEL_ENABLE_SET,
+        }
+    }
+
+    /// Exact `_nv040207rm`: enable channel via `0x800004 + chid * 8 |= 0x400`.
+    pub const fn ccsr_enable_set_mmio(chid: u32, cur_status: u32) -> MmioOp {
+        MmioOp::Write32 {
+            reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
+            val: cur_status | NV_PCCSR_CHANNEL_ENABLE_SET_BIT,
         }
     }
 
@@ -2477,6 +2561,17 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
         assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(
+            fifo::encode_runlist_tsg_gm200(7, 4, 3, 8),
+            Some([0x1020_e007, 0])
+        );
+        assert_eq!(
+            fifo::encode_runlist_tsg_gm200(7, 63, 3, 8).map(|w| w[0] >> 26),
+            Some(63)
+        );
+        assert_eq!(fifo::encode_runlist_tsg_gm200(7, 64, 3, 8), None);
+        assert_eq!(fifo::encode_runlist_tsg_gm200(0x1000, 1, 3, 8), None);
+        assert_eq!(fifo::encode_runlist_tsg_gm200(7, 1, 16, 8), None);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
