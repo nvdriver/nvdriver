@@ -235,6 +235,7 @@ pub(crate) struct Ga10xGpu {
     pub mem: Ga10xMem,
     pub sys: SysPool,
     pub objs: Objects,
+    pub scrub: crate::ga10x_scrub::CeScrubber,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
@@ -369,6 +370,18 @@ impl Ga10xGpu {
             pick(self.gr_size[9], fallback[1]),
             pick(self.gr_size[0x10], fallback[2]),
         ]
+    }
+
+    /// Returns `(gpfifo_channel_class, ce_copy_class)` for internal CE scrubbing across all
+    /// GSP-RM generations (Turing `0xc5b5` through Blackwell `0xcab5`).
+    pub fn ce_classes(&self) -> Option<(u32, u32)> {
+        let profile = self.boot_id().profile()?;
+        let copy = u32::from(profile.copy_engine_class);
+        if matches!(copy, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5) {
+            Some((u32::from(profile.channel_class), copy))
+        } else {
+            None
+        }
     }
 
     /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM
@@ -1678,6 +1691,7 @@ impl Ga10xGpu {
             self.rusd_linked = false;
         }
         crate::ga10x_events::stop(self, true);
+        crate::ga10x_scrub::teardown(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
@@ -1695,6 +1709,7 @@ impl Ga10xGpu {
             let fini = gsp.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
                 drop(unsafe { Heap::from_raw(self.gsp) });
                 self.gsp = ptr::null_mut();

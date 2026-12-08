@@ -260,6 +260,19 @@ impl Objects {
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
     }
+
+    pub(crate) fn alloc_internal_chid(&mut self) -> Option<u32> {
+        let chid = self.free_chid(CHID_MIN)?;
+        self.chid_set(chid, true);
+        Some(chid as u32)
+    }
+
+    pub(crate) fn free_internal_chid(&mut self, chid: u32) {
+        let idx = chid as usize;
+        if idx < CHIDS {
+            self.chid_set(idx, false);
+        }
+    }
 }
 
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
@@ -357,6 +370,39 @@ impl SysPool {
             0,
             0,
         );
+    }
+
+    #[inline(never)]
+    pub fn alloc_dma_buf(&mut self, buf: &mut DmaBuf, bytes: u64) -> Result<(), i32> {
+        if !self.open || bytes == 0 {
+            return Err(EINVAL);
+        }
+        let aligned = fw::align_up(bytes, 0x1000);
+        buf.alloc_into(&mut self.dma, aligned)?;
+        let mut off = 0u64;
+        while off < aligned {
+            if let Err(e) = buf.write(&mut self.dma, off, &ZERO_PAGE) {
+                buf.free(&mut self.dma);
+                return Err(e);
+            }
+            off += 0x1000;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    pub fn free_dma_buf(&mut self, buf: &mut DmaBuf) {
+        if self.open && buf.live {
+            buf.free(&mut self.dma);
+        }
+    }
+
+    pub fn dma(&self) -> &LinuxDma {
+        &self.dma
+    }
+
+    pub fn dma_mut(&mut self) -> &mut LinuxDma {
+        &mut self.dma
     }
 
     pub fn abandon_pci(&mut self) -> bool {
@@ -794,6 +840,17 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
     }
 }
 
+pub(crate) fn vas_release_handle(g: &mut Ga10xGpu, client: u32, handle: u32) {
+    if let Some(i) = g
+        .objs
+        .vas
+        .iter()
+        .position(|v| v.handle == handle && v.client == client)
+    {
+        vas_release(g, i);
+    }
+}
+
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
@@ -925,7 +982,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
     };
 }
 
-fn put_memdesc(
+pub(crate) fn put_memdesc(
     p: &mut [u8],
     off: usize,
     base: u64,
@@ -2166,6 +2223,15 @@ pub(crate) const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
     fw::nv2080_to_rm_engine_type(nv2080)
 }
 
+/// Builds the `NV_VIRTUAL_FUNCTION_DOORBELL` work-submit token for `(runlist, chid)` across
+/// Turing through Blackwell (`kfifoGenerateWorkSubmitTokenHal_{TU102,GA100,GB100,GB202}`).
+pub(crate) fn work_submit_token_for(g: &Ga10xGpu, runlist: u8, chid: u32) -> u32 {
+    // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
+    let gb20x =
+        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
+    u32::from(gb20x) << 30 | u32::from(runlist) << 16 | (chid & 0xfff)
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
 /// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
@@ -2193,10 +2259,7 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     if engine >= g.runlist.len() || !g.runlist_valid[engine] {
         return None;
     }
-    // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
-    let gb20x =
-        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
-    let token = u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
+    let token = work_submit_token_for(g, g.runlist[engine], ch.chid);
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
         && notif_off
