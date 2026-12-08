@@ -106,8 +106,6 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
-void *nv_rs_uvm_kvzalloc(size_t size);
-void nv_rs_uvm_kvfree(void *ptr);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -423,16 +421,6 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
         smp_wmb();
         WRITE_ONCE(*(u32 *)((u8 *)cpu_ptr + offset), val);
     }
-}
-
-void *nv_rs_uvm_kvzalloc(size_t size)
-{
-    return kvzalloc(size, GFP_KERNEL);
-}
-
-void nv_rs_uvm_kvfree(void *ptr)
-{
-    kvfree(ptr);
 }
 
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)

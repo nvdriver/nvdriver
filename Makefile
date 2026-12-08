@@ -67,6 +67,8 @@ check:
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
+	cd $(ROOT) && bash scripts/audit-bad-patterns.sh --self-test
+	cd $(ROOT) && bash scripts/audit-bad-patterns.sh --production --baseline --strict
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench

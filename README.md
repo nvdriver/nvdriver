@@ -206,6 +206,8 @@ For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, Ni
 - Existing NVIDIA userspace libraries (`libcuda.so`, `nvidia-smi`, etc.)
 
 ### Build & Validate
+
+`make check` runs the production bad-pattern gate using the upstream baseline. See the [audit catalogue](docs/BAD_PATTERNS.md) for the rules and scope.
 ```sh
 # Build nvidia_rs.ko and run the 36-step unit, oracle, QEMU guest & kernel-hygiene gate
 sh tools/validate_all.sh
