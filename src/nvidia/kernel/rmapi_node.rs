@@ -21,7 +21,7 @@ use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
-use nv_rs_core::rmapi::server::Caller;
+use nv_rs_core::rmapi::server::{Caller, MODESET_VRAM_CLIENT};
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 use nv_rs_core::uvm::interface_dispatch::{UvmPageDirectoryRoot, UvmSysmemBacking};
 
@@ -4140,7 +4140,6 @@ pub(crate) unsafe fn query_gpu_hw_facts(
 /// Dedicated internal RM client ID owning display scanout VRAM buffers allocated by
 /// `nvidia_rs_modeset.ko` out of `ControlNode.classes.memory`.
 #[cfg(not(nv_rs_edu_guest))]
-const MODESET_VRAM_CLIENT: u32 = 0xc1d0_f000;
 #[cfg(not(nv_rs_edu_guest))]
 static MODESET_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 /// 128-byte `NV_MEMORY_ALLOCATION_PARAMS` scratch in `.bss` (guarded by `nv_rs_rmapi_lock`)

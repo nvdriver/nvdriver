@@ -122,6 +122,8 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// Turing BAR1 entry changes need `VfTlbInvalidate::TuringBar1`, not `AllPdbs`.
+    bar1_turing: bool,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
@@ -574,6 +576,19 @@ impl Ga10xMem {
         )
     }
 
+    /// Invalidates the BAR1 translations after a PD0/PTE entry change. Turing
+    /// requires the BAR1-entries command; the generic one does not cover them.
+    fn bar1_invalidate(&self) -> Result<(), i32> {
+        if self.bar1_turing {
+            VfTlbInvalidate::TuringBar1(self.info.bar1_pde).issue(
+                || self.invalidate_wait(),
+                |reg, value| self.regs.wr(reg, value),
+            )
+        } else {
+            self.tlb_invalidate(0)
+        }
+    }
+
     fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
         self.wr64(root, entry);
         if !turing {
@@ -658,6 +673,7 @@ impl Ga10xMem {
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
     pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
+        self.bar1_turing = turing;
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -880,7 +896,7 @@ impl Ga10xMem {
             }
         }
         let _ = self.rd32(self.bar1_pd0);
-        self.tlb_invalidate(0)
+        self.bar1_invalidate()
     }
 
     /// Points the `n` 2 MiB pages from BAR1 `va` on at the video memory from the 2 MiB around `phys` on.
@@ -899,7 +915,7 @@ impl Ga10xMem {
             self.wr64(self.bar1_pd0 + ((va >> REGION_SHIFT) + i) * 16, pte);
         }
         let _ = self.rd32(self.bar1_pd0);
-        self.tlb_invalidate(0)
+        self.bar1_invalidate()
     }
 
     /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the pages.
