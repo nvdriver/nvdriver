@@ -51,6 +51,7 @@ extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_drm_fd_memory_errno(u8 has_rm_client, u8 render_only_soc);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
@@ -661,6 +662,9 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
+	/* RM root client plus device (0x0080) and subdevice (0x2080) are allocated;
+	 * enough for RM memory registration and FD import/export. */
+	bool rm_client_ready;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	bool has_physical_connectors;
@@ -919,10 +923,13 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 
 /* ---- Callbacks from nvidia_rs.ko ---- */
 
+static void kms_attach_deferred_rm_session(u32 gpu_id);
+
 static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 {
 	if (!info)
 		return;
+	kms_attach_deferred_rm_session(info->gpu_id);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_probe)
 		nv_rs_drm_cbs.gpu_probe(info->gpu_id);
@@ -1032,14 +1039,6 @@ static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst)
 	return rc;
 }
 
-static u32 kms_find_device_instance(u32 gpu_id)
-{
-	u32 inst = 0;
-
-	(void)kms_find_device_instance_strict(gpu_id, &inst);
-	return inst;
-}
-
 static u32 kms_get_boot_displays(u32 h_client)
 {
 	struct {
@@ -1053,11 +1052,11 @@ static u32 kms_get_boot_displays(u32 h_client)
 	return params.boot_display_mask;
 }
 
-static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
+static int kms_init_rm_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
 	u8 dev_params[56];
-	u32 dev_inst = kms_find_device_instance(dev->gpu_id);
+	u32 dev_inst = 0;
 	u32 sub_params = 0;
 	u32 disp_params = 0;
 	u32 st, h, head_count;
@@ -1066,27 +1065,59 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
 	if (st != 0 || h_client == 0)
-		return;
-	dev->h_client = h_client;
+		return -EIO;
+
+	/* Query the GPU's attached RM device_instance after open_gpu() rather
+	 * than its registry enumeration slot, which can differ when an earlier
+	 * registered GPU has not been opened yet. */
+	if (dev->gpu_id == 0) {
+		dev_inst = 0;
+	} else {
+		u32 id_info[8];
+
+		memset(id_info, 0, sizeof(id_info));
+		id_info[0] = dev->gpu_id;
+		st = kms_rm_control(h_client, h_client, 0x00000205U,
+				    id_info, sizeof(id_info));
+		if (st != 0) {
+			kms_rm_free(h_client, 0, h_client);
+			return -ENODEV;
+		}
+		dev_inst = id_info[2]; /* NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS.deviceInstance (+0x08) */
+	}
 
 	/* Device (0x0080): bind to the exact device instance matching dev->gpu_id. */
 	memset(dev_params, 0, sizeof(dev_params));
 	memcpy(dev_params, &dev_inst, sizeof(dev_inst));
 	st = kms_rm_alloc(h_client, h_client, NV_KMS_H_DEVICE, 0x0080U, dev_params);
-	if (st != 0)
-		return;
+	if (st != 0) {
+		kms_rm_free(h_client, 0, h_client);
+		return -EIO;
+	}
 
 	/* Subdevice (0x2080). */
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
 			  0x2080U, &sub_params);
-	if (st != 0)
-		return;
+	if (st != 0) {
+		kms_rm_free(h_client, 0, h_client);
+		return -EIO;
+	}
+
+	mutex_lock(&nv_rs_kms_lock);
+	dev->h_client = h_client;
+	dev->rm_client_ready = true;
+	mutex_unlock(&nv_rs_kms_lock);
+
+	/* Headless / display-less GPUs need h_client + 0x0080/0x2080 for RM FD
+	 * memory import/export, but have no display engine objects to allocate. */
+	if (!dev->caps.display_present)
+		return 0;
 
 	/* NV04_DISPLAY_COMMON (0x0073) -> routed to GSP-RM on Turing-Blackwell. */
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON,
 			  0x0073U, NULL);
 	if (st != 0)
-		return;
+		return 0;
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
@@ -1212,6 +1243,38 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	}
 
 	dev->rm_disp_ready = true;
+	return 0;
+}
+
+/* Platform (non-PCI) GV11B slot id, matching the nvidia-drm render-only node. */
+#define NV_RS_KMS_PLAT_GPU_ID 0xffff0000U
+
+/* Tegra194 GV11B has no display engine: KMS is disabled and no heads exist. */
+static bool kms_is_render_only_soc(const struct nv_rs_kms_device *dev)
+{
+	return dev->gpu_id == NV_RS_KMS_PLAT_GPU_ID ||
+	       (dev->caps.arch_family >= 0x150U && dev->caps.arch_family <= 0x15fU);
+}
+
+/* NVKMS FD import (0x3d06), export (0x3d05), and RM semaphore surface import
+ * bind through the RM root client. If the render-only SoC slot opens before
+ * deferred platform probe registers it in the modeset GPU registry,
+ * kms_open_device() leaves it detached; reject RM import/export operations
+ * there instead of failing import with -ENOMEM, reporting an unbound export as
+ * success, or silently creating a CPU-only surface. */
+static int kms_check_fd_memory(struct nv_rs_kms_device *dev)
+{
+	u32 h_client;
+	bool render_only_soc;
+
+	if (!dev)
+		return -EINVAL;
+	mutex_lock(&nv_rs_kms_lock);
+	h_client = dev->h_client;
+	render_only_soc = kms_is_render_only_soc(dev);
+	mutex_unlock(&nv_rs_kms_lock);
+	return nv_rs_drm_fd_memory_errno(h_client != 0 ? 1 : 0,
+					 render_only_soc ? 1 : 0);
 }
 
 static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev)
@@ -1268,6 +1331,51 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
 	}
 }
 
+/* Caller must hold nv_rs_kms_open_lock (and NOT nv_rs_kms_lock) with dev->refcount > 0. */
+static int kms_try_attach_rm_locked(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_gpu_caps caps;
+	int rc;
+
+	if (!dev || dev->gpu_id == 0)
+		return 0;
+
+	mutex_lock(&nv_rs_kms_lock);
+	if (!kms_is_render_only_soc(dev) || dev->rm_open || dev->h_client != 0) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return 0;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	rc = nv_rs_modeset_query_gpu_caps(dev->gpu_id, &caps);
+	if (rc != 0)
+		return 0;
+
+	mutex_lock(&nv_rs_kms_lock);
+	dev->caps = caps;
+	mutex_unlock(&nv_rs_kms_lock);
+
+	rc = nv_rs_modeset_open_gpu(dev->gpu_id, NULL);
+	if (rc != 0) {
+		pr_warn("nvidia_rs_modeset: deferred open_gpu failed for gpu_id=0x%x: %d\n",
+			dev->gpu_id, rc);
+		return rc;
+	}
+
+	dev->rm_open = true;
+	rc = kms_init_rm_session(dev);
+	if (rc != 0) {
+		pr_warn("nvidia_rs_modeset: deferred RM session attach failed for gpu_id=0x%x: %d\n",
+			dev->gpu_id, rc);
+		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
+		dev->rm_open = false;
+		return rc;
+	}
+	return 0;
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev);
+
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
@@ -1282,8 +1390,20 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 		if (existing->gpu_id == gpu_id && existing->refcount > 0) {
+			bool retry_attach = kms_is_render_only_soc(existing) &&
+					    !existing->rm_open &&
+					    existing->h_client == 0;
+
 			existing->refcount++;
 			mutex_unlock(&nv_rs_kms_lock);
+			if (retry_attach) {
+				rc = kms_try_attach_rm_locked(existing);
+				if (rc != 0) {
+					mutex_unlock(&nv_rs_kms_open_lock);
+					kms_close_device(existing);
+					return rc;
+				}
+			}
 			mutex_unlock(&nv_rs_kms_open_lock);
 			*out_dev = existing;
 			return 0;
@@ -1319,17 +1439,30 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		if (rc == 0) {
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
-				kms_init_rm_display_session(dev);
+				rc = kms_init_rm_session(dev);
+				if (rc != 0) {
+					nv_rs_modeset_close_gpu(gpu_id, NULL);
+					dev->rm_open = false;
+					kfree(dev);
+					mutex_unlock(&nv_rs_kms_open_lock);
+					return rc;
+				}
 			}
 		} else {
-			/* Fallback defaults for non-registered / synthetic PCI device. */
+			/* Fallback defaults for non-registered / synthetic PCI device;
+			 * render-only SoC slots remain display-less with zero heads. */
 			dev->caps.gpu_id = gpu_id;
-			dev->caps.display_present = 1;
-			dev->caps.max_heads = 2;
-			dev->caps.max_sors = 4;
-			dev->caps.max_windows = 4;
-			dev->caps.generic_page_kind = 0x06;
-			dev->caps.page_kind_generation = 2;
+			if (!kms_is_render_only_soc(dev)) {
+				dev->caps.display_present = 1;
+				dev->caps.max_heads = 2;
+				dev->caps.max_sors = 4;
+				dev->caps.max_windows = 4;
+				dev->caps.generic_page_kind = 0x06;
+				dev->caps.page_kind_generation = 2;
+			} else {
+				dev->caps.generic_page_kind = 0xfe;
+				dev->caps.page_kind_generation = 0;
+			}
 			dev->caps.sector_layout = 1;
 		}
 	} else {
@@ -1344,7 +1477,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->caps.sector_layout = 1;
 	}
 
-	if (dev->num_heads == 0) {
+	/* Headless GPUs keep one virtual head for KMS commit/vblank emulation; only
+	 * the display-less render-only SoC slot exposes zero heads. */
+	if (dev->num_heads == 0 && !kms_is_render_only_soc(dev)) {
 		dev->num_heads = dev->caps.max_heads;
 		if (dev->num_heads == 0 || dev->num_heads > NV_RS_KMS_MAX_HEADS)
 			dev->num_heads = 1;
@@ -1357,7 +1492,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 					 0x60000UL);
 	}
 
-	if (dev->rm_open) {
+	if (dev->rm_open && dev->caps.display_present) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
@@ -1500,13 +1635,46 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	kfree(dev);
 }
 
+static void kms_attach_deferred_rm_session(u32 gpu_id)
+{
+	struct nv_rs_kms_device *dev = NULL, *iter;
+
+	if (gpu_id == 0)
+		return;
+
+	mutex_lock(&nv_rs_kms_open_lock);
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(iter, &nv_rs_kms_devices, link) {
+		if (iter->gpu_id == gpu_id && iter->refcount > 0 &&
+		    kms_is_render_only_soc(iter) && !iter->rm_open &&
+		    iter->h_client == 0) {
+			iter->refcount++;
+			dev = iter;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	if (!dev) {
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return;
+	}
+
+	(void)kms_try_attach_rm_locked(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
+
+	kms_close_device(dev);
+}
+
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_gpu_caps *out_caps)
 {
 	if (!dev || !out_caps)
 		return -EINVAL;
+	mutex_lock(&nv_rs_kms_lock);
 	*out_caps = dev->caps;
 	out_caps->max_heads = (u8)dev->num_heads;
+	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
 }
 
@@ -1539,7 +1707,8 @@ static u32 kms_map_nv0073_connector_type(u32 nv0073_type, u32 disp_type,
  * exposes the configurable virtual topology. */
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev)
 {
-	if (!virtual_display || dev->has_physical_connectors)
+	if (!virtual_display || dev->has_physical_connectors ||
+	    kms_is_render_only_soc(dev))
 		return 0;
 	return dev->gpu_id == 0 ? dev->num_heads : 1;
 }
@@ -1739,11 +1908,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 
 	/*
 	 * Prefer RM-owned BAR1-mappable GPU VRAM (`0x0040` NV01_MEMORY_LOCAL_USER) when an
-	 * active RM display client is open so `0x00003d05` (`EXPORT_OBJECT_TO_FD`) finds the
+	 * RM client/device is open so `0x00003d05` (`EXPORT_OBJECT_TO_FD`) finds the
 	 * object in Node's RM handle table, falling back to `nv_rs_modeset_vram_alloc` or
 	 * page-backed sysmem.
 	 */
-	if (dev->rm_disp_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
+	if (dev->rm_client_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
 	    !(flags & 1U)) {
 		u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 		u32 slot = (u32)(hid & 0xffffU);
@@ -1846,7 +2015,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 						}
 					}
-					if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+					/* A bound ContextDma is only needed for Volta–Ada scanout;
+					 * keep the allocation on GPUs without a display session. */
+					if (!ctx_ok && dev->rm_disp_ready &&
+					    dev->caps.window_channel_class < 0xc97eU) {
 						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
 						kfree(entry);
 						return NULL;
@@ -1882,7 +2054,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_phys = va.bar1_phys;
 			entry->mem.refcount = 1;
 
-			if (dev->rm_disp_ready && dev->h_client != 0) {
+			if (dev->rm_client_ready && dev->h_client != 0) {
 				u32 slot = (u32)(hid & 0xffffU);
 				u32 h_mem = NV_KMS_H_FB_MEM_BASE + slot;
 				u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
@@ -1925,7 +2097,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						}
 					}
 				}
-				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+				/* A bound ContextDma is only needed for Volta–Ada scanout;
+				 * keep the allocation on GPUs without a display session. */
+				if (!ctx_ok && dev->rm_disp_ready &&
+				    dev->caps.window_channel_class < 0xc97eU) {
 					if (entry->mem.rm_mem_handle)
 						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 							    entry->mem.rm_mem_handle);
@@ -2176,9 +2351,13 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
 	u32 type_rm = 1U;
 	u32 h_dev = NV_KMS_H_DEVICE;
 	u32 st;
+	int rc;
 
 	if (!dev || !mem)
 		return -EINVAL;
+	rc = kms_check_fd_memory(dev);
+	if (rc)
+		return rc;
 	if (!dev->h_client)
 		return 0; /* Synthetic/guest mode without RM client. */
 	if (!mem->rm_mem_handle)
@@ -3245,23 +3424,35 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 						    u64 size)
 {
 	struct nv_rs_kms_semsurf *ss;
+	u32 h_client;
 
+	if (kms_check_fd_memory(dev) != 0)
+		return NULL;
+	mutex_lock(&nv_rs_kms_lock);
+	if (kms_is_render_only_soc(dev)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return NULL;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 	ss = kms_semsurf_create(dev, size);
 	if (!ss)
 		return NULL;
-	if (dev && dev->h_client && rm_client != 0 && rm_object != 0) {
+	mutex_lock(&nv_rs_kms_lock);
+	h_client = dev ? dev->h_client : 0;
+	mutex_unlock(&nv_rs_kms_lock);
+	if (h_client && rm_client != 0 && rm_object != 0) {
 		u32 h_dup = 0x000b0000U +
 			    ((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
 		/* Exact `nvKmsKapiImportSemaphoreSurface` sequence:
 		 * 1. DupObject (0x37) the user's 0x00da NV_SEMAPHORE_SURFACE under h_subdevice.
 		 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (0x00da0001, 8 bytes) to get backing mem handles. */
-		if (kms_rm_dup(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
+		if (kms_rm_dup(h_client, NV_KMS_H_SUBDEVICE, h_dup,
 			       rm_client, rm_object, 0) == 0) {
 			u32 ref_mem[2] = { 0, 0 };
 
-			ss->rm_client = dev->h_client;
+			ss->rm_client = h_client;
 			ss->rm_semsurf_handle = h_dup;
-			if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
+			if (kms_rm_control(h_client, h_dup, 0x00da0001U,
 					   ref_mem, sizeof(ref_mem)) == 0) {
 				ss->rm_sem_mem_handle = ref_mem[0];
 				ss->rm_max_mem_handle = ref_mem[1];
@@ -3413,22 +3604,24 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 	return false;
 }
 
-static struct nv_rs_kms_device *kms_open_for_rm_device(u32 rm_device_id)
+static int kms_open_for_rm_device(u32 rm_device_id,
+				  struct nv_rs_kms_device **out_dev)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count;
 	u32 gpu_id = 0;
-	struct nv_rs_kms_device *dev = NULL;
+
+	if (!out_dev)
+		return -EINVAL;
+	*out_dev = NULL;
 
 	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
 	if (rm_device_id < count)
 		gpu_id = gpu_ids[rm_device_id];
 	else if (!virtual_display)
-		return NULL;
+		return 0;
 
-	if (kms_open_device(gpu_id, &dev) != 0)
-		return NULL;
-	return dev;
+	return kms_open_device(gpu_id, out_dev);
 }
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
@@ -3481,9 +3674,9 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
+int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t out_size)
 {
-	if (!out_ops)
+	if (!out_ops || out_size != sizeof(*out_ops))
 		return -EINVAL;
 	memset(out_ops, 0, sizeof(*out_ops));
 	out_ops->enumerate_gpus          = kms_enumerate_gpus;
@@ -3514,6 +3707,7 @@ int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
 	out_ops->grant_permissions       = kms_grant_permissions;
 	out_ops->revoke_permissions      = kms_revoke_permissions;
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
+	out_ops->check_fd_memory         = kms_check_fd_memory;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops);
@@ -3915,6 +4109,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	u8 *zeros;
 	u32 i;
 	u32 handle = 0;
+	int open_rc;
 
 	if (!p->address || p->size < NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET + sizeof(head))
 		return -EINVAL;
@@ -3933,12 +4128,17 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	if (!conns)
 		return -ENOMEM;
 
-	kms_dev = kms_open_for_rm_device(req.rm_device_id);
+	open_rc = kms_open_for_rm_device(req.rm_device_id, &kms_dev);
+	if (open_rc) {
+		kfree(conns);
+		return open_rc;
+	}
 	if (kms_dev) {
 		if (kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
 					 &num_conns) == 0)
 			conns_valid = true;
-		if (kms_dev->caps.display_present || num_conns > 0) {
+		if (!kms_is_render_only_soc(kms_dev) &&
+		    (kms_dev->caps.display_present || num_conns > 0)) {
 			num_heads = kms_dev->num_heads ? kms_dev->num_heads : 1u;
 			if (num_heads > NV_RS_KMS_MAX_HEADS)
 				num_heads = NV_RS_KMS_MAX_HEADS;
