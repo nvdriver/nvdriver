@@ -98,7 +98,7 @@ In default Linux CLI/batch operation without `nvidia-persistenced`, stock `nvidi
 
 | Benchmark | Proprietary `580.196.07` (default) | `nvidia_rs.ko` (default) | `nvidia_rs.ko` vs. Proprietary |
 |---|---:|---:|---:|
-| **Cold CUDA Init** (`cuInit` + primary ctx + sync, median of 3 runs; `165.1–167.0 ms` after first-open GSP boot) | `1,632.8 ms` | **`167.0 ms`** *(best `165.1 ms`)* | **9.8× faster (-89.8%)** |
+| **Cold CUDA Init** (`cuInit` + primary ctx + sync, 3 runs; sorted samples in parentheses) | `1,632.8 ms` *(`1,631.1 / 1,632.8 / 1,710.5 ms`)* | **`167.0 ms`** *(`165.1 / 167.0 / 1,711.6 ms`)* | **9.8× faster median (-89.8%)** |
 | **CUDA Parity Suite** (77/77 checks, multi-proc) | `5,526.2 ms` | **`2,253.5 ms`** | **2.45× faster (-59.2%)** |
 | **1080p NVENC** (300 frames, RAM-backed, `h264` / `hevc` / `av1`, `p4`) | `98.2 / 99.6 / 99.4 fps` | **`218.6 / 220.5 / 219.3 fps`** | **2.21×–2.23× faster** *(bit-identical)* |
 | **1080p NVDEC** (300 frames, RAM-backed, `h264` / `hevc` / `av1`) | `107.2 / 118.2 / 118.3 fps` | **`266.7 / 332.1 / 339.0 fps`** | **2.49×–2.87× faster** *(bit-identical)* |
