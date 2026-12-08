@@ -3157,15 +3157,11 @@ impl LiveEngine {
                     // `pascal_tlb_ack`: the same three writes, with the waits nouveau and the
                     // BAR1 invalidate here use (space before, PRI_FIFO_EMPTY set after); the
                     // legacy poll below waits for bit 15 clear, which an idle MMU never shows.
-                    if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_space) {
-                        return Err(status::TIMEOUT);
-                    }
+                    self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
                     for op in &ops[..3] {
                         self.exec_legacy_mmio_checked(*op)?;
                     }
-                    if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_done) {
-                        return Err(status::TIMEOUT);
-                    }
+                    self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
                     self.flush_bus_checked()?;
                     return Ok(());
                 }
@@ -3252,18 +3248,24 @@ impl LiveEngine {
         }
     }
 
-    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
-    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads), propagating PCI
+    /// read errors and `u32::MAX` bus-loss reads as distinct statuses from `TIMEOUT`.
+    fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
         for _ in 0..10_000 {
-            let v = self.rd32(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL));
+            let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
             if v == u32::MAX {
-                return false;
+                return Err(status::INVALID_STATE);
             }
             if ready(v) {
-                return true;
+                return Ok(());
             }
         }
-        false
+        Err(status::TIMEOUT)
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+        self.poll_mmu_ctrl_checked(ready).is_ok()
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.
