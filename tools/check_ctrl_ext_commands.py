@@ -6,6 +6,11 @@ single match. The batches run in a fixed `.or_else()` order, so a duplicated
 value silently makes the later handler dead code. This gate makes the
 uniqueness invariant explicit; it is cheap enough to run with the other
 `tools/check_*` gates.
+
+Every `CMD_*` declaration must be a one-line `u32` integer literal. Decimal,
+hex, binary and octal literals are accepted (with optional `u32` suffix); any
+other expression is rejected rather than skipped, so a declaration the parser
+does not understand cannot hide a duplicate.
 """
 
 from __future__ import annotations
@@ -17,7 +22,45 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RMAPI = ROOT / "src/nvidia/src/rmapi"
-CONST = re.compile(r"pub const (CMD_[A-Z0-9_]+): u32 = (0x[0-9a-fA-F_]+);")
+
+# One-line declarations only; the batches use one line per command.
+DECL = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(CMD_[A-Z0-9_]+)\s*:\s*u32\s*=\s*([^;]+);\s*(?://.*)?$",
+    re.MULTILINE,
+)
+# Used to find a declaration that the stricter pattern cannot parse.
+DECL_START = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(CMD_[A-Z0-9_]+)\b",
+    re.MULTILINE,
+)
+VALUE = re.compile(
+    r"^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*)(?:_?u32)?$"
+)
+
+
+def parse_value(raw: str) -> int:
+    """Parse one Rust integer literal, rejecting expressions and overflow."""
+    text = raw.strip()
+    match = VALUE.match(text)
+    if match is None:
+        raise ValueError(f"unsupported value `{text}`; use a single integer literal")
+    literal = match.group(1).replace("_", "")
+    lowered = literal.lower()
+    if lowered.startswith("0x"):
+        value = int(literal, 16)
+    elif lowered.startswith("0b"):
+        value = int(literal, 2)
+    elif lowered.startswith("0o"):
+        value = int(literal, 8)
+    else:
+        value = int(literal, 10)
+    if value > 0xFFFF_FFFF:
+        raise ValueError(f"value `{text}` does not fit u32")
+    return value
+
+
+def line_of(text: str, position: int) -> int:
+    return text.count("\n", 0, position) + 1
 
 
 def main() -> int:
@@ -31,17 +74,37 @@ def main() -> int:
     total = 0
     for path in files:
         text = path.read_text(encoding="utf-8")
+        declarations = list(DECL.finditer(text))
+        starts = list(DECL_START.finditer(text))
+        if len(declarations) != len(starts):
+            parsed = {declaration.start() for declaration in declarations}
+            for start in starts:
+                if start.start() not in parsed:
+                    print(
+                        f"{path.name}:{line_of(text, start.start())}: "
+                        f"{start.group(1)}: declaration must be a one-line "
+                        "`u32` integer literal",
+                        file=sys.stderr,
+                    )
+            return 1
+
         found = 0
-        for name, raw in CONST.findall(text):
-            value = int(raw.replace("_", ""), 16)
-            if value > 0xFFFF_FFFF:
-                print(f"{path.name}: {name} does not fit u32: {raw}", file=sys.stderr)
+        for declaration in declarations:
+            name = declaration.group(1)
+            try:
+                value = parse_value(declaration.group(2))
+            except ValueError as error:
+                print(
+                    f"{path.name}:{line_of(text, declaration.start())}: "
+                    f"{name}: {error}",
+                    file=sys.stderr,
+                )
                 return 1
             by_value[value].append((path.name, name))
             by_name[name].append((path.name, value))
             found += 1
         if found == 0:
-            print(f"{path.name}: no CMD_* constants found", file=sys.stderr)
+            print(f"{path.name}: no CMD_* declarations found", file=sys.stderr)
             return 1
         total += found
 
