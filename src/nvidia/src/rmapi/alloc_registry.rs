@@ -2212,7 +2212,9 @@ mod tests {
                     Some(base + i as u64 * 4096)
                 }
             ));
-            assert_eq!(translated, (miss..512).collect::<Vec<_>>());
+            let mut expected = alloc::vec![1];
+            expected.extend(miss.max(2)..512);
+            assert_eq!(translated, expected);
             assert!(probe_calls <= 16);
         }
         for bad in 1..512usize {
@@ -2227,7 +2229,10 @@ mod tests {
                         Some(count)
                     }
                 },
-                |_| panic!("known mismatch must not map")
+                |i| {
+                    assert_eq!(i, 1);
+                    (bad != 1).then_some(base + i as u64 * 4096)
+                }
             ));
             assert!(!check_cached_dma_contiguity(
                 base,
@@ -2248,7 +2253,7 @@ mod tests {
             512,
             true,
             |_, _, count| Some(count + 1),
-            |_| None
+            |i| Some(base + i as u64 * 4096)
         ));
     }
 
@@ -4045,7 +4050,16 @@ pub fn check_cached_dma_contiguity(
         return false;
     }
     let mut start = 1;
-    if use_cached {
+    if use_cached && start < pages {
+        // Preserve the first scalar translation (including its miss path).
+        // A cold first page need not disable batching of the warm suffix.
+        let Some(expected) = base_dma.checked_add(4096) else {
+            return false;
+        };
+        if translate(start) != Some(expected) {
+            return false;
+        }
+        start += 1;
         while start < pages {
             let count = (pages - start).min(32);
             let Some(expected) = (start as u64)

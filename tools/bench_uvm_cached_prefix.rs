@@ -19,7 +19,12 @@ fn main() {
     let mut ledger = UvmCpuDmaLedger::new();
     let mut slots = Vec::new();
     for i in 0..512 {
-        if (mode == "cold_first" && i == 1) || (mode == "cold_late" && i == 480) {
+        if (mode == "cold_first" && i == 1)
+            || (mode == "cold_late" && i == 480)
+            || (mode == "all_cold" && i != 0)
+            || (mode == "cold_pair" && (i == 1 || i == 2))
+            || (mode == "cold_sparse" && i % 17 == 1)
+        {
             continue;
         }
         let address = if (mode == "bad_first" && i == 1) || (mode == "bad_late" && i == 480) {

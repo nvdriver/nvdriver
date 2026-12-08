@@ -10,7 +10,7 @@ cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu})
 with tempfile.TemporaryDirectory() as t:
  exe=pathlib.Path(t)/'bench';subprocess.run(['rustc','--edition','2024','-O','-C','overflow-checks=yes',str(root/'tools/bench_uvm_cached_prefix.rs'),'-o',str(exe)],check=True)
  cases=[]
- for mode in ('warm','cold_first','cold_late','bad_first','bad_late','null_first'):
+ for mode in ('warm','cold_first','cold_late','all_cold','cold_pair','cold_sparse','bad_first','bad_late','null_first'):
   pairs=[]; locks={}
   for i in range(a.pairs):
    pair={}
