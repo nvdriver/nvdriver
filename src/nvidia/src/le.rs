@@ -59,6 +59,36 @@ pub(crate) mod get {
     }
 }
 
+/// Little-endian writes that store nothing when the value does not lie wholly
+/// inside `bytes`, the counterpart of [`get`] for length-checked encoders.
+pub(crate) mod set {
+    /// Store `value` at `off` if all `N` bytes fit.
+    #[inline]
+    pub(crate) fn array<const N: usize>(bytes: &mut [u8], off: usize, value: [u8; N]) {
+        if let Some(slot) = bytes.get_mut(off..).and_then(|tail| tail.first_chunk_mut()) {
+            *slot = value;
+        }
+    }
+
+    /// Write `v` as a little-endian `u16` at `off` if it fits.
+    #[inline]
+    pub(crate) fn u16(bytes: &mut [u8], off: usize, v: u16) {
+        array(bytes, off, v.to_le_bytes());
+    }
+
+    /// Write `v` as a little-endian `u32` at `off` if it fits.
+    #[inline]
+    pub(crate) fn u32(bytes: &mut [u8], off: usize, v: u32) {
+        array(bytes, off, v.to_le_bytes());
+    }
+
+    /// Write `v` as a little-endian `u64` at `off` if it fits.
+    #[inline]
+    pub(crate) fn u64(bytes: &mut [u8], off: usize, v: u64) {
+        array(bytes, off, v.to_le_bytes());
+    }
+}
+
 /// Little-endian accessors that index the slice directly, so an offset past the end panics
 /// (a `UD2` in the kernel build) exactly like the open-coded `bytes[off]` reads they replace.
 /// Use these where the caller has already sized the buffer and a short one is a driver bug;
@@ -90,6 +120,14 @@ pub mod idx {
             bytes[off + 6],
             bytes[off + 7],
         ])
+    }
+
+    /// Write `v` as a little-endian `u16` at `off`.
+    #[inline]
+    pub fn put_u16(bytes: &mut [u8], off: usize, v: u16) {
+        let b = v.to_le_bytes();
+        bytes[off] = b[0];
+        bytes[off + 1] = b[1];
     }
 
     /// Write `v` as a little-endian `u32` at `off`.

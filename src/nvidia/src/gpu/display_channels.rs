@@ -3154,22 +3154,7 @@ impl DisplayEngineState {
         params: &mut [u8],
         irqs: &mut DispIrqRegistry,
     ) -> Option<u32> {
-        #[inline(always)]
-        fn rd_u32(b: &[u8], off: usize) -> u32 {
-            u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-        }
-        #[inline(always)]
-        fn rd_u16(b: &[u8], off: usize) -> u16 {
-            u16::from_le_bytes([b[off], b[off + 1]])
-        }
-        #[inline(always)]
-        fn wr_u32(b: &mut [u8], off: usize, v: u32) {
-            let le = v.to_le_bytes();
-            b[off] = le[0];
-            b[off + 1] = le[1];
-            b[off + 2] = le[2];
-            b[off + 3] = le[3];
-        }
+        use crate::le::idx::{put_u32 as wr_u32, u16 as rd_u16, u32 as rd_u32};
 
         if (cmd >> 16) != 0x0073 {
             return None;
