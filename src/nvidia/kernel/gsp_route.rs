@@ -5749,7 +5749,18 @@ fn post_alloc(
             || is_gsp_display_class(c)
             || is_gsp_sync_export_class(c) =>
         {
-            let par = find(client, parent)?;
+            let Some(par) = find(client, parent) else {
+                // a binary-API object whose parent GSP-RM does not have (e.g. a subdevice allocated through 0x28
+                // without parameters): refuse it rather than leave a handle with no object, as for channels below
+                if matches!(class, 0x2081 | 0x2082) {
+                    return node
+                        .classes
+                        .find(client, object)
+                        .filter(|e| ga10x::is_ga10x(e.gpu_id))
+                        .map(|_| ST_INVALID_STATE);
+                }
+                return None;
+            };
             let g = ga10x::get(par.gpu)?;
             if is_disp_channel_class(class) {
                 let pb_st = set_disp_channel_pushbuf(g, node, par.gpu, client, class, params);
