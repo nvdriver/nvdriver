@@ -5,12 +5,11 @@ import hashlib
 import json
 import os
 import pwd
-import re
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from guest_results import validate_guest_results
+from guest_results import module_result_lines, validate_guest_results
 
 
 def _decode_stream(chunk):
@@ -69,29 +68,30 @@ def main(argv=None):
     required_inputs = (O / "vmlinuz", O / "initramfs.cpio.gz", R / "target/vm-module/nv_rs_edu_test.ko")
     missing = [str(p.relative_to(R)) for p in required_inputs if not p.is_file()]
     if missing:
-        out = ""
+        serial = diagnostics = ""
         code = None
         for rel in missing:
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
-            p = subprocess.run(args, capture_output=True, text=True, timeout=90)
-            out = p.stdout + p.stderr
+            p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
+            serial, diagnostics = p.stdout, p.stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
             timeout = True
-            out = _decode_stream(e.stdout) + _decode_stream(e.stderr)
+            serial, diagnostics = _decode_stream(e.stdout), _decode_stream(e.stderr)
             code = None
         except OSError as e:
-            out = ""
+            serial = diagnostics = ""
             code = None
             validation_errors.append(f"cannot launch EDU guest: {e}")
 
     reports = R / "reports"
     reports.mkdir(exist_ok=True)
-    (reports / f"vm-adapter{suffix}-serial.log").write_text(out)
+    log = serial + ("\n[QEMU stderr]\n" + diagnostics if diagnostics else "")
+    (reports / f"vm-adapter{suffix}-serial.log").write_text(log)
     results = []
-    for match in re.findall(r"NV_RS_VM_PASS ([^\r\n]*)", out):
+    for match in module_result_lines(serial):
         try:
             result = json.loads(match)
         except json.JSONDecodeError:
@@ -101,7 +101,7 @@ def main(argv=None):
             validation_errors.append("EDU guest result is not a JSON object")
             continue
         results.append(result)
-    validation_errors.extend(validate_guest_results(results, out, options.iommu))
+    validation_errors.extend(validate_guest_results(results, serial, options.iommu))
 
     input_hashes = {}
     for artifact in required_inputs:

@@ -91,7 +91,9 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
             ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c",
+                 'printf "{}\\n" >> "$NV_CAPTURE_OUT"; '
+                 'printf "NV_CAPTURE_BEGIN\\nNV_CAPTURE_OK\\n" >> "$NV_CAPTURE_STATUS"; echo hi'],
                 capture_output=True,
                 text=True,
             )
@@ -120,7 +122,8 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                     "--",
                     "sh",
                     "-c",
-                    'printf "{}\\n" >> "$NV_CAPTURE_OUT"; exit 7',
+                    'printf "{}\\n" >> "$NV_CAPTURE_OUT"; '
+                    'printf "NV_CAPTURE_BEGIN\\nNV_CAPTURE_OK\\n" >> "$NV_CAPTURE_STATUS"; exit 7',
                 ],
                 env=allow_env,
                 capture_output=True,
