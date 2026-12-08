@@ -663,13 +663,27 @@ pub(crate) fn run(
     if cleaned.is_err() && result == RESULT_PASS {
         result = RESULT_TEARDOWN;
     }
-    if !master_was_on {
-        let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
+    let mastering_quiesced = if !master_was_on {
+        let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
+        rc == 0
+    } else {
+        true
+    };
+    let flush_restored = io
+        .registers
+        .write32(FLUSH_ADDRESS_REGISTER, saved_flush)
+        .is_ok();
+    if (!mastering_quiesced || !flush_restored) && result == RESULT_PASS {
+        result = RESULT_TEARDOWN;
     }
-    let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
-    let _ = dma.unmap(&flush_backing, &flush_mapping);
-    let _ = dma.release(&flush_backing);
-    let _ = dma.close_in_place();
+    if mastering_quiesced && flush_restored {
+        let _ = dma.unmap(&flush_backing, &flush_mapping);
+        let _ = dma.release(&flush_backing);
+        let _ = dma.close_in_place();
+    }
+    // Otherwise `dma` drops open: `LinuxDma::drop` logs the leak and retains the
+    // mapping, backing page, and PCI lease rather than freeing DMA memory the
+    // device may still reach.
     note(NOTE_RESULT, result);
     if result == RESULT_PASS {
         Ok(())
@@ -732,7 +746,11 @@ pub(crate) fn run_runtime_hold(
     let mapped_va = if space.instance_block_zero(&mut io, plan).is_ok()
         && space.init(&mut io, plan) == Ok(NvStatus::OK)
     {
-        let map_bytes = IDENTITY_BYTES.min(aperture / 2) & !0x1f_ffff;
+        // Map up to 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000). On 256 MiB
+        // BAR1 SKUs (Quadro GV100 / TITAN V), reserve 2 MiB at the bottom for the
+        // 512 KiB mailbox and 2 MiB at the top (`heap_limit = aperture - 4 KiB - 1`),
+        // yielding 252 MiB (`0x0fc0_0000`) of 2 MiB huge-page 1:1 VRAM identity map.
+        let map_bytes = IDENTITY_BYTES.min(aperture.saturating_sub(0x40_0000)) & !0x1f_ffff;
         let mapped = if map_bytes != 0 {
             space
                 .map(
@@ -757,13 +775,14 @@ pub(crate) fn run_runtime_hold(
                 pci,
                 main_ctx_size,
                 mapped.unwrap_or(0),
+                if mapped.is_some() { map_bytes } else { 0 },
                 computed.usable,
                 nvlink_ready,
                 golden,
             );
             loop {
                 match nv_rs_runtime_park_wait(pci) {
-                    0 => break,
+                    rc if rc <= 0 => break,
                     1 => {
                         let ok = on_gr_reset(io.registers);
                         nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });

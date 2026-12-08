@@ -5,11 +5,13 @@ and defines and printing its `__nvoc_exported_method_def_<Class>[]` arrays: the 
 `sizeof(..._PARAMS)` exactly as NVIDIA's build does.
 
     python3 tools/extract_nvoc_methods.py --root OPEN_GPU_ROOT --out methods.json
-    python3 tools/extract_nvoc_methods.py --root ROOT_580 --check-dossier     # compare with the closed 580 binary
     python3 tools/extract_nvoc_methods.py --root ROOT_580 --diff ROOT_615     # what changed 580 -> 615
 
-`--check-dossier` compares the result with `analysis/closed-driver-580/rmapi-userspace.json` (the exported method
-arrays decoded from nv-kernel.o_binary 580.178.04), which validates the method on 580 before it is used on 615.
+The result is validated against the release's own binary by `tools/driver_profile.py add`
+(`check_tables_against_tree`): the exported-method arrays decoded from the open-kernel nv-kernel.o_binary of the same
+release must be these, per owner class. `analysis/closed-driver-580/rmapi-userspace.json` is no reference for it: it
+was decoded from the proprietary kernel/nvidia/nv-kernel.o_binary, whose RM is built with more controls and classes
+than the open-kernel build the generated NVOC files describe.
 """
 import argparse
 import json
@@ -23,7 +25,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import DEFINES, checkout, makefile_flags  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-DOSSIER = ROOT / "analysis/closed-driver-580/rmapi-userspace.json"
 ARRAY = re.compile(r"static\s+const\s+struct\s+NVOC_EXPORTED_METHOD_DEF\s+(__nvoc_exported_method_def_(\w+))\s*\[\s*\]")
 # any declaration of an exported-method array, parsed or not: one ARRAY misses is reported, not skipped
 DECLARED = re.compile(r"\bNVOC_EXPORTED_METHOD_DEF\s+(__nvoc_exported_method_def_\w+)\s*\[")
@@ -98,7 +99,6 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", required=True)
     ap.add_argument("--out")
-    ap.add_argument("--check-dossier", action="store_true")
     ap.add_argument("--diff", help="second tree: report methods added, removed or changed in it")
     args = ap.parse_args()
     args.root = str(checkout(args.root))
@@ -116,25 +116,6 @@ def main() -> int:
         if args.out:
             Path(args.out).write_text(json.dumps(methods, indent=0))
         rc = 0
-        if args.check_dossier:
-            dossier = json.loads(DOSSIER.read_text())["methods"]
-            # dossier rows: method, handler, flags, access, size, owner, name. The owner is the exporting class's name,
-            # or its classId in hex where the binary carries no name: named here from the tree's class ids. Each
-            # export is compared under its owner, so one that moved to another class does not match.
-            names = class_names(Path(args.root))
-
-            def owner(o):
-                return names.get(int(o, 16), o) if o.startswith("0x") else o
-
-            want = {(owner(o), m, f, a, s) for m, _h, f, a, s, o, _n in dossier}
-            got = {(m["class"], m["id"], m["flags"], m["access"], m["size"]) for m in methods}
-            print(f"dossier {len(want)} entries, source {len(got)}; only in dossier {len(want - got)}, "
-                  f"only in source {len(got - want)}")
-            for e in sorted(want - got)[:20]:
-                print("  only in binary:", e[0], [hex(x) for x in e[1:]])
-            for e in sorted(got - want)[:20]:
-                print("  only in source:", e[0], [hex(x) for x in e[1:]])
-            rc = 1 if want != got else 0
         if args.diff:
             other, failed2 = extract(Path(args.diff), Path(d))
             for name, err in failed2:

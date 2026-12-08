@@ -19,7 +19,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gmc_facts import DEFINES, PRELUDE_SOURCE, checkout, makefile_flags  # noqa: E402
+from gmc_facts import DEFINES, PRELUDE_SOURCE, checkout_release, makefile_flags  # noqa: E402
 
 HEADERS = [
     "ctrl/ctrl2080.h", "ctrl/ctrl0080.h", "ctrl/ctrl90f1.h", "ctrl/ctrla06c.h", "ctrl/ctrla06f.h",
@@ -209,8 +209,8 @@ def main() -> int:
         return 2
     global TYPES
     TYPES = KERNEL_TYPES if args.set == "kernel" else USERSPACE_TYPES
-    root580 = checkout(args.root580, "--root580 / OPEN_GPU_ROOT_580")
-    root615 = checkout(args.root615, "--root615 / OPEN_GPU_ROOT_615")
+    root580 = checkout_release(args.root580, "--root580 / OPEN_GPU_ROOT_580", "580.178.04")
+    root615 = checkout_release(args.root615, "--root615 / OPEN_GPU_ROOT_615", "615")
     with tempfile.TemporaryDirectory() as d:
         n580, l580 = collect(root580, Path(d), "580")
         n615, l615 = collect(root615, Path(d), "615")

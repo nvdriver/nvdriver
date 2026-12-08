@@ -27,6 +27,9 @@ struct nv_rs_rmapi_gpu_desc {
     u64 bar2_size;
     u32 boot0;
     u8 dma_bits;
+    /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
+     * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
+    u8 primary;
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
@@ -56,12 +59,19 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
+#ifndef NV_RS_PCI_TEST_EDU
+void nv_rs_rmapi_engine_events_later(void);
+#else
+static inline void nv_rs_rmapi_engine_events_later(void) {}
+#endif
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);

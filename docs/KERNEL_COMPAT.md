@@ -18,6 +18,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c`, `nvidia_rs_drm.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
+| `screen_info` → `sysfb_primary_display.screen` (firmware console for `PDB_PROP_GPU_PRIMARY_DEVICE`, stock `NV_CHECK_EXPORT_SYMBOL(screen_info)`) | declaration in `linux/sysfb.h` (`sysfb_primary_display`, seen on 7.3, which no longer exports `screen_info`) or `linux/screen_info.h` (`screen_info`), each with its export in the kernel's `Module.symvers`; without either the resource-tree check alone | `rmapi_node.c` (via `NV_RS_HAVE_SYSFB_PRIMARY_DISPLAY` / `NV_RS_HAVE_SCREEN_INFO` from `kernel-open/compat_probes.mk`) |
 | `class_create(owner, name)` → `class_create(name)`; `class.devnode` `const struct device *` | declarations in `device/class.h` (**6.4** / **6.2**; RHEL 9 backports both to 5.14) | `rmapi_node.c` (via `NV_RS_CLASS_CREATE_NO_OWNER` / `NV_RS_CLASS_DEVNODE_CONST_DEV` from `kernel-open/compat_probes.mk`) |
 | `fb_is_primary_device()` → `video_is_primary_device()` in `<asm/video.h>` | declaration in `asm/video.h` (**6.9**); before it `vga_default_device()` | `ga10x_adapter.c` (via `NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE` from `kernel-open/Kbuild`) |
 | `pci_resize_resource(..., exclude_bars)` | declaration in `pci.h` (6.19, backported to 6.18 stable), else **6.19** / `UTS_UBUNTU_RELEASE_ABI` | `pci_adapter.c` ×2 (via `NV_RS_PCI_RESIZE_EXCLUDE_BARS` from `kernel-open/Kbuild`) |
@@ -34,6 +35,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
 | `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
 | `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
+| `CONFIG_FW_LOADER_COMPRESS` (XZ only) → `CONFIG_FW_LOADER_COMPRESS_XZ` / `_ZSTD` | **5.19** | `ga10x_adapter.c` (`nv_rs_firmware_installed`: which compressed firmware suffixes `ga10x_gsp_rm=auto` accepts) |
 | `struct file::f_count` → `f_ref` / `file_ref_get()` | **6.13** (or `NV_RS_HAVE_FILE_REF` from `kernel-open/compat_probes.mk` for distro backports) | `nvidia/rmapi_plat_io.h` |
 | `dma_buf_move_notify` → `dma_buf_invalidate_mappings` | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS` from `kernel-open/compat_probes.mk`) |
 | `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |

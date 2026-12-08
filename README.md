@@ -30,7 +30,7 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 - **Opt-in HBM2/HBM2e and GDDR5X memory tuning:** Supports live runtime-writable HBM2 clock scaling on V100 (`v100_hbm_ndiv=82` for `1107 MHz` / +26.2% bandwidth, stock `877.5 MHz` by default for safety across all cards), multi-gen HBM2/HBM2e profiles for P100 and A100 (`p100_hbm_ndiv`, `ga100_hbm_ndiv`, verified with `tools/hbm_gate.py`), and Pascal GP102/GP104 GDDR5X timing profiles (`gddr5x_timing_profile`), with per-partition lock checks, automatic rollback on error, and clean restore on unload.
 - **Native telemetry (`nvidia-smi` + `/sys/class/hwmon`):** Exposes per-GPU Linux `hwmon` sensors (`temp1_input`, `power1_average`, `in0_input`, `gpc_clock_mhz`, `mem_clock_mhz`, `gpu_util_pct`, `mem_util_pct` for `lm-sensors`, `btop`, `nvtop`, Prometheus `node_exporter`) alongside NVML/RMAPI telemetry (PROM BIT VBIOS version, `NV_PPWR_PMU_IDLE_COUNT` GPU/memory utilization, and PMGR I2C INA3221 power readings).
 - **x86_64 and ARM64 PCIe (`ARCH=arm64`):** Builds for `x86_64-unknown-none` and `aarch64-unknown-none` (`-C target-feature=-neon,-fp-armv8`) with explicit non-coherent DMA cache sync (`dma_sync_single_for_cpu`/`device`) for ARM64 PCIe boards (RK3588, Ampere Altra, Apple Silicon Linux).
-- **Pre-GSP and GSP-RM in one driver:** Drives Maxwell, Pascal, and Volta natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.85.02` GSP-RM default — the newest open-kernel-module release, wire-identical to the verified `620.70.06`/`620.73.04` framing — `580` compat), and Rubin (`GR100`).
+- **Pre-GSP and GSP-RM in one driver:** Drives Maxwell, Pascal, and Volta natively in Rust alongside Turing, Ampere, Hopper, Ada Lovelace, Blackwell (`620.70.06` GSP-RM default, `580` compat), and Rubin (`GR100`).
 - **Kernel ABI hygiene:** `#![no_std]` Rust core linked into a thin Linux C shim, audited on every build for zero GOT relocations, zero SIMD/x87, zero `memcpy`/`memset`/`memmove`/`strlen` leaks, zero unwind sections, stack frames `<= 1,024` bytes, and `CONFIG_MITIGATION_RETHUNK`, `CONFIG_MITIGATION_SLS`, `CONFIG_X86_KERNEL_IBT`, and `CONFIG_CALL_PADDING` compatibility across Linux 5.15–7.3+.
 - **Live Linux desktop video output & 3D gaming (GA102):** Verified Dual-4K@60Hz GNOME Wayland desktop (`DP-2` + `HDMI-1`), smooth OpenGL (`Xonotic` at 250 fps), and Vulkan + sparse resources (`Counter-Strike 2`) on physical RTX 3080 Ti via `nvidia_rs.ko` + `nvidia_rs_modeset_bridge.ko` backing stock `nvidia-modeset.ko`/`nvidia-drm.ko modeset=1`, alongside standalone `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko` KMS/DRM modules.
 - **Tested on 8x physical V100s:** Verified side-by-side against stock NVIDIA `580.178.04` on 8x physical Tesla V100-SXM2-32GB (256 GiB VRAM): 77/77 CUDA Parity Suite checks, 8-GPU PyTorch/NCCL `AllReduce` (`59.71 GB/s` BusBW, `max_err = 0.0`), `8.33 TB/s` aggregate HBM2 STREAM Triad (at `1107 MHz`), multi-GPU FP16/FP32 GEMM and `llama.cpp`, 25.781 Gbps NVLink 2.0, H.264/HEVC NVENC & NVDEC, S3/S4 suspend/resume, and automatic Xid 31 fault recovery with clean module unload.
@@ -65,6 +65,80 @@ On Tesla V100 (`GV100`), `nvdriver` also supports opt-in HBM2 overclocking to 11
 | **8-GPU Layer-Split `llama.cpp` (`-sm layer`, 256 GiB)** | **`30,169.8 tok/s` `pp512`**, **`492.28 tok/s` `tg128`** across all 8 GPUs |
 
 See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the full 3-way breakdown comparing stock `877.5 MHz` vs. unlocked `1107 MHz` HBM2 (`v100_hbm_ndiv=82`).
+
+### GGUF model loading
+
+`tools/llama_cpp_load.py` checks local GGUF metadata and shard numbering before launching
+the runtime. Supply free VRAM in MiB in visible device order. When weights exceed
+the total budget, the runtime fitter can choose the GPU split and expert placement.
+An explicit `--cpu-experts all` or `--cpu-experts N` uses manual placement and
+keeps all experts or the first N layers of experts in host memory. Manual GPU
+splits use the remaining budget on each device. File size estimates weight
+placement. The runtime also needs space for the KV cache and working buffers.
+
+```sh
+python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000
+```
+
+`--run` times startup and reports CUDA model buffers. Warmup is disabled, and omitting
+`--prompt-file` supplies a placeholder prompt and generates zero tokens.
+Use `--binary` with a local `llama-completion` built for the model and GPU. Compare
+`--load-mode mmap` and `--load-mode dio` with a runtime that supports those options.
+Interpret startup timings in light of the operating system's page cache. Use the
+repository hardware gate and approved guest workflow before running on the V100s.
+[llama.cpp completion options](https://github.com/ggml-org/llama.cpp/blob/master/tools/completion/README.md)
+
+Add `--prompt-file` to measure prompt processing and decoding separately. The JSON
+report includes the runtime's processed token count and tokens per second for both
+phases. Tune `--threads` and `--threads-batch` independently when using CPU experts.
+`--batch-size`, `--ubatch-size`, and `--flash-attn` let you compare GPU settings.
+`--prompt-cache-dir` stores prompt state for repeat runs with the same model,
+runtime settings, and prompt. Use a directory you own with no other writers.
+Compare processed token counts when measuring a cache hit.
+
+```sh
+python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000 \
+  --run --prompt-file prompt.txt --tokens 128 --prompt-cache-dir target/prompt-cache
+```
+
+Step 5 Preview requires a compatible runtime for its specific checkpoint. The
+experimental GGUF release documents a CUDA fork and the tested architectures.
+V100 loading and speed remain unverified here. [StepFun deployment guide](https://github.com/stepfun-ai/Step-5-Preview) · [Experimental GGUF runtime](https://huggingface.co/smalinin/Step-5-Preview-GGUF)
+
+### PyTorch training throughput
+
+`tools/pytorch_training_perf.py` compares gradient synchronization on every
+microbatch with synchronization at the end of each optimizer update. Both runs
+use the same effective batch. A four-microbatch update needs one synchronizing
+backward pass in the deferred mode. The benchmark reports tokens per second,
+wall time per update, and CUDA peak allocated memory when applicable. DDP uses
+gradient views into reduction buckets. Peak CUDA memory is measured after
+warmup and before report generation.
+
+```sh
+torchrun --standalone --nproc-per-node=2 tools/pytorch_training_perf.py --device cpu --accumulate 4
+```
+
+For an approved CUDA run, select `--device cuda` and use one process per GPU.
+`--fp16` enables CUDA autocast with gradient scaling, and `--fused-adamw` lets
+you measure the fused optimizer separately. The benchmark uses synthetic,
+device-resident batches. `train_update` accepts a sum-reduced loss. When
+training with masked labels across DDP ranks, pass the global valid-label count
+divided by world size as `loss_normalizer` on each rank. [PyTorch DDP guidance](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [PyTorch AMP examples](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
+
+### CUDA transfer and training diagnostics
+
+`python3 tools/perf_bench.py --queued-transfers` also measures pinned H2D and D2H
+copies queued on a private CUDA stream. Each timed batch waits for completion
+once. The benchmark checks the first and last words of each transfer outside
+the timed region. It releases the 512 MiB device-to-device destination buffer
+before allocating the 256 MiB pinned host buffer. [CUDA copy synchronization](https://docs.nvidia.com/cuda/cuda-driver-api/api-sync-behavior.html)
+
+The native CUDA DDP harness stores loss samples on-device and reads the full
+history once per GPU. The worker barriers still order forward and backward work
+before the peer reductions. Use the repository's existing hardware gates for
+live diagnostics.
+
 
 ---
 
@@ -102,7 +176,7 @@ Every discrete NVIDIA GPU series this driver targets, ordered newest (Rubin) to 
 | **GeForce GTX 16 Series** (`1660 Ti`–`1630`, Desktop & Laptop; `MX550`/`MX450`) | Turing (`TU116`–`TU117`) | <img src="docs/assets/dial-50.svg" width="18" height="18" alt="50% bring-up" title="50% - Bundled TU116 GSP booters & CE class DB (#267/#184)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Turing compute/CE classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/NVKMS UAPI wired (#608)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Stage 1 modeset bridge & Stage 2 standalone nvidia_rs_modeset/drm wired (#608)" /> | |
 | **Turing Mining** (`CMP 50HX`, `40HX`, `30HX`) | Turing (`TU102`/`TU106`/`TU116`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Unlocked in CMP_UNLOCK_PRODUCTS + Turing booters" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Turing compute/CE classes wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding (#172)" /> | `n/a` | |
 | **Tesla V100** (`SXM2`, `SXM3`, `PCIe 16GB/32GB`, `V100S`) | Volta (`GV100`) | <img src="docs/assets/dial-100.svg" width="18" height="18" alt="100% verified" title="100% - Verified on 8x physical V100-SXM2-32GB (NVML, hwmon, live nvidia-smi -pl #573, NVLink 2.0, S3/RTD3, Xid 31 recovery, Voyager VOLT #534)" /> | <img src="docs/assets/dial-100.svg" width="18" height="18" alt="100% verified" title="100% - 77/77 CUDA Parity Suite, 8-GPU PyTorch/NCCL, llama.cpp, vLLM Host KV (#566), NVENC/NVDEC (0 diffs)" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM render node & modeset bridge wired; full Vulkan/GL 3D validation pending" /> | `n/a` | **+26.8%** BW / **+9.7%** FP16 |
-| **Quadro GV100 / TITAN V** | Volta (`GV100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Shares verified GV100 pre-GSP path; individual workstation/TITAN test pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Shares verified GV100 CUDA/UVM stack" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/modeset bridge wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Display/DCB/KMS scaffolding; scanout pending" /> | |
+| **Quadro GV100 / TITAN V** (*Quadro GV100 32GB verified*) | Volta (`GV100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified on 6x physical Quadro GV100 32GB (10de:1dba, VGA class 0x030000, display-aware VRAM placement, PDISP preserve, NVDEC VPR scrub via fuse 0x2167c, 256 MiB BAR1 partial PDE0, per-rail boot-voltage NAFLL cap, NVLink 2.0, nvidia-smi, hwmon, clean rmmod/reload); TITAN V (0x1d81) silicon test pending" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live CUDA SAXPY + 27.46 GiB full-VRAM sweeps (covering former VPR range) across all 6x Quadro GV100 32GB alongside 2x Tesla V100 16GB (8/8 GPUs, 0 errs, 0 ECC errors); TITAN V silicon test pending" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - DRM/modeset bridge wired" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Display/DCB/KMS scaffolding; scanout pending" /> | |
 | **CMP 100-210** | Volta (`GV100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Unlocked in CMP_UNLOCK_PRODUCTS; verified live on 0x1df4 12 GB (#399) with HBM2 unlock; 0x1d84 WPR1 unload open (#558)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified 96.8 TFLOPS FP16 GEMM on 0x1df4 (#399); shares verified GV100 CUDA/UVM stack" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Headless PRIME render offload scaffolding" /> | `n/a` | |
 | **Jetson AGX Xavier** (`Tegra194`, integrated) | Volta Integrated (`GV11B`, `sm_72`) | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - GV11B arch profile + VoltaIntegrated MMU (#355), opt-in tegra_gv11b=1 platform driver/firmware loader/sysmem BAR2/IRQs (#385/#435), power/hwmon/DVFS/NVML/runtime PM (#443/#444/#467/#594/#602), privring/sysmem FB (#468) wired offline; silicon bring-up pending" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - sm_72 RM API/sysmem USERD (#356/#438), Volta UVM arch 0x150 + 40-bit DMA (#439/#593/#601), sysmem GR/FECS/GPCCS (#469), PMU HS ACR (#470) wired offline; runtime silicon execution pending" /> | <img src="docs/assets/dial-25.svg" width="18" height="18" alt="25% offline" title="25% - Volta 3D 0xc397 / 2D 0x902d GR0 classes (#440) + opt-in tegra_gv11b=1 render-only DRM node (#441) wired offline; Tegra scanout stays on tegra-drm" /> | `n/a` | |
 | **Tesla P100** (`SXM2`, `PCIe 12GB/16GB`) | Pascal (`GP100`) | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live on 2x/4x Tesla P100-PCIe-16GB (#1/#141): nvidia-smi, 1328 MHz core clock plan, stepped HBM2 overclock to 837/850.5 MHz (#1/#207), physical capacity guard (#599), live CE caps (#352)" /> | <img src="docs/assets/dial-75.svg" width="18" height="18" alt="75% partial silicon" title="75% - Verified live 2-GPU 27B llama.cpp matching stock 580.178.04 token-for-token (0/130 diffs at 837 MHz HBM2, #1/#141) + pre-GSP UVM L2 cache eviction (#568)" /> | | `n/a` | **+22%** BW / **+7%** tok/s (837 MHz HBM2) |
@@ -146,7 +220,7 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
 ### Install & Module Options
-Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`).
+Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
 
 Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 
@@ -172,7 +246,7 @@ Key module parameters:
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `idle_pstate=0` *(opt-in, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Activity-wake idle clock governor.
 - `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
-- `gsp_abi=620` *(default)*: Selects the R620 MCTP+NVDM GSP-RM framing for Turing–Blackwell–Rubin and reports `620.85.02` (newest release) to userspace; `620.70.06` and `620.73.04` clients negotiate too. `580` for `580.178.04` compat.
+- `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing for the separate GSP path. In auto mode that path reports `620.85.02` to userspace. It can load compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware, with the configured release hint taking precedence. The default GA10x path uses R580 firmware. See [GSP firmware](docs/GSP_FIRMWARE.md).
 - `driver_version=auto` *(default)* & `strict_version_check=0` *(default)*: Automatically negotiates userspace NVML/`libcuda` version strings per open file (`driver_version=<ver>` pins a specific string; `strict_version_check=1` restores strict stock version matching).
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
@@ -328,8 +402,8 @@ and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
 ## Known Limitations & Roadmap
 
 - **Linux desktop video output:** Native display output (`nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko`) is in progress. VBIOS DCB connector enumeration (`#189`) and Vulkan 1.4 compute/transfer + DRM/NVKMS UAPI parity (`#266`) are underway; next up are KMS CRTC/plane/connector wiring, DP/HDMI/eDP link training, EDID/HPD, and live monitor scanout.
-- **Multi-arch silicon validation:** Physical silicon parity is verified on Tesla V100 (`GV100`), and live bring-up/CUDA is verified on 2× RTX 5060 Ti (`GB206`), RTX 4090 (`AD102`), RTX 4060 (`AD107`), RTX 3090 / RTX 3080 Ti / RTX A4500 (`GA102`/`GA102GL`), RTX 3080 Ti Laptop (`GA103`), RTX 3050 / 3050 Ti Laptop (`GA107M`), RTX 2060 (`TU106`), and CMP 100-210 (`GV100` `0x1df4`). Other Maxwell through Rubin dies have HALs and GSP-RM paths verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`) and are going through community hardware bring-up.
-- **GV100 dynamic V/F above 1290 MHz:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V`) for `1425–1530 MHz` across all bins needs the full PMU `VFE` + `THERM` + `CLK` + `VOLT` bring-up. Until then, `nvidia_rs.ko` caps GPC to `1290 MHz` whenever voltage scaling is inactive.
+- **Multi-arch silicon validation:** Physical silicon parity is verified on Tesla V100 (`GV100`), and live bring-up/CUDA is verified on 6× Quadro GV100 32GB (`GV100` `0x1dba`, alongside 2× Tesla V100-PCIE-16GB in an 8-GPU host), 2× RTX 5060 Ti (`GB206`), RTX 4090 (`AD102`), RTX 4060 (`AD107`), RTX 3090 / RTX 3080 Ti / RTX A4500 (`GA102`/`GA102GL`), RTX 3080 Ti Laptop (`GA103`), RTX 3050 / 3050 Ti Laptop (`GA107M`), RTX 2060 (`TU106`), and CMP 100-210 (`GV100` `0x1df4`). Other Maxwell through Rubin dies have HALs and GSP-RM paths verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`) and are going through community hardware bring-up.
+- **GV100 dynamic V/F above boot-voltage cap:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V` on Tesla V100 `duty=0x43`, `~0.67–0.69 V` on Quadro GV100 `duty=0x3b..0x3f`) for `1425–1530 MHz` across all bins needs the full PMU `VFE` + `THERM` + `CLK` + `VOLT` bring-up. Until then, `nvidia_rs.ko` caps GPC to `1290 MHz` on Tesla V100 (`duty >= 0x43`) and conservatively derates all four NAFLL domains (`XBAR`/`NVD`/`SYS`/`GPC`) on lower-voltage boot rails (`930–1110 MHz` on Quadro GV100 `0x3b..0x3f`) whenever voltage scaling is inactive.
 - **Discrete PCIe GPUs first (`x86_64` and `arm64`):** `Jetson AGX Xavier (T194 / GV11B)` offline SoC bring-up is wired (`#385`, `#468`, `#469`, `#470`); `Jetson Orin` and `Thor` are not supported yet.
 
 ---

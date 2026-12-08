@@ -28,7 +28,7 @@ pub struct Route {
     pub heap: bool,
 }
 
-const fn route(
+pub const fn route(
     command: u32,
     name: &'static str,
     size: usize,
@@ -344,6 +344,42 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
         .iter()
         .chain(EXT_ROUTES.iter())
         .find(|route| route.command == command)
+}
+
+/// The route of `command` under the active RM API (see `rmapi::abi`).
+pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
+    match abi {
+        crate::rmapi::abi::Abi::R580 => route_of(command),
+        // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
+        // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)
+        crate::rmapi::abi::Abi::Gmc => {
+            let uvm = &crate::profile::current().uvm;
+            if uvm.removed.contains(&command) {
+                return None;
+            }
+            uvm.routes
+                .iter()
+                .find(|route| route.command == command)
+                .or_else(|| route_of(command))
+        }
+    }
+}
+
+/// R615+/R620+ `UVM_FREE_PARAMS` (`{ base: u64, rmStatus: u32 }`, 16 bytes, `length` removed).
+pub const UVM_FREE_ROUTE_615: Route = route(0x22, "UVM_FREE", 0x10, 0x08, true, false);
+
+/// [`route_in`] for the interface the driver presents.
+pub fn route_active(command: u32) -> Option<&'static Route> {
+    route_in(crate::rmapi::abi::current(), command)
+}
+
+/// [`route_active`] with per-file R615+/R620+ `UVM_FREE` layout selection latched at open (#849).
+pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Route> {
+    let abi = crate::rmapi::abi::current();
+    if abi == crate::rmapi::abi::Abi::R580 && command == UVM_FREE && r615_uvm_free {
+        return Some(&UVM_FREE_ROUTE_615);
+    }
+    route_in(abi, command)
 }
 
 /// Linux error numbers the module returns from the system call itself.

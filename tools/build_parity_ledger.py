@@ -461,12 +461,6 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
             if fn_name == "nv_rs_drm_eopnotsupp":
                 status = "PARTIAL"
                 note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
-            elif sym in ("nv_drm_get_crtc_crc32_ioctl", "nv_drm_get_crtc_crc32_v2_ioctl"):
-                status = "INTENTIONALLY_EXCLUDED"
-                note = (
-                    f"Hardware display CRC32 notifier DMA readout (nvkms-dma.c:394-458) is out of scope for headless/DRM-atomic paths; "
-                    f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name}) failing closed with -EOPNOTSUPP/supported=0 (decoder tested in nvkms/state.rs)"
-                )
             elif fn_body and re.search(r"\bret\s*=\s*-EOPNOTSUPP\s*;\s*\}\s*out:", fn_body):
                 status = "PARTIAL"
                 note = f"UAPI + validation wired in nvidia_rs_drm.c ({fn_name} returns -EOPNOTSUPP)"
@@ -490,28 +484,54 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
     return entries
 
 
+def nvkms_param_sizes(artifact: pathlib.Path) -> list[int]:
+    """Read the 580 NVKMS table by its exact ELF object identity, not link offsets.
+
+    nvKmsIoctl bounds the command at 0x41 and indexes 72-byte records;
+    its paramsSize comparison reads the qword at +0x18. The stock object
+    symbol _nv002458kms spans precisely 66 records. ET_REL symbol values
+    are section-relative even when the input section has a nonzero VMA.
+    """
+    env = {**os.environ, 'LC_ALL': 'C'}
+    def elf(*args):
+        return subprocess.check_output(['readelf', *args, str(artifact)], text=True, env=env)
+    header = elf('-h')
+    if not all(re.search(pattern, header) for pattern in (
+            r'Class:\s+ELF64', r'Data:.*little endian',
+            r'Type:\s+REL\b', r'Machine:.*X86-64')):
+        raise RuntimeError(f'Unsupported NVKMS ELF format: {artifact}')
+    symbols = [line.split() for line in elf('-sW').splitlines()
+               if line.split() and line.split()[-1] == '_nv002458kms']
+    if len(symbols) != 1:
+        raise RuntimeError(f'Expected one NVKMS table symbol in {artifact}')
+    fields = symbols[0]
+    if len(fields) != 8 or fields[3] != 'OBJECT' or not fields[6].isdigit() or int(fields[2]) != 66*72:
+        raise RuntimeError(f'Unexpected NVKMS table symbol layout: {fields}')
+    base, index = int(fields[1],16), int(fields[6])
+    sections = []
+    for line in elf('-SW').splitlines():
+        match = re.match(r'^\s*\[\s*(\d+)\]\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+',line)
+        if match and int(match[1]) == index:
+            sections.append(match.groups())
+    if len(sections) != 1 or sections[0][1:3] != ('.rodata','PROGBITS'):
+        raise RuntimeError(f'NVKMS table not in expected read-only section: {artifact}')
+    off, size = int(sections[0][4],16), int(sections[0][5],16)
+    if base + 66*72 > size or off+size > artifact.stat().st_size:
+        raise RuntimeError(f'NVKMS table exceeds ELF section/file bounds: {artifact}')
+    with artifact.open('rb') as stream:
+        stream.seek(off+base)
+        data=stream.read(66*72)
+    if len(data)!=66*72:
+        raise RuntimeError(f'Truncated NVKMS table: {artifact}')
+    return [int.from_bytes(data[i*72+24:i*72+32], 'little') for i in range(66)]
+
+
 def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[dict]:
     """Audit all 66 stock 580.178.04 NVKMS ioctl entries directly from nvidia-modeset.ko."""
-    nvkms_ko = stock_dir / "nvidia-modeset.ko"
-    if not nvkms_ko.exists():
-        raise RuntimeError(f"Missing stock nvidia-modeset.ko: {nvkms_ko}")
-    # Extract exact 66-entry paramsSize table from stock 580.178.04 nvidia-modeset.ko
-    secs = subprocess.check_output(["readelf", "-SW", str(nvkms_ko)], text=True)
-    rodata_off = None
-    for line in secs.splitlines():
-        if " .rodata " in line:
-            parts = line.split()
-            rodata_off = int(parts[parts.index(".rodata") + 3], 16)
-            break
-    if rodata_off is None:
-        raise RuntimeError(f"Could not locate .rodata in {nvkms_ko}")
-    ko_bytes = nvkms_ko.read_bytes()
-    # Verified from nvKmsIoctl disassembly: cmp $0x41, %r12d (66 entries), .rodata+0x25ee0, stride 72, size at +0x18
-    table_base = 0x25EE0
-    stock_sizes = [
-        int.from_bytes(ko_bytes[rodata_off + table_base + i * 72 + 0x18 : rodata_off + table_base + i * 72 + 0x20], "little")
-        for i in range(66)
-    ]
+    nvkms_ko = stock_dir / 'nvidia-modeset.ko'
+    if not nvkms_ko.is_file():
+        raise RuntimeError(f'Missing stock nvidia-modeset.ko: {nvkms_ko}')
+    stock_sizes = nvkms_param_sizes(nvkms_ko)
 
     # Exact 580.178.04 command names (retains CHECK_LUT_NOTIFIER at 13, FRAMEBUFFER_CONSOLE_DISABLED at 65)
     names_580 = {
@@ -624,45 +644,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             if "return -EOPNOTSUPP;" not in body or idx in conditional_hw_guard_cmds:
                 ported_bodies[idx] = body
 
-    # Hardware-absent external-accessory / Tegra-only / closed Xorg-DDX chardev NVKMS ioctls.
-    # Every command below validates exact 580.178.04 paramSize + handles/ownership in
-    # nvidia_rs_modeset.c (with unit tests in nvkms/mod.rs) and fails closed with -EOPNOTSUPP
-    # rather than fabricating unexecuted display/hardware state; display modeset/flip/cursor
-    # on open stacks is served via the DRM atomic kms_commit_head path.
-    excluded_nvkms: dict[int, str] = {
-        9: "Legacy Xorg-DDX 171KB SetMode chardev blob (nvkms.c:SetMode); modeset is served via DRM atomic kms_commit_head, fails closed with -EOPNOTSUPP",
-        10: "Legacy Xorg-DDX SetCursorImage chardev surface path (nvkms.c:SetCursorImage); cursor programming is served via DRM kms_hw_push_cursor_core, fails closed with -EOPNOTSUPP",
-        12: "Hardware LUT programming via legacy Xorg-DDX chardev (nvkms.c:SetLut); fails closed with -EOPNOTSUPP until LUT DMA channel is wired",
-        13: "Hardware LUT notifier polling via legacy Xorg-DDX chardev (nvkms.c:CheckLutNotifier); fails closed with -EOPNOTSUPP",
-        14: "Hardware base-channel idle wait via legacy Xorg-DDX chardev (nvkms.c:IdleBaseChannel); fails closed with -EOPNOTSUPP",
-        15: "Legacy Xorg-DDX Flip chardev surface array (nvkms.c:Flip); flips are served via DRM atomic kms_commit_head, fails closed with -EOPNOTSUPP",
-        16: "Legacy Xorg-DDX dynamic display hotplug interest subscription (nvkms.c:DeclareDynamicDpyInterest); hotplug is delivered via DRM uevents, nonzero interest fails closed with -EOPNOTSUPP",
-        22: "Hardware DPY attribute writes via legacy Xorg-DDX chardev (nvkms.c:SetDpyAttribute); validates ranges/permissions and fails closed with -EOPNOTSUPP without faking readback",
-        25: "Hardware DISP attribute writes via legacy Xorg-DDX chardev (nvkms.c:SetDispAttribute); validates ranges/permissions and fails closed with -EOPNOTSUPP without faking readback",
-        28: "Quadro Sync II framelock daughterboard absent (nvkms.c:QueryFrameLock; numFrameLocks == 0)",
-        29: "Quadro Sync II framelock daughterboard absent (nvkms.c:SetFrameLockAttribute; numFrameLocks == 0)",
-        30: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttribute; numFrameLocks == 0)",
-        31: "Quadro Sync II framelock daughterboard absent (nvkms.c:GetFrameLockAttributeValidValues; numFrameLocks == 0)",
-        33: "Legacy Xorg-DDX chardev event subscription (nvkms.c:DeclareEventInterest); nonzero mask fails closed with -EOPNOTSUPP until chardev event producer is wired",
-        35: "Discontinued 3D Vision IR USB dongle (nvkms.c:Get3DVisionDongleParamBytes; EOL since R425)",
-        36: "Discontinued 3D Vision Aegis stereo emitter (nvkms.c:Set3DVisionAegisParams; EOL since R425)",
-        37: "Hardware window layer positioning via legacy Xorg-DDX chardev (nvkms.c:SetLayerPosition); plane positioning is served via DRM atomic, fails closed with -EOPNOTSUPP",
-        43: "Hardware display CRC32 notifier DMA readout (nvkms.c:QueryDpyCRC32 / nvkms-dma.c:394-458); reports supported=0 when unarmed (decoder tested in nvkms/state.rs)",
-        44: "Deferred request FIFO consumer for Xorg-DDX SwapGroups (nvkms.c:RegisterDeferredRequestFifo); fails closed with -EOPNOTSUPP without allocating unusable handle",
-        45: "Deferred request FIFO unregister for Xorg-DDX SwapGroups (nvkms.c:UnregisterDeferredRequestFifo); paired with excluded cmd 44",
-        48: "Multi-member Xorg-DDX SwapGroup join (nvkms.c:JoinSwapGroup); requires deferred-FIFO executor, fails closed with -EOPNOTSUPP",
-        49: "Multi-member Xorg-DDX SwapGroup leave (nvkms.c:LeaveSwapGroup); requires deferred-FIFO executor, fails closed with -EOPNOTSUPP",
-        50: "Xorg-DDX SwapGroup clip rectangle scanout enforcement (nvkms.c:SetSwapGroupClipList); fails closed with -EOPNOTSUPP",
-        54: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:SwitchMux; bSystemHasMux == 0)",
-        55: "Laptop Optimus ACPI display MUX absent on discrete PCIe GPUs (nvkms.c:GetMuxState; bSystemHasMux == 0)",
-        56: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:EnableVblankSyncObject)",
-        57: "Tegra/host1x vblank syncpt hardware absent on x86 discrete GPUs (nvkms.c:DisableVblankSyncObject)",
-        59: "Cross-head hardware fliplock synchronization (nvkms.c:SetFliplockGroup); requires framelock/fliplock scanout wiring, fails closed with -EOPNOTSUPP",
-        60: "Surface-backed vblank semaphore control enable (nvkms.c:EnableVblankSemControl); fails closed with -EOPNOTSUPP until vblank-ISR semaphore writer is wired",
-        61: "Surface-backed vblank semaphore control disable (nvkms.c:DisableVblankSemControl); paired with excluded cmd 60",
-        62: "Surface-backed vblank semaphore control accelerate (nvkms.c:AccelVblankSemControls); paired with excluded cmd 60",
-        63: "Stock 580.178.04 display-engine cmd 63 (nvidia-modeset.ko); validates deviceHandle and fails closed with -EOPNOTSUPP",
-    }
+    excluded_nvkms: dict[int, str] = {}
 
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
@@ -674,29 +656,61 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
         7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
         8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
+        9: ("nv_rs_nvkms_validate_set_mode(", "test_set_mode"),
+        10: ("nv_rs_nvkms_validate_set_cursor_image(", "test_set_cursor_image"),
         11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
+        12: ("nv_rs_nvkms_validate_set_lut(", "test_set_lut"),
+        13: ("nv_rs_nvkms_validate_check_lut_notifier(", "test_check_lut_notifier"),
+        14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
+        15: ("nv_rs_nvkms_validate_flip_580(", "test_flip"),
+        16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
         20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
         21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
+        22: ("nv_rs_nvkms_validate_set_dpy_attribute(", "test_set_dpy_attribute"),
         23: ("nv_rs_nvkms_dpy_attr_get(", "test_get_dpy_attribute"),
         24: ("nv_rs_nvkms_dpy_attr_valid(", "test_get_dpy_attribute_valid_values"),
+        25: ("nv_rs_nvkms_validate_set_disp_attribute(", "test_set_disp_attribute"),
         26: ("nv_rs_nvkms_disp_attr_get(", "test_get_disp_attribute"),
         27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
+        28: ("nv_rs_nvkms_validate_query_framelock(", "test_query_framelock"),
+        29: ("nv_rs_nvkms_validate_set_framelock_attribute(", "test_set_framelock_attribute"),
+        30: ("nv_rs_nvkms_validate_get_framelock_attribute(", "test_get_framelock_attribute"),
+        31: ("nv_rs_nvkms_validate_get_framelock_attr_valid_values(", "test_get_framelock_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
+        33: ("nv_rs_nvkms_event_interest_ok(", "test_declare_event_interest"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
+        35: ("nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(", "test_get_3dvision_dongle_param_bytes"),
+        36: ("nv_rs_nvkms_validate_set_3dvision_aegis_params(", "test_set_3dvision_aegis_params"),
+        37: ("nv_rs_nvkms_validate_set_layer_position(", "test_set_layer_position"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
         39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
         40: ("nv_rs_nvkms_perm_grant(", "test_grant_permissions"),
         41: ("nv_rs_nvkms_perm_acquire(", "test_acquire_permissions"),
         42: ("nv_rs_nvkms_perm_revoke(", "test_revoke_permissions"),
+        43: ("nv_rs_nvkms_validate_query_dpy_crc32(", "test_query_dpy_crc32"),
+        44: ("nv_rs_nvkms_validate_register_deferred_request_fifo(", "test_register_deferred_request_fifo"),
+        45: ("nv_rs_nvkms_validate_unregister_deferred_request_fifo(", "test_unregister_deferred_request_fifo"),
         46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
         47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
+        48: ("nv_rs_nvkms_sg_join(", "test_join_swap_group"),
+        49: ("nv_rs_nvkms_sg_leave(", "test_leave_swap_group"),
+        50: ("nv_rs_nvkms_validate_set_swap_group_clip_list(", "test_set_swap_group_clip_list"),
         51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),
         52: ("nv_rs_nvkms_sg_acquire(", "test_acquire_swap_group"),
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
+        54: ("nv_rs_nvkms_validate_switch_mux(", "test_switch_mux"),
+        55: ("nv_rs_nvkms_validate_get_mux_state(", "test_get_mux_state"),
+        56: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
+        57: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
         58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
+        60: ("nv_rs_nvkms_validate_enable_vblank_sem_control(", "test_enable_vblank_sem_control"),
+        61: ("nv_rs_nvkms_validate_disable_vblank_sem_control(", "test_disable_vblank_sem_control"),
+        62: ("nv_rs_nvkms_validate_accel_vblank_sem_controls(", "test_accel_vblank_sem_controls"),
+        63: ("nv_rs_nvkms_validate_580_cmd_63(", "test_580_cmd_63"),
         64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
@@ -734,7 +748,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "id": f"{idx}:{cmd}",
                 "domain": "nvkms_ioctls",
                 "status": status,
-                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
+                "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:_nv002458kms+0x{idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
                     "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
                     if status == "PORTED"

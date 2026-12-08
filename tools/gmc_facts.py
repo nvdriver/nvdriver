@@ -461,6 +461,18 @@ def tree_version(root: Path) -> str:
     return m.group(1) if m else ""
 
 
+def checkout_release(path: str, what: str, release: str) -> Path:
+    """[`checkout`] that also requires the tree's `NVIDIA_VERSION` to be `release` (a full version such as
+    `580.178.04`, or a major such as `615`), so two trees passed in the wrong order or twice the same release are
+    refused before anything is compared."""
+    root = checkout(path, what)
+    version = tree_version(root)
+    ok = version == release if release.count(".") == 2 else version.startswith(release + ".")
+    if not ok:
+        raise SystemExit(f"{what} = {root}: NVIDIA_VERSION {version or '(none)'}, expected {release}")
+    return root
+
+
 def makefile_flags(rm: Path) -> list:
     """`CFLAGS +=` include paths, defines and forced includes of src/nvidia/Makefile, made absolute."""
     text = (rm / "Makefile").read_text().splitlines()

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Record the NVKV call sequence of NVIDIA's 615.71.09 `_kgspEncodeSystemInfo` for gsp_615.rs.
+"""Record the NVKV call sequence of NVIDIA's `_kgspEncodeSystemInfo` (615.71.09 and later) for gsp_gmc.rs.
 
-Parses `src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c` of NVIDIA's open kernel modules at tag 615.71.09: every
+Parses `src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c` of NVIDIA's open kernel modules at the release's tag: every
 `NVKV_SET_*` call of `_kgspEncodeSystemInfo`, in source order, with `_kgspEncodePackedRegistryKeys`'s calls spliced
 in where it is called (its switch lists DWORD, BINARY, STRING in that order). Each call becomes (opcode, first key,
-count or None for arrays and strings), keys resolved through the 615 GMCAPI headers. The result is
-`src/nvidia/src/gpu/gsp_615_sysinfo_vectors.rs`; a test in gsp_615.rs encodes a system info with every optional
-section present (one ACPI mux row; one registry entry of each type) and must produce the same instruction sequence.
+count or None for arrays and strings), keys resolved through the release's GMCAPI headers. The result is the
+release's `src/nvidia/src/profile/v<release>/vectors/sysinfo.rs` (615.71.09: `v615_71_09/vectors/sysinfo.rs`); the
+test `system_info_follows_reference_call_sequence` in `src/nvidia/src/gpu/gsp_gmc.rs` encodes a system info with every
+optional section present (one ACPI mux row; one registry entry of each type) and must produce the same instruction
+sequence.
 
     OPEN_GPU_ROOT=/path/to/open-gpu-kernel-modules@<release> python3 tools/oracle_gmc_sysinfo.py [--check]
 """

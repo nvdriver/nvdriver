@@ -1,6 +1,6 @@
 # Driver profiles (GMCAPI-generation GSP-RM: 615.71.09 and later)
 
-nvdriver boots two generations of GSP-RM on the GA10x path:
+nvdriver is written for two generations of GSP-RM on the GA10x path:
 
 - **580.178.04** (default): the classic queue framing with checksums, `GET_GSP_STATIC_INFO`, the 580 RM API.
 - **The GMCAPI generation** (615.71.09 and later): MCTP/NVDM queue elements with register-held counters, GMCAPI
@@ -9,7 +9,11 @@ nvdriver boots two generations of GSP-RM on the GA10x path:
 
 The GMCAPI procedure is written once (`gpu/gsp_gmc.rs`, `gpu/msgq_gmc.rs`, `gpu/nvkv.rs`, `gpu/class_list_gmc.rs`,
 `gpu/fb_heap_gmc.rs`, `rmapi/abi.rs` with `Abi::Gmc`, the kernel's GA10x path). What one release differs in while
-that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`):
+that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`).
+
+580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x when
+`ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)).
+
 
 | Part | Source in the release |
 |---|---|
@@ -30,11 +34,9 @@ The extracted facts are kept in `analysis/driver-profiles/<release>/` (JSON), so
 Where the checkout has no `src/nvidia/src/profile.rs` yet, `add` publishes the extracted facts and leaves the
 Rust step out (it says so); `generate` refuses to run there.
 
-## Selecting a profile (planned)
+## Selecting a profile
 
-Not available yet: the runtime selection below comes with the profile framework in the driver, which is
-not part of this pipeline. Until then the module runs the 580.178.04 path only. Planned module parameter
-`ga10x_gsp_rm` (string):
+Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which the module warns and keeps 580):
 
 - `580` (default): the 580.178.04 path, no profile.
 - `<release>`, e.g. `615.71.09`: that profile.
@@ -55,7 +57,9 @@ the firmware names and the RM API all follow it.
 
 ## Adding a release
 
-On a machine that has the release's `.run` and network access to GitHub:
+On a machine that has the release's `.run` and network access to GitHub, with `gcc`, `gdb` (UVM struct layouts),
+`rustfmt` and, unless the tables are given with `--rmapi-tables`, the Python module `pyelftools` installed (`add`
+checks them first and names what is missing):
 
 ```sh
 git clone --branch <release> https://github.com/NVIDIA/open-gpu-kernel-modules /path/to/ogkm-<release>
@@ -68,6 +72,11 @@ python3 tools/driver_profile.py add --ogkm /path/to/ogkm-<release> --run NVIDIA-
 calling user: use only a `.run` downloaded from NVIDIA. `--run` therefore needs `--run-sha256`: `add` copies the
 file, hashes the copy, refuses it before execution when the digest differs, runs only the copy it hashed, and
 records the digest in `sources.json`. (`--nv-kernel` and `--rmapi-tables` run nothing from the release.)
+With none of the three, `add` re-extracts a release that is already there from its tree on the RM API tables it
+published, and keeps the `.run` and firmware records of `sources.json` when they name the same RM object (use this
+after nvdriver's code changed what it cites or uses, e.g. to refresh `references.json`). Both are reused only when
+they are those of a completed `add` (the digests its `facts.json` generation record gives them); after an
+interrupted one the inputs are needed again.
 `add` extracts every fact, runs the oracle tools into the profile's `vectors/`, renders the Rust (where the
 checkout has `src/nvidia/src/profile.rs`; otherwise it says that this step was left out), and writes the report
 `reports/driver-profiles/<release>.md` against the previous profile. A re-`add` whose publication fails part way
@@ -99,8 +108,11 @@ The report lists, per section, what changed:
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
 5. **RM controls nvdriver answers itself** whose table entry changed.
-6. **UVM ioctls** added, removed or changed (the routes are in the profile; the handlers are not).
-7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed.
+6. **UVM ioctls** added or removed, or whose number, parameter layout or dispatch (needs a VA space, heap
+   parameters) changed (the routes are in the profile; the handlers are not).
+7. **Reference functions** nvdriver cites (`kgsp*_IMPL`, `_kgsp*`, ...) whose body changed (`body_sha256` in
+   `references.json`: comments removed and whitespace collapsed outside string and character literals, which stay
+   as written; a release extracted before that field compares its older digest).
 
 Every item of sections 2 to 7 is ported REA-first (AGENTS.md section 1) or found not to matter, then closed by
 adding its id to `analysis/driver-profiles/<release>/reviewed.json`
@@ -109,14 +121,30 @@ adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 or another base changes that data, the decision no longer closes the item and it is open again. Until then the profile's `open_items` is non-zero and the
 driver warns when it is selected.
 
-Then: `python3 tools/driver_profile.py generate --check` (a separate step: `make check` does not run it),
-`cargo test --workspace`, `make modules`. A trial on the card with the release's stock driver as the baseline is
-planned; its harness is not in the tree yet.
+A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
+is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
+`reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's), not in the
+release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries the 24 still open in 620.85.02.
+
+Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
+Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
+`cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
+included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+Only then a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on the stock driver of the release, then
+`sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
+and needs before it touches the card). With the default `NO_REBOOT=0` the script restarts the machine through sysrq
+(sync, read-only remount, restart) when the trial finishes, and its watchdog does the same when the run overruns.
+For a run watched over SSH, use `sudo NO_REBOOT=1 GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (after
+`sudo`, which does not pass the caller's environment on): neither the script nor its watchdog restarts the machine, and
+the operator restarts with `sudo bash tools/ada_single_gpu_trial.sh reboot`. `NO_REBOOT=1` covers those two restarts
+only: a kernel panic still restarts the host after 30 seconds, through the `panic=30` the script requires on the
+kernel command line. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
+firmware and userspace checks are per release, so a new release needs them added first.
 
 ## Regenerating
 
 ```sh
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
-python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (not part of make check)
+python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
 python3 tools/driver_profile.py report <release> [--base <release>]
 ```

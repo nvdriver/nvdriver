@@ -136,7 +136,11 @@ def decode(path):
         rights = o.u32(sec, off + 0x30)
         parents = []
         pl = o.ptr(sec, off + 0x18)
-        if pl and pl[0]:
+        # no relocation: no parent list; a relocation whose target is not a section of the object is a list that
+        # cannot be read, not an empty one
+        if pl and (pl[0] is None or pl[0] not in o.secs):
+            raise SystemExit(f"resource {ext:#x}: parent list pointer does not resolve ({pl[2] or '?'})")
+        if pl:
             j = 0
             while True:
                 v = o.u32(pl[0], pl[1] + 4 * j)

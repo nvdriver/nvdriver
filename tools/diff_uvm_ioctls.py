@@ -25,10 +25,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gmc_facts import checkout  # noqa: E402
+from gmc_facts import checkout_release  # noqa: E402
 
 HEADERS = ["uvm_linux_ioctl.h", "uvm_ioctl.h"]
-DEF = re.compile(r"^#define\s+(UVM_\w+)\s+(UVM_IOCTL_BASE\(\s*\d+\s*\)|0x[0-9a-fA-F]+|\d+)(?=\s|$)", re.M)
 TYPEDEF = re.compile(r"\}\s*(UVM_\w+_PARAMS)\s*;")
 
 
@@ -42,17 +41,22 @@ def collect(root: Path, tmp: Path, tag: str):
     # what the Linux build sees: macros (-dM) and typedefs after preprocessing (WIN32-only ones drop out)
     macros = subprocess.run(["gcc", *flags, "-E", "-dM", str(hdr)], capture_output=True, text=True, check=True).stdout
     pre = subprocess.run(["gcc", *flags, "-E", "-P", str(hdr)], capture_output=True, text=True, check=True).stdout
-    declared = {m.group(1) for m in re.finditer(r"^#define\s+(UVM_\w+)\s", macros, re.M)}
+    # what the Linux build defines, with each macro's replacement text as the preprocessor sees it
+    declared = {m.group(1): m.group(2).strip()
+                for m in re.finditer(r"^#define\s+(UVM_\w+)(?:\s+(.*))?$", macros, re.M)
+                if m.group(2) is not None}
     text = "\n".join((uvm / h).read_text() for h in HEADERS)
     types = sorted(set(TYPEDEF.findall(pre)))
-    # a command is written as UVM_IOCTL_BASE(n), or is a number with a parameter struct or one uvm.c's ioctl dispatch
-    # names (a route macro or a case label: UVM_DEINITIALIZE has no struct); other numeric UVM_ macros are flags or
-    # limits, whatever their spelling. Its value is the compiled one either way.
+    # a command is a macro of the two ioctl headers written as UVM_IOCTL_BASE(n), or one with a parameter struct or
+    # that uvm.c's ioctl dispatch names (a route macro or a case label: UVM_DEINITIALIZE has no struct), however its
+    # value is spelled (a number, another macro); other UVM_ macros are flags or limits. The value is the compiled one.
     dispatch = (uvm / "uvm.c").read_text(errors="replace")
     dispatched = set(re.findall(r"UVM_ROUTE_CMD_\w+\(\s*(UVM_\w+)\s*,", dispatch))
     dispatched |= set(re.findall(r"\bcase\s+(UVM_\w+)\s*:", dispatch))
-    ioctls = {n: v for n, v in DEF.findall(text)
-              if n in declared and (v.startswith("UVM_IOCTL_BASE") or f"{n}_PARAMS" in types or n in dispatched)}
+    in_headers = set(re.findall(r"^\s*#\s*define\s+(UVM_\w+)\b", text, re.M))
+    ioctls = {n: declared[n] for n in sorted(in_headers)
+              if n in declared and (declared[n].startswith("UVM_IOCTL_BASE") or f"{n}_PARAMS" in types
+                                    or n in dispatched)}
     src, exe = tmp / f"uvm-{tag}.c", tmp / f"uvm-{tag}"
     lines = list(head)
     lines += [f"{t} *probe_{i};" for i, t in enumerate(types)]
@@ -173,8 +177,10 @@ def main() -> int:
     if not args.root580 or not args.root615:
         print("need OPEN_GPU_ROOT_580 and OPEN_GPU_ROOT_615")
         return 2
-    root580 = checkout(args.root580, "--root580 / OPEN_GPU_ROOT_580")
-    root615 = checkout(args.root615, "--root615 / OPEN_GPU_ROOT_615")
+    # the baseline is 580.178.04; the second tree is the checked profile's release (--check-rust) or a 615 tree
+    root580 = checkout_release(args.root580, "--root580 / OPEN_GPU_ROOT_580", "580.178.04")
+    root615 = checkout_release(args.root615, "--root615 / OPEN_GPU_ROOT_615",
+                               args.profile if args.check_rust else "615")
     with tempfile.TemporaryDirectory() as d:
         n5, l5 = collect(root580, Path(d), "580")
         n6, l6 = collect(root615, Path(d), "615")

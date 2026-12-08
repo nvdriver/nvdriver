@@ -54,7 +54,9 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
 #[inline]
@@ -67,6 +69,13 @@ pub const fn is_compute_class(class: u32) -> bool {
             | CLASS_COMPUTE_PASCAL_A
             | CLASS_COMPUTE_PASCAL_B
     )
+}
+
+/// Compute classes from Volta on (`VOLTA_COMPUTE_A` `0xc3c0` .. Blackwell `0xcec0`): the
+/// classes `kgrobjSetComputeMmio` gives a DMA-mappable MMIO page.
+#[inline]
+pub const fn is_compute_mmio_class(class: u32) -> bool {
+    class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0
 }
 
 #[inline]
@@ -589,6 +598,36 @@ pub trait Engine {
         status::OK
     }
 
+    /// Kind-aware variant of [`Self::scrub_video_memory`]: on Turing+/Ampere, compressible
+    /// surfaces (`0x08..=0x0e`) scrub through `GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` (`0x09`)
+    /// so both VRAM and hardware CBC compression metadata are cleared (`memmgrGetPteKindForScrubber_TU102`).
+    ///
+    /// Engines that do not override this hook cannot perform compression-aware scrubbing, so
+    /// compressible kinds (`0x08..=0x0e`) fail closed with `NOT_SUPPORTED` instead of silently
+    /// dropping `pte_kind`.
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        if matches!(pte_kind, 0x08..=0x0e) {
+            return status::NOT_SUPPORTED;
+        }
+        self.scrub_video_memory(gpu, offset, bytes, runlists)
+    }
+
+    /// Optional background-scrub optimization hook called when a VRAM extent is freed
+    /// (`pmaFreePages -> scrubSubmitPages`).
+    ///
+    /// Defaults to a no-op; `LiveEnginePool` defers live GSP CE background scrubbing to a
+    /// follow-up change (PR-16). Correctness does not rely on this hook because synchronous
+    /// allocation-time scrubbing via [`Self::scrub_video_memory_for_kind`] zeroes every newly
+    /// allocated VRAM extent before reuse.
+    fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
@@ -626,7 +665,7 @@ pub trait Engine {
         _start_page: u64,
         _page_count: u64,
     ) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
     }
 
     /// Maps a `0x40` VRAM allocation (`vram_phys`, `size` bytes) at GPU virtual address `va`
@@ -639,12 +678,199 @@ pub trait Engine {
         _size: u64,
         _pte_kind: u8,
     ) -> NvStatus {
-        status::OK
+        status::NOT_SUPPORTED
     }
 
     /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and flushes the MMU TLB
     /// (used to roll back partial scatter DMA mappings when a later segment fails).
     fn unmap_default_vram(&mut self, _gpu: u32, _va: u64, _size: u64) {}
+
+    /// Unmaps `[va, va + size)` from the GPU's RM-managed default VA space and propagates TLB flush errors.
+    /// When `restore_sparse` is true, restores `SPARSE_PTE` instead of `0` so live sparse virtual
+    /// reservations do not fault on subsequent accesses.
+    fn unmap_default_vram_checked(
+        &mut self,
+        _gpu: u32,
+        _va: u64,
+        _size: u64,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Returns `true` when DMA page-table installation for `gpu` is deferred to a post-hook
+    /// (GA10x GSP-RM) so core must not commit a live `DmaMapRecord` until the post-hook confirms.
+    fn defers_dma_map_commit(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Pre-allocates intermediate page tables covering `[va, va + size)` in `pdb_phys`
+    /// without modifying existing leaf PTEs.
+    fn prepare_space_map(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::OK
+    }
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation into the explicit page directory `pdb_phys`.
+    fn map_space_sysmem(
+        &mut self,
+        _gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _os_token: u64,
+        _start_page: u64,
+        _page_count: u64,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Maps a `0x3e` / `0x71` system-memory allocation with explicit `NV_MMU_VER2_PTE` attributes
+    /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    /// When `restore_sparse` is true, any confirmed partial-map prefix rollback restores
+    /// `SPARSE_PTE` instead of invalid `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        let kind_ok = pte_kind == 0 || (pdb_phys == 0 && pte_kind == 0x06);
+        if !kind_ok || read_only || !volatile {
+            return status::NOT_SUPPORTED;
+        }
+        if pdb_phys == 0 {
+            self.map_default_sysmem(gpu, va, os_token, start_page, page_count)
+        } else {
+            self.map_space_sysmem(gpu, pdb_phys, va, os_token, start_page, page_count)
+        }
+    }
+
+    /// Maps a `0x40` VRAM allocation into the explicit page directory `pdb_phys`.
+    fn map_space_vram(
+        &mut self,
+        _gpu: u32,
+        _pdb_phys: u64,
+        _va: u64,
+        _vram_phys: u64,
+        _size: u64,
+        _pte_kind: u8,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Maps a `0x40` VRAM allocation with explicit `NV_MMU_VER2_PTE` attributes
+    /// (`pte_kind`, `read_only`, `volatile`) into `pdb_phys` (or default VA space when `pdb_phys == 0`).
+    /// When `restore_sparse` is true, any confirmed partial-map prefix rollback restores
+    /// `SPARSE_PTE` instead of invalid `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_vram_with_flags(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        if read_only || volatile {
+            return status::NOT_SUPPORTED;
+        }
+        if pdb_phys == 0 {
+            self.map_default_vram(gpu, va, vram_phys, size, pte_kind)
+        } else {
+            self.map_space_vram(gpu, pdb_phys, va, vram_phys, size, pte_kind)
+        }
+    }
+
+    /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
+    fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Unmaps `[va, va + size)` from `pdb_phys` bound to monotonic `space_id` (`0` when untracked),
+    /// optionally restoring sparse PTEs when `restore_sparse` is true.
+    fn unmap_space_checked(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        size: u64,
+        _restore_sparse: bool,
+    ) -> NvStatus {
+        self.unmap_space(gpu, pdb_phys, va, size)
+    }
+
+    /// Returns `true` if the specific address space `(gpu, pdb_phys, space_id)` may still have
+    /// active hardware/GSP PTEs or cached TLB entries.
+    fn space_active(&self, gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        self.address_space_active(gpu)
+    }
+
+    /// Confirms retirement of this exact address-space instance.
+    fn space_retired(&self, _gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
+        false
+    }
+
+    /// Clears any stale unconfirmed-rollback and touched-PTE markers for `gpu` before starting a
+    /// new map attempt.
+    fn clear_last_map_unconfirmed(&mut self, _gpu: u32) {}
+
+    /// Consumes and returns `true` if the most recent mapping failure on `gpu` left newly written
+    /// PTEs installed in an active address space because rollback TLB invalidation could not be
+    /// confirmed.
+    fn take_last_map_unconfirmed(&mut self, _gpu: u32) -> bool {
+        self.last_map_unconfirmed()
+    }
+
+    /// Consumes and returns `true` if the most recent mapping failure on `gpu` wrote at least one
+    /// PTE before failing (even when prefix rollback succeeded and cleared/sparsified those PTEs
+    /// instead of restoring a prior live mapping).
+    fn take_last_map_touched_ptes(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Returns `true` if the most recent mapping failure left newly written PTEs installed in an
+    /// active address space because rollback TLB invalidation could not be confirmed.
+    fn last_map_unconfirmed(&self) -> bool {
+        false
+    }
+
+    /// Updates the GPU's `RM_USER_SHARED_DATA` (`0x00de`) polled telemetry mask.
+    /// Defaults to `NOT_SUPPORTED` so providers without a live RUSD poller do not silently
+    /// acknowledge an unapplied poll update.
+    fn request_user_shared_data_poll(&mut self, _gpu: u32, _polled_data_mask: u64) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Returns the shared OS page-allocation token backing GSP-RM's `RM_USER_SHARED_DATA`
+    /// (`0x00de`) telemetry buffer on `gpu`, if a live GSP session owns one.
+    fn user_shared_data_backing(&self, _gpu: u32) -> Option<u64> {
+        None
+    }
+
+    /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
+    /// live. Conservative by default (`true`) so failed unmaps keep backing pinned unless an engine
+    /// explicitly confirms page tables are torn down.
+    fn address_space_active(&self, _gpu: u32) -> bool {
+        true
+    }
+
+    /// Returns `true` when this `Engine` implementation represents a real hardware/pool engine
+    /// capable of verifying GPU address-space liveness (false for `NoEngine`).
+    fn has_engine(&self) -> bool {
+        true
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -658,6 +884,9 @@ pub trait RunlistOwner {
 /// NOT_SUPPORTED, so none of the other methods is ever reached.
 pub struct NoEngine;
 impl Engine for NoEngine {
+    fn has_engine(&self) -> bool {
+        false
+    }
     fn present(&self, _: u32) -> bool {
         false
     }
@@ -762,6 +991,28 @@ impl Engine for NoEngine {
         _: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        _: u32,
+        _: u64,
+        _: u64,
+        _: u8,
+        _: &dyn RunlistOwner,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn map_default_sysmem(&mut self, _: u32, _: u64, _: u64, _: u64, _: u64) -> NvStatus {
+        status::OK
+    }
+    fn map_default_vram(&mut self, _: u32, _: u64, _: u64, _: u64, _: u8) -> NvStatus {
+        status::OK
+    }
+    fn unmap_default_vram_checked(&mut self, _: u32, _: u64, _: u64, _: bool) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn address_space_active(&self, _: u32) -> bool {
+        false
     }
 }
 
@@ -876,6 +1127,39 @@ pub struct Notifier {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XidNotification {
+    time: [u32; 2],
+    code: u32,
+    engine_type: u16,
+}
+
+impl XidNotification {
+    fn writes(self) -> [(u64, u32, usize); 5] {
+        image::notification(0, self.time, self.code, self.engine_type, 0xffff)
+    }
+
+    fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
+        let temp_map = !notifier.kernel_mapped;
+        if temp_map {
+            if let Err(st) = os.kernel_map(gpu, notifier.pages, notifier.size) {
+                return st;
+            }
+        }
+        let mut result = status::OK;
+        for (offset, value, bytes) in self.writes() {
+            result = os.kernel_write(gpu, notifier.pages, offset, &value.to_le_bytes()[..bytes]);
+            if result != status::OK {
+                break;
+            }
+        }
+        if temp_map {
+            os.kernel_unmap(gpu, notifier.pages);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Channel {
     pub client: u32,
     pub handle: u32,
@@ -896,6 +1180,7 @@ pub struct Channel {
     /// The address space object (0: default space of the device).
     pub space: u32,
     pub notifier: Option<Notifier>,
+    pending_xid: Option<XidNotification>,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -1114,6 +1399,14 @@ pub struct ShareRequest<'a> {
     pub params: &'a mut [u8],
 }
 
+/// Process/client isolation key for channel-id block partitioning (`owner_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsolationId(pub u64);
+
+/// RM control-file owner token pinned by `rmapi_node.c` for Pascal BAR1 USERD blocks (#833).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserdFileOwner(pub u64);
+
 pub struct ChannelRequest<'a> {
     pub class: u32,
     pub client: u32,
@@ -1128,9 +1421,11 @@ pub struct ChannelRequest<'a> {
     pub admin: bool,
     /// Integrated Volta (`GV11B`) permits unified system-memory USERD (`CLASS_SYSTEM` -> `SystemCoherent`).
     pub allow_sysmem_userd: bool,
-    /// Isolation id of the caller's channel ids. The original uses (domain, process id,
-    /// subprocess id) of the client; here the file the client was allocated through.
-    pub owner: u64,
+    /// Isolation id of the caller's channel ids (`pid`/process isolation key used by `owner_of`).
+    pub owner: IsolationId,
+    /// RM control file owner token passed to `Engine::userd_block_available` so Pascal BAR1
+    /// USERD block checks compare against the same control-file key pinned by `rmapi_node.c` (#833).
+    pub userd_owner: UserdFileOwner,
     pub params: &'a mut [u8],
     /// `server::Scope::internal`.
     pub internal: &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -1251,7 +1546,8 @@ impl<A: RmAlloc> Table<A> {
     fn allocate_channel_id(
         &self,
         gpu: u32,
-        owner: u64,
+        owner: IsolationId,
+        userd_owner: UserdFileOwner,
         kernel: &KernelIds,
         owner_of: &dyn Fn(u32) -> Option<u64>,
         engine: &dyn Engine,
@@ -1259,12 +1555,12 @@ impl<A: RmAlloc> Table<A> {
         let mut id = 0;
         while id < kernel.channels {
             let block = id / CHID_BLOCK;
-            let foreign = !engine.userd_block_available(gpu, block, owner)
+            let foreign = !engine.userd_block_available(gpu, block, userd_owner.0)
                 || (block < 64 && kernel.channel_blocks >> block & 1 != 0)
                 || self.channels.iter().flatten().any(|channel| {
                     channel.gpu == gpu
                         && channel.id / CHID_BLOCK == block
-                        && owner_of(channel.client) != Some(owner)
+                        && owner_of(channel.client) != Some(owner.0)
                 });
             if foreign {
                 id = (block + 1) * CHID_BLOCK;
@@ -1777,9 +2073,14 @@ impl<A: RmAlloc> Table<A> {
         };
         // kchannelAllocHwID.
         let kernel = engine.kernel_ids(request.gpu);
-        let Some(id) =
-            self.allocate_channel_id(request.gpu, request.owner, &kernel, owner_of, engine)
-        else {
+        let Some(id) = self.allocate_channel_id(
+            request.gpu,
+            request.owner,
+            request.userd_owner,
+            &kernel,
+            owner_of,
+            engine,
+        ) else {
             cleanup_rm_group(self, engine);
             return status::NO_MEMORY;
         };
@@ -1976,6 +2277,7 @@ impl<A: RmAlloc> Table<A> {
             share: share_handle,
             space: space.handle,
             notifier,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -2252,7 +2554,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC => {
+            CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2263,7 +2565,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC => {
+            CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -2278,6 +2580,10 @@ impl<A: RmAlloc> Table<A> {
         };
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
+        }
+        // GP104 advertises these classes, but has no supported video constructor.
+        if matches!(request.class, CLASS_NVDEC_GP104 | CLASS_NVENC_GP104) {
+            return status::NOT_SUPPORTED;
         }
         // kfifoRunlistSetIdByEngine.
         let Some(runlist) = engine.engine_runlist(ch_gpu, engine_type) else {
@@ -3570,9 +3876,13 @@ impl<A: RmAlloc> Table<A> {
         let _ = self.submit_runlist(engine, gpu, runlist);
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
-        let time = engine.timestamp(gpu);
+        let xid = XidNotification {
+            time: engine.timestamp(gpu),
+            code: xid_code,
+            engine_type,
+        };
         let mut notified = 0u32;
-        for ch in self.channels.iter().flatten() {
+        for ch in self.channels.iter_mut().flatten() {
             if ch.client != client || ch.group != group_handle {
                 continue;
             }
@@ -3582,48 +3892,40 @@ impl<A: RmAlloc> Table<A> {
             if NOTIFICATION_BYTES > notifier.size {
                 continue;
             }
-            let writes = image::notification(0, time, xid_code, engine_type, 0xffff);
             if let Some(address) = notifier.video {
                 if engine.video_notify_begin(gpu, address, notifier.size) == status::OK {
-                    let mut ok = true;
-                    for (offset, value, bytes) in writes {
-                        let bytes_arr = value.to_le_bytes();
-                        if engine.video_notify_write(gpu, address, offset, &bytes_arr[..bytes])
-                            != status::OK
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
+                    let ok = xid.writes().into_iter().all(|(offset, value, bytes)| {
+                        engine.video_notify_write(
+                            gpu,
+                            address,
+                            offset,
+                            &value.to_le_bytes()[..bytes],
+                        ) == status::OK
+                    });
                     engine.video_notify_end(gpu, address);
                     if ok {
                         notified = notified.saturating_add(1);
                     }
                 }
             } else {
-                let temp_map = !notifier.kernel_mapped;
-                let mapped = !temp_map || os.kernel_map(gpu, notifier.pages, notifier.size).is_ok();
-                if mapped {
-                    let mut ok = true;
-                    for (offset, value, bytes) in writes {
-                        let bytes_arr = value.to_le_bytes();
-                        if os.kernel_write(gpu, notifier.pages, offset, &bytes_arr[..bytes])
-                            != status::OK
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if temp_map {
-                        os.kernel_unmap(gpu, notifier.pages);
-                    }
-                    if ok {
-                        notified = notified.saturating_add(1);
-                    }
+                let st = xid.write(os, gpu, notifier);
+                ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
+                if st == status::OK {
+                    notified = notified.saturating_add(1);
                 }
             }
         }
         Some((fault_chid, group_id, runlist, notified))
+    }
+
+    pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
+        for ch in self.channels.iter_mut().flatten() {
+            if let (Some(record), Some(notifier)) = (ch.pending_xid, ch.notifier) {
+                if record.write(os, ch.gpu, notifier) != status::BUSY_RETRY {
+                    ch.pending_xid = None;
+                }
+            }
+        }
     }
 
     /// 0x80170d `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` (24 bytes: numChannels and two
@@ -4253,6 +4555,7 @@ impl<A: RmAlloc> Table<A> {
                 ch.group = 0;
                 ch.physical = 0;
                 ch.notifier = None;
+                ch.pending_xid = None;
                 ch.share = 0;
                 ch.space = 0;
                 ch.userd_memory = 0;
@@ -4694,6 +4997,7 @@ mod unit_tests {
                 gpfifo: 0,
                 entries: 16,
                 notifier: None,
+                pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -4965,6 +5269,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -4975,6 +5280,38 @@ mod unit_tests {
             rm_group: 0,
             retire_pending: false,
         });
+    }
+
+    #[test]
+    fn rc_retry_delivers_the_pending_xid_after_dma_unmap() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        let mut os = crate::rmapi::channel_tests::TestOs::default();
+        let pages = os.alloc_pages(0, 1, 0x1000, false, 0, -1).unwrap();
+        table.channel_mut(client, handle).unwrap().notifier = Some(Notifier {
+            memory: 4,
+            pages,
+            video: None,
+            size: NOTIFICATION_BYTES,
+            kernel_mapped: false,
+        });
+        let mut engine = ScheduleRetryEngine::new(None);
+        os.busy_write = true;
+        assert_eq!(
+            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1),
+            Some((2, 1, 0, 0))
+        );
+        table.retry_xid_notifications(&mut os);
+        assert!(table.channel(client, handle).unwrap().pending_xid.is_some());
+        assert!(os.stored.is_empty());
+
+        os.busy_write = false;
+        table.retry_xid_notifications(&mut os);
+        assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
+        assert_eq!(os.stored[&(pages, 8)], 31u32.to_le_bytes());
+        assert_eq!(os.stored[&(pages, 12)], 1u16.to_le_bytes());
+        assert_eq!(os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
     }
 
     #[test]
@@ -5148,6 +5485,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -5375,6 +5713,7 @@ mod unit_tests {
                 gpfifo: 0,
                 entries: 16,
                 notifier: None,
+                pending_xid: None,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -5617,6 +5956,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -5692,6 +6032,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -5968,6 +6309,7 @@ mod unit_tests {
                     cache: 0,
                     gpu_cacheable: false,
                     kernel_mapped: false,
+                    shared: false,
                 },
             })
             .unwrap();
@@ -6021,6 +6363,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -6061,6 +6404,7 @@ mod unit_tests {
             gpfifo: 0,
             entries: 16,
             notifier: None,
+            pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,

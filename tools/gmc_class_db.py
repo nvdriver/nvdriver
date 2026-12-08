@@ -37,14 +37,23 @@ TYPE_NAMES = {"Gr": "GR", "Ce": "COPY", "Nvdec": "NVDEC", "Nvenc": "NVENC", "Nvj
 
 def extract(tree: Path):
     rm = tree / "src/nvidia"
-    text = (rm / "generated/g_gpu_class_list.c").read_text()
+    # comments go first: a name or an initializer inside one is not the code's
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", "", (rm / "generated/g_gpu_class_list.c").read_text(), flags=re.S)
 
     def items(name):
-        """The initializer of the array after `name`, split at its top-level commas: every entry, whatever the
-        layout, so an entry the patterns below do not take is reported instead of dropped."""
-        a = text.index(name)
-        a = text.index("= {", a) + 3
-        inner = re.sub(r"/\*.*?\*/|//[^\n]*", "", text[a:text.index("};", a)], flags=re.S)
+        """The initializer of the array `name` defines (the array itself, or the one at the top of the function),
+        split at its top-level commas: every entry, whatever the layout, so an entry the patterns below do not take
+        is reported instead of dropped. A use of the name or a prototype (a `;` before the `= {`) is not the
+        definition; none or more than one is an error."""
+        starts = []
+        for m in re.finditer(re.escape(name), text):
+            eq = text.find("= {", m.end())
+            if eq >= 0 and ";" not in text[m.end():eq]:
+                starts.append(eq + 3)
+        if len(starts) != 1:
+            sys.exit(f"{name}: {len(starts)} definitions with an initializer in g_gpu_class_list.c, expected one")
+        a = starts[0]
+        inner = text[a:text.index("};", a)]
         out, depth, cur = [], 0, ""
         for ch in inner:
             depth += (ch == "{") - (ch == "}")

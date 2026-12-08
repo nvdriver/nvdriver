@@ -35,6 +35,7 @@ it has been ported or found not to matter. The digest covers the data the item w
 closing the item when that data changes (a re-extraction, a different base): the item is then open again.
 """
 import argparse
+import contextlib
 import fcntl
 import filecmp
 import hashlib
@@ -85,6 +86,46 @@ def version_key(version: str):
     return tuple(int(x) if x.isdigit() else x for x in re.split(r"[.\-]", version))
 
 
+def check_base(version: str, base: str) -> None:
+    """A report compares a release with an older one: the release itself or a newer one as its base would report
+    nothing or the changes backwards."""
+    if version_key(base) >= version_key(version):
+        die(f"--base {base}: a report of {version} needs an older release as its base")
+
+
+_reading = 0  # depth of the shared lock this process holds on DATA (reading_data nests)
+
+
+@contextlib.contextmanager
+def reading_data():
+    """Hold a shared lock on the profile data directory while one run reads it: `publish_all` replaces a release
+    under the exclusive lock, so everything read inside is one generation (the one checked by check_generation),
+    not files of two `add` runs. Nests within a process; never taken around `publish_all` (its exclusive lock
+    would wait for this one)."""
+    global _reading
+    if _reading or not DATA.is_dir():
+        _reading += 1
+        try:
+            yield
+        finally:
+            _reading -= 1
+        return
+    lock = os.open(DATA, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"  waiting for an `add` to finish publishing ({DATA.relative_to(ROOT)} is locked)")
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        _reading += 1
+        try:
+            yield
+        finally:
+            _reading -= 1
+    finally:
+        os.close(lock)  # releases the lock
+
+
 def releases():
     found = sorted((p.name for p in DATA.iterdir() if (p / "facts.json").is_file()), key=version_key)
     for version in found:
@@ -120,6 +161,21 @@ def check_generation(version: str):
             f"overlapping `add`); run `add` for it again")
 
 
+def published_generation_complete(version: str) -> bool:
+    """Whether the release's published tables and source records are those of its last completed `add`: both have
+    the digest its facts.json generation record gives them (a publication that stopped part way leaves them
+    unrecorded or recorded with other digests)."""
+    final = DATA / version
+    try:
+        record = json.loads((final / "facts.json").read_text()).get("generation")
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    return all((final / n).is_file() and record.get(f"data/{n}") == sha256(final / n)
+               for n in ("rmapi-tables-open.json", "sources.json"))
+
+
 def load(version: str, name: str):
     return json.loads((DATA / version / name).read_text())
 
@@ -151,11 +207,24 @@ def unpack_run(run: Path, tmp: Path, expected_sha256: str) -> "tuple[Path, str]"
     return target, digest
 
 
-def decode_tables(obj: Path, tree: Path, out: Path):
+def decode_tables(obj: Path, tree: Path, out: Path, label: str):
     r = subprocess.run([sys.executable, str(TOOLS / "decode_rmapi_tables.py"), str(obj), "--out", str(out),
                         "--names", str(tree)], capture_output=True, text=True)
     if r.returncode != 0:
         die(f"decode_rmapi_tables.py failed: {r.stdout[-2000:]}{r.stderr[-2000:]}")
+    # the decoder records the object's path, here a temporary directory (`--run`) or a local file: the published
+    # tables name it by `label` instead, so the same RM object always gives the same file (its sha256 identifies it)
+    set_object_label(out, label)
+
+
+def set_object_label(path: Path, label: str):
+    """Replaces the `object` value of decoded RM API tables in place, the rest of the file byte for byte."""
+    text = path.read_text()
+    old = json.dumps(json.loads(text)["object"])
+    key = f'"object": {old}'
+    if text.count(key) != 1:
+        die(f"{path}: `object` not found once")
+    path.write_text(text.replace(key, f'"object": {json.dumps(label)}'))
 
 
 ROUTE = re.compile(r'route\(\s*(0x[0-9a-fA-F]+),\s*"(\w+)",\s*(0x[0-9a-fA-F]+|\d+),\s*(0x[0-9a-fA-F]+|\d+),'
@@ -237,10 +306,31 @@ def blank_ignored(text: str) -> str:
     return C_IGNORED.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
+def normalize_body(body: str) -> str:
+    """`body` with comments removed and whitespace between tokens collapsed to one space; string and character
+    literals are kept verbatim (a change inside one, whitespace included, is a change of the body)."""
+    out, code, pos = [], [], 0
+    for m in C_IGNORED.finditer(body):
+        code.append(body[pos:m.start()])
+        tok = m.group(0)
+        if tok.startswith("/"):
+            code.append(" ")  # a comment separates tokens
+        else:
+            out.append(re.sub(r"\s+", " ", "".join(code)))
+            out.append(tok)
+            code = []
+        pos = m.end()
+    code.append(body[pos:])
+    out.append(re.sub(r"\s+", " ", "".join(code)))
+    return "".join(out)
+
+
 def function_bodies(tree: Path, wanted: set) -> dict:
-    """name -> (file, sha256 of the body with whitespace and comments removed) for every wanted function the
-    tree defines (first definition wins). Definitions and their closing brace are found in the text with comments
-    and literals blanked; the body hashed is the original text's."""
+    """name -> (file, sha256 of the body with whitespace and comments removed, sha256 of `normalize_body`) for every
+    wanted function the tree defines (first definition wins). Definitions and their closing brace are found in the
+    text with comments and literals blanked; the body hashed is the original text's. The first digest (`sha256`)
+    also collapses whitespace inside literals; it is kept so that releases extracted before the second
+    (`body_sha256`) existed stay comparable."""
     found = {}
     for top in (tree / "src/nvidia", tree / "kernel-open"):
         for path in sorted(top.rglob("*.c")):
@@ -259,10 +349,11 @@ def function_bodies(tree: Path, wanted: set) -> dict:
                         if depth == 0:
                             break
                     i += 1
-                body = text[m.start():i + 1]
-                body = re.sub(r"/\*.*?\*/|//[^\n]*", "", body, flags=re.S)
+                raw = text[m.start():i + 1]
+                body = re.sub(r"/\*.*?\*/|//[^\n]*", "", raw, flags=re.S)
                 body = re.sub(r"\s+", " ", body)
-                found[name] = [str(path.relative_to(tree)), hashlib.sha256(body.encode()).hexdigest(), body]
+                found[name] = [str(path.relative_to(tree)), hashlib.sha256(body.encode()).hexdigest(),
+                               hashlib.sha256(normalize_body(raw).encode()).hexdigest()]
     return found
 
 
@@ -280,6 +371,16 @@ def check_tables_against_tree(tables: dict, tree: Path, tmp: Path):
     tree_by = {}
     for m in methods:
         tree_by.setdefault(m["class"], set()).add((m["id"], m["flags"], m["access"], m["size"]))
+    # one export per (class, method id) across both lists: a repeat would be a second, possibly different, entry
+    # point for the same control that the per-owner sets below would fold away
+    seen, repeated = set(), set()
+    for m in tables.get("methods", []) + tables.get("ancestor_methods", []):
+        key = (m["class"], m["id"])
+        (repeated if key in seen else seen).add(key)
+    if repeated:
+        c, i = min(repeated)
+        die(f"RM API tables export {len(repeated)} (class, method) pair(s) more than once, e.g. class {c:#x} "
+            f"method {i:#010x}; nothing published")
     got = {}
     for m in tables.get("methods", []) + tables.get("ancestor_methods", []):
         owner = names.get(m["class"], f"{m['class']:#x}")
@@ -302,11 +403,33 @@ def check_tables_against_tree(tables: dict, tree: Path, tmp: Path):
             f"tables {extra}, only in the tree {lack}; nothing published")
 
 
+# what `add` runs besides Python: the compiler of the probes and oracles, gdb for the UVM struct layouts
+# (diff_uvm_ioctls.py, `ptype /o`), rustfmt for the rendered profile, and pyelftools for decode_rmapi_tables.py
+# (only when `add` decodes the RM object itself)
+TOOLS_NEEDED = ("gcc", "gdb", "rustfmt")
+MODULES_NEEDED = {"elftools": "pyelftools (Void: python3-pyelftools; Debian: python3-pyelftools; pip: pyelftools)"}
+
+
+def check_prerequisites(decode: bool):
+    """All missing programs and modules at once, before anything is extracted; pyelftools only when the RM object is
+    decoded here (`--run` / `--nv-kernel`, not `--rmapi-tables`)."""
+    import importlib.util
+    missing = [f"program `{t}`" for t in TOOLS_NEEDED if shutil.which(t) is None]
+    if decode:
+        missing += [f"Python module `{m}` ({how})" for m, how in MODULES_NEEDED.items()
+                    if importlib.util.find_spec(m) is None]
+    if missing:
+        die("missing prerequisites: " + "; ".join(missing))
+
+
 def cmd_add(args) -> int:
+    check_prerequisites(decode=bool(args.run or args.nv_kernel))
     tree = Path(args.ogkm).resolve()
     if not (tree / "version.mk").is_file():
         die(f"{tree} is not an open-gpu-kernel-modules checkout")
     version = gmc_facts.tree_version(tree)
+    if args.base:
+        check_base(version, args.base)  # before anything is extracted or published
     final = DATA / version
     print(f"release {version}: {final.relative_to(ROOT)}")
     with tempfile.TemporaryDirectory() as tmpd:
@@ -315,8 +438,19 @@ def cmd_add(args) -> int:
         # failed (re)run leaves no partial release that `releases()` or `generate` would pick up
         out = tmp / "data"
         out.mkdir()
-        if (final / "rmapi-tables-open.json").is_file():
-            shutil.copy2(final / "rmapi-tables-open.json", out / "rmapi-tables-open.json")
+        # a re-extraction without a new source reuses the published tables and their provenance, but only those of a
+        # completed `add` (an interrupted one leaves records no generation vouches for: the inputs are needed again).
+        # They are checked and copied under the shared lock, so a concurrent `add` publishing the release is seen
+        # whole or not at all; the lock is released before this run publishes
+        snapshot = tmp / "published"
+        snapshot.mkdir()
+        with reading_data():
+            published = published_generation_complete(version)
+            if published:
+                for n in ("rmapi-tables-open.json", "sources.json"):
+                    shutil.copy2(final / n, snapshot / n)
+        if published:
+            shutil.copy2(snapshot / "rmapi-tables-open.json", out / "rmapi-tables-open.json")
         sources = {"version": version, "ogkm": f"open-gpu-kernel-modules@{version}"}
         firmware_dir = Path(args.firmware_dir) if args.firmware_dir else None
         if args.run:
@@ -333,15 +467,24 @@ def cmd_add(args) -> int:
             if not obj.is_file():
                 die(f"{obj}: no open-kernel RM object")
             sources["nv_kernel_sha256"] = sha256(obj)
-            decode_tables(obj, tree, out / "rmapi-tables-open.json")
+            label = f"{Path(args.run).name}:kernel-open/nvidia/nv-kernel.o_binary" if args.run else obj.name
+            decode_tables(obj, tree, out / "rmapi-tables-open.json", label)
         elif args.rmapi_tables:
             shutil.copy(args.rmapi_tables, out / "rmapi-tables-open.json")
         elif not (out / "rmapi-tables-open.json").is_file():
-            die("need --run, --nv-kernel or --rmapi-tables for the RM API tables")
+            die("need --run, --nv-kernel or --rmapi-tables for the RM API tables"
+                + (" (the published ones are not those of a completed `add`)"
+                   if (final / "rmapi-tables-open.json").is_file() else ""))
         tables = json.loads((out / "rmapi-tables-open.json").read_text())
         print("  RM API tables against the tree's NVOC exports")
         check_tables_against_tree(tables, tree, tmp)
         sources["nv_kernel_sha256"] = tables.get("sha256", sources.get("nv_kernel_sha256"))
+        if obj is None and not args.rmapi_tables and published:
+            # a re-extraction from the tree on the tables already published: the installer and firmware they came
+            # from are still theirs, when the published record names the same RM object
+            prev = json.loads((snapshot / "sources.json").read_text())
+            if prev.get("nv_kernel_sha256") == sources["nv_kernel_sha256"]:
+                sources.update({k: prev[k] for k in ("run", "run_sha256", "firmware") if k in prev})
         if firmware_dir and firmware_dir.is_dir():
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
                                    for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
@@ -359,14 +502,22 @@ def cmd_add(args) -> int:
             "facts": facts, "profile": values, "identity": gmc_facts.identity(tree),
             "invariant_diffs": gmc_facts.check_invariants(facts)}, indent=1, sort_keys=True) + "\n")
         print("  GMCAPI keys, engine map, command table")
-        (out / "keys.json").write_text(json.dumps(gmc_keys.extract(tree), indent=1) + "\n")
+        keys = gmc_keys.extract(tree)
+        # nvdriver sends each multi-key NVKV sequence under its first key: the release must define the keys of every
+        # such group as consecutive IDs, as the reference's own NVKV_SET_SEQ macros require
+        bad_seq = gmc_keys.check_seq_groups(tree, keys["si"])
+        if bad_seq:
+            die("NVKV sequence keys not consecutive: " + "; ".join(
+                f"{macro} {[f'{k}={v}' for k, v in got]}" for macro, got in bad_seq) + "; port the encoder first")
+        (out / "keys.json").write_text(json.dumps(keys, indent=1) + "\n")
         print("  UVM interface")
         (out / "uvm.json").write_text(json.dumps(uvm_profile(tree), indent=1, sort_keys=True) + "\n")
         print("  reference functions cited by nvdriver")
         cited = cited_functions()
         bodies = function_bodies(tree, set(cited))
         (out / "references.json").write_text(json.dumps(
-            {name: {"file": f, "sha256": h} for name, (f, h, _) in sorted(bodies.items())}, indent=1) + "\n")
+            {name: {"file": f, "sha256": h, "body_sha256": b} for name, (f, h, b) in sorted(bodies.items())},
+            indent=1) + "\n")
         (out / "sources.json").write_text(json.dumps(sources, indent=1, sort_keys=True) + "\n")
         staged_vectors = tmp / "vectors"
         staged_vectors.mkdir()
@@ -414,6 +565,8 @@ def publish_all(plan: list, saved: Path, version: str):
 
     Publication and rollback run under an exclusive lock on the profile data directory: a second `add` publishes
     only before or after, so a rollback never puts back files over what another run published."""
+    if _reading:
+        raise RuntimeError("publish_all inside reading_data(): the exclusive lock would wait for this process")
     saved.mkdir()
     lock = os.open(DATA, os.O_RDONLY)
     try:
@@ -622,8 +775,9 @@ def render_tables(version: str, opn: dict) -> str:
         f"//! RM API tables of NVIDIA {version}: exported control methods, NVOC class ancestry and the resource",
         "//! list of the open-kernel flavor's RM (`kernel-open/nvidia/nv-kernel.o_binary` sha256",
         f"//! {opn.get('sha256', '?')}), decoded by tools/decode_rmapi_tables.py. Its methods keep",
-        "//! their names, so `handler` is 0. GSS-legacy commands (bit 15) are not here: that RM forwards them to",
-        "//! GSP-RM first.",
+        "//! their names, so `handler` is 0. GSS-legacy commands (bit 15) that a class exports stay listed as",
+        "//! exported, but that RM forwards every GSS-legacy command to GSP-RM before any table lookup",
+        "//! (`rmapi::abi::gss_legacy`): their rows are never used to dispatch or size a control.",
         "",
         "use crate::resources::ResourceDescriptor;",
         "use crate::rmapi::control_table::ControlMethod;",
@@ -680,14 +834,22 @@ def render_class_db(version: str, data: dict) -> str:
         "use crate::profile::ChipClasses;",
         "",
     ]
+    # chips with the same database, entry for entry (class, engine, name), share one array, named after the first
+    shared, arrays = {}, []
     for chip in data["chips"]:
-        rows = gmc_class_db.rows(data, chip)
-        lines += [f"/// {chip}.", "#[rustfmt::skip]", f"static {chip}: [(u32, Eng); {len(rows)}] = ["]
+        rows = tuple(gmc_class_db.rows(data, chip))
+        if rows not in shared:
+            shared[rows] = chip
+            arrays.append((chip, rows, []))
+        next(a for a in arrays if a[0] == shared[rows])[2].append(chip)
+    for name, rows, chips in arrays:
+        lines += [f"/// {', '.join(chips)}.", "#[rustfmt::skip]", f"static {name}: [(u32, Eng); {len(rows)}] = ["]
         lines += [f"    ({value:#x}, {expr}), // {comment}" for value, expr, comment in rows]
         lines.append("];")
     lines += ["", f"pub static CHIPS: [ChipClasses; {len(data['chips'])}] = ["]
     for chip in data["chips"]:
-        lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {gmc_class_db.CHIPS[chip]:#x}, classes: &{chip} }},')
+        array = shared[tuple(gmc_class_db.rows(data, chip))]
+        lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {gmc_class_db.CHIPS[chip]:#x}, classes: &{array} }},')
     lines += ["];", ""]
     return "\n".join(lines)
 
@@ -733,10 +895,17 @@ def invariant_items(facts: dict) -> list:
 def open_items(version: str) -> list:
     """The blocking report items not yet reviewed, recomputed from the current inputs against the report's base
     (a saved report can be older than the data or nvdriver's code); without a report (the first profile) the
-    fixed invariants."""
+    fixed invariants.
+
+    A report compares a release with its base only, so what is still open in the base (and, through its report, in
+    the base's base) is open in the release too: those items are added, each id once. A review closes an item only
+    in the `reviewed.json` of the release whose report raised it (the base's for an inherited item), as the report
+    says."""
     path = REPORTS / f"{version}.json"
+    base = None
     if path.is_file():
-        items = report_items(version, json.loads(path.read_text())["base"])
+        base = json.loads(path.read_text())["base"]
+        items = report_items(version, base)
     else:
         # only the first profile has nothing to compare with; a later one without its report would count only the
         # invariants and leave out the comparison's items (oracle vectors, controls, UVM)
@@ -745,7 +914,11 @@ def open_items(version: str) -> list:
             die(f"{version}: no report against {base}; run `python3 tools/driver_profile.py report {version} "
                 f"--base {base}`")
         items = invariant_items(load(version, "facts.json"))
-    return [i for i in items if i["blocking"] and not review_closes(version, i)]
+    own = [i for i in items if i["blocking"] and not review_closes(version, i)]
+    if base is None:
+        return own
+    ids = {i["id"] for i in own}
+    return own + [i for i in open_items(base) if i["id"] not in ids]
 
 
 def review_closes(version: str, it: dict) -> bool:
@@ -890,6 +1063,12 @@ def generate_if_present():
 def generate(check: bool) -> int:
     if not PROFILE_RS.is_file():
         die(f"{PROFILE_RS.relative_to(ROOT)} is not in this checkout: nothing to generate into")
+    # releases() checks each generation and everything below reads it: no `add` may publish in between
+    with reading_data():
+        return generate_locked(check)
+
+
+def generate_locked(check: bool) -> int:
     versions = releases()
     if not versions:
         die("no profiles under analysis/driver-profiles")
@@ -956,6 +1135,13 @@ def generate(check: bool) -> int:
 # ------------------------------------------------------------------------------------------------ report
 
 def write_report(version: str, base: str) -> None:
+    check_base(version, base)
+    # the checked generations are what the report and the generate() after it read: no `add` publishes in between
+    with reading_data():
+        write_report_locked(version, base)
+
+
+def write_report_locked(version: str, base: str) -> None:
     # both releases are one generation each, whether or not the Rust step runs after (`add --base`, `report --base`
     # name a base that releases() has not checked)
     check_generation(base)
@@ -970,7 +1156,15 @@ def write_report(version: str, base: str) -> None:
     blocking = [i for i in items if i["blocking"]]
     print(f"  report: reports/driver-profiles/{version}.md ({len(blocking)} item(s) to port, "
           f"{len(items) - len(blocking)} informational)")
-    generate_if_present()  # open_items
+    # the Rust profile carries open_items from the report just written. The two are not replaced in one step: when
+    # this does not finish, the reports are new and the Rust files old (or some of each), which `generate --check`
+    # (part of `make check`) reports as stale until `generate` has run
+    try:
+        generate_if_present()  # open_items
+    except BaseException:
+        print(f"  the reports of {version} were written but the Rust profile was not regenerated: fix the cause, "
+              "then run `python3 tools/driver_profile.py generate` and `generate --check`", file=sys.stderr)
+        raise
 
 
 def write_whole(dst: Path, text: str):
@@ -1098,21 +1292,40 @@ def report_items(version: str, base: str) -> list:
                           "tables (carried by the profile; only the ones nvdriver names are listed above)", False))
     # 6. UVM
     nu, ou = load(version, "uvm.json"), load(base, "uvm.json")
+    r580 = dict(rust_routes("ROUTES"))
+    r580.update(rust_routes("EXT_ROUTES"))
+
+    def dispatch(u, name):
+        """[needs_va_space, heap] the release dispatches `name` with: its own route where it differs from
+        580.178.04's, else the 580 route; None without either."""
+        cmd = u["ioctls"].get(name)
+        if cmd is None:
+            return None
+        own = {r[0]: r for r in u["routes"]}.get(cmd)
+        if own:
+            return [own[4], own[5]]
+        old = r580.get(cmd)
+        return [old[3], old[4]] if old else None
+
     for name in sorted(set(nu["ioctls"]) | set(ou["ioctls"])):
         a, b = ou["ioctls"].get(name), nu["ioctls"].get(name)
         la = ou["layouts"].get(name + "_PARAMS")
         lb = nu["layouts"].get(name + "_PARAMS")
-        if a == b and la == lb:
+        da, db = dispatch(ou, name), dispatch(nu, name)
+        if a == b and la == lb and da == db:
             continue
-        what = "new" if a is None else "removed" if b is None else "number or layout changed"
+        what = ("new" if a is None else "removed" if b is None else
+                "number or layout changed" if (a, la) != (b, lb) else "dispatch (needs VA space, heap) changed")
         items.append(item("uvm", f"uvm:{name}", f"`{name}` {what}", True,
-                          evidence={"base": [a, la], "release": [b, lb]}))
+                          evidence={"base": [a, la, da], "release": [b, lb, db]}))
     # 7. reference functions
     nr, orf = load(version, "references.json"), load(base, "references.json")
     cited = cited_functions()
     for name in sorted(set(nr) | set(orf)):
         a, b = orf.get(name), nr.get(name)
-        if a and b and a["sha256"] == b["sha256"]:
+        # the literal-preserving digest where both releases have it, else the older one both have
+        key = "body_sha256" if a and b and "body_sha256" in a and "body_sha256" in b else "sha256"
+        if a and b and a[key] == b[key]:
             continue
         what = "removed" if not b else "new" if not a else f"body changed ({b['file']})"
         items.append(item("functions", f"function:{name}", f"`{name}` {what}; cited in "
@@ -1128,6 +1341,7 @@ def referenced_controls():
     """Control commands nvdriver's GMCAPI-path code and its native control handlers name (hex literals of the form
     0xCCCC_MMMM), and the handler files this checkout does not have."""
     out, absent = {}, []
+    # every file that answers controls on the GMCAPI path
     for path in [ROOT / "src/nvidia/kernel/gsp_route.rs", ROOT / "src/nvidia/kernel/ga10x.rs",
                  ROOT / "src/nvidia/kernel/ga10x_objects.rs", ROOT / "src/nvidia/src/rmapi/rusd.rs",
                  ROOT / "src/nvidia/src/rmapi/abi.rs", ROOT / "src/nvidia/src/gpu/cpu_rm_info.rs",
@@ -1163,7 +1377,12 @@ def render_report(version: str, base: str, items: list) -> str:
              f"{version} --base {base}`.", "",
              f"**{len(blocking)} item(s) need porting** before the profile can be trusted on hardware "
              f"(AGENTS.md section 1: REA the reference, implement, check against the oracles). Close an item by adding "
-             f"its id and evidence digest to `analysis/driver-profiles/{version}/reviewed.json` with what was done.", ""]
+             f"its id and evidence digest to `analysis/driver-profiles/{version}/reviewed.json` with what was done.", "",
+             f"This report lists what changed since {base} only. Items still open in the report of {base} (and of "
+             f"its own base) are open in {version} as well and count in its `open_items`. Such an inherited item is "
+             f"closed in the `reviewed.json` of the release whose report lists it "
+             f"(`analysis/driver-profiles/{base}/reviewed.json` or further down), not in {version}'s.",
+             ""]
     for key, title, what in SECTIONS:
         sec = [i for i in items if i["section"] == key]
         lines += [f"## {title} ({len(sec)})", "", what, ""]
