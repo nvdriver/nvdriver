@@ -697,6 +697,39 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                 self.assertIn("non-NVIDIA device", str(ctx.exception))
                 mock_sh.assert_not_called()
 
+    def test_multi_bdf_refuses_second_invalid_group_before_unbinding_first(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            # First GPU is valid and bound to another driver.
+            dev1 = self._mkdev(
+                sysfs,
+                "0000:26:00.0",
+                "0x10de",
+                "0x030000",
+                iommu_members=["0000:26:00.0"],
+            )
+            drv_dir = sysfs / "bus/pci/drivers/nouveau"
+            drv_dir.mkdir(parents=True)
+            (dev1 / "driver").symlink_to(drv_dir)
+
+            # Second GPU has a foreign-vendor same-slot sibling.
+            self._mkdev(
+                sysfs,
+                "0000:27:00.0",
+                "0x10de",
+                "0x030000",
+                iommu_members=["0000:27:00.0", "0000:27:00.1"],
+            )
+            self._mkdev(sysfs, "0000:27:00.1", "0x8086", "0x040300")
+
+            with mock.patch.object(vfio, "sh") as mock_sh:
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:26:00.0", "0000:27:00.0"], sys_root=sysfs
+                    )
+                self.assertIn("non-NVIDIA device", str(ctx.exception))
+                mock_sh.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

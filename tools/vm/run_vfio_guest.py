@@ -449,53 +449,84 @@ def validate_nvidia_gpu_device(
                 )
 
 
+def validate_vfio_targets(
+    bdfs: Sequence[str],
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> list[list[str]]:
+    """Validate every requested GPU and its IOMMU group before mutating any driver binding.
+
+    Returns the list of bindable same-slot device lists (one per BDF) only after all
+    requested BDFs pass NVIDIA device/class, IOMMU group, sibling-vendor, and active-client
+    checks, so a later invalid `--bdf` never leaves an earlier GPU detached from its host
+    driver.
+    """
+    plans: list[list[str]] = []
+    for bdf in bdfs:
+        # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
+        validate_nvidia_gpu_device(bdf, sys_root=sys_root)
+
+        iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+        if not iommu_dir.exists():
+            raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
+        members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
+
+        # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
+        # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
+        # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
+        bindable = bindable_members(bdf, members)
+        validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+
+        # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
+        if not force_unbind:
+            for dev in bindable:
+                if bound_driver(dev, sys_root=sys_root) == "nvidia":
+                    check_no_active_gpu_clients(dev, sys_root=sys_root)
+
+        plans.append(bindable)
+    return plans
+
+
+def ensure_all_vfio_bound(
+    bdfs: Sequence[str],
+    *,
+    force_unbind: bool = False,
+    sys_root: Path = Path("/sys"),
+) -> None:
+    plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root)
+
+    # Bind every validated same-slot member to vfio-pci so VFIO group ownership succeeds.
+    for bindable in plans:
+        for dev in bindable:
+            drv = bound_driver(dev, sys_root=sys_root)
+            if drv == "vfio-pci":
+                continue
+            if drv is not None:
+                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
+
+            if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
+                # The driver directory this bind writes to does not exist until the module is
+                # loaded, and a host that has never used passthrough will not have it loaded.
+                sh("sudo -n modprobe vfio-pci")
+            sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
+            try:
+                sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
+            except subprocess.CalledProcessError:
+                # Writing driver_override can make the driver core bind the device on its own, in
+                # which case the explicit bind returns EBUSY even though the device is where we
+                # want it. Only re-raise if it really did not end up on vfio-pci.
+                if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
+                    raise
+
+
 def ensure_vfio_bound(
     bdf: str,
     *,
     force_unbind: bool = False,
     sys_root: Path = Path("/sys"),
 ) -> None:
-    # Hard safety guard: verify target is an NVIDIA GPU before inspecting or touching sysfs.
-    validate_nvidia_gpu_device(bdf, sys_root=sys_root)
-
-    iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
-    if not iommu_dir.exists():
-        raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()], sys_root=sys_root)
-
-    # Only the GPU's own same-slot functions get bound to vfio-pci. An upstream PCI
-    # bridge validate_iommu_group accepted into the group (e.g. a shared root port) stays
-    # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
-    bindable = bindable_members(bdf, members)
-    validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
-
-    # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
-    if not force_unbind:
-        for dev in bindable:
-            if bound_driver(dev, sys_root=sys_root) == "nvidia":
-                check_no_active_gpu_clients(dev, sys_root=sys_root)
-
-    # Bind every same-slot member to vfio-pci so VFIO group ownership succeeds.
-    for dev in bindable:
-        drv = bound_driver(dev, sys_root=sys_root)
-        if drv == "vfio-pci":
-            continue
-        if drv is not None:
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/{drv}/unbind >/dev/null")
-
-        if not (sys_root / "bus/pci/drivers/vfio-pci").exists():
-            # The driver directory this bind writes to does not exist until the module is
-            # loaded, and a host that has never used passthrough will not have it loaded.
-            sh("sudo -n modprobe vfio-pci")
-        sh(f"echo vfio-pci | sudo tee /sys/bus/pci/devices/{dev}/driver_override >/dev/null")
-        try:
-            sh(f"echo {dev} | sudo tee /sys/bus/pci/drivers/vfio-pci/bind >/dev/null")
-        except subprocess.CalledProcessError:
-            # Writing driver_override can make the driver core bind the device on its own, in
-            # which case the explicit bind returns EBUSY even though the device is where we
-            # want it. Only re-raise if it really did not end up on vfio-pci.
-            if bound_driver(dev, sys_root=sys_root) != "vfio-pci":
-                raise
+    ensure_all_vfio_bound([bdf], force_unbind=force_unbind, sys_root=sys_root)
 
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:
@@ -1232,8 +1263,7 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
