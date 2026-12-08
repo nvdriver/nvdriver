@@ -21,6 +21,10 @@ use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
 pub const CLIENT_HANDLE_BASE: u32 = 0xc1d0_0000;
+/// Handle the in-kernel modeset holds use for their BAR1 window mappings. It is
+/// not an ioctl-addressable client: reserve it so an external client cannot
+/// allocate it and free a live modeset hold through RM_UNMAP_MEMORY.
+pub const MODESET_VRAM_CLIENT: u32 = 0xc1d0_f000;
 pub const CLIENT_INDEX_MASK: u32 = 0x000f_ffff;
 pub const CLIENT_BUCKET_MASK: u32 = 0x3ff;
 pub const CLIENT_BUCKET_COUNT: u32 = 0x400;
@@ -1116,7 +1120,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let mut handle = start;
             let mut steps = 0;
             let max_steps = self.clients.len();
-            while self.client_exists(handle) && steps <= max_steps {
+            while (self.client_exists(handle) || handle == MODESET_VRAM_CLIENT)
+                && steps <= max_steps
+            {
                 handle = handle.wrapping_add(CLIENT_BUCKET_COUNT);
                 steps += 1;
             }
@@ -1142,7 +1148,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if request.root == MODESET_VRAM_CLIENT || self.client_exists(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root
@@ -2039,5 +2045,49 @@ impl Resource {
             class: self.class,
             internal_class: self.internal_class,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modeset_client_handle_is_reserved() {
+        let mut server: Server<4, 64> = Server::new();
+        let caller = Caller {
+            owner: 7,
+            pid: 0,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        let mut params = [0u8; 4];
+        let mut explicit = Alloc {
+            root: MODESET_VRAM_CLIENT,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc_client(&caller, &mut explicit, &mut params),
+            status::INSERT_DUPLICATE_NAME
+        );
+
+        // The generator must skip the reserved handle instead of handing it out.
+        server.client_index = MODESET_VRAM_CLIENT & CLIENT_INDEX_MASK;
+        let mut generated = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc_client(&caller, &mut generated, &mut params),
+            status::OK
+        );
+        assert_ne!(generated.new, MODESET_VRAM_CLIENT);
     }
 }
