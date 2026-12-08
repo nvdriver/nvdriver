@@ -7812,10 +7812,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// `0xde` on a GPU with an RUSD buffer (`gpushareddataConstruct_IMPL`): a system-memory object of
     /// `sizeof(NV00DE_SHARED_DATA)` bytes on the GPU's one buffer, which it never releases. `None` for a GPU without
-    /// a buffer. The allocation's `polledDataMask` is the kernel side's to send (`rusd::Table::alloc_poll`).
+    /// a buffer. The allocation's `polledDataMask` is the kernel side's to send (`rusd::Table::alloc_poll`). A shadow
+    /// buffer (GSP-RM 580) is mapped as its 620-layout page, for R620 userspace only; other callers get `None`.
     fn shared_data(&mut self, object: &ObjectRef) -> Option<NvStatus> {
         let device = self.device_above(object)?;
         let buffer = self.classes.rusd.buffer(device.gpu_id)?;
+        if buffer.shadow && !self.classes.rusd.r620_caller {
+            return None;
+        }
         if !self.classes.memory.has_room() {
             return Some(status::INSUFFICIENT_RESOURCES);
         }
@@ -7832,7 +7836,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 client: object.client,
                 handle: object.handle,
                 gpu: device.gpu_id,
-                size: rusd::shared_data_bytes(),
+                size: rusd::object_bytes(buffer.shadow),
                 backing: Backing::System {
                     pages: buffer.pages,
                     contiguous: true,

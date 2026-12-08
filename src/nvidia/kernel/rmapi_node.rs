@@ -5289,6 +5289,22 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_has_tracked(node: *mut Node) -> bool {
     }
 }
 
+/// Copies what GSP-RM 580 wrote into the mapped 620-layout RUSD shadows (`gsp_route::rusd_refresh`); returns the
+/// delay in ms before the next call, 0 when no shadow is mapped.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rusd_refresh(node: *mut Node) -> u32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        crate::gsp_route::rusd_refresh(&mut *node)
+    }
+}
+
 /// Collects up to `cap` tracked PIDs into `out_pids` and returns the count written.
 ///
 /// # Safety

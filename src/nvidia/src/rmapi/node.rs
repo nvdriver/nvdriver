@@ -4549,6 +4549,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     ),
                     Ok(()) => status::OK,
                 };
+                // a shadow RUSD buffer's 620 layout is offered to R620 userspace only (`rusd::Table::r620_caller`)
+                let r620_rusd = class == rusd::CLASS
+                    && self.userspace_from_r620_for_caller(
+                        file_owner,
+                        caller.owner,
+                        caller.pid,
+                        None,
+                    );
 
                 let mut bound = Bound {
                     classes: &mut self.classes,
@@ -4557,12 +4565,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
+                bound.classes.rusd.r620_caller = r620_rusd;
                 let result = if fixed == status::OK {
                     self.server
                         .alloc(caller, &mut request, quad(top, 16) != 0, params, &mut bound)
                 } else {
                     fixed
                 };
+                bound.classes.rusd.r620_caller = false;
                 if result == status::OK {
                     self.record_client_object_gpus(request.root, request.new);
                 }
@@ -6533,19 +6543,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `gpuCreateRusdMemory_IMPL`'s buffer for `gpu` (`rmapi::rusd`): one zeroed system-memory range GSP-RM and
     /// userspace share without a sync (`OsMemory::alloc_shared_data`),
     /// made once and kept while the GPU is listed (GSP-RM restarts relink the same buffer). `tesla` is the GPU's
-    /// `bIsTesla` branding, which sets the default poll interval.
+    /// `bIsTesla` branding, which sets the default poll interval; `shadow` makes it a GSP-RM 580 buffer behind a
+    /// 620-layout shadow (`rusd::SHADOW_PAGES`).
     pub fn rusd_buffer(
         &mut self,
         os: &mut dyn OsMemory,
         gpu: u32,
         tesla: bool,
+        shadow: bool,
     ) -> Result<rusd::Buffer, NvStatus> {
         if let Some(b) = self.classes.rusd.buffer(gpu) {
-            return Ok(b);
+            return if b.shadow == shadow {
+                Ok(b)
+            } else {
+                Err(status::INVALID_STATE)
+            };
         }
-        let pages = os.alloc_shared_data(gpu, rusd::shared_data_pages())?;
-        if let Err(st) = self.classes.rusd.add_buffer(gpu, pages, tesla) {
-            os.free_pages(gpu, pages, rusd::shared_data_pages(), true, 0);
+        let count = rusd::buffer_pages(shadow);
+        let pages = os.alloc_shared_data(gpu, count)?;
+        if let Err(st) = self.classes.rusd.add_buffer(gpu, pages, tesla, shadow) {
+            os.free_pages(gpu, pages, count, true, 0);
             return Err(st);
         }
         self.classes.rusd.buffer(gpu).ok_or(status::INVALID_STATE)
@@ -6576,7 +6593,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             shared: false,
         };
         if !self.classes.memory.has_backing_ref(gpu, backing) {
-            os.free_pages(gpu, b.pages, rusd::shared_data_pages(), true, 0);
+            os.free_pages(gpu, b.pages, rusd::buffer_pages(b.shadow), true, 0);
         }
     }
 
