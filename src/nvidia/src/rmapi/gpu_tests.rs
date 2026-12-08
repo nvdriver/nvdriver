@@ -10854,6 +10854,33 @@ fn fb_geometry_decodes_maxwell_gm107_m10_and_gm204() {
 }
 
 #[test]
+fn fb_geometry_matches_stock_gtx_850m_ddr3() {
+    // Words read under stock 580.178.04 on a GTX 850M (10de:1391, boot0 0x117110a2); the
+    // expected values are that driver's NV2080_CTRL_CMD_FB_GET_INFO_V2 answers.
+    let words: [u32; 11] = [
+        2,
+        2,
+        0,
+        0,
+        0,
+        2,
+        0x411b_0038,
+        0xbadf_5040,
+        0xbadf_5040,
+        0xbadf_1100,
+        0x0000_0501,
+    ];
+    let geo = FbGeometry::from_registers(0x1171_10a2, &words).unwrap();
+    assert_eq!(geo.bus_width, 128);
+    assert_eq!(geo.ram_type, 0x07); // SDDR3
+    assert_eq!(geo.fbp_count, 2);
+    assert_eq!(geo.fbp_mask, 0x03);
+    assert_eq!(geo.l2_cache_bytes, 2_097_152);
+    assert_eq!(geo.ltc_count, 2);
+    assert_eq!(geo.lts_count, 8);
+}
+
+#[test]
 fn fb_geometry_rejects_unposted_bad_pri_reads() {
     let bad = [0xbadf_3000; 11];
     assert!(FbGeometry::from_registers(0x1320_00a1, &bad).is_none());
