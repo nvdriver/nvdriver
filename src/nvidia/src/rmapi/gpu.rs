@@ -3136,19 +3136,15 @@ impl GpuFacts {
         limits: crate::rmapi::nvml_ctrl::PwrLimits,
         has_user_override: bool,
     ) {
-        if limits.min_mw == 0
-            || limits.min_mw > limits.default_mw
-            || limits.default_mw > limits.max_mw
-        {
+        if !limits.is_ordered() {
             return;
         }
         let prev_default = self.pwr_limits().default_mw;
         self.vbios_pwr_limits = Some(limits);
-        if !has_user_override && self.power_limit_mw == prev_default {
-            self.power_limit_mw = limits.default_mw;
-        } else {
-            self.power_limit_mw = self.power_limit_mw.clamp(limits.min_mw, limits.max_mw);
-        }
+        self.power_limit_mw = limits.retarget(
+            self.power_limit_mw,
+            !has_user_override && self.power_limit_mw == prev_default,
+        );
     }
     /// Clears any cached VBIOS `PWR_POLICY` limits so the board falls back to
     /// `nvml_ctrl::pwr_limits_for_board`. Preserves an explicit operator override within
@@ -3157,12 +3153,10 @@ impl GpuFacts {
         let Some(prev) = self.vbios_pwr_limits.take() else {
             return;
         };
-        let fallback = self.pwr_limits();
-        if !has_user_override && self.power_limit_mw == prev.default_mw {
-            self.power_limit_mw = fallback.default_mw;
-        } else {
-            self.power_limit_mw = self.power_limit_mw.clamp(fallback.min_mw, fallback.max_mw);
-        }
+        self.power_limit_mw = self.pwr_limits().retarget(
+            self.power_limit_mw,
+            !has_user_override && self.power_limit_mw == prev.default_mw,
+        );
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -4367,7 +4361,7 @@ const GV100_GR_CAPS: [u8; 23] = [
 
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
 pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
-    params[..GV100_GR_CAPS.len()].copy_from_slice(&GV100_GR_CAPS);
+    crate::le::idx::copy(params, &GV100_GR_CAPS);
     params[0x28] = 1;
     status::OK
 }
@@ -11413,7 +11407,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !gpu.gv100_gr_static_info_loaded {
                     return status::INVALID_STATE;
                 }
-                table.copy_from_slice(&GV100_GR_CAPS);
+                crate::le::idx::copy(table, &GV100_GR_CAPS);
                 status::OK
             }
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
@@ -11459,7 +11453,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     };
                     table
                 };
-                output[..caps.len()].copy_from_slice(&caps);
+                crate::le::idx::copy(output, &caps);
                 status::OK
             }
             ctrl_ext3::CMD_DEV_FIFO_1701 => match legacy_caps_table(params, self.nested, 2) {
