@@ -2479,8 +2479,11 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
-        && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
+    if matches!(
+        profile.id,
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+            | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+    ) && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
     {
         return Ok(true);
     }
