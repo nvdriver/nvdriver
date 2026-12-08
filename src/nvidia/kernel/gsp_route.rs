@@ -2053,13 +2053,23 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
-    let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
+    // On `0x69`, GSP-RM does not copy the 4-byte input param back (`copied == false`), so return
+    // `NV_OK` directly rather than passing `(0, false)` into `route_control_copyback`.
     if matches!(r, Ok((0x69, _)))
         && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params)
     {
-        r = Ok((0, false));
+        trace(
+            b"control -> GSP-RM (object, command, size, status)\0",
+            object,
+            cmd,
+            params.len() as u32,
+            0,
+        );
+        wr(top, 28, 0);
+        return Some(0);
     }
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
