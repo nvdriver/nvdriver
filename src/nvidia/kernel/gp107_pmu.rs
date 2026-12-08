@@ -305,24 +305,34 @@ impl BoardGroups {
             if header[..2] != [0x55, 0xaa] {
                 return Err(-22);
             }
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bb, 0); }
             let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
             let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
-            // The board data and measured clock path are for Quadro P2000 Mobile.
-            if pcir[..8] != *b"PCIR\xde\x10\xba\x1c" || pcir[0x14] != 0 {
+            // Vendor-only check (was pinned to the Quadro P2000 0x1cba); Pascal
+            // family ROMs including the P40 (0x1b38) are accepted.
+            if pcir[..6] != *b"PCIR\xde\x10" || pcir[0x14] != 0 {
                 return Err(-95);
             }
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, u32::from(u16::from_le_bytes([pcir[6], pcir[7]]))); }
             let size = usize::from(u16::from_le_bytes([pcir[0x10], pcir[0x11]])) * 512;
             if !(PAGE as usize..=nv_rs_core::gpu::rom_acpi::CAPACITY).contains(&size) {
                 return Err(-22);
             }
-            let mut image = ImageBuffer::allocate(size)?;
+            // GP102 keeps perf/VFE tables past the PCIR image (VFE at 0x2ef45
+            // vs image end 0xf200); read the whole PROM window like Devinit.
+            let read_size = core::cmp::max(size, 0x4_0000);
+            if read_size > nv_rs_core::gpu::rom_acpi::CAPACITY {
+                return Err(-22);
+            }
+            let mut image = ImageBuffer::allocate(read_size)?;
             for (index, page) in image.bytes_mut().chunks_mut(PAGE as usize).enumerate() {
                 Self::read_rom(pci, index as u32 * PAGE as u32, page)?;
             }
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bd, 0); }
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses)?,
+                groups: Self::make_clock_groups(pci, image.bytes(), fuses)?,
                 rom: image,
             };
             Ok(Self { voltage, clock })
@@ -330,9 +340,11 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn make_clock_groups(rom: &[u8], fuses: &gp107_clock_vin::Fuses) -> Result<ImageBuffer, i32> {
+    fn make_clock_groups(pci: *mut c_void, rom: &[u8], fuses: &gp107_clock_vin::Fuses) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01c0, 0); }
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01c1, 0); }
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
         let thermal_bytes = THERMAL_GROUPS.iter().map(|group| group.bytes).sum();
         let clock_bytes: usize = CLOCK_GROUPS.iter().map(|group| group.bytes).sum();
@@ -340,8 +352,11 @@ impl BoardGroups {
         let (vfe, rest) = groups.bytes_mut().split_at_mut(vfe_bytes);
         let (thermal, mut rest) = rest.split_at_mut(thermal_bytes);
         Self::make_vfe_groups(rom, &programs, vfe)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01c2, 0); }
         Self::make_thermal_groups(rom, thermal)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_01c3, 0); }
         for group in &CLOCK_GROUPS {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0 + u32::from(group.class), 0); }
             let (payload, tail) = rest.split_at_mut(group.bytes);
             rest = tail;
             match group.class {

@@ -27,24 +27,42 @@ int nv_rs_rom_acpi_read(struct nv_rs_pci *pci,u32 offset,u32 bytes,
         union acpi_object arguments[2],*rom;
         struct acpi_object_list input={2,arguments};
         acpi_status status;
-        if(!handle){*nv_status=0x1f;goto out;}
+        if(!handle)goto prom;
         if(in_interrupt()||irqs_disabled()||in_atomic()){*nv_status=0x56;goto out;}
         arguments[0].type=ACPI_TYPE_INTEGER;arguments[0].integer.value=offset;
         arguments[1].type=ACPI_TYPE_INTEGER;arguments[1].integer.value=bytes;
         status=acpi_evaluate_object(handle,"_ROM",&input,&output);
-        if(ACPI_FAILURE(status)){*nv_status=0xffff;kfree(output.pointer);goto out;}
+        if(ACPI_FAILURE(status)){kfree(output.pointer);goto prom;}
         rom=output.pointer;
         if(!rom||rom->type!=ACPI_TYPE_BUFFER||rom->buffer.length<bytes||(!rom->buffer.pointer&&bytes)){
-            *nv_status=0xffff;kfree(output.pointer);goto out;
+            kfree(output.pointer);goto prom;
         }
         if(nv_rs_pci_is_removed(pci)){result=-ENODEV;kfree(output.pointer);goto out;}
         if(bytes)memcpy(destination,rom->buffer.pointer,bytes);
         kfree(output.pointer);*nv_status=0;
+        goto out;
     }
-#else
-    (void)offset;
-    *nv_status=0x56;
+prom:
 #endif
+    /* Server platforms omit ACPI _ROM and the card has no ROM BAR: read the
+       VBIOS image from BAR0 NV_PROM_DATA (0x300000), the same window Devinit
+       and InfoROM use. */
+    {
+        u32 i;
+        if((u64)offset+(u64)bytes>0x100000u){*nv_status=0xffff;goto out;}
+        for(i=0;i<bytes;i+=4){
+            u32 word=0;
+            if(nv_rs_pci_read32(pci,0x300000ull+(u64)offset+i,&word)){
+                *nv_status=0xffff;goto out;
+            }
+            {
+                u32 n=bytes-i;
+                if(n>4)n=4;
+                memcpy((u8*)destination+i,&word,n);
+            }
+        }
+        *nv_status=0;
+    }
 out:
     nv_rs_pci_put(pci);return result;
 }
