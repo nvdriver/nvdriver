@@ -195,6 +195,17 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
+// hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
+unsafe extern "C" {
+    fn nv_rs_hwmon_update_sample(
+        gpu_id: u32,
+        sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+    );
+    fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
+    fn nv_rs_hwmon_mark_polled(gpu_id: u32);
+    fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -213,20 +224,6 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     temp_crit_c: u32,
 ) {
     unsafe {
-        #[cfg(not(test))]
-        unsafe extern "C" {
-            fn nv_rs_hwmon_update_sample(
-                gpu_id: u32,
-                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
-            );
-            fn nv_rs_hwmon_set_limits(
-                gpu_id: u32,
-                power_cap_mw: u32,
-                temp_max_c: u32,
-                temp_crit_c: u32,
-            );
-            fn nv_rs_hwmon_mark_polled(gpu_id: u32);
-        }
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
             #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
@@ -2855,10 +2852,6 @@ fn take_vbios_power_limits(slot: &PowerLimitSlot) -> bool {
 
 /// Publishes `cap_mw` as `gpu_id`'s power cap to the RM API side and to hwmon (`power1_cap`).
 fn publish_power_cap_mw(gpu_id: u32, cap_mw: u32) {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
-        fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
-    }
     // SAFETY: plain values; the C side looks the GPU up under its own lock.
     unsafe {
         nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw);
