@@ -399,9 +399,9 @@ impl Ga10xGpu {
         if self.boot_clk_offsets_applied {
             return;
         }
-        self.boot_clk_offsets_applied = true;
         let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
         if (gpc_mhz == 0 && mem_mhz == 0) || self.gmc() {
+            self.boot_clk_offsets_applied = true;
             return;
         }
         let sizes_ok = nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_INFO)
@@ -411,6 +411,7 @@ impl Ga10xGpu {
             && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_SET_CONTROL)
                 .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES);
         if !sizes_ok {
+            self.boot_clk_offsets_applied = true;
             return;
         }
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
@@ -438,13 +439,18 @@ impl Ga10xGpu {
                 Ok((0, true))
             ) {
                 let applied = co::patch_control_offsets(&domains, buf, gpc_mhz, mem_mhz);
-                if applied.patched_mask != 0 {
-                    let st =
-                        match self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf)
-                        {
-                            Ok(s) => u64::from(s),
-                            Err(e) => e as u64,
-                        };
+                if applied.patched_mask == 0 {
+                    self.boot_clk_offsets_applied = true;
+                } else {
+                    let res = self.rm_control(client, subdev, co::CMD_CLK_DOMAINS_SET_CONTROL, buf);
+                    let st = match res {
+                        Ok(0) => {
+                            self.boot_clk_offsets_applied = true;
+                            0
+                        }
+                        Ok(s) => u64::from(s),
+                        Err(e) => e as u64,
+                    };
                     ga10x_gsp::note(
                         self.pci,
                         b"GSP clock offsets (gpc_khz, mclk_khz, mask, status)\0",

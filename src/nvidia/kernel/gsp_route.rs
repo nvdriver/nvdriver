@@ -579,6 +579,32 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     Err(ST_NO_MEMORY)
 }
 
+#[inline]
+fn clear_nvenc_overflow_for_mirror(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
+    if let Some(g) = g {
+        g.clear_nvenc_overflow_object(client, object);
+    } else if let Some(g_host) = ga10x::get(gpu) {
+        g_host.clear_nvenc_overflow_object(client, object);
+    }
+}
+
+#[inline]
+fn try_unlock_nvenc_acquire(
+    g: &mut Ga10xGpu,
+    class: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &[u8],
+) -> bool {
+    cmd == 0x2080_8163
+        && class == 0x2080
+        && params.len() == 4
+        && rd(params, 0) == 0
+        && unlock_nvenc_sessions()
+        && g.acquire_nvenc_overflow(client, object)
+}
+
 /// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries); their kernel-side
 /// state goes too when `release` (GSP-RM confirmed the free).
 #[inline(never)]
@@ -603,10 +629,10 @@ fn drop_subtree(
             if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
                 gpu_nice.remove_object(client, object);
             }
+            if e.class == 0x2080 {
+                clear_nvenc_overflow_for_mirror(g.as_deref_mut(), gpu, client, object);
+            }
             if let Some(g) = g.as_deref_mut() {
-                if e.class == 0x2080 {
-                    g.clear_nvenc_overflow_object(client, object);
-                }
                 objs::obj_free(g, client, object);
             }
         }
@@ -626,10 +652,10 @@ fn drop_subtree(
                 if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
                     gpu_nice.remove_object(client, e.object);
                 }
+                if e.class == 0x2080 {
+                    clear_nvenc_overflow_for_mirror(g.as_deref_mut(), gpu, client, e.object);
+                }
                 if let Some(g) = g.as_deref_mut() {
-                    if e.class == 0x2080 {
-                        g.clear_nvenc_overflow_object(client, e.object);
-                    }
                     objs::obj_free(g, client, e.object);
                 }
                 changed = true;
@@ -1063,32 +1089,24 @@ pub(crate) fn pre(
         wr(top, 28, 0);
         return Some(0);
     }
-    // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163` / `0x2080_8164`,
-    // kind 0 = NVENC) on GSP-RM GPUs while keeping GSP-RM's slot count balanced.
-    if m.class == 0x2080
+    // Consume any host-tracked NVENC overflow lock (`0x2080_8164`, kind 0) before forwarding
+    // release to GSP-RM so GSP-RM's slot count stays balanced.
+    if cmd == 0x2080_8164
+        && m.class == 0x2080
         && params.len() == 4
         && rd(params, 0) == 0
-        && matches!(cmd, 0x2080_8163 | 0x2080_8164)
+        && g.release_nvenc_overflow(client, object)
     {
-        if cmd == 0x2080_8164 {
-            if g.release_nvenc_overflow(client, object) {
-                wr(top, 28, 0);
-                return Some(0);
-            }
-        } else if unlock_nvenc_sessions() {
-            let st = match g.rm_control(client, object, cmd, params) {
-                Ok(0x69) if g.acquire_nvenc_overflow(client, object) => 0,
-                Ok(s) => s,
-                Err(_) => ST_INVALID_STATE,
-            };
-            wr(top, 28, st);
-            return Some(0);
-        }
+        wr(top, 28, 0);
+        return Some(0);
     }
     // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
     // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
     if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
-        if let Some(st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
+        if let Some(mut st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
+            if st == 0x69 && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params) {
+                st = 0;
+            }
             wr(top, 28, st);
             return Some(0);
         }
@@ -2035,7 +2053,14 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
-    let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
+    // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
+    if matches!(r, Ok((0x69, _)))
+        && try_unlock_nvenc_acquire(g, m.class, client, object, cmd, params)
+    {
+        r = Ok((0, false));
+    }
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
         object,
