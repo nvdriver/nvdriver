@@ -136,11 +136,7 @@ impl HwmonSample {
     }
 }
 
-#[inline(always)]
-fn rd32(buf: &[u8], off: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
+use crate::le::get::u32 as rd32;
 
 #[inline(always)]
 fn wr32(buf: &mut [u8], off: usize, val: u32) {

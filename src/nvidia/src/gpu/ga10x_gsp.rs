@@ -113,20 +113,15 @@ pub fn rd8(b: &[u8], off: usize) -> Result<u8> {
 }
 
 pub fn rd16(b: &[u8], off: usize) -> Result<u16> {
-    let end = off.checked_add(2).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u16::from_le_bytes([s[0], s[1]]))
+    crate::le::get::u16(b, off).ok_or(Error::Truncated)
 }
 
 pub fn rd32(b: &[u8], off: usize) -> Result<u32> {
-    let end = off.checked_add(4).ok_or(Error::Truncated)?;
-    let s = b.get(off..end).ok_or(Error::Truncated)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    crate::le::get::u32(b, off).ok_or(Error::Truncated)
 }
 
 pub fn rd64(b: &[u8], off: usize) -> Result<u64> {
-    Ok(u64::from(rd32(b, off)?)
-        | u64::from(rd32(b, off.checked_add(4).ok_or(Error::Truncated)?)?) << 32)
+    crate::le::get::u64(b, off).ok_or(Error::Truncated)
 }
 
 pub fn wr8(b: &mut [u8], off: usize, v: u8) -> Result<()> {
