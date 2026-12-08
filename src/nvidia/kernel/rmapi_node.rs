@@ -2406,10 +2406,11 @@ pub(crate) unsafe fn uvm_hw_map_range(
     phys_base: u64,
     bytes: u64,
     is_video: bool,
-) -> Option<()> {
+) -> Result<(), nv_rs_abi::NvStatus> {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
+            .by_gpu_mut(gpu_id)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?
             .uvm_map_range(pde3, pde0, va_base, phys_base, bytes, is_video)
     }
 }
@@ -2423,8 +2424,8 @@ pub(crate) unsafe fn uvm_hw_map_range(
     _phys_base: u64,
     _bytes: u64,
     _is_video: bool,
-) -> Option<()> {
-    None
+) -> Result<(), nv_rs_abi::NvStatus> {
+    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2434,10 +2435,11 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     pde0: u64,
     va_base: u64,
     page_phys: &[u64],
-) -> Option<()> {
+) -> Result<(), nv_rs_abi::NvStatus> {
     unsafe {
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .by_gpu_mut(gpu_id)?
+            .by_gpu_mut(gpu_id)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?
             .uvm_map_pages(pde3, pde0, va_base, page_phys)
     }
 }
@@ -2449,8 +2451,8 @@ pub(crate) unsafe fn uvm_hw_map_pages(
     _pde0: u64,
     _va_base: u64,
     _page_phys: &[u64],
-) -> Option<()> {
-    None
+) -> Result<(), nv_rs_abi::NvStatus> {
+    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

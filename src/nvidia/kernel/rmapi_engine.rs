@@ -1128,15 +1128,15 @@ impl LiveEngine {
         phys_base: u64,
         bytes: u64,
         is_video: bool,
-    ) -> Option<()> {
+    ) -> Result<(), NvStatus> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || bytes == 0 {
-            return None;
+            return Err(status::INVALID_STATE);
         }
         if self.arch_mode.is_maxwell() {
             let total_pages = bytes.div_ceil(0x1000);
             for p in 0..total_pages {
                 let va = va_base + p * 0x1000;
-                let walk = mmu_v1::walk_va(va, 16).ok()?;
+                let walk = mmu_v1::walk_va(va, 16).map_err(|_| status::INVALID_ARGUMENT)?;
                 let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = u64::from(self.pramin_read32(pde_addr))
                     | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
@@ -1147,7 +1147,7 @@ impl LiveEngine {
                     dec.addr_small
                 } else {
                     // 16384 4K PTEs per 64M PDE = 128 KiB small PT (Full).
-                    let pt = self.alloc_vram(0x2_0000, 0x1000)?;
+                    let pt = self.alloc_vram(0x2_0000, 0x1000).ok_or(status::NO_MEMORY)?;
                     self.pramin_zero(pt, 0x2_0000);
                     let mut next = dec;
                     next.aperture_small = mmu_v1::PdeAperture::VideoMemory;
@@ -1178,10 +1178,7 @@ impl LiveEngine {
                 self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
             }
             self.flush_bus();
-            if !self.flush_tlb(pde3) {
-                return None;
-            }
-            return Some(());
+            return self.flush_tlb_checked(pde3);
         }
         // PTE flags: VALID=1, VID=0<<1 or SYS_COH=2<<1, VOL=1<<3 for sysmem.
         let pte_flags: u64 = if is_video { 0x01 } else { 0x0d };
@@ -1198,7 +1195,7 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let page = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1210,8 +1207,9 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
+        if let Err(st) = self.flush_tlb_checked(pde3) {
+            // Best-effort clear of written PTEs before reporting TLB flush failure; the caller does not use
+            // the range either way.
             let mut cleared = 0u64;
             while cleared < total_pages {
                 let va = va_base + cleared * 0x1000;
@@ -1229,9 +1227,11 @@ impl LiveEngine {
                 }
                 cleared += chunk;
             }
-            return None;
+            self.flush_bus();
+            let _ = self.flush_tlb_checked(pde3);
+            return Err(st);
         }
-        Some(())
+        Ok(())
     }
 
     /// Maps an arbitrary list of 4 KiB sysmem physical page addresses (`page_phys`)
@@ -1243,9 +1243,9 @@ impl LiveEngine {
         pde0: u64,
         va_base: u64,
         page_phys: &[u64],
-    ) -> Option<()> {
+    ) -> Result<(), NvStatus> {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 || page_phys.is_empty() {
-            return None;
+            return Err(status::INVALID_STATE);
         }
         // PTE flags: VALID=1 | SYS_COH=2<<1 | VOL=1<<3 = 0x0d.
         let pte_flags: u64 = 0x0d;
@@ -1262,7 +1262,7 @@ impl LiveEngine {
             let pte4k = if (existing & 0x3) == 2 {
                 (existing >> 8) << 12
             } else {
-                let page = self.alloc_vram(0x1000, 0x1000)?;
+                let page = self.alloc_vram(0x1000, 0x1000).ok_or(status::NO_MEMORY)?;
                 self.pramin_zero(page, 0x1000);
                 self.pramin_write64(pde0_entry_addr, ((page >> 12) << 8) | 2);
                 page
@@ -1274,8 +1274,9 @@ impl LiveEngine {
             mapped += chunk;
         }
         self.flush_bus();
-        if !self.flush_tlb(pde3) {
-            // Best-effort clear of written PTEs before reporting TLB flush failure.
+        if let Err(st) = self.flush_tlb_checked(pde3) {
+            // Best-effort clear of written PTEs before reporting TLB flush failure; the caller does not use
+            // the range either way.
             let mut cleared = 0u64;
             while cleared < total_pages {
                 let va = va_base + cleared * 0x1000;
@@ -1293,9 +1294,11 @@ impl LiveEngine {
                 }
                 cleared += chunk;
             }
-            return None;
+            self.flush_bus();
+            let _ = self.flush_tlb_checked(pde3);
+            return Err(st);
         }
-        Some(())
+        Ok(())
     }
 
     /// Lazily allocates the GV100 MMU v2 `PDE3` root page directory for the RM-managed
