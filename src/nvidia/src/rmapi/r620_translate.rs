@@ -13,7 +13,7 @@
 //! `gpu.rs` and live stock `620.73.04` captures (`[O]`).
 
 use crate::gpu::ga10x_gsp::{copy, zero};
-use crate::le::idx;
+use crate::le::idx::{self, u32 as rd32};
 use crate::rmapi::status;
 
 pub const CMD_DISP_SYSTEM_GET_ACTIVE: u32 = 0x0073_010c;

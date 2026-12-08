@@ -3158,16 +3158,16 @@ impl LiveEngine {
                     // BAR1 invalidate here use (space before, PRI_FIFO_EMPTY set after); the
                     // legacy poll below waits for bit 15 clear, which an idle MMU never shows.
                     if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_space) {
-                        return false;
+                        return Err(status::TIMEOUT);
                     }
                     for op in &ops[..3] {
-                        self.exec_legacy_mmio(*op);
+                        self.exec_legacy_mmio_checked(*op)?;
                     }
                     if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_done) {
-                        return false;
+                        return Err(status::TIMEOUT);
                     }
-                    self.flush_bus();
-                    return true;
+                    self.flush_bus_checked()?;
+                    return Ok(());
                 }
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;

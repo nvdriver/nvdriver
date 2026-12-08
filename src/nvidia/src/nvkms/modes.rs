@@ -717,7 +717,8 @@ fn displayid_detailed_timing(
         refresh_mhz: compute_refresh_mhz(clock, htotal, vtotal),
         // Type VII revision 2 reuses bit 7 for YCbCr 4:2:0 support.
         preferred: u8::from(revision < 2 && d[3] & 0x80 != 0),
-        pad: [0; 3],
+        source: MODE_SOURCE_EDID,
+        pad: [0; 2],
     };
     validate_mode_timing(
         &timing,
