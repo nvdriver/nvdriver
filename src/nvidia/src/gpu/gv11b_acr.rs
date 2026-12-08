@@ -169,11 +169,26 @@ impl SecurityState {
     }
 }
 
+const GENERIC: NvStatus = NvStatus(0xffff);
+
+/// Returns `true` if `val` is a PRI bus fault or unpowered all-ones readback.
+pub const fn is_pri_error(v: u32) -> bool {
+    v == u32::MAX || (v >> 20) == 0xbad
+}
+
+fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, Error> {
+    let val = io.read32(reg)?;
+    if is_pri_error(val) {
+        return Err(Error::Io(GENERIC));
+    }
+    Ok(val)
+}
+
 /// Reads `priv_sec_en`, `sec_debug_en` and the PMU SCP debug bit.
 pub fn read_security_state<R: RegisterIo>(io: &mut R) -> Result<SecurityState, Error> {
-    let priv_sec_en = io.read32(FUSE_OPT_PRIV_SEC_EN)? != 0;
-    let sec_debug_en = io.read32(FUSE_OPT_SEC_DEBUG_EN)? != 0;
-    let debug_mode = io.read32(PWR_PMU_SCPCTL_STAT)? & SCPCTL_STAT_DEBUG_MODE != 0;
+    let priv_sec_en = read_checked(io, FUSE_OPT_PRIV_SEC_EN)? != 0;
+    let sec_debug_en = read_checked(io, FUSE_OPT_SEC_DEBUG_EN)? != 0;
+    let debug_mode = read_checked(io, PWR_PMU_SCPCTL_STAT)? & SCPCTL_STAT_DEBUG_MODE != 0;
     Ok(SecurityState {
         priv_sec_en,
         sec_debug_en,
@@ -214,6 +229,9 @@ fn read_wpr_info<R: RegisterIo>(io: &mut R, index: u32) -> Result<u64, Error> {
     for _ in 0..WPR_INFO_POLLS {
         io.write32(FB_MMU_WPR_INFO, want)?;
         let val = io.read32(FB_MMU_WPR_INFO)?;
+        if is_pri_error(val) {
+            return Err(Error::Io(GENERIC));
+        }
         if val & 0xf == want {
             return Ok(((val & !0xf) as u64) << 8);
         }
@@ -749,7 +767,11 @@ fn poll<R: RegisterIo, D: FnMut(u32)>(
     polls: u32,
 ) -> Result<bool, NvStatus> {
     for _ in 0..polls {
-        if io.read32(reg)? & mask == want {
+        let v = io.read32(reg)?;
+        if is_pri_error(v) {
+            return Err(GENERIC);
+        }
+        if v & mask == want {
             return Ok(true);
         }
         delay(POLL_STEP_US);
@@ -765,12 +787,14 @@ fn modify<R: RegisterIo>(io: &mut R, reg: u32, clear: u32, set: u32) -> Result<(
 
 /// Asserts `PMU_ENGINE` reset and reads it back to flush posted writes and confirm quiescence.
 fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
-    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET).map_err(|err| match err {
-        Error::Io(status) => QuiesceFailure::Io(status),
-        _ => QuiesceFailure::ResetNotAsserted(0),
-    })?;
+    let cur = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
+    if is_pri_error(cur) {
+        return Err(QuiesceFailure::ResetNotAsserted(cur));
+    }
+    io.write32(PMU_ENGINE, cur | ENGINE_RESET)
+        .map_err(QuiesceFailure::Io)?;
     let val = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
-    if val & ENGINE_RESET == 0 {
+    if is_pri_error(val) || val & ENGINE_RESET == 0 {
         return Err(QuiesceFailure::ResetNotAsserted(val));
     }
     Ok(())

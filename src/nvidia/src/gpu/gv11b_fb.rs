@@ -47,6 +47,8 @@ const PAGE_ALIGN: u64 = 1 << 12;
 
 /// nvgpu `gm20b_priv_ring_enable` retry count.
 pub const PRIVRING_POLLS: u32 = 60;
+/// Delay in microseconds between privring enumeration polls.
+pub const PRIVRING_POLL_DELAY_US: u32 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -126,10 +128,28 @@ fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result
     Ok(())
 }
 
+/// Starts privring enumeration and waits for the command to clear, invoking
+/// `delay(PRIVRING_POLL_DELAY_US)` between poll attempts.
+pub fn privring_enumerate_with_delay<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    polls: u32,
+    mut delay: D,
+) -> Result<(), Error> {
+    io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
+    for i in 0..polls {
+        if io.read32(PRI_RINGMASTER_COMMAND)? == 0 {
+            return Ok(());
+        }
+        if i + 1 < polls {
+            delay(PRIVRING_POLL_DELAY_US);
+        }
+    }
+    Err(Error::Timeout)
+}
+
 /// Starts privring enumeration and waits for the command to clear.
 pub fn privring_enumerate<R: RegisterIo>(io: &mut R, polls: u32) -> Result<(), Error> {
-    io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
-    poll(io, PRI_RINGMASTER_COMMAND, u32::MAX, false, polls)
+    privring_enumerate_with_delay(io, polls, |_| {})
 }
 
 /// `(addr >> 8) | aperture`; `addr` must already be 4 KiB aligned.
@@ -341,6 +361,53 @@ mod tests {
         assert_eq!(io.len, 4);
         let mut io = Mock::new();
         assert_eq!(privring_enumerate(&mut io, 0), Err(Error::Timeout));
+    }
+
+    #[test]
+    fn gv11b_privring_delay_behavior_on_clear_multipoll_and_timeout() {
+        // Immediate clear performs zero delays.
+        let mut io = Mock::new();
+        let mut delays = [0u32; 8];
+        let mut n = 0usize;
+        assert_eq!(
+            privring_enumerate_with_delay(&mut io, PRIVRING_POLLS, |us| {
+                delays[n] = us;
+                n += 1;
+            }),
+            Ok(())
+        );
+        assert_eq!(n, 0);
+
+        // Multi-poll clear delays 500 us between attempts, not after the final clearing read.
+        let mut io = Mock::new().busy(PRI_RINGMASTER_COMMAND, 4, 2);
+        let mut n = 0usize;
+        assert_eq!(
+            privring_enumerate_with_delay(&mut io, PRIVRING_POLLS, |us| {
+                delays[n] = us;
+                n += 1;
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            &delays[..n],
+            &[PRIVRING_POLL_DELAY_US, PRIVRING_POLL_DELAY_US]
+        );
+
+        // Timeout remains bounded and does not delay after the final exhausted poll.
+        let mut io = Mock::new().busy(PRI_RINGMASTER_COMMAND, 4, u32::MAX);
+        let mut n = 0usize;
+        assert_eq!(
+            privring_enumerate_with_delay(&mut io, 3, |us| {
+                delays[n] = us;
+                n += 1;
+            }),
+            Err(Error::Timeout)
+        );
+        assert_eq!(io.len, 4);
+        assert_eq!(
+            &delays[..n],
+            &[PRIVRING_POLL_DELAY_US, PRIVRING_POLL_DELAY_US]
+        );
     }
 
     #[test]

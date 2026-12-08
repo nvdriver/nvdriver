@@ -75,6 +75,8 @@ struct Mock {
     fail_read_on: Option<(u32, NvStatus)>,
     fail_engine_readback: bool,
     drop_engine_reset_bit: bool,
+    engine_readback_override: Option<u32>,
+    cpuctl_after_start_override: Option<u32>,
 }
 
 impl Mock {
@@ -121,9 +123,21 @@ impl RegisterIo for Mock {
             if self.drop_engine_reset_bit {
                 return Ok(stored & !ENGINE_RESET);
             }
+            if let Some(val) = self.engine_readback_override {
+                return Ok(val);
+            }
         }
         Ok(match offset {
             PMU_DMACTL if self.scrub_stuck => DMACTL_SCRUBBING,
+            PMU_CPUCTL
+                if self.cpuctl_after_start_override.is_some()
+                    && self
+                        .writes
+                        .iter()
+                        .any(|&(r, v)| r == PMU_CPUCTL && (v & CPUCTL_STARTCPU) != 0) =>
+            {
+                self.cpuctl_after_start_override.unwrap()
+            }
             PMU_CPUCTL if self.halt => CPUCTL_HALTED,
             PMU_MAILBOX0 => self.mailbox0_after,
             PMU_BAR0_ERROR_STATUS => self.bar0_error,
@@ -174,6 +188,18 @@ fn gv11b_security_state_selects_image() {
     let s = read_security_state(&mut m).unwrap();
     assert!(!s.needs_acr());
     assert_eq!(s.image(), AcrImage::Prod);
+
+    for bad in [u32::MAX, 0xbad0_0000, 0xbadf_0001] {
+        for reg in [
+            FUSE_OPT_PRIV_SEC_EN,
+            FUSE_OPT_SEC_DEBUG_EN,
+            PWR_PMU_SCPCTL_STAT,
+        ] {
+            let mut m = Mock::default();
+            m.regs.insert(reg, bad);
+            assert_eq!(read_security_state(&mut m), Err(Error::Io(GENERIC)));
+        }
+    }
 }
 
 fn wpr_mock(lo: u32, hi: u32) -> Mock {
@@ -217,6 +243,11 @@ fn gv11b_wpr1_bounds_decode_and_validate() {
 
     let mut m = wpr_mock(0x0100_0002, 0xffff_ff03);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::DmaOutOfRange));
+
+    let mut m = wpr_mock(0x00c9_8002, 0xbad0_0003);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::Io(GENERIC)));
+    let mut m = wpr_mock(0xffff_ffff, 0x0203_fe03);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::Io(GENERIC)));
 }
 
 #[test]
@@ -838,6 +869,25 @@ fn gv11b_run_pmu_hs_acr_failures() {
         ))
     );
 
+    // PRI error readbacks must be rejected even when ENGINE_RESET bit 0 happens to be set.
+    for bad in [0xbad0_0001u32, 0xbadf_0001, 0xffff_ffff] {
+        let mut m = Mock::pmu(0);
+        m.halt = false;
+        m.engine_readback_override = Some(bad);
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::HaltTimeoutUnquiesced(
+                QuiesceFailure::ResetNotAsserted(bad)
+            ))
+        );
+    }
+
+    // Ordinary readback with ENGINE_RESET bit 0 set confirms reset.
+    let mut m = Mock::pmu(0);
+    m.halt = false;
+    m.engine_readback_override = Some(0x1);
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::HaltTimeout));
+
     // STARTCPU write error triggers reset and reports quiesced vs unquiesced cleanly.
     let mut m = Mock::pmu(0);
     m.fail_write = Some((PMU_CPUCTL, TEST_ERR_GENERIC));
@@ -933,10 +983,41 @@ fn gv11b_run_pmu_hs_acr_failures() {
         ..NCOH_INST
     };
     assert_eq!(run(&mut m, &unaligned).0, Err(Error::InvalidBounds));
+    let mut m = Mock::pmu(0);
     let high = PmuInstBlock {
         phys: 1 << 40,
         ..NCOH_INST
     };
     assert_eq!(run(&mut m, &high).0, Err(Error::DmaOutOfRange));
     assert!(m.writes_to(PMU_IMEMC).is_empty());
+
+    // Initial PRI error on PMU_ENGINE must abort assert_pmu_reset without writing fault bits back.
+    for bad in [0xbad0_0000u32, u32::MAX] {
+        let mut m = Mock::default();
+        m.regs.insert(PMU_ENGINE, bad);
+        assert_eq!(
+            assert_pmu_reset(&mut m),
+            Err(QuiesceFailure::ResetNotAsserted(bad))
+        );
+        assert!(m.writes.is_empty());
+    }
+
+    // PRI error readback on PMU_CPUCTL must trigger assert_pmu_reset rather than reporting AcrFailed.
+    for bad in [u32::MAX, 0xbad0_0010u32] {
+        let mut m = Mock::pmu(0);
+        m.cpuctl_after_start_override = Some(bad);
+        assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(GENERIC)));
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+        let mut m = Mock::pmu(0);
+        m.cpuctl_after_start_override = Some(bad);
+        m.drop_engine_reset_bit = true;
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::PostStartIoUnquiesced {
+                cause: GENERIC,
+                reset: QuiesceFailure::ResetNotAsserted(0),
+            })
+        );
+    }
 }
