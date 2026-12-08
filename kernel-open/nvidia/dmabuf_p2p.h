@@ -42,7 +42,14 @@ struct nv_rs_dmabuf_pin {
     u32 scatter_id;
     u64 offset;
     u64 bytes;
+    /* Opaque Rust-owned list of BAR1 leases for this object's extents (NULL when all
+     * ranges stayed in the identity window). Rust releases it in dmabuf_unpin. */
+    void *leases;
 };
+_Static_assert(sizeof(struct nv_rs_dmabuf_pin) == 32,
+               "nv_rs_dmabuf_pin must match Rust DmabufPin");
+_Static_assert(__builtin_offsetof(struct nv_rs_dmabuf_pin, leases) == 24,
+               "nv_rs_dmabuf_pin leases offset");
 
 /* Export a single GPU BAR1/VRAM window as a mainline Linux dma-buf for P2PDMA
  * (ConnectX RDMA NICs, NVMe GPUDirect Storage / io_uring, PCIe FPGAs). */

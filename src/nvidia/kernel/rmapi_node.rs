@@ -12,9 +12,10 @@ pub(crate) mod memory_os;
 
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
+use crate::foreign::ForeignBox;
 use core::{mem, ptr, slice};
 use memory_os::KernelOs;
-use nv_rs_abi::{CardInfo, PciInfo};
+use nv_rs_abi::{Bar1Lease, CardInfo, LeaseKey, PciInfo};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
@@ -5946,13 +5947,111 @@ pub struct DmabufPin {
     pub scatter_id: u32,
     pub offset: u64,
     pub bytes: u64,
+    /// Opaque [`DmabufLeaseList`] head, or null when every range was in the identity window.
+    /// [`nv_rs_rmapi_dmabuf_unpin`] reclaims it and gives every leased BAR1 window back.
+    pub leases: *mut core::ffi::c_void,
 }
 
-/// `[vram_start, vram_start + size)` as a BAR1 offset, if BAR1 maps all of it. Only GSP-RM GPUs
-/// export: their BAR1 maps VRAM 1:1 for as long as the GPU is in the RM. A pre-GSP GPU's BAR1
-/// window belongs to the runtime engines, which clear it when they stop (suspend, AER) while an
-/// export would keep its offsets, so those GPUs do not export.
-fn dmabuf_bar1_offset(gpu: u32, vram_start: u64, size: u64) -> Result<u64, u32> {
+const _: () = assert!(core::mem::size_of::<DmabufPin>() == 32);
+
+/// One owned BAR1 lease in a [`DmabufPin`]'s teardown list.
+struct DmabufLeaseNode {
+    lease: Bar1Lease,
+    next: *mut core::ffi::c_void,
+}
+
+/// BAR1 leases a dma-buf export holds until its [`DmabufPin`] is dropped. One
+/// [`ForeignBox`] node per leased range means C carries only the opaque head pointer, with no
+/// fixed-size lease array and no lease lifetime hidden in a raw offset.
+/// Reclaims a `DmabufLeaseList` head and gives every leased BAR1 window back.
+///
+/// # Safety
+/// `current` must be null or a live head from `ForeignBox::into_foreign` for
+/// [`DmabufLeaseNode`], not reclaimed anywhere else.
+fn release_lease_list(mut current: *mut core::ffi::c_void) {
+    while !current.is_null() {
+        // SAFETY: the caller guarantees a live node for this exact type, reclaimed once.
+        let Some(node) = (unsafe {
+            ForeignBox::<DmabufLeaseNode, memory_os::KvAlloc>::from_foreign(current)
+        }) else {
+            break;
+        };
+        let next = node.next;
+        let lease = node.lease;
+        drop(node);
+        if lease.key() != LeaseKey::NONE {
+            let _ = crate::gsp_route::bar1_give_lease(lease);
+        }
+        current = next;
+    }
+}
+
+struct DmabufLeaseList {
+    head: *mut core::ffi::c_void,
+    tail: *mut core::ffi::c_void,
+}
+
+impl DmabufLeaseList {
+    const fn new() -> Self {
+        Self {
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
+        }
+    }
+
+    fn push(&mut self, lease: Bar1Lease) -> Result<(), nv_rs_abi::NvStatus> {
+        let Some(node) = ForeignBox::<DmabufLeaseNode, memory_os::KvAlloc>::new(DmabufLeaseNode {
+            lease,
+            next: ptr::null_mut(),
+        }) else {
+            return Err(nv_rs_core::rmapi::status::NO_MEMORY);
+        };
+        let raw = node.into_foreign();
+        if self.tail.is_null() {
+            self.head = raw;
+        } else {
+            // SAFETY: `tail` is the last node this list owns, and `raw` is a fresh
+            // node that is not reachable from anywhere else yet.
+            unsafe { (*self.tail.cast::<DmabufLeaseNode>()).next = raw };
+        }
+        self.tail = raw;
+        Ok(())
+    }
+
+    /// Transfers the list to C. The returned pointer is the `DmabufPin::leases` field.
+    fn into_ptr(mut self) -> *mut core::ffi::c_void {
+        let head = self.head;
+        self.head = ptr::null_mut();
+        self.tail = ptr::null_mut();
+        head
+    }
+
+    fn release_all(&mut self) {
+        let head = self.head;
+        self.head = ptr::null_mut();
+        self.tail = ptr::null_mut();
+        release_lease_list(head);
+    }
+}
+
+impl Drop for DmabufLeaseList {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// `[vram_start, vram_start + size)` as a BAR1 offset. Ranges inside the identity window keep
+/// their direct offset; ranges beyond it take a generation-checked BAR1 lease, recorded in
+/// `leases` until the dma-buf is released. Only GSP-RM GPUs export: their BAR1 maps VRAM 1:1 for
+/// as long as the GPU is in the RM. A pre-GSP GPU's BAR1 window belongs to the runtime engines,
+/// which clear it when they stop (suspend, AER) while an export would keep its offsets, so those
+/// GPUs do not export.
+fn dmabuf_bar1_offset(
+    gpu: u32,
+    vram_start: u64,
+    size: u64,
+    leases: &mut DmabufLeaseList,
+) -> Result<u64, u32> {
     use nv_rs_core::rmapi::status;
     let vram_end = vram_start
         .checked_add(size)
@@ -5962,14 +6061,23 @@ fn dmabuf_bar1_offset(gpu: u32, vram_start: u64, size: u64) -> Result<u64, u32> 
         let Some(g) = crate::ga10x::get(gpu) else {
             return Err(status::NOT_SUPPORTED.0);
         };
-        if vram_end > g.mem.bar1_mapped {
-            return Err(status::NOT_SUPPORTED.0);
+        if vram_end <= g.mem.bar1_mapped {
+            return Ok(vram_start);
         }
-        Ok(vram_start)
+        let Some(taken) = crate::gsp_route::bar1_take_lease(gpu, vram_start, size) else {
+            return Err(status::NOT_SUPPORTED.0);
+        };
+        let lease = taken.map_err(|st| st.0)?;
+        let offset = lease.offset;
+        if leases.push(lease).is_err() {
+            let _ = crate::gsp_route::bar1_give_lease(lease);
+            return Err(status::NO_MEMORY.0);
+        }
+        Ok(offset)
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (gpu, vram_end);
+        let _ = (gpu, vram_end, leases);
         Ok(vram_start)
     }
 }
@@ -6057,6 +6165,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             return status::INVALID_STATE.0;
         };
         // One range per physically contiguous piece; pieces that happen to be adjacent merge.
+        // The walk records physical starts; leases are taken after the final extent list is known.
         let mut count: u32 = 0;
         let mut last_end: u64 = u64::MAX;
         let walk = (&*node)
@@ -6069,18 +6178,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                         let r = &mut *ranges.add(idx);
                         let merged = r.size + len;
                         let start = phys - r.size;
-                        r.bar1_offset = dmabuf_bar1_offset(obj.gpu, start, merged)
-                            .map_err(nv_rs_abi::NvStatus)?;
+                        r.bar1_offset = start;
                         r.size = merged;
                     }
                 } else {
                     if (count as usize) < max_ranges as usize {
-                        let bar1 =
-                            dmabuf_bar1_offset(obj.gpu, phys, len).map_err(nv_rs_abi::NvStatus)?;
                         ptr::write(
                             ranges.add(count as usize),
                             DmabufRange {
-                                bar1_offset: bar1,
+                                bar1_offset: phys,
                                 size: len,
                             },
                         );
@@ -6106,6 +6212,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         if count > max_ranges {
             return BUFFER_TOO_SMALL;
         }
+        let mut leases = DmabufLeaseList::new();
+        for i in 0..count as usize {
+            let r = &mut *ranges.add(i);
+            let bar1 = match dmabuf_bar1_offset(obj.gpu, r.bar1_offset, r.size, &mut leases) {
+                Ok(bar1) => bar1,
+                Err(error) => return error,
+            };
+            r.bar1_offset = bar1;
+        }
         if !(&mut *node).classes.memory.pin_export(obj.gpu, obj.backing) {
             return status::INSUFFICIENT_RESOURCES.0;
         }
@@ -6116,6 +6231,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                 scatter_id,
                 offset: vram_offset,
                 bytes,
+                leases: leases.into_ptr(),
             },
         );
         status::OK.0
@@ -6148,5 +6264,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         if !memory.has_backing_ref(p.gpu, backing) {
             memory.release_video_scatter(backing);
         }
+        release_lease_list(p.leases);
     }
 }

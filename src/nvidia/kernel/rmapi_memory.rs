@@ -32,7 +32,7 @@ unsafe extern "C" {
 }
 
 /// The kernel allocator behind [`ForeignBox`] for C-held contexts.
-struct KvAlloc;
+pub(crate) struct KvAlloc;
 
 impl ForeignAlloc for KvAlloc {
     fn alloc(
