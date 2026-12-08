@@ -8984,6 +8984,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
+    #[inline(never)]
+    fn gp107_perf_boost(&mut self, gpu_id: u32, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        if params.len() != 8 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        self.engine.gp107_cuda_boost(
+            gpu_id,
+            object.client,
+            object.handle,
+            get(params, 0),
+            get(params, 4),
+            false,
+        )
+    }
+
+    #[inline(never)]
     fn channel_control(
         &mut self,
         object: &ObjectRef,
@@ -10022,6 +10038,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if ev.callback_fn != 0 {
                 self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
             }
+        }
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            // RM serializes close/free and PERF_BOOST through the same node
+            // mutex until each synchronous clock request completes. A live
+            // boost session therefore processes this destroy before handle
+            // reuse. Once stopping, the runtime owns all remaining releases.
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
         }
         match self
             .classes
@@ -11166,6 +11202,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
                 }
                 status::OK
+            }
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id) =>
+            {
+                self.gp107_perf_boost(entry.gpu_id, object, params)
             }
             CMD_PERF_BOOST => status::OK,
             CMD_DEBUG_SET_EXCEPTION_MASK => {
