@@ -803,7 +803,7 @@ fn nvlink_le1_ok_inv(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20803b01` / `0x20803b02`: `u32@0 == 1` -> `OK`; `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
+/// `0x20803b01` / `0x20803b02` (`_nv057384rm` / `_nv057390rm`): `u32@0 == 1` -> `OK`; `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
 /// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
 #[inline(never)]
 fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
@@ -818,34 +818,6 @@ fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
         put_u32(params, 0x104, 0x56);
         status::NOT_SUPPORTED
     }
-}
-
-/// `0x20803b01` (`_nv057384rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b01(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
-}
-
-/// `0x20803b02` (`_nv057390rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b02(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
 }
 
 /// `0x20800123` (`_nv057801rm`): if `u64@8 == 0` writes GV100 count `u32@0 = 16`, `OK`;

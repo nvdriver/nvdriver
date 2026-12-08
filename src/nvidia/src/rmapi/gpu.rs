@@ -6427,11 +6427,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// The page directory recorded for an address space (`None`: none, or no such space).
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
-        self.spaces
-            .iter()
-            .flatten()
-            .find(|entry| entry.client == client && entry.handle == handle)
-            .and_then(|entry| entry.directory)
+        self.space_directory(client, handle)
     }
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space across every live handle sharing its `space_id`: what

@@ -17,14 +17,7 @@ fn get(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-#[inline(always)]
-fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    buf[offset] = bytes[0];
-    buf[offset + 1] = bytes[1];
-    buf[offset + 2] = bytes[2];
-    buf[offset + 3] = bytes[3];
-}
+use crate::le::idx::put_u32 as put;
 
 #[inline(never)]
 fn zero_slice(buf: &mut [u8]) {
