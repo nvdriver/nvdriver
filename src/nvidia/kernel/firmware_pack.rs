@@ -30,12 +30,12 @@ pub(crate) struct Requested {
     pub size: usize,
 }
 
-/// Why [`request_cstr`] holds nothing.
+/// Why [`request_cstr`] holds nothing; any handle the loader returned was released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RequestError {
     /// The loader's errno (or -EINVAL from [`request_bytes`] for a bad path).
     Loader(i32),
-    /// The loader reported success without data; anything it held was released.
+    /// The loader reported success without data.
     NoData,
 }
 
@@ -62,16 +62,21 @@ pub(crate) unsafe fn request_cstr(
     let mut size = 0usize;
     let mut handle = core::ptr::null_mut();
     let error = unsafe { nv_rs_firmware_request(pci, name, &mut data, &mut size, &mut handle) };
-    if error != 0 {
-        return Err(RequestError::Loader(error));
+    if let (0, Some(handle), Some(data)) =
+        (error, NonNull::new(handle), NonNull::new(data.cast_mut()))
+    {
+        return Ok(Requested { handle, data, size });
     }
-    let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut())) else {
-        if !handle.is_null() {
-            unsafe { nv_rs_firmware_release(handle) };
-        }
-        return Err(RequestError::NoData);
-    };
-    Ok(Requested { handle, data, size })
+    // Whatever the loader handed back on a failure is released, also with an
+    // errno (the C loader sets no handle then; the GA10x path always did this).
+    if !handle.is_null() {
+        unsafe { nv_rs_firmware_release(handle) };
+    }
+    Err(if error != 0 {
+        RequestError::Loader(error)
+    } else {
+        RequestError::NoData
+    })
 }
 
 /// [`request_cstr`] for a path given without its NUL (a driver profile's firmware name):
