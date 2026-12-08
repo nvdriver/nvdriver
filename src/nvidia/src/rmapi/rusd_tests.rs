@@ -452,7 +452,7 @@ fn a_dup_is_another_reference_to_the_same_object() {
     assert_eq!(t.object_gpu(4, 0x40), None);
 }
 
-/// A shadow buffer in host memory: page 0 the 620 shadow, page 1 what GSP-RM 580 writes.
+/// A shadow buffer in host memory: offset 0 the 620 shadow, offset 0x1000 what GSP-RM 580 writes.
 struct Pages(Vec<u64>);
 
 impl Pages {
@@ -580,4 +580,24 @@ fn refresh_shadow_does_not_publish_a_torn_copy() {
     r.trigger = usize::MAX;
     assert_eq!(refresh_shadow(&mut r), 1);
     assert_eq!(r.pages.shadow(2496), r.pages.load(0x1000 + 2448));
+}
+
+/// GSP-RM writes the 580 layout where `rusd_link` points it and `refresh_shadow` reads it from there, whatever the
+/// kernel's page size: the buffer is `SHADOW_PAGES` native pages of one DMA range, and the kernel resolves page `i`
+/// to `base + (i << PAGE_SHIFT)` (`nv_rs_rmapi_os_page_dma`).
+#[test]
+fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
+    let base = 0x1_2340_0000u64;
+    // a 4 KiB-page kernel: page 1, the address GSP-RM was given before
+    assert_eq!(shadow_gsp_dma(base), base + (1 << 12));
+    for page_shift in [12u32, 16] {
+        let mut p = Pages(vec![0; ((SHADOW_PAGES as usize) << page_shift) / 8]);
+        let at = (shadow_gsp_dma(base) - base) as usize;
+        assert!(at + SHARED_DATA_BYTES_580 <= p.0.len() * 8);
+        // GSP-RM publishes temperatures[GPU] at its 580 offset
+        p.0[(at + 2296) / 8] = SEQ_START + 2;
+        p.0[(at + 2304) / 8] = 0x2e00;
+        assert_eq!(refresh_shadow(&mut p), 1, "page shift {page_shift}");
+        assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
+    }
 }

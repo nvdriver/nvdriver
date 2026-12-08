@@ -20,8 +20,8 @@
 //! 580.178.04 has the same object with a different `NV00DE_SHARED_DATA` layout (2608 bytes) and a simpler poll
 //! protocol (mask only; `pollFrequencyMs` left 0 after init, `gpu_user_shared_data.c` of 580.178.04). nvdriver's 580
 //! mode serves 620 userspace through `r620_translate`, whose NVML reads the 3184-byte 620.73.04 layout. There a GPU's
-//! buffer is a [`Buffer::shadow`] one, two pages: GSP-RM 580 writes its layout into page [`SHADOW_GSP_PAGE`], and
-//! the `0xde` objects of R620 userspace map page 0, which [`refresh_shadow`] fills from it in the 620 layout. 580
+//! buffer is a [`Buffer::shadow`] one, two pages: GSP-RM 580 writes its layout at byte [`SHADOW_GSP_OFFSET`], and
+//! the `0xde` objects of R620 userspace map offset 0, which [`refresh_shadow`] fills from it in the 620 layout. 580
 //! userspace keeps nvdriver's earlier path (no RUSD data).
 
 use crate::rmapi::memory::OsToken;
@@ -67,10 +67,16 @@ pub fn shared_data_pages() -> u64 {
 /// `sizeof(NV00DE_SHARED_DATA)` in 580.178.04 (and 580.196.07) and in 620.73.04 (`cl00de.h`, `[A]`).
 pub const SHARED_DATA_BYTES_580: usize = 2608;
 pub const SHARED_DATA_BYTES_620: usize = 3184;
-/// A shadow buffer: page 0 is the 620-layout copy the `0xde` objects map, page 1 the 580 buffer GSP-RM writes.
+/// A shadow buffer: offset 0 is the 620-layout copy the `0xde` objects map, offset 0x1000 the 580 buffer GSP-RM
+/// writes. The offset is in bytes, not native pages: on a 64 KiB-page kernel both sit in the first page.
 pub const SHADOW_PAGES: u64 = 2;
-pub const SHADOW_GSP_PAGE: u64 = 1;
-const SHADOW_GSP_OFFSET: usize = 0x1000;
+pub const SHADOW_GSP_OFFSET: usize = 0x1000;
+
+/// The DMA address GSP-RM 580 is given for a shadow buffer whose first byte is at DMA address `base` (the buffer is
+/// one DMA-contiguous range): the byte [`refresh_shadow`] reads from, whatever the kernel's page size.
+pub fn shadow_gsp_dma(base: u64) -> u64 {
+    base + SHADOW_GSP_OFFSET as u64
+}
 
 /// The pages and the `0xde` object length of a buffer.
 pub fn buffer_pages(shadow: bool) -> u64 {

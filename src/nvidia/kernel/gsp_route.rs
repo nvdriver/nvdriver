@@ -7609,8 +7609,8 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
 /// boot, kept across GSP-RM restarts), handed to GSP-RM (`gpuRusdInitPhysical_KERNEL`, 0x2080_0afe with the page's
 /// DMA address, `memdescGetPhysAddr(AT_GPU)`), then the initial poll request. Failures are logged and leave the GPU
 /// without RUSD data, as the stock init path ignores them. Under GSP-RM 580 the buffer is a shadow one
-/// (`rusd::SHADOW_PAGES`): GSP-RM gets its second page and writes the 580 layout there (`_gpushareddataInitGsp` and
-/// `_gpushareddataInitPollingFrequency` of 580.178.04, the same two controls).
+/// (`rusd::SHADOW_PAGES`): GSP-RM gets the address `rusd::SHADOW_GSP_OFFSET` bytes in and writes the 580 layout
+/// there (`_gpushareddataInitGsp` and `_gpushareddataInitPollingFrequency` of 580.178.04, the same two controls).
 #[inline(never)]
 pub(crate) fn rusd_link(
     node: &mut Node,
@@ -7629,11 +7629,14 @@ pub(crate) fn rusd_link(
             return;
         }
     };
-    let gsp_page = if shadow { rusd::SHADOW_GSP_PAGE } else { 0 };
     let mut dma = 0u64;
-    if unsafe { nv_rs_rmapi_os_page_dma(gpu, b.pages, gsp_page, &mut dma) } != 0 || dma == 0 {
+    if unsafe { nv_rs_rmapi_os_page_dma(gpu, b.pages, 0, &mut dma) } != 0 || dma == 0 {
         trace(b"RUSD buffer has no DMA address\0", 0, 0, 0, 0);
         return;
+    }
+    // a byte offset, not page 1: on a 64 KiB-page kernel page 1 is not where `rusd::refresh_shadow` reads
+    if shadow {
+        dma = rusd::shadow_gsp_dma(dma);
     }
     let mut p = rusd::init_params(true, dma);
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
