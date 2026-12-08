@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1081,6 +1082,76 @@ def run_self_check() -> int:
     return 0
 
 
+def run_qemu_with_timeout(
+    qemu_cmd: Sequence[str],
+    *,
+    timeout: float,
+    grace_seconds: float = 2.0,
+) -> Tuple[bool, Optional[int], str]:
+    """Run QEMU in its own session and terminate its process tree on timeout.
+
+    When already running as root, strip the leading ``sudo -n`` so QEMU is the
+    direct session leader instead of a child behind sudo. On timeout, signal the
+    process group with SIGTERM first (so sudo forwards shutdown even under
+    ``Defaults use_pty``) and fall back to SIGKILL (plus sudo child pkill when
+    running under sudo) before reaping, ensuring ``/dev/vfio/*`` is released
+    before returning.
+    """
+    cmd = list(qemu_cmd)
+    used_sudo = len(cmd) >= 2 and cmd[0] == "sudo" and cmd[1] == "-n"
+    if used_sudo and os.geteuid() == 0:
+        cmd = cmd[2:]
+        used_sudo = False
+
+    def _run_sudo_helper(args: List[str]) -> None:
+        try:
+            subprocess.run(args, capture_output=True, check=False, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _signal_pgid(pgid: int, sig: signal.Signals) -> None:
+        if used_sudo:
+            if sig == signal.SIGKILL:
+                # Under sudo `Defaults use_pty`, the child runs in its own session;
+                # kill direct children before SIGKILLing sudo itself.
+                _run_sudo_helper(["sudo", "-n", "pkill", "-KILL", "-P", str(pgid)])
+            _run_sudo_helper(["sudo", "-n", "kill", f"-{sig.value}", "--", f"-{pgid}"])
+            return
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return False, proc.returncode, (stdout or "") + (stderr or "")
+    except subprocess.TimeoutExpired:
+        _signal_pgid(proc.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = proc.communicate(timeout=grace_seconds)
+        except subprocess.TimeoutExpired:
+            _signal_pgid(proc.pid, signal.SIGKILL)
+            try:
+                stdout, stderr = proc.communicate(timeout=grace_seconds)
+            except subprocess.TimeoutExpired:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                proc.wait()
+                stdout, stderr = "", ""
+        return True, None, (stdout or "") + (stderr or "")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed GPUs inside a disposable QEMU/KVM VM")
     ap.add_argument("--self-check", action="store_true", help="Run offline unit tests without touching any GPU")
@@ -1174,15 +1245,7 @@ def main() -> int:
     )
 
     t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
+    timed_out, rc, out = run_qemu_with_timeout(qemu_cmd, timeout=args.timeout)
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.write_text(out)
