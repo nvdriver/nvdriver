@@ -2408,6 +2408,17 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
+    /// Physical address and system-memory aperture registered for this UVM VA space.
+    pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
+        let root = slot.page_dir?;
+        Some((root.phys, !root.vidmem))
+    }
+
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {

@@ -183,6 +183,38 @@ if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+# A live GP107 runtime holds a module reference until its verified teardown.
+prepared=()
+preparing=
+restore_prepared_devices() {
+  if [ -n "$preparing" ]; then
+    echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+  fi
+  for dev in "${prepared[@]}"; do
+    bdf=${dev##*/}
+    driver=${dev%/*}
+    if [ -e "$dev" ] && printf '%s\n' "$bdf" | sudo tee "$driver/unbind" >/dev/null &&
+       printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null && [ -e "$dev" ]; then
+      echo "Rebound previously prepared device $bdf." >&2
+    else
+      echo "Could not restore $bdf. Check its driver binding before restarting workloads." >&2
+    fi
+  done
+  if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+    sudo systemctl start nvidia-persistenced || true
+  fi
+}
+# Roll back only devices that confirmed preparation. An interrupted device
+# can still own live DMA, so leave its binding intact for a subsequent retry.
+trap restore_prepared_devices EXIT
+for prepare in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*/prepare_remove; do
+  [ -e "$prepare" ] || continue
+  preparing=${prepare%/prepare_remove}
+  printf '1\n' | sudo tee "$prepare" >/dev/null || exit 1
+  prepared+=("$preparing")
+  preparing=
+done
+trap - EXIT
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
@@ -285,6 +317,49 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
+
+# The Linux firmware package supplies GP107's graphics initialization lists.
+firmware_config=
+for config in "/boot/config-$KREL" "/lib/modules/$KREL/build/.config" /proc/config.gz; do
+  if [[ "$config" == /proc/config.gz && "$KREL" != "$RUNNING_KREL" ]]; then
+    continue
+  fi
+  [ -r "$config" ] || continue
+  if [[ "$config" == *.gz ]]; then
+    firmware_config=$(gzip -dc -- "$config") || continue
+  else
+    firmware_config=$(<"$config")
+  fi
+  break
+done
+for dev in /sys/bus/pci/devices/*; do
+  [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+  [ "$(<"$dev/vendor")" = "0x10de" ] || continue
+  case "$(<"$dev/device")" in
+    0x1c[89a-f][0-9a-f]) ;;
+    *) continue ;;
+  esac
+  for asset in sw_nonctx.bin sw_ctx.bin sw_bundle_init.bin sw_method_init.bin; do
+    found=0
+    for fwroot in "/lib/firmware/updates/$KREL" /lib/firmware/updates "/lib/firmware/$KREL" /lib/firmware; do
+      base="$fwroot/nvidia/gp107/gr/$asset"
+      if [ -r "$base" ] ||
+         { [ -r "$base.zst" ] && grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' <<<"$firmware_config"; } ||
+         { [ -r "$base.xz" ] && grep -Eqx 'CONFIG_FW_LOADER_COMPRESS(_XZ)?=y' <<<"$firmware_config" &&
+           ! grep -q '^# CONFIG_FW_LOADER_COMPRESS_XZ is not set$' <<<"$firmware_config"; }; then
+        found=1
+        break
+      fi
+    done
+    if [ "$found" -eq 0 ]; then
+      echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset in a format supported by the target kernel." >&2
+      if [ -z "$firmware_config" ]; then
+        echo "WARN: could not verify compressed firmware support for $KREL." >&2
+      fi
+    fi
+  done
+  break
+done
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
