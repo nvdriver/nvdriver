@@ -837,12 +837,12 @@ fn upper_levels(
         return;
     };
     let nvdec = nvdec_bringup::run(lease, guard, firmware);
-    upper.nvdec = Some(nvdec);
-    if nvdec != Ok(()) {
+    upper.nvdec = Some(nvdec.map(|_| ()));
+    let Ok(nvdec_present) = nvdec else {
         unsafe { nv_rs_bringup_note(pci, fifo_bringup::NOTE_STAGE, fifo_bringup::STAGE_NOT_RUN) };
         top_not_run(pci);
         return;
-    }
+    };
     let mut heap = computed.heap_after_test().ok();
     if !acr {
         let mut graphics = gr_bringup::Level::new(lease, firmware, computed);
@@ -858,7 +858,7 @@ fn upper_levels(
     let mut placed = None;
     if let Some((after, first)) = heap
         .as_ref()
-        .and_then(|model| acr_bringup::place_first(pci, model))
+        .and_then(|model| acr_bringup::place_first(pci, model, nvdec_present))
     {
         heap = Some(after);
         placed = Some(first);
@@ -1414,7 +1414,7 @@ impl<'a> StageOwner<'a> {
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
             Some(firmware) if outcome == Ok(NvStatus::OK) => {
-                Some(nvdec_bringup::run(self.lease, guard, firmware))
+                Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
         };
@@ -2604,13 +2604,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                     2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
-                    _ => break,
+                    rc => {
+                        if rc < 0 {
+                            park_err = Some(rc);
+                        }
+                        break;
+                    }
                 }
             }
             let mut restore_err: Option<i32> = None;
@@ -2652,7 +2658,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             crate::rmapi_node::deactivate_runtime(pci);
-            return match restore_err {
+            return match restore_err.or(park_err) {
                 Some(err) => Err(err),
                 None => Ok(()),
             };
