@@ -4322,6 +4322,20 @@ fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8;
     nested.as_chunks_mut::<8>().0.get_mut(..count)
 }
 
+/// GR info entries where GM107 differs from the GV100 values in `fill_gr_info`,
+/// as stock 580.178.04 returns them on a GTX 850M (`10de:1391`).
+const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
+    Some(match idx {
+        0x00 | 0x14 | 0x1f | 0x20 | 0x2c..=0x2e => 1,
+        0x15 | 0x1b | 0x1c | 0x25 => 2,
+        0x17 => 5,
+        0x19 => 4,
+        0x1d => sm_count * 128,
+        0x23 | 0x28 | 0x2b => 0,
+        _ => return None,
+    })
+}
+
 fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -> NvStatus {
     // Both pointer-based controls copy their temporary list back only after every index succeeds.
     if entries.iter().any(|entry| get(entry, 0) > 0x39) {
@@ -4361,6 +4375,10 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
             0x2c | 0x2e => 0x40,
             0x34 => 0xf,
             _ => 0,
+        };
+        let val = match (arch, gm107_gr_info(idx, sm_count)) {
+            ([0x110, 7, _], Some(gm107)) => gm107,
+            _ => val,
         };
         put(entry, 4, val);
     }
