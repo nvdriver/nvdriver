@@ -503,7 +503,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0, 1);
             copy(&mut r620_out[4..8], &v580_in[4..8]);
             copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
-            if rd32(v580_in, 4) != 0 {
+            if idx::u32(v580_in, 4) != 0 {
                 wr32(r620_out, 0x14, 1);
             }
             let mut i = 0usize;
@@ -866,6 +866,7 @@ pub fn gr_info_fill_r620_only(plan: &GrInfoPlan, nested: &mut [u8]) {
 mod tests {
     extern crate std;
     use super::*;
+    use crate::le::idx::u32 as rd32;
     use std::vec;
 
     #[test]
