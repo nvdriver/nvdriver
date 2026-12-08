@@ -81,8 +81,9 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
 static const struct file_operations nv_rs_uvm_fops;
 
-/* Coherent zeroed 4 KiB sysmem page helpers for the 5-level GV100 GPU page-table tree
- * and UVM semaphore pools, plus 16 KiB contiguous ring for GV100 replayable faults. */
+/* Zeroed 4 KiB sysmem page helpers for the 5-level GPU page-table tree
+ * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
+ * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out);
@@ -96,7 +97,8 @@ u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
-void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
+void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 offset, u64 val);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -197,18 +199,29 @@ void nv_rs_uvm_dev_put(void *dev_ptr)
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out)
 {
     struct device *dev = dev_ptr;
-    dma_addr_t dma = 0;
-    void *cpu;
+    struct page *page;
+    dma_addr_t dma;
 
     if (!dma_out || !cpu_out)
         return -EINVAL;
     if (dev) {
-        cpu = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
-        if (!cpu)
+        /* Allocate from normal memory and map under the device's widened
+         * streaming DMA mask rather than dma_alloc_coherent(). Probe keeps
+         * coherent_dma_mask at 32 bits for 32-bit DMA leases, so coherent
+         * page-table pages pull from ZONE_DMA32 and exhaust it under large
+         * multi-GPU cudaHostRegister mappings. GPU MMU walks only read PDEs
+         * and PTEs, and nv_rs_uvm_write64_for_dev() brackets every entry
+         * update with dma_sync_single_for_{cpu,device}(..., DMA_TO_DEVICE). */
+        page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!page)
             return -ENOMEM;
-        memset(cpu, 0, PAGE_SIZE);
+        dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_TO_DEVICE);
+        if (dma_mapping_error(dev, dma)) {
+            __free_page(page);
+            return -ENOMEM;
+        }
         *dma_out = (u64)dma;
-        *cpu_out = cpu;
+        *cpu_out = page_address(page);
         return 0;
     }
     return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
@@ -219,10 +232,12 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
     struct device *dev = dev_ptr;
     if (!cpu_ptr)
         return;
-    if (dev)
-        dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
-    else
+    if (dev) {
+        dma_unmap_page(dev, (dma_addr_t)dma_addr, PAGE_SIZE, DMA_TO_DEVICE);
+        __free_page(virt_to_page(cpu_ptr));
+    } else {
         free_page((unsigned long)cpu_ptr);
+    }
 }
 
 int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
@@ -410,12 +425,21 @@ void nv_rs_uvm_free_pt_page(void *cpu_ptr)
     free_page((unsigned long)cpu_ptr);
 }
 
-void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val)
+void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 offset, u64 val)
 {
-    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64)) {
-        smp_wmb();
-        WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
-    }
+    struct device *dev = dev_ptr;
+
+    if (!cpu_ptr || offset > PAGE_SIZE - sizeof(u64))
+        return;
+    if (dev)
+        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
+                                sizeof(u64), DMA_TO_DEVICE);
+    smp_wmb();
+    WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
+    if (dev)
+        dma_sync_single_for_device(dev, (dma_addr_t)(dma_addr + offset),
+                                   sizeof(u64), DMA_TO_DEVICE);
 }
 
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
