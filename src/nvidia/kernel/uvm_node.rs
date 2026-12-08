@@ -24,8 +24,14 @@ unsafe extern "C" {
         dev_ptr: *mut c_void,
         dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
+        coherent_out: *mut bool,
     ) -> i32;
-    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
+    fn nv_rs_uvm_free_pt_page_for_dev(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        coherent: bool,
+    );
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
@@ -35,6 +41,7 @@ unsafe extern "C" {
         dev_ptr: *mut c_void,
         cpu_ptr: *mut c_void,
         dma_addr: u64,
+        coherent: bool,
         offset: u32,
         val: u64,
     );
@@ -83,6 +90,7 @@ struct PtPage {
     /// page table (level 4): stock keeps no `entries[]` at the PTE depth either (:528-529).
     children: *mut u32,
     level: u8,
+    coherent: bool,
 }
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
@@ -148,7 +156,10 @@ impl SysmemPageTree {
         };
         let mut phys = 0u64;
         let mut cpu: *mut c_void = ptr::null_mut();
-        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+        let mut coherent = false;
+        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent) }
+            != 0
+        {
             free_children(children);
             return None;
         }
@@ -157,8 +168,9 @@ impl SysmemPageTree {
             cpu,
             children,
             level,
+            coherent,
         }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
             free_children(children);
             return None;
         };
@@ -232,7 +244,7 @@ impl SysmemPageTree {
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
             }
             free_children(page.children);
         }
@@ -281,7 +293,9 @@ impl SysmemPageTree {
 
     fn write64(&self, page_idx: usize, offset: u32, val: u64) {
         if let Some(page) = self.pages.as_slice().get(page_idx) {
-            unsafe { nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, offset, val) };
+            unsafe {
+                nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
+            };
         }
     }
 
