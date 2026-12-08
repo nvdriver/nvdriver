@@ -221,8 +221,8 @@ impl OsMemory for CaptureOs {
         NvStatus(0)
     }
     fn flush_gpu_cache(&mut self, _: u32) {}
-    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
-        Ok(self.address)
+    fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<(u64, u64), NvStatus> {
+        Ok((self.address, 0))
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
     fn kernel_write(&mut self, _: u32, _: OsToken, _: u64, _: &[u8]) -> NvStatus {

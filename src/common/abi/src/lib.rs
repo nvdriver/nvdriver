@@ -33,6 +33,18 @@ impl NvStatus {
     pub const NOT_SUPPORTED: Self = Self(0x56);
     pub const STATE_IN_USE: Self = Self(0x63);
 }
+/// A BAR1 window lease. `offset` is within BAR1, `io_phys` the bus address the
+/// kernel mapping uses, and `bytes` the leased length. The C caller stores it and
+/// hands it back verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Bar1Lease {
+    pub gpu: u32,
+    pub offset: u64,
+    pub io_phys: u64,
+    pub bytes: u64,
+}
+
 pub const RM_CONTROL_IOCTL: u32 = 0xc020462a;
 pub const RM_ALLOC_IOCTL: u32 = 0xc030462b;
 pub const RM_FREE_IOCTL: u32 = 0xc0104629;

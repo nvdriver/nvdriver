@@ -20,6 +20,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use nv_rs_core::gpu::bar1_pages::{Bar1Pages, Render, PAGES, PAGE_SHIFT, REGIONS, REGION_SHIFT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
 
@@ -44,6 +45,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_flush(pci: *mut c_void) -> i32;
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
@@ -138,6 +140,13 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// BAR1 shorter than video memory: what the 64 KiB pages from BAR1 `bar1_mapped` on show, the PD0 page, and the
+    /// tables of 64 KiB pages (0x100 bytes per 2 MiB, in the order of the regions) to change that.
+    bar1_pages: Bar1Pages<{ PAGES }>,
+    bar1_pd0: u64,
+    bar1_tables: u64,
+    /// The 2 MiB after the pages, kept for `zero`: where they are in BAR1. 0: no pages.
+    bar1_spare: u64,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
     /// answers.
     pub ce_class_db: bool,
@@ -764,6 +773,33 @@ impl Ga10xMem {
         }
         self.bar1_mapped = vram;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
+        // Not when the window reaches the page tables at the top of video memory: they are written through it (below).
+        if len < self.info.fb_length && self.int_top > vram {
+            // All of it but the last 2 MiB follows the mappings (`bar1_take`), as far as `REGIONS` go; without that only
+            // the lowest `vram` bytes could be mapped. The last 2 MiB are kept for `zero`.
+            let spare = vram.saturating_sub(1 << REGION_SHIFT);
+            let pages = spare.min((REGIONS as u64) << REGION_SHIFT);
+            let tables = (pages >> REGION_SHIFT) * 0x100;
+            if let Some(at) = (pages != 0)
+                .then(|| self.alloc(tables.next_multiple_of(0x1000), 0x1000))
+                .flatten()
+            {
+                self.bar1_mapped = spare - pages;
+                self.bar1_pd0 = pd0;
+                self.bar1_tables = at;
+                self.bar1_pages
+                    .init((pages >> PAGE_SHIFT) as usize, self.bar1_mapped);
+                self.bar1_spare = spare;
+                crate::ga10x_gsp::note(
+                    self.regs.0,
+                    b"BAR1 window: 64 KiB pages (BAR1 offset, bytes, tables)\0",
+                    self.bar1_mapped,
+                    pages,
+                    at,
+                    0,
+                );
+            }
+        }
         if self.int_top <= vram {
             let wc_rc = unsafe {
                 nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
@@ -791,20 +827,134 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Zeroes newly allocated video memory (4-byte aligned, typically 4 KiB granular): it may hold
-    /// what another process left there, and programs rely on it being zero. Uses the fast 1:1 BAR1
-    /// window for the prefix below `bar1_mapped` and falls back to the verified BAR0/PRAMIN window
-    /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
+    /// Where in BAR1 the video memory `[phys, phys + bytes)` is: in the 1:1 part, or in pages that show it, which are
+    /// pointed there if need be. `bar1_give` ends the use.
     #[inline(never)]
-    pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        fw::zero_vram_range(
-            phys,
-            bytes,
-            self.bar1_mapped,
-            EINVAL,
-            |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
-            |at, len| self.fill(at, 0, len),
-        )
+    pub fn bar1_take(&mut self, phys: u64, bytes: u64) -> Result<u64, i32> {
+        let end = phys.checked_add(bytes).ok_or(EINVAL)?;
+        if end <= self.bar1_mapped {
+            return Ok(phys);
+        }
+        if end > self.info.fb_length {
+            return Err(EINVAL);
+        }
+        let got = self.bar1_pages.get(phys, bytes).ok_or(ENOSPC)?;
+        let offset =
+            self.bar1_mapped + ((got.page as u64) << PAGE_SHIFT) + (phys & ((1 << PAGE_SHIFT) - 1));
+        if got.pointed {
+            if let Err(e) = self.bar1_render(got.page, got.pages) {
+                self.bar1_pages.forget(got.page, got.pages);
+                self.bar1_give(offset, bytes);
+                return Err(e);
+            }
+        }
+        Ok(offset)
+    }
+
+    /// Writes what the regions of the `pages` pages from `page` on now show to their PD0 entries and tables.
+    #[inline(never)]
+    fn bar1_render(&mut self, page: usize, pages: usize) -> Result<(), i32> {
+        // What was written through these pages before has to arrive before they move: inside the GPU a write to BAR0 can
+        // overtake one to BAR1.
+        // SAFETY: `self.regs.0` is the live PCI device's BAR0 mapping; the helper only
+        // flushes outstanding BAR1 writes through it.
+        let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let per = 1usize << (REGION_SHIFT - PAGE_SHIFT);
+        for r in page / per..=(page + pages - 1) / per {
+            let va = self.bar1_mapped + ((r as u64) << REGION_SHIFT);
+            let entry = self.bar1_pd0 + (va >> REGION_SHIFT) * 16;
+            match self.bar1_pages.render(r) {
+                Render::Same => {}
+                Render::Big(pa) => {
+                    self.wr64(entry, self.pte(pa, false, 0, false, false));
+                    self.wr64(entry + 8, 0);
+                }
+                Render::Table { entries, point } => {
+                    let table = self.bar1_tables + (r as u64) * 0x100;
+                    for i in 0..per {
+                        if entries & (1 << i) != 0 {
+                            let pa = self.bar1_pages.address(r * per + i);
+                            self.wr64(table + 8 * i as u64, self.pte(pa, false, 0, false, false));
+                        }
+                    }
+                    if point {
+                        let [big, small] = if self.v3 {
+                            mmu_v3::make_dual_pde(Some((table, true)), None, false)
+                        } else {
+                            [((table >> 8) << 4) | 2, 0]
+                        };
+                        self.wr64(entry, big);
+                        self.wr64(entry + 8, small);
+                    }
+                }
+            }
+        }
+        let _ = self.rd32(self.bar1_pd0);
+        self.tlb_invalidate(0)
+    }
+
+    /// Points the `n` 2 MiB pages from BAR1 `va` on at the video memory from the 2 MiB around `phys` on.
+    #[inline(never)]
+    fn bar1_point(&self, va: u64, phys: u64, n: u64) -> Result<(), i32> {
+        // As in `bar1_render`.
+        // SAFETY: `self.regs.0` is the live PCI device's BAR0 mapping; the helper only
+        // flushes outstanding BAR1 writes through it.
+        let rc = unsafe { nv_rs_pci_bar1_flush(self.regs.0) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        for i in 0..n {
+            let frame = ((phys >> REGION_SHIFT) + i) << REGION_SHIFT;
+            let pte = self.pte(frame, false, 0, false, false);
+            self.wr64(self.bar1_pd0 + ((va >> REGION_SHIFT) + i) * 16, pte);
+        }
+        let _ = self.rd32(self.bar1_pd0);
+        self.tlb_invalidate(0)
+    }
+
+    /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the pages.
+    pub fn bar1_give(&mut self, offset: u64, bytes: u64) {
+        if let Some(o) = offset.checked_sub(self.bar1_mapped) {
+            self.bar1_pages.put(o, bytes);
+        }
+    }
+
+    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
+    /// rely on it being zero.
+    #[inline(never)]
+    pub fn zero(&mut self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
+        // In 16 MiB pieces that start on a multiple of that.
+        while let Some(mut len) = fw::bar1_zero_len(at, end, end) {
+            let window = match self.bar1_take(at, len) {
+                Ok(window) => Some(window),
+                // Not that many pages free in a row: the 2 MiB kept for this. The BAR0 window (`fill`) would take far
+                // longer, with every other client waiting.
+                Err(_) if self.bar1_spare != 0 => {
+                    let start = at % (1 << REGION_SHIFT);
+                    len = len.min((1 << REGION_SHIFT) - start);
+                    self.bar1_point(self.bar1_spare, at, 1)
+                        .ok()
+                        .map(|()| self.bar1_spare + start)
+                }
+                Err(_) => None,
+            };
+            let done = window.is_some_and(|window| {
+                // SAFETY: `self.regs.0` is the live PCI device; `window`/`len` are a
+                // BAR1 range this GPU's page table currently shows.
+                let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
+                self.bar1_give(window, len);
+                rc == 0
+            });
+            if !done {
+                self.fill(at, 0, len)?;
+            }
+            at += len;
+        }
+        Ok(())
     }
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
@@ -1217,13 +1367,7 @@ impl Ga10xMem {
         volatile: bool,
     ) -> Result<(), i32> {
         self.map4k_range_vram_flags_tracked(
-            root,
-            va,
-            phys_start,
-            pages_n,
-            kind,
-            read_only,
-            volatile,
+            root, va, phys_start, pages_n, kind, read_only, volatile,
         )
         .map_err(|(e, _)| e)
     }

@@ -1503,6 +1503,24 @@ int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
     return 0;
 #endif
 }
+/* Returns once every earlier write to BAR1 has arrived: a read does not overtake them. */
+int nv_rs_pci_bar1_flush(struct nv_rs_pci *p)
+{
+    if (!p) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    return -ENODEV;
+#else
+    void __iomem *va;
+
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    va = ioremap_wc(pci_resource_start(p->pdev, 1), PAGE_SIZE);
+    if (!va) return -ENOMEM;
+    nv_rs_pci_context_wc_flush();
+    (void)readl(va);
+    iounmap(va);
+    return 0;
+#endif
+}
 /* Zeroes BAR1 [offset, offset + bytes) through a mapping of its own. The read makes sure the writes have arrived. */
 int nv_rs_pci_bar1_zero(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
