@@ -3921,20 +3921,27 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fb_info_v2_with_arch_heap_opt(
+struct FbInfoKib {
+    ram_kib: u32,
+    heap_kib: u32,
+    free_kib: u32,
+    heap_base_kib: u32,
+    largest_free_kib: u32,
+    largest_base_kib: u32,
+    bar1_kib: u32,
+    bar1_avail_kib: u32,
+}
+
+/// KiB fields shared by the v1 and deprecated v2 `FB_GET_INFO` replies. Keeping
+/// one computation is what makes `vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info`
+/// meaningful: both replies clamp and subtract the same numbers.
+fn fb_info_kib(
     bars: &PciBars,
     usable_vram_bytes: u64,
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
-    topology: Option<FbTopology>,
-    params: &mut [u8],
-) -> NvStatus {
-    let count = get(params, 0) as usize;
-    if count == 0 || count > 128 {
-        return status::INVALID_ARGUMENT;
-    }
+) -> FbInfoKib {
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
@@ -3961,18 +3968,51 @@ fn fb_info_v2_with_arch_heap_opt(
         0x200_0000
     };
     let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    FbInfoKib {
+        ram_kib,
+        heap_kib,
+        free_kib,
+        heap_base_kib,
+        largest_free_kib,
+        largest_base_kib,
+        bar1_kib,
+        bar1_avail_kib,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fb_info_v2_with_arch_heap_opt(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    heap_stats: Option<(u64, u64, u64)>,
+    topology: Option<FbTopology>,
+    params: &mut [u8],
+) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 {
+        return status::INVALID_ARGUMENT;
+    }
+    let info = fb_info_kib(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        heap_stats,
+    );
     let mut first_err: Option<NvStatus> = None;
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
         match fb_info_index_val(
-            ram_kib,
-            heap_kib,
-            free_kib,
-            heap_base_kib,
-            largest_free_kib,
-            largest_base_kib,
-            bar1_kib,
-            bar1_avail_kib,
+            info.ram_kib,
+            info.heap_kib,
+            info.free_kib,
+            info.heap_base_kib,
+            info.largest_free_kib,
+            info.largest_base_kib,
+            info.bar1_kib,
+            info.bar1_avail_kib,
             topology,
             idx,
         ) {
@@ -4026,44 +4066,25 @@ fn fb_info_v1_with_stats(
     if count == 0 || count > 128 || nested.len() < 8 * count {
         return status::INVALID_ARGUMENT;
     }
-    let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
-        (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
-    } else if bars.bar1_size >= (1u64 << 30) {
-        (bars.bar1_size >> 10) as u32
-    } else {
-        0x200_0000 // 32 GiB in KiB
-    };
-    let heap_kib = match explicit_heap_bytes {
-        Some(heap_bytes) => (heap_bytes >> 10).min(u64::from(ram_kib)) as u32,
-        None => ram_kib.saturating_sub(0x4_4780),
-    };
-    let free_kib = heap_kib.saturating_sub((allocated_vram_bytes >> 10) as u32);
-    let (heap_base_kib, largest_free_kib, largest_base_kib) = match heap_stats {
-        Some((heap_base, largest_sz, largest_base)) => (
-            (heap_base >> 10) as u32,
-            (largest_sz >> 10).min(u64::from(free_kib)) as u32,
-            (largest_base >> 10) as u32,
-        ),
-        None => (0, free_kib, 0),
-    };
-    let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
-        (bars.bar1_size >> 10) as u32
-    } else {
-        0x200_0000
-    };
-    let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    let info = fb_info_kib(
+        bars,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        heap_stats,
+    );
     let mut first_err: Option<NvStatus> = None;
     for i in 0..count {
         let idx = get(nested, 8 * i);
         match fb_info_index_val(
-            ram_kib,
-            heap_kib,
-            free_kib,
-            heap_base_kib,
-            largest_free_kib,
-            largest_base_kib,
-            bar1_kib,
-            bar1_avail_kib,
+            info.ram_kib,
+            info.heap_kib,
+            info.free_kib,
+            info.heap_base_kib,
+            info.largest_free_kib,
+            info.largest_base_kib,
+            info.bar1_kib,
+            info.bar1_avail_kib,
             topology,
             idx,
         ) {
