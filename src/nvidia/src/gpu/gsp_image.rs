@@ -970,4 +970,40 @@ mod tests {
         }
         assert!(gsp_chips > 0, "the chip table must contain GSP chips");
     }
+
+    /// Firmware is external input: deterministic mutations must never panic the
+    /// parser or the section lookups, whatever they return.
+    #[test]
+    fn mutated_gsp_elfs_never_panic() {
+        let raw = build_fake_gsp_elf();
+        let check = |bytes: &[u8]| {
+            if let Ok(fw) = GspFirmware::parse(bytes) {
+                let _ = fw.section_count();
+                for name in [
+                    ".fwimage",
+                    ".fwversion",
+                    ".fwsignature_tu10x",
+                    ".shstrtab",
+                    "",
+                    "x",
+                ] {
+                    let _ = fw.section(name);
+                }
+            }
+        };
+        for i in 0..raw.len() {
+            let mut bad = raw.clone();
+            bad[i] ^= 0xff;
+            check(&bad);
+        }
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..10_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let at = (state as usize) % raw.len();
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut bad = raw.clone();
+            bad[at] ^= (state as u8) | 1;
+            check(&bad);
+        }
+    }
 }
