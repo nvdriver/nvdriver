@@ -109,7 +109,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             abi.write_text("pub const X: u32 = 1;\n", encoding="utf-8")
             core.write_text("pub const Y: u32 = 2;\n", encoding="utf-8")
             blob.write_bytes(b"BLOB0001")
-            out_dir = root / "v3-deadbeef"
+            out_dir = root / f"v{mod.RECEIPT_VERSION}-deadbeef"
             out_dir.mkdir()
             for name in mod.OUTPUT_NAMES:
                 (out_dir / name).write_bytes(b"rlib-ok!")
@@ -484,6 +484,72 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
             )
             self.assertNotEqual(artifact_c, artifact_a)
+
+            # Upgrade case: a legacy v3 receipt that recorded resolved symlink
+            # targets must be rejected even while the original targets remain
+            # intact on disk and rs_manifest still matches.
+            dir_link.unlink()
+            dir_link.symlink_to(ext_a)
+            blob_link.unlink()
+            blob_link.symlink_to(blob_b)
+            upgrade_cache = root / "target/host-rlib-upgrade"
+            v3_dir = upgrade_cache / "v3-legacy"
+            shutil.copytree(artifact_a, v3_dir)
+            v3_inputs = dict(receipt_a["inputs"])
+            v3_inputs[str(blob_a.resolve())] = v3_inputs.pop("src/nvidia/src/blob.bin")
+            v3_inputs[str((ext_a / "data.bin").resolve())] = v3_inputs.pop(
+                "src/nvidia/src/symdir/data.bin"
+            )
+            v3_receipt = receipt_a | {"version": 3, "inputs": v3_inputs}
+            (v3_dir / "receipt.json").write_text(
+                json.dumps(v3_receipt), encoding="utf-8"
+            )
+            (upgrade_cache / "latest.json").write_text(
+                json.dumps({"current": v3_dir.name}), encoding="utf-8"
+            )
+            self.assertNotEqual(
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        "--verify-only",
+                        "--out-dir",
+                        str(v3_dir),
+                        "--rustc",
+                        str(rustc),
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                ).returncode,
+                0,
+            )
+            upgraded = Path(
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        "--out-dir",
+                        str(upgrade_cache),
+                        "--rustc",
+                        str(rustc),
+                    ],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+            )
+            self.assertNotEqual(upgraded, v3_dir)
+            self.assertTrue(upgraded.name.startswith(f"v{mod.RECEIPT_VERSION}-"))
+            upgraded_receipt = json.loads(
+                (upgraded / "receipt.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(upgraded_receipt["version"], mod.RECEIPT_VERSION)
+            self.assertEqual(
+                upgraded_receipt["inputs"]["src/nvidia/src/blob.bin"],
+                mod.sha256_file(blob_b),
+            )
 
     def test_mid_build_added_rs_file_refuses_stale_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:

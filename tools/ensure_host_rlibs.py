@@ -18,7 +18,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-RECEIPT_VERSION = 3
+RECEIPT_VERSION = 4
 COMMON_FLAGS = (
     "--edition=2024",
     "-D",
