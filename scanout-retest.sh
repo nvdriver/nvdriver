@@ -517,8 +517,17 @@ if [[ -z $REPORT_DIR ]]; then
     REPORT_DIR="$SCRATCH_DIR/run-$(date +%Y%m%d-%H%M%S)"
 fi
 mkdir -p "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
-# Stage 2/3 run as jam and must write the screenshot here.
-(( DRY_RUN )) || chmod 0777 "$REPORT_DIR"
+# The run directory holds root-executed helper binaries and root-owned logs, so
+# it must never be writable by other accounts.  Stage 2/3 run as the invoking
+# user and still need to drop the screenshot in, so hand the directory to that
+# user instead of widening the mode: root keeps full access regardless, and no
+# other local account can replace the binaries we execute from here.
+if (( ! DRY_RUN )); then
+    if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+        chown "$SUDO_USER" "$REPORT_DIR" || die "cannot chown $REPORT_DIR" 1
+    fi
+    chmod 0700 "$REPORT_DIR" || die "cannot chmod $REPORT_DIR" 1
+fi
 
 exec > >(tee -a "$REPORT_DIR/report.txt") 2>&1
 
