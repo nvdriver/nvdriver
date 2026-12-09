@@ -7283,26 +7283,52 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
-/// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
-/// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
-/// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
+/// There is a BAR1 path for `owner`'s video memory `[vram_off, vram_off + len)`: a GA10x owner can lease a dynamic
+/// window page, and a V100's nvdriver identity window is used as far as `bar1_identity_bytes` says. Pure check; takes
+/// no lease.
 #[inline(never)]
-pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+pub(crate) fn ga10x_peer_bar1_available(local: u32, owner: u32, vram_off: u64, len: u64) -> bool {
+    if !ga10x_gpu(local) && !ga10x_gpu(owner) {
+        return false;
+    }
+    let Some(end) = vram_off.checked_add(len) else {
+        return false;
+    };
+    if let Some(g) = ga10x::get(owner) {
+        return end <= g.mem.info.fb_length;
+    }
+    end <= crate::rmapi_node::bar1_identity_bytes(owner)
+        && unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.is_some()
+}
+
+/// Takes the BAR1 window for `owner`'s video memory `[vram_off, vram_off + len)`: a keyed lease in the owner's dynamic
+/// window, or a `LeaseKey::NONE` lease over its identity window. Give it back with [`bar1_give_lease`] when the local
+/// mapping ends. `None`: not such a pair, or outside the window.
+#[inline(never)]
+pub(crate) fn ga10x_peer_bar1_take(
+    local: u32,
+    owner: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<Result<nv_rs_abi::Bar1Lease, nv_rs_abi::NvStatus>> {
     if !ga10x_gpu(local) && !ga10x_gpu(owner) {
         return None;
     }
-    let end = vram_off.checked_add(len)?;
-    if let Some(g) = ga10x::get(owner) {
-        if end > g.mem.bar1_mapped {
-            return None;
-        }
-        return Some(g.mem.bar1_phys + vram_off);
+    if ga10x::get(owner).is_some() {
+        return bar1_take_lease(owner, vram_off, len);
     }
+    let end = vram_off.checked_add(len)?;
     if end > crate::rmapi_node::bar1_identity_bytes(owner) {
         return None;
     }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    let base = unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }?;
+    Some(Ok(nv_rs_abi::Bar1Lease {
+        gpu: owner,
+        key: nv_rs_abi::LeaseKey::NONE.0,
+        offset: vram_off,
+        io_phys: base + vram_off,
+        bytes: len,
+    }))
 }
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----

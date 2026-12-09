@@ -16,6 +16,7 @@ use nv_rs_core::uvm::va_space::{
     GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::uvm::peer_lease::{PeerLease, PeerLeases};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -118,6 +119,10 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
+    /// Keyed BAR1 leases held by this space's peer mappings, released as their local
+    /// ranges are unmapped. Allocated on first use (a pointer keeps the tree small
+    /// enough to copy without a `memcpy`).
+    peer_leases: *mut PeerLeases,
 }
 
 impl SysmemPageTree {
@@ -133,6 +138,55 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+            peer_leases: ptr::null_mut(),
+        }
+    }
+
+    /// The peer lease list, allocated zeroed on first use.
+    fn peer_leases_mut(&mut self) -> Option<&mut PeerLeases> {
+        if self.peer_leases.is_null() {
+            let raw = unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<PeerLeases>()) }
+                .cast::<PeerLeases>();
+            if raw.is_null() {
+                return None;
+            }
+            // `kvzalloc` zeroes the allocation, and all-zero `PeerLeases` is the
+            // empty list (integer fields, `len == 0`); building it on the stack
+            // would emit a 16 KiB frame and a `memcpy`.
+            self.peer_leases = raw;
+        }
+        // SAFETY: the pointer was allocated above and lives until `destroy`.
+        Some(unsafe { &mut *self.peer_leases })
+    }
+
+    fn peer_leases_len(&self) -> usize {
+        if self.peer_leases.is_null() {
+            0
+        } else {
+            // SAFETY: a non-null list lives until `destroy`.
+            unsafe { (*self.peer_leases).len() }
+        }
+    }
+
+    /// Releases the leases added at or after `keep` (a failed map's rollback).
+    fn release_peer_leases_from(&mut self, keep: usize) {
+        if !self.peer_leases.is_null() {
+            // SAFETY: a non-null list lives until `destroy`.
+            unsafe {
+                (*self.peer_leases)
+                    .release_from(keep, crate::rmapi_node::release_bar1_lease);
+            }
+        }
+    }
+
+    /// Releases every lease whose local range the unmap fully covered.
+    fn release_peer_leases_range(&mut self, base: u64, length: u64) {
+        if !self.peer_leases.is_null() {
+            // SAFETY: a non-null list lives until `destroy`.
+            unsafe {
+                (*self.peer_leases)
+                    .release_range(base, length, crate::rmapi_node::release_bar1_lease);
+            }
         }
     }
 
@@ -241,6 +295,14 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self) {
+        if !self.peer_leases.is_null() {
+            // SAFETY: the list was allocated by `peer_leases_mut` and is freed once.
+            unsafe {
+                (*self.peer_leases).release_all(crate::rmapi_node::release_bar1_lease);
+                nv_rs_uvm_kvfree(self.peer_leases.cast());
+            }
+            self.peer_leases = ptr::null_mut();
+        }
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
@@ -1010,14 +1072,12 @@ impl Backend for KernelUvmBackend {
                         }
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::ga10x_peer_bar1(
+                            if crate::gsp_route::ga10x_peer_bar1_available(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,
                                 seg_len,
-                            )
-                            .is_some()
-                            {
+                            ) {
                                 return Ok(());
                             }
                             if peer_id.is_none() {
@@ -1036,6 +1096,7 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = preflight {
                 return Ok(st);
             }
+            let leases_before = tree.peer_leases_len();
             let mut wrote_non_bar1 = false;
             let mut mapped_bytes = 0u64;
             let map_res = unsafe {
@@ -1049,19 +1110,43 @@ impl Backend for KernelUvmBackend {
                         // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
                         if is_peer_vram {
-                            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
+                            if let Some(taken) = crate::gsp_route::ga10x_peer_bar1_take(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,
                                 seg_len,
                             ) {
-                                let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
-                                return if st == status::OK {
-                                    mapped_bytes = mapped_bytes.saturating_add(seg_len);
-                                    Ok(())
-                                } else {
-                                    Err(st)
-                                };
+                                let lease = taken?;
+                                let st = map_peer_bar1(
+                                    tree,
+                                    base + cur,
+                                    lease.io_phys,
+                                    seg_len,
+                                    attributes,
+                                );
+                                if st != status::OK {
+                                    crate::rmapi_node::release_bar1_lease(lease);
+                                    return Err(st);
+                                }
+                                if lease.key() != nv_rs_abi::LeaseKey::NONE {
+                                    let va = base + cur;
+                                    let peer = PeerLease {
+                                        va,
+                                        end: va.saturating_add(seg_len),
+                                        remaining: seg_len,
+                                        lease,
+                                    };
+                                    let Some(leases) = tree.peer_leases_mut() else {
+                                        crate::rmapi_node::release_bar1_lease(lease);
+                                        return Err(status::NO_MEMORY);
+                                    };
+                                    if !leases.push(peer) {
+                                        crate::rmapi_node::release_bar1_lease(lease);
+                                        return Err(status::NO_MEMORY);
+                                    }
+                                }
+                                mapped_bytes = mapped_bytes.saturating_add(seg_len);
+                                return Ok(());
                             }
                         }
                         let pid = if is_peer_vram {
@@ -1115,6 +1200,7 @@ impl Backend for KernelUvmBackend {
                     tree.unmap_range(base, mapped_bytes);
                     unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 }
+                tree.release_peer_leases_from(leases_before);
                 return Ok(st);
             }
             if wrote_non_bar1 {
@@ -1166,9 +1252,10 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            tree.release_peer_leases_range(base, length);
         }
         Ok(())
     }

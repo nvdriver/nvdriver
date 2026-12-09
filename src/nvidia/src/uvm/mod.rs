@@ -30,6 +30,7 @@ pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
 pub mod objects;
+pub mod peer_lease;
 pub mod perf_heuristics;
 pub mod pushbuffer;
 pub mod range_cursor;

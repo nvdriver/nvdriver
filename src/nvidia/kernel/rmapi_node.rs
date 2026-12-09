@@ -5957,7 +5957,7 @@ pub struct DmabufPin {
 const _: () = assert!(core::mem::size_of::<DmabufPin>() == 32);
 
 /// Returns a keyed BAR1 lease to the GPU; `LeaseKey::NONE` is a no-op.
-fn release_bar1_lease(lease: Bar1Lease) {
+pub(crate) fn release_bar1_lease(lease: Bar1Lease) {
     if lease.key() == LeaseKey::NONE {
         return;
     }
