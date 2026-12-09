@@ -39,7 +39,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "# env-dep:NV_FOO=bar=baz\n"
                 "# env-dep:NV_UNSET\n"
                 "/tmp/job:1/out/lib.rlib: src/a.rs \\\n"
-                "  src/dir\\ with\\ space/b$$1.rs src/trail\\ \n"
+                "  src/dir\\ with\\ space/b$$1.rs src/hash\\#file.rs src/trail\\ \n"
                 "src/a.rs:\n",
                 encoding="utf-8",
             )
@@ -48,11 +48,45 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 deps,
                 {
                     (ROOT / "src/a.rs").resolve(),
-                    (ROOT / "src/dir with space/b$1.rs").resolve(),
+                    (ROOT / "src/dir with space/b$$1.rs").resolve(),
+                    (ROOT / "src/hash\\#file.rs").resolve(),
                     (ROOT / "src/trail ").resolve(),
                 },
             )
             self.assertEqual(env_deps, {"NV_FOO": "bar=baz", "NV_UNSET": None})
+
+    def test_parse_dep_info_matches_real_rustc_producer(self) -> None:
+        rustc = mod.resolve_rustc(None)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for dirname in ("dir$$name", r"dir\#hash", "dir with spaces", "dir:colon"):
+                with self.subTest(dirname=dirname):
+                    d = base / dirname
+                    d.mkdir()
+                    src = d / "lib.rs"
+                    src.write_text("pub fn probe() -> u32 { 1 }\n", encoding="utf-8")
+                    out = d / "libprobe.rlib"
+                    dep = d / "libprobe.d"
+                    subprocess.run(
+                        [
+                            str(rustc),
+                            "--edition=2024",
+                            "--crate-name",
+                            "probe",
+                            "--crate-type=rlib",
+                            f"--emit=dep-info={dep},link",
+                            str(src),
+                            "-o",
+                            str(out),
+                        ],
+                        cwd=d,
+                        check=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    deps, _ = mod.parse_dep_info(dep)
+                    self.assertIn(src.resolve(), deps)
 
     def test_receipt_invalidation_on_content_tampered_output_env_and_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:

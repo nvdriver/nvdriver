@@ -124,12 +124,10 @@ def parse_dep_info(dep_file: Path) -> tuple[set[Path], dict[str, str | None]]:
         i = 0
         while i < len(rhs):
             ch = rhs[i]
-            if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] in (" ", "\t", "\\", ":", "#"):
-                buf.append(rhs[i + 1])
-                i += 2
-                continue
-            if ch == "$" and i + 1 < len(rhs) and rhs[i + 1] == "$":
-                buf.append("$")
+            # rustc dep-info only escapes spaces as "\ "; literal "$$", "\#",
+            # and backslashes not preceding a space are emitted verbatim.
+            if ch == "\\" and i + 1 < len(rhs) and rhs[i + 1] == " ":
+                buf.append(" ")
                 i += 2
                 continue
             if ch in (" ", "\t"):
@@ -260,9 +258,21 @@ def verify_receipt_dir(
     return True
 
 
-def snapshot_source_hashes() -> dict[Path, str]:
-    """Hash crate source trees before compilation to detect mid-build edits."""
-    snap: dict[Path, str] = {}
+def _file_snapshot(path: Path) -> tuple[str, int, int, int, int, int]:
+    st = path.stat()
+    return (
+        sha256_file(path),
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+    )
+
+
+def snapshot_source_hashes() -> dict[Path, tuple[str, int, int, int, int, int]]:
+    """Snapshot source hashes and inode/timestamps before compilation to detect mid-build edits."""
+    snap: dict[Path, tuple[str, int, int, int, int, int]] = {}
     for tree in (ROOT / "src/common/abi/src", ROOT / "src/nvidia/src"):
         if not tree.is_dir():
             continue
@@ -271,7 +281,7 @@ def snapshot_source_hashes() -> dict[Path, str]:
                 if not path.is_file():
                     continue
                 resolved = path.resolve()
-                snap[resolved] = sha256_file(resolved)
+                snap[resolved] = _file_snapshot(resolved)
             except OSError:
                 continue
     return snap
@@ -382,16 +392,16 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                 if not dep.is_file():
                     mutated = True
                     break
-                post_hash = sha256_file(dep)
-                pre_hash = pre_hashes.get(dep)
-                if pre_hash is not None:
-                    if post_hash != pre_hash:
+                post_snap = _file_snapshot(dep)
+                pre_snap = pre_hashes.get(dep)
+                if pre_snap is not None:
+                    if post_snap != pre_snap:
                         mutated = True
                         break
-                elif dep.stat().st_mtime_ns >= build_start_ns - 50_000_000:
+                elif max(post_snap[3], post_snap[4]) >= build_start_ns - 50_000_000:
                     mutated = True
                     break
-                inputs[input_key(dep)] = post_hash
+                inputs[input_key(dep)] = post_snap[0]
 
             if mutated:
                 if attempt == 0:
