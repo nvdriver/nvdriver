@@ -21,6 +21,7 @@
 #include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/ioctl.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -77,6 +78,9 @@ extern u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device
 					  u64 offset, u64 limit);
 extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel,
 					 u32 h_ctxdma);
+extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client, u32 h_class,
+					    u32 h_instance);
+extern void nv_rs_irq_stats_dump(void);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
 					     u32 mig_device);
@@ -314,18 +318,17 @@ module_param(max_alloc_mb, uint, 0644);
 MODULE_PARM_DESC(max_alloc_mb,
 		 "Maximum single KMS/GEM buffer allocation in MiB (default 512)");
 
-/* Stop the NvDisplay front-end push-buffer client before the display channels
- * and the memory they point at are released.  nouveau does the equivalent in
- * r535_chan_fini() -> r535_disp_chan_set_pushbuf(..., NULL) -> valid = 0; without
- * it the PBDMA keeps a live descriptor into the display instance memory of the
- * GSP-RM instance we are about to unload, and the next driver (stock nvidia)
- * either times out allocating its own core channel (NV_ERR_TIMEOUT 0x65) or
- * never receives flip events.  Kept as a parameter so the effect can be A/B
- * tested on one boot. */
-static bool stop_pbclient = true;
-module_param(stop_pbclient, bool, 0644);
-MODULE_PARM_DESC(stop_pbclient,
-		 "Stop the display front-end push-buffer client at teardown (default 1)");
+/* Detach every display channel from its push buffer through GSP-RM before the
+ * client is freed.  nouveau does the same in r535_chan_fini() ->
+ * r535_disp_chan_set_pushbuf(..., NULL): the control
+ * NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER (0x20800a58) with
+ * nothing bound.  Freeing the root client instead destroys the channels
+ * without a per-channel destructor, leaving the FE push-buffer client armed
+ * against display instance memory that goes away with our GSP-RM instance. */
+static bool detach_pushbuf = true;
+module_param(detach_pushbuf, bool, 0644);
+MODULE_PARM_DESC(detach_pushbuf,
+		 "Detach display channels from their push buffer at teardown (default 1)");
 
 /* Exact rm_kernel_rmapi_op opcodes (580.178.04). */
 #define NV_RM_OP_FREE       0x00U
@@ -798,7 +801,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd,
 	return cmd.status;
 }
 
-static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
+static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
 	struct nv_rm_op_free_cmd cmd;
 
@@ -808,6 +811,7 @@ static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 	cmd.h_parent = h_parent;
 	cmd.h_old = h_old;
 	nv_rs_modeset_op(NULL, &cmd);
+	return cmd.status;
 }
 
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
@@ -1106,31 +1110,53 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	u32 disp_params = 0;
 	u32 st, h, head_count;
 	struct nv0073_get_num_heads_params heads_p;
+	ktime_t t_start = ktime_get(), t_mark = t_start;
+
+/* A second nvdriver load in the same boot spends four seconds somewhere
+ * between this entry and the first window push: name the calls that eat it,
+ * one line per stage, so the next run answers it from dmesg alone. */
+#define KMS_MARK(label) do {							\
+	ktime_t kms_now = ktime_get();						\
+	pr_info("nvidia_rs_modeset: display session mark %s %lld ms (total %lld ms)\n", \
+		(label), ktime_to_ms(ktime_sub(kms_now, t_mark)),		\
+		ktime_to_ms(ktime_sub(kms_now, t_start)));			\
+	t_mark = kms_now;							\
+} while (0)
+
+	/* One line at entry: without it a silent early return in this function is
+	 * indistinguishable from "channels were never attempted" in dmesg, which
+	 * is exactly the ambiguity the teardown A/B experiment ran into. */
+	pr_info("nvidia_rs_modeset: display session init: gpu_id=%u dev_inst=%u core_class=0x%x win_class=0x%x display_present=%u disp_bar0=%u\n",
+		dev->gpu_id, dev_inst, dev->caps.core_channel_class,
+		dev->caps.window_channel_class, dev->caps.display_present,
+		dev->disp_bar0 ? 1U : 0U);
 
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
 	if (st != 0 || h_client == 0)
-		return;
+		goto done;
 	dev->h_client = h_client;
+	KMS_MARK("root-client");
 
 	/* Device (0x0080): bind to the exact device instance matching dev->gpu_id. */
 	memset(dev_params, 0, sizeof(dev_params));
 	memcpy(dev_params, &dev_inst, sizeof(dev_inst));
 	st = kms_rm_alloc(h_client, h_client, NV_KMS_H_DEVICE, 0x0080U, dev_params);
 	if (st != 0)
-		return;
+		goto done;
 
 	/* Subdevice (0x2080). */
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
 			  0x2080U, &sub_params);
 	if (st != 0)
-		return;
+		goto done;
+	KMS_MARK("device+subdevice");
 
 	/* NV04_DISPLAY_COMMON (0x0073) -> routed to GSP-RM on Turing-Blackwell. */
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON,
 			  0x0073U, NULL);
 	if (st != 0)
-		return;
+		goto done;
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
@@ -1142,6 +1168,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		(void)kms_rm_alloc(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER,
 				   dev->caps.sf_user_class, NULL);
 	}
+	KMS_MARK("display-class-objects");
 
 	/* Query hardware head count via NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS. */
 	memset(&heads_p, 0, sizeof(heads_p));
@@ -1151,6 +1178,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	if (st == 0 && heads_p.num_heads > 0 && heads_p.num_heads <= NV_RS_KMS_MAX_HEADS)
 		dev->num_heads = heads_p.num_heads;
 	dev->boot_display_mask = kms_get_boot_displays(h_client);
+	KMS_MARK("num-heads+boot-displays");
 
 	head_count = dev->num_heads ? dev->num_heads : dev->caps.max_heads;
 	if (head_count == 0 || head_count > NV_RS_KMS_MAX_HEADS)
@@ -1170,6 +1198,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					   NV_KMS_H_SYNC_PB_MEM, 0, 0,
 					   dev->notify_pb.size - 1) == 0)
 		dev->notify_ready = true;
+	else if (dev->caps.display_present)
+		pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed\n");
+	KMS_MARK("notifier-ctxdma");
 
 	/* Allocate DMA-coherent Core + per-head Window & CursorImm channels on display GPUs. */
 	if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
@@ -1190,9 +1221,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			ch_p.channel_instance = 0;
 			ch_p.h_object_buffer = NV_KMS_H_CORE_PB_CTX;
 			ch_p.p_control = dev->core_pb.dma_addr;
-			if (kms_rm_alloc_sized(h_client, NV_KMS_H_NVDISPLAY, NV_KMS_H_CORE_CH,
-					       dev->caps.core_channel_class,
-					       &ch_p, sizeof(ch_p)) == 0) {
+			st = kms_rm_alloc_sized(h_client, NV_KMS_H_NVDISPLAY, NV_KMS_H_CORE_CH,
+						dev->caps.core_channel_class,
+						&ch_p, sizeof(ch_p));
+			KMS_MARK("core-channel-alloc");
+			if (st == 0) {
 				/* Program the core window bounds the engine needs before
 				 * any window channel runs (nouveau corec57d_init()). */
 				if (dev->notify_ready && dev->disp_bar0 &&
@@ -1254,6 +1287,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 
 						dev->win_ready[h] = true;
 						dev->hw_channels_ready = true;
+						KMS_MARK("win-channel-alloc");
 						/* The window channel may inherit a non-zero GET
 						 * from the previous owner of the physical
 						 * channel (stock driver).  Align the software
@@ -1328,11 +1362,31 @@ win_crc_notifier:
 							dev->cursor_ready[h] = true;
 					}
 				}
+			} else {
+				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
+		} else {
+			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed\n");
 		}
+	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
+		   dev->caps.window_channel_class != 0) {
+		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
+	}
+
+	for (h = 0; h < head_count; h++) {
+		if (!dev->win_ready[h])
+			pr_warn("nvidia_rs_modeset: win ch %u not allocated\n", h);
 	}
 
 	dev->rm_disp_ready = true;
+
+done:
+	pr_info("nvidia_rs_modeset: display session init done: h_client=0x%x notify=%u core=%u win=%u%u%u%u rc=0x%x\n",
+		dev->h_client, dev->notify_ready, dev->hw_channels_ready,
+		dev->win_ready[0] ? 1U : 0U, dev->win_ready[1] ? 1U : 0U,
+		dev->win_ready[2] ? 1U : 0U, dev->win_ready[3] ? 1U : 0U, st);
+	KMS_MARK("done");
+#undef KMS_MARK
 }
 
 static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev)
@@ -1677,14 +1731,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
 			u32 addr_before = readl(dev->disp_fe + 0x10014U);
 
-			if (stop_pbclient) {
-				writel(0U, dev->disp_fe + 0x10010U);
-				writel(0U, dev->disp_fe + 0x10014U);
-				/* Read back: the write is posted only once the
-				 * register returns the new value. */
-				(void)readl(dev->disp_fe + 0x10014U);
-				usleep_range(200, 500);
-			}
+			writel(0U, dev->disp_fe + 0x10010U);
+			writel(0U, dev->disp_fe + 0x10014U);
+			/* Read back: the write is posted only once the
+			 * register returns the new value. */
+			(void)readl(dev->disp_fe + 0x10014U);
+			usleep_range(200, 500);
 			pr_info("nvidia_rs_modeset: teardown FE pbclient cfg 0x%08x->0x%08x addr 0x%08x->0x%08x\n",
 				cfg_before,
 				readl(dev->disp_fe + 0x10010U),
@@ -1692,6 +1744,27 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				readl(dev->disp_fe + 0x10014U));
 		}
 	}
+
+	/* Vblank provenance: hw counts interrupts delivered by the engine
+	 * through nv_rs_modeset_irq, sw counts deliveries made by the synthetic
+	 * timer in kms_vblank_deliver_work().  hw == sw means every flip
+	 * completion we reported came from the fallback timer, not from the
+	 * display engine.  Logged outside the disp_bar0 block so it also shows
+	 * up for virtual display sessions. */
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_kms_head_state *hs = &dev->heads[i];
+
+		pr_info("nvidia_rs_modeset: teardown vblank head %d hw=%llu sw=%u enabled=%d\n",
+			i,
+			(unsigned long long)atomic64_read(&hs->hw_vblank_seq),
+			hs->vblank_seq,
+			atomic_read(&hs->vblank_enabled));
+	}
+
+	/* Per-vector IRQ accounting for the same session: separates "the engine
+	 * never raised the display interrupt" from "it was raised and the top
+	 * half returned IRQ_NONE". */
+	nv_rs_irq_stats_dump();
 
 	if (dev->disp_fe) {
 		iounmap(dev->disp_fe);
@@ -1703,8 +1776,77 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		dev->disp_bar0 = NULL;
 	}
 
+	/* Unbind every display channel from its push buffer while both the
+	 * channel and the display instance memory it reads still exist. */
+	if (detach_pushbuf && dev->h_client != 0 && dev->rm_disp_ready) {
+		u32 rc;
+
+		rc = nv_rs_modeset_gsp_detach_pushbuf(dev->gpu_id, dev->h_client,
+						      dev->caps.core_channel_class, 0U);
+		pr_info("nvidia_rs_modeset: teardown detach core class=0x%x rc=0x%x\n",
+			dev->caps.core_channel_class, rc);
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (dev->win_ready[i]) {
+				rc = nv_rs_modeset_gsp_detach_pushbuf(
+					dev->gpu_id, dev->h_client,
+					dev->caps.window_channel_class, (u32)i);
+				pr_info("nvidia_rs_modeset: teardown detach win %d rc=0x%x\n", i, rc);
+			}
+			if (dev->cursor_ready[i]) {
+				rc = nv_rs_modeset_gsp_detach_pushbuf(
+					dev->gpu_id, dev->h_client,
+					dev->caps.cursor_channel_class, (u32)i);
+				pr_info("nvidia_rs_modeset: teardown detach cursor %d rc=0x%x\n", i, rc);
+			}
+		}
+	}
+
+	/* Free every display channel as its own RM object, the way upstream does
+	 * it (`r535_chan_fini` -> `nvkm_gsp_rm_free(&chan->rm.object)`).  Client
+	 * destroy cascades to the children, but the cascade is what leaves the
+	 * display engine wedged for the next driver: after a session that really
+	 * scanned out, the stock driver's own core-channel alloc (class 0xc57d)
+	 * fails with NV_ERR_TIMEOUT 0x65.  Channels are allocated with fixed
+	 * pseudo handles, so they can be freed by handle without a descriptor. */
+	if (dev->h_client != 0 && dev->rm_disp_ready) {
+		u32 rc;
+
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (dev->cursor_ready[i]) {
+				rc = kms_rm_free(dev->h_client, NV_KMS_H_NVDISPLAY,
+						 NV_KMS_H_CURSOR_CH_BASE + (u32)i);
+				pr_info("nvidia_rs_modeset: teardown free cursor %d rc=0x%x\n",
+					i, rc);
+			}
+			if (dev->win_ready[i]) {
+				rc = kms_rm_free(dev->h_client, NV_KMS_H_NVDISPLAY,
+						 NV_KMS_H_WIN_CH_BASE + (u32)i);
+				pr_info("nvidia_rs_modeset: teardown free win %d rc=0x%x\n",
+					i, rc);
+			}
+		}
+		if (dev->hw_channels_ready) {
+			rc = kms_rm_free(dev->h_client, NV_KMS_H_NVDISPLAY,
+					 NV_KMS_H_CORE_CH);
+			pr_info("nvidia_rs_modeset: teardown free core rc=0x%x\n", rc);
+		}
+	}
+
 	if (dev->h_client != 0) {
-		kms_rm_free(dev->h_client, 0, dev->h_client);
+		/* A channel still mid-flip made the cascading client destroy time
+		 * out (NV_ERR_TIMEOUT 0x65), and the client then stayed in GSP-RM
+		 * with its channels pinned.  The channels are freed explicitly
+		 * above; keep a retry here for the client object itself and log
+		 * the status so a leftover stays visible. */
+		u32 rc = 0, tries = 0;
+
+		for (tries = 0; tries < 40U; tries++) {
+			rc = kms_rm_free(dev->h_client, 0, dev->h_client);
+			if (rc != 0x65U)
+				break;
+			usleep_range(5000, 10000);
+		}
+		pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n", rc, tries);
 		dev->h_client = 0;
 	}
 	if (dev->core_pb.os_handle)

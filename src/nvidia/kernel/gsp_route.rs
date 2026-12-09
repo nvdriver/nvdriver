@@ -7732,6 +7732,46 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
+/// Detaches a display channel from its push buffer: `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER`
+/// (`0x2080_0a58`, 56 B) with the address, limit, snoop and aperture fields zeroed, the same request
+/// nouveau sends from `r535_disp_chan_set_pushbuf(..., NULL)` in `r535_chan_fini()` / `r570_disp_chan_set_pushbuf`
+/// (which also sets `subDeviceId = BIT(0)`).
+///
+/// Why it matters: the display client is freed as a whole (`RM_FREE` of the root client), so GSP-RM destroys
+/// the channels without running a per-channel destructor and never stops the FE push-buffer client. It is then
+/// left pointing at display instance memory that disappears with our GSP-RM instance, and the next driver
+/// either times out allocating its own core channel (`NV_ERR_TIMEOUT`, `0x65`) or never sees flip events.
+///
+/// `valid` follows nouveau: 1 for every channel class except the cursor class (`...0x7a`), which is immediate
+/// and has no push buffer. `channelPBSize` stays 0, as it does in every nouveau request (and in our own
+/// allocation, where the field is memset to zero).
+pub(crate) fn modeset_gsp_detach_pushbuf(gpu_id: u32, h_client: u32, class: u32, inst: u32) -> u32 {
+    let Some(g) = ga10x::get(gpu_id) else {
+        return ST_NOT_SUPPORTED;
+    };
+    if h_client == 0 || class == 0 || !is_disp_channel_class(class) {
+        return ST_INVALID_ARGUMENT;
+    }
+    let mut pb = [0u8; 56];
+    wr(&mut pb, 0x1c, class);
+    wr(&mut pb, 0x20, inst);
+    // The 580 ABI carries the display subdevice instance in the last dword; nouveau always uses BIT(0).
+    wr(&mut pb, 0x30, 1);
+    pb[0x24] = if (class & 0xff) != 0x7a { 1 } else { 0 };
+    let rc = match g.internal_control(0x2080_0a58, &mut pb) {
+        Ok(()) => 0,
+        Err(_) => 0xffff,
+    };
+    trace(
+        b"modeset gsp detach_pushbuf (class, inst, client, status)\0",
+        class,
+        inst,
+        h_client,
+        rc,
+    );
+    rc
+}
+
 /// `gpuCreateRusdMemory_IMPL` for a GA10x GPU just booted: the RM API node's buffer for the GPU (made at the first
 /// boot, kept across GSP-RM restarts), handed to GSP-RM (`gpuRusdInitPhysical_KERNEL`, 0x2080_0afe with the page's
 /// DMA address, `memdescGetPhysAddr(AT_GPU)`), then the initial poll request. Failures are logged and leave the GPU

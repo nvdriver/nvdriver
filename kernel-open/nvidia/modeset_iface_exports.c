@@ -56,6 +56,8 @@ extern u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client,
                                           u32 flags, u64 offset, u64 limit);
 extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client,
                                          u32 h_channel, u32 h_ctxdma);
+extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client,
+                                            u32 h_class, u32 h_instance);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
@@ -364,6 +366,7 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_free);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);
+EXPORT_SYMBOL(nv_rs_modeset_gsp_detach_pushbuf);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
