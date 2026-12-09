@@ -1727,10 +1727,25 @@ pub mod fifo {
         )
     }
 
-    /// Runlists 1..=5 are video runlists only on 16-byte runlist chips. Maxwell and Pascal put copy
-    /// engines there, so those need the hardware TSG preempt.
-    pub const fn skips_tsg_preempt(legacy_8b_runlist: bool, runlist: u8) -> bool {
-        !legacy_8b_runlist && matches!(runlist, 1..=5)
+    /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
+    pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
+        copy.into_iter().flatten().fold(0, |mask, runlist| {
+            mask | (1u32 << (u32::from(runlist) & 31))
+        })
+    }
+
+    /// Runlists 1..=5 are video runlists. 16-byte runlist chips always skip the hardware TSG
+    /// preempt there. Maxwell keeps that guard unless PTOP confirms a copy engine on the runlist.
+    /// Pascal puts copy engines there, so it preempts in hardware.
+    pub const fn skips_tsg_preempt(
+        legacy_8b_runlist: bool,
+        is_maxwell: bool,
+        runlist: u8,
+        copy_runlist_mask: u32,
+    ) -> bool {
+        matches!(runlist, 1..=5)
+            && (!legacy_8b_runlist
+                || (is_maxwell && (copy_runlist_mask & (1u32 << (runlist as u32))) == 0))
     }
 
     /// Decode the copy-engine records in the Pascal PTOP device-info table.
@@ -1988,10 +2003,39 @@ mod tests {
         let copy = fifo::pascal_copy_runlists(gm107).unwrap();
         assert_eq!(copy[..3], [Some(4), None, Some(0)]);
         assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
-        assert!(!fifo::skips_tsg_preempt(true, 4));
-        assert!(fifo::skips_tsg_preempt(false, 4));
-        assert!(!fifo::skips_tsg_preempt(false, 0));
-        assert!(!fifo::skips_tsg_preempt(false, 6));
+        let mask = fifo::copy_runlist_mask(copy);
+        assert_ne!(mask & (1 << 4), 0);
+        assert_ne!(mask & (1 << 0), 0);
+        for video_runlist in [1, 2, 3, 5] {
+            assert_eq!(mask & (1 << video_runlist), 0);
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(true, true, video_runlist, 0));
+            // 16-byte runlist chips keep the video guard whatever PTOP says.
+            assert!(fifo::skips_tsg_preempt(false, false, video_runlist, mask));
+            assert!(fifo::skips_tsg_preempt(
+                false,
+                false,
+                video_runlist,
+                u32::MAX
+            ));
+            // Pascal puts copy engines on these runlists and preempts in hardware.
+            assert!(!fifo::skips_tsg_preempt(true, false, video_runlist, 0));
+        }
+        assert!(!fifo::skips_tsg_preempt(true, true, 4, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, mask));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, mask));
+        assert!(!fifo::skips_tsg_preempt(false, false, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(false, false, 6, 0));
+        let malformed_mask = fifo::pascal_copy_runlists([u32::MAX])
+            .map(fifo::copy_runlist_mask)
+            .unwrap_or(0);
+        assert_eq!(malformed_mask, 0);
+        assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
+        assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
+        assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
+        assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
+        assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
+        assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
     }
 
     #[test]

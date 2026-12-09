@@ -627,6 +627,33 @@ impl LiveEngine {
             .map(|t| t.runlist)
     }
 
+    /// Copy-engine runlists decoded from the PTOP device-info table. BAR0 read failures are kept
+    /// as all-ones so a bad read is never taken for an empty PTOP slot.
+    fn ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        let words = (0..64).map(|index| {
+            let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
+            let mut word = 0;
+            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
+                word
+            } else {
+                u32::MAX
+            }
+        });
+        legacy_fifo::pascal_copy_runlists(words)
+    }
+
+    fn maxwell_copy_runlist_mask(&mut self) -> u32 {
+        let EngineArchMode::Maxwell(chip) = self.arch_mode else {
+            return 0;
+        };
+        if !legacy_fifo::copy_runlists_from_ptop(chip) {
+            return 0;
+        }
+        self.ptop_copy_runlists()
+            .map(legacy_fifo::copy_runlist_mask)
+            .unwrap_or(0)
+    }
+
     pub fn clear_and_free(&mut self) {
         self.tsg_gr_ctxs.clear_and_free();
         self.tracked_tsgs.clear_and_free();
@@ -2890,8 +2917,22 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
+            let has_maxwell_video_range_tsg = self.tracked_tsgs.as_slice().iter().any(|entry| {
+                matches!(entry.runlist, 1..=5)
+                    && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+            });
+            let copy_runlist_mask = if has_maxwell_video_range_tsg {
+                self.maxwell_copy_runlist_mask()
+            } else {
+                0
+            };
             for &entry in self.tracked_tsgs.as_slice() {
-                if legacy_fifo::skips_tsg_preempt(self.arch_mode.is_legacy_8b_runlist(), entry.runlist) {
+                if legacy_fifo::skips_tsg_preempt(
+                    self.arch_mode.is_legacy_8b_runlist(),
+                    self.arch_mode.is_maxwell(),
+                    entry.runlist,
+                    copy_runlist_mask,
+                ) {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
@@ -4267,17 +4308,7 @@ impl Engine for LiveEngine {
                         if legacy_fifo::copy_runlists_from_ptop(chip)
                 ) =>
             {
-                let words = (0..64).map(|index| {
-                    let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-                    let mut word = 0;
-                    // Preserve BAR0 read failures instead of treating them as empty PTOP slots.
-                    if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                        word
-                    } else {
-                        u32::MAX
-                    }
-                });
-                legacy_fifo::pascal_copy_runlists(words)?[(engine - 9) as usize].map(u32::from)
+                self.ptop_copy_runlists()?[(engine - 9) as usize].map(u32::from)
             }
             1 | 9 | 10 => Some(0),
             11..=17 => Some(engine - 5),
@@ -4906,16 +4937,26 @@ impl Engine for LiveEngine {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus {
-        // Video-engine runlists (NVDEC/NVENC/SEC2, runlists 1..=5) do not support hardware
-        // TSG_PREEMPT (0x2634) without running decode/encode falcon firmware; writing
-        // 0x2634 would leave bit 20 PENDING stuck and stall host PFIFO. Caller's empty
-        // runlist submit and CCSR unbind cleanly retire the channel.
+        // Maxwell video-engine runlists (NVDEC/NVENC/SEC2, runlists 1..=5) do not support
+        // hardware TSG_PREEMPT (0x2634) without running decode/encode falcon firmware.
+        // PTOP-confirmed copy-engine runlists are the exception; malformed/unreadable PTOP
+        // leaves the video guard in place.
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            // Maxwell and Pascal route CE by PTOP. A numeric runlist in 1..=5 can
-            // belong to a copy engine and must use the hardware preempt.
-            if legacy_fifo::skips_tsg_preempt(self.arch_mode.is_legacy_8b_runlist(), rl_u8) {
+            let copy_runlist_mask = if matches!(rl_u8, 1..=5)
+                && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
+            {
+                self.maxwell_copy_runlist_mask()
+            } else {
+                0
+            };
+            if legacy_fifo::skips_tsg_preempt(
+                self.arch_mode.is_legacy_8b_runlist(),
+                self.arch_mode.is_maxwell(),
+                rl_u8,
+                copy_runlist_mask,
+            ) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);
