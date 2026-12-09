@@ -402,6 +402,8 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
 const MAX_MEM_MAPPERS: usize = 128;
 const MAX_MM_PENDING: usize = 4096;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
+/// Attempts `close()` gives each client before it drops the root mirror and reports the leak.
+const CLOSE_FREE_TRIES: usize = 3;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
@@ -671,6 +673,26 @@ fn drop_client(gpu: u32, client: u32) {
     for i in 0..hi {
         let e = table()[i];
         if e.used && e.gpu == gpu && e.client == client {
+            clear_mirror_slot(i);
+        }
+    }
+}
+
+/// Whether the root object of `client` is still mirrored on any GPU.
+fn has_root_mirror(client: u32) -> bool {
+    table()
+        .iter()
+        .any(|e| e.used && e.class == CLASS_ROOT && e.client == client)
+}
+
+/// Forgets every mirror of `client`, root entries included.  Used when GSP-RM refused the free and no caller
+/// is left to retry it: the mirror describes an object the firmware has already forgotten about, or one we
+/// report as leaked, but keeping it would make the caller loop over it forever.
+fn forget_client(client: u32) {
+    let hi = mirror_hi();
+    for i in 0..hi {
+        let e = table()[i];
+        if e.used && e.client == client {
             clear_mirror_slot(i);
         }
     }
@@ -2853,6 +2875,18 @@ pub(crate) fn post(
         unsafe { nv_rs_rusd_schedule(ms) };
     }
     if value != 0 {
+        // The local execution refused the free.  For a root client that usually means the
+        // host-side object is already gone while GSP-RM may still own it, and the caller gets
+        // `INVALID_OBJECT_HANDLE` instead of the `0x65` its retry loop watches for.  The root
+        // mirror is the only handle left, so retry the firmware free from it here: the KMS
+        // teardown then keeps its retry policy and the object does not silently survive.
+        if escape == 0x29 && top.len() >= 16 {
+            let (root, object) = (rd(top, 0), rd(top, 8));
+            if object == root && has_root_mirror(root) {
+                let st = free_client(&mut node.gpu_nice, root);
+                wr(top, 12, st);
+            }
+        }
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         clear_pre_unmapped_dma();
         return;
@@ -6386,12 +6420,27 @@ pub(crate) fn apply_gpu_nice_sync(
 /// A file was released: its clients go, in GSP-RM too.
 #[inline(never)]
 pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
+    // `free_client()` keeps the root mirror when GSP-RM refuses the free, so the caller can retry it.  Nobody
+    // retries here: the refused client stays at the head of the search and the loop would spin forever under
+    // `nv_rs_rmapi_lock` while the file is being released.  A few attempts, then the mirror goes and the
+    // firmware-side leak is reported once.
     while let Some(c) = table()
         .iter()
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
-        free_client(gpu_nice, c);
+        let mut status = 0u32;
+
+        for _ in 0..CLOSE_FREE_TRIES {
+            status = free_client(gpu_nice, c);
+            if status == 0 {
+                break;
+            }
+        }
+        if status != 0 {
+            trace(b"close: client free failed (client, status)\0", c, status, 0, 0);
+            forget_client(c);
+        }
     }
 }
 
