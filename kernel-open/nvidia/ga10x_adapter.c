@@ -96,8 +96,11 @@ static bool nv_rs_fw_custom_path(char *buf, size_t len)
  * /lib/firmware/updates/<release>, /lib/firmware/updates, /lib/firmware/<release>, /lib/firmware. Each is tried
  * with the file itself and the compressed forms this kernel's loader decompresses (.zst with
  * CONFIG_FW_LOADER_COMPRESS_ZSTD, .xz with CONFIG_FW_LOADER_COMPRESS_XZ, or with CONFIG_FW_LOADER_COMPRESS before
- * 5.19, which meant XZ only). The paths are resolved against init's root, as request_firmware() opens them
- * (kernel_read_file_from_path_initns), not against the root of the process whose open boots the GPU. */
+ * 5.19, which meant XZ only). The paths are resolved against the root request_firmware() opens them from
+ * (kernel_read_file_from_path_initns), not against the root of the process whose open boots the GPU: the root of
+ * userspace's init (PID 1, after the initramfs switched to the real root) where the kernel keeps it apart as
+ * userspace_init_fs (seen on 7.3, whose init_task.fs stays on the kernel's own rootfs, which has no /lib/firmware),
+ * else init_task.fs, which PID 1 shares (CLONE_FS) on kernels without it. */
 bool nv_rs_firmware_installed(const u8 *name);
 bool nv_rs_firmware_installed(const u8 *name)
 {
@@ -128,9 +131,13 @@ bool nv_rs_firmware_installed(const u8 *name)
     }
     if (!nv_rs_fw_custom_path(custom, PATH_MAX))
         custom[0] = '\0';
+#if defined(NV_RS_HAVE_USERSPACE_INIT_FS)
+    get_fs_root(userspace_init_fs, &root);
+#else
     task_lock(&init_task);
     get_fs_root(init_task.fs, &root);
     task_unlock(&init_task);
+#endif
     for (i = 0; i < 5 && !found; i++) {
         for (j = 0; j < ARRAY_SIZE(suffixes) && !found; j++) {
             int n;
