@@ -3857,6 +3857,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             modeset_holds_retire(&mut *node, gpu_id);
             let _ = crate::ga10x::end(gpu_id, true);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
+            // Its BAR1 pages are not kept for a later boot: a GPU added at this address starts with new ones.
+            crate::ga10x_mem::bar1_forget(gpu_id);
         }
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
@@ -5457,6 +5459,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                     return EBUSY;
                 }
                 crate::ga10x::end_all();
+                crate::ga10x_mem::bar1_forget_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
                 build_versions::clear();

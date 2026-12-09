@@ -69,6 +69,8 @@ pub struct Bar1Pages<const N: usize> {
     len: usize,
     /// Where the search for free pages starts.
     next: usize,
+    /// Where the pages start in BAR1, and the video memory they show at first (`init`).
+    first: u64,
 }
 
 /// What `get` took: from page `page` on, `pages` of them. `pointed`: some of them were pointed elsewhere, so their
@@ -110,6 +112,7 @@ impl<const N: usize> Bar1Pages<N> {
             region: [Region::UNKNOWN; REGIONS],
             len: 0,
             next: 0,
+            first: 0,
         }
     }
 
@@ -145,6 +148,20 @@ impl<const N: usize> Bar1Pages<N> {
         }
         self.len = len;
         self.next = 0;
+        self.first = first;
+    }
+
+    /// Whether `init(pages, first)` made this window: as many pages, at the same place.
+    pub fn fits(&self, pages: usize, first: u64) -> bool {
+        self.len != 0 && self.len == pages.min(N) / PER_REGION * PER_REGION && self.first == first
+    }
+
+    /// The page tables were made anew (GSP-RM started again): `render` writes every region in full, so that each page
+    /// shows what it showed before. Uses stay as they were.
+    pub fn redraw(&mut self) {
+        for r in &mut self.region[..self.len / PER_REGION] {
+            r.mode = MODE_UNKNOWN;
+        }
     }
 
     /// Bytes of BAR1 the pages cover.
@@ -201,6 +218,13 @@ impl<const N: usize> Bar1Pages<N> {
                 Ok(i) if i < self.len => self.page[i].refs = self.page[i].refs.saturating_sub(1),
                 _ => return,
             }
+        }
+    }
+
+    /// `put` for a mapping that starts at BAR1 `bar1_offset`. Ignores one that starts before the pages.
+    pub fn put_at(&mut self, bar1_offset: u64, bytes: u64) {
+        if let Some(offset) = bar1_offset.checked_sub(self.first) {
+            self.put(offset, bytes);
         }
     }
 
@@ -451,6 +475,48 @@ mod tests {
                 point: true
             }
         );
+    }
+
+    #[test]
+    fn a_redrawn_window_is_written_in_full_and_keeps_its_uses() {
+        let mut w = window(4 * MIB, 64 * MIB);
+        assert_eq!(w.get(900 * MIB, K64), taken(0, 1, true));
+        assert_eq!(w.get(65 * MIB, K64), taken(16, 1, false));
+        for r in 0..2 {
+            let _ = w.render(r);
+            assert_eq!(w.render(r), Render::Same);
+        }
+        w.redraw();
+        assert_eq!(
+            w.render(0),
+            Render::Table {
+                entries: u32::MAX,
+                point: true
+            }
+        );
+        assert_eq!(w.render(1), Render::Big(66 * MIB));
+        assert_eq!(w.render(2), Render::Same);
+        assert_eq!(w.used(), 2);
+        // Still shown where they were, and still in use.
+        assert_eq!(w.get(900 * MIB, K64), taken(0, 1, false));
+        assert_eq!(w.address(0), 900 * MIB);
+    }
+
+    #[test]
+    fn only_the_same_window_fits_and_ranges_go_back_by_bar1_offset() {
+        let mut w = window(4 * MIB, 64 * MIB);
+        assert!(w.fits(((4 * MIB) >> PAGE_SHIFT) as usize, 64 * MIB));
+        assert!(w.fits(((5 * MIB) >> PAGE_SHIFT) as usize, 64 * MIB));
+        assert!(!w.fits(((6 * MIB) >> PAGE_SHIFT) as usize, 64 * MIB));
+        assert!(!w.fits(((4 * MIB) >> PAGE_SHIFT) as usize, 66 * MIB));
+        assert!(!window(0, 0).fits(0, 0));
+        assert_eq!(w.get(900 * MIB, 2 * K64), taken(0, 2, true));
+        w.put_at(64 * MIB + K64, K64);
+        assert_eq!(w.used(), 1);
+        w.put_at(63 * MIB, 2 * MIB);
+        assert_eq!(w.used(), 1);
+        w.put_at(64 * MIB, K64);
+        assert_eq!(w.used(), 0);
     }
 
     #[test]

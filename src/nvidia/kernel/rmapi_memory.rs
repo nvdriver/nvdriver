@@ -1595,6 +1595,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_bar1_give(gpu: u32, io_phys: u64, bytes: u64) {
     #[cfg(not(nv_rs_edu_guest))]
+    if let Some(offset) = crate::gsp_route::bar1_phys(gpu)
+        // GSP-RM is down (suspend): the pages are kept for its next boot
+        .or_else(|| unsafe { crate::ga10x_mem::kept_bus(gpu) })
+        .and_then(|bar1| io_phys.checked_sub(bar1))
     {
         let lease = nv_rs_abi::Bar1Lease {
             gpu,

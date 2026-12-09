@@ -46,6 +46,8 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_flush(pci: *mut c_void) -> i32;
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_pci_bar1_zero(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
@@ -102,6 +104,78 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
 
+/// How many GPU addresses can have their 64 KiB pages kept ([`KEPT`]).
+const KEPT_GPUS: usize = 8;
+
+/// The 64 KiB page tracker of a GPU address, from GSP-RM's first boot with pages there until the GPU is removed
+/// ([`bar1_forget`]). A runtime stop (suspend, RTD3, AER recovery) unloads GSP-RM and the page tables, but files, the
+/// channels' kernel mappings and modeset allocations still hold ranges of the window, and the user mappings of those
+/// stay. So the next boot of the GPU takes the tracker back and points every page at what it showed before
+/// ([`Ga10xMem::bar1_identity`]): each range shows the same video memory again, and what is given back while GSP-RM is
+/// down is counted ([`kept_give`]). Read and changed under the RM API node lock.
+#[derive(Clone, Copy)]
+struct Kept {
+    used: bool,
+    gpu: u32,
+    pages: *mut Bar1Pages<{ PAGES }>,
+    /// The bus address of the GPU's BAR1.
+    bus: u64,
+}
+
+static mut KEPT: [Kept; KEPT_GPUS] = [Kept {
+    used: false,
+    gpu: 0,
+    pages: core::ptr::null_mut(),
+    bus: 0,
+}; KEPT_GPUS];
+
+/// The entry of `gpu_id` in [`KEPT`]. The caller holds the node lock.
+unsafe fn kept(gpu_id: u32) -> Option<&'static mut Kept> {
+    // SAFETY: only used under the node lock, which the caller holds.
+    unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() }.find(|k| k.used && k.gpu == gpu_id)
+}
+
+/// Gives back BAR1 `[offset, offset + bytes)` of `gpu_id`, whose GSP-RM is down, to its kept tracker. The caller holds
+/// the node lock.
+pub(crate) unsafe fn kept_give(gpu_id: u32, offset: u64, bytes: u64) {
+    if let Some(k) = unsafe { kept(gpu_id) } {
+        // SAFETY: a used entry's tracker lives until `bar1_forget`.
+        unsafe { (*k.pages).put_at(offset, bytes) };
+    }
+}
+
+/// The bus address of the BAR1 of `gpu_id`, whose GSP-RM is down, if its pages are kept. The caller holds the node
+/// lock.
+pub(crate) unsafe fn kept_bus(gpu_id: u32) -> Option<u64> {
+    unsafe { kept(gpu_id) }.map(|k| k.bus)
+}
+
+/// `gpu_id` was removed, after its GSP-RM ended: its pages are not kept for a later boot. Nothing given back for it
+/// counts any more (its files belong to a generation that is gone). The caller holds the node lock.
+pub(crate) unsafe fn bar1_forget(gpu_id: u32) {
+    if let Some(k) = unsafe { kept(gpu_id) } {
+        crate::ga10x_gsp::free(k.pages.cast());
+        *k = Kept {
+            used: false,
+            gpu: 0,
+            pages: core::ptr::null_mut(),
+            bus: 0,
+        };
+    }
+}
+
+/// Every kept tracker goes (module unload, after every GSP-RM ended). The caller holds the node lock.
+pub(crate) unsafe fn bar1_forget_all() {
+    // SAFETY: as in `kept`.
+    for k in unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() } {
+        if k.used {
+            crate::ga10x_gsp::free(k.pages.cast());
+            k.used = false;
+            k.pages = core::ptr::null_mut();
+        }
+    }
+}
+
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,
@@ -128,9 +202,10 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// BAR1 shorter than video memory: what the 64 KiB pages from BAR1 `bar1_mapped` on show, the PD0 page, and the
-    /// tables of 64 KiB pages (0x100 bytes per 2 MiB, in the order of the regions) to change that.
-    bar1_pages: Bar1Pages<{ PAGES }>,
+    /// BAR1 shorter than video memory: what the 64 KiB pages from BAR1 `bar1_mapped` on show (the GPU's tracker in
+    /// [`KEPT`]; null: no pages), the PD0 page, and the tables of 64 KiB pages (0x100 bytes per 2 MiB, in the order of
+    /// the regions) to change that.
+    bar1_pages: *mut Bar1Pages<{ PAGES }>,
     bar1_pd0: u64,
     bar1_tables: u64,
     /// The 2 MiB after the pages, kept for `zero`: where they are in BAR1. 0: no pages.
@@ -189,6 +264,8 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        // The tracker stays in `KEPT` for the next boot.
+        self.bar1_pages = core::ptr::null_mut();
         for entry in &mut self.pd0_cache {
             *entry = core::hint::black_box((0, 0, 0));
         }
@@ -672,7 +749,7 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
+    pub fn bar1_identity(&mut self, gpu_id: u32, turing: bool) -> Result<(), i32> {
         self.bar1_turing = turing;
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
@@ -787,20 +864,25 @@ impl Ga10xMem {
                 .then(|| self.alloc(tables.next_multiple_of(0x1000), 0x1000))
                 .flatten()
             {
-                self.bar1_mapped = spare - pages;
-                self.bar1_pd0 = pd0;
-                self.bar1_tables = at;
-                self.bar1_pages
-                    .init((pages >> PAGE_SHIFT) as usize, self.bar1_mapped);
-                self.bar1_spare = spare;
-                crate::ga10x_gsp::note(
-                    self.regs.0,
-                    b"BAR1 window: 64 KiB pages (BAR1 offset, bytes, tables)\0",
-                    self.bar1_mapped,
-                    pages,
-                    at,
-                    0,
-                );
+                // Under the node lock: what is given back while GSP-RM is down goes to the kept tracker under it.
+                unsafe { nv_rs_rmapi_node_lock() };
+                let r = self.bar1_pages_attach(gpu_id, (pages >> PAGE_SHIFT) as usize, spare - pages, pd0, at);
+                unsafe { nv_rs_rmapi_node_unlock() };
+                match r {
+                    Ok(true) => {
+                        self.bar1_spare = spare;
+                        crate::ga10x_gsp::note(
+                            self.regs.0,
+                            b"BAR1 window: 64 KiB pages (BAR1 offset, bytes, tables)\0",
+                            self.bar1_mapped,
+                            pages,
+                            at,
+                            0,
+                        );
+                    }
+                    Ok(false) => self.free(at, tables.next_multiple_of(0x1000)),
+                    Err(e) => return Err(e),
+                }
             }
         }
         if self.int_top <= vram {
@@ -830,6 +912,86 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// The window gets `pages` 64 KiB pages from BAR1 `first` on, with the PD0 page `pd0` and the tables at `tables`.
+    /// A GPU whose GSP-RM ran before with the same window gets its kept tracker back, and every page is pointed at what
+    /// it showed then. `Ok(false)`: no pages, because no tracker can be kept, or the kept one is for another window (then
+    /// nothing given back for the old window can land in a new one). The caller holds the node lock.
+    #[inline(never)]
+    fn bar1_pages_attach(
+        &mut self,
+        gpu_id: u32,
+        pages: usize,
+        first: u64,
+        pd0: u64,
+        tables: u64,
+    ) -> Result<bool, i32> {
+        let (tracker, again) = match unsafe { kept(gpu_id) } {
+            Some(k) => {
+                // SAFETY: a used entry's tracker lives until `bar1_forget`.
+                let t = unsafe { &mut *k.pages };
+                if !t.fits(pages, first) || k.bus != self.bar1_phys {
+                    crate::ga10x_gsp::error(
+                        self.regs.0,
+                        b"BAR1 window: the kept pages are for another window, so there are none (BAR1 offset, bytes)\0",
+                        first,
+                        (pages as u64) << PAGE_SHIFT,
+                        0,
+                        0,
+                    );
+                    return Ok(false);
+                }
+                t.redraw();
+                (k.pages, true)
+            }
+            None => {
+                // SAFETY: as in `kept`.
+                let Some(k) = unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() }.find(|k| !k.used) else {
+                    return Ok(false);
+                };
+                let t = crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Bar1Pages<{ PAGES }>>()).cast::<Bar1Pages<{ PAGES }>>();
+                if t.is_null() {
+                    return Ok(false);
+                }
+                // SAFETY: zeroed memory is a valid `Bar1Pages`, and nothing else has it yet.
+                unsafe { (*t).init(pages, first) };
+                *k = Kept {
+                    used: true,
+                    gpu: gpu_id,
+                    pages: t,
+                    bus: self.bar1_phys,
+                };
+                (t, false)
+            }
+        };
+        self.bar1_mapped = first;
+        self.bar1_pd0 = pd0;
+        self.bar1_tables = tables;
+        self.bar1_pages = tracker;
+        if again {
+            let (n, used) = self.pages().map_or((0, 0), |p| ((p.bytes() >> PAGE_SHIFT) as usize, p.used()));
+            if let Err(e) = self.bar1_render(0, n) {
+                self.bar1_pages = core::ptr::null_mut();
+                return Err(e);
+            }
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"BAR1 window: pages point where they did before GSP-RM stopped (pages in use)\0",
+                used as u64,
+                0,
+                0,
+                0,
+            );
+        }
+        Ok(true)
+    }
+
+    /// The tracker of the 64 KiB pages; `None`: the window has none. The caller holds the node lock.
+    fn pages(&mut self) -> Option<&mut Bar1Pages<{ PAGES }>> {
+        // SAFETY: the tracker lives in `KEPT` until the GPU is removed, which is after `fini`, and is only used under
+        // the node lock.
+        unsafe { self.bar1_pages.as_mut() }
+    }
+
     /// Where in BAR1 the video memory `[phys, phys + bytes)` is: in the 1:1 part, or in pages that show it, which are
     /// pointed there if need be. `bar1_give` ends the use.
     #[inline(never)]
@@ -841,12 +1003,14 @@ impl Ga10xMem {
         if end > self.info.fb_length {
             return Err(EINVAL);
         }
-        let got = self.bar1_pages.get(phys, bytes).ok_or(ENOSPC)?;
+        let got = self.pages().and_then(|p| p.get(phys, bytes)).ok_or(ENOSPC)?;
         let offset =
             self.bar1_mapped + ((got.page as u64) << PAGE_SHIFT) + (phys & ((1 << PAGE_SHIFT) - 1));
         if got.pointed {
             if let Err(e) = self.bar1_render(got.page, got.pages) {
-                self.bar1_pages.forget(got.page, got.pages);
+                if let Some(p) = self.pages() {
+                    p.forget(got.page, got.pages);
+                }
                 self.bar1_give(offset, bytes);
                 return Err(e);
             }
@@ -869,7 +1033,7 @@ impl Ga10xMem {
         for r in page / per..=(page + pages - 1) / per {
             let va = self.bar1_mapped + ((r as u64) << REGION_SHIFT);
             let entry = self.bar1_pd0 + (va >> REGION_SHIFT) * 16;
-            match self.bar1_pages.render(r) {
+            match self.pages().map_or(Render::Same, |p| p.render(r)) {
                 Render::Same => {}
                 Render::Big(pa) => {
                     self.wr64(entry, self.pte(pa, false, 0, false, false));
@@ -879,7 +1043,7 @@ impl Ga10xMem {
                     let table = self.bar1_tables + (r as u64) * 0x100;
                     for i in 0..per {
                         if entries & (1 << i) != 0 {
-                            let pa = self.bar1_pages.address(r * per + i);
+                            let pa = self.pages().map_or(0, |p| p.address(r * per + i));
                             self.wr64(table + 8 * i as u64, self.pte(pa, false, 0, false, false));
                         }
                     }
@@ -920,8 +1084,8 @@ impl Ga10xMem {
 
     /// Ends the use of BAR1 `[offset, offset + bytes)`. Does nothing outside the pages.
     pub fn bar1_give(&mut self, offset: u64, bytes: u64) {
-        if let Some(o) = offset.checked_sub(self.bar1_mapped) {
-            self.bar1_pages.put(o, bytes);
+        if let Some(p) = self.pages() {
+            p.put_at(offset, bytes);
         }
     }
 
