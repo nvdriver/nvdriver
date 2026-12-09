@@ -7140,6 +7140,11 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| g.mem.zero(phys, bytes).is_ok())
 }
 
+/// The identity of a GA10x GPU's current BAR1 allocator.
+pub(crate) fn bar1_generation(gpu: u32) -> Option<u32> {
+    ga10x::get(gpu).map(|g| g.mem.bar1_generation)
+}
+
 /// The bus address of a GA10x GPU's BAR1.
 pub(crate) fn bar1_phys(gpu: u32) -> Option<u64> {
     ga10x::get(gpu).map(|g| g.mem.bar1_phys)

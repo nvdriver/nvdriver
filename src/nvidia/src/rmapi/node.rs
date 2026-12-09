@@ -1410,6 +1410,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         kernel_io: false,
                         userd_cookie: 0,
                         window: (0, 0, 0, LeaseKey::NONE),
+                        bar1_generation: 0,
                     });
                     return status::OK;
                 }
@@ -1465,6 +1466,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     window: (0, 0, 0, LeaseKey::NONE),
+                    bar1_generation: 0,
                 });
                 status::OK
             }
@@ -1576,6 +1578,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
                     window,
+                    bar1_generation: 0,
                 };
                 if let Err(error) = self.classes.memory.add_mapping(record) {
                     if userd_cookie != 0 {
@@ -1636,6 +1639,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     window: (0, 0, 0, LeaseKey::NONE),
+                    bar1_generation: 0,
                 });
                 status::OK
             }
@@ -3991,6 +3995,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 kernel_io: false,
                 userd_cookie: 0,
                 window: (0, 0, 0, LeaseKey::NONE),
+                bar1_generation: 0,
             });
             return status::OK;
         }
@@ -4059,6 +4064,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_io: false,
             userd_cookie: 0,
             window: (0, 0, 0, LeaseKey::NONE),
+            bar1_generation: 0,
         });
         status::OK
     }

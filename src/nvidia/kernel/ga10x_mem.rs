@@ -18,6 +18,7 @@
 //!
 //! Callers hold the RM API node's lock, or are the boot before the GPU is published.
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_abi::LeaseKey;
@@ -142,6 +143,9 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// Identity of this BAR1 allocator; a hold from an earlier one must not give
+    /// its offset to this one.
+    pub bar1_generation: u32,
     /// Turing BAR1 entry changes need `VfTlbInvalidate::TuringBar1`, not `AllPdbs`.
     bar1_turing: bool,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
@@ -695,6 +699,8 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
         self.bar1_turing = turing;
+        static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
+        self.bar1_generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed).max(1);
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =

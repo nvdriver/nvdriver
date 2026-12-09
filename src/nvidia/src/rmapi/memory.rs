@@ -2569,6 +2569,9 @@ pub struct Mapping {
     /// The GPU, what `take_video_window` gave a kernel mapping, its length, and the
     /// lease key that ends it (`LeaseKey::NONE` for a 1:1 range); all zero for other mappings.
     pub window: (u32, u64, u64, LeaseKey),
+    /// BAR1 allocator generation for a modeset hold; a stale hold must not give
+    /// its offset to a rebuilt allocator. Zero for other mappings.
+    pub bar1_generation: u32,
 }
 
 impl Mapping {
@@ -5638,6 +5641,7 @@ mod tests {
                 kernel_io: false,
                 userd_cookie: 0,
                 window: (0, 0, 0, LeaseKey::NONE),
+                bar1_generation: 0,
             };
             assert!(table.add_mapping(mapping).is_ok());
             assert_eq!(table.mappings.len(), reserved);

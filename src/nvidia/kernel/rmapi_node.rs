@@ -3576,6 +3576,7 @@ fn modeset_hold_add(node: &mut Node, gpu: u32, handle: u32, at: u64, bytes: u64)
             kernel_io: false,
             userd_cookie: 0,
             window: (gpu, at, bytes, nv_rs_abi::LeaseKey::NONE),
+            bar1_generation: crate::gsp_route::bar1_generation(gpu).unwrap_or(0),
         })
         .is_ok()
 }
@@ -3586,7 +3587,9 @@ fn modeset_hold_end(node: &mut Node, handle: u32) {
     node.classes
         .memory
         .drop_mappings(MODESET_VRAM_CLIENT, handle, |m| {
-            crate::gsp_route::bar1_give(m.window.0, m.window.1, m.window.2);
+            if m.bar1_generation == crate::gsp_route::bar1_generation(m.window.0).unwrap_or(0) {
+                crate::gsp_route::bar1_give(m.window.0, m.window.1, m.window.2);
+            }
         });
 }
 
@@ -3607,7 +3610,11 @@ fn modeset_hold_find(node: &Node, gpu: u32, vram: u64, end: u64) -> Option<u64> 
     let memory = &node.classes.memory;
     memory.mappings.iter().flatten().find_map(|m| {
         let (owner, at, bytes, _key) = m.window;
-        if m.client != MODESET_VRAM_CLIENT || owner != gpu || bytes == 0 {
+        if m.client != MODESET_VRAM_CLIENT
+            || owner != gpu
+            || bytes == 0
+            || m.bar1_generation != crate::gsp_route::bar1_generation(gpu).unwrap_or(0)
+        {
             return None;
         }
         let nv_rs_core::rmapi::memory::Backing::Video { offset, .. } =
