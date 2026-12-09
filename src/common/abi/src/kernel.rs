@@ -35,8 +35,9 @@ impl Bar1Lease {
 /// Opaque identity of one live BAR1 lease. The C shim stores the `u64` token and
 /// hands it back to `nv_rs_rmapi_bar1_give`; `slot` selects the allocator entry and
 /// `generation` rejects a stale or double-given token. GPU ids are the full RM
-/// `gpu_id` (commonly `0xb300`), so the GPU field is 32 bits; slot and generation
-/// are 16 bits each (the lease table is far smaller than 65536 entries).
+/// `gpu_id` (commonly `0xb300`), so the GPU field is 32 bits; the lease table has
+/// 1024 entries (10 bits) and the generation is 22 bits, taken from a global
+/// counter so a token from a table that was reset stays stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct LeaseKey(pub u64);
@@ -45,7 +46,7 @@ impl LeaseKey {
     pub const NONE: Self = Self(0);
 
     pub const fn from_parts(gpu: u32, slot: u32, generation: u32) -> Self {
-        Self(((gpu as u64) << 32) | ((generation as u64 & 0xffff) << 16) | (slot as u64 & 0xffff))
+        Self(((gpu as u64) << 32) | ((generation as u64 & 0x3f_ffff) << 10) | (slot as u64 & 0x3ff))
     }
 
     pub const fn gpu(self) -> u32 {
@@ -53,11 +54,11 @@ impl LeaseKey {
     }
 
     pub const fn slot(self) -> u32 {
-        (self.0 & 0xffff) as u32
+        (self.0 & 0x3ff) as u32
     }
 
     pub const fn generation(self) -> u32 {
-        ((self.0 >> 16) & 0xffff) as u32
+        ((self.0 >> 10) & 0x3f_ffff) as u32
     }
 }
 
@@ -80,17 +81,17 @@ mod tests {
     #[test]
     fn lease_key_bit_layout() {
         // RM GPU ids are 32-bit (`0xb300`, `0x1060`, ...), not an 8-bit index.
-        let key = LeaseKey::from_parts(0xb300, 0x1234, 0xcdef);
+        let key = LeaseKey::from_parts(0xb300, 0x2ff, 0xcdef);
         assert_eq!(key.gpu(), 0xb300);
-        assert_eq!(key.slot(), 0x1234);
+        assert_eq!(key.slot(), 0x2ff);
         assert_eq!(key.generation(), 0xcdef);
         assert_ne!(key, LeaseKey::NONE);
         assert_eq!(LeaseKey::NONE.gpu(), 0);
         assert_eq!(LeaseKey::NONE.slot(), 0);
         assert_eq!(LeaseKey::NONE.generation(), 0);
-        // Slot and generation are 16 bits and cannot reach the GPU field.
-        assert_eq!(LeaseKey::from_parts(1, 0x1_0000, 1).slot(), 0);
-        assert_eq!(LeaseKey::from_parts(1, 0, 0x1_0000).generation(), 0);
-        assert_eq!(LeaseKey::from_parts(1, 0, 0x1_0000).gpu(), 1);
+        // Slot is 10 bits and generation 22 bits; neither reaches the GPU field.
+        assert_eq!(LeaseKey::from_parts(1, 0x400, 1).slot(), 0);
+        assert_eq!(LeaseKey::from_parts(1, 0, 0x40_0000).generation(), 0);
+        assert_eq!(LeaseKey::from_parts(1, 0, 0x40_0000).gpu(), 1);
     }
 }

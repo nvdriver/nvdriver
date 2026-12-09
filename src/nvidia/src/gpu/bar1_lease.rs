@@ -5,7 +5,13 @@
 //! [`LeaseKey`]; a stale, double-given, or wrong-GPU key is rejected instead of
 //! freeing a window twice.
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::LeaseKey;
+
+/// Generation source shared by every table in the module. A table that is reset
+/// (GSP-RM restart) starts again at slot 0, but its next token gets a generation
+/// the old table never issued, so a stale key cannot release a new lease.
+static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
 
 /// One table entry. All-zero is the inactive state.
 #[derive(Clone, Copy)]
@@ -57,8 +63,13 @@ impl<const N: usize> Bar1LeaseTable<N> {
         let Some(slot) = self.slots.iter().position(|s| !s.active) else {
             return Err(LeaseError::Full);
         };
-        // 16 bits in the key; 0 is reserved for `LeaseKey::NONE`.
-        let generation = (self.slots[slot].generation.wrapping_add(1) & 0xffff).max(1);
+        // 22 bits in the key; 0 is reserved for `LeaseKey::NONE`.
+        let generation = loop {
+            let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed) & 0x3f_ffff;
+            if generation != 0 {
+                break generation;
+            }
+        };
         self.slots[slot] = LeaseSlot {
             generation,
             offset,
@@ -103,7 +114,7 @@ mod tests {
         let key = table.take(7, 0x1000, 0x2000).unwrap();
         assert_eq!(key.gpu(), 7);
         assert_eq!(key.slot(), 0);
-        assert_eq!(key.generation(), 1);
+        assert_ne!(key.generation(), 0);
         assert_eq!(table.give(key), Ok((0x1000, 0x2000)));
         assert_eq!(table.give(key), Err(LeaseError::Stale));
         assert_eq!(table.active(), 0);
@@ -116,9 +127,23 @@ mod tests {
         table.give(first).unwrap();
         let second = table.take(0, 0x2000, 0x1000).unwrap();
         assert_ne!(first, second);
-        assert_eq!(second.generation(), 2);
+        assert_ne!(second.generation(), first.generation());
         assert_eq!(table.give(first), Err(LeaseError::Stale));
         assert_eq!(table.give(second), Ok((0x2000, 0x1000)));
+    }
+
+    #[test]
+    fn a_key_from_a_reset_table_is_stale() {
+        // A GSP-RM restart tears the table down; the replacement starts at slot 0,
+        // but the global generation keeps its first token distinct from the old one.
+        let mut first = Bar1LeaseTable::<1>::new();
+        let old = first.take(0, 0x1000, 0x1000).unwrap();
+        let mut second = Bar1LeaseTable::<1>::new();
+        let new = second.take(0, 0x1000, 0x1000).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(second.give(old), Err(LeaseError::Stale));
+        assert_eq!(second.give(new), Ok((0x1000, 0x1000)));
+        assert_eq!(second.active(), 0);
     }
 
     #[test]

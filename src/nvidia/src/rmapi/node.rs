@@ -27,7 +27,8 @@ use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::{self, GpuTable, EINVAL, ENOMEM};
 use nv_rs_abi::{
-    NvStatus, Nvos33, Nvos34, Nvos39, Nvos46, Nvos47, Nvos49, Nvos54, Nvos55, Nvos57, RmFree, Wire,
+    LeaseKey, NvStatus, Nvos33, Nvos34, Nvos39, Nvos46, Nvos47, Nvos49, Nvos54, Nvos55, Nvos57,
+    RmFree, Wire,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1408,7 +1409,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         phys_only: false,
                         kernel_io: false,
                         userd_cookie: 0,
-                        window: (0, 0, 0),
+                        window: (0, 0, 0, LeaseKey::NONE),
                     });
                     return status::OK;
                 }
@@ -1463,7 +1464,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     phys_only: false,
                     kernel_io: false,
                     userd_cookie: 0,
-                    window: (0, 0, 0),
+                    window: (0, 0, 0, LeaseKey::NONE),
                 });
                 status::OK
             }
@@ -1473,7 +1474,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_BASE;
                 };
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
-                let mut window = (0, 0, 0);
+                let mut window = (0, 0, 0, LeaseKey::NONE);
                 let (address, userd_cookie) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
@@ -1517,8 +1518,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 } else if is_kernel {
-                    let at = match os.take_video_window(object.gpu, phys, length) {
-                        Ok(at) => at,
+                    let (at, key) = match os.take_video_window(object.gpu, phys, length) {
+                        Ok(taken) => taken,
                         Err(status) => return status,
                     };
                     let mapped = if phys_only {
@@ -1528,11 +1529,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     };
                     match mapped {
                         Ok(address) => {
-                            window = (object.gpu, at, length);
+                            window = (object.gpu, at, length, key);
                             (address, 0)
                         }
                         Err(status) => {
-                            os.give_video_window(object.gpu, at, length);
+                            os.give_video_window(object.gpu, at, key, length);
                             return status;
                         }
                     }
@@ -1634,7 +1635,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     phys_only: false,
                     kernel_io: false,
                     userd_cookie: 0,
-                    window: (0, 0, 0),
+                    window: (0, 0, 0, LeaseKey::NONE),
                 });
                 status::OK
             }
@@ -3989,7 +3990,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 phys_only: false,
                 kernel_io: false,
                 userd_cookie: 0,
-                window: (0, 0, 0),
+                window: (0, 0, 0, LeaseKey::NONE),
             });
             return status::OK;
         }
@@ -4057,7 +4058,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_only: false,
             kernel_io: false,
             userd_cookie: 0,
-            window: (0, 0, 0),
+            window: (0, 0, 0, LeaseKey::NONE),
         });
         status::OK
     }

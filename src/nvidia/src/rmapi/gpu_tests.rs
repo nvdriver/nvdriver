@@ -19,7 +19,7 @@ use super::providers::kernel_rc::Watchdog;
 use super::server::Caller;
 use super::status;
 use super::system::Gpu;
-use nv_rs_abi::{CardInfo, PciInfo};
+use nv_rs_abi::{CardInfo, LeaseKey, PciInfo};
 extern crate std;
 use std::{boxed::Box, string::String, vec::Vec};
 
@@ -7383,11 +7383,16 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
             Ok(0xffff_8880_0000_0000 + (pages << 12) + offset)
         }
         // A short BAR1 shows video memory somewhere else than 1:1.
-        fn take_video_window(&mut self, _: u32, phys: u64, _: u64) -> Result<u64, NvStatus> {
+        fn take_video_window(
+            &mut self,
+            _: u32,
+            phys: u64,
+            _: u64,
+        ) -> Result<(u64, LeaseKey), NvStatus> {
             self.windows += 1;
-            Ok(phys + 0x20_0000)
+            Ok((phys + 0x20_0000, LeaseKey::NONE))
         }
-        fn give_video_window(&mut self, _: u32, _: u64, length: u64) {
+        fn give_video_window(&mut self, _: u32, _: u64, _key: LeaseKey, length: u64) {
             assert_eq!(length, 0x1_0000);
             self.windows -= 1;
         }

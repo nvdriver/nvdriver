@@ -28,6 +28,7 @@ use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
 use crate::mmu::ramin::Aperture;
+use nv_rs_abi::LeaseKey;
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
 use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
@@ -491,14 +492,19 @@ impl OsMemory for TestOs {
     }
 
     fn unmap_video(&mut self, _: u32, _: u64) {}
-    fn take_video_window(&mut self, gpu: u32, phys: u64, length: u64) -> Result<u64, NvStatus> {
+    fn take_video_window(
+        &mut self,
+        gpu: u32,
+        phys: u64,
+        length: u64,
+    ) -> Result<(u64, LeaseKey), NvStatus> {
         // Not where the memory is, and different for each window.
         self.taken += 1;
         let at = 0x4000_0000 * self.taken + (phys & 0xfff);
         self.windows.push((gpu, at, length));
-        Ok(at)
+        Ok((at, LeaseKey::NONE))
     }
-    fn give_video_window(&mut self, gpu: u32, at: u64, length: u64) {
+    fn give_video_window(&mut self, gpu: u32, at: u64, _key: LeaseKey, length: u64) {
         let held = self.windows.iter().position(|&w| w == (gpu, at, length));
         self.windows.remove(held.expect("a window that is held"));
         self.given.push((gpu, at, length));

@@ -30,7 +30,7 @@
 use super::mem_mapper::ObjectIdentities;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
-use nv_rs_abi::NvStatus;
+use nv_rs_abi::{LeaseKey, NvStatus};
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_LOCAL_PRIVILEGED: u32 = 0x3f;
@@ -2307,10 +2307,15 @@ pub trait OsMemory {
     }
     /// Where in BAR1 the video memory `[phys, phys + length)` can be reached, for a kernel mapping. BAR1 can be shorter than
     /// video memory: then this points a part of it there, until `give_video_window`.
-    fn take_video_window(&mut self, _gpu: u32, phys: u64, _length: u64) -> Result<u64, NvStatus> {
-        Ok(phys)
+    fn take_video_window(
+        &mut self,
+        _gpu: u32,
+        phys: u64,
+        _length: u64,
+    ) -> Result<(u64, LeaseKey), NvStatus> {
+        Ok((phys, LeaseKey::NONE))
     }
-    fn give_video_window(&mut self, _gpu: u32, _window: u64, _length: u64) {}
+    fn give_video_window(&mut self, _gpu: u32, _window: u64, _key: LeaseKey, _length: u64) {}
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`, `flags & 0x4000` `MEM_SPACE_USER`): return raw BAR1 CPU physical address.
     fn kernel_video_phys(
         &mut self,
@@ -2561,21 +2566,22 @@ pub struct Mapping {
     pub kernel_io: bool,
     /// GPU file's unique USERD VMA key; zero for other mappings.
     pub userd_cookie: u64,
-    /// The GPU, what `take_video_window` gave a kernel mapping, and its length; zero for other mappings.
-    pub window: (u32, u64, u64),
+    /// The GPU, what `take_video_window` gave a kernel mapping, its length, and the
+    /// lease key that ends it (`LeaseKey::NONE` for a 1:1 range); all zero for other mappings.
+    pub window: (u32, u64, u64, LeaseKey),
 }
 
 impl Mapping {
     /// Ends a kernel mapping of video memory and gives back its part of BAR1. False: not such a mapping.
     pub fn end_kernel_video(&self, os: &mut dyn OsMemory) -> bool {
-        let (gpu, at, length) = self.window;
+        let (gpu, at, length, key) = self.window;
         if length == 0 {
             return false;
         }
         if !self.phys_only {
             os.kernel_unmap_io(self.address);
         }
-        os.give_video_window(gpu, at, length);
+        os.give_video_window(gpu, at, key, length);
         true
     }
 }
@@ -5631,7 +5637,7 @@ mod tests {
                 phys_only: false,
                 kernel_io: false,
                 userd_cookie: 0,
-                window: (0, 0, 0),
+                window: (0, 0, 0, LeaseKey::NONE),
             };
             assert!(table.add_mapping(mapping).is_ok());
             assert_eq!(table.mappings.len(), reserved);

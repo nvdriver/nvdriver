@@ -11,7 +11,7 @@
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
-use nv_rs_abi::NvStatus;
+use nv_rs_abi::{LeaseKey, NvStatus};
 use nv_rs_core::rmapi::alloc_registry::{
     pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
     DmaMapLedger, DmaMapRecord, FileMappingRecord, GpuSlotLedger, PinnedRangeCache, PinnedSources,
@@ -733,12 +733,26 @@ impl OsMemory for KernelOs {
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
-    fn take_video_window(&mut self, gpu: u32, phys: u64, length: u64) -> Result<u64, NvStatus> {
-        crate::gsp_route::bar1_take(gpu, phys, length).unwrap_or(Ok(phys))
+    fn take_video_window(
+        &mut self,
+        gpu: u32,
+        phys: u64,
+        length: u64,
+    ) -> Result<(u64, LeaseKey), NvStatus> {
+        match crate::gsp_route::bar1_take_lease(gpu, phys, length) {
+            Some(Ok(lease)) => Ok((lease.offset, lease.key())),
+            Some(Err(status)) => Err(status),
+            // Not a GA10x GPU: the window is the identity offset and needs no key.
+            None => Ok((phys, LeaseKey::NONE)),
+        }
     }
     #[cfg(not(nv_rs_edu_guest))]
-    fn give_video_window(&mut self, gpu: u32, window: u64, length: u64) {
-        crate::gsp_route::bar1_give(gpu, window, length);
+    fn give_video_window(&mut self, gpu: u32, window: u64, key: LeaseKey, length: u64) {
+        if key == LeaseKey::NONE {
+            crate::gsp_route::bar1_give(gpu, window, length);
+        } else {
+            let _ = crate::gsp_route::bar1_give_key(key);
+        }
     }
     fn kernel_video_phys(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
         let mut phys = 0u64;

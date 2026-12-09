@@ -153,6 +153,11 @@ impl<const N: usize> Bar1Pages<N> {
     }
 
     /// Pages in use.
+    /// Whether this window has any 64 KiB pages (`bar1_take` can show memory above the 1:1 part).
+    pub fn active(&self) -> bool {
+        self.len != 0
+    }
+
     pub fn used(&self) -> usize {
         self.page[..self.len].iter().filter(|p| p.refs != 0).count()
     }

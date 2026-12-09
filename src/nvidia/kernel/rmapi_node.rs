@@ -3573,7 +3573,7 @@ fn modeset_hold_add(node: &mut Node, gpu: u32, handle: u32, at: u64, bytes: u64)
             phys_only: true,
             kernel_io: false,
             userd_cookie: 0,
-            window: (gpu, at, bytes),
+            window: (gpu, at, bytes, nv_rs_abi::LeaseKey::NONE),
         })
         .is_ok()
 }
@@ -3604,7 +3604,7 @@ fn modeset_holds_retire(node: &mut Node, gpu: u32) {
 fn modeset_hold_find(node: &Node, gpu: u32, vram: u64, end: u64) -> Option<u64> {
     let memory = &node.classes.memory;
     memory.mappings.iter().flatten().find_map(|m| {
-        let (owner, at, bytes) = m.window;
+        let (owner, at, bytes, _key) = m.window;
         if m.client != MODESET_VRAM_CLIENT || owner != gpu || bytes == 0 {
             return None;
         }
@@ -3698,11 +3698,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         };
         let bar1_req = (flags & 1) != 0;
         let ga10x = crate::ga10x::get(gpu_id).is_some();
+        // Without pages (Resizable BAR on, or they could not be set up) BAR1 shows only its 1:1 part.
+        let paged = crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.has_bar1_pages());
         let region_last = if bar1_req {
             if bar1_phys_base == 0 || (bar1_mapped == 0 && !ga10x) {
                 return -12; // -ENOMEM
             }
-            if ga10x {
+            if paged {
                 client_last
             } else {
                 client_last.min(bar1_mapped.saturating_sub(1))
