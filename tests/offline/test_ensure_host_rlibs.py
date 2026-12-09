@@ -79,7 +79,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                             "-o",
                             str(out),
                         ],
-                        cwd=d,
+                        cwd=mod.ROOT,
                         check=True,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
