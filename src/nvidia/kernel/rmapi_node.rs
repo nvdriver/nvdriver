@@ -12,7 +12,7 @@ pub(crate) mod memory_os;
 
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
-use crate::foreign::ForeignBox;
+use crate::foreign::ForeignList;
 use core::{mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{Bar1Lease, CardInfo, LeaseKey, PciInfo};
@@ -5947,98 +5947,12 @@ pub struct DmabufPin {
     pub scatter_id: u32,
     pub offset: u64,
     pub bytes: u64,
-    /// Opaque [`DmabufLeaseList`] head, or null when every range was in the identity window.
+    /// Opaque [`ForeignList`] head, or null when every range was in the identity window.
     /// [`nv_rs_rmapi_dmabuf_unpin`] reclaims it and gives every leased BAR1 window back.
     pub leases: *mut core::ffi::c_void,
 }
 
 const _: () = assert!(core::mem::size_of::<DmabufPin>() == 32);
-
-/// One owned BAR1 lease in a [`DmabufPin`]'s teardown list.
-struct DmabufLeaseNode {
-    lease: Bar1Lease,
-    next: *mut core::ffi::c_void,
-}
-
-/// BAR1 leases a dma-buf export holds until its [`DmabufPin`] is dropped. One
-/// [`ForeignBox`] node per leased range means C carries only the opaque head pointer, with no
-/// fixed-size lease array and no lease lifetime hidden in a raw offset.
-/// Reclaims a `DmabufLeaseList` head and gives every leased BAR1 window back.
-///
-/// # Safety
-/// `current` must be null or a live head from `ForeignBox::into_foreign` for
-/// [`DmabufLeaseNode`], not reclaimed anywhere else.
-fn release_lease_list(mut current: *mut core::ffi::c_void) {
-    while !current.is_null() {
-        // SAFETY: the caller guarantees a live node for this exact type, reclaimed once.
-        let Some(node) = (unsafe {
-            ForeignBox::<DmabufLeaseNode, memory_os::KvAlloc>::from_foreign(current)
-        }) else {
-            break;
-        };
-        let next = node.next;
-        let lease = node.lease;
-        drop(node);
-        if lease.key() != LeaseKey::NONE {
-            let _ = crate::gsp_route::bar1_give_lease(lease);
-        }
-        current = next;
-    }
-}
-
-struct DmabufLeaseList {
-    head: *mut core::ffi::c_void,
-    tail: *mut core::ffi::c_void,
-}
-
-impl DmabufLeaseList {
-    const fn new() -> Self {
-        Self {
-            head: ptr::null_mut(),
-            tail: ptr::null_mut(),
-        }
-    }
-
-    fn push(&mut self, lease: Bar1Lease) -> Result<(), nv_rs_abi::NvStatus> {
-        let Some(node) = ForeignBox::<DmabufLeaseNode, memory_os::KvAlloc>::new(DmabufLeaseNode {
-            lease,
-            next: ptr::null_mut(),
-        }) else {
-            return Err(nv_rs_core::rmapi::status::NO_MEMORY);
-        };
-        let raw = node.into_foreign();
-        if self.tail.is_null() {
-            self.head = raw;
-        } else {
-            // SAFETY: `tail` is the last node this list owns, and `raw` is a fresh
-            // node that is not reachable from anywhere else yet.
-            unsafe { (*self.tail.cast::<DmabufLeaseNode>()).next = raw };
-        }
-        self.tail = raw;
-        Ok(())
-    }
-
-    /// Transfers the list to C. The returned pointer is the `DmabufPin::leases` field.
-    fn into_ptr(mut self) -> *mut core::ffi::c_void {
-        let head = self.head;
-        self.head = ptr::null_mut();
-        self.tail = ptr::null_mut();
-        head
-    }
-
-    fn release_all(&mut self) {
-        let head = self.head;
-        self.head = ptr::null_mut();
-        self.tail = ptr::null_mut();
-        release_lease_list(head);
-    }
-}
-
-impl Drop for DmabufLeaseList {
-    fn drop(&mut self) {
-        self.release_all();
-    }
-}
 
 /// `[vram_start, vram_start + size)` as a BAR1 offset. Ranges inside the identity window keep
 /// their direct offset; ranges beyond it take a generation-checked BAR1 lease, recorded in
@@ -6050,7 +5964,7 @@ fn dmabuf_bar1_offset(
     gpu: u32,
     vram_start: u64,
     size: u64,
-    leases: &mut DmabufLeaseList,
+    leases: &mut ForeignList<Bar1Lease, memory_os::KvAlloc>,
 ) -> Result<u64, u32> {
     use nv_rs_core::rmapi::status;
     let vram_end = vram_start
@@ -6069,7 +5983,7 @@ fn dmabuf_bar1_offset(
         };
         let lease = taken.map_err(|st| st.0)?;
         let offset = lease.offset;
-        if leases.push(lease).is_err() {
+        if leases.push(lease).is_none() {
             let _ = crate::gsp_route::bar1_give_lease(lease);
             return Err(status::NO_MEMORY.0);
         }
@@ -6212,7 +6126,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         if count > max_ranges {
             return BUFFER_TOO_SMALL;
         }
-        let mut leases = DmabufLeaseList::new();
+        let mut leases = ForeignList::<Bar1Lease, memory_os::KvAlloc>::new();
         for i in 0..count as usize {
             let r = &mut *ranges.add(i);
             let bar1 = match dmabuf_bar1_offset(obj.gpu, r.bar1_offset, r.size, &mut leases) {
@@ -6264,6 +6178,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         if !memory.has_backing_ref(p.gpu, backing) {
             memory.release_video_scatter(backing);
         }
-        release_lease_list(p.leases);
+        // SAFETY: `p.leases` is the head handed over by the resolve call in this pin,
+        // reclaimed exactly once here.
+        unsafe {
+            ForeignList::<Bar1Lease, memory_os::KvAlloc>::release_ptr_with(p.leases, |lease| {
+                if lease.key() != LeaseKey::NONE {
+                    let _ = crate::gsp_route::bar1_give_lease(lease);
+                }
+            });
+        }
     }
 }

@@ -55,6 +55,16 @@ impl<T, A: ForeignAlloc> ForeignBox<T, A> {
         unsafe { self.ptr.as_mut() }
     }
 
+    /// Moves the value out and frees the box without dropping it again.
+    pub fn into_inner(self) -> T {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: the box owns one initialized `T`; it is moved out exactly once.
+        let value = unsafe { ptr::read(this.ptr.as_ptr()) };
+        // `this.ptr` came from `A::alloc` with this size/alignment.
+        A::free(this.ptr.cast(), this.bytes, this.align);
+        value
+    }
+
     /// Gives ownership to the foreign side. The pointer must come back through
     /// [`Self::from_foreign`] exactly once.
     pub fn into_foreign(self) -> *mut c_void {
@@ -120,6 +130,119 @@ impl<T, A: ForeignAlloc> core::ops::Deref for ForeignBox<T, A> {
 impl<T, A: ForeignAlloc> core::ops::DerefMut for ForeignBox<T, A> {
     fn deref_mut(&mut self) -> &mut T {
         self.as_mut()
+    }
+}
+
+
+/// One node in a [`ForeignList`]'s singly linked chain.
+struct ListNode<T> {
+    value: T,
+    next: *mut c_void,
+}
+
+/// An allocation-free linked list of values owned across the C boundary.
+///
+/// C stores only the opaque head pointer returned by [`Self::into_ptr`]. Ownership is
+/// reclaimed exactly once with [`Self::release_ptr_with`] (which hands every value to the
+/// caller's release function) or by dropping the list.
+pub struct ForeignList<T, A: ForeignAlloc> {
+    head: *mut c_void,
+    tail: *mut c_void,
+    len: usize,
+    _marker: PhantomData<(T, A)>,
+}
+
+impl<T, A: ForeignAlloc> ForeignList<T, A> {
+    pub const fn new() -> Self {
+        Self {
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
+            len: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Appends `value`; `None` means the allocator had no room (nothing is changed).
+    pub fn push(&mut self, value: T) -> Option<()> {
+        let node = ForeignBox::<ListNode<T>, A>::new(ListNode {
+            value,
+            next: ptr::null_mut(),
+        })?;
+        let raw = node.into_foreign();
+        if self.tail.is_null() {
+            self.head = raw;
+        } else {
+            // SAFETY: `tail` is the last node this list owns, and `raw` is a fresh
+            // node not reachable from anywhere else yet.
+            unsafe { (*self.tail.cast::<ListNode<T>>()).next = raw };
+        }
+        self.tail = raw;
+        self.len += 1;
+        Some(())
+    }
+
+    /// Transfers the list to C. The returned pointer is the opaque head.
+    pub fn into_ptr(mut self) -> *mut c_void {
+        let head = self.head;
+        self.head = ptr::null_mut();
+        self.tail = ptr::null_mut();
+        self.len = 0;
+        head
+    }
+
+    /// Reclaims every node, passing its value to `release`; returns the value count.
+    pub fn release_all_with(&mut self, release: impl FnMut(T)) -> usize {
+        let head = self.head;
+        self.head = ptr::null_mut();
+        self.tail = ptr::null_mut();
+        self.len = 0;
+        // SAFETY: `head` is owned by this list and is not reclaimed anywhere else.
+        unsafe { Self::release_ptr_with(head, release) }
+    }
+
+    /// Reclaims a head produced by [`Self::into_ptr`] exactly once.
+    ///
+    /// # Safety
+    /// `current` must be null or a live head from [`Self::into_ptr`] for this exact
+    /// `T`/`A`, not reclaimed anywhere else.
+    pub unsafe fn release_ptr_with(
+        mut current: *mut c_void,
+        mut release: impl FnMut(T),
+    ) -> usize {
+        let mut released = 0;
+        while !current.is_null() {
+            // SAFETY: the caller guarantees a live node for this exact type, reclaimed once.
+            let Some(node) = (unsafe {
+                ForeignBox::<ListNode<T>, A>::from_foreign(current)
+            }) else {
+                break;
+            };
+            let ListNode { value, next } = node.into_inner();
+            release(value);
+            released += 1;
+            current = next;
+        }
+        released
+    }
+}
+
+impl<T, A: ForeignAlloc> Default for ForeignList<T, A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, A: ForeignAlloc> Drop for ForeignList<T, A> {
+    fn drop(&mut self) {
+        let _ = self.release_all_with(|_| {});
     }
 }
 
@@ -221,4 +344,60 @@ mod tests {
         // SAFETY: null is explicitly allowed by the contract.
         assert!(unsafe { ForeignBox::<u8, TestAlloc>::from_foreign(ptr::null_mut()) }.is_none());
     }
+    static LIST_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    static LIST_FREES: AtomicUsize = AtomicUsize::new(0);
+
+    struct ListAlloc;
+
+    impl ForeignAlloc for ListAlloc {
+        fn alloc(bytes: NonZeroUsize, align: NonZeroUsize) -> Option<NonNull<u8>> {
+            let layout = Layout::from_size_align(bytes.get(), align.get()).ok()?;
+            // SAFETY: `layout` has non-zero size.
+            let raw = unsafe { alloc(layout) };
+            let ptr = NonNull::new(raw)?;
+            LIST_ALLOCS.fetch_add(1, Ordering::SeqCst);
+            Some(ptr)
+        }
+
+        fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
+            LIST_FREES.fetch_add(1, Ordering::SeqCst);
+            let layout = Layout::from_size_align(bytes.get(), align.get()).unwrap();
+            // SAFETY: `ptr` came from `alloc_zeroed` with this layout and is freed once.
+            unsafe { dealloc(ptr.as_ptr(), layout) };
+        }
+    }
+
+    #[test]
+    fn foreign_list_releases_values_and_reuses_nodes() {
+        LIST_ALLOCS.store(0, Ordering::SeqCst);
+        LIST_FREES.store(0, Ordering::SeqCst);
+
+        let mut list = ForeignList::<u64, ListAlloc>::new();
+        for value in 1..=3 {
+            assert!(list.push(value).is_some());
+        }
+        assert_eq!(list.len(), 3);
+        let head = list.into_ptr();
+
+        let mut seen = std::vec::Vec::new();
+        // SAFETY: `head` came from `into_ptr` and is reclaimed exactly once here.
+        let released = unsafe {
+            ForeignList::<u64, ListAlloc>::release_ptr_with(head, |value| seen.push(value))
+        };
+        assert_eq!(released, 3);
+        assert_eq!(seen, std::vec![1, 2, 3]);
+        assert_eq!(LIST_ALLOCS.load(Ordering::SeqCst), 3);
+        assert_eq!(LIST_FREES.load(Ordering::SeqCst), 3);
+
+        // A second list allocates fresh nodes and drops them through Drop, proving the
+        // allocator is reusable and no node is retained after release.
+        {
+            let mut again = ForeignList::<u64, ListAlloc>::new();
+            assert!(again.push(4).is_some());
+            assert!(again.push(5).is_some());
+        }
+        assert_eq!(LIST_ALLOCS.load(Ordering::SeqCst), 5);
+        assert_eq!(LIST_FREES.load(Ordering::SeqCst), 5);
+    }
+
 }
