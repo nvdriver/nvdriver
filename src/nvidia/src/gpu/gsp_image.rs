@@ -998,9 +998,11 @@ mod tests {
         }
         let mut state = 0x1234_5678_9abc_def0u64;
         for _ in 0..10_000 {
+            // One advance per iteration: with an odd multiplier and increment 1,
+            // the index parity then alternates and both even and odd offsets are
+            // mutated. A second advance before the index would pin it to one parity.
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             let at = (state as usize) % raw.len();
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             let mut bad = raw.clone();
             bad[at] ^= (state as u8) | 1;
             check(&bad);
