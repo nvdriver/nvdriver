@@ -3263,8 +3263,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
-	if (!dev->hw_channels_ready || !dev->disp_bar0 || !dev->has_physical_connectors)
+	if (!dev->disp_bar0 || !dev->has_physical_connectors)
 		return 0;
+	/* On a GPU with real connectors nothing below can be submitted without the
+	 * core channel, so a failed core initialization must not turn every commit
+	 * into a silent success: userspace would wait for a vblank for a frame the
+	 * hardware never received. */
+	if (!dev->hw_channels_ready)
+		return -EIO;
 	if (head >= NV_RS_KMS_MAX_HEADS || !dev->core_pb.cpu_va)
 		return 0;
 
@@ -3304,11 +3310,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* Ensure the window detach + Core UPDATE completes before disable returns
 		 * so DRM does not signal completion while scanout is still active. */
 		idle_ok = nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
+		/* The detach batch is already in the ring, so the SOR and window
+		 * ownership can no longer be trusted even when the wait times out.
+		 * Mark the head inactive here so the next enable commit runs a full
+		 * modeset, while hw_dpy_id and hw_sor stay valid for a disable retry. */
+		hs->hw_active = false;
 		if (!idle_ok)
 			return -EBUSY;
 		if (prev_dpy != 0)
 			kms_set_monitor_power_gsp(dev, prev_dpy, false);
-		hs->hw_active = false;
 		hs->hw_dpy_id = 0;
 		hs->hw_sor = 0;
 		hs->hw_sor_proto = 0;

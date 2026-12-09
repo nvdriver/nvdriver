@@ -6200,15 +6200,24 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) -
             );
             if r == Ok(0) {
                 objs::client_free(g, client);
+                // GSP-RM accepted the free: the root mirror is dead state now.
+                drop_client(gpu, client);
             } else if status == 0 {
-                // Report the first failure to the caller.  A firmware timeout here means GSP-RM
-                // still owns the client, and the caller (the KMS teardown) retries on it.
+                // Keep the root mirror so the caller's retry re-issues rm_free
+                // instead of finding an empty table and reporting success.  A
+                // later failing GPU keeps the mirror too, but does not overwrite
+                // the first status this call reports.
                 status = st;
             }
+        } else {
+            // No live GSP-RM session for this GPU, so nothing can be freed any
+            // more; drop the stale mirror instead of retrying forever.
+            drop_client(gpu, client);
         }
-        drop_client(gpu, client);
     }
-    gpu_nice.remove_client(client);
+    if status == 0 {
+        gpu_nice.remove_client(client);
+    }
     status
 }
 
