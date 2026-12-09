@@ -205,26 +205,38 @@ class GuestModuleBuildTests(unittest.TestCase):
                 run_once(),
                 ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
-            # 2. Unchanged warm rebuild skips all cached stages.
-            self.assertEqual(run_once(), [])
+            # 2. Unchanged warm rebuild skips all cached Rust stages (gcc always rebuilds rmapi_user_test).
+            self.assertEqual(run_once(), ["gcc"])
             # 3. Editing kernel-only Rust rebuilds only vm_rust_backing + ld.
             (checkout / "src/nvidia/kernel/lib.rs").write_text("// kernel v2\n", encoding="utf-8")
-            self.assertEqual(run_once(), ["rustc:vm_rust_backing", "ld"])
-            # 4. Editing ABI Rust invalidates all 3 Rust stages, leaving gcc cached.
+            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            # 4. Editing ABI Rust invalidates all 3 Rust stages.
             (checkout / "src/common/abi/src/lib.rs").write_text("// abi v2\n", encoding="utf-8")
             self.assertEqual(
                 run_once(),
-                ["rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+                ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
             # 5. Tampering with an output artifact invalidates its receipt.
             (external_target / "vm-module/rust_backing.o_binary").write_bytes(b"corrupt")
-            self.assertEqual(run_once(), ["rustc:vm_rust_backing", "ld"])
-            # 6. Editing rmapi_user_test.c rebuilds only gcc.
-            (checkout / "tests/vm/rmapi_user_test.c").write_text("/* edited */\n", encoding="utf-8")
-            self.assertEqual(run_once(), ["gcc"])
-            # 7. Upgrading ld invalidates rust_backing.o_binary even when sources are unchanged.
+            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            # 6. Upgrading ld invalidates rust_backing.o_binary even when sources are unchanged.
             ld_ver_file.write_text("GNU ld (stub) 2.43\n", encoding="utf-8")
-            self.assertEqual(run_once(), ["rustc:vm_rust_backing", "ld"])
+            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            # 7. Without flock, receipts are not reused (all Rust stages rebuild cleanly).
+            no_flock_bin = scratch / "no_flock_bin"
+            no_flock_bin.mkdir()
+            for tool in ("sh", "dirname", "chmod", "uname", "mkdir", "cp", "cmp", "rm", "mv", "cat", "sed", "grep", "head", "nproc", "getconf", "find", "sort", "sha256sum", "ar", "nm", "wc"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    (no_flock_bin / tool).symlink_to(resolved)
+            no_flock_env = dict(env, PATH=f"{bin_dir}:{no_flock_bin}")
+            log_file.write_text("", encoding="utf-8")
+            res = subprocess.run(["sh", str(script)], env=no_flock_env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(
+                [line for line in log_file.read_text(encoding="utf-8").splitlines() if line],
+                ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+            )
 
 
 if __name__ == "__main__":

@@ -13,11 +13,14 @@ case "$KBUILD_JOBS" in
 esac
 
 # Serialize concurrent guest module builds sharing $OUT (mirrors build_initramfs.sh).
+# Only reuse or publish receipts when exclusive lock ownership is established.
+LOCK_HELD=0
 if command -v flock >/dev/null 2>&1; then
     exec 9>>"$OUT/.build.lock"
     while :; do
         if flock -n 9; then
             if [ "/proc/$$/fd/9" -ef "$OUT/.build.lock" ]; then
+                LOCK_HELD=1
                 break
             fi
             exec 9>>"$OUT/.build.lock"
@@ -31,8 +34,6 @@ cleanup_tmp() {
     rm -f \
         "$OUT/.hash.$$.tmp" \
         "$OUT/.hash.$$.list" \
-        "$OUT/.rmapi_user_test.receipt.tmp.$$" \
-        "$OUT/rmapi_user_test.tmp.$$" \
         "$OUT/libnv_rs_abi.rlib.tmp.$$" \
         "$OUT/libnv_rs_core.rlib.tmp.$$" \
         "$OUT/rust_backing.o_binary.tmp.$$" \
@@ -67,46 +68,7 @@ for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h dmabuf_p2p.c dm
     copy_if_changed "$ROOT/kernel-open/nvidia/$name" "$OUT/$name"
 done
 
-USER_TEST_SRC="$ROOT/tests/vm/rmapi_user_test.c"
-USER_TEST_BIN="$OUT/rmapi_user_test"
-USER_TEST_RECEIPT="$OUT/.rmapi_user_test.receipt"
-USER_TEST_CFLAGS="-O1 -Wall -Wextra -Werror -static"
-GCC_PATH=$(command -v gcc 2>/dev/null || true)
-GCC_VER=$(gcc --version 2>/dev/null | head -n 1 || true)
-user_test_hash() {
-    u_tmp="$OUT/.hash.$$.tmp"
-    printf '%s\n%s\n%s\n' "$GCC_PATH" "$GCC_VER" "$USER_TEST_CFLAGS" > "$u_tmp"
-    sha256sum -- "$USER_TEST_SRC" >> "$u_tmp"
-    u_out=$(sha256sum "$u_tmp")
-    rm -f "$u_tmp"
-    printf '%s\n' "${u_out%% *}"
-}
-user_test_pre=""
-if [ -f "$USER_TEST_SRC" ] && [ -n "$GCC_VER" ] && command -v sha256sum >/dev/null 2>&1; then
-    user_test_pre=$(user_test_hash)
-fi
-user_test_fresh=0
-if [ -n "$user_test_pre" ] && [ -x "$USER_TEST_BIN" ] && [ -f "$USER_TEST_RECEIPT" ]; then
-    u_bin_out=$(sha256sum "$USER_TEST_BIN")
-    if printf '%s %s\n' "$user_test_pre" "${u_bin_out%% *}" | cmp -s - "$USER_TEST_RECEIPT"; then
-        user_test_fresh=1
-    fi
-fi
-if [ "$user_test_fresh" = 0 ]; then
-    rm -f "$USER_TEST_RECEIPT" "$USER_TEST_BIN.tmp.$$"
-    gcc $USER_TEST_CFLAGS -o "$USER_TEST_BIN.tmp.$$" "$USER_TEST_SRC"
-    if [ -f "$USER_TEST_BIN.tmp.$$" ]; then
-        mv -f "$USER_TEST_BIN.tmp.$$" "$USER_TEST_BIN"
-    fi
-    if [ -n "$user_test_pre" ] && [ -x "$USER_TEST_BIN" ]; then
-        user_test_post=$(user_test_hash)
-        if [ "$user_test_pre" = "$user_test_post" ]; then
-            u_bin_out=$(sha256sum "$USER_TEST_BIN")
-            printf '%s %s\n' "$user_test_pre" "${u_bin_out%% *}" > "$USER_TEST_RECEIPT.tmp.$$"
-            mv -f "$USER_TEST_RECEIPT.tmp.$$" "$USER_TEST_RECEIPT"
-        fi
-    fi
-fi
+gcc -O1 -Wall -Wextra -Werror -static -o "$OUT/rmapi_user_test" "$ROOT/tests/vm/rmapi_user_test.c"
 
 for name in edu_adapter_test.c rom_fw_test.c rom_fw_test.h rom_cpu_test.c fault_word_test.c fault_word_test.h; do
     copy_if_changed "$ROOT/tests/vm/$name" "$OUT/$name"
@@ -165,7 +127,7 @@ for _tool in ar nm ld objcopy; do
 done
 unset _tool _tpath _tver
 HASH_READY=0
-if [ -n "$RUSTC_VER" ] && [ -d src/common/abi/src ] && [ -d src/nvidia/src ] && [ -d src/nvidia/kernel ] && command -v sha256sum >/dev/null 2>&1; then
+if [ "$LOCK_HELD" = 1 ] && [ -n "$RUSTC_VER" ] && [ -d src/common/abi/src ] && [ -d src/nvidia/src ] && [ -d src/nvidia/kernel ] && command -v sha256sum >/dev/null 2>&1; then
     HASH_READY=1
 fi
 

@@ -34,7 +34,7 @@ RUST_RECEIPT_DIR := $(ROOT)/target/gpu-arch-codegen
 include $(ROOT)/utils.mk
 OUT := $(ROOT)/target/gpu-arch-codegen
 COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes
-KERNEL_RLIB_DIR := $(ROOT)/kernel-open/nvidia
+KERNEL_RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)
 .PHONY: audit
 audit:
 	@mkdir -p $(OUT)

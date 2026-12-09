@@ -145,6 +145,18 @@ RUST_BINUTILS_STATE := $(shell for tool in $(call nv_rs_shell_quote,$(AR)) $(cal
 ifneq ($(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | cmp -s - $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) 2>/dev/null && echo ok || (mkdir -p $(call nv_rs_shell_quote,$(dir $(RUST_BINUTILS_RECEIPT))) && printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) > $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ && mv -f $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT).tmp).$$$$ $(call nv_rs_shell_quote,$(RUST_BINUTILS_RECEIPT)) && echo ok)),ok)
 $(error Cannot write Rust binutils receipt $(RUST_BINUTILS_RECEIPT))
 endif
+# Per-configuration content keys isolate shared rlibs and audit intermediates
+# so overlapping builds with different flags or binutils cannot overwrite or
+# reuse each other's outputs.
+RUST_CONFIG_KEY := $(shell printf '%s\n%s\n%s\n' $(call nv_rs_shell_quote,$(RUST_BUILD_PRODUCT_FLAGS)) $(call nv_rs_shell_quote,$(RUST_CALL_PADDING_STATE)) $(call nv_rs_shell_quote,$(RUST_FLAGS_STATE)) | sha256sum | cut -c1-16)
+RUST_BINUTILS_KEY := $(shell printf '%s\n' $(call nv_rs_shell_quote,$(RUST_BINUTILS_STATE)) | sha256sum | cut -c1-16)
+ifeq ($(strip $(RUST_CONFIG_KEY)),)
+$(error Cannot compute RUST_CONFIG_KEY)
+endif
+ifeq ($(strip $(RUST_BINUTILS_KEY)),)
+$(error Cannot compute RUST_BINUTILS_KEY)
+endif
+RUST_KERNEL_RLIB_DIR := $(ROOT)/target/kernel-rlib/$(RUST_CONFIG_KEY)
 # Explicit absolute targets work before OUT is assigned by src/nvidia/Makefile.
 # EXTRA_PREREQS preserves the original first prerequisite used by rustc $<.
 # Changed receipts invalidate every Rust artifact using the selected configuration and compiler flags.
@@ -152,11 +164,8 @@ ifeq ($(RUST_RECEIPT_DIR),$(ROOT)/target/build-product)
 NV_RS_PRIOR_DEFAULT_GOAL := $(.DEFAULT_GOAL)
 $(ROOT)/kernel-open/nvidia/libnv_rs_abi.rlib \
 $(ROOT)/kernel-open/nvidia/libnv_rs_core.rlib \
-$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a \
-$(ROOT)/target/codegen/audit-rustc.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
+$(ROOT)/kernel-open/nvidia/libnv_rs_kernel.a: .EXTRA_PREREQS := $(RUST_BUILD_PRODUCT_RECEIPT) $(RUST_CALL_PADDING_RECEIPT) $(RUST_FLAGS_RECEIPT)
 $(ROOT)/kernel-open/nvidia/libnv_rs_kernel.kernel.a \
-$(ROOT)/kernel-open/nvidia/nv-rust.o_binary \
-$(ROOT)/target/codegen/audit.a \
-$(ROOT)/target/codegen/audit.o: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
+$(ROOT)/kernel-open/nvidia/nv-rust.o_binary: .EXTRA_PREREQS := $(RUST_BINUTILS_RECEIPT)
 .DEFAULT_GOAL := $(NV_RS_PRIOR_DEFAULT_GOAL)
 endif
