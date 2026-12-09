@@ -955,6 +955,12 @@ impl Ga10xMem {
         phys: u64,
         bytes: u64,
     ) -> Result<(LeaseKey, u64), i32> {
+        // A range wholly inside the 1:1 window needs no BAR1 page and no lease
+        // slot: the C release path already treats `LeaseKey::NONE` as a no-op.
+        let end = phys.checked_add(bytes).ok_or(EINVAL)?;
+        if end <= self.bar1_mapped {
+            return Ok((LeaseKey::NONE, phys));
+        }
         let offset = self.bar1_take(phys, bytes)?;
         match self.bar1_leases.take(gpu, offset, bytes) {
             Ok(key) => Ok((key, offset)),

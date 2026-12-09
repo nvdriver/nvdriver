@@ -34,7 +34,10 @@ unsafe extern "C" {
 /// The kernel allocator behind [`ForeignBox`] for C-held contexts.
 pub(crate) struct KvAlloc;
 
-impl ForeignAlloc for KvAlloc {
+// SAFETY: `kvzalloc` returns zeroed, uniquely owned storage of at least `bytes`
+// bytes (NULL on failure); the alignment check rejects and frees an underaligned
+// result. `kvfree` takes exactly a pointer from `kvzalloc` once.
+unsafe impl ForeignAlloc for KvAlloc {
     fn alloc(
         bytes: core::num::NonZeroUsize,
         align: core::num::NonZeroUsize,

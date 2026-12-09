@@ -5954,6 +5954,21 @@ pub struct DmabufPin {
 
 const _: () = assert!(core::mem::size_of::<DmabufPin>() == 32);
 
+/// Returns a keyed BAR1 lease to the GPU; `LeaseKey::NONE` is a no-op.
+fn release_bar1_lease(lease: Bar1Lease) {
+    if lease.key() == LeaseKey::NONE {
+        return;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let _ = crate::gsp_route::bar1_give_lease(lease);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = lease;
+    }
+}
+
 /// `[vram_start, vram_start + size)` as a BAR1 offset. Ranges inside the identity window keep
 /// their direct offset; ranges beyond it take a generation-checked BAR1 lease, recorded in
 /// `leases` until the dma-buf is released. Only GSP-RM GPUs export: their BAR1 maps VRAM 1:1 for
@@ -6127,16 +6142,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             return BUFFER_TOO_SMALL;
         }
         let mut leases = ForeignList::<Bar1Lease, memory_os::KvAlloc>::new();
-        for i in 0..count as usize {
-            let r = &mut *ranges.add(i);
-            let bar1 = match dmabuf_bar1_offset(obj.gpu, r.bar1_offset, r.size, &mut leases) {
-                Ok(bar1) => bar1,
-                Err(error) => return error,
-            };
-            r.bar1_offset = bar1;
-        }
-        if !(&mut *node).classes.memory.pin_export(obj.gpu, obj.backing) {
-            return status::INSUFFICIENT_RESOURCES.0;
+        let operation: Result<(), u32> = (|| {
+            for i in 0..count as usize {
+                let r = &mut *ranges.add(i);
+                r.bar1_offset =
+                    dmabuf_bar1_offset(obj.gpu, r.bar1_offset, r.size, &mut leases)?;
+            }
+            if !(&mut *node).classes.memory.pin_export(obj.gpu, obj.backing) {
+                return Err(status::INSUFFICIENT_RESOURCES.0);
+            }
+            Ok(())
+        })();
+        if let Err(error) = operation {
+            // The C caller only unpins successfully resolved objects: give back every
+            // lease an earlier extent took before reporting the failure.
+            let _ = leases.release_all_with(release_bar1_lease);
+            return error;
         }
         ptr::write(
             pin,
@@ -6181,11 +6202,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         // SAFETY: `p.leases` is the head handed over by the resolve call in this pin,
         // reclaimed exactly once here.
         unsafe {
-            ForeignList::<Bar1Lease, memory_os::KvAlloc>::release_ptr_with(p.leases, |lease| {
-                if lease.key() != LeaseKey::NONE {
-                    let _ = crate::gsp_route::bar1_give_lease(lease);
-                }
-            });
+            ForeignList::<Bar1Lease, memory_os::KvAlloc>::release_ptr_with(
+                p.leases,
+                release_bar1_lease,
+            );
         }
     }
 }

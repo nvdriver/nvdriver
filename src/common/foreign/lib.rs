@@ -13,7 +13,14 @@ use core::ptr::{self, NonNull};
 
 /// Backing allocator for [`ForeignBox`]. Kernel builds use `kvzalloc`/`kvfree`;
 /// host tests use the standard allocator.
-pub trait ForeignAlloc {
+///
+/// # Safety
+/// A successful `alloc(bytes, align)` must return a pointer to uniquely owned,
+/// writable storage of at least `bytes` bytes, aligned to `align`, that stays
+/// valid until the matching `free(ptr, bytes, align)` is called exactly once.
+/// `free` must accept only pointers produced by `alloc` with the same size and
+/// alignment; it must not return or reuse the storage before it is freed.
+pub unsafe trait ForeignAlloc {
     fn alloc(bytes: NonZeroUsize, align: NonZeroUsize) -> Option<NonNull<u8>>;
     fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize);
 }
@@ -133,7 +140,6 @@ impl<T, A: ForeignAlloc> core::ops::DerefMut for ForeignBox<T, A> {
     }
 }
 
-
 /// One node in a [`ForeignList`]'s singly linked chain.
 struct ListNode<T> {
     value: T,
@@ -213,16 +219,12 @@ impl<T, A: ForeignAlloc> ForeignList<T, A> {
     /// # Safety
     /// `current` must be null or a live head from [`Self::into_ptr`] for this exact
     /// `T`/`A`, not reclaimed anywhere else.
-    pub unsafe fn release_ptr_with(
-        mut current: *mut c_void,
-        mut release: impl FnMut(T),
-    ) -> usize {
+    pub unsafe fn release_ptr_with(mut current: *mut c_void, mut release: impl FnMut(T)) -> usize {
         let mut released = 0;
         while !current.is_null() {
             // SAFETY: the caller guarantees a live node for this exact type, reclaimed once.
-            let Some(node) = (unsafe {
-                ForeignBox::<ListNode<T>, A>::from_foreign(current)
-            }) else {
+            let Some(node) = (unsafe { ForeignBox::<ListNode<T>, A>::from_foreign(current) })
+            else {
                 break;
             };
             let ListNode { value, next } = node.into_inner();
@@ -253,25 +255,39 @@ extern crate std;
 mod tests {
     use super::*;
     use std::alloc::{alloc, dealloc, Layout};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
-    static FREED: AtomicUsize = AtomicUsize::new(0);
+    // Tests run in parallel, each on its own thread: per-thread counters keep one
+    // test's frees from moving another test's baseline.
+    std::thread_local! {
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+        static FREES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn allocs() -> usize {
+        ALLOCS.with(Cell::get)
+    }
+
+    fn frees() -> usize {
+        FREES.with(Cell::get)
+    }
 
     struct TestAlloc;
 
-    impl ForeignAlloc for TestAlloc {
+    // SAFETY: `alloc` returns unique zeroed storage of the requested layout;
+    // `free` deallocates exactly that pointer once.
+    unsafe impl ForeignAlloc for TestAlloc {
         fn alloc(bytes: NonZeroUsize, align: NonZeroUsize) -> Option<NonNull<u8>> {
             let layout = Layout::from_size_align(bytes.get(), align.get()).ok()?;
             // SAFETY: `layout` has non-zero size.
             let raw = unsafe { alloc(layout) };
             let ptr = NonNull::new(raw)?;
-            LIVE.fetch_add(1, Ordering::SeqCst);
+            ALLOCS.with(|n| n.set(n.get() + 1));
             Some(ptr)
         }
 
         fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
-            FREED.fetch_add(1, Ordering::SeqCst);
+            FREES.with(|n| n.set(n.get() + 1));
             let layout = Layout::from_size_align(bytes.get(), align.get()).unwrap();
             // SAFETY: `ptr` came from `alloc` with this layout and is freed once.
             unsafe { dealloc(ptr.as_ptr(), layout) };
@@ -286,20 +302,20 @@ mod tests {
 
     #[test]
     fn new_drop_roundtrips_and_frees_once() {
-        let before = FREED.load(Ordering::SeqCst);
+        let before = frees();
         {
             let mut boxed = ForeignBox::<Pair, TestAlloc>::new(Pair { a: 7, b: [1; 8] }).unwrap();
             assert_eq!(boxed.a, 7);
             boxed.a = 9;
             assert_eq!(boxed.as_ref().a, 9);
         }
-        assert_eq!(FREED.load(Ordering::SeqCst), before + 1);
-        assert!(LIVE.load(Ordering::SeqCst) >= 1);
+        assert_eq!(frees(), before + 1);
+        assert!(allocs() >= 1);
     }
 
     #[test]
     fn into_foreign_then_from_foreign_frees_once() {
-        let before = FREED.load(Ordering::SeqCst);
+        let before = frees();
         let boxed = ForeignBox::<u32, TestAlloc>::new(0xfeed).unwrap();
         let foreign = boxed.into_foreign();
         assert!(!foreign.is_null());
@@ -308,12 +324,12 @@ mod tests {
         assert_eq!(*boxed, 0xfeed);
         *boxed = 0xbeef;
         drop(boxed);
-        assert_eq!(FREED.load(Ordering::SeqCst), before + 1);
+        assert_eq!(frees(), before + 1);
     }
 
     #[test]
     fn borrow_does_not_take_ownership() {
-        let before = FREED.load(Ordering::SeqCst);
+        let before = frees();
         let boxed = ForeignBox::<u64, TestAlloc>::new(41).unwrap();
         let foreign = boxed.into_foreign();
         // SAFETY: live pointer, no other reference during these borrows.
@@ -322,10 +338,10 @@ mod tests {
             *ForeignBox::<u64, TestAlloc>::borrow_mut(foreign).unwrap() = 42;
             assert_eq!(*ForeignBox::<u64, TestAlloc>::borrow(foreign).unwrap(), 42);
         }
-        assert_eq!(FREED.load(Ordering::SeqCst), before);
+        assert_eq!(frees(), before);
         // SAFETY: reclaiming the live pointer once.
         drop(unsafe { ForeignBox::<u64, TestAlloc>::from_foreign(foreign) });
-        assert_eq!(FREED.load(Ordering::SeqCst), before + 1);
+        assert_eq!(frees(), before + 1);
     }
 
     #[test]
@@ -344,23 +360,27 @@ mod tests {
         // SAFETY: null is explicitly allowed by the contract.
         assert!(unsafe { ForeignBox::<u8, TestAlloc>::from_foreign(ptr::null_mut()) }.is_none());
     }
-    static LIST_ALLOCS: AtomicUsize = AtomicUsize::new(0);
-    static LIST_FREES: AtomicUsize = AtomicUsize::new(0);
+    std::thread_local! {
+        static LIST_ALLOCS: Cell<usize> = const { Cell::new(0) };
+        static LIST_FREES: Cell<usize> = const { Cell::new(0) };
+    }
 
     struct ListAlloc;
 
-    impl ForeignAlloc for ListAlloc {
+    // SAFETY: `alloc` returns unique storage of the requested layout from the
+    // standard allocator; `free` deallocates exactly that pointer once.
+    unsafe impl ForeignAlloc for ListAlloc {
         fn alloc(bytes: NonZeroUsize, align: NonZeroUsize) -> Option<NonNull<u8>> {
             let layout = Layout::from_size_align(bytes.get(), align.get()).ok()?;
             // SAFETY: `layout` has non-zero size.
             let raw = unsafe { alloc(layout) };
             let ptr = NonNull::new(raw)?;
-            LIST_ALLOCS.fetch_add(1, Ordering::SeqCst);
+            LIST_ALLOCS.with(|n| n.set(n.get() + 1));
             Some(ptr)
         }
 
         fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
-            LIST_FREES.fetch_add(1, Ordering::SeqCst);
+            LIST_FREES.with(|n| n.set(n.get() + 1));
             let layout = Layout::from_size_align(bytes.get(), align.get()).unwrap();
             // SAFETY: `ptr` came from `alloc_zeroed` with this layout and is freed once.
             unsafe { dealloc(ptr.as_ptr(), layout) };
@@ -369,8 +389,8 @@ mod tests {
 
     #[test]
     fn foreign_list_releases_values_and_reuses_nodes() {
-        LIST_ALLOCS.store(0, Ordering::SeqCst);
-        LIST_FREES.store(0, Ordering::SeqCst);
+        LIST_ALLOCS.with(|n| n.set(0));
+        LIST_FREES.with(|n| n.set(0));
 
         let mut list = ForeignList::<u64, ListAlloc>::new();
         for value in 1..=3 {
@@ -386,8 +406,8 @@ mod tests {
         };
         assert_eq!(released, 3);
         assert_eq!(seen, std::vec![1, 2, 3]);
-        assert_eq!(LIST_ALLOCS.load(Ordering::SeqCst), 3);
-        assert_eq!(LIST_FREES.load(Ordering::SeqCst), 3);
+        assert_eq!(LIST_ALLOCS.with(Cell::get), 3);
+        assert_eq!(LIST_FREES.with(Cell::get), 3);
 
         // A second list allocates fresh nodes and drops them through Drop, proving the
         // allocator is reusable and no node is retained after release.
@@ -396,8 +416,7 @@ mod tests {
             assert!(again.push(4).is_some());
             assert!(again.push(5).is_some());
         }
-        assert_eq!(LIST_ALLOCS.load(Ordering::SeqCst), 5);
-        assert_eq!(LIST_FREES.load(Ordering::SeqCst), 5);
+        assert_eq!(LIST_ALLOCS.with(Cell::get), 5);
+        assert_eq!(LIST_FREES.with(Cell::get), 5);
     }
-
 }

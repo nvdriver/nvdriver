@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Generate safe byte codecs; layout oracle remains independent C evidence."""
+
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
@@ -9,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET = ROOT / 'src/common/abi/src/lib.rs'
+TARGET = ROOT / "src/common/abi/src/lib.rs"
 KERNEL_TARGET = ROOT / "src/common/abi/src/kernel.rs"
 C_HEADER_TARGET = ROOT / "kernel-open/nvidia/nv_rs_kernel_abi.h"
 
@@ -27,50 +30,282 @@ KERNEL_ALIGN = 8
 
 # field name, Rust type, wire offset. u8 flags deliberately preserve unknown values.
 S = [
-    ('PciInfo', 12, [('domain', 'u32', 0), ('bus', 'u8', 4), ('slot', 'u8', 5), ('function', 'u8', 6), ('vendor_id', 'u16', 8), ('device_id', 'u16', 10)]),
-    ('IoctlXfer', 16, [('cmd', 'u32', 0), ('size', 'u32', 4), ('ptr', 'u64', 8)]),
-    ('CardInfo', 72, [('valid', 'u8', 0), ('pci_info', 'PciInfo', 4), ('gpu_id', 'u32', 16), ('interrupt_line', 'u16', 20), ('reg_address', 'u64', 24), ('reg_size', 'u64', 32), ('fb_address', 'u64', 40), ('fb_size', 'u64', 48), ('minor_number', 'u32', 56), ('dev_name', '[u8; 10]', 60)]),
-    ('AllocOsEvent', 16, [('h_client', 'u32', 0), ('h_device', 'u32', 4), ('fd', 'u32', 8), ('status', 'u32', 12)]),
-    ('FreeOsEvent', 16, [('h_client', 'u32', 0), ('h_device', 'u32', 4), ('fd', 'u32', 8), ('status', 'u32', 12)]),
-    ('StatusCode', 12, [('domain', 'u32', 0), ('bus', 'u8', 4), ('slot', 'u8', 5), ('status', 'u32', 8)]),
-    ('RmApiVersion', 72, [('cmd', 'u32', 0), ('reply', 'u32', 4), ('version_string', '[u8; 64]', 8)]),
-    ('QueryDeviceIntr', 8, [('intr_status', 'u32', 0), ('status', 'u32', 4)]),
-    ('SysParams', 8, [('memblock_size', 'u64', 0)]),
-    ('RegisterFd', 4, [('ctl_fd', 'i32', 0)]),
-    ('ExportDmaBuf', 2608, [('fd', 'i32', 0), ('h_client', 'u32', 4), ('total_objects', 'u32', 8), ('num_objects', 'u32', 12), ('index', 'u32', 16), ('total_size', 'u64', 24), ('mapping_type', 'u8', 32), ('allow_mmap', 'u8', 33), ('handles', '[u32; 128]', 36), ('offsets', '[u64; 128]', 552), ('sizes', '[u64; 128]', 1576), ('status', 'u32', 2600)]),
-    ('WaitOpenComplete', 8, [('rc', 'i32', 0), ('adapter_status', 'u32', 4)]),
-    ('RmControl', 32, [('h_client', 'u32', 0), ('h_object', 'u32', 4), ('cmd', 'u32', 8), ('flags', 'u32', 12), ('params', 'u64', 16), ('params_size', 'u32', 24), ('status', 'u32', 28)]),
-    ('RmAlloc', 48, [('h_root', 'u32', 0), ('h_parent', 'u32', 4), ('h_new', 'u32', 8), ('class', 'u32', 12), ('params', 'u64', 16), ('rights', 'u64', 24), ('params_size', 'u32', 32), ('flags', 'u32', 36), ('status', 'u32', 40)]),
-    ('RmFree', 16, [('h_root', 'u32', 0), ('h_parent', 'u32', 4), ('h_object', 'u32', 8), ('status', 'u32', 12)]),
+    (
+        "PciInfo",
+        12,
+        [
+            ("domain", "u32", 0),
+            ("bus", "u8", 4),
+            ("slot", "u8", 5),
+            ("function", "u8", 6),
+            ("vendor_id", "u16", 8),
+            ("device_id", "u16", 10),
+        ],
+    ),
+    ("IoctlXfer", 16, [("cmd", "u32", 0), ("size", "u32", 4), ("ptr", "u64", 8)]),
+    (
+        "CardInfo",
+        72,
+        [
+            ("valid", "u8", 0),
+            ("pci_info", "PciInfo", 4),
+            ("gpu_id", "u32", 16),
+            ("interrupt_line", "u16", 20),
+            ("reg_address", "u64", 24),
+            ("reg_size", "u64", 32),
+            ("fb_address", "u64", 40),
+            ("fb_size", "u64", 48),
+            ("minor_number", "u32", 56),
+            ("dev_name", "[u8; 10]", 60),
+        ],
+    ),
+    (
+        "AllocOsEvent",
+        16,
+        [
+            ("h_client", "u32", 0),
+            ("h_device", "u32", 4),
+            ("fd", "u32", 8),
+            ("status", "u32", 12),
+        ],
+    ),
+    (
+        "FreeOsEvent",
+        16,
+        [
+            ("h_client", "u32", 0),
+            ("h_device", "u32", 4),
+            ("fd", "u32", 8),
+            ("status", "u32", 12),
+        ],
+    ),
+    (
+        "StatusCode",
+        12,
+        [
+            ("domain", "u32", 0),
+            ("bus", "u8", 4),
+            ("slot", "u8", 5),
+            ("status", "u32", 8),
+        ],
+    ),
+    (
+        "RmApiVersion",
+        72,
+        [("cmd", "u32", 0), ("reply", "u32", 4), ("version_string", "[u8; 64]", 8)],
+    ),
+    ("QueryDeviceIntr", 8, [("intr_status", "u32", 0), ("status", "u32", 4)]),
+    ("SysParams", 8, [("memblock_size", "u64", 0)]),
+    ("RegisterFd", 4, [("ctl_fd", "i32", 0)]),
+    (
+        "ExportDmaBuf",
+        2608,
+        [
+            ("fd", "i32", 0),
+            ("h_client", "u32", 4),
+            ("total_objects", "u32", 8),
+            ("num_objects", "u32", 12),
+            ("index", "u32", 16),
+            ("total_size", "u64", 24),
+            ("mapping_type", "u8", 32),
+            ("allow_mmap", "u8", 33),
+            ("handles", "[u32; 128]", 36),
+            ("offsets", "[u64; 128]", 552),
+            ("sizes", "[u64; 128]", 1576),
+            ("status", "u32", 2600),
+        ],
+    ),
+    ("WaitOpenComplete", 8, [("rc", "i32", 0), ("adapter_status", "u32", 4)]),
+    (
+        "RmControl",
+        32,
+        [
+            ("h_client", "u32", 0),
+            ("h_object", "u32", 4),
+            ("cmd", "u32", 8),
+            ("flags", "u32", 12),
+            ("params", "u64", 16),
+            ("params_size", "u32", 24),
+            ("status", "u32", 28),
+        ],
+    ),
+    (
+        "RmAlloc",
+        48,
+        [
+            ("h_root", "u32", 0),
+            ("h_parent", "u32", 4),
+            ("h_new", "u32", 8),
+            ("class", "u32", 12),
+            ("params", "u64", 16),
+            ("rights", "u64", 24),
+            ("params_size", "u32", 32),
+            ("flags", "u32", 36),
+            ("status", "u32", 40),
+        ],
+    ),
+    (
+        "RmFree",
+        16,
+        [
+            ("h_root", "u32", 0),
+            ("h_parent", "u32", 4),
+            ("h_object", "u32", 8),
+            ("status", "u32", 12),
+        ],
+    ),
     # Kernel-mode NvRmMapMemory (`_nv014202rm`): 0x38 B, status at 0x28, the
     # dispatcher-normalized caching flags at 0x2c, the DMA descriptor at 0x30.
-    ('Nvos33', 0x38, [('h_client', 'u32', 0), ('h_device', 'u32', 4), ('h_memory', 'u32', 8), ('flags', 'u32', 12), ('offset', 'u64', 16), ('length', 'u64', 24), ('linear_address', 'u64', 32), ('status', 'u32', 40), ('flags2', 'u32', 44), ('descriptor', 'u32', 48), ('reserved', 'u32', 52)]),
+    (
+        "Nvos33",
+        0x38,
+        [
+            ("h_client", "u32", 0),
+            ("h_device", "u32", 4),
+            ("h_memory", "u32", 8),
+            ("flags", "u32", 12),
+            ("offset", "u64", 16),
+            ("length", "u64", 24),
+            ("linear_address", "u64", 32),
+            ("status", "u32", 40),
+            ("flags2", "u32", 44),
+            ("descriptor", "u32", 48),
+            ("reserved", "u32", 52),
+        ],
+    ),
     # NVOS46 (`_nv000659rm`): 0x40 B, flags at 0x20, kindOverride at 0x28,
     # dmaOffset at 0x30, status at 0x38.
-    ('Nvos46', 0x40, [('h_client', 'u32', 0), ('h_device', 'u32', 4), ('h_dma', 'u32', 8), ('h_memory', 'u32', 12), ('offset', 'u64', 16), ('length', 'u64', 24), ('flags', 'u32', 32), ('flags2', 'u32', 36), ('kind_override', 'u32', 40), ('reserved', 'u32', 44), ('dma_offset', 'u64', 48), ('status', 'u32', 56), ('reserved2', 'u32', 60)]),
+    (
+        "Nvos46",
+        0x40,
+        [
+            ("h_client", "u32", 0),
+            ("h_device", "u32", 4),
+            ("h_dma", "u32", 8),
+            ("h_memory", "u32", 12),
+            ("offset", "u64", 16),
+            ("length", "u64", 24),
+            ("flags", "u32", 32),
+            ("flags2", "u32", 36),
+            ("kind_override", "u32", 40),
+            ("reserved", "u32", 44),
+            ("dma_offset", "u64", 48),
+            ("status", "u32", 56),
+            ("reserved2", "u32", 60),
+        ],
+    ),
     # NVOS54 (`_nv000652rm`): 0x20 B; offsets also asserted against the
     # shipped `NVOS54_PARAMETERS` by tests/oracles/compat-layout.c.
-    ('Nvos54', 0x20, [('h_client', 'u32', 0), ('h_object', 'u32', 4), ('cmd', 'u32', 8), ('flags', 'u32', 12), ('params', 'u64', 16), ('params_size', 'u32', 24), ('status', 'u32', 28)]),
+    (
+        "Nvos54",
+        0x20,
+        [
+            ("h_client", "u32", 0),
+            ("h_object", "u32", 4),
+            ("cmd", "u32", 8),
+            ("flags", "u32", 12),
+            ("params", "u64", 16),
+            ("params_size", "u32", 24),
+            ("status", "u32", 28),
+        ],
+    ),
     # NVOS34 (`_nv000666rm`): 0x20 B unmap, status at 0x18. Unmaps the
     # `pLinearAddress` a NVOS33 returned.
-    ('Nvos34', 0x20, [('h_client', 'u32', 0), ('h_device', 'u32', 4), ('h_memory', 'u32', 8), ('flags', 'u32', 12), ('linear_address', 'u64', 16), ('status', 'u32', 24), ('reserved', 'u32', 28)]),
+    (
+        "Nvos34",
+        0x20,
+        [
+            ("h_client", "u32", 0),
+            ("h_device", "u32", 4),
+            ("h_memory", "u32", 8),
+            ("flags", "u32", 12),
+            ("linear_address", "u64", 16),
+            ("status", "u32", 24),
+            ("reserved", "u32", 28),
+        ],
+    ),
     # NVOS47 (`_nv000664rm`): 0x30 B unmap of a NVOS46 DMA mapping,
     # status at 0x28; flags at 0x10, dmaOffset at 0x18, size at 0x20.
-    ('Nvos47', 0x30, [('h_client', 'u32', 0), ('h_device', 'u32', 4), ('h_dma', 'u32', 8), ('h_memory', 'u32', 12), ('flags', 'u32', 16), ('reserved', 'u32', 20), ('dma_offset', 'u64', 24), ('size', 'u64', 32), ('status', 'u32', 40), ('reserved2', 'u32', 44)]),
+    (
+        "Nvos47",
+        0x30,
+        [
+            ("h_client", "u32", 0),
+            ("h_device", "u32", 4),
+            ("h_dma", "u32", 8),
+            ("h_memory", "u32", 12),
+            ("flags", "u32", 16),
+            ("reserved", "u32", 20),
+            ("dma_offset", "u64", 24),
+            ("size", "u64", 32),
+            ("status", "u32", 40),
+            ("reserved2", "u32", 44),
+        ],
+    ),
     # NVOS55 (`_nv000654rm`): 0x1c B dup-object, status at 0x18.
-    ('Nvos55', 0x1c, [('h_client', 'u32', 0), ('h_parent', 'u32', 4), ('h_object_new', 'u32', 8), ('h_client_src', 'u32', 12), ('h_object_src', 'u32', 16), ('reserved', 'u32', 20), ('status', 'u32', 24)]),
+    (
+        "Nvos55",
+        0x1C,
+        [
+            ("h_client", "u32", 0),
+            ("h_parent", "u32", 4),
+            ("h_object_new", "u32", 8),
+            ("h_client_src", "u32", 12),
+            ("h_object_src", "u32", 16),
+            ("reserved", "u32", 20),
+            ("status", "u32", 24),
+        ],
+    ),
     # NVOS57 (`_nv000663rm`): 0x18 B share, status at 0x14. The policy
     # starts at +8: target, accessMask, type (u16), action (u8).
-    ('Nvos57', 0x18, [('h_client', 'u32', 0), ('h_object', 'u32', 4), ('target', 'u32', 8), ('access_mask', 'u32', 12), ('share_type', 'u16', 16), ('action', 'u8', 18), ('reserved', 'u8', 19), ('status', 'u32', 20)]),
+    (
+        "Nvos57",
+        0x18,
+        [
+            ("h_client", "u32", 0),
+            ("h_object", "u32", 4),
+            ("target", "u32", 8),
+            ("access_mask", "u32", 12),
+            ("share_type", "u16", 16),
+            ("action", "u8", 18),
+            ("reserved", "u8", 19),
+            ("status", "u32", 20),
+        ],
+    ),
     # NVOS39 (`_nv000643rm`): 0x38 B deprecated alloc-context-DMA2,
     # status at 0x30.
-    ('Nvos39', 0x38, [('h_client', 'u32', 0), ('h_subdev', 'u32', 4), ('h_object_new', 'u32', 8), ('h_class', 'u32', 12), ('flags', 'u32', 16), ('reserved', 'u32', 20), ('h_memory', 'u32', 24), ('offset', 'u64', 32), ('limit', 'u64', 40), ('status', 'u32', 48), ('reserved2', 'u32', 52)]),
+    (
+        "Nvos39",
+        0x38,
+        [
+            ("h_client", "u32", 0),
+            ("h_subdev", "u32", 4),
+            ("h_object_new", "u32", 8),
+            ("h_class", "u32", 12),
+            ("flags", "u32", 16),
+            ("reserved", "u32", 20),
+            ("h_memory", "u32", 24),
+            ("offset", "u64", 32),
+            ("limit", "u64", 40),
+            ("status", "u32", 48),
+            ("reserved2", "u32", 52),
+        ],
+    ),
     # NVOS49 (`_nv000648rm`): 0x10 B deprecated bind-context-DMA, status
     # at 0x0c.
-    ('Nvos49', 0x10, [('h_client', 'u32', 0), ('h_channel', 'u32', 4), ('h_ctx_dma', 'u32', 8), ('status', 'u32', 12)]),
+    (
+        "Nvos49",
+        0x10,
+        [
+            ("h_client", "u32", 0),
+            ("h_channel", "u32", 4),
+            ("h_ctx_dma", "u32", 8),
+            ("status", "u32", 12),
+        ],
+    ),
 ]
 
-HEAD = '''//! NVIDIA 580.178.04 native x86_64 wire layouts. Generated by tools/generate_abi.py.
+HEAD = """//! NVIDIA 580.178.04 native x86_64 wire layouts. Generated by tools/generate_abi.py.
 //! Pointer-shaped fields are opaque integers. Codecs never access caller addresses.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -88,97 +323,109 @@ pub const RM_CONTROL_IOCTL: u32 = 0xc020462a;
 pub const RM_ALLOC_IOCTL: u32 = 0xc030462b;
 pub const RM_FREE_IOCTL: u32 = 0xc0104629;
 pub const DRIVER_VERSION: &[u8] = b"580.178.04";
-'''
+"""
 
-SIZE = {'u8': 1, 'u16': 2, 'u32': 4, 'i32': 4, 'u64': 8, 'PciInfo': 12}
+SIZE = {"u8": 1, "u16": 2, "u32": 4, "i32": 4, "u64": 8, "PciInfo": 12}
 
 
 def find_rustfmt() -> str:
-    env_rustfmt = os.environ.get('RUSTFMT')
+    env_rustfmt = os.environ.get("RUSTFMT")
     if env_rustfmt:
         return env_rustfmt
-    which = shutil.which('rustfmt')
+    which = shutil.which("rustfmt")
     if which:
         return which
     candidates = []
-    cargo_home = os.environ.get('CARGO_HOME')
+    cargo_home = os.environ.get("CARGO_HOME")
     if cargo_home:
-        candidates.append(Path(cargo_home) / 'bin/rustfmt')
-    candidates.append(Path.home() / '.cargo/bin/rustfmt')
+        candidates.append(Path(cargo_home) / "bin/rustfmt")
+    candidates.append(Path.home() / ".cargo/bin/rustfmt")
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
-    raise SystemExit('rustfmt not found; set RUSTFMT or add rustfmt to PATH')
+    raise SystemExit("rustfmt not found; set RUSTFMT or add rustfmt to PATH")
 
 
 def render_source() -> str:
     code = [HEAD]
     for name, n, fields in S:
-        code += [
-            '#[derive(Clone, Copy, Debug, PartialEq, Eq)]',
-            '#[repr(C)]',
-            f'pub struct {name} {{',
-        ] + [f'    pub {f}: {t},' for f, t, o in fields] + [
-            '}',
-            f'impl {name} {{',
-        ] + [f'    pub const OFFSET_{f.upper()}: usize = {o};' for f, t, o in fields] + [
-            '}',
-            f'impl Wire for {name} {{',
-            f'const SIZE: usize = {n};',
-            'fn decode(bytes: &[u8]) -> Result<Self, WireError> { check(bytes, Self::SIZE)?;',
-        ]
+        code += (
+            [
+                "#[derive(Clone, Copy, Debug, PartialEq, Eq)]",
+                "#[repr(C)]",
+                f"pub struct {name} {{",
+            ]
+            + [f"    pub {f}: {t}," for f, t, o in fields]
+            + [
+                "}",
+                f"impl {name} {{",
+            ]
+            + [f"    pub const OFFSET_{f.upper()}: usize = {o};" for f, t, o in fields]
+            + [
+                "}",
+                f"impl Wire for {name} {{",
+                f"const SIZE: usize = {n};",
+                "fn decode(bytes: &[u8]) -> Result<Self, WireError> { check(bytes, Self::SIZE)?;",
+            ]
+        )
         for f, t, o in fields:
-            a = re.fullmatch(r'\[(\w+); (\d+)\]', t)
+            a = re.fullmatch(r"\[(\w+); (\d+)\]", t)
             if a:
                 base, count = a[1], int(a[2])
                 w = SIZE[base]
                 code.append(
-                    f'let mut {f} = [0; {count}]; for (i, value) in {f}.iter_mut().enumerate() '
-                    f'{{ *value = {base}::from_le_bytes(bytes[{o}+i*{w}..{o}+(i+1)*{w}].try_into().unwrap()); }}'
+                    f"let mut {f} = [0; {count}]; for (i, value) in {f}.iter_mut().enumerate() "
+                    f"{{ *value = {base}::from_le_bytes(bytes[{o}+i*{w}..{o}+(i+1)*{w}].try_into().unwrap()); }}"
                 )
-            elif t == 'PciInfo':
-                code.append(f'let {f} = PciInfo::decode(&bytes[{o}..{o+12}])?;')
+            elif t == "PciInfo":
+                code.append(f"let {f} = PciInfo::decode(&bytes[{o}..{o + 12}])?;")
             else:
-                code.append(f'let {f} = {t}::from_le_bytes(bytes[{o}..{o+SIZE[t]}].try_into().unwrap());')
+                code.append(
+                    f"let {f} = {t}::from_le_bytes(bytes[{o}..{o + SIZE[t]}].try_into().unwrap());"
+                )
         code += [
-            'Ok(Self {' + ','.join(f for f, t, o in fields) + '})',
-            '}',
-            'fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> { check(bytes, Self::SIZE)?; bytes.fill(0);',
+            "Ok(Self {" + ",".join(f for f, t, o in fields) + "})",
+            "}",
+            "fn encode(&self, bytes: &mut [u8]) -> Result<(), WireError> { check(bytes, Self::SIZE)?; bytes.fill(0);",
         ]
         for f, t, o in fields:
-            a = re.fullmatch(r'\[(\w+); (\d+)\]', t)
+            a = re.fullmatch(r"\[(\w+); (\d+)\]", t)
             if a:
                 w = SIZE[a[1]]
                 code.append(
-                    f'for (i,value) in self.{f}.iter().enumerate() '
-                    f'{{ bytes[{o}+i*{w}..{o}+(i+1)*{w}].copy_from_slice(&value.to_le_bytes()); }}'
+                    f"for (i,value) in self.{f}.iter().enumerate() "
+                    f"{{ bytes[{o}+i*{w}..{o}+(i+1)*{w}].copy_from_slice(&value.to_le_bytes()); }}"
                 )
-            elif t == 'PciInfo':
-                code.append(f'self.{f}.encode(&mut bytes[{o}..{o+12}])?;')
+            elif t == "PciInfo":
+                code.append(f"self.{f}.encode(&mut bytes[{o}..{o + 12}])?;")
             else:
-                code.append(f'bytes[{o}..{o+SIZE[t]}].copy_from_slice(&self.{f}.to_le_bytes());')
-        code += ['Ok(())', '}', '}']
+                code.append(
+                    f"bytes[{o}..{o + SIZE[t]}].copy_from_slice(&self.{f}.to_le_bytes());"
+                )
+        code += ["Ok(())", "}", "}"]
     # Verify every C field offset independently fixed above, not merely total size.
     code += [
-        '#[cfg(test)] mod tests { use super::*; use core::mem::{size_of,align_of,offset_of};',
-        '#[test] fn native_layouts() {',
+        "#[cfg(test)] mod tests { use super::*; use core::mem::{size_of,align_of,offset_of};",
+        "#[test] fn native_layouts() {",
     ]
     for name, n, fields in S:
-        code.append(f'assert_eq!(size_of::<{name}>(),{n});')
-        align = 8 if any(t == 'u64' or t.startswith('[u64') for f, t, o in fields) else 4
-        code.append(f'assert_eq!(align_of::<{name}>(),{align});')
+        code.append(f"assert_eq!(size_of::<{name}>(),{n});")
+        align = (
+            8 if any(t == "u64" or t.startswith("[u64") for f, t, o in fields) else 4
+        )
+        code.append(f"assert_eq!(align_of::<{name}>(),{align});")
         for f, t, o in fields:
-            code.append(f'assert_eq!(offset_of!({name},{f}),{o});')
-    code += ['}', '#[test] fn malformed_lengths_and_roundtrip() {']
+            code.append(f"assert_eq!(offset_of!({name},{f}),{o});")
+    code += ["}", "#[test] fn malformed_lengths_and_roundtrip() {"]
     for name, n, fields in S:
         code.append(
-            f'assert!({name}::decode(&[0; {n-1}]).is_err()); '
-            f'let value={name}::decode(&[0xa5; {n}]).unwrap(); '
-            f'let mut out=[0;{n}]; value.encode(&mut out).unwrap(); '
-            f'assert_eq!({name}::decode(&out).unwrap(),value);'
+            f"assert!({name}::decode(&[0; {n - 1}]).is_err()); "
+            f"let value={name}::decode(&[0xa5; {n}]).unwrap(); "
+            f"let mut out=[0;{n}]; value.encode(&mut out).unwrap(); "
+            f"assert_eq!({name}::decode(&out).unwrap(),value);"
         )
-    code += ['}', '}']
-    return re.sub(r'\*1(?!\d)', '', '\n'.join(code)) + '\n'
+    code += ["}", "}"]
+    return re.sub(r"\*1(?!\d)", "", "\n".join(code)) + "\n"
 
 
 def render_kernel() -> str:
@@ -317,7 +564,10 @@ def main(argv: list[str] | None = None) -> int:
         stale: list[Path] = []
         with tempfile.TemporaryDirectory() as tmp:
             fresh_files = []
-            for path, text in ((TARGET, render_source()), (KERNEL_TARGET, render_kernel())):
+            for path, text in (
+                (TARGET, render_source()),
+                (KERNEL_TARGET, render_kernel()),
+            ):
                 fresh = Path(tmp) / path.name
                 fresh.write_text(text, encoding="utf-8")
                 fresh_files.append(fresh)
@@ -327,7 +577,9 @@ def main(argv: list[str] | None = None) -> int:
                     check=True,
                 )
             for path, fresh in zip((TARGET, KERNEL_TARGET), fresh_files):
-                if path.read_text(encoding="utf-8") != fresh.read_text(encoding="utf-8"):
+                if path.read_text(encoding="utf-8") != fresh.read_text(
+                    encoding="utf-8"
+                ):
                     stale.append(path)
         if C_HEADER_TARGET.read_text(encoding="utf-8") != render_c_header():
             stale.append(C_HEADER_TARGET)
@@ -351,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
         check=True,
     )
     return 0
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
