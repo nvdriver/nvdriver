@@ -742,6 +742,9 @@ impl OsMemory for KernelOs {
         match crate::gsp_route::bar1_take_lease(gpu, phys, length) {
             Some(Ok(lease)) => Ok((lease.offset, lease.key())),
             Some(Err(status)) => Err(status),
+            // A known GA10x slot without an active tracker must not be handed a
+            // tracker-owned offset as identity.
+            None if crate::ga10x::has_slot(gpu) => Err(nv_rs_core::rmapi::status::NOT_READY),
             // Not a GA10x GPU: the window is the identity offset and needs no key.
             None => Ok((phys, LeaseKey::NONE)),
         }
@@ -1683,14 +1686,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
         return nv_rs_core::rmapi::status::INVALID_POINTER.0;
     }
     #[cfg(not(nv_rs_edu_guest))]
-    let taken =
-        crate::gsp_route::bar1_take_lease(gpu, phys, bytes).unwrap_or(Ok(nv_rs_abi::Bar1Lease {
+    let taken = match crate::gsp_route::bar1_take_lease(gpu, phys, bytes) {
+        Some(result) => result,
+        // A known GA10x slot without an active tracker has no identity extent:
+        // offsets above bar1_mapped belong to the kept tracker.
+        None if crate::ga10x::has_slot(gpu) => Err(nv_rs_core::rmapi::status::NOT_READY),
+        None => Ok(nv_rs_abi::Bar1Lease {
             gpu,
             key: 0,
             offset: phys,
             io_phys: crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + phys),
             bytes,
-        }));
+        }),
+    };
     #[cfg(nv_rs_edu_guest)]
     let taken: Result<nv_rs_abi::Bar1Lease, NvStatus> = Ok(nv_rs_abi::Bar1Lease {
         gpu,
