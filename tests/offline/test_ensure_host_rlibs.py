@@ -505,7 +505,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 json.dumps(v3_receipt), encoding="utf-8"
             )
             (upgrade_cache / "latest.json").write_text(
-                json.dumps({"current": v3_dir.name}), encoding="utf-8"
+                json.dumps({"dir": v3_dir.name}), encoding="utf-8"
             )
             self.assertNotEqual(
                 subprocess.run(
