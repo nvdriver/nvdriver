@@ -168,15 +168,17 @@ def parse_dep_info(dep_file: Path) -> tuple[set[Path], dict[str, str | None]]:
             path = Path(tok)
             if not path.is_absolute():
                 path = ROOT / path
-            deps.add(path.resolve())
+            deps.add(path)
     return deps, env_deps
 
 
 def input_key(path: Path) -> str:
-    try:
-        return path.relative_to(ROOT).as_posix()
-    except ValueError:
-        return str(path)
+    for base in (ROOT, ROOT.resolve()):
+        try:
+            return path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return str(path)
 
 
 def output_info(path: Path) -> dict[str, int | str]:
@@ -264,16 +266,18 @@ def collect_rs_manifest(
 
 def snapshot_source_trees() -> tuple[
     dict[Path, tuple[str, int, int, int, int, int]],
+    dict[Path, tuple[str, int, int, int, int, int]],
     dict[str, tuple[str, int, int, int, int, int]],
 ]:
     """Snapshot all files and the *.rs manifest under SOURCE_TREES in one pass."""
+    by_logical: dict[Path, tuple[str, int, int, int, int, int]] = {}
     by_resolved: dict[Path, tuple[str, int, int, int, int, int]] = {}
     rs_snap: dict[str, tuple[str, int, int, int, int, int]] = {}
     for rel_tree in SOURCE_TREES:
         for path in _iter_tree_files(ROOT / rel_tree, rs_only=False):
             is_rs = path.name.endswith(".rs")
             try:
-                resolved = path.resolve()
+                resolved = path.resolve(strict=True)
                 snap = by_resolved.get(resolved)
                 if snap is None:
                     snap = _file_snapshot(resolved)
@@ -282,9 +286,10 @@ def snapshot_source_trees() -> tuple[
                 if is_rs:
                     raise
                 continue
+            by_logical[path] = snap
             if is_rs:
                 rs_snap[path.relative_to(ROOT).as_posix()] = snap
-    return by_resolved, dict(sorted(rs_snap.items()))
+    return by_logical, by_resolved, dict(sorted(rs_snap.items()))
 
 
 def verify_receipt_dir(
@@ -299,7 +304,7 @@ def verify_receipt_dir(
         return False
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(receipt, dict):
         return False
@@ -352,7 +357,7 @@ def verify_receipt_dir(
         try:
             if not path.is_file():
                 return False
-            resolved = path.resolve()
+            resolved = path.resolve(strict=True)
             if resolved in file_hashes:
                 actual_hash = file_hashes[resolved]
             else:
@@ -390,7 +395,7 @@ def find_fresh_artifact_dir(
     if latest_path.is_file():
         try:
             latest = json.loads(latest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             latest = None
         if isinstance(latest, dict) and isinstance(latest.get("dir"), str):
             candidate = cache_root / latest["dir"]
@@ -426,10 +431,11 @@ def publish_latest_pointer(cache_root: Path, dir_name: str) -> None:
 def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
     flags = list(COMMON_FLAGS)
     for attempt in range(2):
+        pre_logical: dict[Path, tuple[str, int, int, int, int, int]] = {}
         pre_hashes: dict[Path, tuple[str, int, int, int, int, int]] = {}
         pre_rs_snap: dict[str, tuple[str, int, int, int, int, int]] | None = None
         try:
-            pre_hashes, pre_rs_snap = snapshot_source_trees()
+            pre_logical, pre_hashes, pre_rs_snap = snapshot_source_trees()
         except OSError:
             pass
         build_start_ns = time.time_ns()
@@ -487,7 +493,7 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     )
 
             try:
-                post_hashes, post_rs_snap = snapshot_source_trees()
+                post_logical, post_hashes, post_rs_snap = snapshot_source_trees()
             except OSError as exc:
                 if pre_rs_snap is not None and attempt == 0:
                     continue
@@ -499,21 +505,33 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
             mutated = pre_rs_snap is None or post_rs_snap != pre_rs_snap
             if not mutated:
                 for dep in sorted(deps):
-                    post_snap = post_hashes.get(dep)
-                    if post_snap is None:
-                        try:
-                            post_snap = _file_snapshot(dep)
-                        except OSError:
-                            mutated = True
-                            break
-                    pre_snap = pre_hashes.get(dep)
-                    if pre_snap is not None:
-                        if post_snap != pre_snap:
-                            mutated = True
-                            break
-                    elif max(post_snap[3], post_snap[4]) >= build_start_ns - 50_000_000:
+                    try:
+                        dep_resolved = dep.resolve(strict=True)
+                    except OSError:
                         mutated = True
                         break
+                    if dep in post_logical:
+                        post_snap = post_logical[dep]
+                        pre_snap = pre_logical.get(dep)
+                        if pre_snap is None or post_snap != pre_snap:
+                            mutated = True
+                            break
+                    else:
+                        post_snap = post_hashes.get(dep_resolved)
+                        if post_snap is None:
+                            try:
+                                post_snap = _file_snapshot(dep_resolved)
+                            except OSError:
+                                mutated = True
+                                break
+                        pre_snap = pre_hashes.get(dep_resolved)
+                        if pre_snap is not None:
+                            if post_snap != pre_snap:
+                                mutated = True
+                                break
+                        elif max(post_snap[3], post_snap[4]) >= build_start_ns - 50_000_000:
+                            mutated = True
+                            break
                     inputs[input_key(dep)] = post_snap[0]
 
             if mutated:

@@ -26,6 +26,16 @@ SPEC.loader.exec_module(mod)
 
 
 class EnsureHostRlibsTests(unittest.TestCase):
+    @staticmethod
+    def _copy_builder(root: Path) -> Path:
+        script = root / "tools/ensure_host_rlibs.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+        toolchain_file = ROOT / "rust-toolchain.toml"
+        if toolchain_file.is_file():
+            shutil.copyfile(toolchain_file, root / "rust-toolchain.toml")
+        return script
+
     def test_common_flags_preserve_debug_assertions_and_overflow_checks(self) -> None:
         flags = list(mod.COMMON_FLAGS)
         self.assertIn("debug-assertions=yes", flags)
@@ -47,10 +57,10 @@ class EnsureHostRlibsTests(unittest.TestCase):
             self.assertEqual(
                 deps,
                 {
-                    (ROOT / "src/a.rs").resolve(),
-                    (ROOT / "src/dir with space/b$$1.rs").resolve(),
-                    (ROOT / "src/hash\\#file.rs").resolve(),
-                    (ROOT / "src/trail ").resolve(),
+                    ROOT / "src/a.rs",
+                    ROOT / "src/dir with space/b$$1.rs",
+                    ROOT / "src/hash\\#file.rs",
+                    ROOT / "src/trail ",
                 },
             )
             self.assertEqual(env_deps, {"NV_FOO": "bar=baz", "NV_UNSET": None})
@@ -86,7 +96,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                         text=True,
                     )
                     deps, _ = mod.parse_dep_info(dep)
-                    self.assertIn(src.resolve(), deps)
+                    self.assertIn(src, deps)
 
     def test_receipt_invalidation_on_content_tampered_output_env_and_flags(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -205,6 +215,28 @@ class EnsureHostRlibsTests(unittest.TestCase):
                     json.dumps(receipt), encoding="utf-8"
                 )
 
+                # Invalid UTF-8 in receipt.json or latest.json invalidates metadata
+                # without aborting verification or skipping later valid candidates.
+                (out_dir / "receipt.json").write_bytes(b"\xff\xfe\x00")
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+                (out_dir / "receipt.json").write_text(
+                    json.dumps(receipt), encoding="utf-8"
+                )
+                (root / "latest.json").write_bytes(b"\xff\xfe\x00")
+                damaged_dir = root / f"v{mod.RECEIPT_VERSION}-ffffffff"
+                damaged_dir.mkdir()
+                (damaged_dir / "receipt.json").write_bytes(b"\xff\xfe\x00")
+                self.assertEqual(
+                    mod.find_fresh_artifact_dir(
+                        root, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    ),
+                    out_dir,
+                )
+
                 # Same-size, same-mtime output tampering invalidates via output sha256.
                 out_core = out_dir / "libnv_rs_core.rlib"
                 ost = out_core.stat()
@@ -226,9 +258,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
         rustc = mod.resolve_rustc(None)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
-            script = root / "tools/ensure_host_rlibs.py"
-            script.parent.mkdir(parents=True)
-            shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+            script = self._copy_builder(root)
             abi = root / mod.ABI_SRC
             core = root / mod.CORE_SRC
             compute = root / "src/nvidia/src/compute.rs"
@@ -345,12 +375,120 @@ class EnsureHostRlibsTests(unittest.TestCase):
             self.assertIn("symlink cycle", cycle_build.stderr)
             up_cycle.unlink()
 
+    def test_symlink_retarget_invalidates_non_rs_include_cache(self) -> None:
+        rustc = mod.resolve_rustc(None)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "repo"
+            script = self._copy_builder(root)
+            abi = root / mod.ABI_SRC
+            core = root / mod.CORE_SRC
+            abi.parent.mkdir(parents=True)
+            core.parent.mkdir(parents=True)
+            abi.write_text("pub const ABI_VAL: u32 = 1;\n", encoding="utf-8")
+            core.write_text(
+                "pub mod symdir;\n"
+                'pub const BLOB: &[u8] = include_bytes!("blob.bin");\n',
+                encoding="utf-8",
+            )
+
+            blob_a = base / "blob_a.bin"
+            blob_b = base / "blob_b.bin"
+            blob_a.write_bytes(b"BLOB_A")
+            blob_b.write_bytes(b"BLOB_B")
+
+            ext_a = base / "ext_a"
+            ext_b = base / "ext_b"
+            ext_a.mkdir()
+            ext_b.mkdir()
+            mod_src = 'pub const DATA: &[u8] = include_bytes!("data.bin");\n'
+            (ext_a / "mod.rs").write_text(mod_src, encoding="utf-8")
+            (ext_b / "mod.rs").write_text(mod_src, encoding="utf-8")
+            (ext_a / "data.bin").write_bytes(b"DATA_A")
+            (ext_b / "data.bin").write_bytes(b"DATA_B")
+
+            blob_link = root / "src/nvidia/src/blob.bin"
+            dir_link = root / "src/nvidia/src/symdir"
+            blob_link.symlink_to(blob_a)
+            dir_link.symlink_to(ext_a)
+
+            cache_root = root / "target/host-rlib"
+            cmd = [
+                sys.executable,
+                str(script),
+                "--out-dir",
+                str(cache_root),
+                "--rustc",
+                str(rustc),
+            ]
+            first = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            artifact_a = Path(first.stdout.strip())
+            receipt_a = json.loads((artifact_a / "receipt.json").read_text(encoding="utf-8"))
+            self.assertIn("src/nvidia/src/blob.bin", receipt_a["inputs"])
+            self.assertIn("src/nvidia/src/symdir/data.bin", receipt_a["inputs"])
+            self.assertNotIn(str(blob_a.resolve()), receipt_a["inputs"])
+            self.assertNotIn(str((ext_a / "data.bin").resolve()), receipt_a["inputs"])
+
+            verify_cmd = [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--out-dir",
+                str(artifact_a),
+                "--rustc",
+                str(rustc),
+            ]
+            # Unchanged symlink targets with unchanged content keep the cache hit.
+            self.assertEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            self.assertEqual(
+                Path(
+                    subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+                ),
+                artifact_a,
+            )
+
+            # Retargeting the symlinked include file while target A remains unchanged invalidates.
+            blob_link.unlink()
+            blob_link.symlink_to(blob_b)
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            artifact_b = Path(
+                subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+            )
+            self.assertNotEqual(artifact_b, artifact_a)
+
+            # Restoring blob_link hits artifact_a again.
+            blob_link.unlink()
+            blob_link.symlink_to(blob_a)
+            self.assertEqual(
+                Path(
+                    subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+                ),
+                artifact_a,
+            )
+
+            # Retargeting the symlinked directory with matching .rs but different include_bytes!
+            # invalidates even though ext_a remains unchanged on disk.
+            dir_link.unlink()
+            dir_link.symlink_to(ext_b)
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            artifact_c = Path(
+                subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+            )
+            self.assertNotEqual(artifact_c, artifact_a)
+
     def test_mid_build_added_rs_file_refuses_stale_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
-            script = root / "tools/ensure_host_rlibs.py"
-            script.parent.mkdir(parents=True)
-            shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+            script = self._copy_builder(root)
             abi = root / mod.ABI_SRC
             core = root / mod.CORE_SRC
             abi.parent.mkdir(parents=True)
@@ -376,7 +514,8 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "counter = len(list(sdir.glob('added_*.rs')))\n"
                 "(sdir / f'added_{counter}.rs').write_text(f'pub const N: u32 = {counter};\\n', encoding='utf-8')\n"
                 "out.write_bytes(b'fake-rlib')\n"
-                "dep.write_text(f\"{out}: {src.replace(' ', '\\\\ ')}\\n\", encoding='utf-8')\n",
+                "escaped_src = src.replace(' ', '\\\\ ')\n"
+                "dep.write_text(f'{out}: {escaped_src}\\n', encoding='utf-8')\n",
                 encoding="utf-8",
             )
             fake_rustc.chmod(0o755)
@@ -420,7 +559,8 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "dep = pathlib.Path([a for a in args if a.startswith('--emit=dep-info=')][0].split('=', 2)[2].split(',')[0])\n"
                 "src = [a for a in args if a.endswith('.rs')][0]\n"
                 "out.write_bytes(b'fake-rlib:' + src.encode())\n"
-                "dep.write_text(f\"{out}: {src.replace(' ', '\\\\ ')}\\n\", encoding='utf-8')\n",
+                "escaped_src = src.replace(' ', '\\\\ ')\n"
+                "dep.write_text(f'{out}: {escaped_src}\\n', encoding='utf-8')\n",
                 encoding="utf-8",
             )
             fake_rustc.chmod(0o755)
