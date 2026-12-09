@@ -1,6 +1,13 @@
 ROOT := $(abspath ../..)
+# Bind fixed kernel-open/nvidia and target/codegen outputs to their canonical
+# receipt directory so command-line or environment overrides cannot decouple
+# outputs from the receipts that track their configuration.
+override RUST_RECEIPT_DIR := $(ROOT)/target/build-product
+override RUST_BUILD_PRODUCT_RECEIPT := $(RUST_RECEIPT_DIR)/config.json
+override RUST_CALL_PADDING_RECEIPT := $(RUST_RECEIPT_DIR)/call-padding.txt
+override RUST_FLAGS_RECEIPT := $(RUST_RECEIPT_DIR)/rust-flags.txt
+override RUST_BINUTILS_RECEIPT := $(RUST_RECEIPT_DIR)/binutils.txt
 include $(ROOT)/utils.mk
-NM ?= nm
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs

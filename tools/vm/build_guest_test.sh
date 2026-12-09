@@ -156,6 +156,14 @@ fi
 # under git checkout (backwards mtimes), flag/toolchain changes, and fixture trees
 # without src/ (tests/vm/test_guest_module_build.py).
 RUSTC_VER=$("$RUSTC" -vV 2>/dev/null || true)
+BINUTILS_VER=""
+for _tool in ar nm ld objcopy; do
+    _tpath=$(command -v "$_tool" 2>/dev/null || true)
+    _tver=$("$_tool" --version 2>&1 | head -n 1 || true)
+    BINUTILS_VER="${BINUTILS_VER}${_tool}=${_tpath}|${_tver}
+"
+done
+unset _tool _tpath _tver
 HASH_READY=0
 if [ -n "$RUSTC_VER" ] && [ -d src/common/abi/src ] && [ -d src/nvidia/src ] && [ -d src/nvidia/kernel ] && command -v sha256sum >/dev/null 2>&1; then
     HASH_READY=1
@@ -206,6 +214,7 @@ core_inputs() {
     find src/nvidia/src/ -type f \( -name '*.rs' -o -name '*.bin' \) -exec sha256sum -- {} +
 }
 backing_inputs() {
+    printf '%s' "$BINUTILS_VER"
     sha256sum -- "$OUT/libnv_rs_abi.rlib" "$OUT/libnv_rs_core.rlib" tools/prepare_kernel_archive.py tools/vm/build_guest_test.sh
     find src/nvidia/kernel/ tests/vm/ -type f \( -name '*.rs' -o -name '*.bin' \) -exec sha256sum -- {} +
 }

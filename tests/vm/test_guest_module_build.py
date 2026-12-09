@@ -165,8 +165,11 @@ class GuestModuleBuildTests(unittest.TestCase):
                 f'echo x >> "{seq_file}"\n'
                 f'printf "%s:%s\\n" "$crate" "$(wc -l < "{seq_file}")" > "$out"\n',
             )
+            ld_ver_file = scratch / "ld_ver.txt"
+            ld_ver_file.write_text("GNU ld (stub) 2.42\n", encoding="utf-8")
             write_stub(
                 "ld",
+                f'if [ "${{1:-}}" = "--version" ]; then cat "{ld_ver_file}"; exit 0; fi\n'
                 f'echo "ld" >> "{log_file}"\n'
                 'out=""\n'
                 'while [ $# -gt 0 ]; do\n'
@@ -175,7 +178,11 @@ class GuestModuleBuildTests(unittest.TestCase):
                 'done\n'
                 'printf "obj" > "$out"\n',
             )
-            write_stub("objcopy", "exit 0\n")
+            write_stub(
+                "objcopy",
+                'if [ "${1:-}" = "--version" ]; then echo "GNU objcopy (stub) 2.42"; exit 0; fi\n'
+                'exit 0\n',
+            )
             write_stub("python3", "exit 0\n")
             write_stub("make", "exit 0\n")
 
@@ -215,6 +222,9 @@ class GuestModuleBuildTests(unittest.TestCase):
             # 6. Editing rmapi_user_test.c rebuilds only gcc.
             (checkout / "tests/vm/rmapi_user_test.c").write_text("/* edited */\n", encoding="utf-8")
             self.assertEqual(run_once(), ["gcc"])
+            # 7. Upgrading ld invalidates rust_backing.o_binary even when sources are unchanged.
+            ld_ver_file.write_text("GNU ld (stub) 2.43\n", encoding="utf-8")
+            self.assertEqual(run_once(), ["rustc:vm_rust_backing", "ld"])
 
 
 if __name__ == "__main__":
