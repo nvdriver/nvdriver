@@ -1645,6 +1645,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
+	bool client_freed = true;
 	int i;
 
 	if (!dev)
@@ -1876,14 +1877,22 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			usleep_range(5000, 10000);
 		}
 		pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n", rc, tries);
+		client_freed = rc == 0U;
 		dev->h_client = 0;
 	}
 	if (dev->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&dev->core_pb);
-	/* The notifier ctxdma went away with the client; the coherent buffer it
-	 * was bound to is ours and must not outlive the device. */
-	if (dev->notify_pb.os_handle)
-		nv_rs_modeset_dma_free(&dev->notify_pb);
+	/* The notifier ctxdma goes away with the client; the coherent buffer it
+	 * was bound to is ours and must not outlive the device.  Return it only
+	 * once the client free is confirmed: while GSP-RM still owns the client
+	 * it may also still own the ctxdma that binds this buffer, and a
+	 * recycled one could be written by the GPU behind its next owner. */
+	if (dev->notify_pb.os_handle) {
+		if (client_freed)
+			nv_rs_modeset_dma_free(&dev->notify_pb);
+		else
+			pr_warn("nvidia_rs_modeset: notifier buffer kept, client free failed\n");
+	}
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].crc_notifier_ready = false;
 		dev->heads[i].crc_notifier_ctxdma = 0;

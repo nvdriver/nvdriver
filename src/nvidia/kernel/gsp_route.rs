@@ -678,11 +678,11 @@ fn drop_client(gpu: u32, client: u32) {
     }
 }
 
-/// Whether the root object of `client` is still mirrored on any GPU.
-fn has_root_mirror(client: u32) -> bool {
+/// Whether the root object of `client` is still mirrored on any GPU under `owner`.
+fn has_root_mirror(client: u32, owner: u64) -> bool {
     table()
         .iter()
-        .any(|e| e.used && e.class == CLASS_ROOT && e.client == client)
+        .any(|e| e.used && e.class == CLASS_ROOT && e.client == client && e.owner == owner)
 }
 
 /// Forgets every mirror of `client`, root entries included.  Used when GSP-RM refused the free and no caller
@@ -2875,18 +2875,6 @@ pub(crate) fn post(
         unsafe { nv_rs_rusd_schedule(ms) };
     }
     if value != 0 {
-        // The local execution refused the free.  For a root client that usually means the
-        // host-side object is already gone while GSP-RM may still own it, and the caller gets
-        // `INVALID_OBJECT_HANDLE` instead of the `0x65` its retry loop watches for.  The root
-        // mirror is the only handle left, so retry the firmware free from it here: the KMS
-        // teardown then keeps its retry policy and the object does not silently survive.
-        if escape == 0x29 && top.len() >= 16 {
-            let (root, object) = (rd(top, 0), rd(top, 8));
-            if object == root && has_root_mirror(root) {
-                let st = free_client(&mut node.gpu_nice, root);
-                wr(top, 12, st);
-            }
-        }
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         clear_pre_unmapped_dma();
         return;
@@ -2946,11 +2934,22 @@ pub(crate) fn post(
             }
         }
         0x29 if top.len() >= 16 => {
+            let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if rd(top, 12) != 0 {
+                // The host side refused the free: the client object is already gone, so the status is
+                // `INVALID_OBJECT_HANDLE` instead of the `0x65` the teardown loop watches for.  GSP-RM may still
+                // own the client, and the caller's own root mirror is the only handle left to free it with.
+                // Retry the firmware free from that mirror and report its status, so the caller keeps its
+                // retry policy instead of stopping on a status it does not know.  A mirror owned by somebody
+                // else is not ours to free: `post` runs for every file, and the host-side ownership check
+                // that just rejected the free is the only authorization this path has.
+                if object == root && has_root_mirror(root, owner) {
+                    let st = free_client(&mut node.gpu_nice, root);
+                    wr(top, 12, st);
+                }
                 clear_pre_unmapped_dma();
                 return;
             }
-            let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
                 let st = free_client(&mut node.gpu_nice, root);
                 // NVOS00 status word: same offset the non-root free writes.
