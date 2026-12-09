@@ -2891,7 +2891,7 @@ impl LiveEngine {
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
             for &entry in self.tracked_tsgs.as_slice() {
-                if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
+                if legacy_fifo::skips_tsg_preempt(self.arch_mode.is_legacy_8b_runlist(), entry.runlist) {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
@@ -4263,7 +4263,8 @@ impl Engine for LiveEngine {
             9..=17
                 if matches!(
                     self.arch_mode,
-                    EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104)
+                    EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip)
+                        if legacy_fifo::copy_runlists_from_ptop(chip)
                 ) =>
             {
                 let words = (0..64).map(|index| {
@@ -4912,9 +4913,9 @@ impl Engine for LiveEngine {
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            // Pascal routes CE by PTOP. A numeric runlist in 1..=5 can
+            // Maxwell and Pascal route CE by PTOP. A numeric runlist in 1..=5 can
             // belong to a copy engine and must use the hardware preempt.
-            if !self.arch_mode.is_pascal() && matches!(rl_u8, 1..=5) {
+            if legacy_fifo::skips_tsg_preempt(self.arch_mode.is_legacy_8b_runlist(), rl_u8) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);

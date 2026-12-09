@@ -1719,6 +1719,20 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    /// Chips whose copy-engine runlists are read from the PTOP device-info table.
+    pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
+        matches!(
+            chip,
+            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+        )
+    }
+
+    /// Runlists 1..=5 are video runlists only on 16-byte runlist chips. Maxwell and Pascal put copy
+    /// engines there, so those need the hardware TSG preempt.
+    pub const fn skips_tsg_preempt(legacy_8b_runlist: bool, runlist: u8) -> bool {
+        !legacy_8b_runlist && matches!(runlist, 1..=5)
+    }
+
     /// Decode the copy-engine records in the Pascal PTOP device-info table.
     pub fn pascal_copy_runlists(words: impl IntoIterator<Item = u32>) -> Option<[Option<u8>; 9]> {
         let mut copy = [None; 9];
@@ -1961,6 +1975,23 @@ mod tests {
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn gtx_850m_copy_runlists_come_from_ptop_and_preempt_in_hardware() {
+        // Nonzero words of BAR0 0x22700, read on a GTX 850M (10de:1391) under the stock 580.178.04.
+        let gm107 = [
+            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e,
+            0x8000000f, 0x1060dd, 0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd,
+        ];
+        let copy = fifo::pascal_copy_runlists(gm107).unwrap();
+        assert_eq!(copy[..3], [Some(4), None, Some(0)]);
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        assert!(!fifo::skips_tsg_preempt(true, 4));
+        assert!(fifo::skips_tsg_preempt(false, 4));
+        assert!(!fifo::skips_tsg_preempt(false, 0));
+        assert!(!fifo::skips_tsg_preempt(false, 6));
     }
 
     #[test]
