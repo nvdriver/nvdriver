@@ -2382,19 +2382,21 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
             crate::gsp_route::ga10x_flush_all();
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
-            return;
+            return true;
         }
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
+        if let Some(flushed) = crate::gsp_route::ga10x_flush(gpu_id) {
+            // A timed-out GA10x invalidate leaves old translations in place.
+            return flushed;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        true
     }
 }
 

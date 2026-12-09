@@ -22,7 +22,12 @@ use core::ptr::{self, NonNull};
 /// alignment; it must not return or reuse the storage before it is freed.
 pub unsafe trait ForeignAlloc {
     fn alloc(bytes: NonZeroUsize, align: NonZeroUsize) -> Option<NonNull<u8>>;
-    fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize);
+    /// Frees one live allocation from `alloc` with its exact size and alignment.
+    ///
+    /// # Safety
+    /// `ptr` must come from `alloc(bytes, align)` for this allocator, the
+    /// allocation must still be live, and it must not be freed anywhere else.
+    unsafe fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize);
 }
 
 /// A uniquely owned `T` whose pointer may be handed to C as one `void*`.
@@ -67,8 +72,9 @@ impl<T, A: ForeignAlloc> ForeignBox<T, A> {
         let this = ManuallyDrop::new(self);
         // SAFETY: the box owns one initialized `T`; it is moved out exactly once.
         let value = unsafe { ptr::read(this.ptr.as_ptr()) };
-        // `this.ptr` came from `A::alloc` with this size/alignment.
-        A::free(this.ptr.cast(), this.bytes, this.align);
+        // SAFETY: `this.ptr` came from `A::alloc` with this size/alignment and
+        // is freed exactly once here.
+        unsafe { A::free(this.ptr.cast(), this.bytes, this.align) };
         value
     }
 
@@ -122,7 +128,9 @@ impl<T, A: ForeignAlloc> Drop for ForeignBox<T, A> {
     fn drop(&mut self) {
         // SAFETY: the box owns the one initialized value at `ptr`.
         unsafe { ptr::drop_in_place(self.ptr.as_ptr()) };
-        A::free(self.ptr.cast(), self.bytes, self.align);
+        // SAFETY: `self.ptr` came from `A::alloc` with this size/alignment and
+        // is freed exactly once here.
+        unsafe { A::free(self.ptr.cast(), self.bytes, self.align) };
     }
 }
 
@@ -286,7 +294,7 @@ mod tests {
             Some(ptr)
         }
 
-        fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
+        unsafe fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
             FREES.with(|n| n.set(n.get() + 1));
             let layout = Layout::from_size_align(bytes.get(), align.get()).unwrap();
             // SAFETY: `ptr` came from `alloc` with this layout and is freed once.
@@ -379,7 +387,7 @@ mod tests {
             Some(ptr)
         }
 
-        fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
+        unsafe fn free(ptr: NonNull<u8>, bytes: NonZeroUsize, align: NonZeroUsize) {
             LIST_FREES.with(|n| n.set(n.get() + 1));
             let layout = Layout::from_size_align(bytes.get(), align.get()).unwrap();
             // SAFETY: `ptr` came from `alloc_zeroed` with this layout and is freed once.

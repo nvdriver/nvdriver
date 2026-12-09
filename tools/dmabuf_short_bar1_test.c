@@ -8,10 +8,12 @@
  * (e.g. RTX 3090 with Resizable BAR off). The probe allocates 300 MiB of video
  * memory, exports a 1 MiB slice at +256 MiB -- physical 0x16200000, beyond the
  * 256 MiB identity window -- 1,100 times, and closes each dma-buf fd. The BAR1
- * lease table has 1,024 slots, so a leaked lease or BAR1 window fails before
- * the loop ends.
+ * lease table has 1,024 slots, so a leaked lease fails before the loop ends.
+ * A second sweep exports 300 distinct 1 MiB slices across the whole object;
+ * their combined mapped size exceeds the 256 MiB remapping window, so a leaked
+ * BAR1 window also fails.
  *
- * Expected: `exports ok=1100/1100`, exit 0.
+ * Expected: `exports ok=1100/1100`, `sweep exports ok=300/300`, exit 0.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -88,6 +90,40 @@ static uint32_t rm_free(int fd, uint32_t root, uint32_t parent, uint32_t obj) {
 
 static int is_ok(uint32_t st) { return st == 0; }
 
+/* Exports `[off, off + size)` of the video memory and returns the dma-buf fd,
+ * or a negative errno. The caller closes the fd. */
+static int export_slice(int fd, uint32_t client, uint32_t h_vid, uint64_t off,
+                        uint64_t size) {
+    uint8_t exp[EXPORT_IOCTL_SIZE];
+    memset(exp, 0, sizeof exp);
+    *(int32_t *)&exp[0] = -1;
+    *(uint32_t *)&exp[4] = client;
+    *(uint32_t *)&exp[8] = 1;  /* totalObjects */
+    *(uint32_t *)&exp[12] = 1; /* numObjects */
+    *(uint32_t *)&exp[16] = 0; /* index */
+    *(uint64_t *)&exp[24] = size;
+    exp[32] = 0; /* mappingType */
+    exp[33] = 0; /* allowMmap */
+    *(uint32_t *)&exp[36] = h_vid;
+    *(uint64_t *)&exp[552] = off;
+    *(uint64_t *)&exp[1576] = size;
+    errno = 0;
+    int rc = ioctl(fd, ESC(NV_ESC_EXPORT_TO_DMABUF_FD, EXPORT_IOCTL_SIZE), exp);
+    int efd = *(int32_t *)&exp[0];
+    uint32_t est = *(uint32_t *)&exp[2600];
+    if (rc != 0) {
+        if (efd >= 0)
+            close(efd);
+        return -errno;
+    }
+    if (est != 0) {
+        if (efd >= 0)
+            close(efd);
+        return -EIO;
+    }
+    return efd >= 0 ? efd : -EBADF;
+}
+
 int main(void) {
     int fd = open(NODE, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
@@ -152,31 +188,13 @@ int main(void) {
     if (!is_ok(status))
         return 1;
 
-    uint8_t exp[EXPORT_IOCTL_SIZE];
     uint64_t export_off = 0x10000000ull; /* 256 MiB into the object */
     uint64_t export_size = 0x100000ull;  /* 1 MiB, fits the 256 MiB BAR1 */
     int ok = 0;
     for (int i = 0; i < 1100; i++) {
-        memset(exp, 0, sizeof exp);
-        *(int32_t *)&exp[0] = -1;
-        *(uint32_t *)&exp[4] = client;
-        *(uint32_t *)&exp[8] = 1;  /* totalObjects */
-        *(uint32_t *)&exp[12] = 1; /* numObjects */
-        *(uint32_t *)&exp[16] = 0; /* index */
-        *(uint64_t *)&exp[24] = export_size;
-        exp[32] = 0; /* mappingType */
-        exp[33] = 0; /* allowMmap */
-        *(uint32_t *)&exp[36] = h_vid;
-        *(uint64_t *)&exp[552] = export_off;
-        *(uint64_t *)&exp[1576] = export_size;
-        errno = 0;
-        int rc = ioctl(fd, _IOC(_IOC_READ | _IOC_WRITE, NV_IOCTL_MAGIC,
-                                NV_ESC_EXPORT_TO_DMABUF_FD, EXPORT_IOCTL_SIZE),
-                       exp);
-        int efd = *(int32_t *)&exp[0];
-        uint32_t est = *(uint32_t *)&exp[2600];
-        if (rc != 0 || est != 0 || efd < 0) {
-            printf("export %d failed rc=%d errno=%d fd=%d status=0x%x\n", i, rc, errno, efd, est);
+        int efd = export_slice(fd, client, h_vid, export_off, export_size);
+        if (efd < 0) {
+            printf("export %d failed errno=%d\n", i, -efd);
             break;
         }
         close(efd);
@@ -185,11 +203,28 @@ int main(void) {
     }
     printf("exports ok=%d/1100\n", ok);
 
+    /* Distinct 1 MiB slices covering the whole 300 MiB object: their combined
+     * mapped size exceeds the 256 MiB remapping window, so a leaked BAR1 window
+     * (not a lease slot) fails before the sweep ends. */
+    int sweep_ok = 0;
+    for (int i = 0; i < 300; i++) {
+        uint64_t off = (uint64_t)i << 20;
+        int efd = export_slice(fd, client, h_vid, off, export_size);
+        if (efd < 0) {
+            printf("sweep %d failed errno=%d\n", i, -efd);
+            break;
+        }
+        close(efd);
+        sweep_ok++;
+        usleep(1000);
+    }
+    printf("sweep exports ok=%d/300\n", sweep_ok);
+
     (void)rm_free(fd, client, h_dev, h_vid);
     (void)rm_free(fd, client, h_dev, h_sub);
     (void)rm_free(fd, client, client, h_dev);
     (void)rm_free(fd, 0, 0, client);
     close(gpu_fd);
     close(fd);
-    return ok == 1100 ? 0 : 1;
+    return ok == 1100 && sweep_ok == 300 ? 0 : 1;
 }

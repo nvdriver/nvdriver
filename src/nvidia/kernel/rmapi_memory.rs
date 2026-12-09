@@ -52,7 +52,7 @@ unsafe impl ForeignAlloc for KvAlloc {
         Some(raw)
     }
 
-    fn free(
+    unsafe fn free(
         ptr: core::ptr::NonNull<u8>,
         _bytes: core::num::NonZeroUsize,
         _align: core::num::NonZeroUsize,
