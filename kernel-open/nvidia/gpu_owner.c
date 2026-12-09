@@ -55,6 +55,8 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
+    /* NV_RS_RTD3_* runtime-PM steps probe took; remove undoes exactly these. */
+    u8 rtd3_flags;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -1136,6 +1138,18 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+}
+
+/* Probe and remove run under device_lock, so no further locking is needed. */
+void nv_rs_gpu_owner_set_rtd3_flags(struct nv_rs_gpu_owner *owner, u8 flags)
+{
+    if (owner)
+        owner->rtd3_flags = flags;
+}
+
+u8 nv_rs_gpu_owner_rtd3_flags(struct nv_rs_gpu_owner *owner)
+{
+    return owner ? owner->rtd3_flags : 0;
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {

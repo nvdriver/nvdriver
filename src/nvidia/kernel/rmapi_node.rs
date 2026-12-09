@@ -3363,6 +3363,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_uuid(
     }
 }
 
+/// Live client video-heap usage of `gpu_id` (the `FB_GET_INFO_V2` used-heap figure),
+/// read by RTD3 runtime suspend against the video memory threshold. `0` or `-ENOMEM`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`; `node` is the RM API state or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_video_allocated_bytes(
+    node: *mut Node,
+    gpu_id: u32,
+    out_bytes: *mut u64,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out_bytes.is_null() {
+            return EINVAL;
+        }
+        match (&mut *node).classes.memory.video_allocated_bytes(gpu_id) {
+            Ok(bytes) => {
+                ptr::write(out_bytes, bytes);
+                0
+            }
+            Err(_) => -12,
+        }
+    }
+}
+
 unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     unsafe {
         if length == 0 {

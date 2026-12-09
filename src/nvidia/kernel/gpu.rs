@@ -7,6 +7,7 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
+use nv_rs_core::gpu::rtd3_pm;
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
@@ -188,6 +189,10 @@ pub struct PmState {
     flags: AtomicU32,
     suspend_count: AtomicU32,
     transitions: AtomicU32,
+    /// `nvp->dynamic_power.mode` / `.regkey` / video memory threshold, set once at probe.
+    rtd3_mode: AtomicU32,
+    rtd3_regkey: AtomicU32,
+    rtd3_threshold: AtomicU64,
 }
 
 impl PmState {
@@ -196,19 +201,52 @@ impl PmState {
             flags: AtomicU32::new(0),
             suspend_count: AtomicU32::new(0),
             transitions: AtomicU32::new(0),
+            rtd3_mode: AtomicU32::new(rtd3_pm::Rtd3Mode::Never as u32),
+            rtd3_regkey: AtomicU32::new(rtd3_pm::DPM_REGKEY_UNSET),
+            rtd3_threshold: AtomicU64::new(rtd3_pm::vram_threshold_bytes(200)),
         }
+    }
+
+    /// Records the `rm_init_dynamic_power_management` decision for this GPU.
+    pub fn init_rtd3(
+        &self,
+        regkey: u32,
+        threshold_mb: u32,
+        platform: rtd3_pm::Rtd3Platform,
+    ) -> rtd3_pm::Rtd3Config {
+        let config = rtd3_pm::rtd3_init_policy(regkey, platform);
+        self.rtd3_threshold.store(
+            rtd3_pm::vram_threshold_bytes(threshold_mb),
+            Ordering::Release,
+        );
+        self.rtd3_regkey.store(config.regkey, Ordering::Release);
+        self.rtd3_mode.store(config.mode as u32, Ordering::Release);
+        config
+    }
+
+    pub fn rtd3_mode(&self) -> rtd3_pm::Rtd3Mode {
+        rtd3_pm::Rtd3Mode::from_u32(self.rtd3_mode.load(Ordering::Acquire))
+    }
+
+    /// `(Runtime D3 status, Video Memory)` strings of `rm_get_power_info`.
+    pub fn rtd3_status(&self) -> (&'static [u8], &'static [u8]) {
+        (
+            rtd3_pm::rtd3_status_str(self.rtd3_mode(), self.rtd3_regkey.load(Ordering::Acquire)),
+            rtd3_pm::vidmem_status_str(self.is_runtime_suspended()),
+        )
     }
 
     /// Evaluates RTD3 preservation policy via `nv_rs_core::gpu::rtd3_pm::Rtd3PmController`
     /// and records the chosen `VramPreservationMode` in `flags[17:16]`
     /// (1 = SelfRefresh, 2 = EvacuateToSysmem).
     pub fn evaluate_rtd3_policy(&self, used_vram_bytes: u64, active_clients: u32) -> u32 {
-        let mut ctrl = nv_rs_core::gpu::rtd3_pm::Rtd3PmController::new();
+        let mut ctrl =
+            rtd3_pm::Rtd3PmController::with_threshold(self.rtd3_threshold.load(Ordering::Acquire));
         let mode = match ctrl.evaluate_rtd3_entry(used_vram_bytes, active_clients) {
             Ok(_) => match ctrl.preservation_mode {
-                nv_rs_core::gpu::rtd3_pm::VramPreservationMode::None => 0,
-                nv_rs_core::gpu::rtd3_pm::VramPreservationMode::SelfRefresh => 1,
-                nv_rs_core::gpu::rtd3_pm::VramPreservationMode::EvacuateToSysmem => 2,
+                rtd3_pm::VramPreservationMode::None => 0,
+                rtd3_pm::VramPreservationMode::SelfRefresh => 1,
+                rtd3_pm::VramPreservationMode::EvacuateToSysmem => 2,
             },
             Err(_) => 0,
         };
@@ -2341,14 +2379,19 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
 }
 
 /// RTD3 dynamic runtime suspend (`nv_pmops_runtime_suspend` -> `rm_transition_dynamic_power`).
+/// `used_vram_bytes` is the live client video-heap usage, compared against
+/// `NVreg_DynamicPowerManagementVideoMemoryThreshold` to pick self-refresh vs. evacuation.
 /// Returns `1` to perform D3hot transition, `0` for no-op, `-11` (`-EAGAIN`) if
-/// active leases hold the GPU, or negative errno.
+/// active leases hold the GPU, `-16` (`-EBUSY`) when RTD3 is disabled, or negative errno.
+/// On `1`, `out_gpu_id` (if non-null) receives the PCI gpu_id for USERD revocation.
 /// # Safety
-/// `storage` is a live `KernelGpu` owned by the PCI driver.
+/// `storage` is a live `KernelGpu` owned by the PCI driver; `out_gpu_id` is null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     storage: *mut KernelGpu,
     runtime_was_active: bool,
+    used_vram_bytes: u64,
+    out_gpu_id: *mut u32,
 ) -> i32 {
     unsafe {
         if !valid(storage) {
@@ -2360,10 +2403,21 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
         }
         let refs = state & REFERENCES;
         let pm = &*ptr::addr_of!((*storage).pm);
-        let _ = pm.evaluate_rtd3_policy(0, refs);
+        // NEVER keeps the probe usage reference, so this is unreachable; refuse anyway.
+        if pm.rtd3_mode() == rtd3_pm::Rtd3Mode::Never {
+            return -16;
+        }
+        // The PCI driver's base reference is not a client.
+        let _ = pm.evaluate_rtd3_policy(used_vram_bytes, refs.saturating_sub(1));
         match pm.runtime_suspend(refs, runtime_was_active) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
-            Ok(RuntimeSuspendDecision::Perform) => 1,
+            Ok(RuntimeSuspendDecision::Perform) => {
+                if !out_gpu_id.is_null() {
+                    let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
+                    ptr::write(out_gpu_id, gpu_id);
+                }
+                1
+            }
             Err(errno) => errno,
         }
     }
@@ -2433,13 +2487,16 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_finish(storage: *mut Kernel
 
 /// RTD3 dynamic runtime resume (`nv_pmops_runtime_resume`), committing immediately.
 /// Returns `1` when caller must restore D0 and restart runtime engines if
-/// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, `0` for no-op, or `< 0`.
+/// `out_flags & PM_RESUME_FLAG_RESTART_RUNTIME`, then call
+/// `nv_rs_gpu_pm_runtime_resume_finish` on success only; `0` for no-op, or `< 0`.
+/// On `1`, `out_gpu_id` (if non-null) receives the PCI gpu_id.
 /// # Safety
-/// `storage` is a live `KernelGpu` owned by the PCI driver.
+/// `storage` is a live `KernelGpu` owned by the PCI driver; out pointers are null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
     storage: *mut KernelGpu,
     out_flags: *mut u32,
+    out_gpu_id: *mut u32,
 ) -> i32 {
     unsafe {
         if !valid(storage) {
@@ -2449,7 +2506,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
-        match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
+        match (&*ptr::addr_of!((*storage).pm)).begin_runtime_resume() {
             RuntimeResumeDecision::Noop => {
                 if !out_flags.is_null() {
                     ptr::write(out_flags, 0);
@@ -2465,8 +2522,77 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
                     };
                     ptr::write(out_flags, flags);
                 }
+                if !out_gpu_id.is_null() {
+                    let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
+                    ptr::write(out_gpu_id, gpu_id);
+                }
                 1
             }
+        }
+    }
+}
+
+/// Decide the RTD3 mode at probe (`rm_init_dynamic_power_management`). Returns
+/// `mode | (allow_runtime_suspend << 8)`, or `-22`.
+/// # Safety
+/// `storage` is a live `KernelGpu` owned by the PCI driver.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_rtd3_init(
+    storage: *mut KernelGpu,
+    regkey: u32,
+    threshold_mb: u32,
+    boot42: u32,
+    platform_flags: u32,
+) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        let platform = rtd3_pm::Rtd3Platform {
+            boot42,
+            notebook: platform_flags & 1 != 0,
+            battery: platform_flags & 2 != 0,
+            pr3: platform_flags & 4 != 0,
+            available: platform_flags & 8 != 0,
+        };
+        let config = (&*ptr::addr_of!((*storage).pm)).init_rtd3(regkey, threshold_mb, platform);
+        config.mode as i32 | (config.allow_runtime_suspend as i32) << 8
+    }
+}
+
+/// Current RTD3 mode (`0` never, `1` coarse, `2` fine); `0` for an invalid GPU.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_rtd3_mode(storage: *const KernelGpu) -> u32 {
+    unsafe {
+        if !valid(storage) {
+            return 0;
+        }
+        (&*ptr::addr_of!((*storage).pm)).rtd3_mode() as u32
+    }
+}
+
+/// NUL-terminated `Runtime D3 status` / `Video Memory` strings for procfs.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null; out pointers are writable or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_rtd3_status(
+    storage: *const KernelGpu,
+    out_dynamic: *mut *const u8,
+    out_vidmem: *mut *const u8,
+) {
+    unsafe {
+        let (dynamic, vidmem) = if valid(storage) {
+            (&*ptr::addr_of!((*storage).pm)).rtd3_status()
+        } else {
+            PmState::new().rtd3_status()
+        };
+        if !out_dynamic.is_null() {
+            ptr::write(out_dynamic, dynamic.as_ptr());
+        }
+        if !out_vidmem.is_null() {
+            ptr::write(out_vidmem, vidmem.as_ptr());
         }
     }
 }
@@ -2603,15 +2729,18 @@ mod pm_tests {
             Ok(RuntimeSuspendDecision::Noop)
         );
 
-        // Runtime resume returns saved runtime_engines state.
+        // Runtime resume returns saved runtime_engines state; the flag holds until finish.
         assert_eq!(
-            pm.runtime_resume(),
+            pm.begin_runtime_resume(),
             RuntimeResumeDecision::Perform {
                 restart_runtime: true
             }
         );
+        assert!(pm.is_runtime_suspended());
+        assert_eq!(pm.transitions(), 0);
+        pm.finish_runtime_resume();
         assert!(!pm.is_runtime_suspended());
-        assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
         assert_eq!(pm.transitions(), 1);
     }
 
@@ -2632,7 +2761,10 @@ mod pm_tests {
             pm.runtime_suspend(1, false),
             Ok(RuntimeSuspendDecision::Noop)
         );
-        assert_eq!(pm.runtime_resume(), RuntimeResumeDecision::Noop);
+        assert_eq!(pm.begin_runtime_resume(), RuntimeResumeDecision::Noop);
+        // finish_runtime_resume must not clear a system suspend.
+        pm.finish_runtime_resume();
+        assert!(pm.is_suspended());
         assert_eq!(
             pm.begin_resume(),
             ResumeDecision::Perform {
@@ -2669,12 +2801,59 @@ mod pm_tests {
             Ok(RuntimeSuspendDecision::Perform)
         );
         assert_eq!(
-            pm.runtime_resume(),
+            pm.begin_runtime_resume(),
             RuntimeResumeDecision::Perform {
                 restart_runtime: false,
             }
         );
+        pm.finish_runtime_resume();
         assert!(!pm.is_runtime_suspended());
+    }
+
+    #[test]
+    fn rtd3_init_status_and_threshold_policy() {
+        let pm = PmState::new();
+        assert_eq!(
+            pm.rtd3_status(),
+            (&b"Not supported\0"[..], &b"Active\0"[..])
+        );
+        let gv100 = rtd3_pm::Rtd3Platform {
+            boot42: 0x140 << 20,
+            notebook: false,
+            battery: false,
+            pr3: false,
+            available: true,
+        };
+        let c = pm.init_rtd3(rtd3_pm::DPM_REGKEY_DEFAULT, 200, gv100);
+        assert_eq!(c.mode, rtd3_pm::Rtd3Mode::Never);
+        assert_eq!(pm.rtd3_status().0, b"Disabled by default\0");
+
+        let pm = PmState::new();
+        let ga102_nb = rtd3_pm::Rtd3Platform {
+            boot42: 0x172 << 20,
+            notebook: true,
+            battery: true,
+            pr3: true,
+            available: true,
+        };
+        let c = pm.init_rtd3(rtd3_pm::DPM_REGKEY_DEFAULT, 100, ga102_nb);
+        assert!(c.allow_runtime_suspend);
+        assert_eq!(pm.rtd3_status().0, b"Enabled (fine-grained)\0");
+        // Usage above the 100 MiB threshold self-refreshes; at or below it evacuates.
+        assert_eq!(pm.evaluate_rtd3_policy((100 << 20) + 1, 0), 1);
+        assert_eq!(pm.evaluate_rtd3_policy(100 << 20, 0), 2);
+        assert_eq!(pm.flags() >> 16 & 3, 2);
+        // A client still holding the GPU leaves no preservation mode.
+        assert_eq!(pm.evaluate_rtd3_policy(0, 1), 0);
+        assert_eq!(
+            pm.runtime_suspend(1, false),
+            Ok(RuntimeSuspendDecision::Perform)
+        );
+        assert_eq!(pm.rtd3_status().1, b"Off\0");
+        pm.begin_runtime_resume();
+        assert_eq!(pm.rtd3_status().1, b"Off\0");
+        pm.finish_runtime_resume();
+        assert_eq!(pm.rtd3_status().1, b"Active\0");
     }
 
     #[test]

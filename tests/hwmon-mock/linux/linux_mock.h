@@ -145,4 +145,9 @@ static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
 #define EOPNOTSUPP 95
 #define ENODEV 19
 
+static inline bool pm_runtime_enabled(struct device *dev) { (void)dev; return false; }
+static inline int pm_runtime_get_if_in_use(struct device *dev) { (void)dev; return 0; }
+static inline void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
+static inline int pm_runtime_put_autosuspend(struct device *dev) { (void)dev; return 0; }
+
 #endif
