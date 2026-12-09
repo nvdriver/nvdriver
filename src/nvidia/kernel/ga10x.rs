@@ -2312,6 +2312,15 @@ pub(crate) fn any_active() -> bool {
 pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
+
+/// A GPU id with a GA10x slot in any state (BOOTING/ACTIVE/ENDING/QUARANTINED),
+/// or a native quarantine. Used to refuse the identity BAR1 fallback while no
+/// tracker is active: offsets above `bar1_mapped` are tracker-owned then.
+pub(crate) fn has_slot(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+    }) || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+}
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
