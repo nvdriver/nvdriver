@@ -148,9 +148,70 @@ impl<'a> Vbios<'a> {
         }
         self.remap(self.u32(self.p + slot)?)
     }
+    /// Non-zero BIT 'P' table pointer at `slot`: returns `None` when the pointer is 0
+    /// (absent table, e.g. `FanCoolerTablePtr == 0` on passive Tesla V100) rather than
+    /// mapping offset 0 of the ROM.
+    fn table_nonzero(&self, slot: usize) -> Option<usize> {
+        if slot.checked_add(4)? > self.p_len {
+            return None;
+        }
+        let ptr = self.u32(self.p + slot)?;
+        if ptr == 0 {
+            return None;
+        }
+        self.remap(ptr)
+    }
     fn dcb_i2c_devices(&self) -> Option<usize> {
         let dcb = usize::from(self.u16(0x36)?);
         Some(usize::from(self.u16(dcb + 0x12)?))
+    }
+    /// Looks up a GPIO entry by ROM function ID in the DCB 4.0/4.1 GPIO assignment table
+    /// (`dcb + 0x0a`, verified against `_nv059910rm` / `rom_dcb::DcbGpioEntry`).
+    /// Returns `(entry, table_version)` (`0x40` or `0x41`); DCB 4.1 `skipEntry` (`w0 & 0x40`)
+    /// is decoded as `pin == 0xff` and skipped here to match `_nv059910rm:2b6e40`.
+    fn dcb_gpio_lookup(&self, func_id: u8) -> Option<(crate::gpu::rom_dcb::DcbGpioEntry, u8)> {
+        if func_id == 0xff {
+            return None;
+        }
+        let dcb = usize::from(self.u16(0x36)?);
+        if dcb == 0 || self.u32(dcb + 6)? != 0x4edc_bdcb {
+            return None;
+        }
+        let gpio = usize::from(self.u16(dcb + 0x0a)?);
+        if gpio == 0 {
+            return None;
+        }
+        let ver = self.b(gpio)?;
+        let hs = usize::from(self.b(gpio + 1)?);
+        let count = usize::from(self.b(gpio + 2)?);
+        let es = usize::from(self.b(gpio + 3)?);
+        if hs < 4 || count > 64 {
+            return None;
+        }
+        let mut i = 0;
+        while i < count {
+            let at = gpio + hs + i * es;
+            let decoded = if ver == 0x41 && es >= 5 {
+                let w0 = self.u32(at)?;
+                let w1 = if es >= 6 {
+                    self.u16(at + 4)?
+                } else {
+                    u16::from(self.b(at + 4)?)
+                };
+                crate::gpu::rom_dcb::DcbGpioEntry::decode_v41(w0, w1)
+            } else if ver == 0x40 && es >= 4 {
+                crate::gpu::rom_dcb::DcbGpioEntry::decode_v40(self.u32(at)?)
+            } else {
+                return None;
+            };
+            if let Some(entry) = decoded {
+                if entry.function == func_id && entry.pin != 0xff {
+                    return Some((entry, ver));
+                }
+            }
+            i += 1;
+        }
+        None
     }
 }
 
@@ -1237,6 +1298,361 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
         volt_min_uv,
         volt_max_uv,
     })
+}
+
+/// Parses VBIOS Fan Cooler Table 1.0 (BIT `'P'` slot `0x58`, `_nv013029rm`) and
+/// optional Fan Policy Table 1.0 (BIT `'P'` slot `0x5c`, `_nv013030rm`) into `cfg` in place.
+///
+/// Returns `false` on passive boards (`FanCoolerTablePtr == 0` or zero active cooler entries)
+/// or malformed/truncated tables, matching stock `580.178.04` `_nv027163rm`.
+#[inline(never)]
+pub fn parse_fan_tables_into(
+    vb: &Vbios<'_>,
+    cfg: &mut crate::gpu::fan_cooler::VbiosFanConfig,
+) -> bool {
+    use crate::gpu::fan_cooler::{
+        pct_to_fxp16_16, PwmSource, COOLER_IDX_SLOTS, COOLER_TYPE_ACTIVE_PWM,
+        COOLER_TYPE_ACTIVE_PWM_TACH_CORR, FXP4_12_ONE, MAX_FAN_SLOTS,
+        POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM,
+    };
+
+    cfg.reset_in_place();
+    let Some(t) = vb.table_nonzero(0x58) else {
+        return false;
+    };
+    let (Some(ver), Some(hs), Some(es), Some(n)) = (
+        vb.b(t),
+        vb.b(t + 1).map(usize::from),
+        vb.b(t + 2).map(usize::from),
+        vb.b(t + 3).map(usize::from),
+    ) else {
+        return false;
+    };
+    if (ver & 0xf0) != 0x10 || hs < 4 || es < 22 || n > 32 {
+        return false;
+    }
+
+    if hs >= 8 {
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            let Some(idx) = vb.b(t + 4 + k) else {
+                cfg.reset_in_place();
+                return false;
+            };
+            cfg.cooler_idx[k] = idx;
+            k += 1;
+        }
+    }
+
+    let mut i = 0;
+    while i < n {
+        let v = t + hs + i * es;
+        // Validate the entire `es`-byte entry lies in ROM bounds (even when `es` is 23..=25 or > 26).
+        if v.checked_add(es - 1).and_then(|end| vb.b(end)).is_none() {
+            cfg.reset_in_place();
+            return false;
+        }
+        let (
+            Some(ty),
+            Some(flags),
+            Some(param0),
+            Some(param1),
+            Some(param2),
+            Some(param3),
+            Some(param4),
+        ) = (
+            vb.b(v),
+            vb.b(v + 1),
+            vb.u32(v + 2),
+            vb.u32(v + 6),
+            vb.u32(v + 10),
+            vb.u32(v + 14),
+            vb.u32(v + 18),
+        )
+        else {
+            cfg.reset_in_place();
+            return false;
+        };
+        let param5 = if es >= 26 {
+            let Some(p5) = vb.u32(v + 22) else {
+                cfg.reset_in_place();
+                return false;
+            };
+            Some(p5)
+        } else {
+            None
+        };
+
+        if i < MAX_FAN_SLOTS
+            && (ty == COOLER_TYPE_ACTIVE_PWM || ty == COOLER_TYPE_ACTIVE_PWM_TACH_CORR)
+        {
+            let pwm_min_pct = ((param0 & 0xff) as u8).min(100);
+            let pwm_max_pct = (((param0 >> 8) & 0xff) as u8).min(100);
+            let tach_gpio_func = ((param0 >> 16) & 0xff) as u8;
+            let tach_rate = ((param0 >> 24) & 0xff) as u8;
+            let raw_scaling = (param1 & 0xffff) as u16;
+            let scaling = if raw_scaling == 0 {
+                FXP4_12_ONE
+            } else {
+                raw_scaling
+            };
+            let offset = ((param1 >> 16) & 0xffff) as u16;
+            let pwm_gpio_func = (param2 & 0xff) as u8;
+            let freq_hz = (param2 >> 8) & 0x00ff_ffff;
+            let rpm_min = (param3 & 0xffff) as u16;
+            let rpm_max = ((param3 >> 16) & 0xffff) as u16;
+            let max_fan_min_hold_time_ms = ((param4 >> 16) & 0xffff) as u16;
+            // Stock `_nv013029rm` (`0x2b4224`/`0x2b4390`): absent `param5` (`es < 26`) leaves `maxFanPwm = 0`.
+            let max_fan_pwm_pct = param5.map_or(0u8, |p5| (((p5 >> 8) & 0xff) as u8).min(100));
+            // Stock `_nv013029rm` (`0x2b4258..0x2b4293`): `propGain` (`SFXP16.16` low 16 bits,
+            // `param4[15:0]`) and unsigned `pwmFloorLimitOffset` (`param5[7:0]`) are decoded only
+            // for `ACTIVE_PWM_TACH_CORR` (2).
+            let (prop_gain, pwm_floor_offset_pct) = if ty == COOLER_TYPE_ACTIVE_PWM_TACH_CORR {
+                let floor = param5.map_or(0u8, |p5| ((p5 & 0xff) as u8).min(100));
+                ((param4 & 0xffff) as u16, floor)
+            } else {
+                (0u16, 0u8)
+            };
+
+            let pwm_gpio = vb.dcb_gpio_lookup(pwm_gpio_func);
+            let (gpio_pin, gpio_sci_fan_eligible, pwm_source, pwm_source_resolved, pwm_inverted) =
+                match pwm_gpio {
+                    Some((g, gpio_ver)) => {
+                        // On DCB 4.0, `g.mode` is a 2-bit mode field (not 8-bit `outHwEnum`).
+                        let src = if gpio_ver == 0x41 {
+                            PwmSource::from_out_hw_enum(g.mode)
+                        } else {
+                            None
+                        };
+                        let sci_fan_eligible = g.pin == crate::gpu::fan_cooler::SCI_FAN_GPIO_PIN
+                            && g.off_enable != 0
+                            && g.on_enable != 0;
+                        (
+                            g.pin,
+                            sci_fan_eligible,
+                            src.unwrap_or(PwmSource::ThermPwm),
+                            src.is_some(),
+                            // Stock `_nv030016rm` (`gpioIsActiveLow`): `on_data == 0` only (handles
+                            // active-low open-drain pins where `off_data == 0` as well).
+                            g.on_data == 0,
+                        )
+                    }
+                    None => (0xff, false, PwmSource::ThermPwm, false, false),
+                };
+            let tach_gpio_pin = vb
+                .dcb_gpio_lookup(tach_gpio_func)
+                .map_or(0xff, |(g, _)| g.pin);
+            // Stock `_nv027034rm` (`0x464bb9..0x464be0`): clear `bTachSupported` if DCB pin lookup fails.
+            let tach_supported = tach_gpio_func != 0xff && tach_gpio_pin != 0xff && tach_rate > 0;
+
+            let c = &mut cfg.coolers[i];
+            c.active = true;
+            c.cooler_type = ty;
+            c.flags = flags;
+            c.pwm_min_pct = pwm_min_pct;
+            c.pwm_max_pct = pwm_max_pct;
+            c.tach_supported = tach_supported;
+            c.tach_gpio_pin = tach_gpio_pin;
+            c.tach_rate = tach_rate;
+            c.scaling = scaling;
+            c.offset = offset;
+            c.gpio_pin = gpio_pin;
+            c.gpio_sci_fan_eligible = gpio_sci_fan_eligible;
+            c.pwm_source = pwm_source;
+            c.pwm_source_resolved = pwm_source_resolved;
+            c.pwm_inverted = pwm_inverted;
+            c.freq_hz = freq_hz;
+            c.rpm_min = rpm_min;
+            c.rpm_max = rpm_max;
+            c.prop_gain = prop_gain;
+            c.max_fan_min_hold_time_ms = max_fan_min_hold_time_ms;
+            c.pwm_floor_offset_pct = pwm_floor_offset_pct;
+            c.max_fan_pwm_pct = max_fan_pwm_pct;
+        }
+        i += 1;
+    }
+
+    let cooler_mask = cfg.cooler_mask();
+    if cooler_mask == 0 {
+        cfg.reset_in_place();
+        return false;
+    }
+    if hs < 8 {
+        let mut first = 0;
+        while first < MAX_FAN_SLOTS {
+            if cfg.coolers[first].active {
+                cfg.cooler_idx[0] = first as u8;
+                break;
+            }
+            first += 1;
+        }
+    } else {
+        // Sanitize header `coolerIdx[4]` against tracked `cooler_mask` (`_nv027043rm`).
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            let idx = cfg.cooler_idx[k];
+            if idx != 0xff
+                && (usize::from(idx) >= MAX_FAN_SLOTS || (cooler_mask & (1u32 << idx)) == 0)
+            {
+                cfg.cooler_idx[k] = 0xff;
+            }
+            k += 1;
+        }
+    }
+
+    // Stock `_nv027163rm` (`0x46ddff..0x46de87`) + `_nv013030rm` (`0x2b46b0..0x2b4989`):
+    // Fan Policy Table 1.0 (`0x5c`) is mandatory for OBJFAN activation; missing/empty table
+    // disables Fan 2.0/3.0 completely.
+    let Some(pt) = vb.table_nonzero(0x5c) else {
+        cfg.reset_in_place();
+        return false;
+    };
+    let (Some(pver), Some(phs), Some(pes), Some(pn)) = (
+        vb.b(pt),
+        vb.b(pt + 1).map(usize::from),
+        vb.b(pt + 2).map(usize::from),
+        vb.b(pt + 3).map(usize::from),
+    ) else {
+        cfg.reset_in_place();
+        return false;
+    };
+    if (pver & 0xf0) != 0x10 || phs < 4 || pes < 33 || pn > 32 {
+        cfg.reset_in_place();
+        return false;
+    }
+    if phs >= 5 {
+        if let Some(a) = vb.b(pt + 4) {
+            cfg.acoustic_policy_idx = a;
+        }
+    }
+    if phs >= 6 {
+        if let Some(m) = vb.b(pt + 5) {
+            cfg.memory_policy_idx = m;
+        }
+    }
+
+    let mut j = 0;
+    while j < pn {
+        let pv = pt + phs + j * pes;
+        if vb.b(pv + pes - 1).is_none() {
+            cfg.reset_in_place();
+            return false;
+        }
+        let (
+            Some(pty),
+            Some(pflags),
+            Some(cooler_idx),
+            Some(sampling_period_ms),
+            Some(d0),
+            Some(d1),
+            Some(d2),
+            Some(d3),
+            Some(d4),
+            Some(d5),
+            Some(d6),
+        ) = (
+            vb.b(pv),
+            vb.b(pv + 1),
+            vb.b(pv + 2),
+            vb.u16(pv + 3),
+            vb.u32(pv + 5),
+            vb.u32(pv + 9),
+            vb.u32(pv + 13),
+            vb.u32(pv + 17),
+            vb.u32(pv + 21),
+            vb.u32(pv + 25),
+            vb.u32(pv + 29),
+        )
+        else {
+            cfg.reset_in_place();
+            return false;
+        };
+        if j < MAX_FAN_SLOTS
+            && pty == POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM
+            && usize::from(cooler_idx) < MAX_FAN_SLOTS
+            && (cooler_mask & (1u32 << cooler_idx)) != 0
+        {
+            let p = &mut cfg.policies[j];
+            p.active = true;
+            p.policy_type = pty;
+            p.cooler_idx = cooler_idx;
+            p.sampling_period_ms = sampling_period_ms;
+            p.use_pwm = (pflags & 1) == 0;
+            p.fan_stop_supported = (pflags & 2) != 0;
+            p.ctrl.iir_gain_min = d0 & 0xffff;
+            p.ctrl.iir_gain_max = d0 >> 16;
+            p.ctrl.iir_gain_short_term = d1 & 0xffff;
+            p.ctrl.iir_filter_power = ((d1 >> 16) & 0xff) as u8;
+            p.ctrl.iir_long_term_sampling_ratio = ((d1 >> 24) & 0xff) as u8;
+            p.ctrl.iir_filter_lower_hysteresis = (d2 >> 16) << 3;
+            p.ctrl.iir_filter_upper_hysteresis = (d2 & 0xffff) << 3;
+            p.ctrl.curve_pwm[0] = pct_to_fxp16_16((d3 & 0xff) as u8);
+            p.ctrl.curve_pwm[1] = pct_to_fxp16_16(((d3 >> 8) & 0xff) as u8);
+            p.ctrl.curve_pwm[2] = pct_to_fxp16_16(((d3 >> 16) & 0xff) as u8);
+            p.ctrl.curve_tj[0] = (d4 & 0xffff) << 3;
+            p.ctrl.curve_rpm[0] = d4 >> 16;
+            p.ctrl.curve_tj[1] = (d5 & 0xffff) << 3;
+            p.ctrl.curve_rpm[1] = d5 >> 16;
+            p.ctrl.curve_tj[2] = (d6 & 0xffff) << 3;
+            p.ctrl.curve_rpm[2] = d6 >> 16;
+            p.ctrl.fan_stop_enable = (pflags & 4) != 0;
+            if pes >= 53 {
+                let (Some(d7), Some(d8), Some(d9), Some(d10), Some(d11)) = (
+                    vb.u32(pv + 33),
+                    vb.u32(pv + 37),
+                    vb.u32(pv + 41),
+                    vb.u32(pv + 45),
+                    vb.u32(pv + 49),
+                ) else {
+                    cfg.reset_in_place();
+                    return false;
+                };
+                p.ctrl.fan_stop_lower_limit = (d7 & 0xffff) << 3;
+                p.ctrl.fan_stop_upper_limit = (d7 >> 16) << 3;
+                p.ctrl.fan_stop_lower_hysteresis = d8;
+                p.ctrl.fan_stop_upper_hysteresis = d9;
+                p.ctrl.fan_stop_iir_gain_power = d10 & 0xffff;
+                p.fan_stop_power_min_hold_time_ms = (d10 >> 16) as u16;
+                p.fan_stop_pwr_topology_idx = (d11 & 0xff) as u8;
+            } else {
+                p.fan_stop_power_min_hold_time_ms = 0;
+                p.fan_stop_pwr_topology_idx = 0xff;
+            }
+            p.therm_ch_idx = if pes > 53 {
+                vb.b(pv + 53).unwrap_or(0xff)
+            } else {
+                0xff
+            };
+        }
+        j += 1;
+    }
+
+    let policy_mask = cfg.policy_mask();
+    if policy_mask == 0 {
+        cfg.reset_in_place();
+        return false;
+    }
+    if cfg.acoustic_policy_idx != 0xff
+        && (usize::from(cfg.acoustic_policy_idx) >= MAX_FAN_SLOTS
+            || (policy_mask & (1u32 << cfg.acoustic_policy_idx)) == 0)
+    {
+        cfg.acoustic_policy_idx = 0xff;
+    }
+    if cfg.memory_policy_idx != 0xff
+        && (usize::from(cfg.memory_policy_idx) >= MAX_FAN_SLOTS
+            || (policy_mask & (1u32 << cfg.memory_policy_idx)) == 0)
+    {
+        cfg.memory_policy_idx = 0xff;
+    }
+
+    true
+}
+
+/// Convenience wrapper around [`parse_fan_tables_into`] returning an owned [`VbiosFanConfig`].
+#[cfg(test)]
+pub fn parse_fan_tables(vb: &Vbios<'_>) -> Option<crate::gpu::fan_cooler::VbiosFanConfig> {
+    let mut cfg = crate::gpu::fan_cooler::VbiosFanConfig::EMPTY;
+    parse_fan_tables_into(vb, &mut cfg).then_some(cfg)
 }
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {

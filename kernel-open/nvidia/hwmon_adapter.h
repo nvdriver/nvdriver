@@ -60,6 +60,14 @@ void nv_rs_hwmon_update(u32 gpu_id,
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 
+/* Called from Rust active-fan telemetry/control (e.g. Quadro GV100 / TITAN V) to publish fan RPM and PWM. */
+void nv_rs_hwmon_update_fan(u32 gpu_id,
+                            u32 rpm,
+                            u32 pwm_0_255,
+                            u32 pwm_enable,
+                            bool rpm_valid,
+                            bool pwm_valid);
+
 /* Update per-GPU power cap and thermal limits (non-zero arguments replace current values). */
 void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 power_cap_mw,

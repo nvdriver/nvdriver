@@ -93,6 +93,9 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_fan_input 1
+#define hwmon_pwm_input 1
+#define hwmon_pwm_enable 2
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -103,6 +106,9 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_F_INPUT BIT(hwmon_fan_input)
+#define HWMON_PWM_INPUT BIT(hwmon_pwm_input)
+#define HWMON_PWM_ENABLE BIT(hwmon_pwm_enable)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }

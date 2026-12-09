@@ -305,6 +305,21 @@ void nv_rs_version_unlock(void)
 {
     mutex_unlock(&nv_rs_version_lock_mtx);
 }
+/* Leaf spinlock serializing FAN_STATE_SLOTS across the 1 Hz runtime kthread,
+ * pmu_bringup, and RM API ioctl threads without preemption livelock. Zero inner locks. */
+static DEFINE_SPINLOCK(nv_rs_fan_state_spinlock);
+unsigned long nv_rs_fan_state_lock(void);
+unsigned long nv_rs_fan_state_lock(void)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&nv_rs_fan_state_spinlock, flags);
+    return flags;
+}
+void nv_rs_fan_state_unlock(unsigned long flags);
+void nv_rs_fan_state_unlock(unsigned long flags)
+{
+    spin_unlock_irqrestore(&nv_rs_fan_state_spinlock, flags);
+}
 static void *nv_rs_rmapi_state;
 static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
 static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);

@@ -1,39 +1,1247 @@
-//! Fan 2.0 / 3.0 PWM Cooler & Acoustic Policy Controller (`OBJFAN` / `RmFan2XOverride`).
+//! Fan 2.0 / 3.0 PWM Cooler & Policy Controller (`OBJFAN` / GV100 HAL).
 //!
-//! Reads and programs NVIDIA hardware PWM fan duty cycle (`NV_THERM_PWM0` / `NV_THERM_PWM1`),
-//! tachometer RPM (`NV_PMGR_TACH0`), zero-RPM fan-stop hysteresis, and linear thermal
-//! fan curves for GeForce/Quadro/workstation cards and Linux `hwmon` (`pwm1`/`fan1_input`).
+//! Matches NVIDIA `580.178.04` (`nv-kernel.o_binary` and `libnvidia-ml.so.580.178.04`)
+//! on Volta GV100 active-fan SKUs (Quadro GV100 `10de:1dba`, TITAN V `10de:1d81`) while
+//! keeping passive datacenter SKUs (Tesla V100 `10de:1db1/1db4/1db5/1db6/1db8/1df6`)
+//! completely inactive.
+//!
+//! Hardware register map verified against stock `580.178.04` disassembly (`[A]`):
+//! - `NV_PMGR_PWM0/1` (`0x0000_e114` / `0x0000_e118`): PWM source `2` (`PMGR_PWM`), 24-bit `[23:0]`
+//! - `NV_PMGR_FAN0/1` (`0x0000_e11c` / `0x0000_e120`): PWM source `1` (`PMGR_FAN`), 24-bit `[23:0]`
+//! - `NV_THERM_PWM0/1` (`0x0002_00d8` / `0x0002_00dc`): PWM source `3` (`THERM_PWM`), 13-bit `[12:0]`
+//! - `NV_PGC6_SCI_FAN_CFG0/1` (`0x0011_8f10` / `0x0011_8f14`): PWM source `10` (`SCI_FAN`), 13-bit `[12:0]`
+//!   (used by Quadro GV100 DCB GPIO pin 16 when `outHwEnum == 0` and `SCI_FAN_CFG0[27] == 1`;
+//!   `_nv051592rm` / `_nv051335rm` / `_nv051340rm`)
+//! - `PWM1` read bit 31 = `SETTING_NEW_PENDING` (`0` = done); write bit 30 = `SETTING_NEW_TRIGGER`
+//!   (for `SCI_FAN`, bit 31 of `SCI_FAN_CFG1` is both pending and trigger)
+//! - `NV_THERM_FAN_TACH` (`0x0002_0350`): `[18:0]` 19-bit period @ 1 MHz, `[26:25]` window log2 (0..3)
+//! - `NV_THERM_MAXFAN_STATUS` (`0x0002_04b0`): thermal max-fan event status mask
 
 use crate::gpu::registers::RegisterIo;
+use crate::le::idx::{put_u16, put_u32, u32 as get_u32, zero};
+use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
-/// `NV_THERM_PWM0` (PWM period in clock ticks).
-pub const NV_THERM_PWM0: u32 = 0x0002_00e0;
-/// `NV_THERM_PWM1` (PWM high-time duty cycle; bit 31 = trigger/setting_new).
-pub const NV_THERM_PWM1: u32 = 0x0002_00e4;
-/// `NV_PMGR_TACH0` (fan tachometer pulse period register).
-pub const NV_PMGR_TACH0: u32 = 0x0000_e728;
+/// `NV_PMGR_PWM0` / `NV_PMGR_PWM1` (PWM source `2` = `RM_PMU_PMGR_PWM_SOURCE_PMGR_PWM`, 24-bit).
+pub const NV_PMGR_PWM0: u32 = 0x0000_e114;
+pub const NV_PMGR_PWM1: u32 = 0x0000_e118;
 
-pub const PWM1_SETTING_NEW_BIT: u32 = 1 << 31;
+/// `NV_PMGR_FAN0` / `NV_PMGR_FAN1` (PWM source `1` = `RM_PMU_PMGR_PWM_SOURCE_PMGR_FAN`, 24-bit).
+pub const NV_PMGR_FAN0: u32 = 0x0000_e11c;
+pub const NV_PMGR_FAN1: u32 = 0x0000_e120;
 
-/// Fan operating policy mode.
+/// `NV_THERM_PWM0` / `NV_THERM_PWM1` (PWM source `3` = `RM_PMU_PMGR_PWM_SOURCE_THERM_PWM`, 13-bit).
+pub const NV_THERM_PWM0: u32 = 0x0002_00d8;
+pub const NV_THERM_PWM1: u32 = 0x0002_00dc;
+
+/// `NV_PGC6_SCI_FAN_CFG0` / `NV_PGC6_SCI_FAN_CFG1` (PWM source `10` = `RM_PMU_PMGR_PWM_SOURCE_SCI_FAN`,
+/// 13-bit `[12:0]`, `_nv051335rm` / `_nv051340rm` / `_nv051592rm`).
+pub const NV_PGC6_SCI_FAN_CFG0: u32 = 0x0011_8f10;
+pub const NV_PGC6_SCI_FAN_CFG1: u32 = 0x0011_8f14;
+/// `NV_PGC6_SCI_FAN_CFG0` bit 27 (`ENABLE`, checked by `_nv051592rm` on GPIO pin 16).
+pub const SCI_FAN_CFG0_ENABLE: u32 = 1 << 27;
+/// `NV_PGC6_SCI_FAN_CFG1` bit 31 (`UPDATE_TRIGGER` / pending, `_nv051335rm` / `_nv051340rm`).
+pub const SCI_FAN_CFG1_UPDATE_TRIGGER: u32 = 1 << 31;
+/// Physical GPIO pin wired to `SCI_FAN` on Volta/GV100 (`_nv051592rm` `cmp $0x10`).
+pub const SCI_FAN_GPIO_PIN: u8 = 16;
+
+/// `NV_THERM_FAN_TACH` (Pascal/Volta tachometer register, `_nv059078rm`).
+pub const NV_THERM_FAN_TACH: u32 = 0x0002_0350;
+/// 19-bit tachometer pulse period field `[18:0]`.
+pub const NV_THERM_FAN_TACH_PERIOD_MASK: u32 = 0x0007_ffff;
+/// 2-bit tachometer averaging window shift `[26:25]` (0->1, 1->2, 2->4, 3->8 periods).
+pub const NV_THERM_FAN_TACH_WINDOW_SHIFT: u32 = 25;
+pub const NV_THERM_FAN_TACH_WINDOW_MASK: u32 = 0x3;
+/// Tachometer base counter clock on Pascal/Volta (`0x000f_4240` = 1 MHz, `_nv059078rm`).
+pub const NV_THERM_FAN_TACH_CLOCK_HZ: u64 = 1_000_000;
+
+/// `NV_THERM_MAXFAN_STATUS` (`0x0002_04b0`, `_nv059084rm`).
+pub const NV_THERM_MAXFAN_STATUS: u32 = 0x0002_04b0;
+
+/// `NV_GPIO_OUTPUT_CNTL(pin)` base (`0x0000_d610 + 4 * pin`; `[7:0]` = `SEL` / `outHwEnum`).
+pub const NV_GPIO_OUTPUT_CNTL_BASE: u32 = 0x0000_d610;
+
+/// Write bit 30 (`SETTING_NEW_TRIGGER`) to latch new PWM duty on `THERM_PWM` / `PMGR_*`.
+pub const PWM1_SETTING_NEW_TRIGGER: u32 = 1 << 30;
+/// Read bit 31 (`SETTING_NEW_PENDING`: `0` = done, `1` = update pending).
+pub const PWM1_SETTING_NEW_PENDING: u32 = 1 << 31;
+
+/// 13-bit period/duty mask for `NV_THERM_PWM0/1`.
+pub const THERM_PWM_VALUE_MASK: u32 = 0x0000_1fff;
+/// 24-bit period/duty mask for `NV_PMGR_FAN0/1` and `NV_PMGR_PWM0/1`.
+pub const PMGR_PWM_VALUE_MASK: u32 = 0x00ff_ffff;
+
+/// UFXP16.16 representation of `1.0` (100% fan duty).
+pub const FXP16_16_ONE: u32 = 0x0001_0000;
+/// UFXP4.12 representation of `1.0` (identity PWM scaling slope).
+pub const FXP4_12_ONE: u16 = 0x1000;
+
+/// `NV2080_CTRL_FAN_COOLER_TYPE_ACTIVE_PWM`.
+pub const COOLER_TYPE_ACTIVE_PWM: u8 = 1;
+/// `NV2080_CTRL_FAN_COOLER_TYPE_ACTIVE_PWM_TACH_CORR`.
+pub const COOLER_TYPE_ACTIVE_PWM_TACH_CORR: u8 = 2;
+
+/// `NV2080_CTRL_FAN_COOLER_ACTIVE_CONTROL_UNIT_PWM` / `_RPM`.
+pub const CONTROL_UNIT_PWM: u8 = 1;
+pub const CONTROL_UNIT_RPM: u8 = 2;
+
+/// `NV2080_CTRL_FAN_POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM`.
+pub const POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM: u8 = 1;
+
+/// Maximum cooler and policy slots tracked per GPU (single-blower GV100 / dual-fan boards).
+pub const MAX_FAN_SLOTS: usize = 2;
+/// Fixed length of `coolerIdx[4]` in `NV2080_CTRL_FAN_COOLER_INFO_PARAMS` and VBIOS header.
+pub const COOLER_IDX_SLOTS: usize = 4;
+
+/// Exact RM control parameter struct sizes (580.178.04 and R620 where resized).
+pub const SIZE_580_COOLER_INFO: usize = 528;
+pub const SIZE_620_COOLER_INFO: usize = 1_432;
+pub const SIZE_580_COOLER_STATUS: usize = 776;
+pub const SIZE_620_COOLER_STATUS: usize = 844;
+pub const SIZE_580_COOLER_CONTROL: usize = 912;
+pub const SIZE_580_POLICY_INFO: usize = 336;
+pub const SIZE_580_POLICY_STATUS: usize = 584;
+pub const SIZE_580_POLICY_CONTROL: usize = 1_488;
+
+/// Poll budget for `PWM1[31]` (`SETTING_NEW_PENDING`): 50 × 100 µs = 5 ms (> 5 cycles at 1 kHz).
+const PWM_PENDING_POLL_LIMIT: usize = 50;
+const PWM_PENDING_POLL_DELAY_US: u32 = 100;
+
+/// Hardware fan PWM generator block (`_nv051586rm` GPIO `outHwEnum` -> PWM source).
+///
+/// VID PWM sources (`0x5d`/`0x57`) are intentionally excluded so fan control can
+/// never touch voltage regulator PWM registers (`0x20340..0x2034c`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FanMode {
-    AutoCurve,
-    ManualPercent(u8),
+pub enum PwmSource {
+    /// `RM_PMU_PMGR_PWM_SOURCE_PMGR_FAN` (`outHwEnum = 0x59`, `0xe11c`/`0xe120`).
+    PmgrFan = 1,
+    /// `RM_PMU_PMGR_PWM_SOURCE_PMGR_PWM` (`outHwEnum = 0x5c`, `0xe114`/`0xe118`).
+    PmgrPwm = 2,
+    /// `RM_PMU_PMGR_PWM_SOURCE_THERM_PWM` (`outHwEnum = 0x5e`, `0x200d8`/`0x200dc`).
+    ThermPwm = 3,
+    /// `RM_PMU_PMGR_PWM_SOURCE_SCI_FAN` (`pin 16, outHwEnum = 0x00, SCI_FAN_CFG0[27] = 1`,
+    /// `0x118f10`/`0x118f14`, `_nv051592rm`).
+    SciFan = 10,
 }
 
-/// Fan 2.0 / 3.0 cooler & acoustic curve state (`RmFan2XOverride`).
+impl PwmSource {
+    /// Maps a DCB/GPIO `outHwEnum` (`NV_GPIO_OUTPUT_CNTL_SEL`) to a fan PWM source (`_nv051586rm`).
+    pub const fn from_out_hw_enum(out_hw_enum: u8) -> Option<Self> {
+        match out_hw_enum {
+            0x59 => Some(Self::PmgrFan),
+            0x5c => Some(Self::PmgrPwm),
+            0x5e => Some(Self::ThermPwm),
+            _ => None,
+        }
+    }
+
+    pub const fn pwm0_reg(self) -> u32 {
+        match self {
+            Self::PmgrFan => NV_PMGR_FAN0,
+            Self::PmgrPwm => NV_PMGR_PWM0,
+            Self::ThermPwm => NV_THERM_PWM0,
+            Self::SciFan => NV_PGC6_SCI_FAN_CFG0,
+        }
+    }
+
+    pub const fn pwm1_reg(self) -> u32 {
+        match self {
+            Self::PmgrFan => NV_PMGR_FAN1,
+            Self::PmgrPwm => NV_PMGR_PWM1,
+            Self::ThermPwm => NV_THERM_PWM1,
+            Self::SciFan => NV_PGC6_SCI_FAN_CFG1,
+        }
+    }
+
+    pub const fn value_mask(self) -> u32 {
+        match self {
+            Self::PmgrFan | Self::PmgrPwm => PMGR_PWM_VALUE_MASK,
+            Self::ThermPwm | Self::SciFan => THERM_PWM_VALUE_MASK,
+        }
+    }
+}
+
+/// Returns true when a BAR0 read indicates a lost/unpowered GPU (`0xffffffff` or `0xbad_____`).
+#[inline]
+pub const fn is_bad_reg_read(raw: u32) -> bool {
+    raw == u32::MAX || (raw >> 20) == 0xbad
+}
+
+/// Converts a percentage (`0..=100`) to rounded UFXP16.16 (`0..=0x1_0000`).
+#[inline]
+pub const fn pct_to_fxp16_16(pct: u8) -> u32 {
+    let clamped = if pct > 100 { 100 } else { pct };
+    let v = (clamped as u32 * FXP16_16_ONE + 50) / 100;
+    if v > FXP16_16_ONE {
+        FXP16_16_ONE
+    } else {
+        v
+    }
+}
+
+/// Computes rounded UFXP16.16 `(num << 16) / denom`, matching stock `_nv013269rm` (`0x466238..0x46629d`).
+#[inline]
+pub const fn rpm_ratio_fxp16_16(num: u32, denom: u32) -> u32 {
+    if denom == 0 {
+        return 0;
+    }
+    let scaled = (num as u64) << 16;
+    let d = denom as u64;
+    let q = scaled / d;
+    let rem = scaled % d;
+    let rounded = q + if rem > (d >> 1) { 1 } else { 0 };
+    if rounded > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        rounded as u32
+    }
+}
+
+/// Converts UFXP16.16 (`0..=0x1_0000`) to Linux `hwmon` `pwm1` scale (`0..=255`).
+#[inline]
+pub const fn fxp16_16_to_pwm255(fxp: u32) -> u32 {
+    let clamped = if fxp > FXP16_16_ONE {
+        FXP16_16_ONE
+    } else {
+        fxp
+    };
+    (((clamped as u64 * 255) + 0x8000) >> 16) as u32
+}
+
+/// Formats primary cooler telemetry into `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)`
+/// for Linux `/sys/class/hwmon` (`pwm_enable`: `1` = manual, `2` = automatic).
+#[inline]
+pub const fn hwmon_snapshot_from(
+    rpm: u32,
+    level_current: u32,
+    manual: bool,
+    tach_supported: bool,
+    rpm_valid: bool,
+    pwm_valid: bool,
+) -> (u32, u32, u32, bool, bool) {
+    (
+        rpm,
+        fxp16_16_to_pwm255(level_current),
+        if manual { 1 } else { 2 },
+        tach_supported && rpm_valid,
+        pwm_valid,
+    )
+}
+
+/// Computes UFXP16.16 duty (`0..=0x1_0000`) from raw `(period, hi)` ticks and polarity.
+pub const fn duty_fxp16_16_from_raw(period: u32, hi: u32, inverted: bool) -> Option<u32> {
+    if period == 0 {
+        return None;
+    }
+    let hi_clamped = if hi > period { period } else { hi };
+    let hi_eff = if inverted {
+        period - hi_clamped
+    } else {
+        hi_clamped
+    };
+    let num = ((hi_eff as u64) << 16) + (period as u64) / 2;
+    let q = (num / (period as u64)) as u32;
+    Some(if q > FXP16_16_ONE { FXP16_16_ONE } else { q })
+}
+
+/// Decodes Pascal/Volta `NV_THERM_FAN_TACH` (`0x0002_0350`) into rounded RPM (`_nv059078rm`).
+///
+/// Returns `None` on a lost-GPU read (`0xffffffff`/`0xbad_____`), `Some(0)` when stalled,
+/// overflowed (`0x7_ffff`), or `tach_rate == 0`, otherwise rounded integer RPM.
+pub const fn decode_tach_rpm(raw: u32, tach_rate: u8) -> Option<u32> {
+    if is_bad_reg_read(raw) {
+        return None;
+    }
+    let period_ticks = raw & NV_THERM_FAN_TACH_PERIOD_MASK;
+    if period_ticks == 0 || period_ticks == NV_THERM_FAN_TACH_PERIOD_MASK || tach_rate == 0 {
+        return Some(0);
+    }
+    let window_len = (raw >> NV_THERM_FAN_TACH_WINDOW_SHIFT) & NV_THERM_FAN_TACH_WINDOW_MASK;
+    let numerator = NV_THERM_FAN_TACH_CLOCK_HZ << window_len;
+    let denom = (period_ticks as u64) * (tach_rate as u64);
+    Some(((60u64 * numerator + denom / 2) / denom) as u32)
+}
+
+/// Reads raw `(period, hi)` ticks for `source` from BAR0.
+pub fn read_pwm_raw(io: &mut impl RegisterIo, source: PwmSource) -> Result<(u32, u32), NvStatus> {
+    let raw0 = io.read32(source.pwm0_reg())?;
+    let raw1 = io.read32(source.pwm1_reg())?;
+    if is_bad_reg_read(raw0) || is_bad_reg_read(raw1) {
+        return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
+    let mask = source.value_mask();
+    Ok((raw0 & mask, raw1 & mask))
+}
+
+/// Reads live PWM duty in UFXP16.16 (`0..=0x1_0000`) for `source`, respecting `inverted`.
+pub fn read_pwm_duty_fxp16_16(
+    io: &mut impl RegisterIo,
+    source: PwmSource,
+    inverted: bool,
+) -> Result<Option<u32>, NvStatus> {
+    let (period, hi) = read_pwm_raw(io, source)?;
+    Ok(duty_fxp16_16_from_raw(period, hi, inverted))
+}
+
+/// Programs hardware PWM duty in UFXP16.16 clamped to `[min_fxp, max_fxp]` and triggers latch
+/// with bit 30 (`PWM1_SETTING_NEW_TRIGGER`) after confirming bit 31 (`PENDING`) is clear.
+///
+/// Matches stock `580.178.04` `_nv059261rm`/`_nv051639rm`:
+/// - refuses to write if `PWM0_PERIOD == 0` so VBIOS-programmed PWM frequency is never clobbered;
+/// - polls `PWM1[31]` with bounded µs delays via `delay_us`;
+/// - short-circuits unchanged writes when `(raw1 & mask) == hi`;
+/// - writes `PWM0` (preserving upper bits/period) before writing `PWM1 | SETTING_NEW_TRIGGER`.
+pub fn write_pwm_duty_fxp16_16(
+    io: &mut impl RegisterIo,
+    source: PwmSource,
+    duty_fxp: u32,
+    min_fxp: u32,
+    max_fxp: u32,
+    inverted: bool,
+    mut delay_us: impl FnMut(u32),
+) -> Result<u32, NvStatus> {
+    let hi_bound = max_fxp.min(FXP16_16_ONE);
+    let lo_bound = min_fxp.min(hi_bound);
+    let clamped = duty_fxp.clamp(lo_bound, hi_bound);
+
+    let raw0 = io.read32(source.pwm0_reg())?;
+    if is_bad_reg_read(raw0) {
+        return Err(NvStatus(0x0f));
+    }
+    let mask = source.value_mask();
+    let period = raw0 & mask;
+    if period == 0 {
+        return Err(status::INVALID_STATE);
+    }
+
+    let eff_duty = if inverted {
+        FXP16_16_ONE.saturating_sub(clamped)
+    } else {
+        clamped
+    };
+    let hi =
+        (((u64::from(period) * u64::from(eff_duty)) + 0x8000) >> 16).min(u64::from(period)) as u32;
+
+    if source == PwmSource::SciFan {
+        // Exact `_nv051340rm` (`934f80..935060`) SCI_FAN sequence: if bit 31 (`UPDATE_TRIGGER`)
+        // is already set on `SCI_FAN_CFG1`, clear bit 31 first, then write `SCI_FAN_CFG0` and
+        // `SCI_FAN_CFG1 | UPDATE_TRIGGER`.
+        let raw1 = io.read32(NV_PGC6_SCI_FAN_CFG1)?;
+        if is_bad_reg_read(raw1) {
+            return Err(NvStatus(0x0f));
+        }
+        if (raw1 & mask) == hi {
+            // Do not short-circuit without verifying CPU write access: on priv-locked Volta SKUs
+            // (e.g. Quadro GV100 where `SCI_FAN_CFG1` is Level-2 PMU-owned), returning `Ok` when
+            // requested duty happens to match current duty would enter bogus `MANUAL` mode.
+            // Probe a shadowed `HI` write with bit 31 (`UPDATE_TRIGGER`) clear so the live PWM
+            // output (`SCI_FAN_ACT1`) never glitches, then restore `raw1` if writable.
+            let probe_hi = if hi < period { hi + 1 } else { hi - 1 };
+            let probe_val = (raw1 & !mask & !SCI_FAN_CFG1_UPDATE_TRIGGER) | (probe_hi & mask);
+            io.write32(NV_PGC6_SCI_FAN_CFG1, probe_val)?;
+            let probe_rb = io.read32(NV_PGC6_SCI_FAN_CFG1)?;
+            if is_bad_reg_read(probe_rb) {
+                return Err(NvStatus(0x0f));
+            }
+            if (probe_rb & mask) != (probe_hi & mask) {
+                return Err(status::INSUFFICIENT_PERMISSIONS);
+            }
+            io.write32(NV_PGC6_SCI_FAN_CFG1, raw1)?;
+            return Ok(clamped);
+        }
+        if (raw1 & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
+            io.write32(NV_PGC6_SCI_FAN_CFG1, raw1 & !SCI_FAN_CFG1_UPDATE_TRIGGER)?;
+        }
+        io.write32(NV_PGC6_SCI_FAN_CFG0, raw0)?;
+        let new_cfg1 = (raw1 & !mask) | (hi & mask) | SCI_FAN_CFG1_UPDATE_TRIGGER;
+        io.write32(NV_PGC6_SCI_FAN_CFG1, new_cfg1)?;
+        // Verify hardware latched the new duty; on priv-locked Volta SKUs (e.g. Quadro GV100
+        // where `NV_PGC6_SCI_FAN_CFG1` is Level-2 PMU-owned) CPU BAR0 writes are silently
+        // dropped — fail closed so `0x2080_c531` rolls back to AUTO instead of falsely claiming
+        // a manual duty change took effect.
+        let readback = io.read32(NV_PGC6_SCI_FAN_CFG1)?;
+        if is_bad_reg_read(readback) {
+            return Err(NvStatus(0x0f));
+        }
+        if (readback & mask) != (hi & mask) {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        return Ok(clamped);
+    }
+
+    let mut raw1 = 0u32;
+    let mut ready = false;
+    let mut polls = 0usize;
+    while polls < PWM_PENDING_POLL_LIMIT {
+        raw1 = io.read32(source.pwm1_reg())?;
+        if is_bad_reg_read(raw1) {
+            return Err(NvStatus(0x0f));
+        }
+        if (raw1 & PWM1_SETTING_NEW_PENDING) == 0 {
+            ready = true;
+            break;
+        }
+        polls += 1;
+        if polls < PWM_PENDING_POLL_LIMIT {
+            delay_us(PWM_PENDING_POLL_DELAY_US);
+        }
+    }
+    if !ready {
+        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+    }
+
+    if (raw1 & mask) == hi {
+        return Ok(clamped);
+    }
+    io.write32(source.pwm0_reg(), raw0)?;
+    let new_pwm1 =
+        (raw1 & !mask & !PWM1_SETTING_NEW_PENDING) | (hi & mask) | PWM1_SETTING_NEW_TRIGGER;
+    io.write32(source.pwm1_reg(), new_pwm1)?;
+    Ok(clamped)
+}
+
+/// Reads current fan tachometer RPM from `NV_THERM_FAN_TACH` (`0x0002_0350`).
+pub fn read_tach_rpm(io: &mut impl RegisterIo, tach_rate: u8) -> Result<u32, NvStatus> {
+    let raw = io.read32(NV_THERM_FAN_TACH)?;
+    decode_tach_rpm(raw, tach_rate).ok_or(NvStatus(0x0f))
+}
+
+/// Parsed VBIOS Fan Cooler Table 1.0 entry (BIT `'P'` slot `0x58`, `_nv013029rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosCoolerEntry {
+    pub active: bool,
+    pub cooler_type: u8,
+    pub flags: u8,
+    pub pwm_min_pct: u8,
+    pub pwm_max_pct: u8,
+    pub tach_supported: bool,
+    pub tach_gpio_pin: u8,
+    pub tach_rate: u8,
+    pub scaling: u16,
+    pub offset: u16,
+    pub gpio_pin: u8,
+    /// True when the DCB GPIO entry matches `_nv051592rm`'s `SCI_FAN` precondition
+    /// (`pin == 16 && off_enable != 0 && on_enable != 0`).
+    pub gpio_sci_fan_eligible: bool,
+    pub pwm_source: PwmSource,
+    pub pwm_source_resolved: bool,
+    pub pwm_inverted: bool,
+    pub freq_hz: u32,
+    pub rpm_min: u16,
+    pub rpm_max: u16,
+    /// `SFXP16.16` low-16 proportional gain (`param4[15:0]`, `_nv013029rm` `0x2b4261` -> PMU `+0x38`).
+    pub prop_gain: u16,
+    pub max_fan_min_hold_time_ms: u16,
+    /// Unsigned percentage (`0..=100`) unpacked from VBIOS `param5[7:0]` for type 2 coolers (`_nv013029rm`).
+    pub pwm_floor_offset_pct: u8,
+    pub max_fan_pwm_pct: u8,
+}
+
+impl VbiosCoolerEntry {
+    pub const EMPTY: Self = Self {
+        active: false,
+        cooler_type: 0,
+        flags: 0,
+        pwm_min_pct: 0,
+        pwm_max_pct: 100,
+        tach_supported: false,
+        tach_gpio_pin: 0xff,
+        tach_rate: 0,
+        scaling: FXP4_12_ONE,
+        offset: 0,
+        gpio_pin: 0xff,
+        gpio_sci_fan_eligible: false,
+        pwm_source: PwmSource::ThermPwm,
+        pwm_source_resolved: false,
+        pwm_inverted: false,
+        freq_hz: 0,
+        rpm_min: 0,
+        rpm_max: 0,
+        prop_gain: 0,
+        max_fan_min_hold_time_ms: 0,
+        pwm_floor_offset_pct: 0,
+        max_fan_pwm_pct: 100,
+    };
+}
+
+/// Control payload for `POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM` (`0x2080_8534`/`c535`,
+/// verified against `_nv013030rm`, `_nv027097rm`, and `_nv027099rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyControlParams {
+    pub iir_gain_min: u32,
+    pub iir_gain_max: u32,
+    pub iir_gain_short_term: u32,
+    pub iir_filter_power: u8,
+    pub iir_long_term_sampling_ratio: u8,
+    pub iir_filter_lower_hysteresis: u32,
+    pub iir_filter_upper_hysteresis: u32,
+    pub curve_tj: [u32; 3],
+    pub curve_pwm: [u32; 3],
+    pub curve_rpm: [u32; 3],
+    pub fan_stop_enable: bool,
+    pub fan_stop_lower_limit: u32,
+    pub fan_stop_upper_limit: u32,
+    pub fan_stop_lower_hysteresis: u32,
+    pub fan_stop_upper_hysteresis: u32,
+    pub fan_stop_iir_gain_power: u32,
+}
+
+impl PolicyControlParams {
+    pub const EMPTY: Self = Self {
+        iir_gain_min: 0,
+        iir_gain_max: 0,
+        iir_gain_short_term: 0,
+        iir_filter_power: 0,
+        iir_long_term_sampling_ratio: 0,
+        iir_filter_lower_hysteresis: 0,
+        iir_filter_upper_hysteresis: 0,
+        curve_tj: [0; 3],
+        curve_pwm: [0; 3],
+        curve_rpm: [0; 3],
+        fan_stop_enable: false,
+        fan_stop_lower_limit: 0,
+        fan_stop_upper_limit: 0,
+        fan_stop_lower_hysteresis: 0,
+        fan_stop_upper_hysteresis: 0,
+        fan_stop_iir_gain_power: 0,
+    };
+
+    /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset avoids emitting a
+    /// `memcpy`/`memset` libcall or large stack temporary from `*self = Self::EMPTY`.
+    pub fn reset_in_place(&mut self) {
+        self.iir_gain_min = 0;
+        self.iir_gain_max = 0;
+        self.iir_gain_short_term = 0;
+        self.iir_filter_power = 0;
+        self.iir_long_term_sampling_ratio = 0;
+        self.iir_filter_lower_hysteresis = 0;
+        self.iir_filter_upper_hysteresis = 0;
+        let mut k = 0;
+        while k < 3 {
+            self.curve_tj[k] = 0;
+            self.curve_pwm[k] = 0;
+            self.curve_rpm[k] = 0;
+            k += 1;
+        }
+        self.fan_stop_enable = false;
+        self.fan_stop_lower_limit = 0;
+        self.fan_stop_upper_limit = 0;
+        self.fan_stop_lower_hysteresis = 0;
+        self.fan_stop_upper_hysteresis = 0;
+        self.fan_stop_iir_gain_power = 0;
+    }
+
+    /// Kernel-object constraint (`AGENTS.md` §4): field-by-field copy avoids emitting a
+    /// `memcpy` libcall when transferring control state across `VbiosPolicyEntry`/`PolicyState`.
+    pub fn copy_from_in_place(&mut self, src: &Self) {
+        self.iir_gain_min = src.iir_gain_min;
+        self.iir_gain_max = src.iir_gain_max;
+        self.iir_gain_short_term = src.iir_gain_short_term;
+        self.iir_filter_power = src.iir_filter_power;
+        self.iir_long_term_sampling_ratio = src.iir_long_term_sampling_ratio;
+        self.iir_filter_lower_hysteresis = src.iir_filter_lower_hysteresis;
+        self.iir_filter_upper_hysteresis = src.iir_filter_upper_hysteresis;
+        let mut k = 0;
+        while k < 3 {
+            self.curve_tj[k] = src.curve_tj[k];
+            self.curve_pwm[k] = src.curve_pwm[k];
+            self.curve_rpm[k] = src.curve_rpm[k];
+            k += 1;
+        }
+        self.fan_stop_enable = src.fan_stop_enable;
+        self.fan_stop_lower_limit = src.fan_stop_lower_limit;
+        self.fan_stop_upper_limit = src.fan_stop_upper_limit;
+        self.fan_stop_lower_hysteresis = src.fan_stop_lower_hysteresis;
+        self.fan_stop_upper_hysteresis = src.fan_stop_upper_hysteresis;
+        self.fan_stop_iir_gain_power = src.fan_stop_iir_gain_power;
+    }
+}
+
+/// Parsed VBIOS Fan Policy Table 1.0 entry (BIT `'P'` slot `0x5c`, `_nv013030rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosPolicyEntry {
+    pub active: bool,
+    pub policy_type: u8,
+    pub cooler_idx: u8,
+    pub sampling_period_ms: u16,
+    pub use_pwm: bool,
+    pub fan_stop_supported: bool,
+    /// `d10[31:16]` (`_nv013030rm` / `_nv027100rm` -> `0x2080_8532` `+0x0c`, PMU `+0x5c`).
+    pub fan_stop_power_min_hold_time_ms: u16,
+    /// `d11[7:0]` (`0xff` = `NV2080_CTRL_PMGR_PWR_CHANNEL_INDEX_INVALID` -> `0x2080_8532` `+0x0e`, PMU `+0x60`).
+    pub fan_stop_pwr_topology_idx: u8,
+    /// Thermal channel index (`0xff` = `NV2080_CTRL_THERMAL_THERM_CHANNEL_INDEX_INVALID` when `es <= 53`).
+    pub therm_ch_idx: u8,
+    pub ctrl: PolicyControlParams,
+}
+
+impl VbiosPolicyEntry {
+    pub const EMPTY: Self = Self {
+        active: false,
+        policy_type: 0,
+        cooler_idx: 0xff,
+        sampling_period_ms: 100,
+        use_pwm: true,
+        fan_stop_supported: false,
+        fan_stop_power_min_hold_time_ms: 0,
+        fan_stop_pwr_topology_idx: 0xff,
+        therm_ch_idx: 0xff,
+        ctrl: PolicyControlParams::EMPTY,
+    };
+}
+
+/// Complete VBIOS Fan Cooler + Fan Policy configuration extracted from BIT `'P'` `0x58`/`0x5c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosFanConfig {
+    pub cooler_idx: [u8; COOLER_IDX_SLOTS],
+    pub coolers: [VbiosCoolerEntry; MAX_FAN_SLOTS],
+    pub acoustic_policy_idx: u8,
+    pub memory_policy_idx: u8,
+    pub policies: [VbiosPolicyEntry; MAX_FAN_SLOTS],
+}
+
+impl VbiosFanConfig {
+    pub const EMPTY: Self = Self {
+        cooler_idx: [0xff; COOLER_IDX_SLOTS],
+        coolers: [VbiosCoolerEntry::EMPTY; MAX_FAN_SLOTS],
+        acoustic_policy_idx: 0xff,
+        memory_policy_idx: 0xff,
+        policies: [VbiosPolicyEntry::EMPTY; MAX_FAN_SLOTS],
+    };
+
+    /// Resets every field in place (avoids large stack temporaries / `memcpy` in kernel builds).
+    pub fn reset_in_place(&mut self) {
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            self.cooler_idx[k] = 0xff;
+            k += 1;
+        }
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            self.coolers[i].active = false;
+            self.coolers[i].cooler_type = 0;
+            self.coolers[i].flags = 0;
+            self.coolers[i].pwm_min_pct = 0;
+            self.coolers[i].pwm_max_pct = 100;
+            self.coolers[i].tach_supported = false;
+            self.coolers[i].tach_gpio_pin = 0xff;
+            self.coolers[i].tach_rate = 0;
+            self.coolers[i].scaling = FXP4_12_ONE;
+            self.coolers[i].offset = 0;
+            self.coolers[i].gpio_pin = 0xff;
+            self.coolers[i].gpio_sci_fan_eligible = false;
+            self.coolers[i].pwm_source = PwmSource::ThermPwm;
+            self.coolers[i].pwm_source_resolved = false;
+            self.coolers[i].pwm_inverted = false;
+            self.coolers[i].freq_hz = 0;
+            self.coolers[i].rpm_min = 0;
+            self.coolers[i].rpm_max = 0;
+            self.coolers[i].prop_gain = 0;
+            self.coolers[i].max_fan_min_hold_time_ms = 0;
+            self.coolers[i].pwm_floor_offset_pct = 0;
+            self.coolers[i].max_fan_pwm_pct = 100;
+
+            self.policies[i].active = false;
+            self.policies[i].policy_type = 0;
+            self.policies[i].cooler_idx = 0xff;
+            self.policies[i].sampling_period_ms = 100;
+            self.policies[i].use_pwm = true;
+            self.policies[i].fan_stop_supported = false;
+            self.policies[i].fan_stop_power_min_hold_time_ms = 0;
+            self.policies[i].fan_stop_pwr_topology_idx = 0xff;
+            self.policies[i].therm_ch_idx = 0xff;
+            self.policies[i].ctrl.reset_in_place();
+            i += 1;
+        }
+        self.acoustic_policy_idx = 0xff;
+        self.memory_policy_idx = 0xff;
+    }
+
+    /// Copies every field from `src` into `self` in place without emitting a `memcpy` libcall.
+    pub fn copy_from_in_place(&mut self, src: &Self) {
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            self.cooler_idx[k] = src.cooler_idx[k];
+            k += 1;
+        }
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let sc = &src.coolers[i];
+            let dc = &mut self.coolers[i];
+            dc.active = sc.active;
+            dc.cooler_type = sc.cooler_type;
+            dc.flags = sc.flags;
+            dc.pwm_min_pct = sc.pwm_min_pct;
+            dc.pwm_max_pct = sc.pwm_max_pct;
+            dc.tach_supported = sc.tach_supported;
+            dc.tach_gpio_pin = sc.tach_gpio_pin;
+            dc.tach_rate = sc.tach_rate;
+            dc.scaling = sc.scaling;
+            dc.offset = sc.offset;
+            dc.gpio_pin = sc.gpio_pin;
+            dc.gpio_sci_fan_eligible = sc.gpio_sci_fan_eligible;
+            dc.pwm_source = sc.pwm_source;
+            dc.pwm_source_resolved = sc.pwm_source_resolved;
+            dc.pwm_inverted = sc.pwm_inverted;
+            dc.freq_hz = sc.freq_hz;
+            dc.rpm_min = sc.rpm_min;
+            dc.rpm_max = sc.rpm_max;
+            dc.prop_gain = sc.prop_gain;
+            dc.max_fan_min_hold_time_ms = sc.max_fan_min_hold_time_ms;
+            dc.pwm_floor_offset_pct = sc.pwm_floor_offset_pct;
+            dc.max_fan_pwm_pct = sc.max_fan_pwm_pct;
+
+            let sp = &src.policies[i];
+            let dp = &mut self.policies[i];
+            dp.active = sp.active;
+            dp.policy_type = sp.policy_type;
+            dp.cooler_idx = sp.cooler_idx;
+            dp.sampling_period_ms = sp.sampling_period_ms;
+            dp.use_pwm = sp.use_pwm;
+            dp.fan_stop_supported = sp.fan_stop_supported;
+            dp.fan_stop_power_min_hold_time_ms = sp.fan_stop_power_min_hold_time_ms;
+            dp.fan_stop_pwr_topology_idx = sp.fan_stop_pwr_topology_idx;
+            dp.therm_ch_idx = sp.therm_ch_idx;
+            dp.ctrl.copy_from_in_place(&sp.ctrl);
+            i += 1;
+        }
+        self.acoustic_policy_idx = src.acoustic_policy_idx;
+        self.memory_policy_idx = src.memory_policy_idx;
+    }
+
+    pub const fn cooler_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.coolers[i].active {
+                mask |= 1u32 << i;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    pub const fn policy_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.policies[i].active {
+                mask |= 1u32 << i;
+            }
+            i += 1;
+        }
+        mask
+    }
+
+    /// Resolves any cooler whose DCB GPIO entry did not directly carry an `outHwEnum`
+    /// by inspecting `NV_GPIO_OUTPUT_CNTL(pin)` (`0xd610 + 4 * pin`, `[7:0]`), plus the
+    /// Volta `SCI_FAN` rule (`_nv051592rm`: `outHwEnum == 0 && pin == 16 && off_en && on_en
+    /// && (SCI_FAN_CFG0 & (1 << 27)) != 0` -> `PwmSource::SciFan`).
+    pub fn resolve_pwm_sources_from_gpio(&mut self, io: &mut impl RegisterIo) {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let c = &mut self.coolers[i];
+            if c.active && !c.pwm_source_resolved && c.gpio_pin < 64 {
+                let reg = NV_GPIO_OUTPUT_CNTL_BASE + u32::from(c.gpio_pin) * 4;
+                if let Ok(raw) = io.read32(reg) {
+                    if !is_bad_reg_read(raw) {
+                        let sel = (raw & 0xff) as u8;
+                        if let Some(src) = PwmSource::from_out_hw_enum(sel) {
+                            c.pwm_source = src;
+                            c.pwm_source_resolved = true;
+                        } else if sel == 0
+                            && c.gpio_pin == SCI_FAN_GPIO_PIN
+                            && c.gpio_sci_fan_eligible
+                        {
+                            if let Ok(sci0) = io.read32(NV_PGC6_SCI_FAN_CFG0) {
+                                if !is_bad_reg_read(sci0) && (sci0 & SCI_FAN_CFG0_ENABLE) != 0 {
+                                    c.pwm_source = PwmSource::SciFan;
+                                    c.pwm_source_resolved = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Reads live hardware PWM duty, tachometer RPM (`0x20350`), and max-fan status (`0x204b0`)
+/// for a single active cooler descriptor.
+pub fn poll_cooler_hardware(
+    io: &mut impl RegisterIo,
+    pwm_source: PwmSource,
+    pwm_inverted: bool,
+    tach_supported: bool,
+    tach_rate: u8,
+    max_fan_evt_mask: u32,
+) -> LiveCoolerSample {
+    let mut out = LiveCoolerSample::EMPTY;
+    if let Ok(Some(duty)) = read_pwm_duty_fxp16_16(io, pwm_source, pwm_inverted) {
+        out.level_current = duty;
+        out.pwm_valid = true;
+    }
+    if tach_supported && tach_rate > 0 {
+        if let Ok(rpm) = read_tach_rpm(io, tach_rate) {
+            out.rpm_curr = rpm;
+            out.rpm_valid = true;
+        }
+    }
+    if max_fan_evt_mask != 0 {
+        if let Ok(raw) = io.read32(NV_THERM_MAXFAN_STATUS) {
+            if !is_bad_reg_read(raw) {
+                out.max_fan_active = (raw & max_fan_evt_mask) != 0;
+            }
+        }
+    }
+    out
+}
+
+/// Live hardware fan snapshot polled from BAR0 at 1 Hz (or immediately after `0x2080_c531`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveCoolerSample {
+    pub rpm_curr: u32,
+    pub rpm_valid: bool,
+    pub level_current: u32,
+    pub pwm_valid: bool,
+    pub max_fan_active: bool,
+}
+
+impl LiveCoolerSample {
+    pub const EMPTY: Self = Self {
+        rpm_curr: 0,
+        rpm_valid: false,
+        level_current: 0,
+        pwm_valid: false,
+        max_fan_active: false,
+    };
+}
+
+/// Compact snapshot of user-mutable `0x2080_c531` cooler fields for atomic rollback when a
+/// hardware BAR0 write fails or the runtime is inactive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoolerControlBackup {
+    pub rpm_min: u16,
+    pub rpm_max: u16,
+    pub prop_gain: u16,
+    pub rpm_sim: u16,
+    pub pwm_min: u32,
+    pub pwm_max: u32,
+    pub max_fan_pwm: u32,
+    pub pwm_floor_offset: i32,
+    pub level_sim: u32,
+    pub pwm_sim: u32,
+    pub level_sim_active: bool,
+    pub pwm_sim_active: bool,
+    pub rpm_sim_active: bool,
+}
+
+impl CoolerControlBackup {
+    pub const EMPTY: Self = Self {
+        rpm_min: 0,
+        rpm_max: 0,
+        prop_gain: 0,
+        rpm_sim: 0,
+        pwm_min: 0,
+        pwm_max: FXP16_16_ONE,
+        max_fan_pwm: FXP16_16_ONE,
+        pwm_floor_offset: 0,
+        level_sim: 0,
+        pwm_sim: 0,
+        level_sim_active: false,
+        pwm_sim_active: false,
+        rpm_sim_active: false,
+    };
+}
+
+/// Per-cooler runtime + VBIOS default state (stored in heap-allocated `GpuTable::fans`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoolerState {
+    pub active: bool,
+    pub cooler_type: u8,
+    pub flags: u8,
+    pub tach_supported: bool,
+    pub tach_gpio_pin: u8,
+    pub control_unit: u8,
+    pub tach_rate: u8,
+    pub gpio_pin: u8,
+    pub pwm_source: PwmSource,
+    pub pwm_inverted: bool,
+    pub level_sim_active: bool,
+    pub pwm_sim_active: bool,
+    pub rpm_sim_active: bool,
+    pub rpm_valid: bool,
+    pub pwm_valid: bool,
+    pub max_fan_active: bool,
+    pub default_pwm_min_pct: u8,
+    pub default_pwm_max_pct: u8,
+    pub default_max_fan_pwm_pct: u8,
+    pub default_pwm_floor_offset_pct: u8,
+    pub scaling: u16,
+    pub offset: u16,
+    pub max_fan_min_hold_time_ms: u16,
+    pub default_rpm_min: u16,
+    pub default_rpm_max: u16,
+    pub default_prop_gain: u16,
+    pub rpm_min: u16,
+    pub rpm_max: u16,
+    pub prop_gain: u16,
+    pub rpm_sim: u16,
+    pub rpm_curr: u16,
+    pub rpm_last: u16,
+    pub freq_hz: u32,
+    pub max_fan_evt_mask: u32,
+    pub pwm_min: u32,
+    pub pwm_max: u32,
+    pub max_fan_pwm: u32,
+    pub pwm_floor_offset: i32,
+    pub level_sim: u32,
+    pub pwm_sim: u32,
+    pub level_current: u32,
+}
+
+impl CoolerState {
+    pub const EMPTY: Self = Self {
+        active: false,
+        cooler_type: 0,
+        flags: 0,
+        tach_supported: false,
+        tach_gpio_pin: 0xff,
+        control_unit: CONTROL_UNIT_PWM,
+        tach_rate: 0,
+        gpio_pin: 0xff,
+        pwm_source: PwmSource::ThermPwm,
+        pwm_inverted: false,
+        level_sim_active: false,
+        pwm_sim_active: false,
+        rpm_sim_active: false,
+        rpm_valid: false,
+        pwm_valid: false,
+        max_fan_active: false,
+        default_pwm_min_pct: 0,
+        default_pwm_max_pct: 100,
+        default_max_fan_pwm_pct: 100,
+        default_pwm_floor_offset_pct: 0,
+        scaling: FXP4_12_ONE,
+        offset: 0,
+        max_fan_min_hold_time_ms: 0,
+        default_rpm_min: 0,
+        default_rpm_max: 0,
+        default_prop_gain: 0,
+        rpm_min: 0,
+        rpm_max: 0,
+        prop_gain: 0,
+        rpm_sim: 0,
+        rpm_curr: 0,
+        rpm_last: 0,
+        freq_hz: 0,
+        max_fan_evt_mask: 0,
+        pwm_min: 0,
+        pwm_max: FXP16_16_ONE,
+        max_fan_pwm: FXP16_16_ONE,
+        pwm_floor_offset: 0,
+        level_sim: 0,
+        pwm_sim: 0,
+        level_current: 0,
+    };
+
+    /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset duplicates `EMPTY`
+    /// intentionally so LLVM never lowers `*self = Self::EMPTY` to a `memcpy`/`memset` libcall.
+    pub fn reset_in_place(&mut self) {
+        self.active = false;
+        self.cooler_type = 0;
+        self.flags = 0;
+        self.tach_supported = false;
+        self.tach_gpio_pin = 0xff;
+        self.control_unit = CONTROL_UNIT_PWM;
+        self.tach_rate = 0;
+        self.gpio_pin = 0xff;
+        self.pwm_source = PwmSource::ThermPwm;
+        self.pwm_inverted = false;
+        self.level_sim_active = false;
+        self.pwm_sim_active = false;
+        self.rpm_sim_active = false;
+        self.rpm_valid = false;
+        self.pwm_valid = false;
+        self.max_fan_active = false;
+        self.default_pwm_min_pct = 0;
+        self.default_pwm_max_pct = 100;
+        self.default_max_fan_pwm_pct = 100;
+        self.default_pwm_floor_offset_pct = 0;
+        self.scaling = FXP4_12_ONE;
+        self.offset = 0;
+        self.max_fan_min_hold_time_ms = 0;
+        self.default_rpm_min = 0;
+        self.default_rpm_max = 0;
+        self.default_prop_gain = 0;
+        self.rpm_min = 0;
+        self.rpm_max = 0;
+        self.prop_gain = 0;
+        self.rpm_sim = 0;
+        self.rpm_curr = 0;
+        self.rpm_last = 0;
+        self.freq_hz = 0;
+        self.max_fan_evt_mask = 0;
+        self.pwm_min = 0;
+        self.pwm_max = FXP16_16_ONE;
+        self.max_fan_pwm = FXP16_16_ONE;
+        self.pwm_floor_offset = 0;
+        self.level_sim = 0;
+        self.pwm_sim = 0;
+        self.level_current = 0;
+    }
+
+    pub fn load_vbios_in_place(&mut self, v: &VbiosCoolerEntry) {
+        let pwm_max_pct = v.pwm_max_pct.min(100);
+        let pwm_min_pct = v.pwm_min_pct.min(pwm_max_pct);
+        let max_fan_pwm_pct = v.max_fan_pwm_pct.min(100);
+        let rpm_max = v.rpm_max.max(v.rpm_min);
+
+        self.reset_in_place();
+        self.active = v.active;
+        self.cooler_type = v.cooler_type;
+        self.flags = v.flags;
+        self.tach_supported = v.tach_supported;
+        self.tach_gpio_pin = v.tach_gpio_pin;
+        self.control_unit = if v.cooler_type == COOLER_TYPE_ACTIVE_PWM_TACH_CORR {
+            CONTROL_UNIT_RPM
+        } else {
+            CONTROL_UNIT_PWM
+        };
+        self.tach_rate = v.tach_rate;
+        self.gpio_pin = v.gpio_pin;
+        self.pwm_source = v.pwm_source;
+        self.pwm_inverted = v.pwm_inverted;
+        self.default_pwm_min_pct = pwm_min_pct;
+        self.default_pwm_max_pct = pwm_max_pct;
+        self.default_max_fan_pwm_pct = max_fan_pwm_pct;
+        self.default_pwm_floor_offset_pct = v.pwm_floor_offset_pct;
+        self.scaling = v.scaling;
+        self.offset = v.offset;
+        self.max_fan_min_hold_time_ms = v.max_fan_min_hold_time_ms;
+        self.default_rpm_min = v.rpm_min;
+        self.default_rpm_max = rpm_max;
+        self.default_prop_gain = v.prop_gain;
+        self.rpm_min = v.rpm_min;
+        self.rpm_max = rpm_max;
+        self.prop_gain = v.prop_gain;
+        self.freq_hz = v.freq_hz;
+        self.pwm_min = pct_to_fxp16_16(pwm_min_pct);
+        self.pwm_max = pct_to_fxp16_16(pwm_max_pct);
+        self.max_fan_pwm = pct_to_fxp16_16(max_fan_pwm_pct);
+        self.pwm_floor_offset = pct_to_fxp16_16(v.pwm_floor_offset_pct) as i32;
+    }
+
+    /// Resets user-mutable control fields (`0x2080_c531`) back to VBIOS defaults on teardown.
+    pub fn reset_controls_to_defaults(&mut self) {
+        self.rpm_min = self.default_rpm_min;
+        self.rpm_max = self.default_rpm_max;
+        self.prop_gain = self.default_prop_gain;
+        self.pwm_min = self.default_pwm_min_fxp();
+        self.pwm_max = self.default_pwm_max_fxp();
+        self.max_fan_pwm = self.default_max_fan_pwm_fxp();
+        self.pwm_floor_offset = self.default_pwm_floor_offset_fxp();
+        self.level_sim_active = false;
+        self.level_sim = 0;
+        self.pwm_sim_active = false;
+        self.pwm_sim = 0;
+        self.rpm_sim_active = false;
+        self.rpm_sim = 0;
+    }
+
+    #[inline]
+    pub const fn default_pwm_min_fxp(&self) -> u32 {
+        pct_to_fxp16_16(self.default_pwm_min_pct)
+    }
+
+    #[inline]
+    pub const fn default_pwm_max_fxp(&self) -> u32 {
+        pct_to_fxp16_16(self.default_pwm_max_pct)
+    }
+
+    #[inline]
+    pub const fn default_max_fan_pwm_fxp(&self) -> u32 {
+        pct_to_fxp16_16(self.default_max_fan_pwm_pct)
+    }
+
+    #[inline]
+    pub const fn default_pwm_floor_offset_fxp(&self) -> i32 {
+        pct_to_fxp16_16(self.default_pwm_floor_offset_pct) as i32
+    }
+
+    /// True when any manual override (`levelSim`/`pwmSim`/`rpmSim`) is active (NVML `MANUAL`).
+    #[inline]
+    pub const fn is_manual(&self) -> bool {
+        self.level_sim_active || self.pwm_sim_active || self.rpm_sim_active
+    }
+
+    /// Manual target duty in UFXP16.16 when a PWM/level override is active.
+    #[inline]
+    pub const fn manual_duty_fxp(&self) -> Option<u32> {
+        if self.pwm_sim_active {
+            Some(self.pwm_sim)
+        } else if self.level_sim_active {
+            Some(self.level_sim)
+        } else {
+            None
+        }
+    }
+
+    /// Hardware-safe `[min_fxp, max_fxp]` envelope intersecting active bounds with VBIOS limits.
+    #[inline]
+    /// Safe hardware PWM bounds `(lo, hi)` intersecting `(pwm_min, pwm_max)` with VBIOS defaults.
+    pub const fn safe_hw_pwm_bounds_for(&self, pwm_min: u32, pwm_max: u32) -> (u32, u32) {
+        let def_lo = self.default_pwm_min_fxp();
+        let def_hi = self.default_pwm_max_fxp();
+        let lo = if pwm_min > def_lo { pwm_min } else { def_lo };
+        let hi = if pwm_max < def_hi { pwm_max } else { def_hi };
+        if lo > hi {
+            (def_lo, def_hi)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    pub const fn safe_hw_pwm_bounds(&self) -> (u32, u32) {
+        self.safe_hw_pwm_bounds_for(self.pwm_min, self.pwm_max)
+    }
+
+    #[inline]
+    pub const fn target_level_fxp(&self) -> u32 {
+        if self.level_sim_active {
+            self.level_sim
+        } else if self.pwm_sim_active {
+            self.pwm_sim
+        } else {
+            self.level_current
+        }
+    }
+
+    #[inline]
+    pub const fn requested_pwm_fxp(&self) -> i32 {
+        if self.pwm_sim_active {
+            self.pwm_sim as i32
+        } else if self.level_sim_active {
+            self.level_sim as i32
+        } else {
+            self.level_current as i32
+        }
+    }
+
+    /// Reads this cooler's live hardware PWM duty and tachometer RPM from BAR0.
+    pub fn poll_hardware(&self, io: &mut impl RegisterIo) -> LiveCoolerSample {
+        if !self.active {
+            return LiveCoolerSample::EMPTY;
+        }
+        poll_cooler_hardware(
+            io,
+            self.pwm_source,
+            self.pwm_inverted,
+            self.tach_supported,
+            self.tach_rate,
+            self.max_fan_evt_mask,
+        )
+    }
+
+    /// Updates cached live readings from a [`LiveCoolerSample`].
+    pub fn apply_live_sample(&mut self, sample: LiveCoolerSample) {
+        if sample.rpm_valid {
+            self.rpm_last = self.rpm_curr;
+            self.rpm_curr = sample.rpm_curr.min(u32::from(u16::MAX)) as u16;
+            self.rpm_valid = true;
+        } else {
+            self.rpm_valid = false;
+        }
+        if sample.pwm_valid {
+            self.level_current = sample.level_current.min(FXP16_16_ONE);
+            self.pwm_valid = true;
+        } else {
+            self.pwm_valid = false;
+        }
+        self.max_fan_active = sample.max_fan_active;
+    }
+}
+
+/// Per-policy runtime + VBIOS default state (stored in heap-allocated `GpuTable::fans`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyState {
+    pub active: bool,
+    pub policy_type: u8,
+    pub cooler_idx: u8,
+    pub use_pwm: bool,
+    pub fan_stop_supported: bool,
+    pub therm_ch_idx: u8,
+    pub fan_stop_pwr_topology_idx: u8,
+    pub sampling_period_ms: u16,
+    pub fan_stop_power_min_hold_time_ms: u16,
+    pub default_ctrl: PolicyControlParams,
+    pub ctrl: PolicyControlParams,
+}
+
+impl PolicyState {
+    pub const EMPTY: Self = Self {
+        active: false,
+        policy_type: 0,
+        cooler_idx: 0xff,
+        use_pwm: true,
+        fan_stop_supported: false,
+        therm_ch_idx: 0xff,
+        fan_stop_pwr_topology_idx: 0xff,
+        sampling_period_ms: 100,
+        fan_stop_power_min_hold_time_ms: 0,
+        default_ctrl: PolicyControlParams::EMPTY,
+        ctrl: PolicyControlParams::EMPTY,
+    };
+
+    /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset duplicates `EMPTY`
+    /// intentionally so LLVM never lowers `*self = Self::EMPTY` to a `memcpy`/`memset` libcall.
+    pub fn reset_in_place(&mut self) {
+        self.active = false;
+        self.policy_type = 0;
+        self.cooler_idx = 0xff;
+        self.use_pwm = true;
+        self.fan_stop_supported = false;
+        self.therm_ch_idx = 0xff;
+        self.fan_stop_pwr_topology_idx = 0xff;
+        self.sampling_period_ms = 100;
+        self.fan_stop_power_min_hold_time_ms = 0;
+        self.default_ctrl.reset_in_place();
+        self.ctrl.reset_in_place();
+    }
+
+    pub fn load_vbios_in_place(&mut self, v: &VbiosPolicyEntry) {
+        let period = if v.sampling_period_ms == 0 {
+            100
+        } else {
+            v.sampling_period_ms
+        };
+        self.active = v.active;
+        self.policy_type = v.policy_type;
+        self.cooler_idx = v.cooler_idx;
+        self.use_pwm = v.use_pwm;
+        self.fan_stop_supported = v.fan_stop_supported;
+        self.therm_ch_idx = v.therm_ch_idx;
+        self.fan_stop_pwr_topology_idx = v.fan_stop_pwr_topology_idx;
+        self.sampling_period_ms = period;
+        self.fan_stop_power_min_hold_time_ms = v.fan_stop_power_min_hold_time_ms;
+        self.default_ctrl.copy_from_in_place(&v.ctrl);
+        self.ctrl.copy_from_in_place(&v.ctrl);
+    }
+}
+
+/// Per-GPU `OBJFAN` 2.0/3.0 cooler and policy state (stored in `GpuTable::fans` in `rmapi/system.rs`).
+///
+/// Defaults to **inactive** (matching passive datacenter boards such as Tesla V100).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FanCoolerState {
-    pub mode: FanMode,
-    pub zero_rpm_stop_temp_c: u8,
-    pub zero_rpm_start_temp_c: u8,
-    pub max_temp_c: u8,
-    pub min_duty_pct: u8,
-    pub max_duty_pct: u8,
-    pub current_duty_pct: u8,
-    pub fan_running: bool,
+    pub cooler_idx: [u8; COOLER_IDX_SLOTS],
+    pub coolers: [CoolerState; MAX_FAN_SLOTS],
+    pub acoustic_policy_idx: u8,
+    pub memory_policy_idx: u8,
+    pub policies: [PolicyState; MAX_FAN_SLOTS],
 }
 
 impl Default for FanCoolerState {
@@ -43,87 +1251,727 @@ impl Default for FanCoolerState {
 }
 
 impl FanCoolerState {
+    /// Shared immutable passive board instance (`OBJFAN+0x139 == 0`).
+    pub const PASSIVE: Self = Self::new();
+
+    /// Passive board state (`OBJFAN+0x139 == 0`): no active fan coolers or policies.
     pub const fn new() -> Self {
         Self {
-            mode: FanMode::AutoCurve,
-            zero_rpm_stop_temp_c: 45,
-            zero_rpm_start_temp_c: 55,
-            max_temp_c: 83,
-            min_duty_pct: 30,
-            max_duty_pct: 100,
-            current_duty_pct: 0,
-            fan_running: false,
+            cooler_idx: [0xff; COOLER_IDX_SLOTS],
+            coolers: [CoolerState::EMPTY; MAX_FAN_SLOTS],
+            acoustic_policy_idx: 0xff,
+            memory_policy_idx: 0xff,
+            policies: [PolicyState::EMPTY; MAX_FAN_SLOTS],
         }
     }
 
-    /// Evaluates the acoustic/thermal fan curve with zero-RPM hysteresis for `temp_c`
-    /// and returns the target duty cycle percentage (`0..=100`).
-    pub fn evaluate_curve(&mut self, temp_c: u8) -> u8 {
-        if let FanMode::ManualPercent(pct) = self.mode {
-            let clamped = pct.min(100);
-            self.current_duty_pct = clamped;
-            self.fan_running = clamped > 0;
-            return clamped;
+    /// Returns true for active-fan Volta GV100 workstation/desktop PCI IDs
+    /// (Quadro GV100 `10de:1dba` and TITAN V `10de:1d81`).
+    /// Keep in sync with `nv_rs_hwmon_has_fan_for` in `kernel-open/nvidia/hwmon_adapter.c`.
+    pub const fn is_active_gv100_pci_id(boot0: u32, pci_device_id: u32) -> bool {
+        let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
+        let imp = (boot0 >> 20) & 0xf;
+        let vendor = pci_device_id & 0xffff;
+        let device = pci_device_id >> 16;
+        arch == 0x140 && imp == 0 && vendor == 0x10de && (device == 0x1dba || device == 0x1d81)
+    }
+
+    /// Initializes `self` in place with the safe baseline radial-blower profile for active
+    /// GV100 workstation SKUs (`0x1dba`/`0x1d81`) before VBIOS BIT `'P'` `0x58`/`0x5c` capture.
+    #[inline(never)]
+    pub fn init_gv100_workstation_default(&mut self) {
+        self.clear();
+        self.cooler_idx[0] = 0;
+        let c = &mut self.coolers[0];
+        c.active = true;
+        c.cooler_type = COOLER_TYPE_ACTIVE_PWM_TACH_CORR;
+        c.tach_supported = true;
+        c.control_unit = CONTROL_UNIT_RPM;
+        c.tach_rate = 2;
+        c.pwm_source = PwmSource::ThermPwm;
+        c.default_pwm_min_pct = 30;
+        c.default_pwm_max_pct = 100;
+        c.default_max_fan_pwm_pct = 100;
+        c.default_rpm_min = 1_000;
+        c.default_rpm_max = 4_800;
+        c.default_prop_gain = 100;
+        c.rpm_min = 1_000;
+        c.rpm_max = 4_800;
+        c.prop_gain = 100;
+        c.freq_hz = 25_000;
+        c.pwm_min = pct_to_fxp16_16(30);
+        c.pwm_max = FXP16_16_ONE;
+        c.max_fan_pwm = FXP16_16_ONE;
+
+        let p = &mut self.policies[0];
+        p.active = true;
+        p.policy_type = POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM;
+        p.cooler_idx = 0;
+        p.sampling_period_ms = 100;
+        p.use_pwm = true;
+        p.therm_ch_idx = 0xff;
+    }
+
+    /// Convenience constructor for host tests.
+    pub fn gv100_workstation_default() -> Self {
+        let mut s = Self::new();
+        s.init_gv100_workstation_default();
+        s
+    }
+
+    /// Snapshots user-mutable `0x2080_c531` cooler controls in place (no `memcpy` libcall).
+    pub fn save_cooler_controls_into(&self, out: &mut [CoolerControlBackup; MAX_FAN_SLOTS]) {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let c = &self.coolers[i];
+            let b = &mut out[i];
+            b.rpm_min = c.rpm_min;
+            b.rpm_max = c.rpm_max;
+            b.prop_gain = c.prop_gain;
+            b.rpm_sim = c.rpm_sim;
+            b.pwm_min = c.pwm_min;
+            b.pwm_max = c.pwm_max;
+            b.max_fan_pwm = c.max_fan_pwm;
+            b.pwm_floor_offset = c.pwm_floor_offset;
+            b.level_sim = c.level_sim;
+            b.pwm_sim = c.pwm_sim;
+            b.level_sim_active = c.level_sim_active;
+            b.pwm_sim_active = c.pwm_sim_active;
+            b.rpm_sim_active = c.rpm_sim_active;
+            i += 1;
         }
-        if !self.fan_running {
-            if temp_c < self.zero_rpm_start_temp_c {
-                self.current_duty_pct = 0;
-                return 0;
+    }
+
+    /// Restores user-mutable `0x2080_c531` cooler controls from `backup` on hardware write error.
+    pub fn restore_cooler_controls(&mut self, backup: &[CoolerControlBackup; MAX_FAN_SLOTS]) {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let b = &backup[i];
+            let c = &mut self.coolers[i];
+            c.rpm_min = b.rpm_min;
+            c.rpm_max = b.rpm_max;
+            c.prop_gain = b.prop_gain;
+            c.rpm_sim = b.rpm_sim;
+            c.pwm_min = b.pwm_min;
+            c.pwm_max = b.pwm_max;
+            c.max_fan_pwm = b.max_fan_pwm;
+            c.pwm_floor_offset = b.pwm_floor_offset;
+            c.level_sim = b.level_sim;
+            c.pwm_sim = b.pwm_sim;
+            c.level_sim_active = b.level_sim_active;
+            c.pwm_sim_active = b.pwm_sim_active;
+            c.rpm_sim_active = b.rpm_sim_active;
+            i += 1;
+        }
+    }
+
+    /// Replaces this GPU's fan tables in place with a parsed VBIOS BIT `'P'` `0x58`/`0x5c` config.
+    #[inline(never)]
+    pub fn apply_vbios_config(&mut self, cfg: &VbiosFanConfig) {
+        self.clear();
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            self.cooler_idx[k] = cfg.cooler_idx[k];
+            k += 1;
+        }
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if cfg.coolers[i].active {
+                self.coolers[i].load_vbios_in_place(&cfg.coolers[i]);
             }
-            self.fan_running = true;
-        } else if temp_c <= self.zero_rpm_stop_temp_c {
-            self.fan_running = false;
-            self.current_duty_pct = 0;
-            return 0;
+            if cfg.policies[i].active {
+                self.policies[i].load_vbios_in_place(&cfg.policies[i]);
+            }
+            i += 1;
         }
-
-        let max_duty = self.max_duty_pct.min(100);
-        let min_duty = self.min_duty_pct.min(max_duty);
-        if temp_c >= self.max_temp_c {
-            self.current_duty_pct = max_duty;
-            return max_duty;
-        }
-        let span_t = u32::from(self.max_temp_c.saturating_sub(self.zero_rpm_start_temp_c)).max(1);
-        let delta_t = u32::from(temp_c.saturating_sub(self.zero_rpm_start_temp_c));
-        let span_d = u32::from(max_duty.saturating_sub(min_duty));
-        let duty =
-            (u32::from(min_duty) + (delta_t * span_d) / span_t).min(u32::from(max_duty)) as u8;
-        self.current_duty_pct = duty;
-        duty
+        self.acoustic_policy_idx = cfg.acoustic_policy_idx;
+        self.memory_policy_idx = cfg.memory_policy_idx;
     }
 
-    /// Programs hardware `NV_THERM_PWM1` duty cycle (`0..=100%`) relative to `NV_THERM_PWM0` period.
-    pub fn apply_pwm_duty(
-        &mut self,
-        io: &mut impl RegisterIo,
-        duty_pct: u8,
-    ) -> Result<(), NvStatus> {
-        let pct = duty_pct.min(100);
-        let raw_pwm0 = io.read32(NV_THERM_PWM0)?;
-        if raw_pwm0 == u32::MAX {
-            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    /// Marks the board passive (no active coolers or policies) in place.
+    #[inline(never)]
+    pub fn clear(&mut self) {
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            self.cooler_idx[k] = 0xff;
+            k += 1;
         }
-        let period = raw_pwm0 & 0x7fff_ffff;
-        let effective_period = if period == 0 { 1000 } else { period };
-        let hi = ((u64::from(effective_period) * u64::from(pct)) / 100) as u32;
-        io.write32(NV_THERM_PWM1, PWM1_SETTING_NEW_BIT | (hi & 0x7fff_ffff))?;
-        self.current_duty_pct = pct;
-        self.fan_running = pct > 0;
-        Ok(())
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            self.coolers[i].reset_in_place();
+            self.policies[i].reset_in_place();
+            i += 1;
+        }
+        self.acoustic_policy_idx = 0xff;
+        self.memory_policy_idx = 0xff;
     }
 
-    /// Reads current fan tachometer RPM from `NV_PMGR_TACH0`.
-    pub fn read_tach_rpm(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
-        let raw = io.read32(NV_PMGR_TACH0)?;
-        if raw == u32::MAX {
-            return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    /// Bitmask of active coolers (`OBJFAN` cooler `BOARDOBJGRP` mask).
+    pub const fn cooler_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.coolers[i].active {
+                mask |= 1u32 << i;
+            }
+            i += 1;
         }
-        let period = raw & 0x00ff_ffff;
-        if period == 0 {
-            return Ok(0);
+        mask
+    }
+
+    /// Bitmask of active policies (`OBJFAN` policy `BOARDOBJGRP` mask).
+    pub const fn policy_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.policies[i].active {
+                mask |= 1u32 << i;
+            }
+            i += 1;
         }
-        // Standard 2-pulses-per-rev tachometer @ 108 MHz reference: RPM = (60 * 108_000_000) / (2 * period).
-        Ok((3_240_000_000u64 / u64::from(period)) as u32)
+        mask
+    }
+
+    /// True when both active coolers and active policies are present (`OBJFAN+0x139 != 0`, `_nv027163rm`).
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.cooler_mask() != 0 && self.policy_mask() != 0
+    }
+
+    /// Index of the primary (lowest-index) active cooler, if any.
+    pub const fn primary_cooler_index(&self) -> Option<usize> {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.coolers[i].active {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Polls all active coolers from BAR0 and updates cached live telemetry.
+    pub fn poll_hardware(&mut self, io: &mut impl RegisterIo) {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.coolers[i].active {
+                let sample = self.coolers[i].poll_hardware(io);
+                self.coolers[i].apply_live_sample(sample);
+            }
+            i += 1;
+        }
+    }
+
+    /// Extracts primary cooler `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)` for `hwmon`.
+    /// `pwm_enable` uses Linux standard values: `1` = manual override, `2` = automatic control.
+    pub const fn hwmon_snapshot(&self) -> Option<(u32, u32, u32, bool, bool)> {
+        if !self.is_active() {
+            return None;
+        }
+        let Some(idx) = self.primary_cooler_index() else {
+            return None;
+        };
+        let c = &self.coolers[idx];
+        Some(hwmon_snapshot_from(
+            c.rpm_curr as u32,
+            c.level_current,
+            c.is_manual(),
+            c.tach_supported,
+            c.rpm_valid,
+            c.pwm_valid,
+        ))
+    }
+
+    /// `0x2080_852e` (`NV2080_CTRL_CMD_FAN_COOLER_GET_INFO`, `_nv057638rm`, 528 B / R620 1432 B).
+    #[inline(never)]
+    pub fn encode_cooler_info(&self, params: &mut [u8]) -> NvStatus {
+        let is_r620 = match params.len() {
+            SIZE_580_COOLER_INFO => false,
+            SIZE_620_COOLER_INFO => true,
+            _ => return status::INVALID_PARAM_STRUCT,
+        };
+        zero(params);
+        if !self.is_active() {
+            return status::OK;
+        }
+        let mask = self.cooler_mask();
+        params[0] = 1; // BOARDOBJGRP_TYPE_E32
+        put_u32(params, 0x04, mask);
+        let (entry_base, entry_stride, payload_shift) = if is_r620 {
+            put_u32(params, 0x0c, mask);
+            let mut k = 0;
+            while k < COOLER_IDX_SLOTS {
+                params[0x10 + k] = self.cooler_idx[k];
+                k += 1;
+            }
+            put_u32(params, 0x14, 1);
+            (0x18usize, 0x58usize, 8usize)
+        } else {
+            put_u32(params, 0x08, mask);
+            let mut k = 0;
+            while k < COOLER_IDX_SLOTS {
+                params[0x0c + k] = self.cooler_idx[k];
+                k += 1;
+            }
+            (0x10usize, 0x20usize, 4usize)
+        };
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.coolers[i].active {
+                let c = &self.coolers[i];
+                let base = entry_base + i * entry_stride;
+                let p = base + payload_shift - 4;
+                params[base] = c.cooler_type;
+                put_u32(params, p + 0x04, u32::from(c.flags));
+                params[p + 0x08] = u8::from(c.tach_supported);
+                params[p + 0x09] = c.tach_gpio_pin;
+                params[p + 0x0a] = c.control_unit;
+                params[p + 0x0b] = c.tach_rate;
+                put_u16(params, p + 0x0c, c.scaling);
+                put_u16(params, p + 0x0e, c.offset);
+                put_u32(params, p + 0x10, u32::from(c.gpio_pin));
+                put_u32(params, p + 0x14, c.freq_hz);
+                put_u32(params, p + 0x18, c.max_fan_evt_mask);
+                put_u16(params, p + 0x1c, c.max_fan_min_hold_time_ms);
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_852f` (`NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS`, `_nv057639rm`, 776 B / R620 844 B).
+    #[inline(never)]
+    pub fn encode_cooler_status(&self, params: &mut [u8]) -> NvStatus {
+        let is_r620 = match params.len() {
+            SIZE_580_COOLER_STATUS => false,
+            SIZE_620_COOLER_STATUS => true,
+            _ => return status::INVALID_PARAM_STRUCT,
+        };
+        if !self.is_active() {
+            return status::NOT_SUPPORTED;
+        }
+        let active_mask = self.cooler_mask();
+        let req_mask = get_u32(params, 0x04);
+        if (req_mask & !active_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        zero(params);
+        params[0] = 1;
+        put_u32(params, 0x04, req_mask);
+        let (entry_base, entry_stride, payload_shift) = if is_r620 {
+            (0x0cusize, 0x34usize, 8usize)
+        } else {
+            (0x08usize, 0x30usize, 4usize)
+        };
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let c = &self.coolers[i];
+                let base = entry_base + i * entry_stride;
+                let p = base + payload_shift - 4;
+                let rpm_target = if c.rpm_sim_active {
+                    u32::from(c.rpm_sim)
+                } else {
+                    u32::from(c.rpm_curr)
+                };
+                // Stock `_nv013269rm` (`0x4661b6..0x46629d`): `CONTROL_UNIT_RPM` computes
+                // `levelMin`/`levelMax`/`levelCurrent`/`levelTarget` from RPM ratios while
+                // `pwmCurrent`/`pwmRequested`/`pwmActual` always report PWM duty.
+                let (level_min, level_max, level_curr, level_target) =
+                    if c.control_unit == CONTROL_UNIT_RPM && c.rpm_max > 0 && c.rpm_valid {
+                        let denom = u32::from(c.rpm_max);
+                        (
+                            rpm_ratio_fxp16_16(u32::from(c.rpm_min), denom),
+                            FXP16_16_ONE,
+                            rpm_ratio_fxp16_16(u32::from(c.rpm_curr), denom),
+                            rpm_ratio_fxp16_16(rpm_target, denom),
+                        )
+                    } else {
+                        (c.pwm_min, c.pwm_max, c.level_current, c.target_level_fxp())
+                    };
+                params[base] = c.cooler_type;
+                put_u32(params, p + 0x04, u32::from(c.rpm_curr));
+                put_u32(params, p + 0x08, level_min);
+                put_u32(params, p + 0x0c, level_max);
+                put_u32(params, p + 0x10, level_curr);
+                put_u32(params, p + 0x14, level_target);
+                put_u32(params, p + 0x18, c.level_current);
+                put_u32(params, p + 0x1c, c.requested_pwm_fxp() as u32);
+                params[p + 0x20] = u8::from(c.max_fan_active);
+                put_u32(params, p + 0x24, c.level_current);
+                put_u32(params, p + 0x28, rpm_target);
+                put_u32(params, p + 0x2c, u32::from(c.rpm_last));
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_8530` (`NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL`, `_nv057637rm`, 912 B).
+    #[inline(never)]
+    pub fn encode_cooler_control(&self, params: &mut [u8]) -> NvStatus {
+        if params.len() != SIZE_580_COOLER_CONTROL {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if !self.is_active() {
+            return status::NOT_SUPPORTED;
+        }
+        let active_mask = self.cooler_mask();
+        let req_mask = select_control_mask(params);
+        if (req_mask & !active_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let use_default = params[0x0c] != 0;
+        zero(params);
+        params[0] = 1;
+        put_u32(params, 0x04, req_mask);
+        put_u32(params, 0x08, req_mask);
+        params[0x0c] = u8::from(use_default);
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let c = &self.coolers[i];
+                let e = 0x10 + i * 0x38;
+                params[e] = c.cooler_type;
+                if use_default {
+                    put_u32(params, e + 0x04, u32::from(c.default_rpm_min));
+                    put_u32(params, e + 0x08, u32::from(c.default_rpm_max));
+                    put_u32(params, e + 0x14, c.default_pwm_min_fxp());
+                    put_u32(params, e + 0x18, c.default_pwm_max_fxp());
+                    put_u32(params, e + 0x24, c.default_max_fan_pwm_fxp());
+                    // Stock `_nv013270rm`: `+0x28` = `propGain` (`SFXP16.16`), `+0x2c` = `pwmFloorLimitOffset`.
+                    put_u32(params, e + 0x28, u32::from(c.default_prop_gain));
+                    put_u32(params, e + 0x2c, c.default_pwm_floor_offset_fxp() as u32);
+                } else {
+                    put_u32(params, e + 0x04, u32::from(c.rpm_min));
+                    put_u32(params, e + 0x08, u32::from(c.rpm_max));
+                    params[e + 0x0c] = u8::from(c.level_sim_active);
+                    put_u32(params, e + 0x10, c.level_sim);
+                    put_u32(params, e + 0x14, c.pwm_min);
+                    put_u32(params, e + 0x18, c.pwm_max);
+                    params[e + 0x1c] = u8::from(c.pwm_sim_active);
+                    put_u32(params, e + 0x20, c.pwm_sim);
+                    put_u32(params, e + 0x24, c.max_fan_pwm);
+                    put_u32(params, e + 0x28, u32::from(c.prop_gain));
+                    put_u32(params, e + 0x2c, c.pwm_floor_offset as u32);
+                    params[e + 0x30] = u8::from(c.rpm_sim_active);
+                    put_u32(params, e + 0x34, u32::from(c.rpm_sim));
+                }
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_c531` (`NV2080_CTRL_CMD_FAN_COOLER_SET_CONTROL`, `_nv057640rm`, 912 B).
+    ///
+    /// Validates every requested cooler entry before mutating any state so a malformed
+    /// entry cannot leave an earlier cooler partially updated.
+    #[inline(never)]
+    pub fn apply_cooler_control(&mut self, params: &[u8]) -> NvStatus {
+        if params.len() != SIZE_580_COOLER_CONTROL {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if !self.is_active() {
+            return status::NOT_SUPPORTED;
+        }
+        let active_mask = self.cooler_mask();
+        let req_mask = select_control_mask(params);
+        if (req_mask & !active_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // Phase 1: validate every selected entry.
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let c = &self.coolers[i];
+                let e = 0x10 + i * 0x38;
+                let ty = params[e];
+                if ty != 0 && ty != c.cooler_type {
+                    return status::INVALID_ARGUMENT;
+                }
+                let rpm_min = get_u32(params, e + 0x04);
+                let rpm_max = get_u32(params, e + 0x08);
+                let b_level_sim = params[e + 0x0c] != 0;
+                let level_sim = get_u32(params, e + 0x10);
+                let pwm_min = get_u32(params, e + 0x14);
+                let pwm_max = get_u32(params, e + 0x18);
+                let b_pwm_sim = params[e + 0x1c] != 0;
+                let pwm_sim = get_u32(params, e + 0x20);
+                let max_fan_pwm = get_u32(params, e + 0x24);
+                // Stock `_nv013271rm`: `+0x28` = `propGain` (`SFXP16.16`), `+0x2c` = `pwmFloorLimitOffset`.
+                let prop_gain = get_u32(params, e + 0x28);
+                let b_rpm_sim = params[e + 0x30] != 0;
+                let rpm_sim = get_u32(params, e + 0x34);
+                if rpm_min > rpm_max
+                    || rpm_max > u32::from(u16::MAX)
+                    || pwm_min > pwm_max
+                    || pwm_max > FXP16_16_ONE
+                    || max_fan_pwm > FXP16_16_ONE
+                    || prop_gain > u32::from(u16::MAX)
+                    || (b_level_sim && level_sim > FXP16_16_ONE)
+                    || (b_pwm_sim && pwm_sim > FXP16_16_ONE)
+                    || (b_rpm_sim && rpm_sim > u32::from(u16::MAX))
+                {
+                    return status::INVALID_ARGUMENT;
+                }
+            }
+            i += 1;
+        }
+        // Phase 2: apply validated state.
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let c = &mut self.coolers[i];
+                let e = 0x10 + i * 0x38;
+                c.rpm_min = get_u32(params, e + 0x04) as u16;
+                c.rpm_max = get_u32(params, e + 0x08) as u16;
+                c.level_sim_active = params[e + 0x0c] != 0;
+                c.level_sim = get_u32(params, e + 0x10);
+                c.pwm_min = get_u32(params, e + 0x14);
+                c.pwm_max = get_u32(params, e + 0x18);
+                c.pwm_sim_active = params[e + 0x1c] != 0;
+                c.pwm_sim = get_u32(params, e + 0x20);
+                c.max_fan_pwm = get_u32(params, e + 0x24);
+                c.prop_gain = get_u32(params, e + 0x28) as u16;
+                c.pwm_floor_offset = get_u32(params, e + 0x2c) as i32;
+                c.rpm_sim_active = params[e + 0x30] != 0;
+                c.rpm_sim = get_u32(params, e + 0x34).min(u32::from(u16::MAX)) as u16;
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_8532` (`NV2080_CTRL_CMD_FAN_POLICY_GET_INFO`, `_nv057644rm`, 336 B).
+    #[inline(never)]
+    pub fn encode_policy_info(&self, params: &mut [u8]) -> NvStatus {
+        if params.len() != SIZE_580_POLICY_INFO {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        zero(params);
+        if !self.is_active() {
+            return status::OK;
+        }
+        let mask = self.policy_mask();
+        params[0] = 1;
+        put_u32(params, 0x04, mask);
+        put_u32(params, 0x08, mask);
+        params[0x0c] = 1; // version 1
+        params[0x0d] = self.acoustic_policy_idx;
+        params[0x0e] = self.memory_policy_idx;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.policies[i].active {
+                let p = &self.policies[i];
+                let e = 0x10 + i * 0x14;
+                // Verified against `_nv027107rm` (`e + 0x01`), `_nv027108rm` (`e + 0x04..0x08`),
+                // and `_nv027100rm` (`e + 0x09..0x0f`).
+                params[e] = p.policy_type;
+                params[e + 0x01] = p.therm_ch_idx;
+                params[e + 0x04] = p.cooler_idx;
+                put_u16(params, e + 0x06, p.sampling_period_ms);
+                params[e + 0x09] = u8::from(p.use_pwm);
+                params[e + 0x0a] = u8::from(p.fan_stop_supported);
+                params[e + 0x0b] = u8::from(p.ctrl.fan_stop_enable);
+                put_u16(params, e + 0x0c, p.fan_stop_power_min_hold_time_ms);
+                params[e + 0x0e] = p.fan_stop_pwr_topology_idx;
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_8533` (`NV2080_CTRL_CMD_FAN_POLICY_GET_STATUS`, `_nv057645rm`, 584 B).
+    #[inline(never)]
+    pub fn encode_policy_status(
+        &self,
+        temp_celsius: i32,
+        live_power_mw: u32,
+        params: &mut [u8],
+    ) -> NvStatus {
+        if params.len() != SIZE_580_POLICY_STATUS {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if !self.is_active() {
+            return status::NOT_SUPPORTED;
+        }
+        let active_mask = self.policy_mask();
+        let req_mask = get_u32(params, 0x04);
+        if (req_mask & !active_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        zero(params);
+        params[0] = 1;
+        put_u32(params, 0x04, req_mask);
+        let tj_s24_8 = if temp_celsius > 0 {
+            (temp_celsius << 8) as u32
+        } else {
+            0
+        };
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let p = &self.policies[i];
+                let c = usize::from(p.cooler_idx);
+                let cooler =
+                    (c < MAX_FAN_SLOTS && self.coolers[c].active).then_some(&self.coolers[c]);
+                let e = 0x08 + i * 0x24;
+                params[e] = p.policy_type;
+                put_u32(params, e + 0x08, tj_s24_8);
+                put_u32(params, e + 0x0c, tj_s24_8);
+                if p.use_pwm {
+                    put_u32(params, e + 0x10, cooler.map_or(0, |c| c.level_current));
+                } else {
+                    put_u32(
+                        params,
+                        e + 0x14,
+                        cooler.map_or(0, |c| u32::from(c.rpm_curr)),
+                    );
+                }
+                put_u32(params, e + 0x1c, live_power_mw);
+                let stopped = p.ctrl.fan_stop_enable
+                    && cooler.is_some_and(|c| c.level_current == 0 && c.rpm_curr == 0);
+                params[e + 0x20] = u8::from(stopped);
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_8534` (`NV2080_CTRL_CMD_FAN_POLICY_GET_CONTROL`, `_nv057643rm`, 1488 B).
+    #[inline(never)]
+    pub fn encode_policy_control(&self, params: &mut [u8]) -> NvStatus {
+        if params.len() != SIZE_580_POLICY_CONTROL {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if !self.is_active() {
+            return status::NOT_SUPPORTED;
+        }
+        let active_mask = self.policy_mask();
+        let req_mask = select_control_mask(params);
+        if (req_mask & !active_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let use_default = params[0x0c] != 0;
+        zero(params);
+        params[0] = 1;
+        put_u32(params, 0x04, req_mask);
+        put_u32(params, 0x08, req_mask);
+        params[0x0c] = u8::from(use_default);
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let p = &self.policies[i];
+                let ctrl = if use_default {
+                    &p.default_ctrl
+                } else {
+                    &p.ctrl
+                };
+                let e = 0x10 + i * 0x5c;
+                // Verified against `_nv027097rm` (`0x46a328..0x46a3aa`, `%rbx = e + 0x04`).
+                params[e] = p.policy_type;
+                put_u32(params, e + 0x08, ctrl.iir_gain_min);
+                put_u32(params, e + 0x0c, ctrl.iir_gain_max);
+                put_u32(params, e + 0x10, ctrl.iir_gain_short_term);
+                params[e + 0x14] = ctrl.iir_filter_power;
+                params[e + 0x15] = ctrl.iir_long_term_sampling_ratio;
+                put_u32(params, e + 0x18, ctrl.iir_filter_lower_hysteresis);
+                put_u32(params, e + 0x1c, ctrl.iir_filter_upper_hysteresis);
+                let mut k = 0;
+                while k < 3 {
+                    let pt = e + 0x20 + k * 0x0c;
+                    put_u32(params, pt, ctrl.curve_tj[k]);
+                    put_u32(params, pt + 0x04, ctrl.curve_pwm[k]);
+                    put_u32(params, pt + 0x08, ctrl.curve_rpm[k]);
+                    k += 1;
+                }
+                params[e + 0x44] = u8::from(ctrl.fan_stop_enable);
+                put_u32(params, e + 0x48, ctrl.fan_stop_lower_limit);
+                put_u32(params, e + 0x4c, ctrl.fan_stop_upper_limit);
+                put_u32(params, e + 0x50, ctrl.fan_stop_lower_hysteresis);
+                put_u32(params, e + 0x54, ctrl.fan_stop_upper_hysteresis);
+                put_u32(params, e + 0x58, ctrl.fan_stop_iir_gain_power);
+            }
+            i += 1;
+        }
+        status::OK
+    }
+
+    /// `0x2080_c535` (`NV2080_CTRL_CMD_FAN_POLICY_SET_CONTROL`, `_nv057646rm`, 1488 B).
+    #[inline(never)]
+    pub fn apply_policy_control(&mut self, params: &[u8]) -> NvStatus {
+        if params.len() != SIZE_580_POLICY_CONTROL {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        if !self.is_active() {
+            return status::NOT_SUPPORTED;
+        }
+        let active_mask = self.policy_mask();
+        let req_mask = select_control_mask(params);
+        if (req_mask & !active_mask) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        // Phase 1: validate every selected policy entry.
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let p = &self.policies[i];
+                let e = 0x10 + i * 0x5c;
+                let ty = params[e];
+                if ty != 0 && ty != p.policy_type {
+                    return status::INVALID_ARGUMENT;
+                }
+                let stop_en = params[e + 0x44] != 0;
+                if stop_en && !p.fan_stop_supported {
+                    return status::INVALID_ARGUMENT;
+                }
+            }
+            i += 1;
+        }
+        // Phase 2: apply validated updates (`_nv027099rm`, `0x46a448..0x46a4cd`).
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (req_mask & (1u32 << i)) != 0 {
+                let c = &mut self.policies[i].ctrl;
+                let e = 0x10 + i * 0x5c;
+                c.iir_gain_min = get_u32(params, e + 0x08);
+                c.iir_gain_max = get_u32(params, e + 0x0c);
+                c.iir_gain_short_term = get_u32(params, e + 0x10);
+                c.iir_filter_power = params[e + 0x14];
+                c.iir_long_term_sampling_ratio = params[e + 0x15];
+                c.iir_filter_lower_hysteresis = get_u32(params, e + 0x18);
+                c.iir_filter_upper_hysteresis = get_u32(params, e + 0x1c);
+                let mut k = 0;
+                while k < 3 {
+                    let pt = e + 0x20 + k * 0x0c;
+                    c.curve_tj[k] = get_u32(params, pt);
+                    c.curve_pwm[k] = get_u32(params, pt + 0x04);
+                    c.curve_rpm[k] = get_u32(params, pt + 0x08);
+                    k += 1;
+                }
+                c.fan_stop_enable = params[e + 0x44] != 0;
+                c.fan_stop_lower_limit = get_u32(params, e + 0x48);
+                c.fan_stop_upper_limit = get_u32(params, e + 0x4c);
+                c.fan_stop_lower_hysteresis = get_u32(params, e + 0x50);
+                c.fan_stop_upper_hysteresis = get_u32(params, e + 0x54);
+                c.fan_stop_iir_gain_power = get_u32(params, e + 0x58);
+            }
+            i += 1;
+        }
+        status::OK
+    }
+}
+
+/// Stock `580.178.04` mask fallback for `8530`/`c531`/`8534`/`c535`:
+/// uses `super.objMask` (`+0x04`) when non-zero, otherwise falls back to legacy mask (`+0x08`).
+#[inline]
+fn select_control_mask(params: &[u8]) -> u32 {
+    let super_mask = get_u32(params, 0x04);
+    if super_mask != 0 {
+        super_mask
+    } else {
+        get_u32(params, 0x08)
     }
 }
 
@@ -132,55 +1980,725 @@ mod tests {
     use super::*;
 
     struct MockFanRegs {
-        pwm0: u32,
-        pwm1: u32,
-        tach0: u32,
+        therm_pwm0: u32,
+        therm_pwm1: u32,
+        pmgr_fan0: u32,
+        pmgr_fan1: u32,
+        pmgr_pwm0: u32,
+        pmgr_pwm1: u32,
+        tach: u32,
+        maxfan: u32,
+        gpio_cntl: [u32; 64],
+        pending_clear_after_reads: usize,
+        writes: [(u32, u32); 16],
+        write_count: usize,
+    }
+
+    impl MockFanRegs {
+        fn new() -> Self {
+            Self {
+                therm_pwm0: 1080, // 27 MHz / 25 kHz = 1080 ticks
+                therm_pwm1: 378,  // 35%
+                pmgr_fan0: 2160,  // 54 MHz / 25 kHz
+                pmgr_fan1: 1080,  // 50%
+                pmgr_pwm0: 1080,
+                pmgr_pwm1: 540,
+                tach: 15_000, // window=0 (1 period), 15,000 us @ 2 pulses/rev -> 2000 RPM
+                maxfan: 0,
+                gpio_cntl: [0; 64],
+                pending_clear_after_reads: 0,
+                writes: [(0, 0); 16],
+                write_count: 0,
+            }
+        }
+
+        fn clear_writes(&mut self) {
+            self.write_count = 0;
+        }
     }
 
     impl RegisterIo for MockFanRegs {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             match offset {
-                NV_THERM_PWM0 => Ok(self.pwm0),
-                NV_THERM_PWM1 => Ok(self.pwm1),
-                NV_PMGR_TACH0 => Ok(self.tach0),
+                NV_THERM_PWM0 => Ok(self.therm_pwm0),
+                NV_THERM_PWM1 => {
+                    if self.pending_clear_after_reads > 0 {
+                        self.pending_clear_after_reads -= 1;
+                        if self.pending_clear_after_reads == 0 {
+                            self.therm_pwm1 &= !PWM1_SETTING_NEW_PENDING;
+                        }
+                    }
+                    Ok(self.therm_pwm1)
+                }
+                NV_PMGR_FAN0 => Ok(self.pmgr_fan0),
+                NV_PMGR_FAN1 => Ok(self.pmgr_fan1),
+                NV_PMGR_PWM0 => Ok(self.pmgr_pwm0),
+                NV_PMGR_PWM1 => Ok(self.pmgr_pwm1),
+                NV_THERM_FAN_TACH => Ok(self.tach),
+                NV_THERM_MAXFAN_STATUS => Ok(self.maxfan),
+                o if (NV_GPIO_OUTPUT_CNTL_BASE..NV_GPIO_OUTPUT_CNTL_BASE + 256).contains(&o)
+                    && (o - NV_GPIO_OUTPUT_CNTL_BASE).is_multiple_of(4) =>
+                {
+                    Ok(self.gpio_cntl[((o - NV_GPIO_OUTPUT_CNTL_BASE) / 4) as usize])
+                }
                 _ => Ok(0),
             }
         }
+
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            if offset == NV_THERM_PWM1 {
-                self.pwm1 = value;
+            if self.write_count < self.writes.len() {
+                self.writes[self.write_count] = (offset, value);
+                self.write_count += 1;
+            }
+            match offset {
+                NV_THERM_PWM0 => self.therm_pwm0 = value,
+                NV_THERM_PWM1 => self.therm_pwm1 = value,
+                NV_PMGR_FAN0 => self.pmgr_fan0 = value,
+                NV_PMGR_FAN1 => self.pmgr_fan1 = value,
+                NV_PMGR_PWM0 => self.pmgr_pwm0 = value,
+                NV_PMGR_PWM1 => self.pmgr_pwm1 = value,
+                _ => {}
             }
             Ok(())
         }
     }
 
     #[test]
-    fn fan_zero_rpm_hysteresis_pwm_and_tach_work() {
-        let mut regs = MockFanRegs {
-            pwm0: 1000,
-            pwm1: 0,
-            tach0: 1_620_000, // 2000 RPM
+    fn gv100_tach_1mhz_window_and_edge_cases() {
+        // Window 0 (1 period): 2000 RPM @ 2 pulses/rev -> 15,000 ticks @ 1 MHz.
+        assert_eq!(decode_tach_rpm(15_000, 2), Some(2000));
+        // Window 1 (2 periods): 2000 RPM -> 30,000 ticks.
+        assert_eq!(decode_tach_rpm((1 << 25) | 30_000, 2), Some(2000));
+        // Window 2 (4 periods): 2000 RPM -> 60,000 ticks.
+        assert_eq!(decode_tach_rpm((2 << 25) | 60_000, 2), Some(2000));
+        // Window 3 (8 periods): 2000 RPM -> 120,000 ticks.
+        assert_eq!(decode_tach_rpm((3 << 25) | 120_000, 2), Some(2000));
+        // Stalled (0), 19-bit overflow (0x7_ffff), or tach_rate == 0 -> 0 RPM.
+        assert_eq!(decode_tach_rpm(0, 2), Some(0));
+        assert_eq!(decode_tach_rpm(NV_THERM_FAN_TACH_PERIOD_MASK, 2), Some(0));
+        assert_eq!(decode_tach_rpm(15_000, 0), Some(0));
+        // Lost GPU reads -> None.
+        assert_eq!(decode_tach_rpm(u32::MAX, 2), None);
+        assert_eq!(decode_tach_rpm(0xbadf_1234, 2), None);
+    }
+
+    #[test]
+    fn pwm_read_write_polarity_trigger_order_noop_and_delays() {
+        let mut regs = MockFanRegs::new();
+        // THERM_PWM: 378 / 1080 = 35% -> 22938 in UFXP16.16.
+        let duty = read_pwm_duty_fxp16_16(&mut regs, PwmSource::ThermPwm, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(duty, pct_to_fxp16_16(35));
+        // Inverted polarity reads 65%.
+        let inv = read_pwm_duty_fxp16_16(&mut regs, PwmSource::ThermPwm, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inv, pct_to_fxp16_16(65));
+
+        // No-op write matching current duty (35% == 378 ticks) skips BAR0 writes entirely.
+        regs.clear_writes();
+        let noop = write_pwm_duty_fxp16_16(
+            &mut regs,
+            PwmSource::ThermPwm,
+            pct_to_fxp16_16(35),
+            pct_to_fxp16_16(30),
+            FXP16_16_ONE,
+            false,
+            |_| panic!("no delay expected when PENDING is clear"),
+        )
+        .unwrap();
+        assert_eq!(noop, pct_to_fxp16_16(35));
+        assert_eq!(regs.write_count, 0);
+
+        // Write 75% duty writes PWM0 (preserving upper bits) BEFORE PWM1 | TRIGGER (`_nv059261rm`).
+        regs.therm_pwm0 = (1 << 24) | 1080;
+        regs.clear_writes();
+        let applied = write_pwm_duty_fxp16_16(
+            &mut regs,
+            PwmSource::ThermPwm,
+            pct_to_fxp16_16(75),
+            pct_to_fxp16_16(30),
+            FXP16_16_ONE,
+            false,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(applied, pct_to_fxp16_16(75));
+        assert_eq!(regs.write_count, 2);
+        assert_eq!(regs.writes[0], (NV_THERM_PWM0, (1 << 24) | 1080));
+        assert_eq!(
+            regs.writes[1],
+            (NV_THERM_PWM1, PWM1_SETTING_NEW_TRIGGER | 810)
+        );
+        assert_eq!(regs.therm_pwm1 & PWM1_SETTING_NEW_PENDING, 0);
+
+        // Request below min (10%) is clamped to 30% (324 ticks).
+        regs.clear_writes();
+        let clamped = write_pwm_duty_fxp16_16(
+            &mut regs,
+            PwmSource::ThermPwm,
+            pct_to_fxp16_16(10),
+            pct_to_fxp16_16(30),
+            FXP16_16_ONE,
+            false,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(clamped, pct_to_fxp16_16(30));
+        assert_eq!(regs.therm_pwm1, PWM1_SETTING_NEW_TRIGGER | 324);
+
+        // Inverted PMGR_FAN write of 75% writes PMGR_FAN0 then 25% high ticks (540 / 2160) + bit 30.
+        regs.clear_writes();
+        write_pwm_duty_fxp16_16(
+            &mut regs,
+            PwmSource::PmgrFan,
+            pct_to_fxp16_16(75),
+            0,
+            FXP16_16_ONE,
+            true,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(regs.write_count, 2);
+        assert_eq!(regs.writes[0], (NV_PMGR_FAN0, 2160));
+        assert_eq!(
+            regs.writes[1],
+            (NV_PMGR_FAN1, PWM1_SETTING_NEW_TRIGGER | 540)
+        );
+
+        // Transient PENDING clears after 3 reads -> waits 2 × 100 us then succeeds.
+        regs.therm_pwm1 = PWM1_SETTING_NEW_PENDING | 324;
+        regs.pending_clear_after_reads = 3;
+        let mut delay_calls = 0usize;
+        let mut total_us = 0u32;
+        write_pwm_duty_fxp16_16(
+            &mut regs,
+            PwmSource::ThermPwm,
+            pct_to_fxp16_16(60),
+            0,
+            FXP16_16_ONE,
+            false,
+            |us| {
+                delay_calls += 1;
+                total_us += us;
+            },
+        )
+        .unwrap();
+        assert_eq!(delay_calls, 2);
+        assert_eq!(total_us, 2 * PWM_PENDING_POLL_DELAY_US);
+
+        // Stuck PENDING bit 31 waits PWM_PENDING_POLL_LIMIT - 1 delays then returns timeout (0x65).
+        regs.therm_pwm1 = PWM1_SETTING_NEW_PENDING;
+        regs.pending_clear_after_reads = 0;
+        delay_calls = 0;
+        assert_eq!(
+            write_pwm_duty_fxp16_16(
+                &mut regs,
+                PwmSource::ThermPwm,
+                0x8000,
+                0,
+                FXP16_16_ONE,
+                false,
+                |_| delay_calls += 1,
+            ),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(delay_calls, PWM_PENDING_POLL_LIMIT - 1);
+
+        // Zero period refuses to write (INVALID_STATE).
+        regs.therm_pwm0 = 0;
+        regs.therm_pwm1 = 0;
+        assert_eq!(
+            write_pwm_duty_fxp16_16(
+                &mut regs,
+                PwmSource::ThermPwm,
+                0x8000,
+                0,
+                FXP16_16_ONE,
+                false,
+                |_| {},
+            ),
+            Err(status::INVALID_STATE)
+        );
+
+        // Lost GPU fails with NV_ERR_GPU_IS_LOST (0x0f).
+        regs.therm_pwm0 = u32::MAX;
+        regs.tach = u32::MAX;
+        assert_eq!(
+            read_pwm_duty_fxp16_16(&mut regs, PwmSource::ThermPwm, false),
+            Err(NvStatus(0x0f))
+        );
+        assert_eq!(read_tach_rpm(&mut regs, 2), Err(NvStatus(0x0f)));
+    }
+
+    #[test]
+    fn every_percentage_round_trips_nvml_fxp16_16_formula() {
+        for pct in 0u8..=100 {
+            let fxp = pct_to_fxp16_16(pct);
+            // Stock libnvidia-ml.so.580.178.04 formula: prod = val * 100; (prod >> 16) + ((prod >> 15) & 1)
+            let prod = u64::from(fxp) * 100;
+            let decoded = ((prod >> 16) + ((prod >> 15) & 1)) as u8;
+            assert_eq!(decoded, pct, "roundtrip failed for {pct}%");
+        }
+        assert_eq!(fxp16_16_to_pwm255(0), 0);
+        assert_eq!(fxp16_16_to_pwm255(0x8000), 128);
+        assert_eq!(fxp16_16_to_pwm255(FXP16_16_ONE), 255);
+    }
+
+    #[test]
+    fn pwm_source_excludes_vid_regulators() {
+        assert_eq!(PwmSource::from_out_hw_enum(0x59), Some(PwmSource::PmgrFan));
+        assert_eq!(PwmSource::from_out_hw_enum(0x5c), Some(PwmSource::PmgrPwm));
+        assert_eq!(PwmSource::from_out_hw_enum(0x5e), Some(PwmSource::ThermPwm));
+        // VID PWM 0/1 (0x5d/0x57) must never be selected as a fan PWM source.
+        assert_eq!(PwmSource::from_out_hw_enum(0x5d), None);
+        assert_eq!(PwmSource::from_out_hw_enum(0x57), None);
+        assert_eq!(PwmSource::from_out_hw_enum(0x00), None);
+    }
+
+    #[test]
+    fn passive_and_no_policy_boards_zero_info_and_reject_active_controls() {
+        for mut fan in [FanCoolerState::new(), {
+            // Cooler present with 0 policies must disable OBJFAN (`_nv027163rm`).
+            let mut f = FanCoolerState::gv100_workstation_default();
+            f.policies[0].reset_in_place();
+            f
+        }] {
+            assert!(!fan.is_active());
+            assert_eq!(fan.hwmon_snapshot(), None);
+
+            // Dirty caller stack buffers MUST be zeroed before returning OK (`libnvidia-ml.so`).
+            let mut p528 = [0xaa; SIZE_580_COOLER_INFO];
+            let mut p1432 = [0xaa; SIZE_620_COOLER_INFO];
+            let mut p776 = [0u8; SIZE_580_COOLER_STATUS];
+            let mut p844 = [0u8; SIZE_620_COOLER_STATUS];
+            let mut p912 = [0u8; SIZE_580_COOLER_CONTROL];
+            let mut p336 = [0xaa; SIZE_580_POLICY_INFO];
+            let mut p584 = [0u8; SIZE_580_POLICY_STATUS];
+            let mut p1488 = [0u8; SIZE_580_POLICY_CONTROL];
+
+            assert_eq!(fan.encode_cooler_info(&mut p528), status::OK);
+            assert!(p528.iter().all(|&b| b == 0));
+            assert_eq!(fan.encode_cooler_info(&mut p1432), status::OK);
+            assert!(p1432.iter().all(|&b| b == 0));
+            assert_eq!(fan.encode_cooler_status(&mut p776), status::NOT_SUPPORTED);
+            assert_eq!(fan.encode_cooler_status(&mut p844), status::NOT_SUPPORTED);
+            assert_eq!(fan.encode_cooler_control(&mut p912), status::NOT_SUPPORTED);
+            assert_eq!(fan.apply_cooler_control(&p912), status::NOT_SUPPORTED);
+            assert_eq!(fan.encode_policy_info(&mut p336), status::OK);
+            assert!(p336.iter().all(|&b| b == 0));
+            assert_eq!(
+                fan.encode_policy_status(45, 50_000, &mut p584),
+                status::NOT_SUPPORTED
+            );
+            assert_eq!(fan.encode_policy_control(&mut p1488), status::NOT_SUPPORTED);
+            assert_eq!(fan.apply_policy_control(&p1488), status::NOT_SUPPORTED);
+        }
+    }
+
+    #[test]
+    fn active_gv100_controls_stock_offsets_r620_parity_and_roundtrip() {
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        fan.policies[0].therm_ch_idx = 3;
+        fan.policies[0].fan_stop_supported = true;
+        fan.policies[0].fan_stop_power_min_hold_time_ms = 7;
+        fan.policies[0].fan_stop_pwr_topology_idx = 0x2a;
+        fan.policies[0].default_ctrl.iir_gain_min = 0x100;
+        fan.policies[0].default_ctrl.iir_gain_max = 0x800;
+        fan.policies[0].default_ctrl.iir_gain_short_term = 0x400;
+        fan.policies[0].default_ctrl.iir_filter_power = 2;
+        fan.policies[0].default_ctrl.iir_long_term_sampling_ratio = 4;
+        fan.policies[0].default_ctrl.curve_tj = [30 << 8, 60 << 8, 85 << 8];
+        fan.policies[0].default_ctrl.curve_pwm = [
+            pct_to_fxp16_16(30),
+            pct_to_fxp16_16(60),
+            pct_to_fxp16_16(100),
+        ];
+        fan.policies[0].default_ctrl.curve_rpm = [1000, 2800, 4800];
+        fan.policies[0].ctrl = fan.policies[0].default_ctrl;
+
+        let mut regs = MockFanRegs::new();
+        fan.poll_hardware(&mut regs);
+        assert_eq!(fan.hwmon_snapshot(), Some((2000, 89, 2, true, true)));
+
+        // 0x2080_852e: 580 and R620 layouts match r620_translate::decode_single_reply bit-for-bit!
+        let mut info580 = [0u8; SIZE_580_COOLER_INFO];
+        let mut info620_direct = [0u8; SIZE_620_COOLER_INFO];
+        let mut info620_translated = [0u8; SIZE_620_COOLER_INFO];
+        assert_eq!(fan.encode_cooler_info(&mut info580), status::OK);
+        assert_eq!(fan.encode_cooler_info(&mut info620_direct), status::OK);
+        assert_eq!(get_u32(&info580, 0x04), 1);
+        assert_eq!(get_u32(&info580, 0x08), 1);
+        assert_eq!(info580[0x0c], 0);
+        assert_eq!(info580[0x0d], 0xff);
+        assert_eq!(info580[0x10], COOLER_TYPE_ACTIVE_PWM_TACH_CORR);
+        assert_eq!(info580[0x10 + 0x08], 1); // bTachSupported
+        assert_eq!(info580[0x10 + 0x0b], 2); // tachRate
+        assert_eq!(get_u32(&info580, 0x10 + 0x14), 25_000);
+        crate::rmapi::r620_translate::decode_single_reply(
+            crate::rmapi::r620_translate::CMD_FAN_COOLER_GET_INFO,
+            &info580,
+            &mut info620_translated,
+        )
+        .unwrap();
+        assert_eq!(info620_direct, info620_translated);
+
+        // 0x2080_852f: CONTROL_UNIT_RPM uses RPM ratio for levelMin/Max/Current/Target (`_nv013269rm`)
+        // while keeping PWM duty in pwmCurrent/pwmRequested/pwmActual.
+        let mut st580 = [0u8; SIZE_580_COOLER_STATUS];
+        put_u32(&mut st580, 0x04, 0x2);
+        assert_eq!(
+            fan.encode_cooler_status(&mut st580),
+            status::INVALID_ARGUMENT
+        );
+
+        put_u32(&mut st580, 0x04, 0x1);
+        let mut st620_direct = [0u8; SIZE_620_COOLER_STATUS];
+        put_u32(&mut st620_direct, 0x04, 0x1);
+        let mut st620_translated = [0u8; SIZE_620_COOLER_STATUS];
+        assert_eq!(fan.encode_cooler_status(&mut st580), status::OK);
+        assert_eq!(fan.encode_cooler_status(&mut st620_direct), status::OK);
+        assert_eq!(get_u32(&st580, 0x08 + 0x04), 2000); // rpmCurr
+        assert_eq!(get_u32(&st580, 0x08 + 0x08), rpm_ratio_fxp16_16(1000, 4800)); // levelMin
+        assert_eq!(get_u32(&st580, 0x08 + 0x0c), FXP16_16_ONE); // levelMax
+        assert_eq!(get_u32(&st580, 0x08 + 0x10), rpm_ratio_fxp16_16(2000, 4800)); // levelCurrent
+        assert_eq!(get_u32(&st580, 0x08 + 0x14), rpm_ratio_fxp16_16(2000, 4800)); // levelTarget
+        assert_eq!(get_u32(&st580, 0x08 + 0x18), pct_to_fxp16_16(35)); // pwmCurrent
+        assert_eq!(get_u32(&st580, 0x08 + 0x24), pct_to_fxp16_16(35)); // pwmActual
+        crate::rmapi::r620_translate::decode_single_reply(
+            crate::rmapi::r620_translate::CMD_FAN_COOLER_GET_STATUS,
+            &st580,
+            &mut st620_translated,
+        )
+        .unwrap();
+        assert_eq!(st620_direct, st620_translated);
+
+        // CONTROL_UNIT_PWM uses PWM duty for levelMin/Max/Current directly.
+        fan.coolers[0].control_unit = CONTROL_UNIT_PWM;
+        let mut st_pwm = [0u8; SIZE_580_COOLER_STATUS];
+        put_u32(&mut st_pwm, 0x04, 0x1);
+        assert_eq!(fan.encode_cooler_status(&mut st_pwm), status::OK);
+        assert_eq!(get_u32(&st_pwm, 0x08 + 0x08), pct_to_fxp16_16(30));
+        assert_eq!(get_u32(&st_pwm, 0x08 + 0x10), pct_to_fxp16_16(35));
+        fan.coolers[0].control_unit = CONTROL_UNIT_RPM;
+
+        // 0x2080_8530 + 0x2080_c531: verify stock `_nv013270rm`/`_nv013271rm` offsets:
+        // `+0x28` = `propGain` (`SFXP16.16`), `+0x2c` = `pwmFloorLimitOffset` (accepts 0x10000 and negative values!).
+        let mut ctrl = [0u8; SIZE_580_COOLER_CONTROL];
+        put_u32(&mut ctrl, 0x08, 0x1);
+        assert_eq!(fan.encode_cooler_control(&mut ctrl), status::OK);
+        assert_eq!(ctrl[0x10 + 0x0c], 0); // AUTO initially
+        assert_eq!(get_u32(&ctrl, 0x10 + 0x28), 100); // propGain at +0x28
+        assert_eq!(get_u32(&ctrl, 0x10 + 0x2c), 0); // pwmFloorLimitOffset at +0x2c
+
+        // Switch to manual 70% + propGain=150 + pwmFloorLimitOffset=-0x0800 via legacy coolerMask (+0x08).
+        put_u32(&mut ctrl, 0x04, 0);
+        put_u32(&mut ctrl, 0x08, 0x1);
+        ctrl[0x10 + 0x0c] = 1;
+        put_u32(&mut ctrl, 0x10 + 0x10, pct_to_fxp16_16(70));
+        put_u32(&mut ctrl, 0x10 + 0x28, 150);
+        put_u32(&mut ctrl, 0x10 + 0x2c, (-0x0800i32) as u32);
+        assert_eq!(fan.apply_cooler_control(&ctrl), status::OK);
+        assert_eq!(fan.coolers[0].prop_gain, 150);
+        assert_eq!(fan.coolers[0].pwm_floor_offset, -0x0800);
+        assert_eq!(fan.hwmon_snapshot().unwrap().2, 1); // pwm1_enable == 1 (manual)
+
+        // Also accept full-scale unsigned FXP16.16 pwmFloorLimitOffset == 0x10000 at +0x2c.
+        put_u32(&mut ctrl, 0x10 + 0x2c, FXP16_16_ONE);
+        assert_eq!(fan.apply_cooler_control(&ctrl), status::OK);
+        assert_eq!(fan.coolers[0].pwm_floor_offset, FXP16_16_ONE as i32);
+
+        // Reject out-of-range propGain (> u16::MAX) at +0x28 without mutating state.
+        put_u32(&mut ctrl, 0x10 + 0x28, u32::from(u16::MAX) + 1);
+        assert_eq!(fan.apply_cooler_control(&ctrl), status::INVALID_ARGUMENT);
+        assert_eq!(fan.coolers[0].prop_gain, 150);
+
+        // bDefault=1 returns VBIOS default (bLevelSimActive == 0, propGain == 100), while bDefault=0 keeps manual.
+        let mut def_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
+        put_u32(&mut def_ctrl, 0x08, 0x1);
+        def_ctrl[0x0c] = 1;
+        assert_eq!(fan.encode_cooler_control(&mut def_ctrl), status::OK);
+        assert_eq!(def_ctrl[0x10 + 0x0c], 0);
+        assert_eq!(get_u32(&def_ctrl, 0x10 + 0x28), 100);
+        // Apply bDefault=1 output back to 0x2080_c531 -> restores AUTO (pwm1_enable == 2).
+        assert_eq!(fan.apply_cooler_control(&def_ctrl), status::OK);
+        assert_eq!(fan.hwmon_snapshot().unwrap().2, 2);
+
+        // 0x2080_8532: verify stock `_nv027107rm`/`_nv027108rm`/`_nv027100rm` offsets:
+        // `+0x01` = `thermChIdx`, `+0x04` = `coolerIdx`, `+0x06` = `samplingPeriodms`,
+        // `+0x0c` = `fanStopPowerMinHoldTimems`, `+0x0e` = `fanStopPwrTopologyIdx`.
+        let mut pinfo = [0u8; SIZE_580_POLICY_INFO];
+        assert_eq!(fan.encode_policy_info(&mut pinfo), status::OK);
+        assert_eq!(get_u32(&pinfo, 0x08), 1);
+        assert_eq!(pinfo[0x10], POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM);
+        assert_eq!(pinfo[0x10 + 0x01], 3);
+        assert_eq!(pinfo[0x10 + 0x04], 0);
+        assert_eq!(crate::le::idx::u16(&pinfo, 0x10 + 0x06), 100);
+        assert_eq!(pinfo[0x10 + 0x09], 1);
+        assert_eq!(pinfo[0x10 + 0x0a], 1);
+        assert_eq!(crate::le::idx::u16(&pinfo, 0x10 + 0x0c), 7);
+        assert_eq!(pinfo[0x10 + 0x0e], 0x2a);
+
+        // 0x2080_8533: policy status.
+        let mut pstat = [0u8; SIZE_580_POLICY_STATUS];
+        put_u32(&mut pstat, 0x04, 1);
+        assert_eq!(fan.encode_policy_status(52, 75_000, &mut pstat), status::OK);
+        assert_eq!(get_u32(&pstat, 0x08 + 0x08), 52 << 8);
+        assert_eq!(get_u32(&pstat, 0x08 + 0x10), pct_to_fxp16_16(35));
+        assert_eq!(get_u32(&pstat, 0x08 + 0x1c), 75_000);
+
+        // 0x2080_8534 + 0x2080_c535: verify stock `_nv027097rm`/`_nv027099rm` offsets:
+        // `+0x08` = `iirGainMin`, `+0x20..0x44` = 3 curve points, `+0x44` = `bFanStopEnable`.
+        let mut pctrl = [0u8; SIZE_580_POLICY_CONTROL];
+        put_u32(&mut pctrl, 0x08, 1);
+        assert_eq!(fan.encode_policy_control(&mut pctrl), status::OK);
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x04), 0); // no samplingPeriodms in 8534
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x08), 0x100);
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x0c), 0x800);
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x10), 0x400);
+        assert_eq!(pctrl[0x10 + 0x14], 2);
+        assert_eq!(pctrl[0x10 + 0x15], 4);
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x20), 30 << 8);
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x24), pct_to_fxp16_16(30));
+        assert_eq!(get_u32(&pctrl, 0x10 + 0x28), 1000);
+        assert_eq!(pctrl[0x10 + 0x44], 0);
+
+        // RMW: non-zero iirGainMin at +0x08 with fan_stop_supported == false MUST succeed
+        // (regression test for C3 where +0x08 was misread as bFanStopEnable).
+        fan.policies[0].fan_stop_supported = false;
+        put_u32(&mut pctrl, 0x10 + 0x08, 0x222);
+        pctrl[0x10 + 0x44] = 0;
+        assert_eq!(fan.apply_policy_control(&pctrl), status::OK);
+        assert_eq!(fan.policies[0].ctrl.iir_gain_min, 0x222);
+
+        // Reject bFanStopEnable == 1 at +0x44 when fan_stop_supported == false.
+        pctrl[0x10 + 0x44] = 1;
+        assert_eq!(fan.apply_policy_control(&pctrl), status::INVALID_ARGUMENT);
+        assert!(!fan.policies[0].ctrl.fan_stop_enable);
+
+        // Allow bFanStopEnable == 1 when supported, and verify bDefault == 1 still yields VBIOS default.
+        fan.policies[0].fan_stop_supported = true;
+        assert_eq!(fan.apply_policy_control(&pctrl), status::OK);
+        assert!(fan.policies[0].ctrl.fan_stop_enable);
+        let mut pctrl_def = [0u8; SIZE_580_POLICY_CONTROL];
+        put_u32(&mut pctrl_def, 0x08, 1);
+        pctrl_def[0x0c] = 1;
+        assert_eq!(fan.encode_policy_control(&mut pctrl_def), status::OK);
+        assert_eq!(get_u32(&pctrl_def, 0x10 + 0x08), 0x100);
+        assert_eq!(pctrl_def[0x10 + 0x44], 0);
+
+        // req_mask == 0 succeeds as no-op across all 6 mask-taking controls.
+        let mut z_st = [0u8; SIZE_580_COOLER_STATUS];
+        assert_eq!(fan.encode_cooler_status(&mut z_st), status::OK);
+        assert_eq!(get_u32(&z_st, 0x04), 0);
+        let mut z_cc = [0u8; SIZE_580_COOLER_CONTROL];
+        assert_eq!(fan.encode_cooler_control(&mut z_cc), status::OK);
+        assert_eq!(fan.apply_cooler_control(&z_cc), status::OK);
+        let mut z_ps = [0u8; SIZE_580_POLICY_STATUS];
+        assert_eq!(fan.encode_policy_status(50, 50_000, &mut z_ps), status::OK);
+        let mut z_pc = [0u8; SIZE_580_POLICY_CONTROL];
+        assert_eq!(fan.encode_policy_control(&mut z_pc), status::OK);
+        assert_eq!(fan.apply_policy_control(&z_pc), status::OK);
+
+        // Oversized buffers are rejected with INVALID_PARAM_STRUCT (`!= SIZE_...`).
+        let mut oversized_cc = [0u8; SIZE_580_COOLER_CONTROL + 4];
+        assert_eq!(
+            fan.encode_cooler_control(&mut oversized_cc),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            fan.apply_cooler_control(&oversized_cc),
+            status::INVALID_PARAM_STRUCT
+        );
+        let mut oversized_pi = [0u8; SIZE_580_POLICY_INFO + 4];
+        assert_eq!(
+            fan.encode_policy_info(&mut oversized_pi),
+            status::INVALID_PARAM_STRUCT
+        );
+        let mut oversized_ps = [0u8; SIZE_580_POLICY_STATUS + 4];
+        assert_eq!(
+            fan.encode_policy_status(50, 0, &mut oversized_ps),
+            status::INVALID_PARAM_STRUCT
+        );
+        let mut oversized_pc = [0u8; SIZE_580_POLICY_CONTROL + 4];
+        assert_eq!(
+            fan.encode_policy_control(&mut oversized_pc),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(
+            fan.apply_policy_control(&oversized_pc),
+            status::INVALID_PARAM_STRUCT
+        );
+
+        // Save/restore cooler control backup + teardown reset_controls_to_defaults.
+        let mut backup = [CoolerControlBackup::EMPTY; MAX_FAN_SLOTS];
+        fan.save_cooler_controls_into(&mut backup);
+        fan.coolers[0].level_sim_active = true;
+        fan.coolers[0].pwm_min = pct_to_fxp16_16(50);
+        fan.restore_cooler_controls(&backup);
+        assert!(!fan.coolers[0].level_sim_active);
+        assert_eq!(fan.coolers[0].pwm_min, pct_to_fxp16_16(30));
+
+        fan.coolers[0].rpm_min = 1500;
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].reset_controls_to_defaults();
+        assert_eq!(fan.coolers[0].rpm_min, 1000);
+        assert!(!fan.coolers[0].pwm_sim_active);
+    }
+
+    #[test]
+    fn sci_fan_pwm_source_resolution_read_and_write_match_580() {
+        struct SciIo {
+            gpio16: u32,
+            cfg0: u32,
+            cfg1: u32,
+            writes: [(u32, u32); 8],
+            wlen: usize,
+        }
+        impl RegisterIo for SciIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    o if o == NV_GPIO_OUTPUT_CNTL_BASE + 16 * 4 => self.gpio16,
+                    NV_PGC6_SCI_FAN_CFG0 => self.cfg0,
+                    NV_PGC6_SCI_FAN_CFG1 => self.cfg1,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes[self.wlen] = (offset, value);
+                self.wlen += 1;
+                match offset {
+                    NV_PGC6_SCI_FAN_CFG0 => self.cfg0 = value,
+                    NV_PGC6_SCI_FAN_CFG1 => self.cfg1 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // Pin 16 + outHwEnum=0 + off_en/on_en + SCI_FAN_CFG0[27]=1 resolves to PwmSource::SciFan.
+        let mut cfg = VbiosFanConfig::EMPTY;
+        cfg.coolers[0].active = true;
+        cfg.coolers[0].gpio_pin = SCI_FAN_GPIO_PIN;
+        cfg.coolers[0].gpio_sci_fan_eligible = true;
+        cfg.coolers[0].pwm_source_resolved = false;
+        cfg.coolers[0].pwm_inverted = true;
+
+        let mut io = SciIo {
+            gpio16: 0x0000_0000,
+            cfg0: SCI_FAN_CFG0_ENABLE | 1080,
+            cfg1: SCI_FAN_CFG1_UPDATE_TRIGGER | 734, // stale bit 31 + ~68% raw -> ~32% inverted
+            writes: [(0, 0); 8],
+            wlen: 0,
         };
-        let mut fan = FanCoolerState::new();
-        assert_eq!(fan.evaluate_curve(50), 0); // below 55C start threshold
-        assert!(fan.evaluate_curve(60) >= 30); // spun up
-        assert!(fan.evaluate_curve(50) >= 30); // hysteresis keeps spinning above 45C
-        assert_eq!(fan.evaluate_curve(45), 0); // stops at <= 45C
+        cfg.resolve_pwm_sources_from_gpio(&mut io);
+        assert_eq!(cfg.coolers[0].pwm_source, PwmSource::SciFan);
+        assert!(cfg.coolers[0].pwm_source_resolved);
 
-        fan.mode = FanMode::ManualPercent(75);
-        let pct = fan.evaluate_curve(40);
-        assert_eq!(pct, 75);
-        fan.apply_pwm_duty(&mut regs, pct).unwrap();
-        assert_eq!(regs.pwm1, PWM1_SETTING_NEW_BIT | 750);
-        assert_eq!(fan.read_tach_rpm(&mut regs).unwrap(), 2000);
+        // Read live duty (~32%).
+        let duty = read_pwm_duty_fxp16_16(&mut io, PwmSource::SciFan, true)
+            .unwrap()
+            .unwrap();
+        let pct = (u64::from(duty) * 100 + 0x8000) >> 16;
+        assert_eq!(pct, 32);
 
-        // Over-range max_duty_pct is clamped to 100%, and lost GPU reads fail cleanly.
-        fan.mode = FanMode::AutoCurve;
-        fan.max_duty_pct = 150;
-        assert_eq!(fan.evaluate_curve(90), 100);
-        regs.pwm0 = u32::MAX;
-        regs.tach0 = u32::MAX;
-        assert_eq!(fan.apply_pwm_duty(&mut regs, 50), Err(NvStatus(0x0f)));
-        assert_eq!(fan.read_tach_rpm(&mut regs), Err(NvStatus(0x0f)));
+        // Write 50% (inverted => hi = 540): must clear stale bit 31 first, then write CFG0, then CFG1|bit31.
+        let applied = write_pwm_duty_fxp16_16(
+            &mut io,
+            PwmSource::SciFan,
+            pct_to_fxp16_16(50),
+            0,
+            FXP16_16_ONE,
+            true,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(applied, pct_to_fxp16_16(50));
+        assert_eq!(io.wlen, 3);
+        assert_eq!(io.writes[0], (NV_PGC6_SCI_FAN_CFG1, 734));
+        assert_eq!(
+            io.writes[1],
+            (NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+        );
+        assert_eq!(
+            io.writes[2],
+            (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540)
+        );
+
+        // Writable SCI_FAN at same duty (50% -> hi == 540): probes shadowed write with bit 31
+        // clear, restores exact `raw1`, and returns `Ok`.
+        io.wlen = 0;
+        let same_ok = write_pwm_duty_fxp16_16(
+            &mut io,
+            PwmSource::SciFan,
+            pct_to_fxp16_16(50),
+            0,
+            FXP16_16_ONE,
+            true,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(same_ok, pct_to_fxp16_16(50));
+        assert_eq!(io.wlen, 2);
+        assert_eq!(io.writes[0], (NV_PGC6_SCI_FAN_CFG1, 541));
+        assert_eq!(
+            io.writes[1],
+            (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540)
+        );
+        assert_eq!(io.cfg1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540);
+
+        // Priv-locked SCI_FAN (writes silently dropped by Level-2 mask, as on Quadro GV100):
+        // must fail closed with INSUFFICIENT_PERMISSIONS both when changing duty AND when the
+        // requested duty matches current hardware `CFG1` (so a priv-locked board can never enter
+        // bogus MANUAL mode).
+        struct PrivLockedSciIo {
+            cfg0: u32,
+            cfg1: u32,
+        }
+        impl RegisterIo for PrivLockedSciIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_PGC6_SCI_FAN_CFG0 => self.cfg0,
+                    NV_PGC6_SCI_FAN_CFG1 => self.cfg1,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(()) // hardware silently ignores Level-0 BAR0 write
+            }
+        }
+        let mut locked = PrivLockedSciIo {
+            cfg0: SCI_FAN_CFG0_ENABLE | 1000,
+            cfg1: 0x2ea, // 746 / 1000 raw -> 254 / 1000 inverted (~25.4%)
+        };
+        assert_eq!(
+            write_pwm_duty_fxp16_16(
+                &mut locked,
+                PwmSource::SciFan,
+                pct_to_fxp16_16(70),
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| {},
+            ),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        // Same-duty write on priv-locked SCI_FAN (hi == 0x2ea == 746 -> eff_duty = 0x4100 -> duty ~ 25.4%):
+        let same_duty = read_pwm_duty_fxp16_16(&mut locked, PwmSource::SciFan, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            write_pwm_duty_fxp16_16(
+                &mut locked,
+                PwmSource::SciFan,
+                same_duty,
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| {},
+            ),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
     }
 }

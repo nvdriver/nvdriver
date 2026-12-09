@@ -6,6 +6,7 @@
  *   - temp1_input (millidegrees C), temp1_max (slowdown mC), temp1_crit (shutdown mC)
  *   - power1_average (microwatts), power1_cap (active TGP limit microwatts)
  *   - in0_input (millivolts)
+ *   - fan1_input (RPM), pwm1 (0..255), pwm1_enable (1=manual, 2=auto) on active-fan GV100 SKUs
  * plus live GPU clock, utilization, and P-state sysfs attributes:
  *   - gpc_clock_mhz, mem_clock_mhz, gpu_util_pct, mem_util_pct, pstate
  *
@@ -65,6 +66,13 @@ static const u32 nv_rs_hwmon_live_bits[NV_RS_HWMON_LIVE_COUNT] = {
     NV_RS_HWMON_VALID_MEM_UTIL, NV_RS_HWMON_VALID_PSTATE,
 };
 
+enum nv_rs_hwmon_fan_channel {
+    NV_RS_HWMON_FAN_RPM = 0,
+    NV_RS_HWMON_FAN_PWM,
+    NV_RS_HWMON_FAN_PWM_ENABLE,
+    NV_RS_HWMON_FAN_COUNT,
+};
+
 static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
 
@@ -117,6 +125,15 @@ struct nv_rs_hwmon_slot {
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
     atomic_t pstate;
+    /* Active-fan telemetry (read-only fan1_input / pwm1 / pwm1_enable; hidden on passive GPUs).
+     * Kept separate from valid_mask/live_stamps so active GSP-RM polls over nv_rs_hwmon_sample
+     * never invalidate mirror-published fan channels. */
+    bool has_fan;
+    unsigned long fan_stamps[NV_RS_HWMON_FAN_COUNT];
+    atomic_t fan_valid_mask;
+    atomic_t fan_rpm;
+    atomic_t pwm_val;
+    atomic_t pwm_enable;
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
@@ -150,6 +167,28 @@ static const char *nv_rs_hwmon_label(struct device *dev)
         return nv_rs_hwmon_label_for(to_pci_dev(dev)->vendor,
                                      to_pci_dev(dev)->device);
     return "nvdriver live TSENSE";
+}
+
+static bool nv_rs_hwmon_has_fan_for(u16 vendor, u16 device)
+{
+    if (vendor != PCI_VENDOR_ID_NVIDIA)
+        return false;
+    /* Active-fan Volta GV100 workstation/desktop SKUs (Quadro GV100 0x1dba, TITAN V 0x1d81).
+     * Keep in sync with `FanCoolerState::is_active_gv100_pci_id` in
+     * `src/nvidia/src/gpu/fan_cooler.rs`. Linux `hwmon_device_register_with_info` evaluates
+     * `is_visible` once at PCI probe time (before VBIOS capture at first-open), so probe-time
+     * visibility is gated by PCI ID while unpopulated/waterblocked cards report `-ENODATA`.
+     * Passive datacenter SKUs (Tesla V100 0x1db1/1db4/1db5/1db6/1db8/1df6) stay false so
+     * fan1_input / pwm1 / pwm1_enable remain completely hidden in /sys/class/hwmon. */
+    return device == 0x1dba || device == 0x1d81;
+}
+
+static bool nv_rs_hwmon_has_fan(struct device *dev)
+{
+    if (dev_is_pci(dev))
+        return nv_rs_hwmon_has_fan_for(to_pci_dev(dev)->vendor,
+                                       to_pci_dev(dev)->device);
+    return false;
 }
 #endif /* CONFIG_HWMON */
 
@@ -350,7 +389,8 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       u32 attr,
                                       int channel)
 {
-    (void)drvdata;
+    const struct nv_rs_hwmon_slot *slot = drvdata;
+
     if (channel != 0)
         return 0;
     switch (type) {
@@ -367,9 +407,62 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         if (attr == hwmon_in_input)
             return 0444;
         return 0;
+    case hwmon_fan:
+        if (slot && slot->has_fan && attr == hwmon_fan_input)
+            return 0444;
+        return 0;
+    case hwmon_pwm:
+        if (slot && slot->has_fan &&
+            (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
+            return 0444;
+        return 0;
     default:
         return 0;
     }
+}
+
+/* Coherent live-channel read for active-fan mirror channels (fan1_input, pwm1, pwm1_enable). */
+static int nv_rs_hwmon_read_fan_live(struct nv_rs_hwmon_slot *slot, int idx,
+                                     long *val)
+{
+    u32 bit = 1u << idx;
+    unsigned long stamp;
+    unsigned long flags;
+    u32 mask;
+    long value = 0;
+
+    if (READ_ONCE(slot->removing))
+        return -ENODATA;
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (READ_ONCE(slot->removing)) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return -ENODATA;
+    }
+    mask = (u32)atomic_read(&slot->fan_valid_mask);
+    stamp = slot->fan_stamps[idx];
+    switch (idx) {
+    case NV_RS_HWMON_FAN_RPM:
+        value = atomic_read(&slot->fan_rpm);
+        break;
+    case NV_RS_HWMON_FAN_PWM:
+        value = atomic_read(&slot->pwm_val);
+        break;
+    case NV_RS_HWMON_FAN_PWM_ENABLE:
+        value = atomic_read(&slot->pwm_enable);
+        break;
+    }
+    /* Fan channels are mirror-only (1 Hz runtime kthread, no on-demand poll_fn), so always
+     * evaluate freshness against the fixed 2 s mirror bound rather than hwmon_poll_ms. */
+    if (!(mask & bit) ||
+        (unsigned long)(jiffies - stamp) >= msecs_to_jiffies(NV_RS_HWMON_MIRROR_MAX_AGE_MS)) {
+        if (mask & bit)
+            atomic_andnot((int)bit, &slot->fan_valid_mask);
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return -ENODATA;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    *val = value;
+    return 0;
 }
 
 /* Coherent live-channel read: validity bit, acquisition stamp and
@@ -492,6 +585,20 @@ static int nv_rs_hwmon_read(struct device *dev,
         if (attr == hwmon_in_input)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_VOLT, val);
         return -EOPNOTSUPP;
+    case hwmon_fan:
+        if (!slot->has_fan)
+            return -EOPNOTSUPP;
+        if (attr == hwmon_fan_input)
+            return nv_rs_hwmon_read_fan_live(slot, NV_RS_HWMON_FAN_RPM, val);
+        return -EOPNOTSUPP;
+    case hwmon_pwm:
+        if (!slot->has_fan)
+            return -EOPNOTSUPP;
+        if (attr == hwmon_pwm_input)
+            return nv_rs_hwmon_read_fan_live(slot, NV_RS_HWMON_FAN_PWM, val);
+        if (attr == hwmon_pwm_enable)
+            return nv_rs_hwmon_read_fan_live(slot, NV_RS_HWMON_FAN_PWM_ENABLE, val);
+        return -EOPNOTSUPP;
     default:
         return -EOPNOTSUPP;
     }
@@ -517,6 +624,8 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
                               HWMON_T_LABEL),
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
+    HWMON_CHANNEL_INFO(fan, HWMON_F_INPUT),
+    HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
     NULL,
 };
 
@@ -664,6 +773,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     slot->poll_fn = poll_fn;
     slot->poll_cookie = cookie;
     slot->label = nv_rs_hwmon_label(dev);
+    slot->has_fan = nv_rs_hwmon_has_fan(dev);
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
@@ -671,7 +781,12 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     slot->last_poll_jiffies = 0;
     memset(slot->live_stamps, 0, sizeof(slot->live_stamps));
     memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
+    memset(slot->fan_stamps, 0, sizeof(slot->fan_stamps));
     atomic_set(&slot->valid_mask, 0);
+    atomic_set(&slot->fan_valid_mask, 0);
+    atomic_set(&slot->fan_rpm, 0);
+    atomic_set(&slot->pwm_val, 0);
+    atomic_set(&slot->pwm_enable, 2);
     atomic_set(&slot->temp_mc, 0);
     atomic_set(&slot->temp_max_mc, 0);
     atomic_set(&slot->temp_crit_mc, 0);
@@ -738,6 +853,8 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             slot->poll_cookie = NULL;
             mutex_unlock(&slot->poll_lock);
             mutex_lock(&nv_rs_hwmon_lock);
+            WRITE_ONCE(slot->has_fan, false);
+            atomic_set(&slot->fan_valid_mask, 0);
             WRITE_ONCE(slot->gpu_id, 0);
             WRITE_ONCE(slot->in_use, false);
             mutex_unlock(&nv_rs_hwmon_lock);
@@ -824,6 +941,50 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                     }
                 slot->mirror_seq++;
                 nv_rs_hwmon_apply_sample(slot, sample);
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
+void nv_rs_hwmon_update_fan(u32 gpu_id,
+                            u32 rpm,
+                            u32 pwm_0_255,
+                            u32 pwm_enable,
+                            bool rpm_valid,
+                            bool pwm_valid)
+{
+    int i;
+
+    if (!rpm_valid && !pwm_valid)
+        return;
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                u32 bits = 0;
+
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                if (READ_ONCE(slot->in_use) && !READ_ONCE(slot->removing) &&
+                    READ_ONCE(slot->gpu_id) == gpu_id && READ_ONCE(slot->has_fan)) {
+                    if (rpm_valid) {
+                        atomic_set(&slot->fan_rpm, (int)min_t(u32, rpm, (u32)INT_MAX));
+                        slot->fan_stamps[NV_RS_HWMON_FAN_RPM] = jiffies;
+                        bits |= 1u << NV_RS_HWMON_FAN_RPM;
+                    }
+                    if (pwm_valid) {
+                        atomic_set(&slot->pwm_val, (int)min_t(u32, pwm_0_255, 255u));
+                        slot->fan_stamps[NV_RS_HWMON_FAN_PWM] = jiffies;
+                        bits |= 1u << NV_RS_HWMON_FAN_PWM;
+                        atomic_set(&slot->pwm_enable, (pwm_enable == 1u) ? 1 : 2);
+                        slot->fan_stamps[NV_RS_HWMON_FAN_PWM_ENABLE] = jiffies;
+                        bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
+                    }
+                    atomic_or((int)bits, &slot->fan_valid_mask);
+                }
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
                 return;
             }
@@ -922,6 +1083,13 @@ void nv_rs_hwmon_update(u32 gpu_id, u32 temp_c, u32 power_mw, u32 volt_uv,
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
 {
     (void)gpu_id; (void)sample;
+}
+
+void nv_rs_hwmon_update_fan(u32 gpu_id, u32 rpm, u32 pwm_0_255, u32 pwm_enable,
+                            bool rpm_valid, bool pwm_valid)
+{
+    (void)gpu_id; (void)rpm; (void)pwm_0_255; (void)pwm_enable;
+    (void)rpm_valid; (void)pwm_valid;
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)

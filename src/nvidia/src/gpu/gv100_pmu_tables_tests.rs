@@ -587,3 +587,223 @@ fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
     assert_eq!(prof_pcie.boost_gpc_ndiv, 184);
     assert_eq!(prof_pcie.volt_max_uv, 950_000);
 }
+
+#[test]
+fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero_ptr() {
+    use crate::gpu::fan_cooler::{
+        pct_to_fxp16_16, PwmSource, COOLER_TYPE_ACTIVE_PWM, COOLER_TYPE_ACTIVE_PWM_TACH_CORR,
+        POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM,
+    };
+
+    let mut rom = vec![0u8; 0x800];
+    // BIT header at 0 (12 B, 6 B tokens, 1 token): 'P' v2, 0x70 bytes at 0x40.
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+
+    // Passive board: BIT 'P' slot 0x58 == 0 returns None (never reads ROM offset 0).
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(parse_fan_tables(&vb), None);
+
+    // DCB 4.1 header at 0x200 (pointer at ROM 0x36), signature at +6, GPIO table ptr at +0x0a -> 0x240.
+    rom[0x36..0x38].copy_from_slice(&0x200u16.to_le_bytes());
+    rom[0x200] = 0x41;
+    rom[0x201] = 0x29;
+    rom[0x200 + 6..0x200 + 10].copy_from_slice(&0x4edc_bdcbu32.to_le_bytes());
+    rom[0x200 + 0x0a..0x200 + 0x0c].copy_from_slice(&0x240u16.to_le_bytes());
+
+    // DCB 4.1 GPIO table at 0x240: ver=0x41, hdr=6, count=3, entry=5.
+    // Entry 0: skipEntry (w0 & 0x40) for func=0x16 -> MUST be ignored (`_nv059910rm:2b6e40`).
+    // Entry 1: pin=9, func=0x16 (FAN_PWM), mode/outHwEnum=0x59 (PMGR_FAN), active-low open-drain
+    //          (off_data=0, on_data=0 -> inverted per `_nv030016rm`!).
+    // Entry 2: pin=12, func=0x3d (FAN_TACH), mode=0x00.
+    rom[0x240..0x246].copy_from_slice(&[0x41, 6, 3, 5, 0, 0]);
+    let w0_skip: u32 = 3 | 0x40 | (0x16 << 8) | (0x5e << 16);
+    rom[0x246..0x24a].copy_from_slice(&w0_skip.to_le_bytes());
+    rom[0x24a] = 1 << 6; // on_data=1 (would be non-inverted if not skipped)
+    let w0_pwm: u32 = 9 | (0x16 << 8) | (0x59 << 16);
+    let w1_pwm: u8 = 0; // off_data=0, on_data=0 -> active-low open-drain -> inverted!
+    rom[0x24b..0x24f].copy_from_slice(&w0_pwm.to_le_bytes());
+    rom[0x24f] = w1_pwm;
+    let w0_tach: u32 = 12 | (0x3d << 8);
+    rom[0x250..0x254].copy_from_slice(&w0_tach.to_le_bytes());
+    rom[0x254] = 0;
+
+    // BIT 'P' slot 0x58 -> Fan Cooler Table 1.0 at 0x300 (hdr=9, entry=26 "2b6d", count=1).
+    // Include dangling coolerIdx[1]=2 to verify M1 sanitization against cooler_mask.
+    rom[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x300..0x309].copy_from_slice(&[0x10, 9, 26, 1, 0, 2, 0xff, 0xff, 0]);
+    let c0 = 0x309usize;
+    rom[c0] = COOLER_TYPE_ACTIVE_PWM_TACH_CORR;
+    rom[c0 + 1] = 0x03; // flags
+    let p0: u32 = 30 | (100 << 8) | (0x3d << 16) | (2 << 24);
+    let p1: u32 = 0x1000;
+    let p2: u32 = 0x16 | (25_000 << 8);
+    let p3: u32 = 1100 | (4900 << 16);
+    let p4: u32 = 120 | (5000 << 16);
+    // param5: unsigned pwmFloorLimitOffset=85%, maxFanPwm=100%
+    let p5: u32 = 85 | (100 << 8);
+    rom[c0 + 2..c0 + 6].copy_from_slice(&p0.to_le_bytes());
+    rom[c0 + 6..c0 + 10].copy_from_slice(&p1.to_le_bytes());
+    rom[c0 + 10..c0 + 14].copy_from_slice(&p2.to_le_bytes());
+    rom[c0 + 14..c0 + 18].copy_from_slice(&p3.to_le_bytes());
+    rom[c0 + 18..c0 + 22].copy_from_slice(&p4.to_le_bytes());
+    rom[c0 + 22..c0 + 26].copy_from_slice(&p5.to_le_bytes());
+
+    // Missing BIT 'P' slot 0x5c (policy table == 0) MUST disable OBJFAN (`_nv027163rm`).
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(parse_fan_tables(&vb), None);
+
+    // BIT 'P' slot 0x5c -> Fan Policy Table 1.0 at 0x380 (hdr=6, entry=54 "3b1w12d1b", count=1).
+    // Include dangling memory_policy_idx=3 to verify M1 sanitization.
+    rom[0x40 + 0x5c..0x40 + 0x60].copy_from_slice(&0x380u32.to_le_bytes());
+    rom[0x380..0x386].copy_from_slice(&[0x10, 6, 54, 1, 0, 3]);
+    let pol0 = 0x386usize;
+    rom[pol0] = POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM;
+    // Exact stock `_nv013030rm` order: pv+1 = flags (bit0=!usePwm, bit1=stopSupp, bit2=stopEn),
+    // pv+2 = coolerIdx (0), pv+3..5 = samplingPeriodms (200).
+    rom[pol0 + 1] = 0b111; // use_pwm=false, fan_stop_supported=true, fan_stop_enable=true
+    rom[pol0 + 2] = 0; // coolerIdx=0
+    rom[pol0 + 3..pol0 + 5].copy_from_slice(&200u16.to_le_bytes());
+    // d0: iirGainMin=0x111, iirGainMax=0x222
+    rom[pol0 + 5..pol0 + 9].copy_from_slice(&(0x0111u32 | (0x0222 << 16)).to_le_bytes());
+    // d1: iirGainShortTerm=0x333, iirFilterPower=3, iirLongTermSamplingRatio=5
+    rom[pol0 + 9..pol0 + 13].copy_from_slice(&(0x0333u32 | (3 << 16) | (5 << 24)).to_le_bytes());
+    // d2: upperHyst=4 (<<3=32), lowerHyst=8 (<<3=64)
+    rom[pol0 + 13..pol0 + 17].copy_from_slice(&(4u32 | (8 << 16)).to_le_bytes());
+    // d3: curve PWM % = [30, 60, 100]
+    rom[pol0 + 17..pol0 + 21].copy_from_slice(&(30u32 | (60 << 8) | (100 << 16)).to_le_bytes());
+    // d4..d6: curve (tj FXP11.5, rpm)
+    rom[pol0 + 21..pol0 + 25].copy_from_slice(&(0x01e0u32 | (1100 << 16)).to_le_bytes());
+    rom[pol0 + 25..pol0 + 29].copy_from_slice(&(0x03c0u32 | (2800 << 16)).to_le_bytes());
+    rom[pol0 + 29..pol0 + 33].copy_from_slice(&(0x0550u32 | (4900 << 16)).to_le_bytes());
+    // d7..d11 (es >= 53): fanStop fields + fanStopPwrTopologyIdx=4 + info=0x19
+    rom[pol0 + 33..pol0 + 37].copy_from_slice(&(0x0100u32 | (0x0200 << 16)).to_le_bytes());
+    rom[pol0 + 37..pol0 + 41].copy_from_slice(&0x1234u32.to_le_bytes());
+    rom[pol0 + 41..pol0 + 45].copy_from_slice(&0x5678u32.to_le_bytes());
+    rom[pol0 + 45..pol0 + 49].copy_from_slice(&(0x0044u32 | (4 << 16)).to_le_bytes());
+    rom[pol0 + 49..pol0 + 53].copy_from_slice(&0x19u32.to_le_bytes());
+    // pv+53 (es > 53): thermChIdx=2
+    rom[pol0 + 53] = 2;
+
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg = parse_fan_tables(&vb).expect("active GV100 fan tables parse");
+    assert_eq!(cfg.cooler_mask(), 1);
+    assert_eq!(cfg.policy_mask(), 1);
+    assert_eq!(cfg.cooler_idx, [0, 0xff, 0xff, 0xff]); // dangling idx 2 sanitized to 0xff
+    let cooler = cfg.coolers[0];
+    assert!(cooler.active);
+    assert_eq!(cooler.cooler_type, COOLER_TYPE_ACTIVE_PWM_TACH_CORR);
+    assert_eq!(cooler.pwm_min_pct, 30);
+    assert_eq!(cooler.pwm_max_pct, 100);
+    assert!(cooler.tach_supported);
+    assert_eq!(cooler.tach_gpio_pin, 12);
+    assert_eq!(cooler.tach_rate, 2);
+    assert_eq!(cooler.gpio_pin, 9); // entry 0 skipEntry ignored
+    assert_eq!(cooler.pwm_source, PwmSource::PmgrFan);
+    assert!(cooler.pwm_source_resolved);
+    assert!(cooler.pwm_inverted); // active-low open-drain (on_data=0, off_data=0)
+    assert_eq!(cooler.freq_hz, 25_000);
+    assert_eq!(cooler.rpm_min, 1100);
+    assert_eq!(cooler.rpm_max, 4900);
+    assert_eq!(cooler.prop_gain, 120);
+    assert_eq!(cooler.max_fan_min_hold_time_ms, 5000);
+    assert_eq!(cooler.pwm_floor_offset_pct, 85); // unsigned u8
+    assert_eq!(cooler.max_fan_pwm_pct, 100);
+
+    assert_eq!(cfg.acoustic_policy_idx, 0);
+    assert_eq!(cfg.memory_policy_idx, 0xff); // dangling idx 3 sanitized to 0xff
+    let pol = cfg.policies[0];
+    assert!(pol.active);
+    assert_eq!(pol.cooler_idx, 0);
+    assert_eq!(pol.sampling_period_ms, 200);
+    assert!(!pol.use_pwm);
+    assert!(pol.fan_stop_supported);
+    assert!(pol.ctrl.fan_stop_enable);
+    assert_eq!(pol.fan_stop_power_min_hold_time_ms, 4);
+    assert_eq!(pol.fan_stop_pwr_topology_idx, 0x19);
+    assert_eq!(pol.therm_ch_idx, 2);
+    assert_eq!(pol.ctrl.iir_gain_min, 0x111);
+    assert_eq!(pol.ctrl.iir_gain_max, 0x222);
+    assert_eq!(pol.ctrl.iir_gain_short_term, 0x333);
+    assert_eq!(pol.ctrl.iir_filter_power, 3);
+    assert_eq!(pol.ctrl.iir_long_term_sampling_ratio, 5);
+    assert_eq!(pol.ctrl.iir_filter_lower_hysteresis, 8 << 3);
+    assert_eq!(pol.ctrl.iir_filter_upper_hysteresis, 4 << 3);
+    assert_eq!(
+        pol.ctrl.curve_pwm,
+        [
+            pct_to_fxp16_16(30),
+            pct_to_fxp16_16(60),
+            pct_to_fxp16_16(100)
+        ]
+    );
+    assert_eq!(pol.ctrl.curve_tj, [0x01e0 << 3, 0x03c0 << 3, 0x0550 << 3]);
+    assert_eq!(pol.ctrl.curve_rpm, [1100, 2800, 4900]);
+    assert_eq!(pol.ctrl.fan_stop_lower_limit, 0x0100 << 3);
+    assert_eq!(pol.ctrl.fan_stop_upper_limit, 0x0200 << 3);
+    assert_eq!(pol.ctrl.fan_stop_lower_hysteresis, 0x1234);
+    assert_eq!(pol.ctrl.fan_stop_upper_hysteresis, 0x5678);
+    assert_eq!(pol.ctrl.fan_stop_iir_gain_power, 0x0044);
+
+    // Policy es == 53 defaults thermChIdx to 0xff while preserving fanStopPowerMinHoldTimems=4 & pwrTopologyIdx=0x19.
+    rom[0x382] = 53;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg53 = parse_fan_tables(&vb).unwrap();
+    assert_eq!(cfg53.policies[0].fan_stop_power_min_hold_time_ms, 4);
+    assert_eq!(cfg53.policies[0].fan_stop_pwr_topology_idx, 0x19);
+    assert_eq!(cfg53.policies[0].therm_ch_idx, 0xff);
+
+    // Policy es == 33 defaults fanStopPowerMinHoldTimems to 0, fanStopPwrTopologyIdx to 0xff, and thermChIdx to 0xff.
+    rom[0x382] = 33;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg33 = parse_fan_tables(&vb).unwrap();
+    assert_eq!(cfg33.policies[0].fan_stop_power_min_hold_time_ms, 0);
+    assert_eq!(cfg33.policies[0].fan_stop_pwr_topology_idx, 0xff);
+    assert_eq!(cfg33.policies[0].therm_ch_idx, 0xff);
+
+    // Policy es < 33 is rejected (`_nv013030rm`).
+    rom[0x382] = 32;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(parse_fan_tables(&vb), None);
+
+    // Policy referencing an inactive coolerIdx (1) is skipped -> 0 active policies -> None.
+    rom[0x382] = 33;
+    rom[pol0 + 2] = 1;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(parse_fan_tables(&vb), None);
+    rom[pol0 + 2] = 0;
+
+    // Type 1 cooler (`ACTIVE_PWM`) ignores propGain / pwmFloorLimitOffset (`_nv013029rm`),
+    // and absent param5 (`es < 26`) leaves `max_fan_pwm_pct == 0` (`_nv013029rm` 0x2b4224).
+    rom[c0] = COOLER_TYPE_ACTIVE_PWM;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg_ty1 = parse_fan_tables(&vb).unwrap();
+    assert_eq!(cfg_ty1.coolers[0].prop_gain, 0);
+    assert_eq!(cfg_ty1.coolers[0].pwm_floor_offset_pct, 0);
+    assert_eq!(cfg_ty1.coolers[0].max_fan_pwm_pct, 100);
+    rom[0x302] = 22;
+    let vb22 = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg_es22 = parse_fan_tables(&vb22).unwrap();
+    assert_eq!(cfg_es22.coolers[0].max_fan_pwm_pct, 0);
+
+    // Unresolved tach GPIO func clears `tach_supported` (`_nv027034rm`).
+    let saved_tach_func = rom[c0 + 4];
+    rom[c0 + 4] = 0x99;
+    let vb_notach = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg_notach = parse_fan_tables(&vb_notach).unwrap();
+    assert_eq!(cfg_notach.coolers[0].tach_gpio_pin, 0xff);
+    assert!(!cfg_notach.coolers[0].tach_supported);
+    rom[c0 + 4] = saved_tach_func;
+
+    // Truncated cooler entry (`es = 24` cut off past ROM end) is rejected.
+    rom[0x302] = 24;
+    let trunc_len = c0 + 23;
+    let vb_trunc = Vbios::new(&rom[..trunc_len], 0, trunc_len as u32, 0).unwrap();
+    assert_eq!(parse_fan_tables(&vb_trunc), None);
+    rom[0x302] = 26;
+
+    // Disabled cooler entry (type == 0) yields None (passive).
+    rom[c0] = 0;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(parse_fan_tables(&vb), None);
+}
