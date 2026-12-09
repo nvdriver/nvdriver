@@ -93,15 +93,25 @@ class EnsureHostRlibsTests(unittest.TestCase):
             root = Path(td)
             abi = root / mod.ABI_SRC
             core = root / mod.CORE_SRC
+            blob = root / "src/nvidia/src/blob.bin"
             abi.parent.mkdir(parents=True)
             core.parent.mkdir(parents=True)
             abi.write_text("pub const X: u32 = 1;\n", encoding="utf-8")
             core.write_text("pub const Y: u32 = 2;\n", encoding="utf-8")
-            out_dir = root / "v2-deadbeef"
+            blob.write_bytes(b"BLOB0001")
+            out_dir = root / "v3-deadbeef"
             out_dir.mkdir()
             for name in mod.OUTPUT_NAMES:
                 (out_dir / name).write_bytes(b"rlib-ok!")
 
+            rs_hashes = {
+                mod.ABI_SRC.as_posix(): mod.sha256_file(abi),
+                mod.CORE_SRC.as_posix(): mod.sha256_file(core),
+            }
+            input_hashes = {
+                **rs_hashes,
+                "src/nvidia/src/blob.bin": mod.sha256_file(blob),
+            }
             receipt = {
                 "version": mod.RECEIPT_VERSION,
                 "rustc_version": "rustc 1.100.0",
@@ -110,10 +120,8 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "outputs": {
                     name: mod.output_info(out_dir / name) for name in mod.OUTPUT_NAMES
                 },
-                "inputs": {
-                    mod.ABI_SRC.as_posix(): mod.sha256_file(abi),
-                    mod.CORE_SRC.as_posix(): mod.sha256_file(core),
-                },
+                "inputs": input_hashes,
+                "rs_manifest": rs_hashes,
             }
             (out_dir / "receipt.json").write_text(
                 json.dumps(receipt), encoding="utf-8"
@@ -148,7 +156,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 )
                 os.environ.pop("NV_RS_TEST_ENV_DEP", None)
 
-                # Same-size, same-mtime input content change invalidates via sha256.
+                # Same-size, same-mtime .rs change invalidates via rs_manifest sha256.
                 st = core.stat()
                 core.write_text("pub const Y: u32 = 3;\n", encoding="utf-8")
                 os.utime(core, ns=(st.st_atime_ns, st.st_mtime_ns))
@@ -162,6 +170,39 @@ class EnsureHostRlibsTests(unittest.TestCase):
                     mod.verify_receipt_dir(
                         out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
                     )
+                )
+
+                # Same-size, same-mtime non-.rs input change invalidates via inputs sha256.
+                bst = blob.stat()
+                blob.write_bytes(b"BLOB0002")
+                os.utime(blob, ns=(bst.st_atime_ns, bst.st_mtime_ns))
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+                blob.write_bytes(b"BLOB0001")
+                self.assertTrue(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+
+                # Legacy v2 receipt (without rs_manifest) and malformed rs_manifest are rejected.
+                for bad_receipt in (
+                    {k: v for k, v in receipt.items() if k != "rs_manifest"} | {"version": 2},
+                    receipt | {"rs_manifest": ["not-a-dict"]},
+                ):
+                    (out_dir / "receipt.json").write_text(
+                        json.dumps(bad_receipt), encoding="utf-8"
+                    )
+                    self.assertFalse(
+                        mod.verify_receipt_dir(
+                            out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                        )
+                    )
+                (out_dir / "receipt.json").write_text(
+                    json.dumps(receipt), encoding="utf-8"
                 )
 
                 # Same-size, same-mtime output tampering invalidates via output sha256.
@@ -181,6 +222,187 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 else:
                     os.environ.pop("NV_RS_TEST_ENV_DEP", None)
 
+    def test_module_shadowing_invalidates_cache_and_fails_real_rustc(self) -> None:
+        rustc = mod.resolve_rustc(None)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            script = root / "tools/ensure_host_rlibs.py"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+            abi = root / mod.ABI_SRC
+            core = root / mod.CORE_SRC
+            compute = root / "src/nvidia/src/compute.rs"
+            abi.parent.mkdir(parents=True)
+            core.parent.mkdir(parents=True)
+            abi.write_text("pub const ABI_VAL: u32 = 1;\n", encoding="utf-8")
+            core.write_text("pub mod compute;\n", encoding="utf-8")
+            compute.write_text("pub const COMPUTE_VAL: u32 = 2;\n", encoding="utf-8")
+
+            cache_root = root / "target/host-rlib"
+            cmd = [
+                sys.executable,
+                str(script),
+                "--out-dir",
+                str(cache_root),
+                "--rustc",
+                str(rustc),
+            ]
+            first = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            artifact_dir = Path(first.stdout.strip())
+            self.assertTrue(artifact_dir.is_dir())
+
+            verify_cmd = [
+                sys.executable,
+                str(script),
+                "--verify-only",
+                "--out-dir",
+                str(artifact_dir),
+                "--rustc",
+                str(rustc),
+            ]
+            self.assertEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+
+            # Adding compute/mod.rs without touching lib.rs or compute.rs must
+            # invalidate the cached receipt and trigger rustc's E0761 error.
+            shadow = root / "src/nvidia/src/compute/mod.rs"
+            shadow.parent.mkdir()
+            shadow.write_text("pub const COMPUTE_VAL: u32 = 3;\n", encoding="utf-8")
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            failed = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("E0761", failed.stderr)
+
+            # A directory literally named compute/mod.rs also breaks rustc and must invalidate.
+            shadow.unlink()
+            shadow.mkdir()
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            failed_dir = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(failed_dir.returncode, 0)
+            self.assertIn("E0761", failed_dir.stderr)
+            shadow.rmdir()
+            shadow.parent.rmdir()
+
+            # A symlinked directory exposing compute/mod.rs must also invalidate and trigger E0761.
+            ext_dir = Path(td) / "external_compute"
+            ext_dir.mkdir()
+            (ext_dir / "mod.rs").write_text("pub const COMPUTE_VAL: u32 = 4;\n", encoding="utf-8")
+            shadow.parent.symlink_to(ext_dir)
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            failed_sym = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(failed_sym.returncode, 0)
+            self.assertIn("E0761", failed_sym.stderr)
+
+            # A valid symlinked module directory (without compute.rs) builds and caches cleanly.
+            saved_compute = compute.read_text(encoding="utf-8")
+            compute.unlink()
+            sym_ok = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            sym_artifact = Path(sym_ok.stdout.strip())
+            self.assertNotEqual(sym_artifact, artifact_dir)
+            self.assertEqual(
+                subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip(),
+                str(sym_artifact),
+            )
+            shadow.parent.unlink()
+            compute.write_text(saved_compute, encoding="utf-8")
+
+            # Removing the shadowing entry restores cache hit on the original artifact dir.
+            reused = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(Path(reused.stdout.strip()), artifact_dir)
+
+            # A broken .rs symlink fails closed even when rustc itself ignores it.
+            broken = root / "src/nvidia/src/unused_broken.rs"
+            broken.symlink_to(Path(td) / "does_not_exist.rs")
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            broken_build = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(broken_build.returncode, 0)
+            self.assertIn("cannot snapshot source manifest", broken_build.stderr)
+            broken.unlink()
+
+            # An ancestor symlink cycle (-> ROOT) fails closed immediately without escaping SOURCE_TREES.
+            up_cycle = root / "src/nvidia/src/up_cycle"
+            up_cycle.symlink_to(root)
+            self.assertNotEqual(
+                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                0,
+            )
+            cycle_build = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(cycle_build.returncode, 0)
+            self.assertIn("symlink cycle", cycle_build.stderr)
+            up_cycle.unlink()
+
+    def test_mid_build_added_rs_file_refuses_stale_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            script = root / "tools/ensure_host_rlibs.py"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "tools/ensure_host_rlibs.py", script)
+            abi = root / mod.ABI_SRC
+            core = root / mod.CORE_SRC
+            abi.parent.mkdir(parents=True)
+            core.parent.mkdir(parents=True)
+            abi.write_text("pub const X: u32 = 1;\n", encoding="utf-8")
+            core.write_text("pub const Y: u32 = 2;\n", encoding="utf-8")
+
+            shadow_dir = root / "src/nvidia/src/extra"
+            fake_rustc = Path(td) / "fake_rustc"
+            fake_rustc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '-vV' in args:\n"
+                "    print('rustc fake 1.100.0')\n"
+                "    raise SystemExit(0)\n"
+                "out = pathlib.Path(args[args.index('-o') + 1])\n"
+                "dep = pathlib.Path([a for a in args if a.startswith('--emit=dep-info=')][0].split('=', 2)[2].split(',')[0])\n"
+                "src = [a for a in args if a.endswith('.rs')][0]\n"
+                f"sdir = pathlib.Path({str(shadow_dir)!r})\n"
+                "sdir.mkdir(exist_ok=True)\n"
+                "# Mutate an added *.rs file on every compile attempt to force refusal.\n"
+                "counter = len(list(sdir.glob('added_*.rs')))\n"
+                "(sdir / f'added_{counter}.rs').write_text(f'pub const N: u32 = {counter};\\n', encoding='utf-8')\n"
+                "out.write_bytes(b'fake-rlib')\n"
+                "dep.write_text(f\"{out}: {src.replace(' ', '\\\\ ')}\\n\", encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fake_rustc.chmod(0o755)
+
+            cache_root = root / "target/host-rlib"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "--out-dir",
+                    str(cache_root),
+                    "--rustc",
+                    str(fake_rustc),
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("source inputs changed during host rlib build", proc.stderr)
+            self.assertFalse((cache_root / "latest.json").exists())
+            self.assertEqual(list(cache_root.glob("v*-*")), [])
+            self.assertEqual(
+                [p for p in cache_root.glob(".build.*") if p.name != ".build.lock"], []
+            )
+
     def test_concurrent_builds_and_verify_only_with_fake_rustc(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             scratch = Path(td)
@@ -198,7 +420,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "dep = pathlib.Path([a for a in args if a.startswith('--emit=dep-info=')][0].split('=', 2)[2].split(',')[0])\n"
                 "src = [a for a in args if a.endswith('.rs')][0]\n"
                 "out.write_bytes(b'fake-rlib:' + src.encode())\n"
-                "dep.write_text(f'{out}: {src}\\n', encoding='utf-8')\n",
+                "dep.write_text(f\"{out}: {src.replace(' ', '\\\\ ')}\\n\", encoding='utf-8')\n",
                 encoding="utf-8",
             )
             fake_rustc.chmod(0o755)

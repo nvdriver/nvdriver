@@ -4,19 +4,21 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
-RECEIPT_VERSION = 2
+RECEIPT_VERSION = 3
 COMMON_FLAGS = (
     "--edition=2024",
     "-D",
@@ -28,6 +30,7 @@ COMMON_FLAGS = (
     "-C",
     "overflow-checks=yes",
 )
+SOURCE_TREES = (Path("src/common/abi/src"), Path("src/nvidia/src"))
 ABI_SRC = Path("src/common/abi/src/lib.rs")
 CORE_SRC = Path("src/nvidia/src/lib.rs")
 OUTPUT_NAMES = ("libnv_rs_abi.rlib", "libnv_rs_core.rlib")
@@ -70,15 +73,36 @@ def resolve_rustc(requested: str | None) -> Path:
     )
 
 
+def _file_snapshot(path: Path) -> tuple[str, int, int, int, int, int]:
+    """Read and stat a regular file atomically via a single open file descriptor."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"non-regular file: {path}")
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            while True:
+                chunk = handle.read(1 << 16)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return (
+            digest.hexdigest(),
+            st.st_dev,
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            st.st_size,
+        )
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1 << 16)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+    return _file_snapshot(path)[0]
 
 
 def parse_dep_info(dep_file: Path) -> tuple[set[Path], dict[str, str | None]]:
@@ -156,11 +180,11 @@ def input_key(path: Path) -> str:
 
 
 def output_info(path: Path) -> dict[str, int | str]:
-    st = path.stat()
+    digest, _, _, mtime_ns, _, size = _file_snapshot(path)
     return {
-        "size": st.st_size,
-        "mtime_ns": st.st_mtime_ns,
-        "sha256": sha256_file(path),
+        "size": size,
+        "mtime_ns": mtime_ns,
+        "sha256": digest,
     }
 
 
@@ -187,11 +211,88 @@ def acquire_lock(lock_path: Path) -> int:
         os.close(fd)
 
 
+def _iter_tree_files(tree: Path, *, rs_only: bool) -> Iterator[Path]:
+    """Yield regular files under tree, following directory symlinks with ancestor cycle checks."""
+    if not tree.is_dir():
+        raise OSError(f"missing source tree: {tree}")
+    resolved_tree = tree.resolve()
+    seed_ancestors: set[tuple[int, int]] = set()
+    for anc in (resolved_tree, *resolved_tree.parents):
+        anc_st = anc.stat()
+        seed_ancestors.add((anc_st.st_dev, anc_st.st_ino))
+    stack: list[tuple[Path, frozenset[tuple[int, int]]]] = [
+        (tree, frozenset(seed_ancestors))
+    ]
+    while stack:
+        cur_dir, ancestors = stack.pop()
+        with os.scandir(cur_dir) as entries:
+            ordered = sorted(entries, key=lambda item: item.name)
+        for entry in ordered:
+            entry_path = Path(entry.path)
+            if entry.name.endswith(".rs"):
+                if not entry.is_file(follow_symlinks=True):
+                    raise OSError(f"non-file .rs entry: {entry_path}")
+                yield entry_path
+                continue
+            if entry.is_dir(follow_symlinks=True):
+                st = entry.stat(follow_symlinks=True)
+                dir_id = (st.st_dev, st.st_ino)
+                if dir_id in ancestors:
+                    raise OSError(f"symlink cycle at {entry_path}")
+                stack.append((entry_path, ancestors | {dir_id}))
+            elif not rs_only and entry.is_file(follow_symlinks=True):
+                yield entry_path
+
+
+def collect_rs_manifest(
+    file_hashes: dict[Path, str] | None = None,
+) -> dict[str, str]:
+    """Return sorted {relative_posix_path: sha256} for all *.rs files in SOURCE_TREES."""
+    manifest: dict[str, str] = {}
+    for rel_tree in SOURCE_TREES:
+        for path in _iter_tree_files(ROOT / rel_tree, rs_only=True):
+            resolved = path.resolve()
+            if file_hashes is not None and resolved in file_hashes:
+                digest = file_hashes[resolved]
+            else:
+                digest = sha256_file(resolved)
+                if file_hashes is not None:
+                    file_hashes[resolved] = digest
+            manifest[path.relative_to(ROOT).as_posix()] = digest
+    return dict(sorted(manifest.items()))
+
+
+def snapshot_source_trees() -> tuple[
+    dict[Path, tuple[str, int, int, int, int, int]],
+    dict[str, tuple[str, int, int, int, int, int]],
+]:
+    """Snapshot all files and the *.rs manifest under SOURCE_TREES in one pass."""
+    by_resolved: dict[Path, tuple[str, int, int, int, int, int]] = {}
+    rs_snap: dict[str, tuple[str, int, int, int, int, int]] = {}
+    for rel_tree in SOURCE_TREES:
+        for path in _iter_tree_files(ROOT / rel_tree, rs_only=False):
+            is_rs = path.name.endswith(".rs")
+            try:
+                resolved = path.resolve()
+                snap = by_resolved.get(resolved)
+                if snap is None:
+                    snap = _file_snapshot(resolved)
+                    by_resolved[resolved] = snap
+            except OSError:
+                if is_rs:
+                    raise
+                continue
+            if is_rs:
+                rs_snap[path.relative_to(ROOT).as_posix()] = snap
+    return by_resolved, dict(sorted(rs_snap.items()))
+
+
 def verify_receipt_dir(
     artifact_dir: Path,
     rustc_version: str,
     flags: list[str],
     file_hashes: dict[Path, str] | None = None,
+    rs_manifest: dict[str, str] | None = None,
 ) -> bool:
     receipt_path = artifact_dir / "receipt.json"
     if not receipt_path.is_file():
@@ -218,6 +319,25 @@ def verify_receipt_dir(
             return False
         if os.environ.get(key) != expected_val:
             return False
+    receipt_manifest = receipt.get("rs_manifest")
+    if not isinstance(receipt_manifest, dict) or not receipt_manifest:
+        return False
+    if ABI_SRC.as_posix() not in receipt_manifest or CORE_SRC.as_posix() not in receipt_manifest:
+        return False
+    if any(
+        not isinstance(k, str) or not isinstance(v, str)
+        for k, v in receipt_manifest.items()
+    ):
+        return False
+    if file_hashes is None:
+        file_hashes = {}
+    if rs_manifest is None:
+        try:
+            rs_manifest = collect_rs_manifest(file_hashes)
+        except OSError:
+            return False
+    if receipt_manifest != rs_manifest:
+        return False
     inputs = receipt.get("inputs")
     if not isinstance(inputs, dict) or not inputs:
         return False
@@ -229,17 +349,17 @@ def verify_receipt_dir(
         path = Path(key)
         if not path.is_absolute():
             path = ROOT / path
-        if file_hashes is not None and path in file_hashes:
-            actual_hash = file_hashes[path]
-        else:
+        try:
             if not path.is_file():
                 return False
-            try:
-                actual_hash = sha256_file(path)
-            except OSError:
-                return False
-            if file_hashes is not None:
-                file_hashes[path] = actual_hash
+            resolved = path.resolve()
+            if resolved in file_hashes:
+                actual_hash = file_hashes[resolved]
+            else:
+                actual_hash = sha256_file(resolved)
+                file_hashes[resolved] = actual_hash
+        except OSError:
+            return False
         if actual_hash != expected_hash:
             return False
     outputs = receipt.get("outputs")
@@ -258,39 +378,14 @@ def verify_receipt_dir(
     return True
 
 
-def _file_snapshot(path: Path) -> tuple[str, int, int, int, int, int]:
-    st = path.stat()
-    return (
-        sha256_file(path),
-        st.st_dev,
-        st.st_ino,
-        st.st_mtime_ns,
-        st.st_ctime_ns,
-        st.st_size,
-    )
-
-
-def snapshot_source_hashes() -> dict[Path, tuple[str, int, int, int, int, int]]:
-    """Snapshot source hashes and inode/timestamps before compilation to detect mid-build edits."""
-    snap: dict[Path, tuple[str, int, int, int, int, int]] = {}
-    for tree in (ROOT / "src/common/abi/src", ROOT / "src/nvidia/src"):
-        if not tree.is_dir():
-            continue
-        for path in tree.rglob("*"):
-            try:
-                if not path.is_file():
-                    continue
-                resolved = path.resolve()
-                snap[resolved] = _file_snapshot(resolved)
-            except OSError:
-                continue
-    return snap
-
-
 def find_fresh_artifact_dir(
     cache_root: Path, rustc_version: str, flags: list[str]
 ) -> Path | None:
     file_hashes: dict[Path, str] = {}
+    try:
+        rs_manifest = collect_rs_manifest(file_hashes)
+    except OSError:
+        return None
     latest_path = cache_root / "latest.json"
     if latest_path.is_file():
         try:
@@ -300,14 +395,14 @@ def find_fresh_artifact_dir(
         if isinstance(latest, dict) and isinstance(latest.get("dir"), str):
             candidate = cache_root / latest["dir"]
             if candidate.is_dir() and verify_receipt_dir(
-                candidate, rustc_version, flags, file_hashes
+                candidate, rustc_version, flags, file_hashes, rs_manifest
             ):
                 return candidate
     # Also scan existing immutable generation dirs (e.g. when two toolchains
     # coexist in the same cache root without overwriting each other).
-    for entry in sorted(cache_root.glob("v*-*"), reverse=True):
+    for entry in sorted(cache_root.glob(f"v{RECEIPT_VERSION}-*"), reverse=True):
         if entry.is_dir() and verify_receipt_dir(
-            entry, rustc_version, flags, file_hashes
+            entry, rustc_version, flags, file_hashes, rs_manifest
         ):
             publish_latest_pointer(cache_root, entry.name)
             return entry
@@ -331,7 +426,12 @@ def publish_latest_pointer(cache_root: Path, dir_name: str) -> None:
 def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
     flags = list(COMMON_FLAGS)
     for attempt in range(2):
-        pre_hashes = snapshot_source_hashes()
+        pre_hashes: dict[Path, tuple[str, int, int, int, int, int]] = {}
+        pre_rs_snap: dict[str, tuple[str, int, int, int, int, int]] | None = None
+        try:
+            pre_hashes, pre_rs_snap = snapshot_source_trees()
+        except OSError:
+            pass
         build_start_ns = time.time_ns()
         tmp_dir = Path(tempfile.mkdtemp(dir=cache_root, prefix=".build."))
         keep_dir = False
@@ -386,22 +486,35 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                         f"error: env-dep {key} changed during host rlib build"
                     )
 
+            try:
+                post_hashes, post_rs_snap = snapshot_source_trees()
+            except OSError as exc:
+                if pre_rs_snap is not None and attempt == 0:
+                    continue
+                raise SystemExit(
+                    f"error: cannot snapshot source manifest for host rlib cache: {exc}"
+                ) from exc
+
             inputs: dict[str, str] = {}
-            mutated = False
-            for dep in sorted(deps):
-                if not dep.is_file():
-                    mutated = True
-                    break
-                post_snap = _file_snapshot(dep)
-                pre_snap = pre_hashes.get(dep)
-                if pre_snap is not None:
-                    if post_snap != pre_snap:
+            mutated = pre_rs_snap is None or post_rs_snap != pre_rs_snap
+            if not mutated:
+                for dep in sorted(deps):
+                    post_snap = post_hashes.get(dep)
+                    if post_snap is None:
+                        try:
+                            post_snap = _file_snapshot(dep)
+                        except OSError:
+                            mutated = True
+                            break
+                    pre_snap = pre_hashes.get(dep)
+                    if pre_snap is not None:
+                        if post_snap != pre_snap:
+                            mutated = True
+                            break
+                    elif max(post_snap[3], post_snap[4]) >= build_start_ns - 50_000_000:
                         mutated = True
                         break
-                elif max(post_snap[3], post_snap[4]) >= build_start_ns - 50_000_000:
-                    mutated = True
-                    break
-                inputs[input_key(dep)] = post_snap[0]
+                    inputs[input_key(dep)] = post_snap[0]
 
             if mutated:
                 if attempt == 0:
@@ -410,9 +523,19 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     "error: source inputs changed during host rlib build; refusing to cache"
                 )
 
+            rs_manifest = {
+                rel_path: snap[0] for rel_path, snap in sorted(post_rs_snap.items())
+            }
             if ABI_SRC.as_posix() not in inputs or CORE_SRC.as_posix() not in inputs:
                 raise SystemExit(
                     "error: rustc dep-info missing expected crate root sources"
+                )
+            if (
+                ABI_SRC.as_posix() not in rs_manifest
+                or CORE_SRC.as_posix() not in rs_manifest
+            ):
+                raise SystemExit(
+                    "error: source manifest missing expected crate root sources"
                 )
 
             abi_dep.unlink()
@@ -429,6 +552,7 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                 "env_deps": env_deps,
                 "outputs": outputs,
                 "inputs": inputs,
+                "rs_manifest": rs_manifest,
             }
             (tmp_dir / "receipt.json").write_text(
                 json.dumps(receipt, sort_keys=True, indent=2) + "\n",
@@ -442,6 +566,7 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                     "flags": flags,
                     "env_deps": env_deps,
                     "inputs": inputs,
+                    "rs_manifest": rs_manifest,
                 },
                 sort_keys=True,
             ).encode("utf-8")
@@ -451,7 +576,9 @@ def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
                 if (
                     not final_dir.is_symlink()
                     and final_dir.is_dir()
-                    and verify_receipt_dir(final_dir, rustc_version, flags)
+                    and verify_receipt_dir(
+                        final_dir, rustc_version, flags, rs_manifest=rs_manifest
+                    )
                 ):
                     publish_latest_pointer(cache_root, dir_name)
                     return final_dir
