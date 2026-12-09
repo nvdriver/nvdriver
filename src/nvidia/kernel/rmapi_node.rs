@@ -5216,6 +5216,18 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     result
 }
 
+/// Whether the module-configured `driver_version` names a userspace major this build
+/// supports (580/615/620). The C open paths call this before attaching a GPU or handing
+/// out the control node, so an unsupported pair such as 595 userspace on 580 GSP-RM fails
+/// with `-EPROTO` instead of being advertised and stalling the client.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_driver_version_supported() -> bool {
+    let _ver_guard = VersionLockGuard::acquire();
+    let mut buf = [0u8; 64];
+    let len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut buf);
+    nv_rs_core::rmapi::client::driver_version_major_supported(&buf[..len])
+}
+
 /// Sets an optional runtime override for the reported NVIDIA driver version string.
 /// Empty or `"auto"` enables auto-selection: 615.71.09 under the 615 interface, else from `gsp_abi`
 /// (`620.73.04` / `580.178.04`)
