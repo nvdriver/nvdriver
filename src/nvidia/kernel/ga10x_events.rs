@@ -541,9 +541,33 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
     unsafe {
         let e = &*ctx.cast::<Events>();
         e.irqs.fetch_add(1, Ordering::Relaxed);
+        // XVE MSI re-arm, the way nouveau does it for GP100..GA10x (`gp100_pci_msi_rearm` writes 0 to
+        // `0x088704`, i.e. offset `0x704` of the PCI config window; `nv140`/TU106 select `gp100_pci_func`).
+        // Hopper is the exception (`gh100_pci_msi_rearm` is a no-op because the top-level acknowledge
+        // completes the MSI there) and uses its own path, so the write is unconditional here.
+        // Without it Turing/Ampere send no further MSI at all: the top-level retrigger alone only makes
+        // the tree re-assert, and a session that did not re-arm saw exactly one interrupt ever.
+        // The top level goes down first (nouveau `nvkm_intr`: unarm, re-arm, then service), so a source
+        // that is still asserted cannot raise a second MSI while this one is being handled.
+        wr(e.pci, INTR + 0x1610, e.top);
+        wr(e.pci, MSI_REARM, 0);
         let got = e.collect();
         if got == 0 {
+            wr(e.pci, INTR + 0x1608, e.top);
             return NONE;
+        }
+        // First few interrupts only: which leaves the single MSI really carried. A session that never
+        // sees a display interrupt then differs from one whose MSI stopped after N deliveries.
+        let n = e.irqs.load(Ordering::Relaxed);
+        if n <= 8 {
+            ga10x_gsp::note(
+                e.pci,
+                b"events: msi#, got mask, top, nleaf\0",
+                n,
+                u64::from(got),
+                u64::from(e.top),
+                e.nleaf as u64,
+            );
         }
         // Acknowledge GSP Falcon SWGEN0/HALT stall interrupt (`kgspService_TU102` + `kflcnIntrRetrigger_GA100`).
         if got & (1 << SLOT_GSP) != 0 {
@@ -643,8 +667,8 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if rm_slots != 0 {
             e.pending.fetch_or(rm_slots, Ordering::AcqRel);
         }
-        // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending sends a new MSI
-        wr(e.pci, INTR + 0x1610, e.top);
+        // The top level was disabled and the MSI re-armed at entry; re-enable the tree so whatever is
+        // still pending sends a new MSI.
         wr(e.pci, INTR + 0x1608, e.top);
         if rm_slots != 0 || vblank_heads != 0 {
             WAKE_THREAD
@@ -924,6 +948,16 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
                 u64::from(e.unhandled_gsp.load(Ordering::Relaxed)),
                 u64::from(e.unhandled_disp.load(Ordering::Relaxed)),
             );
+            // The leaves above are the ones the vblank/flip path cares about; these four show whether the
+            // GPU kept talking to us at all after the first delivery.
+            ga10x_gsp::note(
+                g.pci,
+                b"events: seen CE2, CE3, FIFO, NVENC0\0",
+                e.seen[3].load(Ordering::Relaxed),
+                e.seen[4].load(Ordering::Relaxed),
+                e.seen[SLOT_FIFO].load(Ordering::Relaxed),
+                e.seen[SLOT_NVENC0].load(Ordering::Relaxed),
+            );
         }
     }
     e.lock_kcb();
@@ -950,6 +984,14 @@ pub(crate) fn set_vblank_intr(g: &mut Ga10xGpu, head: u32, enable: bool) {
     if cur == u32::MAX {
         return;
     }
+    ga10x_gsp::note(
+        g.ev.pci,
+        b"events: vblank intr head, want, NV_PDISP_FE_EVT_EN_HEAD_TIMING, armed\0",
+        u64::from(head),
+        u64::from(enable),
+        u64::from(cur),
+        u64::from(g.ev.armed.load(Ordering::Acquire)),
+    );
     if enable {
         // Clear stale VBLANK status in W1C `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (`0x611800 + 4*head`,
         // matching `kheadWriteVblankIntrEnable_KERNEL_v04_00` -> `kheadResetPendingLastData_v03_00`).
