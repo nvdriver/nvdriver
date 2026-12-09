@@ -1110,6 +1110,7 @@ impl Ga10xGpu {
                 0x08,
                 0x00,
                 0x02,
+                0x03,
             ];
             let mut chosen = None;
             let mut saw_transient = false;
@@ -1704,8 +1705,8 @@ impl Ga10xGpu {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
 
         // Probe 0x2080_a61f (NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET, 8 bytes)
-        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00 = TGP/RTP fallback).
-        for idx in [0x08u8, 0x01u8, 0x00u8] {
+        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00/0x03 = TGP/RTP fallback).
+        for idx in [0x08u8, 0x01u8, 0x00u8, 0x03u8] {
             let b = &mut p.get()[..8];
             fw::zero(b);
             b[0] = idx;

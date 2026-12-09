@@ -312,8 +312,8 @@ pub fn decode_pwr_monitor_status(buf: &[u8]) -> Option<u64> {
 
 /// Selects the `0x2080_a61f` request index the way libnvidia-ml 580.178.04 does
 /// (`nvmlDeviceGetPowerManagementLimit`, `0xfee25`): `1` when `policyIdxs[0]` (`+0x28`) is
-/// present, else `8` when `policyIdxs[2]` (`+0x2a`) is present (`0xff` = absent). Both are the
-/// literal request bytes the stock library sends, not table indices.
+/// present, else `8` when `policyIdxs[2]` (`+0x2a`) is present, else `3` when
+/// `policyIdxMap[3]` (`+0x47`) is present (`0xff` = absent). All are literal semantic indices.
 pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
     if buf.len() < 0x30 {
         return None;
@@ -322,6 +322,8 @@ pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
         Some(0x01)
     } else if buf[0x2a] != 0xff {
         Some(0x08)
+    } else if buf.len() > 0x47 && buf[0x47] != 0xff {
+        Some(0x03)
     } else {
         None
     }
@@ -686,8 +688,10 @@ mod tests {
         wr32(&mut mon_info, 0x08, 0x83);
         assert_eq!(parse_pwr_monitor_info(&mon_info), Some(0x83));
 
-        let mut pol_info = vec![0xffu8; 0x40];
+        let mut pol_info = vec![0xffu8; 0x58];
         assert_eq!(parse_pwr_policy_info(&pol_info), None);
+        pol_info[0x47] = 2; // policyIdxMap[3] present -> semantic fallback 3
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(3));
         pol_info[0x2a] = 4; // policyIdxs[2] present -> stock sends literal 8
         assert_eq!(parse_pwr_policy_info(&pol_info), Some(8));
         pol_info[0x28] = 7; // policyIdxs[0] present -> stock sends literal 1

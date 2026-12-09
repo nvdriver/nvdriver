@@ -619,6 +619,87 @@ fn try_unlock_nvenc_acquire(
         && g.acquire_nvenc_overflow(client, object)
 }
 
+/// When NVML hardcodes semantic policy `0x01` on `0x2080_e61e`/`0x2080_a61d` and GSP-RM
+/// rejects it with `ST_NOT_SUPPORTED` (laptop/Ada boards whose TGP lives at `0x08`/`0x03`),
+/// retries through GSP-RM with the active TGP policy index and restores `params[0]`.
+#[inline(never)]
+fn try_remap_pmgr_legacy_policy(
+    g: &mut Ga10xGpu,
+    class: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> Option<(Result<(u32, bool), (i32, bool)>, u8)> {
+    if class != 0x2080 || params.len() < 12 {
+        return None;
+    }
+    let orig_idx = params[0];
+    let tgp_idx = g.pwr_tgp_valid.then_some(g.pwr_tgp_policy_idx);
+    let cands = nv_rs_core::rmapi::nvml_ctrl::gsp_pmgr_legacy_policy_remap_candidates(
+        cmd,
+        params.len(),
+        orig_idx,
+        tgp_idx,
+    );
+    let mut saved = [0u8; 12];
+    let mut i = 0;
+    while i < 12 {
+        saved[i] = params[i];
+        i += 1;
+    }
+    for cand in cands.into_iter().flatten() {
+        let mut j = 1;
+        while j < 12 {
+            params[j] = saved[j];
+            j += 1;
+        }
+        params[0] = cand;
+        let retry = g.rm_control_with_copyback_staged(client, object, cmd, params);
+        if !matches!(retry, Ok((ST_NOT_SUPPORTED, _))) {
+            params[0] = orig_idx;
+            return Some((retry, cand));
+        }
+    }
+    let mut k = 0;
+    while k < 12 {
+        params[k] = saved[k];
+        k += 1;
+    }
+    None
+}
+
+/// Refreshes hwmon `power1_cap` from GSP-RM's arbitrated output (`0x2080_a61f`) immediately
+/// after a successful `0x2080_e61e` power limit change. When `from_remap` is true and no
+/// boot TGP policy was discovered yet, publishes `eff_policy_idx` only after `0x2080_a61f`
+/// returns a decodable power cap.
+#[inline(never)]
+fn sync_hwmon_after_power_limit_set(
+    node: &mut Node,
+    gpu_id: u32,
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    eff_policy_idx: u8,
+    from_remap: bool,
+) {
+    if g.gmc() || eff_policy_idx >= 32 {
+        return;
+    }
+    let mut cap = [0u8; 8];
+    cap[0] = eff_policy_idx;
+    if let Ok((0, true)) = g.rm_control_with_copyback_staged(client, object, 0x2080_a61f, &mut cap) {
+        if from_remap
+            && !g.pwr_tgp_valid
+            && nv_rs_core::gpu::hwmon_telemetry::decode_pwr_policy_limit(&cap).is_some()
+        {
+            g.pwr_tgp_policy_idx = eff_policy_idx;
+            g.pwr_tgp_valid = true;
+        }
+        sync_hwmon_from_gsp_reply(node, gpu_id, 0x2080_a61f, &cap);
+    }
+}
+
 /// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries).
 /// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
 /// present; firmware-owned kernel-side state goes via `objs::obj_free` only when `release_fw` is
@@ -2052,7 +2133,19 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
-    let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    let mut remapped_policy_idx = None;
+    if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
+        if let Some((retry, eff_idx)) =
+            try_remap_pmgr_legacy_policy(g, m.class, client, object, cmd, params)
+        {
+            // An unsent retry (`published == false`) must not replace GSP-RM's NOT_SUPPORTED.
+            if !matches!(retry, Err((_, false))) {
+                r = retry;
+                remapped_policy_idx = Some(eff_idx);
+            }
+        }
+    }
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
     // On `0x69`, GSP-RM does not copy the 4-byte input param back (`copied == false`), so return
@@ -2077,6 +2170,16 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
+    if cmd == 0x2080_e61e && m.class == 0x2080 && matches!(r, Ok((0, _))) {
+        let from_remap = remapped_policy_idx.is_some();
+        let eff_idx =
+            remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
+        sync_hwmon_after_power_limit_set(node, m.gpu, g, client, object, eff_idx, from_remap);
+        if matches!(r, Ok((0, false))) {
+            wr(top, 28, 0);
+            return Some(0);
+        }
+    }
     // The info lists whose entries are completed below require a reply so the request's data fields
     // cannot be returned as GSP-RM's answer (as `info_v2`).
     if matches!(r, Ok((0, false))) && matches!(cmd, 0x2080_1823 | 0x2080_0102) {
