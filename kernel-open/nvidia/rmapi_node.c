@@ -4291,6 +4291,33 @@ static void nv_rs_rmapi_sync_bounced_range_locked(struct nv_rs_rmapi_alloc *allo
                                                   bool for_device);
 
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
+/* Validates a kernel-accessible range and makes sure the kernel mapping
+ * exists. Caller holds `nv_rs_rmapi_alloc_lock` and has checked `external_dma`
+ * and the total-size bounds. */
+static u32 nv_rs_rmapi_kernel_range_locked(struct nv_rs_rmapi_alloc *alloc,
+                                           u64 offset, size_t length)
+{
+    u32 rc = 0;
+
+    if (length > 0) {
+        u64 start_pg = offset >> PAGE_SHIFT;
+        u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
+        int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
+                                                            end_pg - start_pg + 1);
+
+        if (pend < 0)
+            rc = NV_RS_STATUS_NO_MEMORY;
+        else if (pend > 0)
+            rc = NV_RS_STATUS_BUSY_RETRY;
+    }
+    if (!rc && !alloc->kernel) {
+        alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+        if (!alloc->kernel)
+            rc = NV_RS_STATUS_NO_MEMORY;
+    }
+    return rc;
+}
+
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -4308,22 +4335,7 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            if (length > 0) {
-                u64 start_pg = offset >> PAGE_SHIFT;
-                u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
-                int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                                    end_pg - start_pg + 1);
-
-                if (pend < 0)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-                else if (pend > 0)
-                    rc = NV_RS_STATUS_BUSY_RETRY;
-            }
-            if (!rc && !alloc->kernel) {
-                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
-                if (!alloc->kernel)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-            }
+            rc = nv_rs_rmapi_kernel_range_locked(alloc, offset, length);
             if (!rc && length > 0) {
                 struct nv_rs_dma_sync_ctx sync_ctx = {
                     .offset = offset,
@@ -4385,22 +4397,7 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
         if (offset > total || length > total - offset) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            if (length > 0) {
-                u64 start_pg = offset >> PAGE_SHIFT;
-                u64 end_pg = (offset + (u64)length - 1) >> PAGE_SHIFT;
-                int pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                                    end_pg - start_pg + 1);
-
-                if (pend < 0)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-                else if (pend > 0)
-                    rc = NV_RS_STATUS_BUSY_RETRY;
-            }
-            if (!rc && !alloc->kernel) {
-                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
-                if (!alloc->kernel)
-                    rc = NV_RS_STATUS_NO_MEMORY;
-            }
+            rc = nv_rs_rmapi_kernel_range_locked(alloc, offset, length);
             if (!rc && length > 0) {
                 struct nv_rs_dma_sync_ctx sync_ctx = {
                     .offset = offset,
