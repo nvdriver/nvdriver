@@ -40,6 +40,12 @@ fn check(bytes: &[u8], expected: usize) -> Result<(), WireError> { if bytes.len(
 #[repr(transparent)]
 pub struct NvStatus(pub u32);
 impl NvStatus { pub const OK: Self = Self(0); pub const INVALID_ARGUMENT: Self = Self(0x1f); pub const INVALID_CLASS: Self = Self(0x22); pub const INVALID_LOCK_STATE: Self = Self(0x2f); pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a); pub const NOT_SUPPORTED: Self = Self(0x56); pub const STATE_IN_USE: Self = Self(0x63); }
+/// A BAR1 window lease. `offset` is within BAR1, `io_phys` the bus address the
+/// kernel mapping uses, and `bytes` the leased length. The C caller stores it and
+/// hands it back verbatim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Bar1Lease { pub gpu: u32, pub offset: u64, pub io_phys: u64, pub bytes: u64 }
 pub const RM_CONTROL_IOCTL: u32 = 0xc020462a;
 pub const RM_ALLOC_IOCTL: u32 = 0xc030462b;
 pub const RM_FREE_IOCTL: u32 = 0xc0104629;
@@ -130,7 +136,14 @@ def render_source() -> str:
             f'let mut out=[0;{n}]; value.encode(&mut out).unwrap(); '
             f'assert_eq!({name}::decode(&out).unwrap(),value);'
         )
-    code += ['}', '}']
+    code += ['}', '#[test] fn bar1_lease_layout() {',
+             'assert_eq!(size_of::<Bar1Lease>(),32);',
+             'assert_eq!(align_of::<Bar1Lease>(),8);',
+             'assert_eq!(offset_of!(Bar1Lease,gpu),0);',
+             'assert_eq!(offset_of!(Bar1Lease,offset),8);',
+             'assert_eq!(offset_of!(Bar1Lease,io_phys),16);',
+             'assert_eq!(offset_of!(Bar1Lease,bytes),24);',
+             '}', '}']
     return re.sub(r'\*1(?!\d)', '', '\n'.join(code)) + '\n'
 
 

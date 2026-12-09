@@ -44,7 +44,6 @@ pub struct Bar1Lease {
     pub io_phys: u64,
     pub bytes: u64,
 }
-
 pub const RM_CONTROL_IOCTL: u32 = 0xc020462a;
 pub const RM_ALLOC_IOCTL: u32 = 0xc030462b;
 pub const RM_FREE_IOCTL: u32 = 0xc0104629;
@@ -794,5 +793,14 @@ mod tests {
         let mut out = [0; 16];
         value.encode(&mut out).unwrap();
         assert_eq!(RmFree::decode(&out).unwrap(), value);
+    }
+    #[test]
+    fn bar1_lease_layout() {
+        assert_eq!(size_of::<Bar1Lease>(), 32);
+        assert_eq!(align_of::<Bar1Lease>(), 8);
+        assert_eq!(offset_of!(Bar1Lease, gpu), 0);
+        assert_eq!(offset_of!(Bar1Lease, offset), 8);
+        assert_eq!(offset_of!(Bar1Lease, io_phys), 16);
+        assert_eq!(offset_of!(Bar1Lease, bytes), 24);
     }
 }
