@@ -373,11 +373,22 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    /// Flushes dirty L2 lines and invalidates L2 sysmem lines on GA10x+ GSP GPUs (MMU v3 GPUs wait
+    /// the GH100 clean and sysmem-invalidate tickets; static evidence only)
+    /// (`memdescFree` -> `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`),
+    /// and updates the C counter.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        let ok = crate::ga10x::flush_l2_sysmem(gpu);
+        // The EDU guest build has no GA10x GPU (`ga10x` is cfg'd out): nothing to flush.
+        #[cfg(nv_rs_edu_guest)]
+        let ok = {
+            let _ = gpu;
+            true
+        };
         // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+        unsafe { nv_rs_rmapi_os_flush_gpu_cache() };
+        ok
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
@@ -1355,6 +1366,12 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_mark_abandoned_for_alloc(alloc_ptr: *mut c_void) -> u64 {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::mark_abandoned_for_alloc(slots.as_mut_slice(), alloc_ptr as usize) as u64
 }
 
 #[unsafe(no_mangle)]

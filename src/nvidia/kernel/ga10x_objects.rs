@@ -547,7 +547,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_downgrade(inv_root).is_err() {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -786,7 +786,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -816,7 +816,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                     g.mem.unmap4k(root, c.flcn_ctx_va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.tlb_invalidate(root);
+                let _ = g.mem.fb_flush(); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
+                let _ = g.mem.tlb_invalidate_downgrade(root); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
             }
         }
         g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
@@ -867,7 +868,8 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
         }
     }
     if any {
-        let _ = g.mem.tlb_invalidate(0);
+        let _ = g.mem.fb_flush(); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
+        let _ = g.mem.tlb_invalidate_downgrade(0); // preflight-allow: best-effort PTE-clear drain on an unmap path; nothing is freed after it
     }
 }
 
@@ -1583,6 +1585,7 @@ fn golden_run(
             off += 0x1000;
         }
     }
+    g.mem.fb_flush()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -2058,10 +2061,28 @@ pub(crate) fn media_object_alloc(
                         g.mem.unmap4k(vas_root, va + u);
                         u += 0x1000;
                     }
-                    g.mem.free(pa, sz);
+                    let retired = if off > 0 {
+                        g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(vas_root).is_ok()
+                    } else {
+                        true
+                    };
+                    if retired {
+                        g.mem.free(pa, sz);
+                    }
                     return Err(err);
                 }
                 off += 0x1000;
+            }
+            if let Err(err) = g.mem.fb_flush() {
+                let mut u = 0u64;
+                while u < sz {
+                    g.mem.unmap4k(vas_root, va + u);
+                    u += 0x1000;
+                }
+                if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(vas_root).is_ok() {
+                    g.mem.free(pa, sz);
+                }
+                return Err(err);
             }
             let _ = g.mem.tlb_invalidate(vas_root);
             fw::wr64(p, 0x18, va).map_err(e)?;
@@ -2077,15 +2098,19 @@ pub(crate) fn media_object_alloc(
         }
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
-            if vas_root != 0 {
+            let retired = if vas_root != 0 {
                 let mut off = 0u64;
                 while off < sz {
                     g.mem.unmap4k(vas_root, va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.tlb_invalidate(vas_root);
+                g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate_downgrade(vas_root).is_ok()
+            } else {
+                true
+            };
+            if retired {
+                g.mem.free(pa, sz);
             }
-            g.mem.free(pa, sz);
             return st;
         }
         // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)

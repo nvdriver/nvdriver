@@ -306,6 +306,12 @@ impl Regs {
         v
     }
 
+    /// Like `rd`, but `None` when the BAR0 read itself failed (not just a value of all ones).
+    pub fn try_rd(&self, a: u32) -> Option<u32> {
+        let mut v = u32::MAX;
+        (unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) } == 0).then_some(v)
+    }
+
     pub fn wr(&self, a: u32, v: u32) {
         unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), v) };
     }
@@ -2254,7 +2260,8 @@ impl Ga10xGsp {
                 }
             }
             function::EVENT_RC_TRIGGERED => {
-                // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
+                // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi,
+                // mmuFaultType (+0x24), bCallbackNeeded (+0x28), rcJournalBufferSize (+0x2c), rcJournalBuffer (+0x30).
                 if n >= 0x2c {
                     let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
                     self.error(
@@ -2264,6 +2271,62 @@ impl Ga10xGsp {
                         r(16),
                         r(32) << 32 | r(28),
                     );
+                    let jsz = if n >= 0x30 {
+                        fw::rd32(p, 0x2c).unwrap_or(0) as usize
+                    } else {
+                        0
+                    };
+                    self.error(
+                        b"GSP-RM: RC detail (level, scope, fault_type, journal_bytes)\0",
+                        r(12),
+                        r(20),
+                        r(36),
+                        jsz as u64,
+                    );
+                    if n > 0x30 && jsz > 0 {
+                        let avail = (n - 0x30).min(jsz);
+                        let jb = &p[0x30..0x30 + avail];
+                        // Record = RmRCCommonJournal_RECORD (40 B) + RmRcDiag_RECORD (28 B + 200*16 B), 8-byte aligned = 3272 B.
+                        const COMMON_SZ: usize = 40;
+                        const DIAG_HDR: usize = 28;
+                        const REC_STRIDE: usize = 3272;
+                        let mut off = 0usize;
+                        let mut rec_i = 0u64;
+                        while off + COMMON_SZ + DIAG_HDR <= jb.len() && rec_i < 4 {
+                            let d = &jb[off + COMMON_SZ..];
+                            let rec_type = u64::from(fw::rd16(d, 8).unwrap_or(0));
+                            let flags = u64::from(fw::rd32(d, 12).unwrap_or(0));
+                            let count = fw::rd16(d, 16).unwrap_or(0) as usize;
+                            self.error(
+                                b"GSP-RM: RC diag rec (idx, type, flags, count)\0",
+                                rec_i,
+                                rec_type,
+                                flags,
+                                count as u64,
+                            );
+                            let max_entries = ((d.len().saturating_sub(DIAG_HDR)) / 16)
+                                .min(count)
+                                .min(200);
+                            for j in 0..max_entries {
+                                let eo = DIAG_HDR + j * 16;
+                                let roff = u64::from(fw::rd32(d, eo).unwrap_or(0));
+                                let rtag = u64::from(fw::rd32(d, eo + 4).unwrap_or(0));
+                                let rval = u64::from(fw::rd32(d, eo + 8).unwrap_or(0));
+                                let rattr = u64::from(fw::rd32(d, eo + 12).unwrap_or(0));
+                                if roff < 0x10_0000 && (roff != 0 || rval != 0) {
+                                    self.error(
+                                        b"GSP-RM: RC diag pbdma (off, tag, val, attr)\0",
+                                        roff,
+                                        rtag,
+                                        rval,
+                                        rattr,
+                                    );
+                                }
+                            }
+                            off += REC_STRIDE;
+                            rec_i += 1;
+                        }
+                    }
                 }
             }
             function::EVENT_MMU_FAULT_QUEUED => {

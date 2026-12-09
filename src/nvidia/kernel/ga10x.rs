@@ -2018,6 +2018,24 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines for published GA10x GPU
+/// `gpu_id` (caller holds the RM API node mutex; shared-ref only so it never aliases a `&mut`).
+/// Returns `true` when the flush completed (or no active GA10x slot owns `gpu_id`). On MMU v3
+/// (Hopper and later) the L2 clean and sysmem-invalidate tickets are awaited (static evidence
+/// only; see `Ga10xMem::flush_l2_sysmem`).
+pub(crate) fn flush_l2_sysmem(gpu_id: u32) -> bool {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                return unsafe { &*p }.mem.flush_l2_sysmem().is_ok();
+            }
+            return true;
+        }
+    }
+    true
+}
+
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
 pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
     for s in SLOTS.iter() {

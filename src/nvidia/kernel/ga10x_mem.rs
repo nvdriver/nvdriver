@@ -270,14 +270,19 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
-    /// updated instance memory and page tables immediately before `tlb_invalidate()`.
+    /// Drains any posted BAR1 WC writes (matching `kbusFlushSingle_GV100` `BUS_FLUSH_VIDEO_MEMORY`)
+    /// or BAR0 PRAMIN writes (`BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`) and pulses
+    /// `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so GSP-RM, Display FE, and GPU engines observe
+    /// updated instance memory, zeroed VRAM, and page tables before consumption or `tlb_invalidate()`.
     /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
     pub fn fb_flush(&self) -> Result<(), i32> {
+        let mut bar1_drained = false;
         if self.pt_wc {
             let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+            bar1_drained = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) } == 0;
+        }
+        if !bar1_drained {
+            let _ = self.regs.rd(PRAMIN);
         }
         self.regs.wr(0x7_0000, 1);
         for _ in 0..1000 {
@@ -286,6 +291,34 @@ impl Ga10xMem {
             }
         }
         Err(ETIMEDOUT)
+    }
+
+    /// Writes back dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada
+    /// (`kmemsysCacheOp_GM200` + `kmemsysWriteL2SysmemInvalidateReg_TU102`).
+    /// On MMU v3 (GH100/GB10x/GB20x) the `NV_UFLUSH_L2_*` registers are not used: this follows
+    /// `_nv041574rm` (the v3 `kmemsysCacheOp`, evict sysmem) via `fw::flush_l2_sysmem_gh100`, waiting
+    /// the `0x10f810` clean ticket then the `0xb80f10` sysmem-invalidate ticket after `fb_flush()`
+    /// (evidence: `reports/ga10x-v3-l2-flush-rea/`, static objdump only, no hardware oracle).
+    /// Caveat: the original v3 pre-flush is kbus vfunc +0x398 (GSP control `0x20800a70` on most
+    /// Hopper/Blackwell), which `fb_flush()` (BAR0 `0x70000`) is not proven equal to.
+    #[inline(never)]
+    pub fn flush_l2_sysmem(&self) -> Result<(), i32> {
+        if self.v3 {
+            return fw::flush_l2_sysmem_gh100(
+                200_000,
+                ETIMEDOUT,
+                EIO,
+                || self.fb_flush(),
+                |reg| self.regs.try_rd(reg),
+            );
+        }
+        fw::flush_l2_sysmem_tu102(
+            200_000,
+            ETIMEDOUT,
+            || self.fb_flush(),
+            |reg, val| self.regs.wr(reg, val),
+            |reg| self.regs.rd(reg),
+        )
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -493,7 +526,7 @@ impl Ga10xMem {
                     self.int_used += (n as u64) << 12;
                     self.int_peak = self.int_peak.max(self.int_used);
                     let pa = self.int_floor + ((i as u64) << 12);
-                    if self.fill(pa, 0, (n as u64) << 12).is_err() {
+                    if self.fill(pa, 0, (n as u64) << 12).is_err() || self.fb_flush().is_err() {
                         self.free(pa, size);
                         return None;
                     }
@@ -564,13 +597,25 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB) for PTE upgrades.
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
-        } else {
-            VfTlbInvalidate::VideoPdb(pdb)
+        self.tlb_invalidate_inner(pdb, false)
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) for PTE downgrades/unmaps/teardown, setting
+    /// `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` (`kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+    #[inline(never)]
+    pub fn tlb_invalidate_downgrade(&self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_inner(pdb, true)
+    }
+
+    fn tlb_invalidate_inner(&self, pdb: u64, downgrade: bool) -> Result<(), i32> {
+        let command = match (pdb == 0, downgrade) {
+            (true, false) => fw::VfTlbInvalidate::AllPdbs,
+            (false, false) => fw::VfTlbInvalidate::VideoPdb(pdb),
+            (true, true) => fw::VfTlbInvalidate::AllPdbsDowngrade,
+            (false, true) => fw::VfTlbInvalidate::VideoPdbDowngrade(pdb),
         };
         command.issue(
             || self.invalidate_wait(),
@@ -740,12 +785,13 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         let r = self
-            .update_bar1_root(root, entry, turing)
+            .fb_flush()
+            .and_then(|()| self.update_bar1_root(root, entry, turing))
             .and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
             let rollback = self.update_bar1_root(root, old, turing);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if rollback.is_ok() {
+            if self.fb_flush().is_ok() && rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
@@ -797,13 +843,14 @@ impl Ga10xMem {
     /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
-        fw::zero_vram_range(
+        fw::zero_vram_range_and_flush(
             phys,
             bytes,
             self.bar1_mapped,
             EINVAL,
             |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
             |at, len| self.fill(at, 0, len),
+            || self.fb_flush(),
         )
     }
 
@@ -1342,7 +1389,7 @@ impl Ga10xMem {
     }
 
     /// Variant of [`Self::map4k_range_sysmem`] programming explicit MMU v2 `read_only` (bit 6)
-    /// and `volatile` (bit 3) PTE attributes.
+    /// and `volatile` (bit 3) PTE attributes with coherent (`SYS_COH`) aperture.
     #[allow(dead_code)]
     #[inline(never)]
     pub fn map4k_range_sysmem_flags(
@@ -1354,12 +1401,14 @@ impl Ga10xMem {
         read_only: bool,
         volatile: bool,
     ) -> Result<(), i32> {
-        self.map4k_range_sysmem_flags_tracked(root, va, dmas, kind, read_only, volatile)
+        self.map4k_range_sysmem_flags_tracked(root, va, dmas, kind, read_only, volatile, true)
             .map_err(|(e, _)| e)
     }
 
-    /// Like [`Self::map4k_range_sysmem_flags`], returning `Err((errno, written_pages))` on failure
-    /// where `written_pages` is the exact count of pages whose PTEs were written before the error.
+    /// Like [`Self::map4k_range_sysmem_flags`], with explicit `coherent` aperture selection
+    /// (`SYS_COH = 2` vs `SYS_NONCOH = 3`, matching 580.95.05 `virt_mem_allocator_gm107.c:1343`)
+    /// and returning `Err((errno, written_pages))` on failure where `written_pages` is the exact
+    /// count of pages whose PTEs were written before the error.
     #[inline(never)]
     pub fn map4k_range_sysmem_flags_tracked(
         &mut self,
@@ -1369,8 +1418,10 @@ impl Ga10xMem {
         kind: u8,
         read_only: bool,
         volatile: bool,
+        coherent: bool,
     ) -> Result<(), (i32, u64)> {
-        let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
+        let aperture = if coherent { 2u64 } else { 3u64 };
+        let mut flags = 1u64 | (aperture << 1) | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
         }

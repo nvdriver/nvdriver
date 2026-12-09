@@ -809,6 +809,7 @@ bool nv_rs_dma_reg_entry_at(size_t idx, void **out_alloc_ptr, void **out_dev_ptr
                             void **out_dm_ptr, bool *out_needs_sync);
 void *nv_rs_dma_reg_remove(void *alloc_ptr, u32 gpu_id, void *dev_ptr);
 void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr);
+u64 nv_rs_dma_reg_mark_abandoned_for_alloc(void *alloc_ptr);
 void *nv_rs_dma_reg_pop_for_dev(void *dev_ptr);
 void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *dm_ptr, void *ctx), void *ctx);
 
@@ -3858,11 +3859,10 @@ void nv_rs_rmapi_os_abandon_pages(u64 token)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_alloc_reg_abandon(token);
-    /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
-     * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
-     * buffers while the GPU may still write through them. */
-    while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
-        maps++;
+    /* Keep the allocation's DMA maps marked abandoned in the registry so alias admission checks
+     * still see the installed mappings, while nv_rs_rmapi_allocs_unmap_dev skips unmapping them
+     * or freeing their bounce buffers while the GPU may still write through them. */
+    maps = alloc ? nv_rs_dma_reg_mark_abandoned_for_alloc(alloc) : 0;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (alloc)
         pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
@@ -6727,6 +6727,18 @@ u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *add
         *address = (u64)page_to_phys(alloc->pages[page_index]) + page_offset;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
+}
+
+bool nv_rs_rmapi_os_pages_kernel_uc(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    bool uc;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    uc = alloc && alloc->kernel_uc;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return uc;
 }
 
 /* os_match_mmap_offset: the page of the allocation at this physical address. */

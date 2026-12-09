@@ -202,6 +202,8 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 pub enum VfTlbInvalidate {
     AllPdbs,
     VideoPdb(u64),
+    AllPdbsDowngrade,
+    VideoPdbDowngrade(u64),
     TuringBar1(u64),
 }
 
@@ -215,12 +217,12 @@ impl VfTlbInvalidate {
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
-        const TRIGGER_ALL_VA: u32 = 0x8000_0001;
-        const ALL_PDBS: u32 = 1 << 1;
 
         let (pdb, command) = match self {
-            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
+            Self::AllPdbs => (None, mmu_invalidate_reg_val(true, false)),
+            Self::VideoPdb(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, false)),
+            Self::AllPdbsDowngrade => (None, mmu_invalidate_reg_val(true, true)),
+            Self::VideoPdbDowngrade(pdb) => (Some(pdb), mmu_invalidate_reg_val(false, true)),
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
         };
         wait()?;
@@ -269,6 +271,128 @@ pub fn zero_vram_range<E>(
     }
     if at < end {
         bar0_fill(at, end - at)?;
+    }
+    Ok(())
+}
+
+/// Zeroes `[phys, phys + bytes)` via [`zero_vram_range`] and, when `bytes > 0`, flushes
+/// the GPU framebuffer (`NV_UFLUSH_FB_FLUSH`) before returning so GSP-RM and GPU engines
+/// never race with posted BAR1/PRAMIN zero writes.
+pub fn zero_vram_range_and_flush<E>(
+    phys: u64,
+    bytes: u64,
+    bar1_mapped: u64,
+    einval: E,
+    bar1_zero: impl FnMut(u64, u64) -> bool,
+    bar0_fill: impl FnMut(u64, u64) -> core::result::Result<(), E>,
+    mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    zero_vram_range(phys, bytes, bar1_mapped, einval, bar1_zero, bar0_fill)?;
+    if bytes > 0 {
+        fb_flush()?;
+    }
+    Ok(())
+}
+
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` (`dev_flush.h`, `kmemsysCacheOp_GM200`).
+pub const NV_UFLUSH_L2_FLUSH_DIRTY: u32 = 0x7_0010;
+/// `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (`tu102/dev_vm.h`, `kmemsysWriteL2SysmemInvalidateReg_TU102`).
+pub const NV_VF_PRIV_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0000 + 0x0f00;
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_SYS_MEMBAR_TRUE` (bit 6, `kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+pub const VF_MMU_INVALIDATE_SYS_MEMBAR: u32 = 1 << 6;
+/// `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_ACK_GLOBALLY` (bits 8:7 = 1, `kgmmuSetTlbInvalidateMembarWarParameters_TU102`).
+pub const VF_MMU_INVALIDATE_ACK_GLOBALLY: u32 = 1 << 7;
+
+/// Builds the `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` trigger word matching
+/// `kgmmuInvalidateTlb_GM107` + `kgmmuSetTlbInvalidateMembarWarParameters_TU102`:
+/// sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` on PTE downgrades/unmaps/teardown.
+pub const fn mmu_invalidate_reg_val(all_pdb: bool, downgrade: bool) -> u32 {
+    let mut v = (1u32 << 31) | 1; // TRIGGER | ALL_VA
+    if all_pdb {
+        v |= 1 << 1; // ALL_PDB
+    }
+    if downgrade {
+        v |= VF_MMU_INVALIDATE_SYS_MEMBAR | VF_MMU_INVALIDATE_ACK_GLOBALLY;
+    }
+    v
+}
+
+/// Flushes dirty GPU L2 lines and invalidates clean L2 sysmem lines on Turing/Ampere/Ada,
+/// matching 580.178.04 `kmemsysCacheOp_GM200(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)`
+/// (promoted to `FB_CACHE_EVICT`) + `kmemsysDoCacheOp_GM107` + `kmemsysWriteL2SysmemInvalidateReg_TU102`:
+/// 1. `kbusSendSysmembar` (`fb_flush`),
+/// 2. `NV_UFLUSH_L2_FLUSH_DIRTY` (`0x70010`) = `1`, poll `PENDING|OUTSTANDING` (`& 3 == 0`),
+/// 3. `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (`0xb80f00`) = `1`, poll `& 3 == 0`.
+pub fn flush_l2_sysmem_tu102<E>(
+    poll_limit: u32,
+    etimedout: E,
+    mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
+    mut wr32: impl FnMut(u32, u32),
+    mut rd32: impl FnMut(u32) -> u32,
+) -> core::result::Result<(), E> {
+    fb_flush()?;
+    for reg in [NV_UFLUSH_L2_FLUSH_DIRTY, NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+        wr32(reg, 1);
+        let mut done = false;
+        for _ in 0..poll_limit {
+            if rd32(reg) & 3 == 0 {
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            return Err(etimedout);
+        }
+    }
+    Ok(())
+}
+
+/// GH100+ (MMU v3) L2 maintenance ticket registers `(issue, status)` read by `_nv041587rm`
+/// (`kmemsysCacheOp` poller, 580.178.04): the L2 clean (`0x10f810`/`0x10f814`) and the sysmem
+/// invalidate (`NV_VF_PRIV_L2_SYSMEM_INVALIDATE_ISSUE` = VF base `0xb80000` + `0xf10`/`0xf14`).
+pub const GH100_L2_CLEAN_TICKET: (u32, u32) = (0x10_f810, 0x10_f814);
+pub const GH100_L2_SYSMEM_INV_TICKET: (u32, u32) = (0xb8_0000 + 0xf10, 0xb8_0000 + 0xf14);
+
+/// One `_nv041587rm` ticket wait: read `issue` (no write; the read returns the ticket), then poll
+/// `status` until bit 31 is clear or the 31-bit distance `first - status` exceeds `0x8c`.
+fn gh100_wait_ticket(
+    poll_limit: u32,
+    (issue, status): (u32, u32),
+    rd32: &mut impl FnMut(u32) -> Option<u32>,
+) -> core::result::Result<(), Gh100TicketError> {
+    // A failed read (`None`) is never completion: freeing pages after a lost read could free pages L2 still uses.
+    let first = rd32(issue).ok_or(Gh100TicketError::Read)? & 0x7fff_ffff;
+    for _ in 0..poll_limit {
+        let st = rd32(status).ok_or(Gh100TicketError::Read)?;
+        if st & 0x8000_0000 == 0 || first.wrapping_sub(st & 0x7fff_ffff) & 0x7fff_ffff > 0x8c {
+            return Ok(());
+        }
+    }
+    Err(Gh100TicketError::Timeout)
+}
+
+enum Gh100TicketError {
+    Read,
+    Timeout,
+}
+
+/// GH100+/GB10x/GB20x sysmem `FB_CACHE_EVICT`: `_nv041574rm` (`kmemsysCacheOp` for MMU v3) =
+/// pre-flush (`fb_flush`; not proven identical to the original kbus +0x398 pre-flush), then the
+/// L2 clean ticket (`0x10f810`) and the sysmem invalidate ticket (`0xb80f10`), in that order.
+pub fn flush_l2_sysmem_gh100<E: Copy>(
+    poll_limit: u32,
+    etimedout: E,
+    eio: E,
+    mut fb_flush: impl FnMut() -> core::result::Result<(), E>,
+    mut rd32: impl FnMut(u32) -> Option<u32>,
+) -> core::result::Result<(), E> {
+    fb_flush()?;
+    for t in [GH100_L2_CLEAN_TICKET, GH100_L2_SYSMEM_INV_TICKET] {
+        match gh100_wait_ticket(poll_limit, t, &mut rd32) {
+            Ok(()) => {}
+            Err(Gh100TicketError::Read) => return Err(eio),
+            Err(Gh100TicketError::Timeout) => return Err(etimedout),
+        }
     }
     Ok(())
 }
@@ -2032,7 +2156,7 @@ pub fn write_system_info(out: &mut [u8], s: &SystemInfo) -> Result<()> {
     )?;
     wr32(out, 0x60, u32::from(s.revision))?;
     wr8(out, 0x68, s.oor_arch)?; // oorArch
-    wr64(out, 0x70, 1)?; // clPdbProperties bit 0 (PDB_PROP_CL_PCIE_CONFIG_ACCESSIBLE)
+    wr64(out, 0x70, (1u64 << 0) | (1u64 << 32))?; // clPdbProperties: PCIE_CONFIG_ACCESSIBLE | IO_COHERENT
     wr8(out, 0x7c, u8::from(s.behind_bridge))?; // bGpuBehindBridge
     wr8(out, 0x7d, u8::from(s.flr_supported))?; // bFlrSupported
     wr8(out, 0x7e, u8::from(s.bar0_64b))?; // b64bBar0Supported
@@ -3122,7 +3246,7 @@ mod tests {
         assert_eq!(rd64(&buf, 0x20).unwrap(), s.bdf);
         assert_eq!(rd32(&buf, 0x50).unwrap(), 0x09_2000);
         assert_eq!(rd32(&buf, 0x54).unwrap(), 0x1000);
-        assert_eq!(rd64(&buf, 0x70).unwrap(), 1);
+        assert_eq!(rd64(&buf, 0x70).unwrap(), (1u64 << 0) | (1u64 << 32));
         assert_eq!(buf[0x7c], 1);
         assert_eq!(buf[0x7d], 1);
         assert_eq!(buf[0x7e], 1);
@@ -3622,6 +3746,91 @@ mod tests {
             ),
             Err(-110)
         );
+    }
+
+    #[test]
+    fn zero_vram_range_and_flush_orders_flush_after_zeroing_and_fails_closed() {
+        const MIB: u64 = 1 << 20;
+        let events = core::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            zero_vram_range_and_flush(
+                255 * MIB,
+                2 * MIB,
+                256 * MIB,
+                -22i32,
+                |at, len| {
+                    events.borrow_mut().push(("bar1", at, len));
+                    true
+                },
+                |at, len| {
+                    events.borrow_mut().push(("bar0", at, len));
+                    Ok(())
+                },
+                || {
+                    events.borrow_mut().push(("flush", 0, 0));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            events.into_inner(),
+            vec![
+                ("bar1", 255 * MIB, MIB),
+                ("bar0", 256 * MIB, MIB),
+                ("flush", 0, 0),
+            ]
+        );
+
+        // Zero-length range must not issue a spurious FB flush.
+        let mut flushed = false;
+        assert_eq!(
+            zero_vram_range_and_flush(
+                0,
+                0,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(()),
+                || {
+                    flushed = true;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert!(!flushed);
+
+        // Flush timeout fails closed; zeroing error skips flush.
+        assert_eq!(
+            zero_vram_range_and_flush(
+                0,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Ok(()),
+                || Err(-110i32),
+            ),
+            Err(-110)
+        );
+        let mut flushed_on_err = false;
+        assert_eq!(
+            zero_vram_range_and_flush(
+                256 * MIB,
+                0x1000,
+                256 * MIB,
+                -22i32,
+                |_, _| true,
+                |_, _| Err(-5i32),
+                || {
+                    flushed_on_err = true;
+                    Ok(())
+                },
+            ),
+            Err(-5)
+        );
+        assert!(!flushed_on_err);
     }
 
     #[test]
@@ -4319,5 +4528,149 @@ mod tests {
         assert!(jt_sbios_caps_enabled((0x200 << 20) | 1));
         assert!(!jt_sbios_caps_enabled(0x103 << 20));
         assert!(!jt_sbios_caps_enabled((0x100 << 20) | 1));
+    }
+
+    #[test]
+    fn flush_l2_sysmem_gh100_orders_tickets_and_completion_rules() {
+        // clean ticket first, issue read before status read, bit31 clear completes at once
+        let mut log = [0u32; 8];
+        let mut n = 0;
+        let r = flush_l2_sysmem_gh100(
+            4,
+            -110i32,
+            -5i32,
+            || Ok(()),
+            |reg| {
+                log[n] = reg;
+                n += 1;
+                Some(0)
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(&log[..n], &[0x10_f810, 0x10_f814, 0xb8_0f10, 0xb8_0f14]);
+        // bit31 set but distance > 0x8c completes
+        let r = flush_l2_sysmem_gh100(
+            4,
+            -110i32,
+            -5i32,
+            || Ok(()),
+            |reg| match reg {
+                0x10_f810 | 0xb8_0f10 => Some(0x1000),
+                _ => Some(0x8000_0000 | 0x0100), // 0x1000-0x100 = 0xf00 > 0x8c
+            },
+        );
+        assert_eq!(r, Ok(()));
+        // bit31 set and distance <= 0x8c polls until timeout
+        let mut polls = 0;
+        let r = flush_l2_sysmem_gh100(
+            3,
+            -110i32,
+            -5i32,
+            || Ok(()),
+            |reg| match reg {
+                0x10_f810 => Some(0x1000),
+                0x10_f814 => {
+                    polls += 1;
+                    Some(0x8000_0000 | 0x0fc0) // distance 0x40
+                }
+                _ => Some(0),
+            },
+        );
+        assert_eq!(r, Err(-110));
+        assert_eq!(polls, 3);
+        // pre-flush failure stops before any ticket read
+        let mut reads = 0;
+        let r = flush_l2_sysmem_gh100(
+            3,
+            -110i32,
+            -5i32,
+            || Err(-7),
+            |_| {
+                reads += 1;
+                Some(0)
+            },
+        );
+        assert_eq!(r, Err(-7));
+        assert_eq!(reads, 0);
+        // a failed status read is an error, never completion (would free pages L2 still uses)
+        let r = flush_l2_sysmem_gh100(
+            4,
+            -110i32,
+            -5i32,
+            || Ok(()),
+            |reg| (reg != 0x10_f814).then_some(0x1000),
+        );
+        assert_eq!(r, Err(-5));
+        // a failed issue read is an error too
+        let r = flush_l2_sysmem_gh100(4, -110i32, -5i32, || Ok(()), |_| None);
+        assert_eq!(r, Err(-5));
+    }
+
+    #[test]
+    fn flush_l2_sysmem_tu102_matches_580_order_and_polls() {
+        use core::cell::RefCell;
+
+        let ops = RefCell::new(std::vec::Vec::new());
+        let mut dirty_polls = 2u32;
+        let mut inval_polls = 1u32;
+        let r = flush_l2_sysmem_tu102(
+            16,
+            -110i32,
+            || {
+                ops.borrow_mut().push(("fb_flush", 0u32, 0u32));
+                Ok(())
+            },
+            |reg, val| ops.borrow_mut().push(("w", reg, val)),
+            |reg| {
+                let v = match reg {
+                    NV_UFLUSH_L2_FLUSH_DIRTY if dirty_polls > 0 => {
+                        dirty_polls -= 1;
+                        if dirty_polls == 1 {
+                            3
+                        } else {
+                            2
+                        }
+                    }
+                    NV_VF_PRIV_L2_SYSMEM_INVALIDATE if inval_polls > 0 => {
+                        inval_polls -= 1;
+                        1
+                    }
+                    _ => 0,
+                };
+                ops.borrow_mut().push(("r", reg, v));
+                v
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            *ops.borrow(),
+            std::vec![
+                ("fb_flush", 0, 0),
+                ("w", NV_UFLUSH_L2_FLUSH_DIRTY, 1),
+                ("r", NV_UFLUSH_L2_FLUSH_DIRTY, 3),
+                ("r", NV_UFLUSH_L2_FLUSH_DIRTY, 2),
+                ("r", NV_UFLUSH_L2_FLUSH_DIRTY, 0),
+                ("w", NV_VF_PRIV_L2_SYSMEM_INVALIDATE, 1),
+                ("r", NV_VF_PRIV_L2_SYSMEM_INVALIDATE, 1),
+                ("r", NV_VF_PRIV_L2_SYSMEM_INVALIDATE, 0),
+            ]
+        );
+
+        let timed_out = flush_l2_sysmem_tu102(3, -110i32, || Ok(()), |_, _| {}, |_| 1);
+        assert_eq!(timed_out, Err(-110));
+    }
+
+    #[test]
+    fn mmu_invalidate_reg_val_sets_membar_and_ack_on_downgrade() {
+        assert_eq!(mmu_invalidate_reg_val(false, false), (1u32 << 31) | 1);
+        assert_eq!(mmu_invalidate_reg_val(true, false), (1u32 << 31) | 3);
+        assert_eq!(
+            mmu_invalidate_reg_val(false, true),
+            (1u32 << 31) | 1 | (1 << 6) | (1 << 7)
+        );
+        assert_eq!(
+            mmu_invalidate_reg_val(true, true),
+            (1u32 << 31) | 3 | (1 << 6) | (1 << 7)
+        );
     }
 }
