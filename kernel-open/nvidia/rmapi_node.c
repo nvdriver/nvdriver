@@ -904,8 +904,8 @@ struct nv_rs_rmapi_alloc {
      * a user mapping of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
      * the pages' attribute stays their allocation's. */
     bool kernel_uc;
-    /* GPU L2 sysmem eviction failed on release: pages may still have dirty GPU cache lines and
-     * must be leaked (never pooled or returned to the page allocator). */
+    /* GPU L2 sysmem eviction failed on release: pages may still have dirty GPU cache lines, so
+     * they and their DMA maps are leaked (never unmapped, pooled or returned to the page allocator). */
     bool l2_evict_failed;
     /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each once
      * however many areas of the range map it and holding one use until this record is destroyed, so none restores
@@ -2732,6 +2732,18 @@ static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 coun
 /* Drops one use of a shared-file extent's charge (nv_rs_rmapi_pin_charge). */
 static void nv_rs_rmapi_shared_release(int extent);
 
+/* Takes `alloc`'s DMA maps out of the registry without unmapping them, device reference included: neither the
+ * device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may then unmap them or free their bounce buffers
+ * while the GPU may still write through them. The caller holds `nv_rs_rmapi_alloc_lock`. Returns how many maps. */
+static u64 nv_rs_rmapi_keep_dma_maps_locked(struct nv_rs_rmapi_alloc *alloc)
+{
+    u64 maps = 0;
+
+    while (nv_rs_dma_reg_pop_for_alloc(alloc))
+        maps++;
+    return maps;
+}
+
 /* `charge` is what the record held of the budget (nv_rs_alloc_reg_put_ptr, nv_rs_alloc_reg_mark_freed_and_put,
  * nv_rs_alloc_reg_pop_any). It is released last, after the pages it paid for are pooled or freed: the record leaves
  * the registry before its pages are back, and a page that is in neither the budget nor the pool would let an
@@ -2778,6 +2790,28 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         }
         return;
     }
+    if (alloc->l2_evict_failed) {
+        u64 maps;
+
+        /* GPU L2 eviction failed while releasing GPU-cacheable system memory: dirty lines may still be written
+         * back through this allocation's DMA addresses. Its DMA maps leave the registry still mapped, device
+         * reference included, as nv_rs_rmapi_os_abandon_pages keeps them: unmapping them here would release IOMMU
+         * IOVAs and SWIOTLB bounce slots the GPU may still write. The pages (or coherent buffer) stay allocated
+         * with them; only the record and its charge go. */
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        maps = nv_rs_rmapi_keep_dma_maps_locked(alloc);
+        sorted_charge = alloc->sorted_pfns_charge;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        nv_rs_rmapi_alloc_unmap(alloc);
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages and %llu DMA maps after GPU L2 eviction failure\n",
+                            alloc->count, maps);
+        kvfree(alloc->sorted_pfns);
+        kvfree(alloc);
+        nv_rs_rmapi_release_charge(charge, user_pinned);
+        if (sorted_charge)
+            nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
+        return;
+    }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     /* Read the PFN-index charge only after all DMA maps are unpublished so a concurrent
      * DMA overlap check can no longer lazily build `sorted_pfns` and charge the budget. */
@@ -2796,11 +2830,6 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
          * They are never pinned records themselves, so this does not recurse further. */
         nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
         nv_rs_rmapi_shared_release(alloc->extent);
-    } else if (alloc->l2_evict_failed) {
-        /* GPU L2 eviction failed while releasing GPU-cacheable system memory: pages may still
-         * be dirty in GPU L2 and are leaked (never pooled, never returned to the page allocator). */
-        pr_warn_ratelimited("nvidia_rs: leaking %llu pages after GPU L2 eviction failure\n",
-                            alloc->count);
     } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
         /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
          * uncached are leaked: never pooled, never handed back to the page allocator. */
@@ -3876,11 +3905,8 @@ void nv_rs_rmapi_os_abandon_pages(u64 token)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_alloc_reg_abandon(token);
-    /* The allocation's DMA maps leave the registry with it and are kept as they are, device reference included:
-     * neither the device's teardown (nv_rs_rmapi_allocs_unmap_dev) nor module exit may unmap them or free their bounce
-     * buffers while the GPU may still write through them. */
-    while (alloc && nv_rs_dma_reg_pop_for_alloc(alloc))
-        maps++;
+    if (alloc)
+        maps = nv_rs_rmapi_keep_dma_maps_locked(alloc);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (alloc)
         pr_warn("nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n",
@@ -3901,8 +3927,8 @@ void nv_rs_rmapi_os_release_retained(u64 token)
 }
 
 /* Releases the RM object's hold on a GPU-cacheable sysmem allocation whose L2 eviction
- * failed: marks the record so final teardown leaks the backing pages instead of returning
- * them to the pool or page allocator. */
+ * failed: marks the record so final teardown leaks the backing pages and keeps their DMA maps
+ * instead of unmapping them and returning the pages to the pool or page allocator. */
 void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
 {
     void *ptr = NULL;
