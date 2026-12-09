@@ -448,6 +448,8 @@ pub struct LiveEngine {
     pub gpu_id: u32,
     pub pci: *mut c_void,
     pub arch_mode: EngineArchMode,
+    /// PTOP copy-engine runlists, cached after the first fully readable table.
+    ptop_copy: Option<[Option<u8>; 9]>,
     pub bar1_identity_base: u64,
     pub bar1_identity_bytes: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
@@ -539,6 +541,7 @@ impl LiveEngine {
             gpu_id: 0,
             pci: core::ptr::null_mut(),
             arch_mode: EngineArchMode::VoltaGv100,
+            ptop_copy: None,
             bar1_identity_base: 0,
             bar1_identity_bytes: 0,
             pascal_userd_bar1: None,
@@ -628,8 +631,16 @@ impl LiveEngine {
     }
 
     /// Copy-engine runlists decoded from the PTOP device-info table. BAR0 read failures are kept
-    /// as all-ones so a bad read is never taken for an empty PTOP slot.
+    /// as all-ones so a bad read is never taken for an empty PTOP slot. The table is static, so
+    /// the first valid decode is cached: routing and preempt always see the same answer.
     fn ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        if self.ptop_copy.is_none() {
+            self.ptop_copy = self.read_ptop_copy_runlists();
+        }
+        self.ptop_copy
+    }
+
+    fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
             let mut word = 0;
@@ -2120,6 +2131,7 @@ impl LiveEngine {
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.ptop_copy = None;
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -2917,22 +2929,8 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            let has_maxwell_video_range_tsg = self.tracked_tsgs.as_slice().iter().any(|entry| {
-                matches!(entry.runlist, 1..=5)
-                    && matches!(self.arch_mode, EngineArchMode::Maxwell(_))
-            });
-            let copy_runlist_mask = if has_maxwell_video_range_tsg {
-                self.maxwell_copy_runlist_mask()
-            } else {
-                0
-            };
             for &entry in self.tracked_tsgs.as_slice() {
-                if legacy_fifo::skips_tsg_preempt(
-                    self.arch_mode.is_legacy_8b_runlist(),
-                    self.arch_mode.is_maxwell(),
-                    entry.runlist,
-                    copy_runlist_mask,
-                ) {
+                if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
                 self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (entry.tsg_id & 0xfff));
@@ -3728,6 +3726,7 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.ptop_copy = None;
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
