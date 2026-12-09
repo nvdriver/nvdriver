@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Offline tests for tools/ensure_host_rlibs.py and tools/host_rlib_env.sh."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "ensure_host_rlibs", ROOT / "tools/ensure_host_rlibs.py"
+)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError("cannot load tools/ensure_host_rlibs.py")
+mod = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(mod)
+
+
+class EnsureHostRlibsTests(unittest.TestCase):
+    def test_common_flags_preserve_debug_assertions_and_overflow_checks(self) -> None:
+        flags = list(mod.COMMON_FLAGS)
+        self.assertIn("debug-assertions=yes", flags)
+        self.assertIn("overflow-checks=yes", flags)
+
+    def test_parse_dep_info_handles_escapes_env_deps_colons_and_dollars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dep = Path(td) / "sample.d"
+            dep.write_text(
+                "# unrelated comment: ignored\n"
+                "# env-dep:NV_FOO=bar=baz\n"
+                "# env-dep:NV_UNSET\n"
+                "/tmp/job:1/out/lib.rlib: src/a.rs \\\n"
+                "  src/dir\\ with\\ space/b$$1.rs src/trail\\ \n"
+                "src/a.rs:\n",
+                encoding="utf-8",
+            )
+            deps, env_deps = mod.parse_dep_info(dep)
+            self.assertEqual(
+                deps,
+                {
+                    (ROOT / "src/a.rs").resolve(),
+                    (ROOT / "src/dir with space/b$1.rs").resolve(),
+                    (ROOT / "src/trail ").resolve(),
+                },
+            )
+            self.assertEqual(env_deps, {"NV_FOO": "bar=baz", "NV_UNSET": None})
+
+    def test_receipt_invalidation_on_content_tampered_output_env_and_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            abi = root / mod.ABI_SRC
+            core = root / mod.CORE_SRC
+            abi.parent.mkdir(parents=True)
+            core.parent.mkdir(parents=True)
+            abi.write_text("pub const X: u32 = 1;\n", encoding="utf-8")
+            core.write_text("pub const Y: u32 = 2;\n", encoding="utf-8")
+            out_dir = root / "v2-deadbeef"
+            out_dir.mkdir()
+            for name in mod.OUTPUT_NAMES:
+                (out_dir / name).write_bytes(b"rlib-ok!")
+
+            receipt = {
+                "version": mod.RECEIPT_VERSION,
+                "rustc_version": "rustc 1.100.0",
+                "flags": list(mod.COMMON_FLAGS),
+                "env_deps": {"NV_RS_TEST_ENV_DEP": None},
+                "outputs": {
+                    name: mod.output_info(out_dir / name) for name in mod.OUTPUT_NAMES
+                },
+                "inputs": {
+                    mod.ABI_SRC.as_posix(): mod.sha256_file(abi),
+                    mod.CORE_SRC.as_posix(): mod.sha256_file(core),
+                },
+            }
+            (out_dir / "receipt.json").write_text(
+                json.dumps(receipt), encoding="utf-8"
+            )
+
+            orig_root = mod.ROOT
+            orig_env = os.environ.pop("NV_RS_TEST_ENV_DEP", None)
+            mod.ROOT = root
+            try:
+                self.assertTrue(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+                # Wrong rustc version or flags invalidates cache.
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.101.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", ["--edition=2024"]
+                    )
+                )
+                # Env-dep change invalidates cache.
+                os.environ["NV_RS_TEST_ENV_DEP"] = "1"
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+                os.environ.pop("NV_RS_TEST_ENV_DEP", None)
+
+                # Same-size, same-mtime input content change invalidates via sha256.
+                st = core.stat()
+                core.write_text("pub const Y: u32 = 3;\n", encoding="utf-8")
+                os.utime(core, ns=(st.st_atime_ns, st.st_mtime_ns))
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+                core.write_text("pub const Y: u32 = 2;\n", encoding="utf-8")
+                self.assertTrue(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+
+                # Same-size, same-mtime output tampering invalidates via output sha256.
+                out_core = out_dir / "libnv_rs_core.rlib"
+                ost = out_core.stat()
+                out_core.write_bytes(b"TAMPERED")
+                os.utime(out_core, ns=(ost.st_atime_ns, ost.st_mtime_ns))
+                self.assertFalse(
+                    mod.verify_receipt_dir(
+                        out_dir, "rustc 1.100.0", list(mod.COMMON_FLAGS)
+                    )
+                )
+            finally:
+                mod.ROOT = orig_root
+                if orig_env is not None:
+                    os.environ["NV_RS_TEST_ENV_DEP"] = orig_env
+                else:
+                    os.environ.pop("NV_RS_TEST_ENV_DEP", None)
+
+    def test_concurrent_builds_and_verify_only_with_fake_rustc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td)
+            cache = scratch / "job:1" / "rlibs"
+            fake_rustc = scratch / "fake_rustc"
+            fake_rustc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '-vV' in args:\n"
+                "    print('rustc fake 1.100.0')\n"
+                "    raise SystemExit(0)\n"
+                "print('noisy stdout that must not leak to HOST_RLIB_DIR')\n"
+                "out = pathlib.Path(args[args.index('-o') + 1])\n"
+                "dep = pathlib.Path([a for a in args if a.startswith('--emit=dep-info=')][0].split('=', 2)[2].split(',')[0])\n"
+                "src = [a for a in args if a.endswith('.rs')][0]\n"
+                "out.write_bytes(b'fake-rlib:' + src.encode())\n"
+                "dep.write_text(f'{out}: {src}\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            fake_rustc.chmod(0o755)
+
+            def run_once() -> str:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "tools/ensure_host_rlibs.py"),
+                        "--out-dir",
+                        str(cache),
+                        "--rustc",
+                        str(fake_rustc),
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: run_once(), range(4)))
+
+            self.assertEqual(len(set(results)), 1)
+            artifact_dir = Path(results[0])
+            self.assertTrue(artifact_dir.is_dir())
+            self.assertEqual(artifact_dir.parent, cache.resolve())
+            self.assertTrue((artifact_dir / "libnv_rs_abi.rlib").is_file())
+            self.assertTrue((artifact_dir / "libnv_rs_core.rlib").is_file())
+
+            # --verify-only accepts the immutable artifact dir and rejects cache root.
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/ensure_host_rlibs.py"),
+                    "--verify-only",
+                    "--out-dir",
+                    str(artifact_dir),
+                    "--rustc",
+                    str(fake_rustc),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), str(artifact_dir))
+
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "tools/ensure_host_rlibs.py"),
+                    "--verify-only",
+                    "--out-dir",
+                    str(cache),
+                    "--rustc",
+                    str(fake_rustc),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_host_rlib_env_unset_home_and_fail_closed_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td) / "bin"
+            bin_dir.mkdir()
+            for tool in ("sh", "dirname", "python3"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    os.symlink(resolved, bin_dir / tool)
+            # Unset HOME under set -eu reports missing rustc instead of unbound HOME.
+            proc = subprocess.run(
+                ["sh", "-eu", "-c", ". ./tools/host_rlib_env.sh"],
+                cwd=ROOT,
+                env={"PATH": str(bin_dir)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("rustc not found", proc.stderr)
+            self.assertNotIn("unbound", proc.stderr)
+            self.assertNotIn("not set", proc.stderr)
+
+            # Stale/empty NV_RS_HOST_RLIB_DIR fails closed via --verify-only.
+            fake_rustc = Path(td) / "rustc"
+            fake_rustc.write_text("#!/bin/sh\necho 'rustc fake'\n", encoding="utf-8")
+            fake_rustc.chmod(0o755)
+            proc = subprocess.run(
+                ["sh", "-eu", "-c", ". ./tools/host_rlib_env.sh"],
+                cwd=ROOT,
+                env={
+                    "PATH": str(bin_dir),
+                    "RUSTC": str(fake_rustc),
+                    "NV_RS_HOST_RLIB_DIR": td,
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("missing, stale, or mismatched", proc.stderr)
+
+    def test_clippy_driver_rejects_mismatched_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td)
+            fake_rustc = scratch / "rustc"
+            fake_rustc.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--print" ]; then echo /fake/sysroot; exit 0; fi\n'
+                'echo "rustc 1.100.0"\n',
+                encoding="utf-8",
+            )
+            fake_rustc.chmod(0o755)
+            bad_clippy = scratch / "clippy-driver"
+            bad_clippy.write_text(
+                '#!/bin/sh\necho "rustc 1.99.0"\n', encoding="utf-8"
+            )
+            bad_clippy.chmod(0o755)
+
+            # Pre-seed valid artifact dir matching fake_rustc? We only need the function.
+            helper_body = (ROOT / "tools/host_rlib_env.sh").read_text(encoding="utf-8")
+            fn_start = helper_body.index("nv_rs_resolve_clippy_driver()")
+            script = scratch / "check_clippy.sh"
+            script.write_text(
+                "set -eu\n"
+                + helper_body[fn_start:]
+                + "\nnv_rs_resolve_clippy_driver\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["sh", str(script)],
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "RUSTC": str(fake_rustc),
+                    "CLIPPY_DRIVER": str(bad_clippy),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("does not match", proc.stderr)
+
+    def test_acquire_lock_recovers_after_concurrent_dir_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td) / "cache"
+            lock_path = cache_dir / ".build.lock"
+            first_fd = mod.acquire_lock(lock_path)
+            acquired = threading.Event()
+            holder: list[int] = []
+            errors: list[BaseException] = []
+
+            def waiter() -> None:
+                try:
+                    fd = mod.acquire_lock(lock_path)
+                    holder.append(fd)
+                    acquired.set()
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            thread = threading.Thread(target=waiter)
+            thread.start()
+            # Give the waiter time to block on flock, then remove the directory
+            # before releasing first_fd.
+            acquired.wait(0.05)
+            shutil.rmtree(cache_dir)
+            os.close(first_fd)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(holder), 1)
+            try:
+                self.assertEqual(
+                    os.fstat(holder[0]).st_ino, os.stat(lock_path).st_ino
+                )
+            finally:
+                os.close(holder[0])
+
+    def test_shell_syntax_of_updated_scripts(self) -> None:
+        posix_scripts = [
+            "tools/host_rlib_env.sh",
+            "tools/test_clock_store.sh",
+            "tools/test_device_software.sh",
+            "tools/test_dma_bridge.sh",
+            "tools/test_gpu_registry.sh",
+            "tools/test_native_compute.sh",
+            "tools/test_pci_bridge.sh",
+            "tools/test_pf_software.sh",
+            "tools/test_registry_bridge.sh",
+            "tools/test_rom_capture_bridge.sh",
+            "tools/test_rom_fw_bridge.sh",
+            "tools/test_software_manager.sh",
+            "tools/test_system_memory_bridge.sh",
+            "tools/test_thread_state_bridge.sh",
+            "tools/test_timeout_runtime.sh",
+            "tools/test_timer_init_bridge.sh",
+            "tools/test_wpr_shadow_owner.sh",
+        ]
+        for rel in posix_scripts:
+            proc = subprocess.run(
+                ["sh", "-n", str(ROOT / rel)], capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
+        for rel in (
+            "tools/test_gpu_firmware_owner.sh",
+            "tools/test_lsf_image_owner.sh",
+        ):
+            proc = subprocess.run(
+                ["bash", "-n", str(ROOT / rel)], capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
