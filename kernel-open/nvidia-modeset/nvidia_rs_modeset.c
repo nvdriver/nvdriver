@@ -694,6 +694,10 @@ struct nv_rs_kms_device {
 	bool rm_open;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
+	/* The core channel object exists, whether or not its initialization
+	 * batch completed.  Teardown must free it either way: leaving it to the
+	 * client cascade is exactly what wedged the display engine. */
+	bool core_ch_ready;
 	bool has_physical_connectors;
 	bool connector_probe_ok;
 	struct nv_rs_kms_gpu_caps caps;
@@ -1186,7 +1190,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 
 	/* Notifier ctxdma: nouveau corec57d_init() programs SET_CONTEXT_DMA_NOTIFIER
 	 * first, before any window/head method; without it the engine rejects the
-	 * channel's methods (Xid 56, runlist/chid = 0xffffffff). */
+	 * channel's methods (Xid 56, runlist/chid = 0xffffffff).
+	 * The notifier buffer keeps the VIDMEM class (0x0040), unlike the core and
+	 * window push buffers below: the front end writes this buffer itself, and
+	 * registering it as SYSMEM (0x003e) halved flip event delivery on TU106
+	 * (30 fps instead of 59 fps at 1080p60). */
 	if (dev->caps.display_present &&
 	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE, &dev->notify_pb) == 0 &&
 	    nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
@@ -1208,6 +1216,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES, &dev->core_pb) == 0) {
 		struct nvdisp_dma_ch_alloc_params ch_p;
 		struct nvdisp_pio_ch_alloc_params cur_p;
+		bool core_init_ok = false;
 
 		if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						   NV_KMS_H_CORE_PB_MEM, 0x003eU,
@@ -1226,11 +1235,14 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						&ch_p, sizeof(ch_p));
 			KMS_MARK("core-channel-alloc");
 			if (st == 0) {
+				dev->core_ch_ready = true;
 				/* Program the core window bounds the engine needs before
-				 * any window channel runs (nouveau corec57d_init()). */
+				 * any window channel runs (nouveau corec57d_init()).
+				 * The batch is one notifier packet plus three packets per
+				 * window for all eight windows: 25 * 8 = 200 bytes. */
 				if (dev->notify_ready && dev->disp_bar0 &&
 				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
-							&dev->core_put, 104U)) {
+							&dev->core_put, 200U)) {
 					u32 b;
 
 					nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -1248,9 +1260,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 								0x00117fffU);
 					}
 					nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
-					(void)nvdisp_pb_wait_idle(dev->disp_bar0,
-								  dev->core_put);
+					core_init_ok = nvdisp_pb_wait_idle(dev->disp_bar0,
+									  dev->core_put);
 				}
+				if (!core_init_ok)
+					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
 				for (h = 0; h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
@@ -1286,7 +1300,6 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						void __iomem *wc;
 
 						dev->win_ready[h] = true;
-						dev->hw_channels_ready = true;
 						KMS_MARK("win-channel-alloc");
 						/* The window channel may inherit a non-zero GET
 						 * from the previous owner of the physical
@@ -1362,6 +1375,11 @@ win_crc_notifier:
 							dev->cursor_ready[h] = true;
 					}
 				}
+				/* Hardware channel readiness means the core engine
+				 * completed its setup; the windows are useless without
+				 * it.  win_ready[] stays set so teardown still frees
+				 * every object that was allocated. */
+				dev->hw_channels_ready = core_init_ok;
 			} else {
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
@@ -1450,14 +1468,16 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
  * display session never touches disp_bar0. */
 static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 {
-	if (dev->disp_bar0)
-		return;
 	if (!dev->caps.display_present || dev->caps.bar0_phys == 0 ||
 	    dev->caps.bar0_size < (NV_UDISP_NVDISP_CORE_BASE + 0x60000ULL))
 		return;
-	dev->disp_bar0 = ioremap(dev->caps.bar0_phys + NV_UDISP_NVDISP_CORE_BASE,
-				 0x60000UL);
-	dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
+	/* Guard each mapping by its own pointer: a retry after only one of the
+	 * two ioremaps failed must not throw away the mapping that worked. */
+	if (!dev->disp_bar0)
+		dev->disp_bar0 = ioremap(dev->caps.bar0_phys + NV_UDISP_NVDISP_CORE_BASE,
+					 0x60000UL);
+	if (!dev->disp_fe)
+		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }
 
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
@@ -1630,10 +1650,19 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return;
 
+	/* Final close programs the same display registers a concurrent open
+	 * would initialize for a new session on this GPU.  The device is off the
+	 * list by then, so the open side cannot see it; holding the open lock
+	 * across the whole teardown makes the next open wait until the hardware
+	 * is quiet.  Openers take this lock first, and close is always entered
+	 * with no other nv_rs lock held. */
+	mutex_lock(&nv_rs_kms_open_lock);
+
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->refcount > 1) {
 		dev->refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&nv_rs_kms_open_lock);
 		return;
 	}
 	dev->refcount = 0;
@@ -1825,7 +1854,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					i, rc);
 			}
 		}
-		if (dev->hw_channels_ready) {
+		if (dev->core_ch_ready) {
 			rc = kms_rm_free(dev->h_client, NV_KMS_H_NVDISPLAY,
 					 NV_KMS_H_CORE_CH);
 			pr_info("nvidia_rs_modeset: teardown free core rc=0x%x\n", rc);
@@ -1851,6 +1880,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 	if (dev->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&dev->core_pb);
+	/* The notifier ctxdma went away with the client; the coherent buffer it
+	 * was bound to is ours and must not outlive the device. */
+	if (dev->notify_pb.os_handle)
+		nv_rs_modeset_dma_free(&dev->notify_pb);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].crc_notifier_ready = false;
 		dev->heads[i].crc_notifier_ctxdma = 0;
@@ -1864,6 +1897,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		dev->rm_open = false;
 	}
 	kfree(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -2663,8 +2697,8 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 			udelay(5);
 		}
 		if (!ready) {
-			pr_info_ratelimited("nvidia_rs_modeset: pb wrap timeout ch=%lx put=%u need=%u get=0x%08x\n",
-					    (unsigned long)ch_ctrl, *put, need_bytes,
+			pr_info_ratelimited("nvidia_rs_modeset: pb wrap timeout put=%u need=%u get=0x%08x\n",
+					    *put, need_bytes,
 					    readl(ch_ctrl + 0x004U));
 			return false;
 		}
@@ -2695,8 +2729,8 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 		udelay(5);
 	}
 	if (!ready)
-		pr_info_ratelimited("nvidia_rs_modeset: pb make_room timeout ch=%lx put=%u need=%u get=0x%08x\n",
-				    (unsigned long)ch_ctrl, *put, need_bytes,
+		pr_info_ratelimited("nvidia_rs_modeset: pb make_room timeout put=%u need=%u get=0x%08x\n",
+				    *put, need_bytes,
 				    readl(ch_ctrl + 0x004U));
 	return ready;
 }
@@ -2736,15 +2770,11 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
 
 		if (get == target_put)
 			return true;
-		if (get != 0xffffffffU && get > target_put) {
-			/* HW already consumed past the target: treat the ring as
-			 * drained while at least one slot of headroom is free. */
-			u32 free_space = (NVDISP_PB_RING_BYTES - target_put + get) %
-					 NVDISP_PB_RING_BYTES;
-
-			if (free_space >= 128U)
-				return true;
-		}
+		/* GET can be ahead of target only by wrapping to a new lap, which
+		 * happens exactly when a disable batch starts at a low PUT while
+		 * the engine is still finishing the previous lap.  Treating that
+		 * as "already consumed" let the disable return before the batch
+		 * ran, so wait for the counters to meet. */
 		usleep_range(200, 500);
 	}
 	return false;
@@ -3274,6 +3304,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* Ensure the window detach + Core UPDATE completes before disable returns
 		 * so DRM does not signal completion while scanout is still active. */
 		idle_ok = nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
+		if (!idle_ok)
+			return -EBUSY;
 		if (prev_dpy != 0)
 			kms_set_monitor_power_gsp(dev, prev_dpy, false);
 		hs->hw_active = false;
@@ -3284,7 +3316,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_w = 0;
 		hs->hw_fb_format = 0;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
-		return idle_ok ? 0 : -EBUSY;
+		return 0;
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;

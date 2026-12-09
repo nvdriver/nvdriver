@@ -2918,7 +2918,9 @@ pub(crate) fn post(
             }
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
-                free_client(&mut node.gpu_nice, root);
+                let st = free_client(&mut node.gpu_nice, root);
+                // NVOS00 status word: same offset the non-root free writes.
+                wr(top, 12, st);
             } else {
                 // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
                 // returning to the caller.
@@ -6163,7 +6165,7 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     }
 }
 #[inline(never)]
-fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
+fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) -> u32 {
     purge_deferred_kcbs(client, 0);
     ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(client, 0);
@@ -6181,26 +6183,33 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
         }
         r
     };
+    let mut status = 0u32;
     for gpu in roots.into_iter().flatten() {
         if let Some(g) = ga10x::get(gpu) {
             g.clear_nvenc_overflow_client(client);
             disp_instmem_unbind_client(g, client);
             purge_modeset_client(client);
             let r = g.rm_free(client, 0, client);
+            let st = err(r);
             trace(
                 b"free client (client, gpu, status)\0",
                 client,
                 gpu,
-                err(r),
+                st,
                 0,
             );
             if r == Ok(0) {
                 objs::client_free(g, client);
+            } else if status == 0 {
+                // Report the first failure to the caller.  A firmware timeout here means GSP-RM
+                // still owns the client, and the caller (the KMS teardown) retries on it.
+                status = st;
             }
         }
         drop_client(gpu, client);
     }
     gpu_nice.remove_client(client);
+    status
 }
 
 #[inline(never)]
