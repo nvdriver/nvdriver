@@ -167,7 +167,13 @@ static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option<[u8; 16]>) {
+pub(crate) unsafe fn ga10x_facts(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    uuid: Option<[u8; 16]>,
+    mobile: bool,
+) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -175,10 +181,12 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
         }
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            facts.mobile = mobile;
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
         }
+        (*node_ptr).gpus.set_mobile(gpu_id, mobile);
     }
 }
 
@@ -4994,6 +5002,31 @@ fn auto_default_version_for_abi() -> &'static [u8] {
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if crate::ga10x::gsp_enabled() {
+            // When `driver_version=auto` runs on a host that only carries 580.196.07 GSP-RM
+            // firmware (e.g. distro security updates replacing 580.178.04), select 580.196.07
+            // up front so the very first CUDA client sees the matching release before GPU open
+            // and `gsprm_load` does not emit a spurious -ENOENT trying 580.178.04 first.
+            // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
+            // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
+            let has_178 = unsafe {
+                nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_tu10x.bin\0".as_ptr())
+                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
+            };
+            if !has_178 {
+                let has_196 = unsafe {
+                    nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                };
+                if has_196 {
+                    return b"580.196.07";
+                }
+            }
+        }
         nv_rs_core::rmapi::client::default_auto_driver_version(
             crate::ga10x::gsp_enabled(),
             crate::gsp_bringup::gsp_abi(),
