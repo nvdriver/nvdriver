@@ -55,6 +55,25 @@ else
         exit 1
     fi
 fi
+# Work from private copies of the stock modules from here on: the desktop lock keeps the other desktop scripts out,
+# not the package manager, and an update that replaces or removes a checked file after this point must not take away
+# both the replacement and the files a failed teardown restores from. The copies are checked again and removed on exit.
+STOCK_SNAP="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
+trap 'rm -rf -- "${STOCK_SNAP}"' EXIT
+for var in STOCK_MODESET STOCK_DRM; do
+    src="${!var}"
+    if [ -f "${src}" ]; then
+        cp -- "${src}" "${STOCK_SNAP}/$(basename -- "${src}")"
+        printf -v "${var}" '%s' "${STOCK_SNAP}/$(basename -- "${src}")"
+    fi
+done
+DEPS_MODESET="${STOCK_MODESET}"
+DEPS_DRM="${STOCK_DRM}"
+if [ "${NV_RS_FORM}" = 615 ]; then
+    for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
+        nv_rs_check_release "${ko}" "${DRIVER_VER}" || exit 1
+    done
+fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
 # boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
