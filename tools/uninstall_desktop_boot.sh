@@ -27,6 +27,8 @@ if [[ -d "$DEST_DIR" && ! -L "$DEST_DIR" ]]; then
     for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem nvidia_rs_modeset_bridge; do
         rm -f -- "$DEST_DIR/$module.ko"
     done
+    # root-owned copies of stock-module overrides (install_desktop_boot.sh)
+    rm -rf -- "${DEST_DIR:?}/stock"
     rmdir --ignore-fail-on-non-empty -- "$DEST_DIR"
 fi
 
