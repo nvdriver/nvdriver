@@ -245,10 +245,11 @@ static void test_eager_pci_vma_revocation(void)
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0) == 0);
     assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
     assert(vma.vm_private_data != NULL);
+    assert(vma.vm_pgoff >= (1UL << 20));
 
     /* Populate at fault time; page 1 maps the second BAR1 page. */
     inserts_before = nv_rs_mock_pfn_inserts;
-    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = 1 };
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = vma.vm_pgoff + 1 };
     assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
     assert(nv_rs_mock_pfn_inserts == inserts_before + 1);
     assert(nv_rs_mock_last_pfn == ((0x17000000ULL + PAGE_SIZE) >> PAGE_SHIFT));
@@ -258,11 +259,11 @@ static void test_eager_pci_vma_revocation(void)
     nv_rs_rmapi_revoke_gpu_plat_io(0, 9);
     assert(nv_rs_mock_zap_count == zaps_before + 1);
     assert(nv_rs_mock_zaps[zaps_before].mapping == &mapping);
-    assert(nv_rs_mock_zaps[zaps_before].start == 0);
+    assert(nv_rs_mock_zaps[zaps_before].start == (loff_t)vma.vm_pgoff * (loff_t)PAGE_SIZE);
     assert(nv_rs_mock_zaps[zaps_before].len == 0x2000);
 
     /* A VMA linked only after removal faults closed instead of keeping PTEs. */
-    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start, .pgoff = 0 };
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start, .pgoff = vma.vm_pgoff };
     assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
 
     vma.vm_ops->close(&vma);
@@ -287,7 +288,7 @@ static void test_eager_scatter_faults(void)
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2) == 0);
 
     /* Page 1 belongs to the second segment; the cumulative-end search must pick it. */
-    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = 1 };
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = vma.vm_pgoff + 1 };
     assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
     assert(nv_rs_mock_last_pfn == (0x17004000ULL >> PAGE_SHIFT));
 

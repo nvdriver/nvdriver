@@ -31,7 +31,7 @@ struct nv_rs_plat_io_vma {
 
 static DEFINE_MUTEX(nv_rs_rmapi_plat_io_lock);
 static LIST_HEAD(nv_rs_rmapi_plat_io_vmas);
-/* Start well above sysmem allocation page offsets so platform IO zaps never hit RAM VMAs.
+/* Start well above sysmem allocation page offsets so platform and eager IO zaps never hit RAM VMAs.
  * This global cursor advances monotonically without recycling freed ranges and returns
  * -ENOMEM if exhausted against (MAX_LFS_FILESIZE >> PAGE_SHIFT). */
 static unsigned long nv_rs_rmapi_plat_io_next_pgoff = 1UL << 20;
@@ -170,6 +170,7 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
                                        const void *segs, u32 seg_count)
 {
     struct nv_rs_plat_io_vma *map = kzalloc(sizeof(*map), GFP_KERNEL);
+    u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 
     if (!map)
         return -ENOMEM;
@@ -199,15 +200,25 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
         kfree(map);
         return -ENODEV;
     }
+    if (!pages || pages > (MAX_LFS_FILESIZE >> PAGE_SHIFT) ||
+        nv_rs_rmapi_plat_io_next_pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) - pages) {
+        mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        kfree(map->ends);
+        kfree(map->segs);
+        kfree(map);
+        return -ENOMEM;
+    }
     kref_init(&map->refcount);
     map->file = file;
     map->gpu = gpu;
     map->generation = generation;
-    map->pgoff = vma->vm_pgoff;
+    map->pgoff = nv_rs_rmapi_plat_io_next_pgoff;
+    nv_rs_rmapi_plat_io_next_pgoff += pages;
     map->io_phys = io_phys;
     map->io_bytes = io_bytes;
     list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+    vma->vm_pgoff = map->pgoff;
     vma->vm_private_data = map;
     vma->vm_ops = &nv_rs_rmapi_plat_io_vm_operations;
     return 0;
