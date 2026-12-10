@@ -24,7 +24,8 @@ script prints one PASS/FAIL/SKIP line per step and no aggregate summary; the doc
 stock-binary parity ledger and for `--offline` do not count as failures, and a step added to the script must be
 added here and to AGENTS.md §1.4 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
 and a CUDA round trip with stock parity digests; GPU support matrix rows for Maxwell 1/2, Pascal and Volta show
-"verified", not "partial"; and every open pre-GSP issue named in the target is either fixed with a field report or
+"verified" in every column cell the matrix defines for the tuple (boot, MMU mapping, CUDA, UVM, hwmon, display where
+applicable), not "partial" in any of them; and every open pre-GSP issue named in the target is either fixed with a field report or
 carries a stock-equivalent explanation.
 
 ## M2 - Turing/Ampere GSP parity
@@ -33,7 +34,8 @@ carries a stock-equivalent explanation.
 the documented workloads.
 
 **Exit criteria.** For each named workload (GSP-RM boot, unload, CUDA, UVM, hwmon), on both Turing and Ampere, a
-stock-comparison run is recorded with the same digests as stock and no unexplained field difference; a workload
+stock-comparison run is recorded with field-for-field matching digests (a subset match or a digest computed from
+different fields does not count) and no unexplained field difference; a workload
 that was never compared, including UVM or hwmon left untested on one of the two architectures, does not count;
 `docs/PARITY_AND_UNLOCKS.md` rows for Turing and Ampere lose their remaining caveats.
 
@@ -42,8 +44,9 @@ that was never compared, including UVM or hwmon left untested on one of the two 
 **Target.** Ada (AD10x) keeps the RTX 4060/4090 results while the known gaps close: display class `0x73`, the
 615 hwmon mirror, and the `total_mem`/`pageable_memory_access` differences named in the matrix.
 
-**Exit criteria.** The Ada row lists no known gaps beyond hardware that was never tested, and the 615 profile
-reaches the same parity as 580.
+**Exit criteria.** Each named gap (display class `0x73`, the 615 hwmon mirror, the `total_mem`/`pageable_memory_access`
+differences) is either fixed with a recorded stock comparison or listed in the matrix as hardware that was never
+tested; no other caveat remains on the Ada row; the 615 profile reaches the same parity as 580.
 
 ## M4 - Blackwell 2 (GB20x) bring-up
 
@@ -71,7 +74,9 @@ without an automated review on the head.
 
 **Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware for every release candidate, not
 just once in the milestone; the AGENTS.md §3 merge gate is followed for every merge in a milestone, including
-documentation-only merges (an automated review on the head, findings resolved).
+documentation-only merges (an automated review on the head, findings resolved). SKIP is acceptable only for a step
+whose input cannot exist on the release host (the stock-binary ledger without the closed binaries, a Docker/VM step
+without the harness) and never for the kernel-object gate; the release record names every SKIP and its reason.
 
 ## Current status
 
