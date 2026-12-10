@@ -51,13 +51,16 @@ struct Mock {
     /// Optional GPU VA space token whose `destroy_gpu_va_space` simulates a failed L2 eviction
     /// (retaining the tree as `TreeHold::Unstopped` and returning `Unavailable`).
     fail_destroy_token: Option<u64>,
+    fail_unset_token: Option<u64>,
     fail_eviction_token: Option<u64>,
+    fail_pool_eviction_token: Option<u64>,
     eviction_attempts: usize,
 }
 
 struct MockTree {
     token: u64,
     hold: TreeHold,
+    pending_l2_eviction: bool,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
 }
@@ -127,6 +130,7 @@ impl Backend for Mock {
             self.trees.push(MockTree {
                 token,
                 hold: TreeHold::Normal,
+                pending_l2_eviction: false,
                 mapped: Vec::new(),
             });
             Ok(token)
@@ -142,6 +146,9 @@ impl Backend for Mock {
     }
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
+        if self.fail_unset_token == Some(token) {
+            return Ok(());
+        }
         if self.fail_destroy_token == Some(token) {
             if let Some(tree) = self.tree(token) {
                 if tree.hold == TreeHold::Normal {
@@ -207,7 +214,13 @@ impl Backend for Mock {
     fn finish_external_unmaps(&mut self, token: u64) -> Result<(), Unavailable> {
         self.eviction_attempts += 1;
         if self.fail_eviction_token == Some(token) {
+            if let Some(tree) = self.tree(token) {
+                tree.pending_l2_eviction = true;
+            }
             return Err(Unavailable("GPU L2 sysmem eviction failed"));
+        }
+        if let Some(tree) = self.tree(token) {
+            tree.pending_l2_eviction = false;
         }
         Ok(())
     }
@@ -325,15 +338,29 @@ impl Backend for Mock {
     }
     fn semaphore_pool_unmap_user(&mut self, base: u64, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("pool_unmap_user {base:x} {token:x}"));
+        if self.fail_pool_eviction_token == Some(token) {
+            if let Some(tree) = self.tree(token) {
+                tree.pending_l2_eviction = true;
+            }
+            return Err(Unavailable("GPU L2 sysmem eviction failed"));
+        }
+        if let Some(tree) = self.tree(token) {
+            tree.pending_l2_eviction = false;
+        }
         Ok(())
     }
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
         Ok(self.step("pool_map_cpu", format!("pool_map_cpu {base:x}")))
     }
     /// As `KernelUvmBackend::semaphore_pool_free`: the pages stay, owned by no file, while a
-    /// page tree of the file may map them for a channel that was not confirmed stopped.
+    /// page tree of the file may map them for a channel that was not confirmed stopped or
+    /// still has a pending cached-sysmem L2 eviction.
     fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
-        if self.trees.iter().any(|tree| tree.hold.keeps_memory()) {
+        if self
+            .trees
+            .iter()
+            .any(|tree| tree.hold.retains_memory(tree.pending_l2_eviction))
+        {
             self.log.push(format!("pool_disown {base:x}"));
         } else {
             self.log.push(format!("pool_free {base:x}"));
@@ -5309,4 +5336,36 @@ fn eviction_failure_still_finishes_same_gpu_unmaps_and_destroy() {
     assert!(log.iter().any(|line| line == "pool_unmap_user 200000 101"));
     assert!(log.iter().any(|line| line == "destroy_gpu_va_space 101"));
     assert!(mock.trees.is_empty());
+}
+
+#[test]
+fn semaphore_pool_backing_is_retained_while_eviction_is_pending() {
+    assert!(!TreeHold::Normal.retains_memory(false));
+    assert!(TreeHold::Normal.retains_memory(true));
+    assert!(TreeHold::Unstopped.retains_memory(false));
+    assert!(TreeHold::Kept.retains_memory(false));
+
+    let (mut file, mut mock) = ready();
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+    // Semaphore unmap fails L2 eviction while hold stays Normal, and UNSET also fails so the
+    // tree remains live without destroy_gpu_va_space retrying eviction or setting Unstopped.
+    mock.fail_pool_eviction_token = Some(0x101);
+    mock.fail_unset_token = Some(0x101);
+    assert!(file.release(&mut mock).unwrap_err().is_cache_eviction());
+    let log = mock.taken();
+    assert!(log.iter().any(|line| line == "pool_disown 200000"));
+    assert!(!log.iter().any(|line| line == "pool_free 200000"));
+    assert_eq!(mock.trees.len(), 1);
+    assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+    assert!(mock.trees[0].pending_l2_eviction);
+
+    // Once eviction succeeds on a Normal tree, semaphore pool pages are freed normally.
+    let (mut file, mut mock) = ready();
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(log.iter().any(|line| line == "pool_free 200000"));
+    assert!(!log.iter().any(|line| line == "pool_disown 200000"));
 }

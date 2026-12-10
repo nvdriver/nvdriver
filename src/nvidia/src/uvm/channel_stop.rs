@@ -53,6 +53,12 @@ impl TreeHold {
         self != Self::Normal
     }
 
+    /// True when memory the tree mapped must stay allocated: either a channel stop was not
+    /// confirmed or a cached-sysmem L2 eviction is still pending.
+    pub fn retains_memory(self, pending_l2_eviction: bool) -> bool {
+        self.keeps_memory() || pending_l2_eviction
+    }
+
     /// The tree gets the mappings made for every GPU VA space of the file at once (an eager
     /// managed mapping), and loses them again when that fails. A kept tree does neither:
     /// what the GPU may still walk there stays as it was kept.

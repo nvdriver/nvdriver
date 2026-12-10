@@ -528,13 +528,13 @@ static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 /// address, so nothing a later file does finds or reuses them.
 const KEPT_OWNER: usize = usize::MAX;
 
-/// True when a page tree of `owner` is held or kept (`hold_gpu_va_space`, `keep_gpu_va_space`): its semaphore pools
-/// stay allocated with it.
+/// True when a page tree of `owner` is held, kept, or still waiting on cached-sysmem L2
+/// eviction: its semaphore pools stay allocated with it.
 fn keeps_memory(owner: usize) -> bool {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     trees
         .iter()
-        .any(|t| t.active && t.hold.keeps_memory() && t.owner == owner)
+        .any(|t| t.active && t.hold.retains_memory(t.pending_l2_eviction) && t.owner == owner)
 }
 
 /// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
@@ -944,10 +944,11 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            let had_cached_sysmem = tree.has_cached_sysmem;
+            let had_cached_sysmem = tree.has_cached_sysmem || tree.pending_l2_eviction;
             let gpu_id = tree.gpu_id;
             unsafe { rmapi_node::flush_gpu_tlb(gpu_id, tree.root_phys) };
             if had_cached_sysmem {
+                tree.pending_l2_eviction = true;
                 let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(gpu_id) };
                 if st != status::OK {
                     if tree.hold == TreeHold::Normal {
@@ -955,6 +956,7 @@ impl Backend for KernelUvmBackend {
                     }
                     return Err(Unavailable("GPU L2 sysmem eviction failed"));
                 }
+                tree.pending_l2_eviction = false;
             }
             tree.destroy();
         }
