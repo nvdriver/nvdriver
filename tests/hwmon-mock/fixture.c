@@ -497,6 +497,95 @@ static void test_static_limits_arrive_via_successful_polls(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void sample_live_limits(void)
+{
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.temp_mc = 40000;
+    mock_sample.power_cap_uw = 500000000u;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER_CAP |
+                             NV_RS_HWMON_VALID_LIMITS_LIVE;
+}
+
+static struct nv_rs_hwmon_slot *slot_of(struct device *dev)
+{
+    return (struct nv_rs_hwmon_slot *)dev_get_drvdata(dev);
+}
+
+static void test_live_limits_expire_and_are_dropped_without_a_provider(void)
+{
+    reset_slot();
+    sample_live_limits();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 18) == 0, "register");
+    CHECK(read_power_cap() == 500000000, "live power_cap from the poll");
+    /* passive: no further poll, so the live cap ages out */
+    mock_set_hwmon_poll_ms(0);
+    mock_jiffies += 2001;
+    CHECK(read_power_cap() == -ENODATA, "live power_cap expires with the live age bound");
+    mock_set_hwmon_poll_ms(500);
+    mock_jiffies += 1000;
+    CHECK(read_power_cap() == 500000000, "live power_cap served again after a poll");
+    mock_poll_rc = -ENODEV;
+    mock_jiffies += 1000;
+    CHECK(read_power_cap() == -ENODATA, "provider gone: live power_cap dropped");
+    mock_poll_rc = 0;
+    mock_jiffies += 1000;
+    CHECK(read_power_cap() == 500000000, "provider back: live power_cap served");
+    mock_poll_rc = -5;
+    mock_jiffies += 1000;
+    CHECK(read_power_cap() == -ENODATA, "failed poll: live power_cap dropped");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* static limits are kept across -ENODEV */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 19) == 0, "register static");
+    nv_rs_hwmon_set_limits(19, 250000, 90, 100);
+    mock_poll_rc = -ENODEV;
+    mock_jiffies += 5000;
+    CHECK(read_power_cap() == 250000000, "static power_cap survives -ENODEV and age");
+    CHECK(read_temp_max() == 90000, "static temp_max survives -ENODEV and age");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static void test_live_limits_provider_is_observed_between_reads(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    int calls;
+
+    reset_slot();
+    sample_live_limits();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 20) == 0, "register");
+    slot = slot_of(&mock_dev);
+    CHECK(read_temp() == 40000, "first read polls");
+    CHECK(slot->observe_work.pending && slot->observe_work.delay == msecs_to_jiffies(500),
+          "live-limits provider arms the observer at the poll interval");
+    calls = mock_poll_calls;
+    mock_jiffies += 500;
+    mock_run_delayed_work(&slot->observe_work);
+    CHECK(mock_poll_calls == calls + 1, "observer polls without a reader");
+    CHECK(slot->observe_work.pending, "observer re-arms while the provider is live");
+    mock_poll_rc = -ENODEV;
+    mock_jiffies += 500;
+    mock_run_delayed_work(&slot->observe_work);
+    CHECK(!slot->observe_work.pending && !slot->observing, "observer stops without a provider");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* a static provider is never observed */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 21) == 0, "register static");
+    CHECK(read_temp() == 40000, "static provider read");
+    CHECK(!slot_of(&mock_dev)->observe_work.pending, "static provider not observed");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* unregister cancels a pending observer */
+    reset_slot();
+    sample_live_limits();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 22) == 0, "register again");
+    slot = slot_of(&mock_dev);
+    CHECK(read_temp() == 40000, "read arms");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(!slot->observe_work.pending, "unregister cancels the observer");
+}
+
 static void test_long_poll_interval_honors_request_and_exposes_expiry(void)
 {
     reset_slot();
@@ -839,6 +928,8 @@ int main(void)
     test_default_interval_never_starves_a_healthy_provider();
     test_cold_start_acquires_immediately();
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
+    test_live_limits_expire_and_are_dropped_without_a_provider();
+    test_live_limits_provider_is_observed_between_reads();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();

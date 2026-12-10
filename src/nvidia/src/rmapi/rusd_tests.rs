@@ -636,6 +636,41 @@ fn a_refused_kernel_poll_is_asked_again_and_an_unconfirmed_one_kept() {
 }
 
 #[test]
+fn an_object_request_is_not_refused_because_of_the_kernel_mask() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM refuses any request with the kernel side's bits
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask & 0x18 != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    assert_eq!(t.request_kernel_poll(GPU, 0x18, &mut send), REFUSED);
+    t.add_kernel_mask(GPU, 0x18);
+    // the object's union is sent alone once the union with the kernel mask is refused
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert!(t.kernel_subscribed(GPU, 0x4) && !t.kernel_subscribed(GPU, 0x18));
+    // the kernel side's own request still reports the refusal and leaves the objects' state alone
+    assert_eq!(t.request_kernel_poll(GPU, 0x18, &mut send), REFUSED);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert!(t.kernel_subscribed(GPU, 0x4));
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x18, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x4, 500)),
+            (GPU, req(0x1c, 500))
+        ]
+    );
+}
+
+#[test]
 fn an_unconfirmed_kernel_poll_is_retried_with_the_same_mask() {
     let mut t = table();
     let mut gsp = Gsp::new();

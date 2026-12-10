@@ -730,7 +730,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let added = mask & !b.kernel_mask;
         b.kernel_mask |= added;
-        let st = self.helper(gpu, send);
+        let st = self.update(gpu, send, false);
         if st != status::OK && st != UNCONFIRMED {
             if let Some(b) = self.buffer_mut(gpu) {
                 b.kernel_mask &= !added;
@@ -755,20 +755,54 @@ impl<A: RmAlloc> Table<A> {
 
     /// `_handlePollMaskHelper`: the union of the objects' masks and the minimum of their intervals, starting from the
     /// default (`_gpushareddataGetPollDataUnion`), with the kernel side's own mask ([`Buffer::kernel_mask`]) where
-    /// stock adds the permanent one.
-    fn helper(&mut self, gpu: u32, mut send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
+    /// stock adds the permanent one. Stock's permanent mask is its own, which GSP-RM takes; the kernel side's is not
+    /// stock's, so an update for the objects never fails because of it: when GSP-RM refuses the union and the kernel
+    /// side's mask adds bits to the objects', the objects' union is sent alone and, taken, the kernel side's mask is
+    /// dropped (it asks again: [`Self::request_kernel_poll`]).
+    fn helper(&mut self, gpu: u32, send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
+        self.update(gpu, send, true)
+    }
+
+    /// [`Self::helper`]; `for_objects` false for the kernel side's own request, which reports a refused union
+    /// instead of falling back to the objects' union.
+    fn update(
+        &mut self,
+        gpu: u32,
+        mut send: impl FnMut(u32, PollRequest) -> NvStatus,
+        for_objects: bool,
+    ) -> NvStatus {
         let Some(b) = self.buffer(gpu) else {
             return status::NOT_SUPPORTED;
         };
-        let mut req = PollRequest {
-            mask: b.kernel_mask,
+        let kernel = b.kernel_mask;
+        let mut objects = PollRequest {
+            mask: 0,
             interval_ms: b.default_interval_ms,
         };
+        let mut any = false;
         for o in self.objects.iter().flatten().filter(|o| o.gpu == gpu) {
-            req.mask |= o.mask;
-            req.interval_ms = req.interval_ms.min(o.interval_ms);
+            any = true;
+            objects.mask |= o.mask;
+            objects.interval_ms = objects.interval_ms.min(o.interval_ms);
         }
-        let st = self.send_rpc(gpu, req, &mut send);
+        let union = PollRequest {
+            mask: objects.mask | kernel,
+            ..objects
+        };
+        let mut st = self.send_rpc(gpu, union, &mut send);
+        if for_objects
+            && any
+            && st != status::OK
+            && st != UNCONFIRMED
+            && kernel & !objects.mask != 0
+        {
+            st = self.send_rpc(gpu, objects, &mut send);
+            if st == status::OK {
+                if let Some(b) = self.buffer_mut(gpu) {
+                    b.kernel_mask = 0;
+                }
+            }
+        }
         if st == status::OK {
             // GSP-RM holds the live aggregate: a later failed cleanup starts with a fresh retry budget
             if let Some(b) = self.buffer_mut(gpu) {

@@ -136,6 +136,42 @@ static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
 
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+/* Delayed work: the fixture records arming and runs a pending work by
+ * hand (mock_run_delayed_work), so the observer's re-arming is visible. */
+struct work_struct { int unused; };
+struct delayed_work {
+    struct work_struct work;
+    void (*fn)(struct work_struct *work);
+    int pending;
+    unsigned long delay;
+};
+#define INIT_DELAYED_WORK(w, f) \
+    do { (w)->fn = (f); (w)->pending = 0; (w)->delay = 0; } while (0)
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+static inline bool schedule_delayed_work(struct delayed_work *w, unsigned long delay)
+{
+    if (w->pending)
+        return false;
+    w->pending = 1;
+    w->delay = delay;
+    return true;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *w)
+{
+    int was = w->pending;
+
+    w->pending = 0;
+    return was;
+}
+static inline void mock_run_delayed_work(struct delayed_work *w)
+{
+    assert(w->pending);
+    w->pending = 0;
+    w->fn(&w->work);
+}
+
 /* errno values used by hwmon_adapter.c (kernel headers provide these
  * transitively; the mock supplies them directly). */
 #define EINVAL 22

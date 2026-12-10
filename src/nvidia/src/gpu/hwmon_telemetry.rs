@@ -461,13 +461,16 @@ const RUSD_SECTIONS: usize = 5;
 
 /// How recently each section [`sample_from_rusd`] reads last changed. A section GSP-RM stopped updating keeps a valid
 /// timestamp, so validity alone would serve its last values indefinitely: a section's fields are served only while
-/// its `lastModifiedTimestamp` (or sequence number) has changed within the allowed age, measured from the change this
-/// state observed, not from the read. The first value seen after [`RusdFreshness::new`] (a GPU's RUSD buffer just
-/// linked, or linked again) is a baseline of unknown age and is not served until it changes.
+/// its `lastModifiedTimestamp` (or sequence number) has changed within the allowed age. A change is dated at the read
+/// before the one that saw it, the earliest time it can have happened, so its age is never understated: after a read
+/// gap longer than the allowed age a change is not served until the next one, while sections read more often than
+/// that stay served. The first value seen after [`RusdFreshness::new`] (a GPU's RUSD buffer just linked, or linked
+/// again) is a baseline of unknown age and is not served until it changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RusdFreshness {
     seq: [Option<u64>; RUSD_SECTIONS],
     changed_ns: [Option<u64>; RUSD_SECTIONS],
+    read_ns: [u64; RUSD_SECTIONS],
 }
 
 impl RusdFreshness {
@@ -475,20 +478,22 @@ impl RusdFreshness {
         Self {
             seq: [None; RUSD_SECTIONS],
             changed_ns: [None; RUSD_SECTIONS],
+            read_ns: [0; RUSD_SECTIONS],
         }
     }
 
-    /// Records section `i`'s valid timestamp `seq` read at `now_ns`; whether its last observed change is at most
-    /// `max_age_ns` old.
+    /// Records section `i`'s valid timestamp `seq` read at `now_ns`; whether its last change is at most `max_age_ns`
+    /// old, counting the change from the previous read of the section.
     fn fresh(&mut self, i: usize, seq: u64, now_ns: u64, max_age_ns: u64) -> bool {
         match self.seq[i] {
             Some(last) if last == seq => {}
             Some(_) => {
                 self.seq[i] = Some(seq);
-                self.changed_ns[i] = Some(now_ns);
+                self.changed_ns[i] = Some(self.read_ns[i]);
             }
             None => self.seq[i] = Some(seq),
         }
+        self.read_ns[i] = now_ns;
         self.changed_ns[i].is_some_and(|t| now_ns.saturating_sub(t) <= max_age_ns)
     }
 }
@@ -1239,16 +1244,17 @@ mod tests {
             sample_from_rusd(&mut b, &mut fresh, 500 * MS, MAX_AGE).valid_mask,
             ALL_RUSD | VALID_LIMITS_LIVE
         );
-        // still valid but unchanged: served up to the allowed age of the change, then not
+        // still valid but unchanged: the change is dated at the read before the one that saw it (0), so it is served
+        // up to the allowed age from then, then not
         assert_eq!(
-            sample_from_rusd(&mut b, &mut fresh, 2500 * MS, MAX_AGE).valid_mask,
+            sample_from_rusd(&mut b, &mut fresh, 2000 * MS, MAX_AGE).valid_mask,
             ALL_RUSD | VALID_LIMITS_LIVE
         );
         assert_eq!(
-            sample_from_rusd(&mut b, &mut fresh, 2501 * MS, MAX_AGE).valid_mask,
+            sample_from_rusd(&mut b, &mut fresh, 2001 * MS, MAX_AGE).valid_mask,
             VALID_LIMITS_LIVE
         );
-        // GSP-RM writes again: served again
+        // GSP-RM writes again: dated at the previous read (2001 ms), served again
         stamp_all(&mut b, 0x300);
         assert_eq!(
             sample_from_rusd(&mut b, &mut fresh, 3000 * MS, MAX_AGE).valid_mask,
@@ -1259,6 +1265,26 @@ mod tests {
         assert_eq!(
             sample_from_rusd(&mut b, &mut relinked, 3100 * MS, MAX_AGE).valid_mask,
             VALID_LIMITS_LIVE
+        );
+    }
+
+    #[test]
+    fn a_rusd_change_first_seen_after_a_long_read_gap_is_not_served() {
+        let mut b = filled_rusd();
+        let mut fresh = RusdFreshness::new();
+        stamp_all(&mut b, 0x100);
+        let _ = sample_from_rusd(&mut b, &mut fresh, 0, MAX_AGE);
+        // the change happened at some point in the 2.5 s since the last read, possibly right after it: too old to serve
+        stamp_all(&mut b, 0x200);
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 2500 * MS, MAX_AGE).valid_mask,
+            VALID_LIMITS_LIVE
+        );
+        // a change seen by a read soon after is bounded by that gap and served
+        stamp_all(&mut b, 0x300);
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 3000 * MS, MAX_AGE).valid_mask,
+            ALL_RUSD | VALID_LIMITS_LIVE
         );
     }
 

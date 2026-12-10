@@ -27,10 +27,13 @@
 #include <linux/pci.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 #include "hwmon_adapter.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
 #define NV_RS_HWMON_POLL_MAX_MS 60000u
+#define NV_RS_HWMON_LIMIT_BITS \
+    (NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT | NV_RS_HWMON_VALID_POWER_CAP)
 /* Served-age bounds. Both are below the 2.5 s acquisition window the
  * owner's thermal controller accepts (its stale threshold), so a
  * successful hwmon read can satisfy the controller's freshness
@@ -117,6 +120,16 @@ struct nv_rs_hwmon_slot {
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
     atomic_t pstate;
+    /* The provider measures the limits at every poll
+     * (NV_RS_HWMON_VALID_LIMITS_LIVE, the RUSD one): the limits held were
+     * published by it, at limits_stamp, and are served only within the
+     * live age bound. Static limit providers leave this false. */
+    bool limits_live;
+    unsigned long limits_stamp;
+    /* Periodic poll of a live-limits provider (nv_rs_hwmon_observe_fn),
+     * armed under poll_lock while observing is set. */
+    bool observing;
+    struct delayed_work observe_work;
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
@@ -182,6 +195,8 @@ static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
         atomic_set(&slot->mem_util_pct, (int)s->mem_util_pct);
     if (m & NV_RS_HWMON_VALID_PSTATE)
         atomic_set(&slot->pstate, (int)s->pstate);
+    if (m & NV_RS_HWMON_LIMIT_BITS)
+        slot->limits_stamp = jiffies;
     atomic_or((int)m, &slot->valid_mask);
 }
 
@@ -212,6 +227,24 @@ static bool nv_rs_hwmon_age_fresh(const struct nv_rs_hwmon_slot *slot,
     return (unsigned long)(jiffies - stamp) < ttl;
 }
 
+/* Stops serving the limits a live-limits provider published: without
+ * its current measurement they are not known. Caller holds sample_lock. */
+static void nv_rs_hwmon_drop_live_limits(struct nv_rs_hwmon_slot *slot)
+{
+    if (slot->limits_live)
+        atomic_andnot(NV_RS_HWMON_LIMIT_BITS, &slot->valid_mask);
+    slot->limits_live = false;
+}
+
+static unsigned long nv_rs_hwmon_poll_ttl(void)
+{
+    unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
+
+    if (poll_ms > NV_RS_HWMON_POLL_MAX_MS)
+        poll_ms = NV_RS_HWMON_POLL_MAX_MS;
+    return msecs_to_jiffies(poll_ms);
+}
+
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 {
     unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
@@ -227,9 +260,7 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 
     if (!slot || poll_ms == 0 || READ_ONCE(slot->removing))
         return;
-    if (poll_ms > NV_RS_HWMON_POLL_MAX_MS)
-        poll_ms = NV_RS_HWMON_POLL_MAX_MS;
-    ttl = msecs_to_jiffies(poll_ms);
+    ttl = nv_rs_hwmon_poll_ttl();
 
     /* Rate-limit repeated attempts with the poll interval, but never
      * gate the very first attempt: a freshly registered slot must
@@ -284,9 +315,14 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
          * exists (e.g. mirror-only GPU, stopped clock, or runtime not
          * started yet). This is not an acquired-channel error: recent
          * mirror publications are retained and expire by their own
-         * per-channel age bound. The provider is retried on the next
-         * window and is never latched, so a runtime that appears later
-         * acquires normally. */
+         * per-channel age bound. Limits a live-limits provider measured
+         * are not retained: with the provider gone there is no current
+         * measurement of them. Static limits stay. The provider is
+         * retried on the next window and is never latched, so a runtime
+         * that appears later acquires normally. */
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        nv_rs_hwmon_drop_live_limits(slot);
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
         if (!poll_fn)
             nv_rs_rmapi_node_unlock();
         WRITE_ONCE(slot->last_poll_jiffies, jiffies);
@@ -327,16 +363,24 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     }
     if (rc == 0) {
         struct nv_rs_hwmon_sample s = sample;
-        u32 limits = NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT |
-                     NV_RS_HWMON_VALID_POWER_CAP;
 
         /* A provider that measures the limits at every poll (the RUSD
          * one) leaves out a limit it has no current value for: stop
-         * serving it instead of keeping the last one. */
-        if (sample.valid_mask & NV_RS_HWMON_VALID_LIMITS_LIVE)
-            atomic_andnot(limits & ~sample.valid_mask, &slot->valid_mask);
-        s.valid_mask &= limits;
+         * serving it instead of keeping the last one. Static limits are
+         * kept from earlier polls, but not limits a live provider
+         * published before. */
+        if (sample.valid_mask & NV_RS_HWMON_VALID_LIMITS_LIVE) {
+            atomic_andnot(NV_RS_HWMON_LIMIT_BITS & ~sample.valid_mask, &slot->valid_mask);
+            slot->limits_live = true;
+            slot->limits_stamp = jiffies;
+        } else {
+            nv_rs_hwmon_drop_live_limits(slot);
+        }
+        s.valid_mask &= NV_RS_HWMON_LIMIT_BITS;
         nv_rs_hwmon_apply_sample(slot, &s);
+    } else {
+        /* A failed poll gives no current measurement of live limits. */
+        nv_rs_hwmon_drop_live_limits(slot);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     if (!poll_fn)
@@ -347,6 +391,28 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     WRITE_ONCE(slot->attempted, true);
     if (rc == 0)
         WRITE_ONCE(slot->has_poll, true);
+    /* A live-limits provider dates a change of its values only against
+     * the poll before (gsp_route::rusd_hwmon_sample): keep polling it at
+     * the poll interval, so readers slower than its age bound are still
+     * served. The observer re-arms itself while the provider is live. */
+    if (slot->limits_live && !slot->observing && !READ_ONCE(slot->removing)) {
+        slot->observing = true;
+        schedule_delayed_work(&slot->observe_work, ttl);
+    }
+    mutex_unlock(&slot->poll_lock);
+}
+
+static void nv_rs_hwmon_observe_fn(struct work_struct *work)
+{
+    struct nv_rs_hwmon_slot *slot =
+        container_of(to_delayed_work(work), struct nv_rs_hwmon_slot, observe_work);
+
+    nv_rs_hwmon_maybe_refresh(slot);
+    mutex_lock(&slot->poll_lock);
+    if (READ_ONCE(slot->removing) || READ_ONCE(hwmon_poll_ms) == 0 || !slot->limits_live)
+        slot->observing = false;
+    else
+        schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_poll_ttl());
     mutex_unlock(&slot->poll_lock);
 }
 
@@ -445,6 +511,39 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     return 0;
 }
 
+/* Limit read: validity bit, value and, for a live-limits provider, the
+ * age of its last publication of the limits, in one critical section. A
+ * live limit older than the live age bound is not served and stops being
+ * valid; static limits have no age. */
+static int nv_rs_hwmon_read_limit(struct nv_rs_hwmon_slot *slot, u32 bit,
+                                  long *val)
+{
+    unsigned long flags;
+    long value;
+
+    nv_rs_hwmon_maybe_refresh(slot);
+    if (READ_ONCE(slot->removing))
+        return -ENODATA;
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (slot->limits_live && !nv_rs_hwmon_age_fresh(slot, slot->limits_stamp))
+        nv_rs_hwmon_drop_live_limits(slot);
+    if (!((u32)atomic_read(&slot->valid_mask) & bit)) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return -ENODATA;
+    }
+    if (bit == NV_RS_HWMON_VALID_TEMP_MAX)
+        value = atomic_read(&slot->temp_max_mc);
+    else if (bit == NV_RS_HWMON_VALID_TEMP_CRIT)
+        value = atomic_read(&slot->temp_crit_mc);
+    else
+        value = (long)atomic64_read(&slot->power_cap_uw);
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    if (bit == NV_RS_HWMON_VALID_POWER_CAP && value <= 0)
+        return -ENODATA;
+    *val = value;
+    return 0;
+}
+
 static int nv_rs_hwmon_read(struct device *dev,
                             enum hwmon_sensor_types type,
                             u32 attr,
@@ -452,7 +551,6 @@ static int nv_rs_hwmon_read(struct device *dev,
                             long *val)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
-    u32 mask;
 
     if (!slot || channel != 0)
         return -EINVAL;
@@ -461,37 +559,16 @@ static int nv_rs_hwmon_read(struct device *dev,
     case hwmon_temp:
         if (attr == hwmon_temp_input)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP, val);
-        nv_rs_hwmon_maybe_refresh(slot);
-        mask = (u32)atomic_read(&slot->valid_mask);
-        if (attr == hwmon_temp_max) {
-            if (!(mask & NV_RS_HWMON_VALID_TEMP_MAX))
-                return -ENODATA;
-            *val = atomic_read(&slot->temp_max_mc);
-            return 0;
-        }
-        if (attr == hwmon_temp_crit) {
-            if (!(mask & NV_RS_HWMON_VALID_TEMP_CRIT))
-                return -ENODATA;
-            *val = atomic_read(&slot->temp_crit_mc);
-            return 0;
-        }
+        if (attr == hwmon_temp_max)
+            return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_MAX, val);
+        if (attr == hwmon_temp_crit)
+            return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_TEMP_CRIT, val);
         return -EOPNOTSUPP;
     case hwmon_power:
         if (attr == hwmon_power_average)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_POWER, val);
-        nv_rs_hwmon_maybe_refresh(slot);
-        mask = (u32)atomic_read(&slot->valid_mask);
-        if (attr == hwmon_power_cap) {
-            s64 cap;
-
-            if (!(mask & NV_RS_HWMON_VALID_POWER_CAP))
-                return -ENODATA;
-            cap = atomic64_read(&slot->power_cap_uw);
-            if (cap <= 0)
-                return -ENODATA;
-            *val = (long)cap;
-            return 0;
-        }
+        if (attr == hwmon_power_cap)
+            return nv_rs_hwmon_read_limit(slot, NV_RS_HWMON_VALID_POWER_CAP, val);
         return -EOPNOTSUPP;
     case hwmon_in:
         if (attr == hwmon_in_input)
@@ -688,6 +765,10 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     atomic_set(&slot->gpu_util_pct, 0);
     atomic_set(&slot->mem_util_pct, 0);
     atomic_set(&slot->pstate, 0);
+    slot->limits_live = false;
+    slot->limits_stamp = 0;
+    slot->observing = false;
+    INIT_DELAYED_WORK(&slot->observe_work, nv_rs_hwmon_observe_fn);
 
     slot->in_use = true;
     hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
@@ -736,6 +817,9 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
+            /* Readers are drained, so only the observer can still poll:
+             * it sees removing and does not re-arm. */
+            cancel_delayed_work_sync(&slot->observe_work);
             /* Drain any in-flight poll_fn() before clearing callback state and
              * releasing the slot so teardown can safely free the cookie. */
             mutex_lock(&slot->poll_lock);
