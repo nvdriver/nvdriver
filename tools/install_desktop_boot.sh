@@ -85,25 +85,22 @@ nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
 install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
-# An override (NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO) may name a file outside the module tree, which another
-# account may be able to change. The boot hook loads a root-owned copy in ${DEST_DIR}/stock instead, checked again
-# after the copy; without an override the path is modinfo's, inside the module tree.
-rm -rf -- "${DEST_DIR:?}/stock"
-stage_stock_ko() { # stage_stock_ko PATH MODULE OVERRIDE: prints the path the boot hook loads
-    local staged
-    if [ -z "$3" ]; then
-        printf '%s\n' "$1"
+# An override (NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO) may name a file another account can change. The boot
+# hook loads a root-owned snapshot in ${STOCK_SNAPSHOT_DIR} instead (tools/desktop_release.sh, nv_rs_snapshot_ko),
+# outside the module index; without an override the path is modinfo's, inside the module tree, and an earlier
+# snapshot of that module is removed.
+STOCK_SNAPSHOT_DIR=/var/lib/nvidia-rs/stock
+stock_ko_for_boot() { # stock_ko_for_boot PATH MODULE OVERRIDE: prints the path the boot hook loads
+    if [ -n "$3" ]; then
+        nv_rs_snapshot_ko "$1" "${STOCK_SNAPSHOT_DIR}" "$2" "${NV_RS_RELEASE}"
         return
     fi
-    staged="${DEST_DIR}/stock/$2.ko${1##*.ko}"
-    install -d -m 0755 -o root -g root "${DEST_DIR}/stock"
-    install -m 0644 -o root -g root "$1" "${staged}"
-    nv_rs_check_release "${staged}" "${NV_RS_RELEASE}" || exit 1
-    printf '%s\n' "${staged}"
+    rm -f -- "${STOCK_SNAPSHOT_DIR}/$2.ko" "${STOCK_SNAPSHOT_DIR}/$2.ko".*
+    printf '%s\n' "$1"
 }
 if [ "${NV_RS_FORM}" = 615 ]; then
-    STOCK_MODESET="$(stage_stock_ko "${STOCK_MODESET}" nvidia-modeset "${NV_RS_STOCK_MODESET_KO:-}")"
-    STOCK_DRM="$(stage_stock_ko "${STOCK_DRM}" nvidia-drm "${NV_RS_STOCK_DRM_KO:-}")"
+    STOCK_MODESET="$(stock_ko_for_boot "${STOCK_MODESET}" nvidia-modeset "${NV_RS_STOCK_MODESET_KO:-}")"
+    STOCK_DRM="$(stock_ko_for_boot "${STOCK_DRM}" nvidia-drm "${NV_RS_STOCK_DRM_KO:-}")"
 fi
 depmod -a "${KVER}"
 

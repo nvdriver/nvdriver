@@ -37,6 +37,18 @@ else
             exit 1
         fi
     done
+    # An override may name a file another account can change: dependency discovery, insertion and a rollback all
+    # load a root-owned snapshot of it (tools/desktop_release.sh, nv_rs_snapshot_ko), removed when this script ends.
+    if [ -n "${NV_RS_STOCK_MODESET_KO:-}${NV_RS_STOCK_DRM_KO:-}" ]; then
+        SNAPSHOT_DIR="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
+        trap 'rm -rf -- "${SNAPSHOT_DIR}"' EXIT
+        if [ -n "${NV_RS_STOCK_MODESET_KO:-}" ]; then
+            STOCK_MODESET="$(nv_rs_snapshot_ko "${STOCK_MODESET}" "${SNAPSHOT_DIR}" nvidia-modeset "${DRIVER_VER}")"
+        fi
+        if [ -n "${NV_RS_STOCK_DRM_KO:-}" ]; then
+            STOCK_DRM="$(nv_rs_snapshot_ko "${STOCK_DRM}" "${SNAPSHOT_DIR}" nvidia-drm "${DRIVER_VER}")"
+        fi
+    fi
     # The bridge carries its NV_RS_MODESET_RELEASE as MODULE_VERSION and must be this release. Check the one that is
     # about to be loaded (the repository build when present, as it replaces the installed one below) before anything
     # is replaced or torn down.

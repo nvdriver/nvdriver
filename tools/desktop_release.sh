@@ -33,6 +33,30 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
     fi
 }
 
+# Root-owned snapshot of a stock-module override that is loaded by path, so a file another account can change never
+# reaches insmod. SRC is copied into DIR under a temporary name, the release is checked on the copy, and only then
+# is the copy moved to DIR/NAME.ko<compression suffix of SRC>, replacing earlier snapshots of NAME (never SRC
+# itself). DIR must be outside /lib/modules: depmod would index a NAME.ko there and prefer it to the stock module.
+# Prints the snapshot's path.
+nv_rs_snapshot_ko() { # nv_rs_snapshot_ko SRC DIR NAME RELEASE
+    local src="$1" dir="$2" name="$3" ext dst tmp old
+    ext="${src##*.ko}"
+    dst="${dir}/${name}.ko${ext}"
+    install -d -m 0755 -o root -g root "${dir}" || return 1
+    tmp="$(mktemp --suffix=".ko${ext}" "${dir}/.${name}.XXXXXX")" || return 1
+    if ! install -m 0644 -o root -g root "${src}" "${tmp}" || ! nv_rs_check_release "${tmp}" "$4"; then
+        rm -f -- "${tmp}"
+        return 1
+    fi
+    for old in "${dir}/${name}.ko" "${dir}/${name}.ko".*; do
+        if [ -e "${old}" ] && [ "${old}" != "${dst}" ] && [ ! "${old}" -ef "${src}" ]; then
+            rm -f -- "${old}"
+        fi
+    done
+    mv -f -- "${tmp}" "${dst}" || return 1
+    printf '%s\n' "${dst}"
+}
+
 # Sets NV_RS_RELEASE and NV_RS_FORM (580 or 615). The release is NV_RS_DRIVER_VERSION when set, else the version
 # of the installed stock nvidia-modeset.ko (the module Stage 1 loads), else NV_RS_RELEASE_DEFAULT.
 # A stock-module override must be an absolute path: the boot hook loads the same string as root at boot, with no
