@@ -37,6 +37,13 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+`tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
+sanitizer runtimes must be present even when the kernel build succeeds without
+them: `libasan` and `libubsan` on Arch and Fedora/Nobara (`libasan8`/`libubsan1`
+on Ubuntu/Debian). On some distributions `gcc` does not pull them in; without
+them the `test_file_cleanup` step fails with `libasan.so.8: cannot open shared
+object file`.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
