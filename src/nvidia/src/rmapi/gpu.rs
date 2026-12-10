@@ -11995,12 +11995,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .map_or(status::NOT_SUPPORTED, |fan| {
                     fan.encode_policy_control(params)
                 }),
-            ctrl_ext4::CMD_THERM_C5_C535 if !gpu.uses_gsp_rm() => self
-                .gpus
-                .fan_mut(entry.gpu_id)
-                .map_or(status::NOT_SUPPORTED, |fan| {
-                    fan.apply_policy_control(params)
-                }),
+            // `0x2080_c535` (`FAN_POLICY_SET_CONTROL`): reject until PMU policy upload is wired
+            // so RM never reports success for a software-only policy cache edit.
+            ctrl_ext4::CMD_THERM_C5_C535 if !gpu.uses_gsp_rm() => status::NOT_SUPPORTED,
             ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
                 let Some(entries) = gr_info_list(params, self.nested) else {
                     return status::INVALID_ARGUMENT;

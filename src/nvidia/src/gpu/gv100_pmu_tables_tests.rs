@@ -795,12 +795,27 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     assert!(!cfg_notach.coolers[0].tach_supported);
     rom[c0 + 4] = saved_tach_func;
 
-    // Truncated cooler entry (`es = 24` cut off past ROM end) is rejected.
-    rom[0x302] = 24;
-    let trunc_len = c0 + 23;
-    let vb_trunc = Vbios::new(&rom[..trunc_len], 0, trunc_len as u32, 0).unwrap();
-    assert_eq!(parse_fan_tables(&vb_trunc), None);
-    rom[0x302] = 26;
+    // Truncated cooler entry (`es = 24` cut off past ROM end) is rejected while keeping the
+    // mandatory policy table intact before it so only the cooler length boundary is exercised.
+    {
+        let mut rom_t = rom.clone();
+        // Place policy table at 0x300 (6 + 54 = 60 bytes) and cooler table at 0x380 (9 + 24 bytes).
+        let pol_bytes: std::vec::Vec<u8> = rom[0x380..0x380 + 60].to_vec();
+        let mut cool_bytes: std::vec::Vec<u8> = rom[0x300..0x300 + 33].to_vec();
+        cool_bytes[2] = 24;
+        rom_t[0x300..0x300 + 60].copy_from_slice(&pol_bytes);
+        rom_t[0x380..0x380 + 33].copy_from_slice(&cool_bytes);
+        rom_t[0x40 + 0x5c..0x40 + 0x60].copy_from_slice(&0x300u32.to_le_bytes());
+        rom_t[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&0x380u32.to_le_bytes());
+
+        let exact_len = 0x380 + 9 + 24;
+        let vb_exact = Vbios::new(&rom_t[..exact_len], 0, exact_len as u32, 0).unwrap();
+        assert!(parse_fan_tables(&vb_exact).is_some());
+
+        let trunc_len = exact_len - 1;
+        let vb_trunc = Vbios::new(&rom_t[..trunc_len], 0, trunc_len as u32, 0).unwrap();
+        assert_eq!(parse_fan_tables(&vb_trunc), None);
+    }
 
     // Disabled cooler entry (type == 0) yields None (passive).
     rom[c0] = 0;

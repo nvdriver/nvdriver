@@ -22555,6 +22555,13 @@ mod pr10_tests {
             ctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
             ctrl[0x10 + 0x0c] = 1;
             ctrl[0x10 + 0x10..0x10 + 0x14].copy_from_slice(&pct_to_fxp16_16(65).to_le_bytes());
+            // Probe-time default has unresolved PWM source -> manual write refused with NOT_SUPPORTED.
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c531, &mut ctrl),
+                status::NOT_SUPPORTED.0
+            );
+            // Once VBIOS/GPIO resolves the PWM source, manual SET_CONTROL succeeds.
+            node.gpus.fan_mut(gpu_id).unwrap().coolers[0].pwm_source_resolved = true;
             assert_eq!(
                 run(&mut node, who, client, subdev, 0x2080_c531, &mut ctrl),
                 0
@@ -22567,6 +22574,18 @@ mod pr10_tests {
             );
             assert_eq!(check_ctrl[0x10 + 0x0c], 1);
             assert_eq!(word(&check_ctrl, 0x10 + 0x10), pct_to_fxp16_16(65));
+
+            // 0x2080_c535 (FAN_POLICY_SET_CONTROL) returns NOT_SUPPORTED while runtime does not upload policies.
+            let mut pctrl = [0u8; 1488];
+            pctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_8534, &mut pctrl),
+                0
+            );
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c535, &mut pctrl),
+                status::NOT_SUPPORTED.0
+            );
 
             // Policy info & status reflect live temp (S24.8) and board power.
             let mut pstat = [0u8; 584];

@@ -284,13 +284,39 @@ pub fn read_pwm_duty_fxp16_16(
     Ok(duty_fxp16_16_from_raw(period, hi, inverted))
 }
 
+/// Error returned by [`write_pwm_duty_fxp16_16_checked`], distinguishing pre-write refusals
+/// from post-trigger failures where hardware PWM state may have changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PwmWriteError {
+    pub status: NvStatus,
+    pub hw_may_have_changed: bool,
+}
+
+impl PwmWriteError {
+    #[inline]
+    const fn pre_write(status: NvStatus) -> Self {
+        Self {
+            status,
+            hw_may_have_changed: false,
+        }
+    }
+
+    #[inline]
+    const fn post_write(status: NvStatus) -> Self {
+        Self {
+            status,
+            hw_may_have_changed: true,
+        }
+    }
+}
+
 /// Programs hardware PWM duty in UFXP16.16 clamped to `[min_fxp, max_fxp]` and triggers latch
 /// with bit 30 (`PWM1_SETTING_NEW_TRIGGER`) after confirming bit 31 (`PENDING`) is clear.
 ///
 /// Matches stock `580.178.04` `_nv059261rm`/`_nv051639rm`:
 /// - refuses to write if `PWM0_PERIOD == 0` so VBIOS-programmed PWM frequency is never clobbered;
-/// - polls `PWM1[31]` with bounded µs delays via `delay_us`;
-/// - short-circuits unchanged writes when `(raw1 & mask) == hi`;
+/// - polls `PWM1[31]` before and after writing `PWM1 | SETTING_NEW_TRIGGER` with bounded µs delays;
+/// - short-circuits unchanged non-SCI writes when `(raw1 & mask) == hi`;
 /// - writes `PWM0` (preserving upper bits/period) before writing `PWM1 | SETTING_NEW_TRIGGER`.
 pub fn write_pwm_duty_fxp16_16(
     io: &mut impl RegisterIo,
@@ -299,20 +325,37 @@ pub fn write_pwm_duty_fxp16_16(
     min_fxp: u32,
     max_fxp: u32,
     inverted: bool,
-    mut delay_us: impl FnMut(u32),
+    delay_us: impl FnMut(u32),
 ) -> Result<u32, NvStatus> {
+    write_pwm_duty_fxp16_16_checked(io, source, duty_fxp, min_fxp, max_fxp, inverted, delay_us)
+        .map_err(|e| e.status)
+}
+
+/// Like [`write_pwm_duty_fxp16_16`], returning [`PwmWriteError`] so callers can distinguish
+/// pre-write failures from post-trigger failures that require rollback/recovery tracking.
+pub fn write_pwm_duty_fxp16_16_checked(
+    io: &mut impl RegisterIo,
+    source: PwmSource,
+    duty_fxp: u32,
+    min_fxp: u32,
+    max_fxp: u32,
+    inverted: bool,
+    mut delay_us: impl FnMut(u32),
+) -> Result<u32, PwmWriteError> {
     let hi_bound = max_fxp.min(FXP16_16_ONE);
     let lo_bound = min_fxp.min(hi_bound);
     let clamped = duty_fxp.clamp(lo_bound, hi_bound);
 
-    let raw0 = io.read32(source.pwm0_reg())?;
+    let raw0 = io
+        .read32(source.pwm0_reg())
+        .map_err(PwmWriteError::pre_write)?;
     if is_bad_reg_read(raw0) {
-        return Err(NvStatus(0x0f));
+        return Err(PwmWriteError::pre_write(NvStatus(0x0f)));
     }
     let mask = source.value_mask();
     let period = raw0 & mask;
     if period == 0 {
-        return Err(status::INVALID_STATE);
+        return Err(PwmWriteError::pre_write(status::INVALID_STATE));
     }
 
     let eff_duty = if inverted {
@@ -327,45 +370,66 @@ pub fn write_pwm_duty_fxp16_16(
         // Exact `_nv051340rm` (`934f80..935060`) SCI_FAN sequence: if bit 31 (`UPDATE_TRIGGER`)
         // is already set on `SCI_FAN_CFG1`, clear bit 31 first, then write `SCI_FAN_CFG0` and
         // `SCI_FAN_CFG1 | UPDATE_TRIGGER`.
-        let raw1 = io.read32(NV_PGC6_SCI_FAN_CFG1)?;
+        let raw1 = io
+            .read32(NV_PGC6_SCI_FAN_CFG1)
+            .map_err(PwmWriteError::pre_write)?;
         if is_bad_reg_read(raw1) {
-            return Err(NvStatus(0x0f));
+            return Err(PwmWriteError::pre_write(NvStatus(0x0f)));
         }
         if (raw1 & mask) == hi {
             // Do not short-circuit without verifying CPU write access: on priv-locked Volta SKUs
             // (e.g. Quadro GV100 where `SCI_FAN_CFG1` is Level-2 PMU-owned), returning `Ok` when
             // requested duty happens to match current duty would enter bogus `MANUAL` mode.
             // Probe a shadowed `HI` write with bit 31 (`UPDATE_TRIGGER`) clear so the live PWM
-            // output (`SCI_FAN_ACT1`) never glitches, then restore `raw1` if writable.
+            // output (`SCI_FAN_ACT1`) never glitches, then restore and verify `raw1` on every exit.
             let probe_hi = if hi < period { hi + 1 } else { hi - 1 };
             let probe_val = (raw1 & !mask & !SCI_FAN_CFG1_UPDATE_TRIGGER) | (probe_hi & mask);
-            io.write32(NV_PGC6_SCI_FAN_CFG1, probe_val)?;
-            let probe_rb = io.read32(NV_PGC6_SCI_FAN_CFG1)?;
-            if is_bad_reg_read(probe_rb) {
-                return Err(NvStatus(0x0f));
+            io.write32(NV_PGC6_SCI_FAN_CFG1, probe_val)
+                .map_err(PwmWriteError::pre_write)?;
+            let probe_res = match io.read32(NV_PGC6_SCI_FAN_CFG1) {
+                Ok(rb) if is_bad_reg_read(rb) => Err(NvStatus(0x0f)),
+                Ok(rb) if (rb & mask) != (probe_hi & mask) => Err(status::INSUFFICIENT_PERMISSIONS),
+                Ok(_) => Ok(clamped),
+                Err(st) => Err(st),
+            };
+            // Always restore `raw1` and verify readback after the probe write so neither a read
+            // failure nor a dropped restore leaves the probe value in the shadow register.
+            let restore_ok = io.write32(NV_PGC6_SCI_FAN_CFG1, raw1).is_ok()
+                && match io.read32(NV_PGC6_SCI_FAN_CFG1) {
+                    Ok(rb) => !is_bad_reg_read(rb) && (rb & mask) == (raw1 & mask),
+                    Err(_) => false,
+                };
+            if !restore_ok {
+                return Err(PwmWriteError::post_write(
+                    probe_res.err().unwrap_or(NvStatus(0x0f)),
+                ));
             }
-            if (probe_rb & mask) != (probe_hi & mask) {
-                return Err(status::INSUFFICIENT_PERMISSIONS);
-            }
-            io.write32(NV_PGC6_SCI_FAN_CFG1, raw1)?;
-            return Ok(clamped);
+            return probe_res.map_err(PwmWriteError::pre_write);
         }
         if (raw1 & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
-            io.write32(NV_PGC6_SCI_FAN_CFG1, raw1 & !SCI_FAN_CFG1_UPDATE_TRIGGER)?;
+            io.write32(NV_PGC6_SCI_FAN_CFG1, raw1 & !SCI_FAN_CFG1_UPDATE_TRIGGER)
+                .map_err(PwmWriteError::pre_write)?;
         }
-        io.write32(NV_PGC6_SCI_FAN_CFG0, raw0)?;
+        io.write32(NV_PGC6_SCI_FAN_CFG0, raw0)
+            .map_err(PwmWriteError::pre_write)?;
         let new_cfg1 = (raw1 & !mask) | (hi & mask) | SCI_FAN_CFG1_UPDATE_TRIGGER;
-        io.write32(NV_PGC6_SCI_FAN_CFG1, new_cfg1)?;
+        io.write32(NV_PGC6_SCI_FAN_CFG1, new_cfg1)
+            .map_err(PwmWriteError::post_write)?;
         // Verify hardware latched the new duty; on priv-locked Volta SKUs (e.g. Quadro GV100
         // where `NV_PGC6_SCI_FAN_CFG1` is Level-2 PMU-owned) CPU BAR0 writes are silently
         // dropped — fail closed so `0x2080_c531` rolls back to AUTO instead of falsely claiming
         // a manual duty change took effect.
-        let readback = io.read32(NV_PGC6_SCI_FAN_CFG1)?;
+        let readback = io
+            .read32(NV_PGC6_SCI_FAN_CFG1)
+            .map_err(PwmWriteError::post_write)?;
         if is_bad_reg_read(readback) {
-            return Err(NvStatus(0x0f));
+            return Err(PwmWriteError::post_write(NvStatus(0x0f)));
         }
         if (readback & mask) != (hi & mask) {
-            return Err(status::INSUFFICIENT_PERMISSIONS);
+            if (readback & mask) == (raw1 & mask) {
+                return Err(PwmWriteError::pre_write(status::INSUFFICIENT_PERMISSIONS));
+            }
+            return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
         }
         return Ok(clamped);
     }
@@ -374,9 +438,11 @@ pub fn write_pwm_duty_fxp16_16(
     let mut ready = false;
     let mut polls = 0usize;
     while polls < PWM_PENDING_POLL_LIMIT {
-        raw1 = io.read32(source.pwm1_reg())?;
+        raw1 = io
+            .read32(source.pwm1_reg())
+            .map_err(PwmWriteError::pre_write)?;
         if is_bad_reg_read(raw1) {
-            return Err(NvStatus(0x0f));
+            return Err(PwmWriteError::pre_write(NvStatus(0x0f)));
         }
         if (raw1 & PWM1_SETTING_NEW_PENDING) == 0 {
             ready = true;
@@ -388,16 +454,40 @@ pub fn write_pwm_duty_fxp16_16(
         }
     }
     if !ready {
-        return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+        return Err(PwmWriteError::pre_write(NvStatus(0x65))); // NV_ERR_TIMEOUT
     }
 
     if (raw1 & mask) == hi {
         return Ok(clamped);
     }
-    io.write32(source.pwm0_reg(), raw0)?;
+    io.write32(source.pwm0_reg(), raw0)
+        .map_err(PwmWriteError::pre_write)?;
     let new_pwm1 =
         (raw1 & !mask & !PWM1_SETTING_NEW_PENDING) | (hi & mask) | PWM1_SETTING_NEW_TRIGGER;
-    io.write32(source.pwm1_reg(), new_pwm1)?;
+    io.write32(source.pwm1_reg(), new_pwm1)
+        .map_err(PwmWriteError::post_write)?;
+    // Wait for `PWM1_SETTING_NEW_PENDING` (bit 31) to clear before confirming the new duty.
+    let mut latched = false;
+    let mut post_polls = 0usize;
+    while post_polls < PWM_PENDING_POLL_LIMIT {
+        let rb = io
+            .read32(source.pwm1_reg())
+            .map_err(PwmWriteError::post_write)?;
+        if is_bad_reg_read(rb) {
+            return Err(PwmWriteError::post_write(NvStatus(0x0f)));
+        }
+        if (rb & PWM1_SETTING_NEW_PENDING) == 0 {
+            latched = true;
+            break;
+        }
+        post_polls += 1;
+        if post_polls < PWM_PENDING_POLL_LIMIT {
+            delay_us(PWM_PENDING_POLL_DELAY_US);
+        }
+    }
+    if !latched {
+        return Err(PwmWriteError::post_write(NvStatus(0x65))); // NV_ERR_TIMEOUT
+    }
     Ok(clamped)
 }
 
@@ -769,20 +859,23 @@ impl VbiosFanConfig {
     }
 }
 
-/// Reads live hardware PWM duty, tachometer RPM (`0x20350`), and max-fan status (`0x204b0`)
-/// for a single active cooler descriptor.
+/// Reads live hardware PWM duty (only when `pwm_source_resolved`), tachometer RPM (`0x20350`),
+/// and max-fan status (`0x204b0`) for a single active cooler descriptor.
 pub fn poll_cooler_hardware(
     io: &mut impl RegisterIo,
     pwm_source: PwmSource,
+    pwm_source_resolved: bool,
     pwm_inverted: bool,
     tach_supported: bool,
     tach_rate: u8,
     max_fan_evt_mask: u32,
 ) -> LiveCoolerSample {
     let mut out = LiveCoolerSample::EMPTY;
-    if let Ok(Some(duty)) = read_pwm_duty_fxp16_16(io, pwm_source, pwm_inverted) {
-        out.level_current = duty;
-        out.pwm_valid = true;
+    if pwm_source_resolved {
+        if let Ok(Some(duty)) = read_pwm_duty_fxp16_16(io, pwm_source, pwm_inverted) {
+            out.level_current = duty;
+            out.pwm_valid = true;
+        }
     }
     if tach_supported && tach_rate > 0 {
         if let Ok(rpm) = read_tach_rpm(io, tach_rate) {
@@ -869,6 +962,7 @@ pub struct CoolerState {
     pub tach_rate: u8,
     pub gpio_pin: u8,
     pub pwm_source: PwmSource,
+    pub pwm_source_resolved: bool,
     pub pwm_inverted: bool,
     pub level_sim_active: bool,
     pub pwm_sim_active: bool,
@@ -914,6 +1008,7 @@ impl CoolerState {
         tach_rate: 0,
         gpio_pin: 0xff,
         pwm_source: PwmSource::ThermPwm,
+        pwm_source_resolved: false,
         pwm_inverted: false,
         level_sim_active: false,
         pwm_sim_active: false,
@@ -960,6 +1055,7 @@ impl CoolerState {
         self.tach_rate = 0;
         self.gpio_pin = 0xff;
         self.pwm_source = PwmSource::ThermPwm;
+        self.pwm_source_resolved = false;
         self.pwm_inverted = false;
         self.level_sim_active = false;
         self.pwm_sim_active = false;
@@ -1014,6 +1110,7 @@ impl CoolerState {
         self.tach_rate = v.tach_rate;
         self.gpio_pin = v.gpio_pin;
         self.pwm_source = v.pwm_source;
+        self.pwm_source_resolved = v.pwm_source_resolved;
         self.pwm_inverted = v.pwm_inverted;
         self.default_pwm_min_pct = pwm_min_pct;
         self.default_pwm_max_pct = pwm_max_pct;
@@ -1139,6 +1236,7 @@ impl CoolerState {
         poll_cooler_hardware(
             io,
             self.pwm_source,
+            self.pwm_source_resolved,
             self.pwm_inverted,
             self.tach_supported,
             self.tach_rate,
@@ -1574,18 +1672,31 @@ impl FanCoolerState {
                 } else {
                     u32::from(c.rpm_curr)
                 };
-                // Stock `_nv013269rm` (`0x4661b6..0x46629d`): `CONTROL_UNIT_RPM` computes
-                // `levelMin`/`levelMax`/`levelCurrent`/`levelTarget` from RPM ratios while
-                // `pwmCurrent`/`pwmRequested`/`pwmActual` always report PWM duty.
+                // Stock `_nv013269rm` (`0x4661b6..0x46629d`): `CONTROL_UNIT_RPM` always keeps
+                // `levelMin`/`levelMax`/`levelCurrent`/`levelTarget` in RPM ratio units (zero when
+                // RPM is unavailable or `rpm_max == 0`) while `pwmCurrent`/`pwmRequested`/`pwmActual`
+                // continue to report PWM duty independently.
                 let (level_min, level_max, level_curr, level_target) =
-                    if c.control_unit == CONTROL_UNIT_RPM && c.rpm_max > 0 && c.rpm_valid {
-                        let denom = u32::from(c.rpm_max);
-                        (
-                            rpm_ratio_fxp16_16(u32::from(c.rpm_min), denom),
-                            FXP16_16_ONE,
-                            rpm_ratio_fxp16_16(u32::from(c.rpm_curr), denom),
-                            rpm_ratio_fxp16_16(rpm_target, denom),
-                        )
+                    if c.control_unit == CONTROL_UNIT_RPM {
+                        if c.rpm_max > 0 {
+                            let denom = u32::from(c.rpm_max);
+                            (
+                                rpm_ratio_fxp16_16(u32::from(c.rpm_min), denom),
+                                FXP16_16_ONE,
+                                if c.rpm_valid {
+                                    rpm_ratio_fxp16_16(u32::from(c.rpm_curr), denom)
+                                } else {
+                                    0
+                                },
+                                if c.rpm_valid || c.rpm_sim_active {
+                                    rpm_ratio_fxp16_16(rpm_target, denom)
+                                } else {
+                                    0
+                                },
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        }
                     } else {
                         (c.pwm_min, c.pwm_max, c.level_current, c.target_level_fxp())
                     };
@@ -1714,6 +1825,12 @@ impl FanCoolerState {
                     || (b_rpm_sim && rpm_sim > u32::from(u16::MAX))
                 {
                     return status::INVALID_ARGUMENT;
+                }
+                if b_rpm_sim && !b_pwm_sim && !b_level_sim {
+                    return status::NOT_SUPPORTED;
+                }
+                if (b_pwm_sim || b_level_sim) && !c.pwm_source_resolved {
+                    return status::NOT_SUPPORTED;
                 }
             }
             i += 1;
@@ -1966,7 +2083,7 @@ impl FanCoolerState {
 /// Stock `580.178.04` mask fallback for `8530`/`c531`/`8534`/`c535`:
 /// uses `super.objMask` (`+0x04`) when non-zero, otherwise falls back to legacy mask (`+0x08`).
 #[inline]
-fn select_control_mask(params: &[u8]) -> u32 {
+pub fn select_control_mask(params: &[u8]) -> u32 {
     let super_mask = get_u32(params, 0x04);
     if super_mask != 0 {
         super_mask
@@ -2319,6 +2436,22 @@ mod tests {
         fan.policies[0].ctrl = fan.policies[0].default_ctrl;
 
         let mut regs = MockFanRegs::new();
+        // Probe-time default has unresolved PWM source: tach RPM polls while PWM read is skipped.
+        fan.poll_hardware(&mut regs);
+        assert_eq!(fan.hwmon_snapshot(), Some((2000, 0, 2, true, false)));
+
+        // Unresolved PWM source also refuses manual PWM/level writes until VBIOS/GPIO resolves it.
+        let mut unresolved_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
+        put_u32(&mut unresolved_ctrl, 0x08, 0x1);
+        unresolved_ctrl[0x10 + 0x0c] = 1;
+        put_u32(&mut unresolved_ctrl, 0x10 + 0x10, pct_to_fxp16_16(70));
+        assert_eq!(
+            fan.apply_cooler_control(&unresolved_ctrl),
+            status::NOT_SUPPORTED
+        );
+
+        // Once VBIOS/GPIO resolves the PWM source, polling reads live PWM duty too.
+        fan.coolers[0].pwm_source_resolved = true;
         fan.poll_hardware(&mut regs);
         assert_eq!(fan.hwmon_snapshot(), Some((2000, 89, 2, true, true)));
 
@@ -2374,6 +2507,21 @@ mod tests {
         .unwrap();
         assert_eq!(st620_direct, st620_translated);
 
+        // CONTROL_UNIT_RPM with unavailable RPM stays in RPM units (zero current/target, RPM limits),
+        // without bleeding PWM fractions into levelCurrent while preserving pwmCurrent.
+        fan.coolers[0].rpm_valid = false;
+        let mut st_no_rpm = [0u8; SIZE_580_COOLER_STATUS];
+        put_u32(&mut st_no_rpm, 0x04, 0x1);
+        assert_eq!(fan.encode_cooler_status(&mut st_no_rpm), status::OK);
+        assert_eq!(
+            get_u32(&st_no_rpm, 0x08 + 0x08),
+            rpm_ratio_fxp16_16(1000, 4800)
+        );
+        assert_eq!(get_u32(&st_no_rpm, 0x08 + 0x0c), FXP16_16_ONE);
+        assert_eq!(get_u32(&st_no_rpm, 0x08 + 0x10), 0);
+        assert_eq!(get_u32(&st_no_rpm, 0x08 + 0x18), pct_to_fxp16_16(35));
+        fan.coolers[0].rpm_valid = true;
+
         // CONTROL_UNIT_PWM uses PWM duty for levelMin/Max/Current directly.
         fan.coolers[0].control_unit = CONTROL_UNIT_PWM;
         let mut st_pwm = [0u8; SIZE_580_COOLER_STATUS];
@@ -2391,6 +2539,13 @@ mod tests {
         assert_eq!(ctrl[0x10 + 0x0c], 0); // AUTO initially
         assert_eq!(get_u32(&ctrl, 0x10 + 0x28), 100); // propGain at +0x28
         assert_eq!(get_u32(&ctrl, 0x10 + 0x2c), 0); // pwmFloorLimitOffset at +0x2c
+
+        // RPM-only simulation (`bRpmSimActive`) is rejected with NOT_SUPPORTED.
+        let mut rpm_only = [0u8; SIZE_580_COOLER_CONTROL];
+        put_u32(&mut rpm_only, 0x08, 0x1);
+        rpm_only[0x10 + 0x30] = 1;
+        put_u32(&mut rpm_only, 0x10 + 0x34, 3000);
+        assert_eq!(fan.apply_cooler_control(&rpm_only), status::NOT_SUPPORTED);
 
         // Switch to manual 70% + propGain=150 + pwmFloorLimitOffset=-0x0800 via legacy coolerMask (+0x08).
         put_u32(&mut ctrl, 0x04, 0);

@@ -120,7 +120,7 @@ struct hwmon_ops {
 };
 struct hwmon_chip_info { const struct hwmon_ops *ops; const struct hwmon_channel_info *const *info; };
 
-struct hwmon_device_mock { int registered; };
+struct hwmon_device_mock { int registered; const struct hwmon_chip_info *chip; };
 struct device *hwmon_device_register_with_info(struct device *dev, const char *name,
         const void *drvdata, const struct hwmon_chip_info *chip,
         const struct attribute_group *const *groups);

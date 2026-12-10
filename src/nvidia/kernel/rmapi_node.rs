@@ -260,6 +260,8 @@ unsafe extern "C" {
         pwm_enable: u32,
         rpm_valid: bool,
         pwm_valid: bool,
+        mode_valid: bool,
+        seq: u64,
     );
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
@@ -2898,10 +2900,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
-            if !node_ptr.is_null() {
+            let fan_restored = if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
-                restore_gpu_fan_hw_on_teardown(gpu_id, pci, node.gpus.fan_mut(gpu_id));
-            }
+                restore_gpu_fan_hw_on_teardown(gpu_id, pci, node.gpus.fan_mut(gpu_id))
+            } else {
+                true
+            };
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -2913,7 +2917,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
-            if !retired {
+            if !retired || !fan_restored {
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
@@ -3789,6 +3793,7 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
 struct CoolerPollCfg {
     active: bool,
     pwm_source: nv_rs_core::gpu::fan_cooler::PwmSource,
+    pwm_source_resolved: bool,
     pwm_inverted: bool,
     tach_supported: bool,
     tach_rate: u8,
@@ -3800,6 +3805,7 @@ impl CoolerPollCfg {
     const EMPTY: Self = Self {
         active: false,
         pwm_source: nv_rs_core::gpu::fan_cooler::PwmSource::ThermPwm,
+        pwm_source_resolved: false,
         pwm_inverted: false,
         tach_supported: false,
         tach_rate: 0,
@@ -3810,6 +3816,7 @@ impl CoolerPollCfg {
     const fn new(
         active: bool,
         pwm_source: nv_rs_core::gpu::fan_cooler::PwmSource,
+        pwm_source_resolved: bool,
         pwm_inverted: bool,
         tach_supported: bool,
         tach_rate: u8,
@@ -3819,6 +3826,7 @@ impl CoolerPollCfg {
             Self {
                 active: true,
                 pwm_source,
+                pwm_source_resolved,
                 pwm_inverted,
                 tach_supported,
                 tach_rate,
@@ -3844,6 +3852,7 @@ struct FanRuntimeSlot {
     vbios_gen: u32,
     applied_vbios_gen: u32,
     ctrl_epoch: u32,
+    hwmon_pub_seq: u64,
     vbios_kind: FanVbiosKind,
     vbios_cfg: nv_rs_core::gpu::fan_cooler::VbiosFanConfig,
     active_mask: u32,
@@ -3863,6 +3872,7 @@ impl FanRuntimeSlot {
         vbios_gen: 0,
         applied_vbios_gen: 0,
         ctrl_epoch: 0,
+        hwmon_pub_seq: 0,
         vbios_kind: FanVbiosKind::Unset,
         vbios_cfg: nv_rs_core::gpu::fan_cooler::VbiosFanConfig::EMPTY,
         active_mask: 0,
@@ -3883,6 +3893,7 @@ impl FanRuntimeSlot {
         self.vbios_gen = 0;
         self.applied_vbios_gen = 0;
         self.ctrl_epoch = 0;
+        self.hwmon_pub_seq = 0;
         self.vbios_kind = FanVbiosKind::Unset;
         self.vbios_cfg.reset_in_place();
         self.active_mask = 0;
@@ -3898,6 +3909,12 @@ impl FanRuntimeSlot {
         self.hw_override_pending_mask = 0;
     }
 
+    #[inline]
+    fn next_hwmon_seq(&mut self) -> u64 {
+        self.hwmon_pub_seq = self.hwmon_pub_seq.wrapping_add(1).max(1);
+        self.hwmon_pub_seq
+    }
+
     fn load_poll_cfg_from_state(&mut self, fan: &nv_rs_core::gpu::fan_cooler::FanCoolerState) {
         self.active_mask = if fan.is_active() {
             fan.cooler_mask()
@@ -3910,6 +3927,7 @@ impl FanRuntimeSlot {
             self.poll_cfg[i] = CoolerPollCfg::new(
                 c.active && self.active_mask != 0,
                 c.pwm_source,
+                c.pwm_source_resolved,
                 c.pwm_inverted,
                 c.tach_supported,
                 c.tach_rate,
@@ -3931,6 +3949,7 @@ impl FanRuntimeSlot {
             self.poll_cfg[i] = CoolerPollCfg::new(
                 c.active && self.active_mask != 0,
                 c.pwm_source,
+                c.pwm_source_resolved,
                 c.pwm_inverted,
                 c.tach_supported,
                 c.tach_rate,
@@ -4133,18 +4152,34 @@ fn reset_gpu_fan_slot(gpu_id: u32) {
 }
 
 /// Publishes primary cooler readings to Linux `/sys/class/hwmon` (`fan1_input`, `pwm1`, `pwm1_enable`).
+/// `mode_valid` updates `pwm1_enable` independently of `pwm_valid`; monotonic `seq` ensures an
+/// older periodic tick cannot overwrite a newer `0x2080_c531` or teardown commit.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
-fn publish_fan_hwmon(gpu_id: u32, snapshot: Option<(u32, u32, u32, bool, bool)>) {
+fn publish_fan_hwmon(
+    gpu_id: u32,
+    snapshot: Option<(u32, u32, u32, bool, bool)>,
+    mode_valid: bool,
+    seq: u64,
+) {
     let Some((rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)) = snapshot else {
         return;
     };
     #[cfg(not(test))]
     unsafe {
-        nv_rs_hwmon_update_fan(gpu_id, rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid);
+        nv_rs_hwmon_update_fan(
+            gpu_id,
+            rpm,
+            pwm_0_255,
+            pwm_enable,
+            rpm_valid,
+            pwm_valid,
+            mode_valid,
+            seq,
+        );
     }
     #[cfg(test)]
-    let _ = (gpu_id, rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid);
+    let _ = (gpu_id, rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid, mode_valid, seq);
 }
 
 /// Polls BAR0 PWM duty and tachometer RPM (`0x20350`) for all active coolers on `gpu_id`,
@@ -4179,6 +4214,7 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
                     samples[i] = poll_cooler_hardware(
                         io,
                         c.pwm_source,
+                        c.pwm_source_resolved,
                         c.pwm_inverted,
                         c.tach_supported,
                         c.tach_rate,
@@ -4190,7 +4226,7 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
         });
     }
 
-    let hwmon_snap = with_fan_slots(|slots| {
+    let hwmon_pub = with_fan_slots(|slots| {
         let slot = find_fan_slot_mut(slots, gpu_id, false)?;
         // Drop stale sample if VBIOS config, active mask, or 0x2080_c531/teardown changed while polling.
         if slot.active_mask != active_mask
@@ -4213,9 +4249,13 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
             }
             i += 1;
         }
-        slot.primary_hwmon()
+        let snap = slot.primary_hwmon()?;
+        let seq = slot.next_hwmon_seq();
+        Some((snap, seq))
     });
-    publish_fan_hwmon(gpu_id, hwmon_snap);
+    if let Some((snap, seq)) = hwmon_pub {
+        publish_fan_hwmon(gpu_id, Some(snap), snap.4, seq);
+    }
 }
 
 /// Syncs pending VBIOS fan config and latest 1 Hz live samples from `FAN_STATE_SLOTS`
@@ -4265,18 +4305,19 @@ fn sync_gpu_fan_state_from_slot(
 unsafe fn apply_gpu_fan_hw_control(
     gpu_id: u32,
     pci: Option<*mut core::ffi::c_void>,
+    req_mask: u32,
     fan: &mut nv_rs_core::gpu::fan_cooler::FanCoolerState,
 ) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_core::gpu::fan_cooler::{
-        FXP16_16_ONE, MAX_FAN_SLOTS, read_pwm_duty_fxp16_16, write_pwm_duty_fxp16_16,
+        FXP16_16_ONE, MAX_FAN_SLOTS, read_pwm_duty_fxp16_16, write_pwm_duty_fxp16_16_checked,
     };
 
-    if !fan.is_active() {
+    if !fan.is_active() || req_mask == 0 {
         return Ok(());
     }
 
     let mut manual_mask = 0u32;
-    let mut target_pwm_mask = 0u32;
+    let mut selected_target_pwm_mask = 0u32;
     let mut i = 0;
     while i < MAX_FAN_SLOTS {
         if fan.coolers[i].active {
@@ -4284,8 +4325,8 @@ unsafe fn apply_gpu_fan_hw_control(
             if fan.coolers[i].is_manual() {
                 manual_mask |= bit;
             }
-            if fan.coolers[i].manual_duty_fxp().is_some() {
-                target_pwm_mask |= bit;
+            if (req_mask & bit) != 0 && fan.coolers[i].manual_duty_fxp().is_some() {
+                selected_target_pwm_mask |= bit;
             }
         }
         i += 1;
@@ -4299,18 +4340,22 @@ unsafe fn apply_gpu_fan_hw_control(
         }
     });
 
-    let needs_hw_write = target_pwm_mask != 0 || (prev_hw_applied & !target_pwm_mask) != 0;
+    let selected_restore_mask = (prev_hw_applied & req_mask) & !selected_target_pwm_mask;
+    let needs_hw_write = selected_target_pwm_mask != 0 || selected_restore_mask != 0;
     let Some(pci) = pci.filter(|p| !p.is_null()) else {
         if needs_hw_write {
             return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        with_fan_slots(|slots| {
+        let pub_seq = with_fan_slots(|slots| {
             if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
                 slot.manual_override_mask = manual_mask;
                 slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
+                slot.next_hwmon_seq()
+            } else {
+                0
             }
         });
-        publish_fan_hwmon(gpu_id, fan.hwmon_snapshot());
+        publish_fan_hwmon(gpu_id, fan.hwmon_snapshot(), true, pub_seq);
         return Ok(());
     };
 
@@ -4318,7 +4363,7 @@ unsafe fn apply_gpu_fan_hw_control(
     // 1 Hz poll_gpu_fan_telemetry cannot capture manual duty as saved_boot_duty or overwrite us.
     with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, true) {
-            slot.hw_override_pending_mask |= target_pwm_mask;
+            slot.hw_override_pending_mask |= selected_target_pwm_mask;
             slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
         }
     });
@@ -4331,18 +4376,28 @@ unsafe fn apply_gpu_fan_hw_control(
             let mut i = 0;
             while i < MAX_FAN_SLOTS {
                 let c = &fan.coolers[i];
-                if c.active {
-                    let bit = 1u32 << i;
+                let bit = 1u32 << i;
+                if c.active && (req_mask & bit) != 0 {
                     if let Some(target_fxp) = c.manual_duty_fxp() {
+                        if !c.pwm_source_resolved {
+                            write_err = Some(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+                            break;
+                        }
                         if saved_boot[i].is_none() {
-                            if let Ok(Some(cur)) =
-                                read_pwm_duty_fxp16_16(io, c.pwm_source, c.pwm_inverted)
-                            {
-                                saved_boot[i] = Some(cur);
+                            match read_pwm_duty_fxp16_16(io, c.pwm_source, c.pwm_inverted) {
+                                Ok(Some(cur)) => saved_boot[i] = Some(cur),
+                                Ok(None) => {
+                                    write_err = Some(nv_rs_core::rmapi::status::INVALID_STATE);
+                                    break;
+                                }
+                                Err(err) => {
+                                    write_err = Some(err);
+                                    break;
+                                }
                             }
                         }
                         let (lo, hi) = c.safe_hw_pwm_bounds();
-                        match write_pwm_duty_fxp16_16(
+                        match write_pwm_duty_fxp16_16_checked(
                             io,
                             c.pwm_source,
                             target_fxp,
@@ -4355,46 +4410,54 @@ unsafe fn apply_gpu_fan_hw_control(
                                 hw_applied |= bit;
                                 written_mask |= bit;
                             }
-                            Err(err) => {
-                                write_err = Some(err);
+                            Err(werr) => {
+                                if werr.hw_may_have_changed {
+                                    hw_applied |= bit;
+                                    written_mask |= bit;
+                                }
+                                write_err = Some(werr.status);
                                 break;
                             }
                         }
                     } else if (hw_applied & bit) != 0 {
-                        // Restores saved boot duty on BOTH return-to-AUTO and switch to bRpmSimActive,
-                        // using consistent [0, FXP16_16_ONE] bounds to preserve zero-RPM boot duties.
-                        // If hardware became priv-locked (`INSUFFICIENT_PERMISSIONS`), clear
-                        // `hw_applied` without rolling back so the cooler is never trapped in MANUAL.
-                        let mut wrote_hw = false;
-                        if let Some(boot_fxp) = saved_boot[i] {
-                            match write_pwm_duty_fxp16_16(
-                                io,
-                                c.pwm_source,
-                                boot_fxp,
-                                0,
-                                FXP16_16_ONE,
-                                c.pwm_inverted,
-                                fan_busy_us,
-                            ) {
-                                Ok(_) => wrote_hw = true,
-                                Err(err)
-                                    if err == nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS => {}
-                                Err(err) => {
-                                    write_err = Some(err);
-                                    break;
-                                }
-                            }
+                        // Restore saved boot duty on return to AUTO; retain `hw_applied`
+                        // ownership unless hardware restoration is confirmed.
+                        if !c.pwm_source_resolved {
+                            write_err = Some(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+                            break;
                         }
-                        hw_applied &= !bit;
-                        if wrote_hw {
-                            written_mask |= bit;
+                        let Some(boot_fxp) = saved_boot[i] else {
+                            write_err = Some(nv_rs_core::rmapi::status::INVALID_STATE);
+                            break;
+                        };
+                        match write_pwm_duty_fxp16_16_checked(
+                            io,
+                            c.pwm_source,
+                            boot_fxp,
+                            0,
+                            FXP16_16_ONE,
+                            c.pwm_inverted,
+                            fan_busy_us,
+                        ) {
+                            Ok(_) => {
+                                hw_applied &= !bit;
+                                written_mask |= bit;
+                            }
+                            Err(werr) => {
+                                if werr.hw_may_have_changed {
+                                    written_mask |= bit;
+                                }
+                                write_err = Some(werr.status);
+                                break;
+                            }
                         }
                     }
                 }
                 i += 1;
             }
             if write_err.is_some() {
-                // Best-effort undo any earlier cooler whose BAR0 was written during this failing call.
+                // Undo every cooler whose BAR0 was written (or may have changed) during this
+                // failing call; keep `hw_applied` set for any cooler whose undo cannot be confirmed.
                 let backup = &*ptr::addr_of!(FAN_C531_BACKUP);
                 let mut k = 0;
                 while k < MAX_FAN_SLOTS {
@@ -4417,7 +4480,7 @@ unsafe fn apply_gpu_fan_hw_control(
                             (saved_boot[k], 0, FXP16_16_ONE)
                         };
                         if let Some(duty) = prev_duty {
-                            if write_pwm_duty_fxp16_16(
+                            if write_pwm_duty_fxp16_16_checked(
                                 io,
                                 c.pwm_source,
                                 duty,
@@ -4433,7 +4496,11 @@ unsafe fn apply_gpu_fan_hw_control(
                                 } else {
                                     hw_applied &= !bit;
                                 }
+                            } else {
+                                hw_applied |= bit;
                             }
+                        } else {
+                            hw_applied |= bit;
                         }
                     }
                     k += 1;
@@ -4456,7 +4523,7 @@ unsafe fn apply_gpu_fan_hw_control(
         return Err(err);
     }
 
-    with_fan_slots(|slots| {
+    let pub_seq = with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
             slot.manual_override_mask = manual_mask;
             slot.saved_boot_duty = saved_boot;
@@ -4477,15 +4544,20 @@ unsafe fn apply_gpu_fan_hw_control(
                 }
                 i += 1;
             }
+            slot.next_hwmon_seq()
+        } else {
+            0
         }
     });
-    publish_fan_hwmon(gpu_id, fan.hwmon_snapshot());
+    publish_fan_hwmon(gpu_id, fan.hwmon_snapshot(), true, pub_seq);
     Ok(())
 }
 
 /// Restores saved boot PWM duty for any cooler modified via `0x2080_c531` before runtime
 /// deactivation, resets user-modified cooler controls to VBIOS defaults, and refreshes `hwmon`
-/// back to AUTO (`pwm1_enable = 2`) so no manual fan speed or stale bounds persist across teardown.
+/// back to AUTO (`pwm1_enable = 2`) once restoration is confirmed. Returns `false` if any
+/// overridden cooler could not be confirmed restored, retaining its `hw_override_applied_mask`
+/// bit and saved baseline for retry.
 /// Caller holds `nv_rs_rmapi_node_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -4493,10 +4565,10 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
     gpu_id: u32,
     pci: *mut core::ffi::c_void,
     mut fan: Option<&mut nv_rs_core::gpu::fan_cooler::FanCoolerState>,
-) {
+) -> bool {
     use nv_rs_core::gpu::fan_cooler::{
         FXP16_16_ONE, LiveCoolerSample, MAX_FAN_SLOTS, poll_cooler_hardware,
-        write_pwm_duty_fxp16_16,
+        write_pwm_duty_fxp16_16_checked,
     };
 
     let Some((active_mask, hw_applied, poll_cfg, saved_boot)) = with_fan_slots(|slots| {
@@ -4507,15 +4579,8 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
             slot.poll_cfg,
             slot.saved_boot_duty,
         );
-        slot.manual_override_mask = 0;
-        slot.hw_override_applied_mask = 0;
         slot.hw_override_pending_mask = 0;
         slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
-        let mut i = 0;
-        while i < MAX_FAN_SLOTS {
-            slot.samples[i] = LiveCoolerSample::EMPTY;
-            i += 1;
-        }
         Some(res)
     }) else {
         if let Some(fan) = fan {
@@ -4525,26 +4590,20 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
                 i += 1;
             }
         }
-        return;
+        return true;
     };
 
-    if let Some(fan) = fan.as_deref_mut() {
-        let mut i = 0;
-        while i < MAX_FAN_SLOTS {
-            fan.coolers[i].reset_controls_to_defaults();
-            i += 1;
-        }
-    }
-
+    let mut restored_mask = 0u32;
+    let mut fresh = [LiveCoolerSample::EMPTY; MAX_FAN_SLOTS];
     if !pci.is_null() && (hw_applied != 0 || active_mask != 0) {
-        let mut fresh = [LiveCoolerSample::EMPTY; MAX_FAN_SLOTS];
         unsafe {
             crate::gpu::with_pci_registers(pci, |io| {
                 let mut i = 0;
                 while i < MAX_FAN_SLOTS {
-                    if (hw_applied & (1u32 << i)) != 0 && poll_cfg[i].active {
+                    let bit = 1u32 << i;
+                    if (hw_applied & bit) != 0 && poll_cfg[i].active && poll_cfg[i].pwm_source_resolved {
                         if let Some(boot_fxp) = saved_boot[i] {
-                            let _ = write_pwm_duty_fxp16_16(
+                            if write_pwm_duty_fxp16_16_checked(
                                 io,
                                 poll_cfg[i].pwm_source,
                                 boot_fxp,
@@ -4552,14 +4611,19 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
                                 FXP16_16_ONE,
                                 poll_cfg[i].pwm_inverted,
                                 fan_busy_us,
-                            );
+                            )
+                            .is_ok()
+                            {
+                                restored_mask |= bit;
+                            }
                         }
                     }
-                    if (active_mask & (1u32 << i)) != 0 && poll_cfg[i].active {
+                    if (active_mask & bit) != 0 && poll_cfg[i].active {
                         let c = poll_cfg[i];
                         fresh[i] = poll_cooler_hardware(
                             io,
                             c.pwm_source,
+                            c.pwm_source_resolved,
                             c.pwm_inverted,
                             c.tach_supported,
                             c.tach_rate,
@@ -4570,28 +4634,46 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
                 }
             });
         }
-        if let Some(fan) = fan.as_deref_mut() {
-            let mut i = 0;
-            while i < MAX_FAN_SLOTS {
-                if fan.coolers[i].active {
-                    fan.coolers[i].apply_live_sample(fresh[i]);
-                }
-                i += 1;
-            }
-        }
-        let hwmon_snap = with_fan_slots(|slots| {
-            let slot = find_fan_slot_mut(slots, gpu_id, false)?;
-            let mut i = 0;
-            while i < MAX_FAN_SLOTS {
-                if (active_mask & (1u32 << i)) != 0 {
-                    slot.samples[i] = fresh[i];
-                }
-                i += 1;
-            }
-            slot.primary_hwmon()
-        });
-        publish_fan_hwmon(gpu_id, hwmon_snap);
     }
+
+    let remaining_hw_applied = hw_applied & !restored_mask;
+    if let Some(fan) = fan.as_deref_mut() {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let bit = 1u32 << i;
+            if (remaining_hw_applied & bit) == 0 {
+                fan.coolers[i].reset_controls_to_defaults();
+            }
+            if fan.coolers[i].active {
+                fan.coolers[i].apply_live_sample(fresh[i]);
+            }
+            i += 1;
+        }
+    }
+
+    let hwmon_pub = with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false)?;
+        slot.hw_override_applied_mask = remaining_hw_applied;
+        slot.manual_override_mask = remaining_hw_applied;
+        slot.hw_override_pending_mask = 0;
+        slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if (active_mask & (1u32 << i)) != 0 {
+                slot.samples[i] = fresh[i];
+            } else {
+                slot.samples[i] = LiveCoolerSample::EMPTY;
+            }
+            i += 1;
+        }
+        let snap = slot.primary_hwmon()?;
+        let seq = slot.next_hwmon_seq();
+        Some((snap, seq))
+    });
+    if let Some((snap, seq)) = hwmon_pub {
+        publish_fan_hwmon(gpu_id, Some(snap), true, seq);
+    }
+    remaining_hw_applied == 0
 }
 
 /// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
@@ -6856,11 +6938,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             }
                         } else if cmd == 0x2080_c531 {
                             if is_pre_gsp_gpu(&*node, gid) {
+                                let req_mask = nv_rs_core::gpu::fan_cooler::select_control_mask(
+                                    block(params, params_length),
+                                );
                                 if let Some(fan) = (&mut *node).gpus.fan_mut(gid) {
                                     let pci = (&*ptr::addr_of!(LIVE_ENGINES))
                                         .by_gpu(gid)
                                         .map(|e| e.pci);
-                                    if let Err(err) = apply_gpu_fan_hw_control(gid, pci, fan) {
+                                    if let Err(err) =
+                                        apply_gpu_fan_hw_control(gid, pci, req_mask, fan)
+                                    {
                                         if fan_c531_backup_valid {
                                             fan.restore_cooler_controls(&*ptr::addr_of!(
                                                 FAN_C531_BACKUP

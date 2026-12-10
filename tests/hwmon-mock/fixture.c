@@ -73,8 +73,9 @@ struct device *hwmon_device_register_with_info(struct device *dev, const char *n
         const void *drvdata, const struct hwmon_chip_info *chip,
         const struct attribute_group *const *groups)
 {
-    (void)name; (void)chip; (void)groups;
+    (void)name; (void)groups;
     mock_hwmon.registered = 1;
+    mock_hwmon.chip = chip;
     dev_set_drvdata(dev, (void *)drvdata);
     return (struct device *)&mock_hwmon;
 }
@@ -836,7 +837,7 @@ static void test_active_fan_visibility_and_freshness(void)
           "passive V100 hides pwm1_enable");
     CHECK(read_fan_rpm_dev(&passive_pci.dev) == -EOPNOTSUPP,
           "passive V100 refuses fan1_input read");
-    nv_rs_hwmon_update_fan(nv_rs_hwmon_gpu_id(&passive_pci), 2000, 128, 2, true, true);
+    nv_rs_hwmon_update_fan(nv_rs_hwmon_gpu_id(&passive_pci), 2000, 128, 2, true, true, true, 1);
     CHECK(atomic_read(&slot->fan_valid_mask) == 0,
           "update_fan ignores passive slots");
     nv_rs_hwmon_unregister(&passive_pci);
@@ -853,6 +854,24 @@ static void test_active_fan_visibility_and_freshness(void)
     active_gpu_id = nv_rs_hwmon_gpu_id(&active_pci);
     CHECK(nv_rs_hwmon_register(&active_pci) == 0, "register active Quadro GV100 PCI device");
     slot = dev_get_drvdata(&active_pci.dev);
+    {
+        u32 fan_cfg = 0, pwm_cfg = 0;
+        const struct hwmon_channel_info *const *info = mock_hwmon.chip ? mock_hwmon.chip->info : NULL;
+        CHECK(info != NULL, "hwmon registration passes channel metadata");
+        if (info) {
+            int idx;
+            for (idx = 0; info[idx] != NULL; idx++) {
+                if (info[idx]->type == hwmon_fan && info[idx]->config)
+                    fan_cfg = info[idx]->config[0];
+                if (info[idx]->type == hwmon_pwm && info[idx]->config)
+                    pwm_cfg = info[idx]->config[0];
+            }
+        }
+        CHECK((fan_cfg & HWMON_F_INPUT) != 0, "registered hwmon chip declares fan1_input");
+        CHECK((pwm_cfg & (HWMON_PWM_INPUT | HWMON_PWM_ENABLE)) ==
+                  (HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
+              "registered hwmon chip declares pwm1 and pwm1_enable");
+    }
     CHECK(nv_rs_hwmon_is_visible(slot, hwmon_fan, hwmon_fan_input, 0) == 0444,
           "Quadro GV100 exposes read-only fan1_input");
     CHECK(nv_rs_hwmon_is_visible(slot, hwmon_pwm, hwmon_pwm_input, 0) == 0444,
@@ -868,16 +887,29 @@ static void test_active_fan_visibility_and_freshness(void)
     CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA, "initial pwm1_enable is -ENODATA");
 
     /* Partial update (PWM only) leaves fan1_input -ENODATA. */
-    nv_rs_hwmon_update_fan(active_gpu_id, 0, 90, 2, false, true);
+    nv_rs_hwmon_update_fan(active_gpu_id, 0, 90, 2, false, true, true, 1);
     CHECK(read_fan_rpm_dev(&active_pci.dev) == -ENODATA, "pwm-only update keeps fan1_input -ENODATA");
     CHECK(read_pwm_dev(&active_pci.dev) == 90, "pwm1 reflects published value");
     CHECK(read_pwm_enable_dev(&active_pci.dev) == 2, "pwm1_enable reflects AUTO (2)");
 
     /* Full update publishes RPM + clamped PWM + MANUAL (1). */
-    nv_rs_hwmon_update_fan(active_gpu_id, 2150, 300, 1, true, true);
+    nv_rs_hwmon_update_fan(active_gpu_id, 2150, 300, 1, true, true, true, 3);
     CHECK(read_fan_rpm_dev(&active_pci.dev) == 2150, "fan1_input reflects live RPM");
     CHECK(read_pwm_dev(&active_pci.dev) == 255, "pwm1 clamps values > 255");
     CHECK(read_pwm_enable_dev(&active_pci.dev) == 1, "pwm1_enable reflects MANUAL (1)");
+
+    /* Older sequence (seq=2 < 3) cannot overwrite newer MANUAL state with stale AUTO. */
+    nv_rs_hwmon_update_fan(active_gpu_id, 1800, 100, 2, true, true, true, 2);
+    CHECK(read_fan_rpm_dev(&active_pci.dev) == 2150, "stale seq does not overwrite fan1_input");
+    CHECK(read_pwm_dev(&active_pci.dev) == 255, "stale seq does not overwrite pwm1");
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == 1, "stale seq does not overwrite pwm1_enable");
+
+    /* Mode-only AUTO update publishes pwm1_enable=2 even when PWM read failed (pwm_valid=false). */
+    nv_rs_hwmon_update_fan(active_gpu_id, 0, 0, 2, false, false, true, 4);
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
+          "mode_valid publishes AUTO independently of pwm_valid");
+    CHECK(read_pwm_dev(&active_pci.dev) == 255,
+          "mode-only update preserves previous measured pwm1");
 
     /* Active sample poll (temp only) must NOT invalidate mirror-published fan channels. */
     mock_jiffies += 600;
@@ -895,7 +927,7 @@ static void test_active_fan_visibility_and_freshness(void)
 
     /* Mirror-only fan channels use fixed 2000 ms TTL even when hwmon_poll_ms=50 (no 1100 ms flap). */
     hwmon_poll_ms = 50;
-    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true);
+    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 5);
     mock_jiffies += 1500;
     CHECK(read_fan_rpm_dev(&active_pci.dev) == 2400,
           "fan1_input stays fresh at 1500 ms with hwmon_poll_ms=50");
@@ -943,7 +975,7 @@ static void test_disabled_hwmon_stubs(void)
           "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
-    nv_rs_hwmon_update_fan(77, 2000, 128, 2, true, true);
+    nv_rs_hwmon_update_fan(77, 2000, 128, 2, true, true, true, 1);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_unregister_dev(&mock_dev);
