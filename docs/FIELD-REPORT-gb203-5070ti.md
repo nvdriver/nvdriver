@@ -26,7 +26,8 @@ GB205 work in #416.
 2. `tools/validate_all.sh --offline`: no failures. `live` is skipped by `--offline`;
    `test_native_compute` skips when the open-gpu-doc compute headers are absent
    (`OPEN_GPU_DOC_COMPUTE`, default
-   `analysis/reference/open-gpu-doc/classes/compute`); set that variable to run it.
+   `${NV_RS_ANALYSIS_ROOT:-/home/geodd/nvidia-driver/analysis-580.178.04}/reference/open-gpu-doc/classes/compute`);
+   set `OPEN_GPU_DOC_COMPUTE` or `NV_RS_ANALYSIS_ROOT` to run it.
    Finding: `test_file_cleanup` needs the sanitizer runtimes (`libasan.so.8`,
    `libubsan.so.1`); they are not pulled in by the build dependencies on this
    distro. After `dnf install --nogpgcheck libasan libubsan` the step is green.
@@ -92,7 +93,8 @@ ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 sh
 
 Open and close of `/dev/nvidia-rs-rmapi-gpu0` succeed; unload halts GSP cleanly
 (`GSP halted, RISCV_CPUCTL, mailbox 0`). Retries across the session reported
-`result 50a`, `506`, `50b` and `508` with the same image and no failure line. The
+1290, 1286, 1291 and 1288 ms after booter-load (printed as `50a`, `506`, `50b`
+and `508` in hex) with result 0 and no failure line. The
 complete bring-up and teardown trail of the last run is in Appendix A,
 copied verbatim from dmesg.
 
