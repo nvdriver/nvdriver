@@ -40,13 +40,19 @@ GB205 work in #416.
 
 ## Firmware
 
-Two GSP firmware layouts are involved, selected by `gsp_abi`:
+Two firmware layouts were staged. The first attempt with the default
+`gsp_abi=620` failed with `-ENOENT` on `nvidia/gb202/gsp/bootloader-580.bin`
+because only the 580 image set had been extracted; after staging the FSP/FMC
+files from the same `.run`, both settings boot:
 
-- `gsp_abi=580` resolved `nvidia/580.178.04/gsp_ga10x.bin` and booted;
-- `gsp_abi=620` (the default) resolved `nvidia/gb202/gsp/bootloader-580.bin`
-  and failed with `-ENOENT` before staging. That path was not retried after
-  staging, so this report does **not** say which layout 580.178.04 itself uses
-  for GB203; that needs REA evidence.
+- `gsp_abi=580`: `GSP-RM up` result `50a` (and `506` on one retry);
+- `gsp_abi=620`: `GSP-RM up` result `50b` (and `508` on one retry).
+
+The ga10x runtime logs that it does not read `gsp_abi` at all --
+`ga10x: GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one;
+driver_version picks 580.178.04 or 580.196.07)` -- so on this path
+`driver_version`, not `gsp_abi`, selects the image release. All runs used
+`gsp_ga10x.bin` (`0x4783000` bytes reported by the loader).
 
 Neither ships with the 590 package. Both were extracted from
 `NVIDIA-Linux-x86_64-580.178.04.run`:
@@ -80,8 +86,8 @@ ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 sh
 ```
 
 Open and close of `/dev/nvidia-rs-rmapi-gpu0` succeed; unload halts GSP cleanly
-(`GSP halted, RISCV_CPUCTL, mailbox 0`). A second run reported `result 506` instead
-of `50a`; both runs produced 33 dmesg lines with no failure line. The raw logs
+(`GSP halted, RISCV_CPUCTL, mailbox 0`). Retries reported `result 506`, `508` and
+`50b` instead of `50a`; every run produced dmesg lines with no failure line. The raw logs
 stayed on the test host (`dmesg-gb203-gsp-boot.log`, `dmesg-gb203-compat-smi.log`);
 the lines above are the boot trail, copied verbatim.
 
@@ -99,18 +105,23 @@ the session the card was on stock 590.48.01.
 
 ## Gaps
 
-1. **Which GSP layout GB203 should use.** The runtime booted GB203 with the
-   shared `gsp_ga10x.bin`, while `gsp_abi=620` expects the per-chip FSP set
-   under `nvidia/gb202/gsp/`. The FSP set exists in the tree but was not staged
-   during this run, so the FSP boot for GB203 is untested here. Stock parity for
-   this choice needs REA evidence, not a default.
-2. **NVML/procfs.** `compat_chardev_major=Y` could not take major 195 while stock
-   `nvidia` was loaded; after unloading it, `nvidia-smi -L` failed with
-   `Failed to initialize NVML: GPU access blocked by the operating system`, and
-   the reloaded stock module logged `NVRM: failed to initialize procfs.` The
-   `nvidia_rs` procfs tree is created only when `/proc/driver/nvidia` does not
-   already exist, so NVML was never exercised against `nvidia_rs` itself. That
-   test remains open.
+1. **`gsp_abi` does not select the image on this path.** The ga10x runtime
+   states it ignores `gsp_abi` and picks the release from `driver_version`; the
+   per-chip FSP/FMC set under `nvidia/gb202/gsp/` is only what the earlier
+   `gsp_bringup` resolution asked for. Both settings boot GB203 here, but which
+   of the two the stock 580.178.04 driver uses for GB203 is still open and needs
+   REA evidence, not a default.
+2. **NVML.** With `compat_chardev_major=Y` and the stock modules unloaded,
+   `/proc/driver/nvidia` exists (including `capabilities/mig/{config,monitor}`,
+   which the stock 590 driver also exposes on this card) and NVML opens
+   `/dev/nvidiactl` and both `nvidia-caps` nodes. It then issues
+   `NV_ESC_RM_ALLOC` (`_IOC(0x46, 0x2b, 0x30)`) on descriptor `-1`, gets
+   `EBADF`, and reports `Failed to initialize NVML: GPU access blocked by the
+   operating system`. One prerequisite was fixable and is fixed on the test
+   host only: the stale `/dev/nvidia-caps/nvidia-cap{1,2}` nodes pointed at
+   major 238 while the driver registers 239; after recreating them NVML gets
+   past the capability probes and fails as above. The next step is the
+   `/dev/nvidia0` open/alloc sequence, not the procfs tree. This remains open.
 3. **Not tried:** CUDA, UVM, DRM/KMS, Vulkan, suspend/resume, power management.
    None of these were exercised; nothing here supports a parity claim for them.
 
