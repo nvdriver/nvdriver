@@ -54,7 +54,10 @@ stock driver) before and after every run below.
 
 ### 1. Compute trial with the installed 615 userspace (`run-20261209-135225`)
 
-Command: `tools/ada_single_gpu_trial.sh` with `GSP_RM=615`. Module sha256 prefix `46791da3`.
+Command, in the test boot: `sudo GSP_RM=615 bash tools/ada_single_gpu_trial.sh run`. Module sha256 prefix
+`46791da3`. The script's header describes the steps before that: `prepare` in a normal boot, and the test boot's
+kernel command line. It also describes that `run` restarts the machine through sysrq at the end; `NO_REBOOT=1` skips
+that, but a kernel panic still restarts through `panic=30`.
 
 - GSP-RM 615.71.09 booted (`GSP_INIT` `NV_STATUS 0`, `NVIDIA GeForce RTX 4090`).
 - `nvidia-smi -L` and `-q` worked.
