@@ -6546,6 +6546,23 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    /// Q124 free-time scrub: on a GSP-RM GPU, zero the freed extent synchronously
+    /// through the same `zero_video` route the alloc-time scrub used, so the extent is
+    /// known-zero before the heap can re-grant it. Failure is reported (never a silent
+    /// OK): the core caller quarantines the extent on a non-OK status.
+    fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        match crate::gsp_route::zero_video(gpu, offset, bytes) {
+            Some(true) => return status::OK,
+            Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+            None => {}
+        }
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.async_scrub_video_memory(gpu, offset, bytes),
+            None => NvStatus(0x65), // NV_ERR_TIMEOUT: no engine can scrub this GPU
+        }
+    }
+
     fn p2p_mailbox_setup(
         &mut self,
         gpu_a: u32,

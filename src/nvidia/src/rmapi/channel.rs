@@ -621,14 +621,19 @@ pub trait Engine {
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
-    /// Optional background-scrub optimization hook called when a VRAM extent is freed
-    /// (`pmaFreePages -> scrubSubmitPages`).
+    /// Scrub hook called when a VRAM extent is freed (`pmaFreePages -> scrubSubmitPages`),
+    /// before the extent is returned to the heap.
     ///
-    /// Defaults to a no-op; `LiveEnginePool` defers live GSP CE background scrubbing to a
-    /// follow-up change (PR-16). Correctness does not rely on this hook because synchronous
-    /// allocation-time scrubbing via [`Self::scrub_video_memory_for_kind`] zeroes every newly
-    /// allocated VRAM extent before reuse.
-    fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+    /// On GSP-RM GPUs this hook carries the correctness the trait doc used to assign to the
+    /// synchronous allocation-time scrub: `video_memory` grants GSP-RM extents without
+    /// scrubbing, and the pool's implementation of this hook zeroes every freed extent
+    /// synchronously (same `zero_video` route as the alloc-time scrub) before any reuse.
+    /// A non-OK status fails closed: the caller quarantines the extent instead of returning
+    /// it to the heap. Engines for other archs keep the allocation-time scrub, so for them
+    /// the default no-op remains correct.
+    fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) -> NvStatus {
+        status::OK
+    }
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->

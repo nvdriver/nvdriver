@@ -12028,8 +12028,17 @@ mod pr10_tests {
             }
             status::OK
         }
-        fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        fn async_scrub_video_memory(
+            &mut self,
+            gpu: u32,
+            offset: u64,
+            bytes: u64,
+        ) -> nv_rs_abi::NvStatus {
             self.async_scrubs.push((gpu, offset, bytes));
+            if self.fail_all_scrub {
+                return status::TIMEOUT;
+            }
+            nv_rs_abi::NvStatus(0)
         }
         fn map_space_sysmem_with_flags(
             &mut self,
@@ -12573,8 +12582,10 @@ mod pr10_tests {
             ),
             0
         );
-        assert_eq!(eng.scrub_kinds.len(), 1);
-        assert_eq!(eng.scrub_kinds[0].3, 0x06);
+        // Q124: on a GSP-RM GPU (ga106) the alloc-time scrub is deferred to the free
+        // path, so no kind-aware scrub is recorded for this allocation; the free of
+        // this backing records the async scrub instead (asserted below).
+        assert_eq!(eng.scrub_kinds.len(), 0);
 
         // R3-T3: DMA-mapping into the fixed guard-page 0x50a1 must fail with INVALID_ARGUMENT.
         let mut guard_map = [0u8; 0x40];
@@ -15854,7 +15865,11 @@ mod pr10_tests {
             "Client B's live DMA mapping must remain intact"
         );
 
-        // 3. Synchronous VRAM scrub failure fails closed (allocation rejected and VRAM extent freed).
+        // 3. Scrub failure fails closed. Q124: on a GSP-RM GPU (ga106) the scrub moved
+        // from alloc time to free time, so the allocation itself now succeeds with
+        // scrubbing deferred; the fail-closed point is the free — a failed free-path
+        // scrub quarantines the extent instead of returning it to the heap, so the
+        // bytes stay allocated rather than being re-granted dirty.
         let used_before = node.classes.memory.video_allocated_bytes(gpu_id).unwrap();
         eng.fail_all_scrub = true;
         let mut vid_p = [0u8; memory::PARAMS];
@@ -15873,13 +15888,35 @@ mod pr10_tests {
                 memory::CLASS_VIDEO,
                 &mut vid_p,
             ),
-            status::TIMEOUT.0
+            0,
+            "GSP-RM allocation defers the scrub to free time"
         );
         assert_eq!(
             node.classes.memory.video_allocated_bytes(gpu_id).unwrap(),
-            used_before,
-            "failed VRAM scrub must roll back VRAM allocation"
+            used_before + 0x1_0000
         );
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl_b.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev_b.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x40b9u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_b,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(
+            node.classes.memory.video_allocated_bytes(gpu_id).unwrap(),
+            used_before + 0x1_0000,
+            "failed free-path scrub must quarantine the extent, not return it to the heap"
+        );
+        eng.fail_all_scrub = false;
     }
 
     #[test]

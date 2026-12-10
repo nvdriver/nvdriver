@@ -5685,20 +5685,54 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return;
         }
         if !classes.memory.has_backing_ref(gpu, backing) {
+            let mut scrub_ok = true;
             if let Backing::Video {
                 offset,
                 bytes,
                 scatter_id,
+                pte_kind,
                 ..
             } = backing
             {
-                let _ = classes
+                let channels = &classes.channels;
+                let res = classes
                     .memory
                     .visit_video_extents(offset, bytes, scatter_id, |ext| {
                         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                        engine.async_scrub_video_memory(gpu, ext.base, len);
-                        Ok(())
+                        // Compressible kinds keep the fail-closed kind-aware route,
+                        // exactly as on the GpuClasses free path.
+                        let st = if matches!(pte_kind, 0x08..=0x0e) {
+                            engine.scrub_video_memory_for_kind(
+                                gpu,
+                                ext.base,
+                                len,
+                                pte_kind,
+                                channels,
+                            )
+                        } else {
+                            engine.async_scrub_video_memory(gpu, ext.base, len)
+                        };
+                        if st == status::OK {
+                            Ok(())
+                        } else {
+                            Err(st)
+                        }
                     });
+                scrub_ok = res.is_ok();
+            }
+            if !scrub_ok {
+                // Scrub failed: quarantine the extents (ownerless object keeps them
+                // out of the heap) instead of releasing possibly-dirty VRAM.
+                let _ = classes.memory.insert(memory::Object {
+                    client: 0,
+                    handle: 0,
+                    gpu,
+                    size,
+                    backing,
+                    p2p: 0,
+                    duped: false,
+                });
+                return;
             }
             classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {

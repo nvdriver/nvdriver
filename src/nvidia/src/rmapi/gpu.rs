@@ -7695,11 +7695,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
+        let (region, turing_plus, gsp_rm) = match self.gpus.facts_mut(device.gpu_id) {
             Some(facts) if facts.boot0 != 0 => {
-                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
+                (
+                    facts.video,
+                    !facts.is_gv100() && facts.arch()[0] >= 0x160,
+                    facts.uses_gsp_rm(),
+                )
             }
-            _ => (None, false),
+            _ => (None, false, false),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -7723,26 +7727,40 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut pte_kind = granted.pte_kind;
         let engine = &mut *self.engine;
         let channels = &self.classes.channels;
-        let mut scrub_res = self.classes.memory.visit_video_extents(
-            granted.offset,
-            granted.size,
-            granted.scatter_id,
-            |ext| {
-                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                let st = engine.scrub_video_memory_for_kind(
-                    device.gpu_id,
-                    ext.base,
-                    len,
-                    pte_kind,
-                    channels,
-                );
-                if st == status::OK {
-                    Ok(())
-                } else {
-                    Err(st)
-                }
-            },
-        );
+        // Q124 free-time scrub (GSP-RM only): the client heap is assumed client-clean at
+        // driver load, and every extent freed on a GSP-RM GPU is scrubbed synchronously on
+        // the free path (`Engine::async_scrub_video_memory`, via the pool's `zero_video`
+        // route) before it can be re-granted — so for GSP-RM GPUs the alloc-time scrub
+        // below is skipped for the kinds the free path can zero (all but the compressible
+        // set) and a grant publishes already-zero memory. Compressible kinds
+        // (0x08..=0x0e) keep the alloc-time kind-aware scrub exactly as before: the free
+        // path has no compression-metadata-aware route for them in this tree, and their
+        // fail-closed / downgrade handling below is unchanged. Other archs keep the
+        // synchronous alloc-time scrub for every kind.
+        let mut scrub_res = if gsp_rm && !matches!(pte_kind, 0x08..=0x0e) {
+            Ok(())
+        } else {
+            self.classes.memory.visit_video_extents(
+                granted.offset,
+                granted.size,
+                granted.scatter_id,
+                |ext| {
+                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                    let st = engine.scrub_video_memory_for_kind(
+                        device.gpu_id,
+                        ext.base,
+                        len,
+                        pte_kind,
+                        channels,
+                    );
+                    if st == status::OK {
+                        Ok(())
+                    } else {
+                        Err(st)
+                    }
+                },
+            )
+        };
         // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
         // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
         // fall back to the matching uncompressed Turing+ kind, clear the granted compression
@@ -8756,25 +8774,61 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         st
     }
 
+    /// Free-path scrub of a video backing about to lose its last reference. Compressible
+    /// kinds (0x08..=0x0e) keep the alloc-time fail-closed route through
+    /// `scrub_video_memory_for_kind`; every other kind goes through the free-time hook.
+    /// A non-OK status means the extent is NOT known-zero: callers must quarantine it
+    /// rather than return it to the heap.
     #[inline(never)]
-    fn async_scrub_video_backing(&mut self, gpu: u32, backing: Backing) {
+    fn async_scrub_video_backing(&mut self, gpu: u32, backing: Backing) -> NvStatus {
         if let Backing::Video {
             offset,
             bytes,
             scatter_id,
+            pte_kind,
             ..
         } = backing
         {
             let engine = &mut *self.engine;
-            let _ = self
+            let channels = &self.classes.channels;
+            let res = self
                 .classes
                 .memory
                 .visit_video_extents(offset, bytes, scatter_id, |ext| {
                     let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                    engine.async_scrub_video_memory(gpu, ext.base, len);
-                    Ok(())
+                    let st = if matches!(pte_kind, 0x08..=0x0e) {
+                        engine.scrub_video_memory_for_kind(gpu, ext.base, len, pte_kind, channels)
+                    } else {
+                        engine.async_scrub_video_memory(gpu, ext.base, len)
+                    };
+                    if st == status::OK {
+                        Ok(())
+                    } else {
+                        Err(st)
+                    }
                 });
+            return match res {
+                Ok(()) => status::OK,
+                Err(st) => st,
+            };
         }
+        status::OK
+    }
+
+    /// Keeps a video backing's extents out of the heap after a failed free-path scrub:
+    /// re-inserts the backing as an ownerless object so heap placement keeps treating
+    /// the extents as used. Deliberate leak — the alternative is reusing dirty VRAM.
+    #[inline(never)]
+    fn quarantine_video_backing(&mut self, gpu: u32, size: u64, backing: Backing) {
+        let _ = self.classes.memory.insert(memory::Object {
+            client: 0,
+            handle: 0,
+            gpu,
+            size,
+            backing,
+            p2p: 0,
+            duped: false,
+        });
     }
 
     #[inline(never)]
@@ -8786,7 +8840,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return;
         }
         if !self.classes.memory.has_backing_ref(gpu, backing) {
-            self.async_scrub_video_backing(gpu, backing);
+            if self.async_scrub_video_backing(gpu, backing) != status::OK {
+                self.quarantine_video_backing(gpu, size, backing);
+                return;
+            }
             self.classes.memory.release_video_scatter(backing);
             let tmp = memory::Object {
                 client: 0,
@@ -10152,16 +10209,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .memory
                     .has_backing_ref(memory.gpu, memory.backing)
             {
-                self.async_scrub_video_backing(memory.gpu, memory.backing);
-                self.classes.memory.release_video_scatter(memory.backing);
-                memory::release(&memory, self.os);
+                if self.async_scrub_video_backing(memory.gpu, memory.backing) == status::OK {
+                    self.classes.memory.release_video_scatter(memory.backing);
+                    memory::release(&memory, self.os);
+                } else {
+                    self.quarantine_video_backing(memory.gpu, memory.size, memory.backing);
+                }
             } else if matches!(memory.backing, Backing::Video { .. })
                 && !self
                     .classes
                     .memory
                     .has_backing_ref(memory.gpu, memory.backing)
+                && self.async_scrub_video_backing(memory.gpu, memory.backing) != status::OK
             {
-                self.async_scrub_video_backing(memory.gpu, memory.backing);
+                self.quarantine_video_backing(memory.gpu, memory.size, memory.backing);
             }
         }
         if object.client == object.handle {
