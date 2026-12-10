@@ -19,6 +19,7 @@
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
 #include <linux/file.h>
+#include <linux/io.h>
 #ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
 #include <linux/iosys-map.h>
 #endif
@@ -30,6 +31,7 @@
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/refcount.h>
+#include <linux/scatterlist.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -480,6 +482,9 @@ struct nv_rs_semsurf_wait_cb {
 struct nv_rs_drm_fb {
 	struct drm_framebuffer base;
 	struct nv_rs_gem_object *nv_gem;
+	struct nv_rs_kms_memory *prime_staging_mem;
+	u64 prime_staging_row_bytes;
+	u32 prime_staging_pitch;
 	bool has_modifier;
 	bool has_unscannable_import;
 };
@@ -2389,11 +2394,70 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
  * Atomic KMS Pipeline (FB, Dumb Buffers, Planes, CRTC, Encoders, Connectors)
  * ========================================================================= */
 
+static void nv_rs_fb_release_staging(struct nv_rs_drm_device *nv_dev,
+				     struct nv_rs_drm_fb *nv_fb)
+{
+	if (!nv_fb || !nv_fb->prime_staging_mem)
+		return;
+	if (nv_dev && nv_dev->kms_dev)
+		nv_kms.free_memory(nv_dev->kms_dev, nv_fb->prime_staging_mem);
+	nv_fb->prime_staging_mem = NULL;
+}
+
+static bool nv_rs_fb_setup_prime_staging(struct nv_rs_drm_device *nv_dev,
+					 struct nv_rs_drm_fb *nv_fb,
+					 const struct drm_mode_fb_cmd2 *mode_cmd,
+					 u64 plane0_min_pitch,
+					 u64 plane0_min_size)
+{
+	u64 dst_pitch, staging_size, alloc_size;
+	struct nv_rs_kms_memory *mem;
+	void __iomem *io;
+
+	if (!nv_dev || !nv_dev->kms_dev || !nv_fb || !nv_fb->nv_gem ||
+	    !nv_fb->nv_gem->base.import_attach ||
+	    !nv_fb->nv_gem->base.import_attach->dmabuf ||
+	    !mode_cmd || !plane0_min_pitch ||
+	    plane0_min_size <= (u64)mode_cmd->offsets[0])
+		return false;
+
+	/* NVDISP SET_PLANAR_STRG0 encodes pitch in 64-byte units (pitch >> 6). */
+	dst_pitch = ALIGN((u64)mode_cmd->pitches[0], 64ULL);
+	if (dst_pitch == 0 || dst_pitch > (0x1fffULL << 6))
+		return false;
+	if (check_mul_overflow((u64)mode_cmd->height, dst_pitch, &staging_size))
+		return false;
+	alloc_size = PAGE_ALIGN(staging_size);
+	if (alloc_size < staging_size)
+		return false;
+
+	mem = nv_kms.alloc_memory(nv_dev->kms_dev, alloc_size, 0, 0, 0);
+	if (!mem)
+		return false;
+	if (!mem->is_vidmem || mem->no_scanout || !mem->bar1_phys ||
+	    (nv_dev->caps.window_channel_class < 0xc97eU &&
+	     mem->rm_ctxdma_handle == 0)) {
+		nv_kms.free_memory(nv_dev->kms_dev, mem);
+		return false;
+	}
+	io = ioremap_wc(mem->bar1_phys, mem->size);
+	if (!io) {
+		nv_kms.free_memory(nv_dev->kms_dev, mem);
+		return false;
+	}
+	mem->kmap_addr = (void __force *)io;
+	nv_fb->prime_staging_mem = mem;
+	nv_fb->prime_staging_pitch = (u32)dst_pitch;
+	nv_fb->prime_staging_row_bytes = plane0_min_pitch;
+	return true;
+}
+
 static void nv_rs_fb_destroy(struct drm_framebuffer *fb)
 {
 	struct nv_rs_drm_fb *nv_fb = to_nv_fb(fb);
 	unsigned int i;
 
+	nv_rs_fb_release_staging(fb->dev ? to_nv_drm_dev(fb->dev) : NULL, nv_fb);
 	for (i = 0; i < ARRAY_SIZE(fb->obj); i++) {
 		if (fb->obj[i])
 			drm_gem_object_put(fb->obj[i]);
@@ -2433,6 +2497,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_gem_object *objs[4] = { NULL, NULL, NULL, NULL };
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
+	u64 plane0_min_pitch = 0, plane0_min_size = 0;
 	bool has_unscannable_import = false;
 	int ret;
 
@@ -2490,20 +2555,42 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
+		if (i == 0) {
+			plane0_min_pitch = min_pitch;
+			plane0_min_size = min_size;
+		}
 		if (to_nv_gem(objs[i])->kind == NV_RS_GEM_DMABUF) {
 			struct sg_table *sgt = to_nv_gem(objs[i])->import_sgt;
+			struct scatterlist *sg;
+			unsigned int sgi;
+			u64 total_dma_len = 0;
 
-			if (!sgt || !sgt->nents || !sgt->sgl ||
-			    (sgt->nents == 1 && (u64)sg_dma_len(sgt->sgl) < min_size)) {
+			if (!sgt || !sgt->nents || !sgt->sgl) {
+				ret = -EINVAL;
+				goto err_put_objs;
+			}
+			for_each_sg(sgt->sgl, sg, sgt->nents, sgi) {
+				if (check_add_overflow(total_dma_len,
+						       (u64)sg_dma_len(sg),
+						       &total_dma_len)) {
+					total_dma_len = U64_MAX;
+					break;
+				}
+				if (total_dma_len >= min_size)
+					break;
+			}
+			if (total_dma_len < min_size) {
 				ret = -EINVAL;
 				goto err_put_objs;
 			}
 			/*
-			 * As in stock nv_drm_framebuffer_init(), a valid FB can
-			 * exist without a scanout surface. Our PRIME scanout
-			 * path supplies one DMA address for the entire plane.
+			 * Direct sysmem DMA scanout via primary_dma_addr only
+			 * works for single-segment imports on Blackwell (C97E+).
+			 * Scatter-gather imports and Volta-Ada imports need a
+			 * contiguous VRAM staging buffer to be scannable.
 			 */
-			if (sgt->nents != 1)
+			if (sgt->nents != 1 ||
+			    to_nv_drm_dev(dev)->caps.window_channel_class < 0xc97eU)
 				has_unscannable_import = true;
 		}
 	}
@@ -2516,6 +2603,13 @@ static struct drm_framebuffer *nv_rs_fb_create(
 
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
+	if (has_unscannable_import && num_planes == 1 &&
+	    nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+	    (!(mode_cmd->flags & DRM_MODE_FB_MODIFIERS) ||
+	     mode_cmd->modifier[0] == DRM_FORMAT_MOD_LINEAR) &&
+	    nv_rs_fb_setup_prime_staging(to_nv_drm_dev(dev), nv_fb, mode_cmd,
+					 plane0_min_pitch, plane0_min_size))
+		has_unscannable_import = false;
 	nv_fb->has_unscannable_import = has_unscannable_import;
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
@@ -2526,6 +2620,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 #endif
 	ret = drm_framebuffer_init(dev, &nv_fb->base, &nv_rs_fb_funcs);
 	if (ret) {
+		nv_rs_fb_release_staging(to_nv_drm_dev(dev), nv_fb);
 		kfree(nv_fb);
 		goto err_put_objs;
 	}
@@ -2733,6 +2828,99 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 }
 
+static void nv_rs_fb_sync_prime_staging(struct nv_rs_drm_fb *nv_fb)
+{
+	struct drm_framebuffer *fb;
+	struct dma_buf *dmabuf;
+	void __iomem *dst;
+	u64 src_pitch, dst_pitch, row_bytes, src_off;
+	u64 plane_bytes, required_dmabuf;
+	unsigned int height, y, lines;
+	int ret;
+#ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
+	struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
+#else
+	struct dma_buf_map map = DMA_BUF_MAP_INIT_VADDR(NULL);
+#endif
+
+	if (!nv_fb || !nv_fb->prime_staging_mem || !nv_fb->nv_gem ||
+	    !nv_fb->nv_gem->base.import_attach ||
+	    !nv_fb->nv_gem->base.import_attach->dmabuf)
+		return;
+
+	dst = (void __iomem __force *)nv_fb->prime_staging_mem->kmap_addr;
+	if (!dst)
+		return;
+
+	fb = &nv_fb->base;
+	dmabuf = nv_fb->nv_gem->base.import_attach->dmabuf;
+	src_pitch = fb->pitches[0];
+	dst_pitch = nv_fb->prime_staging_pitch;
+	src_off = fb->offsets[0];
+	height = fb->height;
+	row_bytes = nv_fb->prime_staging_row_bytes;
+	if (height == 0 || row_bytes == 0 ||
+	    check_mul_overflow((u64)(height - 1U), src_pitch, &plane_bytes) ||
+	    check_add_overflow(plane_bytes, row_bytes, &plane_bytes) ||
+	    check_add_overflow(plane_bytes, src_off, &required_dmabuf) ||
+	    required_dmabuf > dmabuf->size ||
+	    (u64)height * dst_pitch > nv_fb->prime_staging_mem->size)
+		return;
+
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
+	if (ret) {
+		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_begin_cpu_access failed (%d)\n",
+				    ret);
+		return;
+	}
+
+#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
+	ret = dma_buf_vmap_unlocked(dmabuf, &map);
+#else
+	ret = dma_buf_vmap(dmabuf, &map);
+#endif
+	if (ret) {
+		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_vmap failed (%d)\n",
+				    ret);
+		dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+		return;
+	}
+
+	lines = (src_pitch == dst_pitch) ? 1U : height;
+	for (y = 0; y < lines; y++) {
+		u64 len = (src_pitch == dst_pitch) ? plane_bytes : row_bytes;
+		u64 s_off = src_off + (u64)y * src_pitch;
+		u64 d_off = (u64)y * dst_pitch;
+
+		if (!map.is_iomem) {
+			if (!map.vaddr)
+				break;
+			memcpy_toio(dst + d_off, (const u8 *)map.vaddr + s_off, (size_t)len);
+		} else {
+			u8 bounce[256];
+			u64 pos = 0;
+
+			while (pos < len) {
+				size_t chunk = (size_t)min_t(u64, len - pos, sizeof(bounce));
+
+				memcpy_fromio(bounce, map.vaddr_iomem + s_off + pos, chunk);
+				memcpy_toio(dst + d_off + pos, bounce, chunk);
+				pos += chunk;
+			}
+		}
+	}
+
+	/* Flush write-combining writes before NVDISP scanout reads staging VRAM. */
+	wmb();
+
+#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
+	dma_buf_vunmap_unlocked(dmabuf, &map);
+#else
+	dma_buf_vunmap(dmabuf, &map);
+#endif
+	dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+}
+
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -2783,7 +2971,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.fb_modifier = nv_fb->has_modifier ?
 					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
-			if (nv_fb->nv_gem) {
+			if (nv_fb->prime_staging_mem) {
+				if (!crtc->primary ||
+				    drm_atomic_get_new_plane_state(state, crtc->primary) ||
+				    drm_atomic_crtc_needs_modeset(crtc_state))
+					nv_rs_fb_sync_prime_staging(nv_fb);
+				commit.primary_mem = nv_fb->prime_staging_mem;
+				commit.fb_pitch = nv_fb->prime_staging_pitch;
+				commit.fb_modifier = DRM_FORMAT_MOD_LINEAR;
+				commit.fb_offset = 0;
+			} else if (nv_fb->nv_gem) {
 				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
 				    nv_fb->nv_gem->import_sgt &&
 				    nv_fb->nv_gem->import_sgt->nents == 1 &&
@@ -2801,8 +2998,15 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.cursor_y = cs->crtc_y;
 			commit.cursor_w = cs->crtc_w;
 			commit.cursor_h = cs->crtc_h;
-			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
+			if (cur_fb->prime_staging_mem) {
+				if (!crtc->cursor ||
+				    drm_atomic_get_new_plane_state(state, crtc->cursor) ||
+				    drm_atomic_crtc_needs_modeset(crtc_state))
+					nv_rs_fb_sync_prime_staging(cur_fb);
+				commit.cursor_mem = cur_fb->prime_staging_mem;
+			} else if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem) {
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
+			}
 		}
 		{
 			int rc = 0, tries;
