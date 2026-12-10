@@ -63,7 +63,15 @@ else
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
-# boot the Stage 1 entry instead.
+# boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
+# version to compare: it needs a 580 reload and its own modules still installed, which a 615 install withdraws.
+if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
+    if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
+        echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
+            "after a failed teardown. Boot the Stage 1 entry instead." >&2
+        exit 1
+    fi
+fi
 if [ -r /sys/module/nvidia_modeset/version ]; then
     RUNNING_VER="$(cat /sys/module/nvidia_modeset/version)"
     if [ "${RUNNING_VER}" != "${DRIVER_VER}" ]; then
@@ -263,8 +271,8 @@ done
 
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the display
 # manager is stopped and the running stack is torn down.
-nv_rs_load_stock_deps "${STOCK_MODESET}"
-nv_rs_load_stock_deps "${STOCK_DRM}"
+nv_rs_load_stock_deps nvidia-modeset
+nv_rs_load_stock_deps nvidia-drm
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then

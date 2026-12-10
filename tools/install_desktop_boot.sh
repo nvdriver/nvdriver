@@ -87,15 +87,15 @@ install -d -m 0755 "${DEST_DIR}"
 install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
 # An override (NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO) may name a file another account can change. The boot
 # hook loads a root-owned snapshot in ${STOCK_SNAPSHOT_DIR} instead (tools/desktop_release.sh, nv_rs_snapshot_ko),
-# outside the module index; without an override the path is modinfo's, inside the module tree, and an earlier
-# snapshot of that module is removed.
+# outside the module index; without an override the path is modinfo's, inside the module tree. Snapshots the new
+# hook does not name are removed only after it and the menu are in place (step 5), so an interrupted install never
+# leaves the previous hook naming a deleted file.
 STOCK_SNAPSHOT_DIR=/var/lib/nvidia-rs/stock
 stock_ko_for_boot() { # stock_ko_for_boot PATH MODULE OVERRIDE: prints the path the boot hook loads
     if [ -n "$3" ]; then
         nv_rs_snapshot_ko "$1" "${STOCK_SNAPSHOT_DIR}" "$2" "${NV_RS_RELEASE}"
         return
     fi
-    rm -f -- "${STOCK_SNAPSHOT_DIR}/$2.ko" "${STOCK_SNAPSHOT_DIR}/$2.ko".*
     printf '%s\n' "$1"
 }
 if [ "${NV_RS_FORM}" = 615 ]; then
@@ -253,14 +253,14 @@ fi
 
 if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-    nv_rs_load_stock_deps "$STOCK_MODESET"
+    nv_rs_load_stock_deps nvidia-modeset
     insmod "$STOCK_MODESET"
     if [ ! -e /dev/nvidia-modeset ]; then
         mknod -m 0666 /dev/nvidia-modeset c 195 254
     else
         chmod 0666 /dev/nvidia-modeset
     fi
-    nv_rs_load_stock_deps "$STOCK_DRM"
+    nv_rs_load_stock_deps nvidia-drm
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"
@@ -416,6 +416,14 @@ chmod 0755 /etc/grub.d/42_nvidia_rs
 update-grub
 if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
+fi
+# Stock-module snapshots of an earlier install that the hook just published no longer names.
+if [ -d "${STOCK_SNAPSHOT_DIR}" ]; then
+    for snapshot in "${STOCK_SNAPSHOT_DIR}"/* "${STOCK_SNAPSHOT_DIR}"/.*.ko*; do
+        if [ -f "${snapshot}" ] && [ ! "${snapshot}" -ef "${STOCK_MODESET}" ] && [ ! "${snapshot}" -ef "${STOCK_DRM}" ]; then
+            rm -f -- "${snapshot}"
+        fi
+    done
 fi
 if [ "${NV_RS_FORM}" != 580 ]; then
     # No Stage 2 modules from an earlier 580 install next to a Stage 1 of another release. Withdrawn only now, after

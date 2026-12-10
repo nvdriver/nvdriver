@@ -35,11 +35,12 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
 
 # Root-owned snapshot of a stock-module override that is loaded by path, so a file another account can change never
 # reaches insmod. SRC is copied into DIR under a temporary name, the release is checked on the copy, and only then
-# is the copy moved to DIR/NAME.ko<compression suffix of SRC>, replacing earlier snapshots of NAME (never SRC
-# itself). DIR must be outside /lib/modules: depmod would index a NAME.ko there and prefer it to the stock module.
+# is the copy moved to DIR/NAME.ko<compression suffix of SRC>. Other snapshots in DIR stay: a caller that publishes
+# a boot hook naming them removes the ones it no longer names only after the new hook is in place. DIR must be
+# outside /lib/modules: depmod would index a NAME.ko there and prefer it to the stock module.
 # Prints the snapshot's path.
 nv_rs_snapshot_ko() { # nv_rs_snapshot_ko SRC DIR NAME RELEASE
-    local src="$1" dir="$2" name="$3" ext dst tmp old
+    local src="$1" dir="$2" name="$3" ext dst tmp
     ext="${src##*.ko}"
     dst="${dir}/${name}.ko${ext}"
     install -d -m 0755 -o root -g root "${dir}" || return 1
@@ -48,11 +49,6 @@ nv_rs_snapshot_ko() { # nv_rs_snapshot_ko SRC DIR NAME RELEASE
         rm -f -- "${tmp}"
         return 1
     fi
-    for old in "${dir}/${name}.ko" "${dir}/${name}.ko".*; do
-        if [ -e "${old}" ] && [ "${old}" != "${dst}" ] && [ ! "${old}" -ef "${src}" ]; then
-            rm -f -- "${old}"
-        fi
-    done
     mv -f -- "${tmp}" "${dst}" || return 1
     printf '%s\n' "${dst}"
 }
@@ -124,7 +120,10 @@ nv_rs_check_release() { # nv_rs_check_release KO RELEASE
 # bridge stand in for: `insmod <path>` resolves no dependencies. Without the stock nvidia.ko nothing else pulls in
 # helpers such as drm_display_helper or drm_client_lib (on the user's Void 7.3 kernel nvidia_drm uses both, and
 # `insmod nvidia-drm.ko` failed with "Unknown symbol in module" while only drm_ttm_helper and video were loaded).
-nv_rs_load_stock_deps() { # nv_rs_load_stock_deps KO
+# The list is read from the module NAME as the running kernel's module index resolves it (root-owned
+# /lib/modules), never from an override file: an override's bytes only ever reach insmod and the kernel's checks,
+# and one that needs a module the indexed stock module does not is refused there ("Unknown symbol").
+nv_rs_load_stock_deps() { # nv_rs_load_stock_deps NAME (nvidia-modeset or nvidia-drm)
     local deps dep
     deps="$(modinfo -F depends "$1" 2>/dev/null)" || deps=""
     for dep in ${deps//,/ }; do
