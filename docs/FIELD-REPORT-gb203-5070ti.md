@@ -70,22 +70,33 @@ the image for the ga10x layout. All files came from
   The RM object comes from the 580.178.04 open modules; extract it first:
 
   ```sh
-  curl -sSLo /tmp/NVIDIA-Linux-x86_64-580.178.04.run \
-      https://us.download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04.run
-  sh /tmp/NVIDIA-Linux-x86_64-580.178.04.run -x --target /tmp/nv580
+  NV_WORK=$(mktemp -d) &&
+  curl -fsSLo "$NV_WORK/NVIDIA-Linux-x86_64-580.178.04.run" \
+      https://us.download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04.run &&
+  sh "$NV_WORK/NVIDIA-Linux-x86_64-580.178.04.run" -x --target "$NV_WORK/nv580"
   ```
 
   Run the extractor from the repository root, so `tools/extract_gsp_boot_ucode.py`
-  resolves, and not from `/tmp`.
+  resolves, and not from `/tmp`; `NV_WORK` must be the variable set above.
 
   ```sh
   sudo python3 tools/extract_gsp_boot_ucode.py \
-      --rm-object /tmp/nv580/kernel-open/nvidia/nv-kernel.o_binary \
+      --rm-object "$NV_WORK/nv580/kernel-open/nvidia/nv-kernel.o_binary" \
       --chip gb202 --out-dir /lib/firmware/nvidia
   ```
 
-  (the tool writes directly under `/lib/firmware/nvidia`; extracting to a user
-  directory and copying the files in with `sudo` also works.)
+  The extractor stages only the GB20x booter files; the ga10x images are copied
+  from the same unpacked tree:
+
+  ```sh
+  sudo install -D -m 0644 "$(find "$NV_WORK/nv580" -name gsp_ga10x.bin | head -1)" \
+      /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin
+  sudo install -D -m 0644 "$(find "$NV_WORK/nv580" -name gsp_tu10x.bin | head -1)" \
+      /lib/firmware/nvidia/580.178.04/gsp_tu10x.bin
+  ```
+
+  (the extractor writes directly under `/lib/firmware/nvidia`; extracting to a
+  private directory first and copying the files in with `sudo` also works.)
 
 - `/lib/firmware/nvidia/gb202/gsp/fmc-580.bin` (216204 bytes,
   sha256 `343dd4e5e9eb7ed8…`, same command)
