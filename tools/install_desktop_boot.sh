@@ -11,6 +11,9 @@
 #   `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` first. Stage 2 is 580-only: on a host whose installed
 #   release is not 580.x, NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack (its Stage 2 entry needs no stock
 #   module; its Stage 1 entry needs the 580 stock modules)
+# - The modules must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh). On a
+#   machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules; the
+#   published entries must then not enforce signatures either
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -95,8 +98,7 @@ else
 fi
 
 # GRUB defaults are shell configuration. Evaluate local overrides in the same
-# order as grub-mkconfig, keeping their assignments inside this subshell. Read before signing: the entries boot
-# with this command line, so its signature policy decides whether a signing key is required.
+# order as grub-mkconfig, keeping their assignments inside this subshell.
 KERNEL_CMDLINE="$(
     set +u
     . /etc/default/grub >&2
@@ -107,17 +109,14 @@ KERNEL_CMDLINE="$(
 )"
 
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
-# The modules are replaced in place, so the entries still published from an earlier install load them too until the
-# new menu is generated: if any of their command lines requires signatures, so does this install.
-# Both the source and the generated menu: an interrupted earlier run may have replaced the one but not the other.
-PUBLISHED_CMDLINES=""
-for published in /etc/grub.d/42_nvidia_rs "${NV_RS_GRUB_CFG}"; do
-    if [ -f "${published}" ]; then
-        PUBLISHED_CMDLINES="${PUBLISHED_CMDLINES} $(sed -n '/nv_rs_desktop=stage[12]/s/^[[:space:]]*linux[[:space:]]\+[^[:space:]]*[[:space:]]*//p' \
-            "${published}" | tr '\n' ' ')"
-    fi
-done
-nv_rs_sign_modules "${REPO_ROOT}" "${KERNEL_CMDLINE} ${PUBLISHED_CMDLINES}" "${desktop_modules[@]}"
+# Signing is required (a missing key stops here, before anything changes) unless NV_RS_ALLOW_UNSIGNED=1 on a kernel
+# that loads unsigned modules; then every entry that loads these modules must not enforce signatures either.
+if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
+    nv_rs_unsigned_allowed || exit 1
+    echo "note: NV_RS_ALLOW_UNSIGNED=1: the entries load unsigned modules; an entry that enforces signatures" \
+        "(module.sig_enforce, lockdown, Secure Boot) refuses them" >&2
+fi
+nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 
 # Withdraws the menu entries whose titles match the awk pattern from /etc/grub.d/42_nvidia_rs and regenerates the
 # menu (written to a non-executable temporary file first, which grub-mkconfig skips).
@@ -138,12 +137,16 @@ withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
 published_has() { # published_has PATTERN: the generated menu boots an entry matching PATTERN
     [ -f "${NV_RS_GRUB_CFG}" ] && grep -q "$1" "${NV_RS_GRUB_CFG}"
 }
-if nv_rs_hook_differs "${NV_RS_FORM}" "${NV_RS_RELEASE}"; then
+# The hook is global and the 615 hook pins the stock modules of the kernel it was written for: a hook for another
+# kernel is replaced like one for another release.
+HOOK_KVER="$(nv_rs_hook_kernel)"
+if nv_rs_hook_differs "${NV_RS_FORM}" "${NV_RS_RELEASE}" \
+    || { [ -f "${NV_RS_BOOT_HOOK}" ] && [ "${HOOK_KVER}" != "${KVER}" ]; }; then
     if [ -f /etc/grub.d/42_nvidia_rs ]; then
-        echo "=== 1b. Withdrawing the entries of the installed ${HOOK_FORM} ${HOOK_VER} boot hook from the GRUB menu ==="
+        echo "=== 1b. Withdrawing the entries of the installed boot hook (${HOOK_FORM} ${HOOK_VER}, kernel ${HOOK_KVER:-?}) ==="
         withdraw_entries ".*"
     elif published_has "nv_rs_desktop="; then
-        echo "=== 1b. Regenerating the GRUB menu without the entries of the installed ${HOOK_FORM} ${HOOK_VER} hook ==="
+        echo "=== 1b. Regenerating the GRUB menu without the entries of the installed boot hook ==="
         nv_rs_grub_update
     fi
 elif [ "${NV_RS_FORM}" != 580 ]; then
@@ -205,7 +208,7 @@ esac
 KVER="$(uname -r)"
 MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 EOF
-    printf 'PCI_BDF=%q\nFORM=%q\n' "${PCI_BDF}" "${NV_RS_FORM}"
+    printf 'PCI_BDF=%q\nFORM=%q\nINSTALL_KVER=%q\n' "${PCI_BDF}" "${NV_RS_FORM}" "${KVER}"
     # the shared rules, copied from tools/desktop_release.sh
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
@@ -225,6 +228,11 @@ EOF
 # the dependencies are read from the files Stage 1 loads (as modinfo resolved them at install)
 DEPS_MODESET="$STOCK_MODESET"
 DEPS_DRM="$STOCK_DRM"
+# The stock modules above were built for INSTALL_KVER: load nothing in another kernel.
+if [ "$KVER" != "$INSTALL_KVER" ]; then
+    echo "nvidia-rs-boot: this hook is for kernel ${INSTALL_KVER}, not ${KVER}; run install_desktop_boot.sh there" >&2
+    exit 1
+fi
 if [ "$STAGE" = "stage2" ]; then
     echo "nvidia-rs-boot: Stage 2 (nvidia_rs_modeset.ko) is 580-only; this install is for ${DRIVER_VER}" >&2
     exit 1

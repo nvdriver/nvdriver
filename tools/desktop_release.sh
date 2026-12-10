@@ -185,6 +185,12 @@ nv_rs_hook_release() {
     printf '%s %s\n' "${form}" "${ver}"
 }
 
+# Prints the kernel release the installed boot hook was written for (its INSTALL_KVER=), nothing without one.
+nv_rs_hook_kernel() {
+    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
+    sed -n 's/^INSTALL_KVER=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
+}
+
 # 0 when an installed boot hook loads another form than FORM, or for 615 another release than RELEASE: it would
 # refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
@@ -233,27 +239,18 @@ nv_rs_dm() { # nv_rs_dm INIT is-active|stop|start SERVICE
     esac
 }
 
-# 0 when the kernel loads only signed modules: Secure Boot, module.sig_enforce or an active lockdown. Otherwise an
-# unsigned module loads and taints the kernel (E), and tools/sign_modules.sh may skip a machine without a signing key.
-# CMDLINE, when given, is the command line of a boot entry still to be published: its module.sig_enforce or lockdown
-# requires signatures in that boot even when the running one does not.
-nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
+# 0 when the running kernel loads only signed modules: module.sig_enforce, an active lockdown at integrity or above
+# (module_sig_check: LOCKDOWN_MODULE_SIGNATURE; securityfs brackets the active level, e.g. "none [integrity]
+# confidentiality"), or Secure Boot.
+nv_rs_signature_required() {
     local sb
-    if nv_rs_cmdline_requires_signatures "${1:-}"; then
-        return 0
-    fi
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
         return 0
     fi
-    # Kernel lockdown at integrity or above refuses unsigned modules even without sig_enforce (module_sig_check:
-    # LOCKDOWN_MODULE_SIGNATURE). securityfs marks the active level with brackets, e.g. "none [integrity]
-    # confidentiality"; without securityfs, the running kernel's own command line (lockdown=).
     if [ -r /sys/kernel/security/lockdown ]; then
         case "$(cat /sys/kernel/security/lockdown)" in
             *"[integrity]"* | *"[confidentiality]"*) return 0 ;;
         esac
-    elif nv_rs_cmdline_requires_signatures "$(cat /proc/cmdline 2>/dev/null)"; then
-        return 0
     fi
     # mokutil's answer when it gives one; when it fails (no EFI variable access, no shim), the EFI variable itself
     if command -v mokutil >/dev/null 2>&1 && sb="$(mokutil --sb-state 2>/dev/null)"; then
@@ -267,41 +264,18 @@ nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
     [ "${sb}" = 1 ]
 }
 
-# 0 when the kernel command line CMDLINE makes the kernel load only signed modules: any module.sig_enforce
-# (module.sig-enforce; the kernel treats - and _ alike in parameter names) that is true as the kernel parses a bool
-# (kstrtobool: y, Y, t, T, 1 or on/On/oN/ON first; bare means true), or lockdown integrity or confidentiality. The
-# parameter is bool_enable_only (kernel/module/signing.c): once true, a later false is refused (-EROFS) and leaves
-# enforcement on, and a value kstrtobool refuses changes nothing, so only a true value counts.
-nv_rs_cmdline_requires_signatures() { # nv_rs_cmdline_requires_signatures CMDLINE
-    local tok
-    while IFS= read -r tok; do
-        case "${tok}" in
-            module.sig_enforce | module.sig-enforce) return 0 ;;
-            module.sig_enforce=* | module.sig-enforce=*)
-                case "${tok#*=}" in
-                    [yYtT1]* | [oO][nN]*) return 0 ;;
-                esac
-                ;;
-            lockdown=integrity | lockdown=confidentiality) return 0 ;;
-        esac
-    done < <(nv_rs_cmdline_args "$1")
-    return 1
-}
-
-# Prints the arguments of the kernel command line CMDLINE one per line, split as the kernel splits them (next_arg,
-# lib/cmdline.c): whitespace inside double quotes does not end an argument, and the quotes themselves are dropped, so
-# module.sig_enforce="1" is module.sig_enforce=1 and module.sig_enforce="0 lockdown=integrity" is one argument.
-nv_rs_cmdline_args() { # nv_rs_cmdline_args CMDLINE
-    printf '%s\n' "$1" | awk '{
-        arg = ""; quoted = 0; have = 0
-        for (i = 1; i <= length($0); i++) {
-            c = substr($0, i, 1)
-            if (c == "\"") { quoted = !quoted; have = 1; continue }
-            if (!quoted && (c == " " || c == "\t")) { if (have) print arg; arg = ""; have = 0; continue }
-            arg = arg c; have = 1
-        }
-        if (have) print arg
-    }'
+# Signing is required. NV_RS_ALLOW_UNSIGNED=1 is the operator's explicit statement that the modules may stay
+# unsigned: it is honored only on a running kernel that loads unsigned modules (nv_rs_signature_required), and it also
+# covers every boot entry that loads these modules, which then must not enforce signatures either. Prints why and
+# fails when unsigned modules are not allowed. Whether a future boot enforces signatures is not guessed from GRUB
+# configuration.
+nv_rs_unsigned_allowed() {
+    [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ] || return 1
+    if nv_rs_signature_required; then
+        echo "error: NV_RS_ALLOW_UNSIGNED=1, but the running kernel loads only signed modules" \
+            "(module.sig_enforce, lockdown or Secure Boot)" >&2
+        return 1
+    fi
 }
 
 # Selects how the GRUB menu is regenerated, before anything is changed: update-grub where the distribution has it
@@ -337,13 +311,12 @@ nv_rs_grub_update() {
     fi
 }
 
-# Signs the modules with tools/sign_modules.sh; a missing signing key is an error only when signatures are required,
-# by the running kernel or by CMDLINE (the boot entry the modules are installed for; empty for the running kernel).
-nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT CMDLINE KO...
-    local root="$1" cmdline="$2" optional=1
-    shift 2
-    if nv_rs_signature_required "${cmdline}"; then
-        optional=0
+# Signs the modules with tools/sign_modules.sh. A missing signing key is an error unless nv_rs_unsigned_allowed.
+nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT KO...
+    local root="$1" optional=0
+    shift
+    if nv_rs_unsigned_allowed 2>/dev/null; then
+        optional=1
     fi
     NV_RS_SIGN_OPTIONAL="${optional}" bash "${root}/tools/sign_modules.sh" "$@"
 }

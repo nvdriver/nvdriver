@@ -5,6 +5,9 @@
 # overrides). For 615.71.09 build the bridge with `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`.
 # Run from an SSH session (stopping the display manager ends any active graphical session): gdm3 under systemd,
 # the enabled display manager service under runit (tools/desktop_release.sh, nv_rs_dm_service).
+# The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
+# On a machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules;
+# every boot entry that loads them must then not enforce signatures either.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -62,10 +65,13 @@ STOCK_SNAP="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 trap 'rm -rf -- "${STOCK_SNAP}"' EXIT
 for var in STOCK_MODESET STOCK_DRM; do
     src="${!var}"
-    if [ -f "${src}" ]; then
-        cp -- "${src}" "${STOCK_SNAP}/$(basename -- "${src}")"
-        printf -v "${var}" '%s' "${STOCK_SNAP}/$(basename -- "${src}")"
+    # Stage 1 loads both: a file missing now (or a copy that fails) stops the reload here, before any teardown, so no
+    # later step can fall back to the original path.
+    if [ -z "${src}" ] || [ ! -f "${src}" ] || ! cp -- "${src}" "${STOCK_SNAP}/$(basename -- "${src}")"; then
+        echo "error: cannot copy the stock module ${src:-<${var}>}; nothing was replaced or torn down" >&2
+        exit 1
     fi
+    printf -v "${var}" '%s' "${STOCK_SNAP}/$(basename -- "${src}")"
 done
 DEPS_MODESET="${STOCK_MODESET}"
 DEPS_DRM="${STOCK_DRM}"
@@ -271,30 +277,38 @@ if ! nv_rs_load_stock_deps "${DEPS_MODESET}" || ! nv_rs_load_stock_deps "${DEPS_
     exit 1
 fi
 
-# Without a signing key the modules are checked only when the kernel requires signatures (nv_rs_sign_modules leaves
-# them unsigned otherwise).
-VERIFY_SIGNATURES=0
-if [ -n "${SELECTED_MOK_CERT}" ] || nv_rs_signature_required; then
-    VERIFY_SIGNATURES=1
+# Signing is required unless NV_RS_ALLOW_UNSIGNED=1 on a kernel that loads unsigned modules (nv_rs_unsigned_allowed):
+# the replacements are signed and verified against the selected certificate before they are installed, so a missing
+# key or a bad signature stops here, before anything is replaced or torn down.
+VERIFY_SIGNATURES=1
+if [ "${NV_RS_ALLOW_UNSIGNED:-0}" = 1 ]; then
+    nv_rs_unsigned_allowed || exit 1
+    VERIFY_SIGNATURES=0
+    echo "note: NV_RS_ALLOW_UNSIGNED=1: unsigned modules replace the installed ones; a boot entry that enforces" \
+        "signatures refuses them" >&2
 fi
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
-    nv_rs_sign_modules "${REPO_ROOT}" "" "${SIGN_TARGETS[@]}"
+    nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
 fi
-if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs.ko"
-fi
-if [ -f "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" ]; then
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
-        "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-fi
-for inst_ko in "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
-    if [ "${VERIFY_SIGNATURES}" -eq 1 ] && ! module_matches_mok "${inst_ko}"; then
-        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${inst_ko}" >&2
+INSTALL_PAIRS=()
+for pair in \
+    "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
+    "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko:${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
+    src="${pair%%:*}"
+    if [ ! -f "${src}" ]; then
+        src="${pair#*:}"
+    else
+        INSTALL_PAIRS+=("${pair}")
+    fi
+    if [ "${VERIFY_SIGNATURES}" -eq 1 ] && ! module_matches_mok "${src}"; then
+        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${src}" >&2
         exit 1
     fi
+done
+for pair in "${INSTALL_PAIRS[@]}"; do
+    install -d -m 0755 "${MOD_DIR}"
+    install -m 0644 "${pair%%:*}" "${pair#*:}"
 done
 
 GDM_WAS_ACTIVE=0
