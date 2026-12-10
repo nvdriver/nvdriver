@@ -834,12 +834,28 @@ impl Ga10xMem {
             small = Some(pt);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
+        let check_page = self.alloc(0x1000, 0x1000);
         let r = self.update_bar1_root(root, entry, turing).and_then(|()| {
-            // The last 2 MiB below the doorbell are the kernel's own (`zero`), so the check cannot write a
-            // client's page after a GSP-RM restart.
-            let check_at = vram.checked_sub(1 << REGION_SHIFT).ok_or(EINVAL)?;
+            // Probe a page from the kernel's own allocation, inside the 1:1 window: the check cannot write a client's
+            // page after a GSP-RM restart. No kernel page in the window: skip the destructive probe.
+            let Some(check_at) =
+                check_page.filter(|pa| pa.checked_add(0x1000).is_some_and(|end| end <= vram))
+            else {
+                crate::ga10x_gsp::note(
+                    self.regs.0,
+                    b"BAR1 check: skipped, no kernel page inside the window (vram)\0",
+                    vram,
+                    0,
+                    0,
+                    0,
+                );
+                return Ok(());
+            };
             self.bar1_check(check_at, vram)
         });
+        if let Some(page) = check_page {
+            self.free(page, 0x1000);
+        }
         if let Err(e) = r {
             let rollback = self.update_bar1_root(root, old, turing);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
