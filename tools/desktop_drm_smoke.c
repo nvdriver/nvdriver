@@ -1564,8 +1564,11 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memcpy(&edid_sz, dbuf + 0x818 + 0x0ce, 2);
 			free(dbuf);
 			if (max_pclk_khz < 100000u || conn_b != 1 || edid_valid != 1 ||
-			    edid_sz < 128)
+			    edid_sz < 128) {
+				fprintf(stderr, "stage 15: max_pclk_khz=%u connected=%u edid_valid=%u edid_size=%u\n",
+					max_pclk_khz, conn_b, edid_valid, edid_sz);
 				MS_FAIL(15);
+			}
 			(void)connected;
 		}
 	}
@@ -1808,10 +1811,35 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 
 		memset(idle, 0, sizeof(idle));
 		memcpy(idle + 0, &dev_h, 4);
-		memcpy(idle + 4, &disp_h, 4);
-		memcpy(idle + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0 && errno != ENODEV)
-			MS_FAIL(41);
+		memcpy(idle + 4, &hmask, 4); /* subDevicesPerHead[0]; reply stopSubDevicesPerHead[] at +20 */
+		memset(idle + 20, 0xaa, 16);
+		/* Stock 580 succeeds whether or not the heads idle; the reply (stop bit per head) is at +20. */
+		{
+			struct timespec ts0, ts1;
+			int idle_rc;
+
+			clock_gettime(CLOCK_MONOTONIC, &ts0);
+			idle_rc = nvkms_call(ms_fd, 14, idle, sizeof(idle));
+			clock_gettime(CLOCK_MONOTONIC, &ts1);
+			/* Timestamps share CLOCK_MONOTONIC with tools/vm/window_chan_sampler.c. */
+			fprintf(stderr, "IDLE_BASE_CHANNEL start_ns=%lld end_ns=%lld rc=%d stop=%u,%u,%u,%u\n",
+				(long long)ts0.tv_sec * 1000000000LL + ts0.tv_nsec,
+				(long long)ts1.tv_sec * 1000000000LL + ts1.tv_nsec, idle_rc,
+				((uint32_t *)(idle + 20))[0], ((uint32_t *)(idle + 20))[1],
+				((uint32_t *)(idle + 20))[2], ((uint32_t *)(idle + 20))[3]);
+			if (idle_rc != 0)
+				MS_FAIL(41);
+		}
+		{
+			uint32_t stop[4], i;
+
+			memcpy(stop, idle + 20, sizeof(stop));
+			for (i = 0; i < 4; i++)
+				if (stop[i] > 1u)
+					MS_FAIL(41);
+			if (r->gpu_id == 0 && (stop[0] || stop[1] || stop[2] || stop[3]))
+				MS_FAIL(41);
+		}
 
 		memset(ddpy, 0, sizeof(ddpy));
 		memcpy(ddpy + 0, &dev_h, 4);

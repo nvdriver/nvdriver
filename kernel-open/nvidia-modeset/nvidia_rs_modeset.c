@@ -121,8 +121,7 @@ extern int nv_rs_nvkms_validate_set_lut(u64 address, u32 size, u32 device_handle
 					u32 disp_handle, u32 head);
 extern int nv_rs_nvkms_validate_check_lut_notifier(u64 address, u32 size, u32 device_handle,
 						   u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_idle_base_channel(u64 address, u32 size, u32 device_handle,
-						  u32 disp_handle, u32 head_mask);
+extern int nv_rs_nvkms_validate_idle_base_channel(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_validate_declare_dynamic_dpy_interest(u64 address, u32 size,
 							     u32 device_handle, u32 disp_handle,
 							     u32 dpy_id);
@@ -5179,52 +5178,98 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* [D] stock IdleBaseChannel (nvkms.c, 580.178.04) returns FALSE, which nvkms_ioctl_common maps to -EPERM, for
+ * an unknown device handle or a caller below nvKmsOpenDevHasSubOwnerPermissionOrBetter. Modeled here: the
+ * modeset owner or a committed SUB_OWNER grant (as the other SUB_OWNER-admitting gates); privileged openers
+ * are not. nv_rs_nvkms_perm_has is called under f->lock, as those gates do. */
+static bool nv_rs_modeset_file_is_owner(struct nv_rs_modeset_file *f, u32 device_handle)
+{
+	struct nv_rs_kms_device_slot *dev;
+	bool owner;
+
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, device_handle);
+	owner = dev && (nv_rs_modeset_is_owner_locked(f, dev) ||
+			nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */));
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	return owner;
+}
+
+/* [D] stock 580.178.04 IdleBaseChannelAll skips heads that are not active and polls every selected head
+ * until all are idle or 2 s passed. hs->active is the committed state; hw_active also covers a head the
+ * hardware was brought up on by a commit that then failed, so its channel is still checked. */
+static bool kms_head_base_idle(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	u32 get = readl(ctrl + 0x000U);
+
+	/* An all-ones read means the device is gone: never idle. */
+	return get != ~0U && get == readl(ctrl + 0x004U);
+}
+
+#define NV_RS_KMS_IDLE_TIMEOUT_US 2000000LL
+
+/* NvKmsIdleBaseChannelParams, 36 bytes: request {deviceHandle, subDevicesPerHead[4]} at +0, reply
+ * {stopSubDevicesPerHead[4]} at +20, the heads still busy at the timeout. The ioctl succeeds either way.
+ * [D] Stock waits 200 s instead of 2 s when pDevEvo field 0x272 is neither 0 nor 7 (a simulation platform
+ * in nvExceedsTimeoutUSec; not applicable to real GPUs).
+ * [D] Stock does not stop the busy channels: IdleBaseChannelAll() only reports them, whatever its comment says.
+ * [D] Stock decides "busy" per hw head from RM NVC370 GET_CHANNEL_INFO (state != IDLE) on the main layer
+ * channel, and an RM failure counts as idle. Here the window channel's PUT (+0x000) != GET (+0x004) is used,
+ * the offsets of NVC37E/NVC57E/NVC67E_PUT/GET and of this file's own nvdisp_pb_wait_idle(); a failed
+ * (all-ones) read counts as busy instead. */
 static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
-	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, headMask */
+	u32 req[5] = { 0, 0, 0, 0, 0 }, stop[4];
 	struct nv_rs_kms_device *kms_dev = NULL;
-	u32 head, zero = 0;
+	ktime_t deadline;
+	bool all_idle;
+	u32 head;
 	int rc;
 
 	if (!p->address || p->size != 36u)
 		return -EINVAL;
 	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
-	rc = nv_rs_nvkms_validate_idle_base_channel(p->address, p->size, req[0], req[1], req[2]);
+	rc = nv_rs_nvkms_validate_idle_base_channel(p->address, p->size, req[0]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp(f, req[0], req[1]))
-		return -EINVAL;
+	if (!nv_rs_modeset_file_is_owner(f, req[0]))
+		return -EPERM;
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
-	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
-		mutex_unlock(&nv_rs_kms_lock);
-		kms_close_device(kms_dev);
-		return -ENODEV;
-	}
-	for (head = 0; head < kms_dev->num_heads && head < NV_RS_KMS_MAX_HEADS; head++) {
-		void __iomem *win_ctrl;
-		int tries;
-
-		if (!(req[2] & BIT(head)))
-			continue;
-		win_ctrl = kms_dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
-		for (tries = 0; tries < 500; tries++) {
-			if (readl(win_ctrl + 0x000U) == readl(win_ctrl + 0x004U))
-				break;
-			udelay(100);
-		}
-		if (tries >= 500) {
+	deadline = ktime_add_us(ktime_get(), NV_RS_KMS_IDLE_TIMEOUT_US);
+	for (;;) {
+		all_idle = true;
+		memset(stop, 0, sizeof(stop));
+		mutex_lock(&nv_rs_kms_lock);
+		/* Stock reports success with an empty reply when there is no display hardware to poll. */
+		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 			mutex_unlock(&nv_rs_kms_lock);
-			kms_close_device(kms_dev);
-			return -ETIMEDOUT;
+			break;
 		}
+		for (head = 0; head < kms_dev->num_heads && head < 4u; head++) {
+			if (!(req[1 + head] & 1u) ||
+			    !(kms_dev->heads[head].active || kms_dev->heads[head].hw_active))
+				continue;
+			if (!kms_head_base_idle(kms_dev, head)) {
+				stop[head] = 1u;
+				all_idle = false;
+			}
+		}
+		/* The lock is dropped while waiting so a busy channel does not stall other ioctls. */
+		mutex_unlock(&nv_rs_kms_lock);
+		if (all_idle || ktime_after(ktime_get(), deadline))
+			break;
+		usleep_range(100, 200);
 	}
-	mutex_unlock(&nv_rs_kms_lock);
 	kms_close_device(kms_dev);
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 32u, &zero, sizeof(zero)))
+	/* shortcut: PUT/GET stands in for the RM channel state; switch to NVC370 GET_CHANNEL_INFO once the
+	 * display RM control object (NVC372_DISPLAY_SW) is allocated by this driver. */
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 20u, stop, sizeof(stop)))
 		return -EFAULT;
 	return 0;
 }
