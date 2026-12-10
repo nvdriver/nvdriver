@@ -306,6 +306,10 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable>;
+    /// Completes eviction after the external mapping table reflects committed PTE removals.
+    fn finish_external_unmaps(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -780,6 +784,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         self.remove_maps(first, last);
+        if let Some(token) = token {
+            backend.finish_external_unmaps(token)?;
+        }
         Ok(())
     }
 
@@ -1383,7 +1390,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        let mut first_error = None;
+        if let Err(err) =
+            self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)
+        {
+            if !err.is_cache_eviction() {
+                return Err(err);
+            }
+            first_error = Some(err);
+        }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
@@ -1394,7 +1409,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     *owner = None;
                 }
                 RangeKind::SemaphorePool { .. } if !keep => {
-                    backend.semaphore_pool_unmap_user(range.start, token)?;
+                    if let Err(err) = backend.semaphore_pool_unmap_user(range.start, token) {
+                        if !err.is_cache_eviction() {
+                            return Err(err);
+                        }
+                        first_error.get_or_insert(err);
+                    }
                 }
                 _ => {}
             }
@@ -1408,7 +1428,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Some(entry) = &mut self.gpus[usize::from(gpu)] {
             entry.va_space = None;
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// `uvm_api_unregister_gpu_va_space`.
@@ -1615,6 +1635,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             last += 1;
         }
         if first == last {
+            backend.finish_external_unmaps(token)?;
             return Ok(status::OK);
         }
         let head = self.maps[first];
@@ -1634,6 +1655,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     ..head
                 },
             );
+            backend.finish_external_unmaps(token)?;
             return Ok(status::OK);
         }
         let mut whole = first;
@@ -1657,6 +1679,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 ..tail
             };
         }
+        backend.finish_external_unmaps(token)?;
         Ok(status::OK)
     }
 

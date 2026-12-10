@@ -99,18 +99,8 @@ pub fn decode_fb_flush_gpu_cache(params: &[u8]) -> Result<u32, NvStatus> {
     if params.len() < FLUSH_PARAMS_MIN_LEN {
         return Err(STATUS_INVALID_ARGUMENT);
     }
-    let addr_count = u32::from_le_bytes([
-        params[FLUSH_PARAMS_ADDR_COUNT_OFF],
-        params[FLUSH_PARAMS_ADDR_COUNT_OFF + 1],
-        params[FLUSH_PARAMS_ADDR_COUNT_OFF + 2],
-        params[FLUSH_PARAMS_ADDR_COUNT_OFF + 3],
-    ]);
-    let flags = u32::from_le_bytes([
-        params[FLUSH_PARAMS_FLAGS_OFF],
-        params[FLUSH_PARAMS_FLAGS_OFF + 1],
-        params[FLUSH_PARAMS_FLAGS_OFF + 2],
-        params[FLUSH_PARAMS_FLAGS_OFF + 3],
-    ]);
+    let addr_count = crate::le::idx::u32(params, FLUSH_PARAMS_ADDR_COUNT_OFF);
+    let flags = crate::le::idx::u32(params, FLUSH_PARAMS_FLAGS_OFF);
     // 580.x ctrl2080fb.h NV2080_CTRL_FB_FLUSH_GPU_CACHE_FLAGS: APERTURE 1:0,
     // WRITE_BACK 2:2, INVALIDATE 3:3, FLUSH_MODE 4:4, FB_FLUSH 5:5.
     let aperture = flags & 0x3;

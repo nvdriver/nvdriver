@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_rmapi_os_mark_cached_gpu(token: u64, gpu: u32) -> bool;
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
         token: u64,
@@ -108,6 +109,7 @@ struct SysmemPageTree {
     v3: bool,
     globals_mapped: bool,
     has_cached_sysmem: bool,
+    pending_l2_eviction: bool,
     /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
     /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
     /// loses no file-wide mapping (`TreeHold`).
@@ -123,12 +125,23 @@ struct SysmemPageTree {
 }
 
 impl SysmemPageTree {
+    fn finish_l2_eviction(&mut self) -> Result<(), Unavailable> {
+        if self.pending_l2_eviction {
+            if unsafe { rmapi_node::flush_gpu_l2_sysmem(self.gpu_id) } != status::OK {
+                return Err(Unavailable("GPU L2 sysmem eviction failed"));
+            }
+            self.pending_l2_eviction = false;
+        }
+        Ok(())
+    }
+
     const fn new() -> Self {
         Self {
             active: false,
             v3: false,
             globals_mapped: false,
             has_cached_sysmem: false,
+            pending_l2_eviction: false,
             hold: TreeHold::Normal,
             token: 0,
             owner: 0,
@@ -262,6 +275,7 @@ impl SysmemPageTree {
         self.active = false;
         self.globals_mapped = false;
         self.has_cached_sysmem = false;
+        self.pending_l2_eviction = false;
         self.hold = TreeHold::Normal;
     }
 
@@ -1173,6 +1187,9 @@ impl Backend for KernelUvmBackend {
         {
             return Ok(status::INVALID_ARGUMENT);
         }
+        if cached && !unsafe { nv_rs_rmapi_os_mark_cached_gpu(token_or_vram, tree.gpu_id) } {
+            return Ok(status::NO_MEMORY);
+        }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
         let result = map_external_host_pages(
@@ -1226,17 +1243,15 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            let had_cached_sysmem = tree.unmap_range(base, length);
+            tree.pending_l2_eviction |= tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            if had_cached_sysmem {
-                let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
-                if st != status::OK {
-                    if tree.hold == TreeHold::Normal {
-                        tree.hold = TreeHold::Unstopped;
-                    }
-                    return Err(Unavailable("GPU L2 sysmem eviction failed"));
-                }
-            }
+        }
+        Ok(())
+    }
+
+    fn finish_external_unmaps(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            tree.finish_l2_eviction()?;
         }
         Ok(())
     }
@@ -1463,15 +1478,8 @@ impl Backend for KernelUvmBackend {
                     had_cached_sysmem |= tree.unmap_page_4k(base + i * PAGE_4K);
                 }
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                if had_cached_sysmem {
-                    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
-                    if st != status::OK {
-                        if tree.hold == TreeHold::Normal {
-                            tree.hold = TreeHold::Unstopped;
-                        }
-                        return Err(Unavailable("GPU L2 sysmem eviction failed"));
-                    }
-                }
+                tree.pending_l2_eviction |= had_cached_sysmem;
+                tree.finish_l2_eviction()?;
             }
         }
         Ok(())

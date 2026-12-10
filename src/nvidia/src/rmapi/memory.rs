@@ -2119,6 +2119,36 @@ pub trait OsMemory {
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
     /// Returns [`status::OK`] only when eviction completed.
     fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus;
+    fn cached_page_gpu(&self, _pages: OsToken, _index: u32) -> u32 {
+        0
+    }
+    fn flush_pages_cache(&mut self, gpu: u32, pages: OsToken) -> NvStatus {
+        let mut first_error = self.flush_gpu_cache(gpu);
+        let mut index = 0;
+        loop {
+            let target = self.cached_page_gpu(pages, index);
+            if target == 0 {
+                break;
+            }
+            if target != gpu {
+                let st = self.flush_gpu_cache(target);
+                if first_error == status::OK {
+                    first_error = st;
+                }
+            }
+            index += 1;
+        }
+        first_error
+    }
+    fn prepare_page_release(&mut self, gpu: u32, pages: OsToken, count: u64, cached: bool) -> bool {
+        if (cached || self.cached_page_gpu(pages, 0) != 0)
+            && self.flush_pages_cache(gpu, pages) != status::OK
+        {
+            self.retain_unevicted_pages(gpu, pages, count);
+            return false;
+        }
+        true
+    }
     /// Retains (leaks) backing pages when GPU L2 eviction fails during teardown so pages
     /// that may still have dirty GPU cache lines are never pooled or returned to the allocator.
     fn retain_unevicted_pages(&mut self, _gpu: u32, _pages: OsToken, _count: u64) {}
@@ -4317,11 +4347,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable && os.flush_gpu_cache(object.gpu) != status::OK {
-                // Fail closed: GPU L2 eviction did not complete (including when the GPU is no
-                // longer live and its L2 cannot be verified gone), so retain (leak) the backing
-                // pages rather than returning them to the allocator.
-                os.retain_unevicted_pages(object.gpu, pages, object.size / PAGE_4K);
+            if !os.prepare_page_release(object.gpu, pages, object.size / PAGE_4K, gpu_cacheable) {
                 return;
             }
             if shared {
@@ -4335,6 +4361,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             pages,
             writable,
         } => {
+            if !os.prepare_page_release(object.gpu, pages, object.size / PAGE_4K, false) {
+                return;
+            }
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
         }

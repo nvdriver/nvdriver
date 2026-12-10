@@ -18949,6 +18949,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         freed: std::vec::Vec<OsToken>,
         retained: std::vec::Vec<(u32, OsToken, u64)>,
         op_status: NvStatus,
+        peer: Option<(u32, NvStatus)>,
     }
     impl OsMemory for RecordingOs {
         fn alloc_pages(
@@ -19007,9 +19008,18 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::OK
         }
+        fn cached_page_gpu(&self, _pages: OsToken, index: u32) -> u32 {
+            if index == 0 {
+                self.peer.map_or(0, |p| p.0)
+            } else {
+                0
+            }
+        }
         fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus {
             self.flushes.push((gpu, l2_flush::OP_EVICT_SYSMEM));
-            self.op_status
+            self.peer
+                .filter(|p| p.0 == gpu)
+                .map_or(self.op_status, |p| p.1)
         }
         fn retain_unevicted_pages(&mut self, gpu: u32, pages: OsToken, count: u64) {
             self.retained.push((gpu, pages, count));
@@ -19033,6 +19043,7 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
         freed: std::vec::Vec::new(),
         retained: std::vec::Vec::new(),
         op_status: status::OK,
+        peer: None,
     };
     let mut writes = UserWrites::default();
     let user = caller(42, true, 1);
@@ -19193,6 +19204,26 @@ fn fb_flush_gpu_cache_control_and_cacheable_sysmem_teardown_flush() {
     assert!(os.freed.is_empty());
     assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
 
+    os.op_status = status::OK;
+    os.peer = Some((0xc400, status::TIMEOUT));
+    os.flushes.clear();
+    os.retained.clear();
+    memory::release(&obj, &mut os);
+    assert_eq!(
+        os.flushes,
+        std::vec![
+            (0xb300, l2_flush::OP_EVICT_SYSMEM),
+            (0xc400, l2_flush::OP_EVICT_SYSMEM)
+        ]
+    );
+    assert!(os.freed.is_empty());
+    assert_eq!(os.retained, std::vec![(0xb300, 0x999, 2)]);
+    os.peer = Some((0xc400, status::OK));
+    memory::release(&obj, &mut os);
+    assert_eq!(os.freed, std::vec![0x999]);
+    os.freed.clear();
+
+    os.peer = None;
     let non_cacheable = memory::Object {
         backing: memory::Backing::System {
             pages: 0xaaa,

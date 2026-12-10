@@ -31,6 +31,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_mark_cached_gpu(token: u64, gpu: u32) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
@@ -1731,6 +1733,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         u64::from(obj_kind)
                     };
+                    if !is_video && cached
+                        && !nv_rs_rmapi_os_mark_cached_gpu(token_or_vram, vas_gpu_id)
+                    {
+                        return nv_rs_core::rmapi::status::NO_MEMORY.0;
+                    }
                     if let Err(st) = write_external_pages(
                         user_client,
                         user_obj,

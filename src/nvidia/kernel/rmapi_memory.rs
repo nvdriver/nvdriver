@@ -176,6 +176,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache(gpu_id: u32, op_mask: u32) -> i32;
+    fn nv_rs_rmapi_os_cached_gpu(token: u64, index: u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
@@ -377,6 +378,9 @@ impl OsMemory for KernelOs {
     /// Executes the hardware BAR0 L2 write-back + sysmem eviction (`0x70000` -> `0x70010` -> `0x70004`).
     fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus {
         self.flush_gpu_cache_op(gpu, nv_rs_core::mmu::l2_flush::OP_EVICT_SYSMEM)
+    }
+    fn cached_page_gpu(&self, pages: OsToken, index: u32) -> u32 {
+        unsafe { nv_rs_rmapi_os_cached_gpu(pages, index) }
     }
     /// Releases the OS record while leaking its backing pages because GPU L2 eviction failed.
     fn retain_unevicted_pages(&mut self, _gpu: u32, pages: OsToken, _count: u64) {
@@ -999,6 +1003,20 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
         return true;
     }
     false
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_mark_cached_gpu(token: u64, gpu: u32) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.mark_cached_gpu(slots.as_mut_slice(), token, gpu)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_cached_gpu(token: u64, index: u32) -> u32 {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(ALLOC_SLOTS) };
+    ledger.cached_gpu(slots.as_slice(), token, index as usize)
 }
 
 #[unsafe(no_mangle)]

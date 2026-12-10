@@ -51,6 +51,8 @@ struct Mock {
     /// Optional GPU VA space token whose `destroy_gpu_va_space` simulates a failed L2 eviction
     /// (retaining the tree as `TreeHold::Unstopped` and returning `Unavailable`).
     fail_destroy_token: Option<u64>,
+    fail_eviction_token: Option<u64>,
+    eviction_attempts: usize,
 }
 
 struct MockTree {
@@ -199,6 +201,13 @@ impl Backend for Mock {
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
+        }
+        Ok(())
+    }
+    fn finish_external_unmaps(&mut self, token: u64) -> Result<(), Unavailable> {
+        self.eviction_attempts += 1;
+        if self.fail_eviction_token == Some(token) {
+            return Err(Unavailable("GPU L2 sysmem eviction failed"));
         }
         Ok(())
     }
@@ -5203,4 +5212,101 @@ fn unregister_gpu_va_space_still_propagates_eviction_failure() {
         )
         .unwrap_err();
     assert_eq!(err.0, "GPU L2 sysmem eviction failed");
+}
+
+#[test]
+fn eviction_failure_removes_external_lookup_and_retries_without_ptes() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            PAGE_SIZE,
+            &[attributes(&UUID_A, [0; 5])],
+            1
+        ),
+        0
+    );
+    assert!(file.external_object(base, PAGE_SIZE).is_some());
+    mock.fail_eviction_token = Some(0x101);
+    let mut block = [0u8; 40];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, PAGE_SIZE);
+    block[16..32].copy_from_slice(&UUID_A);
+    for _ in 0..2 {
+        let err = file
+            .ioctl(
+                &ENV,
+                &mut mock,
+                ioctl::UVM_UNMAP_EXTERNAL,
+                &mut block,
+                MmTarget::NotUvm,
+            )
+            .unwrap_err();
+        assert!(err.is_cache_eviction());
+        assert_eq!(file.external_object(base, PAGE_SIZE), None);
+        assert!(mock.mapped(0x101).is_empty());
+    }
+    let attempts = mock.eviction_attempts;
+    mock.fail_eviction_token = None;
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base, PAGE_SIZE, &UUID_A),
+        0
+    );
+    assert_eq!(mock.eviction_attempts, attempts + 1);
+}
+
+#[test]
+fn eviction_failure_still_finishes_same_gpu_unmaps_and_destroy() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            2 * PAGE_SIZE
+        ),
+        0
+    );
+    for offset in [0, PAGE_SIZE] {
+        assert_eq!(
+            map(
+                &mut file,
+                &mut mock,
+                base + offset,
+                PAGE_SIZE,
+                &[attributes(&UUID_A, [0; 5])],
+                1
+            ),
+            0
+        );
+    }
+    assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
+    mock.taken();
+    mock.fail_eviction_token = Some(0x101);
+    assert!(file.release(&mut mock).unwrap_err().is_cache_eviction());
+    let log = mock.taken();
+    assert_eq!(
+        log.iter()
+            .filter(|line| line.starts_with("unmap_external 101"))
+            .count(),
+        2
+    );
+    assert!(log.iter().any(|line| line == "pool_unmap_user 200000 101"));
+    assert!(log.iter().any(|line| line == "destroy_gpu_va_space 101"));
+    assert!(mock.trees.is_empty());
 }
