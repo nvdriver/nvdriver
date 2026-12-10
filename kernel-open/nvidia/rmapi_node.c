@@ -2110,9 +2110,9 @@ u32 nv_rs_rmapi_os_retain_pages(u64 token);
 void nv_rs_rmapi_os_release_retained(u64 token);
 void nv_rs_rmapi_os_abandon_pages(u64 token);
 /* Releases the RM object's hold on a GPU-cacheable sysmem allocation whose L2 eviction
- * failed: marks the record so final teardown leaks the backing pages and keeps their DMA maps
- * instead of unmapping them and returning the pages to the pool or page allocator. */
+ * failed, or quarantines a non-RM retained reference whose L2 eviction failed. */
 void nv_rs_rmapi_os_retain_unevicted_pages(u64 token);
+void nv_rs_rmapi_os_quarantine_retained(u64 token);
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
@@ -3950,21 +3950,21 @@ u32 nv_rs_rmapi_os_cached_gpu(u64 token, u32 index)
     return gpu;
 }
 
-/* Releases the RM object's hold on a GPU-cacheable sysmem allocation whose L2 eviction
- * failed: marks the record so final teardown leaks the backing pages and keeps their DMA maps
- * instead of unmapping them and returning the pages to the pool or page allocator. */
-void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
+static void nv_rs_rmapi_os_finish_unevicted(u64 token, bool mark_freed)
 {
     void *ptr = NULL;
     u64 charge = 0;
     bool destroy;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    destroy = nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge);
+    destroy = mark_freed
+        ? nv_rs_alloc_reg_mark_freed_and_put(token, &ptr, &charge)
+        : nv_rs_alloc_reg_put_token(token, &ptr, &charge);
     if (ptr) {
         ((struct nv_rs_rmapi_alloc *)ptr)->l2_evict_failed = true;
         if (!destroy) {
             nv_rs_rmapi_keep_dma_maps_locked(ptr);
-            nv_rs_rmapi_alloc_unmap(ptr);
+            if (mark_freed)
+                nv_rs_rmapi_alloc_unmap(ptr);
         }
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -3972,6 +3972,21 @@ void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
         return;
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
+}
+
+/* Releases the RM object's hold on a GPU-cacheable sysmem allocation whose L2 eviction
+ * failed: marks the record so final teardown leaks the backing pages and keeps their DMA maps
+ * instead of unmapping them and returning the pages to the pool or page allocator. */
+void nv_rs_rmapi_os_retain_unevicted_pages(u64 token)
+{
+    nv_rs_rmapi_os_finish_unevicted(token, true);
+}
+
+/* Releases a retained non-RM reference when GPU L2 eviction could not be confirmed:
+ * marks the record unevicted and detaches its DMA maps before dropping this reference. */
+void nv_rs_rmapi_os_quarantine_retained(u64 token)
+{
+    nv_rs_rmapi_os_finish_unevicted(token, false);
 }
 
 /* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for

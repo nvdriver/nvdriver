@@ -43,6 +43,13 @@ static bool nv_rs_alloc_reg_mark_freed_and_put(u64 token, void **ptr, u64 *charg
     *charge = 4;
     return final_reference;
 }
+static bool nv_rs_alloc_reg_put_token(u64 token, void **ptr, u64 *charge)
+{
+    assert(locked && token == 42);
+    *ptr = &allocation;
+    *charge = 4;
+    return final_reference;
+}
 static void *nv_rs_dma_reg_pop_for_alloc(struct nv_rs_rmapi_alloc *alloc)
 {
     assert(locked && alloc == &allocation);
@@ -62,7 +69,11 @@ static void nv_rs_rmapi_alloc_destroy(void *alloc, u64 charge)
     destroyed++;
 }
 ''' + function("nv_rs_rmapi_keep_dma_maps_locked") + "\n" + function(
+            "nv_rs_rmapi_os_finish_unevicted"
+        ) + "\n" + function(
             "nv_rs_rmapi_os_retain_unevicted_pages"
+        ) + "\n" + function(
+            "nv_rs_rmapi_os_quarantine_retained"
         ) + r'''
 int main(void)
 {
@@ -72,6 +83,15 @@ int main(void)
     final_reference = true;
     nv_rs_rmapi_os_retain_unevicted_pages(42);
     assert(destroyed == 1 && unmapped == 1);
+
+    allocation.l2_evict_failed = false;
+    final_reference = false;
+    maps = 2;
+    nv_rs_rmapi_os_quarantine_retained(42);
+    assert(maps == 0 && unmapped == 1 && destroyed == 1 && allocation.l2_evict_failed);
+    final_reference = true;
+    nv_rs_rmapi_os_quarantine_retained(42);
+    assert(destroyed == 2 && unmapped == 1);
     return 0;
 }
 '''

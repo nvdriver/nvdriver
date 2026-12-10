@@ -6,6 +6,9 @@ use crate::rmapi_node;
 use core::ffi::{c_char, c_void};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::uvm::cached_backing::{
+    BackingStorage, CachedBackings, MappedRange, RetainedBacking,
+};
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
@@ -51,6 +54,9 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_rmapi_os_mark_cached_gpu(token: u64, gpu: u32) -> bool;
+    fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
+    fn nv_rs_rmapi_os_release_retained(token: u64);
+    fn nv_rs_rmapi_os_quarantine_retained(token: u64);
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
         token: u64,
@@ -102,6 +108,24 @@ fn free_children(children: *mut u32) {
     }
 }
 
+impl<T: Copy> BackingStorage<T> for KernelVec<T> {
+    fn as_slice(&self) -> &[T] {
+        KernelVec::as_slice(self)
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        KernelVec::as_mut_slice(self)
+    }
+    fn reserve_one(&mut self) -> bool {
+        KernelVec::reserve_one(self)
+    }
+    fn push(&mut self, value: T) -> bool {
+        KernelVec::push(self, value).is_some()
+    }
+    fn pop(&mut self) -> Option<T> {
+        KernelVec::pop(self)
+    }
+}
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -122,6 +146,9 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
+    /// Cached external sysmem mappings and retained OS backing tokens held until PTE removal,
+    /// TLB invalidation, and GPU L2 eviction complete.
+    cached_backings: CachedBackings<KernelVec<MappedRange>, KernelVec<RetainedBacking>>,
 }
 
 impl SysmemPageTree {
@@ -133,7 +160,14 @@ impl SysmemPageTree {
             }
             self.pending_l2_eviction = false;
         }
+        self.cached_backings
+            .release_unmapped(|tok| unsafe { nv_rs_rmapi_os_release_retained(tok) });
         status::OK
+    }
+
+    fn quarantine_cached_backings(&mut self) {
+        self.cached_backings
+            .drain_all(|tok| unsafe { nv_rs_rmapi_os_quarantine_retained(tok) });
     }
 
     const fn new() -> Self {
@@ -150,6 +184,7 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+            cached_backings: CachedBackings::new(KernelVec::new(), KernelVec::new()),
         }
     }
 
@@ -258,6 +293,10 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self) {
+        self.cached_backings
+            .drain_all(|tok| unsafe { nv_rs_rmapi_os_release_retained(tok) });
+        self.cached_backings.ranges.clear_and_free();
+        self.cached_backings.backings.clear_and_free();
         let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
@@ -1189,8 +1228,26 @@ impl Backend for KernelUvmBackend {
         {
             return Ok(status::INVALID_ARGUMENT);
         }
-        if cached && !unsafe { nv_rs_rmapi_os_mark_cached_gpu(token_or_vram, tree.gpu_id) } {
-            return Ok(status::NO_MEMORY);
+        let mut newly_retained = false;
+        if cached {
+            let Some(retained_now) = tree
+                .cached_backings
+                .prepare_map(token_or_vram, |tok| unsafe {
+                    nv_rs_rmapi_os_retain_pages(tok) == 0
+                })
+            else {
+                return Ok(status::NO_MEMORY);
+            };
+            newly_retained = retained_now;
+            if !unsafe { nv_rs_rmapi_os_mark_cached_gpu(token_or_vram, tree.gpu_id) } {
+                if newly_retained {
+                    tree.cached_backings
+                        .cancel_prepared_map(token_or_vram, |tok| unsafe {
+                            nv_rs_rmapi_os_release_retained(tok)
+                        });
+                }
+                return Ok(status::NO_MEMORY);
+            }
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
@@ -1218,11 +1275,18 @@ impl Backend for KernelUvmBackend {
                 let had_cached_sysmem = tree.unmap_range(base, failure.mapped_bytes);
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 if had_cached_sysmem {
-                    let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(tree.gpu_id) };
+                    tree.pending_l2_eviction = true;
+                    let st = tree.finish_l2_eviction();
                     if st != status::OK {
                         return Ok(st);
                     }
                 }
+            }
+            if newly_retained && !tree.pending_l2_eviction {
+                tree.cached_backings
+                    .cancel_prepared_map(token_or_vram, |tok| unsafe {
+                        nv_rs_rmapi_os_release_retained(tok)
+                    });
             }
             return Ok(failure.status);
         }
@@ -1232,8 +1296,11 @@ impl Backend for KernelUvmBackend {
             if st != status::OK {
                 tree.unmap_range(base, length);
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                tree.pending_l2_eviction = true;
                 return Ok(st);
             }
+            tree.cached_backings
+                .commit_map(base, base.saturating_add(length), token_or_vram);
         }
         Ok(status::OK)
     }
@@ -1246,6 +1313,7 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.pending_l2_eviction |= tree.unmap_range(base, length);
+            tree.cached_backings.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(())
@@ -2404,6 +2472,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
             if tree.active && tree.owner == owner {
+                tree.quarantine_cached_backings();
                 tree.token = 0;
                 tree.hold = TreeHold::Kept;
                 tree.owner = KEPT_OWNER;
@@ -2455,8 +2524,14 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
         for tree in trees.iter_mut() {
             if tree.active {
+                if !l2_evict_ok || tree.hold != TreeHold::Normal || tree.pending_l2_eviction {
+                    tree.quarantine_cached_backings();
+                }
                 tree.destroy();
             } else {
+                tree.quarantine_cached_backings();
+                tree.cached_backings.ranges.clear_and_free();
+                tree.cached_backings.backings.clear_and_free();
                 for page in tree.pages.iter() {
                     free_children(page.children);
                 }

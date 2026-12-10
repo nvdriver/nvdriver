@@ -334,6 +334,9 @@ struct DupedHandleSlot {
     /// Bitmask of `self.gpus` slot indices (`0..MAX_UVM_GPUS`) that have mapped GPU-cacheable
     /// system memory through this duplicated handle.
     cached_sysmem_gpu_mask: u16,
+    /// Retained OS allocation token held until all cached GPU mappings on this handle are
+    /// evicted on `free_duped_handle` / `device_destroy`.
+    retained_token: u64,
 }
 
 #[allow(dead_code)]
@@ -1524,6 +1527,39 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    pub fn duped_handle_retained_token(&self, duped_handle: u32) -> u64 {
+        self.duped_handles
+            .iter()
+            .flatten()
+            .find(|h| h.handle == duped_handle)
+            .map_or(0, |h| h.retained_token)
+    }
+
+    pub fn set_duped_handle_retained_token(&mut self, duped_handle: u32, token: u64) -> bool {
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.handle == duped_handle {
+                slot.retained_token = token;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_gpu_mask(&self, mask: u16, out: &mut [u32; MAX_UVM_GPUS]) -> usize {
+        let mut count = 0usize;
+        let mut idx = 0usize;
+        while idx < MAX_UVM_GPUS {
+            if (mask & (1u16 << idx)) != 0 {
+                if let Some(gpu) = self.gpus[idx].as_ref() {
+                    out[count] = gpu.desc.gpu_id;
+                    count += 1;
+                }
+            }
+            idx += 1;
+        }
+        count
+    }
+
     /// Collects every GPU ID whose L2 must be evicted when `duped_handle` is freed into `out`,
     /// returning the number of entries written (at most `MAX_UVM_GPUS`).
     pub fn duped_handle_cached_sysmem_gpus(
@@ -1541,18 +1577,22 @@ impl UvmInterfaceRegistry {
         else {
             return 0;
         };
-        let mut count = 0usize;
-        let mut idx = 0usize;
-        while idx < MAX_UVM_GPUS {
-            if (mask & (1u16 << idx)) != 0 {
-                if let Some(gpu) = self.gpus[idx].as_ref() {
-                    out[count] = gpu.desc.gpu_id;
-                    count += 1;
-                }
-            }
-            idx += 1;
-        }
-        count
+        self.collect_gpu_mask(mask, out)
+    }
+
+    /// Removes and returns the next duped handle belonging to `device` that still holds a
+    /// retained cached-sysmem backing token, filling `out` with its eviction GPU IDs.
+    pub fn take_retained_duped_handle_for_device(
+        &mut self,
+        device: u64,
+        out: &mut [u32; MAX_UVM_GPUS],
+    ) -> Option<(u64, usize)> {
+        let pos = self.duped_handles.iter().position(|slot| {
+            slot.is_some_and(|h| h.device_handle == device && h.retained_token != 0)
+        })?;
+        let slot = self.duped_handles[pos].take()?;
+        let count = self.collect_gpu_mask(slot.cached_sysmem_gpu_mask, out);
+        Some((slot.retained_token, count))
     }
 
     /// Returns `(gpu_id, generation)` for `va_space` when it has mapped cached system memory.
@@ -1662,6 +1702,7 @@ impl UvmInterfaceRegistry {
                     user_client,
                     user_object: user_memory,
                     cached_sysmem_gpu_mask: 0,
+                    retained_token: 0,
                 });
                 return Ok(handle);
             }
@@ -3695,5 +3736,34 @@ mod tests {
         // Clearing with the current generation succeeds.
         reg.clear_vas_cached_sysmem(vas, gen2);
         assert_eq!(reg.vas_cached_sysmem_gpu(vas), None);
+    }
+
+    #[test]
+    fn duped_handle_retains_token_until_free_or_device_teardown() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb([0xd4; 16]);
+        desc.gpu_id = 0x4400;
+        reg.add_probed_gpu(desc).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &[0xd4; 16]).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup = reg.dup_memory(dev, 0xc1d0_0001, 0x4002).unwrap();
+        assert_eq!(reg.duped_handle_retained_token(dup), 0);
+        assert!(reg.set_duped_handle_retained_token(dup, 0x99));
+        assert_eq!(reg.duped_handle_retained_token(dup), 0x99);
+        reg.mark_cached_sysmem_mapping(vas, dup, 0x4400);
+
+        let mut gpus = [0u32; MAX_UVM_GPUS];
+        let taken = reg.take_retained_duped_handle_for_device(dev, &mut gpus);
+        assert_eq!(taken, Some((0x99, 1)));
+        assert_eq!(&gpus[..1], &[0x4400]);
+        assert_eq!(reg.duped_handle_retained_token(dup), 0);
+        assert_eq!(
+            reg.take_retained_duped_handle_for_device(dev, &mut gpus),
+            None
+        );
     }
 }

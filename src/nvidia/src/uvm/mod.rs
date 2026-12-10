@@ -16,6 +16,7 @@
 //! No user pointer is dereferenced here; the OS adapter copies parameter blocks in and out.
 pub mod access_counter_packet;
 pub mod address_space;
+pub mod cached_backing;
 pub mod channel;
 pub mod channel_stop;
 pub mod device;
