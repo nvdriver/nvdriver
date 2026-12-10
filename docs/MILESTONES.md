@@ -13,23 +13,28 @@ each milestone names the evidence document that decides when it is met.
   Offline oracles are `[A]`/`[D]` evidence and never close a silicon gap on their own (AGENTS.md §1.3).
 - GitHub milestones carry the same names, so an issue or PR can be assigned without ambiguity.
 
-## M1 - Pre-GSP parity blockers (Maxwell 1/2, Pascal)
+## M1 - Pre-GSP parity blockers (Maxwell 1/2, Pascal, Volta)
 
 **Target.** Every pre-GSP chip tuple in `src/nvidia/src/gpu/chip_arch.rs` completes a stock-equivalent bring-up
 (`[O]` on physical silicon) and every open pre-GSP issue either lands a fix or documents a stock-equivalent
 explanation.
 
-**Exit criteria.** `tools/validate_all.sh` 36/36 on a quiet tree; the field reports for the enabled chips reach
-`nvidia-smi` and a CUDA round trip with stock parity digests; GPU support matrix rows for Maxwell 1/2 and Pascal
-show "verified", not "partial".
+**Exit criteria.** `tools/validate_all.sh` on a quiet tree reports PASS for every step it currently runs (the
+script prints one PASS/FAIL/SKIP line per step and no aggregate summary; the documented SKIP reasons for the
+stock-binary parity ledger and for `--offline` do not count as failures, and a step added to the script must be
+added here and to AGENTS.md §1.4 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
+and a CUDA round trip with stock parity digests; GPU support matrix rows for Maxwell 1/2, Pascal and Volta show
+"verified", not "partial".
 
 ## M2 - Turing/Ampere GSP parity
 
 **Target.** GSP-RM boot, unload, CUDA, UVM and hwmon on TU10x and GA10x match stock 580.178.04 byte-for-byte on
 the documented workloads.
 
-**Exit criteria.** The CUDA parity suite reports the same digests as stock with no unexplained field difference;
-`docs/PARITY_AND_UNLOCKS.md` rows for Turing and Ampere lose their remaining caveats.
+**Exit criteria.** For each named workload (GSP-RM boot, unload, CUDA, UVM, hwmon) a stock-comparison run is
+recorded with the same digests as stock and no unexplained field difference; a workload that was never compared,
+including UVM or hwmon left untested, does not count; `docs/PARITY_AND_UNLOCKS.md` rows for Turing and Ampere
+lose their remaining caveats.
 
 ## M3 - Ada parity
 
@@ -44,16 +49,18 @@ reaches the same parity as 580.
 **Target.** GB202/GB203/GB205 reach GSP-RM boot, MMU format 3 mappings and a CUDA round trip (see #988, #895,
 #1136, #1178).
 
-**Exit criteria.** A GB20x field report reaches `vkCreateDevice`/CUDA without the format-2 page-table fault, and
-the matrix row stops saying "partial".
+**Exit criteria.** Each of GB202, GB203 and GB205 has its own recorded evidence for GSP-RM boot, MMU format 3
+mappings and `vkCreateDevice`/CUDA without the format-2 page-table fault; a single chip's report does not satisfy
+the family row, and the matrix row stops saying "partial" only when all three are recorded.
 
 ## M5 - Display/desktop daily driver
 
 **Target.** `nvidia_rs_modeset` + `nvidia_rs_drm` drive a consumer card as a daily desktop: KMS modes, vblank,
 PRIME, fbcon handover, suspend/resume, without Xid.
 
-**Exit criteria.** The display column of the field reports shows a full session (compositor + game/video) on at
-least two architectures, with no stock-driver fallback.
+**Exit criteria.** The display column of the field reports shows KMS modes, vblank, PRIME, fbcon handover and
+suspend/resume, plus a full session (compositor + game/video) with no Xid, on at least two architectures, with no
+stock-driver fallback.
 
 ## M6 - Validation and release hygiene
 
