@@ -282,6 +282,9 @@ nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
 nv_rs_cmdline_requires_signatures() { # nv_rs_cmdline_requires_signatures CMDLINE
     local tok
     for tok in $1; do
+        # The kernel strips double quotes from an argument and its value (next_arg, lib/cmdline.c), so
+        # module.sig_enforce="1" and "lockdown=integrity" take effect as written without them.
+        tok="${tok//\"/}"
         case "${tok}" in
             module.sig_enforce | module.sig-enforce) return 0 ;;
             module.sig_enforce=* | module.sig-enforce=*)

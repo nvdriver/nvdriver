@@ -42,6 +42,13 @@ class CmdlineSignaturePolicyTests(unittest.TestCase):
         self.assertTrue(requires_signatures("module.sig_enforce=1 module.sig_enforce=maybe"))
         self.assertFalse(requires_signatures("module.sig_enforce=maybe"))
 
+    def test_quoted_values_as_the_kernel_parses_them(self):
+        # next_arg (lib/cmdline.c) removes the quotes around an argument or its value.
+        self.assertTrue(requires_signatures('ro module.sig_enforce="1"'))
+        self.assertTrue(requires_signatures('ro "module.sig_enforce=true"'))
+        self.assertTrue(requires_signatures('ro lockdown="integrity"'))
+        self.assertFalse(requires_signatures('ro module.sig_enforce="0"'))
+
     def test_lockdown(self):
         self.assertTrue(requires_signatures("lockdown=integrity"))
         self.assertTrue(requires_signatures("lockdown=confidentiality"))
