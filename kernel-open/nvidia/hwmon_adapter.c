@@ -90,7 +90,7 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
 MODULE_PARM_DESC(hwmon_poll_ms,
-                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap). A GPU served from its RUSD buffer (GMCAPI releases) is read by its own observer at least every 500 ms while this is not 0. This controls host-side reads only: GSP-RM is asked to collect the hwmon sections into the buffer when the buffer is linked, whatever this is");
+                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap). A GPU served from its RUSD buffer (GMCAPI releases) is read by its own observer at least every 500 ms while this is not 0. This controls host-side reads only: GSP-RM is asked to collect the hwmon sections into the buffer when the buffer is linked, whatever this is. After the provider was unavailable (e.g. a GSP-RM restart) the observer resumes with the next sysfs read");
 
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
@@ -410,7 +410,12 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
      * the poll before (gsp_route::rusd_hwmon_sample): keep polling it at
      * the observer's period, so neither readers slower than its age bound
      * nor a hwmon_poll_ms above it starve a healthy producer. The
-     * observer re-arms itself while the provider is live. */
+     * observer re-arms itself while the provider is live and stops when a
+     * poll finds it unavailable (failure, -ENODEV, e.g. during a GSP-RM
+     * restart). It is restarted by reads only: the next sysfs refresh
+     * that finds the provider again (at most hwmon_poll_ms after the
+     * last attempt) arms it, and that poll is the new baseline, served
+     * from the next change on. A relink alone does not restart it. */
     if (slot->limits_live && !slot->observing && !READ_ONCE(slot->removing)) {
         slot->observing = true;
         schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_observe_ttl());
