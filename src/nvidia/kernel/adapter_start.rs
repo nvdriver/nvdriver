@@ -1967,28 +1967,15 @@ fn restore_xp_pcie_after_unlock(lease: &GpuLease, slot: XpLinkSlot) -> Result<()
     )
 }
 
-struct DirectXpPciIo(*mut core::ffi::c_void);
+struct XpPciRegIo<'a>(&'a mut crate::gpu::DirectPciRegIo);
 
-impl nv_rs_core::gpu::registers::RegisterIo for DirectXpPciIo {
+impl nv_rs_core::gpu::registers::RegisterIo for XpPciRegIo<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        unsafe extern "C" {
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-        }
-        let mut value = 0u32;
-        if unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0 {
-            return Err(NvStatus(0x5b));
-        }
-        Ok(value)
+        self.0.read32(offset).map_err(|_| NvStatus(0x5b))
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        unsafe extern "C" {
-            fn nv_rs_pci_write32(pci: *mut core::ffi::c_void, offset: u64, value: u32) -> i32;
-        }
-        if unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) } != 0 {
-            return Err(NvStatus(0x5b));
-        }
-        Ok(())
+        self.0.write32(offset, value).map_err(|_| NvStatus(0x5b))
     }
 }
 
@@ -2004,10 +1991,13 @@ pub unsafe extern "C" fn nv_rs_retry_xp_link_recovery(
     if pci.is_null() {
         return -22;
     }
-    let mut io = DirectXpPciIo(pci);
-    match retry_xp_link_recovery_with_io(generation, pci, &mut io) {
-        Ok(()) => 0,
-        Err(err) => err,
+    unsafe {
+        crate::gpu::with_pci_registers(pci, |io| {
+            match retry_xp_link_recovery_with_io(generation, pci, &mut XpPciRegIo(io)) {
+                Ok(()) => 0,
+                Err(err) => err,
+            }
+        })
     }
 }
 

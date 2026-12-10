@@ -112,6 +112,7 @@ static bool stop_completes = true;
 #define smp_store_release(p, v) (*(p) = (v))
 #define smp_load_acquire(p) (*(p))
 #define dev_warn(...) (++warning_count)
+#define dev_err(...) ((void)0)
 static int nv_rs_gpu_first_open(int *key) { (void)key; return first_open_error; }
 static void mutex_lock(int *lock) { (void)lock; }
 static void mutex_unlock(int *lock) { (void)lock; }
@@ -123,6 +124,7 @@ static int kthread_stop(struct task_struct *task) { (void)task; return 0; }
 static void put_task_struct(struct task_struct *task) { (void)task; }
 static bool try_wait_for_completion(int *completion) { return *completion; }
 static void complete(int *completion) { *completion = 1; }
+static void complete_all(int *completion) { *completion = 1; }
 static void wake_up(int *wq) { (void)wq; }
 static int msecs_to_jiffies(int ms) { return ms; }
 static int wait_for_completion_timeout(int *completion, int timeout)
@@ -134,7 +136,7 @@ int main(void) {
     struct nv_rs_gpu_owner owner = { .runtime_parked = true, .runtime_started = true };
     first_open_error = -ETIMEDOUT;
     nv_rs_runtime_owners[0] = &owner;
-    assert(runtime_kthread_fn(&owner) == 0);
+    assert(runtime_kthread_fn(&owner) == -ETIMEDOUT);
     assert(owner.runtime_exit_error == -ETIMEDOUT && owner.runtime_stopped);
     assert(!owner.runtime_ready);
     nv_rs_gpu_owner_runtime_stop(&owner);
@@ -177,8 +179,9 @@ struct nv_rs_gpu_owner {
     struct nv_rs_gpu_key key;
     struct miscdevice open_device;
     bool open_registered;
-    bool registered;
+    bool registered, retiring_dma, open_removing;
 };
+#define smp_store_release(p, v) (*(p) = (v))
 static int seq, retry_seq, retire_seq, mark_pci_seq, retry_calls, retire_calls, err_logs;
 static int retry_rc;
 #define pr_err(...) (++err_logs)
@@ -193,10 +196,14 @@ static int nv_rs_retry_xp_link_recovery(u64 gen, struct nv_rs_pci *p)
 static void nv_rs_retire_link_recovery(u64 gen)
 { (void)gen; retire_calls++; retire_seq = ++seq; }
 static int nv_rs_gpu_retry_gp100_hbm_restore(void *g) { (void)g; return 0; }
+static int nv_rs_gpu_retry_gv100_p0_restore(void *g) { (void)g; return 0; }
+static int nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0; }
+static bool nv_rs_gpu_pm_retry_dma_leases(int id) { (void)id; return true; }
+static void schedule_retry(struct nv_rs_gpu_owner *o) { (void)o; }
 static void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 { p->removed = true; mark_pci_seq = ++seq; }
 static void nv_rs_gpu_release_driver(void *g) { (void)g; }
-''' + function("nv_rs_gpu_owner_remove") + r'''
+''' + function("nv_rs_gpu_owner_unregister_open") + function("nv_rs_gpu_owner_remove") + r'''
 int main(void) {
     struct nv_rs_pci pci = { .removed = false };
     struct nv_rs_gpu_owner owner = { .pci = &pci, .key = { .generation = 42 }, .registered = true };

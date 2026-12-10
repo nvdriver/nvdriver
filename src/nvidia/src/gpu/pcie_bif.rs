@@ -261,6 +261,9 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
     }
     if req_gen != 1 && upstream_raw != 0 {
         if upstream_raw == 1 {
+            if req_gen == 0 {
+                read_live_link_status(io)?;
+            }
             return Ok(None);
         }
         if !(2..=6).contains(&upstream_raw) {
@@ -369,17 +372,11 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
         saved_registers: Some(registers),
         pending_controls: None,
     };
-    if req_gen != 0
-        && before < target
-        && (1..=6).contains(&prev_upstream)
-        && prev_upstream < target as u32
-    {
+    if req_gen != 0 && (1..=6).contains(&prev_upstream) && prev_upstream < target as u32 {
         saved.saved_upstream_tls = Some(prev_upstream);
         *recovery = Some(saved);
         if set_upstream_tls(target as u32) != 0 {
-            if set_upstream_tls(prev_upstream) == 0 {
-                *recovery = None;
-            }
+            let _ = set_upstream_tls(prev_upstream);
             return Err(NvStatus(0x5b));
         }
     }
@@ -431,7 +428,12 @@ pub fn apply_xp_pcie_gen_override_with_upstream<R: RegisterIo>(
                         *recovery = None;
                         return Err(status);
                     }
-                    XpSwitchErr::PostWrite(_) => {}
+                    XpSwitchErr::PostWrite(_, before, width) => {
+                        saved.before = before;
+                        saved.after = before;
+                        saved.before_width = width;
+                        saved.width = width;
+                    }
                 }
             }
             *recovery = Some(saved);
@@ -530,13 +532,13 @@ enum XpDirectionPolicy {
 enum XpSwitchErr {
     PreflightRefusal(NvStatus),
     PreWrite(NvStatus),
-    PostWrite(NvStatus),
+    PostWrite(NvStatus, PcieSpeed, u8),
 }
 
 impl XpSwitchErr {
     fn status(self) -> NvStatus {
         match self {
-            Self::PreflightRefusal(s) | Self::PreWrite(s) | Self::PostWrite(s) => s,
+            Self::PreflightRefusal(s) | Self::PreWrite(s) | Self::PostWrite(s, _, _) => s,
         }
     }
 }
@@ -864,11 +866,15 @@ impl PcieBifState {
             if let Some(pending) = pending_controls {
                 pending.get_or_insert([saved_xv0, saved_b8c0]);
             }
-            return Err(XpSwitchErr::PostWrite(if err == NvStatus(0x65) {
-                NvStatus::STATE_IN_USE
-            } else {
-                err
-            }));
+            return Err(XpSwitchErr::PostWrite(
+                if err == NvStatus(0x65) {
+                    NvStatus::STATE_IN_USE
+                } else {
+                    err
+                },
+                before,
+                width,
+            ));
         }
         let dl_restore = write_xp_verified(io, NV_XP_DL_CYA_1, saved_b8c0);
         let aspm_restore = write_xp_verified(io, NV_XVE_PRIV_XV_0, saved_xv0);
@@ -886,8 +892,9 @@ impl PcieBifState {
         rollback
             .and(dl_restore)
             .and(aspm_restore)
-            .map_err(XpSwitchErr::PostWrite)?;
-        let (after, final_width) = switch_res.map_err(XpSwitchErr::PostWrite)?;
+            .map_err(|status| XpSwitchErr::PostWrite(status, before, width))?;
+        let (after, final_width) =
+            switch_res.map_err(|status| XpSwitchErr::PostWrite(status, before, width))?;
         Ok(XpLinkSwitchOutcome {
             before,
             target,
@@ -2116,7 +2123,7 @@ mod tests {
             );
             assert_eq!(result, Err(NvStatus(0x5b)));
             assert_eq!(writes, [3, 1]);
-            assert_eq!(recovery.is_some(), restore_fails);
+            assert!(recovery.is_some());
             assert_eq!(regs.writes, 0);
         }
     }
@@ -2782,6 +2789,7 @@ mod tests {
             inner: MockXpRegs,
             lcs_reads: usize,
             next_gen: u32,
+            next_width: Option<u8>,
         }
         impl RegisterIo for TrainUpAfterFirstLcs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -2789,6 +2797,10 @@ mod tests {
                     self.lcs_reads += 1;
                     if self.lcs_reads == 2 {
                         self.inner.lcs = (self.inner.lcs & !(0xf << 16)) | (self.next_gen << 16);
+                        if let Some(width) = self.next_width {
+                            self.inner.lcs =
+                                (self.inner.lcs & !(0x3f << 20)) | (u32::from(width) << 20);
+                        }
                     }
                 }
                 self.inner.read32(offset)
@@ -2805,6 +2817,7 @@ mod tests {
             inner: regs,
             lcs_reads: 0,
             next_gen: 3,
+            next_width: None,
         };
         let mut recovery = None;
         let out = apply_xp_pcie_gen_override_with_upstream(
@@ -2834,6 +2847,7 @@ mod tests {
             inner: MockXpRegs::gp102_gen1_x16(),
             lcs_reads: 0,
             next_gen: 2,
+            next_width: None,
         };
         let mut recovery2 = None;
         let out2 = apply_xp_pcie_gen_override_with_upstream(
@@ -2854,6 +2868,81 @@ mod tests {
         assert!(out2.changed);
         assert_eq!(recovery2.unwrap().before, PcieSpeed::Gen2);
 
+        for bridge_mutated in [false, true] {
+            let mut failing = MockXpRegs::gp102_gen1_x16();
+            failing.fail_read_at = Some((NV_XVE_PRIV_XV_0, 1));
+            let mut io = TrainUpAfterFirstLcs {
+                inner: failing,
+                lcs_reads: 0,
+                next_gen: 2,
+                next_width: Some(8),
+            };
+            let mut recovery = None;
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    if bridge_mutated { 3 } else { 0 },
+                    !bridge_mutated,
+                    PcieSpeed::Gen3,
+                    3,
+                    || if bridge_mutated { 1 } else { 3 },
+                    |_| 0,
+                    &mut io,
+                    |_| {},
+                    &mut recovery,
+                ),
+                Err(NvStatus(0x5b))
+            );
+            assert_eq!(io.inner.triggers, 0);
+            let mut saved = recovery.unwrap();
+            let baseline = if bridge_mutated {
+                PcieSpeed::Gen1
+            } else {
+                PcieSpeed::Gen2
+            };
+            assert_eq!(saved.before, baseline);
+            assert_eq!(saved.before_width, if bridge_mutated { 16 } else { 8 });
+            let restored = restore_xp_pcie_link_with_upstream(
+                &mut saved,
+                PcieSpeed::Gen3,
+                |_| 0,
+                &mut io,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(restored.after, baseline);
+            assert_eq!(restored.width, if bridge_mutated { 16 } else { 8 });
+            assert_eq!(io.inner.triggers, usize::from(bridge_mutated));
+        }
+
+        let mut descending = MockXpRegs::gp102_gen1_x16();
+        descending.lcs = (descending.lcs & !(0xf << 16)) | (3 << 16);
+        let mut io = TrainUpAfterFirstLcs {
+            inner: descending,
+            lcs_reads: 0,
+            next_gen: 1,
+            next_width: None,
+        };
+        let mut tls = 1;
+        let out = apply_xp_pcie_gen_override_with_upstream(
+            2,
+            false,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |value| {
+                tls = value;
+                0
+            },
+            &mut io,
+            |_| {},
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tls, 2);
+        assert_eq!(out.after, PcieSpeed::Gen2);
+        assert_eq!(out.saved_upstream_tls, Some(1));
+
         // Explicit Gen1 pin still lowers a link that trained up to Gen3 before the directive.
         let mut pin_regs = MockXpRegs::gp102_gen1_x16();
         pin_regs.lcs = (pin_regs.lcs & !(0xf << 16)) | (2 << 16);
@@ -2861,6 +2950,7 @@ mod tests {
             inner: pin_regs,
             lcs_reads: 0,
             next_gen: 3,
+            next_width: None,
         };
         let out3 = apply_xp_pcie_gen_override_with_upstream(
             1,
@@ -2879,6 +2969,63 @@ mod tests {
         assert_eq!(out3.after, PcieSpeed::Gen1);
         assert!(out3.changed);
         assert_eq!(io3.inner.triggers, 1);
+    }
+
+    #[test]
+    fn xp_auto_gen1_bridge_checks_live_endpoint_without_writes() {
+        for dead in [false, true] {
+            let mut regs = MockXpRegs::gp102_gen1_x16();
+            if dead {
+                regs.lcs = u32::MAX;
+            }
+            assert_eq!(
+                apply_xp_pcie_gen_override_with_upstream(
+                    0,
+                    true,
+                    PcieSpeed::Gen3,
+                    1,
+                    || panic!("bridge TLS read"),
+                    |_| panic!("bridge write"),
+                    &mut regs,
+                    |_| {},
+                    &mut None,
+                ),
+                if dead { Err(NvStatus(0x5b)) } else { Ok(None) }
+            );
+            assert_eq!(regs.writes, 0);
+        }
+    }
+
+    #[test]
+    fn xp_bridge_confirmation_failure_keeps_endpoint_recovery() {
+        let mut regs = MockXpRegs::gp102_gen1_x16();
+        let mut recovery = None;
+        let result = apply_xp_pcie_gen_override_with_upstream(
+            3,
+            false,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |tls| if tls == 3 { -1 } else { 0 },
+            &mut regs,
+            |_| {},
+            &mut recovery,
+        );
+        assert_eq!(result, Err(NvStatus(0x5b)));
+        let mut saved = recovery.unwrap();
+        assert_eq!(saved.saved_upstream_tls, Some(1));
+        regs.lcs = (2 << 16) | (8 << 20);
+        let restored = restore_xp_pcie_link_with_upstream(
+            &mut saved,
+            PcieSpeed::Gen3,
+            |_| 0,
+            &mut regs,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(restored.after, PcieSpeed::Gen1);
+        assert_eq!(restored.width, 16);
+        assert_eq!(regs.triggers, 1);
     }
 
     #[test]
