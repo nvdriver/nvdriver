@@ -74,9 +74,11 @@ without an automated review on the head.
 
 **Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware for every release candidate, not
 just once in the milestone; the AGENTS.md §3 merge gate is followed for every merge in a milestone, including
-documentation-only merges (an automated review on the head, findings resolved). SKIP is acceptable only for a step
-whose input cannot exist on the release host (the stock-binary ledger without the closed binaries, a Docker/VM step
-without the harness) and never for the kernel-object gate; the release record names every SKIP and its reason.
+documentation-only merges (an automated review on the head, findings resolved). The only SKIP a release candidate may
+carry is the stock-binary parity ledger when the closed binaries are absent; a VM step is not skipped for a release
+(the harness is built with `tools/vm/build_guest_test.sh` and the step runs), and the kernel-object gate is never
+skipped. The release record names the SKIP and its reason; "green" means no FAIL on any step that ran, with every
+SKIP accounted for in the record.
 
 ## Current status
 
