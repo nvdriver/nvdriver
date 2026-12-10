@@ -2235,6 +2235,7 @@ mod dependant_order_tests {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 
