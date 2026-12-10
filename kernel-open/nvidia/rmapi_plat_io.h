@@ -208,7 +208,7 @@ static int nv_rs_rmapi_plat_io_mmap_setup(struct file *file, struct vm_area_stru
 static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct *vma,
                                        int gpu, unsigned int generation,
                                        u64 io_phys, u64 io_bytes,
-                                       const void *segs, u32 seg_count)
+                                       const void *segs, u32 seg_count, bool wc)
 {
     struct nv_rs_plat_io_vma *map = kzalloc(sizeof(*map), GFP_KERNEL);
     u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
@@ -235,7 +235,7 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
     }
     map->io_phys = io_phys;
     map->io_bytes = io_bytes;
-    if (nv_rs_rmapi_eager_wc_reserve(map)) {
+    if (wc && nv_rs_rmapi_eager_wc_reserve(map)) {
         kfree(map->ends);
         kfree(map->segs);
         kfree(map);

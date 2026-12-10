@@ -262,7 +262,7 @@ static void test_eager_pci_vma_revocation(void)
     nv_rs_mock_plat_node_gen = 9;
     wc_reserved_before = nv_rs_mock_wc_reserved;
     wc_freed_before = nv_rs_mock_wc_freed;
-    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0) == 0);
+    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0, true) == 0);
     assert(nv_rs_mock_wc_reserved == wc_reserved_before + 1);
     assert(nv_rs_mock_wc_last_base == 0x17000000ULL && nv_rs_mock_wc_last_size == 0x2000);
     assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
@@ -311,7 +311,7 @@ static void test_eager_scatter_faults(void)
     nv_rs_mock_plat_node_gen = 10;
     wc_reserved_before = nv_rs_mock_wc_reserved;
     wc_freed_before = nv_rs_mock_wc_freed;
-    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2) == 0);
+    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2, true) == 0);
     assert(nv_rs_mock_wc_reserved == wc_reserved_before + 2);
     assert(nv_rs_mock_wc_last_base == 0x17004000ULL && nv_rs_mock_wc_last_size == 0x1000);
 
@@ -322,6 +322,25 @@ static void test_eager_scatter_faults(void)
 
     vma.vm_ops->close(&vma);
     assert(nv_rs_mock_wc_freed == wc_freed_before + 2);
+    assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
+    assert(nv_rs_mock_vma_allocs == 0);
+}
+
+static void test_eager_uncached_no_wc(void)
+{
+    struct address_space mapping = { 0 };
+    struct file f = { .f_mapping = &mapping, .refs = 1 };
+    struct vm_area_struct vma = { .vm_start = 0x70000, .vm_end = 0x71000, .vm_pgoff = 0 };
+    int reserved_before;
+
+    nv_rs_mock_plat_node_is_live = false;
+    nv_rs_mock_io_node_is_live = true;
+    nv_rs_mock_plat_node_gen = 11;
+    reserved_before = nv_rs_mock_wc_reserved;
+    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 11, 0x17000000, 0x1000, NULL, 0, false) == 0);
+    assert(nv_rs_mock_wc_reserved == reserved_before);
+
+    vma.vm_ops->close(&vma);
     assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
     assert(nv_rs_mock_vma_allocs == 0);
 }
@@ -993,6 +1012,7 @@ int main(void) {
     test_platform_io_vma_revocation();
     test_eager_pci_vma_revocation();
     test_eager_scatter_faults();
+    test_eager_uncached_no_wc();
     printf("platform_driver.c host fixture: PASS\n");
     return 0;
 }

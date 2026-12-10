@@ -1151,26 +1151,42 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn zero(&mut self, phys: u64, bytes: u64) -> Result<(), i32> {
         let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
+        // Once moving the window failed (a flush or invalidate timeout), the rest goes through BAR0: trying again for
+        // each piece would wait as long every time, under the node lock.
+        let mut bar1 = true;
         // In 16 MiB pieces that start on a multiple of that.
         while let Some(mut len) = fw::bar1_zero_len(at, end, end) {
-            let window = match self.bar1_take(at, len) {
-                Ok(window) => Some(window),
+            let (window, pages) = match bar1.then(|| self.bar1_take(at, len)) {
+                None => (None, false),
+                Some(Ok(window)) => {
+                    let pages = window >= self.bar1_mapped;
+                    (Some(window), pages)
+                }
                 // Not that many pages free in a row: the 2 MiB kept for this. The BAR0 window (`fill`) would take far
                 // longer, with every other client waiting.
-                Err(_) if self.bar1_spare != 0 => {
+                Some(Err(ENOSPC)) if self.bar1_spare != 0 => {
                     let start = at % (1 << REGION_SHIFT);
                     len = len.min((1 << REGION_SHIFT) - start);
-                    self.bar1_point(self.bar1_spare, at, 1)
-                        .ok()
-                        .map(|()| self.bar1_spare + start)
+                    match self.bar1_point(self.bar1_spare, at, 1) {
+                        Ok(()) => (Some(self.bar1_spare + start), false),
+                        Err(_) => {
+                            bar1 = false;
+                            (None, false)
+                        }
+                    }
                 }
-                Err(_) => None,
+                Some(Err(e)) => {
+                    bar1 &= e == ENOSPC || e == EINVAL;
+                    (None, false)
+                }
             };
             let done = window.is_some_and(|window| {
                 // SAFETY: `self.regs.0` is the live PCI device; `window`/`len` are a
                 // BAR1 range this GPU's page table currently shows.
                 let rc = unsafe { nv_rs_pci_bar1_zero(self.regs.0, window, len) };
-                self.bar1_give(window, len);
+                if pages {
+                    self.bar1_give(window, len);
+                }
                 rc == 0
             });
             if !done {
@@ -2063,7 +2079,9 @@ impl Ga10xMem {
     pub fn exposed_engines(&self) -> nv_rs_core::gpu::gsp_split_turing::ExposedEngines {
         use nv_rs_core::gpu::gsp_split_turing::{ExposedEngines, ExposurePolicy};
         let policy = if self.ce_class_db {
-            ExposurePolicy::ClassDatabase { stubbed_ce_mask: self.ce_stubbed }
+            ExposurePolicy::ClassDatabase {
+                stubbed_ce_mask: self.ce_stubbed,
+            }
         } else {
             ExposurePolicy::LegacySplit
         };

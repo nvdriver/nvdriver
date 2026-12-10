@@ -9059,11 +9059,11 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             rc = nv_rs_rmapi_eager_vma_setup(file, vma, context->gpu,
                                              context->generation, 0, size,
-                                             sc->segs, sc->count);
+                                             sc->segs, sc->count, mapping.caching == 2);
         } else {
             rc = nv_rs_rmapi_eager_vma_setup(file, vma, context->gpu,
                                              context->generation,
-                                             mapping.io_phys, size, NULL, 0);
+                                             mapping.io_phys, size, NULL, 0, mapping.caching == 2);
         }
         if (pci)
             nv_rs_pci_put(pci);
