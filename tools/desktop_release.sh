@@ -31,79 +31,16 @@ nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
     printf '%s\n' "$base"
 }
 
-# True when PATH and every directory above it are owned by root and writable by no one else (a group- or
-# world-writable directory, sticky or not, fails).
-nv_rs_root_only_writable() { # nv_rs_root_only_writable PATH
-    local p="$1" uid mode
-    while :; do
-        read -r uid mode <<< "$(stat -c '%u %a' -- "$p" 2>/dev/null)" || return 1
-        if [ "${uid:-x}" != 0 ] || [ $((8#${mode:-777} & 8#022)) -ne 0 ]; then
-            return 1
-        fi
-        [ "$p" = / ] && return 0
-        p="$(dirname -- "$p")"
-    done
-}
-
-# A stock module of the installed driver: NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO, else `modinfo -n`. This is
-# the rule of tools/check_modeset_symbol_conformance.py, which checks the bridge against the same files.
+# A stock module of the installed driver as the kernel's module index resolves it (`modinfo -n`, inside the
+# root-owned module tree); tools/check_modeset_symbol_conformance.py defaults to the same files.
 nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
-    local override=""
-    case "$2" in
-        nvidia-modeset) override="${NV_RS_STOCK_MODESET_KO:-}" ;;
-        nvidia-drm) override="${NV_RS_STOCK_DRM_KO:-}" ;;
-    esac
-    if [ -n "${override}" ]; then
-        printf '%s\n' "${override}"
-    else
-        modinfo -k "$1" -n "$2" 2>/dev/null
-    fi
-}
-
-# Root-owned snapshot of a stock-module override that is loaded by path, so a file another account can change never
-# reaches insmod. SRC is copied into DIR under a temporary name, the release is checked on the copy, and only then
-# is the copy moved to DIR/NAME.ko<compression suffix of SRC>. Other snapshots in DIR stay: a caller that publishes
-# a boot hook naming them removes the ones it no longer names only after the new hook is in place. DIR must be
-# outside /lib/modules: depmod would index a NAME.ko there and prefer it to the stock module.
-# Prints the snapshot's path.
-nv_rs_snapshot_ko() { # nv_rs_snapshot_ko SRC DIR NAME RELEASE
-    local src="$1" dir="$2" name="$3" ext dst tmp
-    ext="${src##*.ko}"
-    dst="${dir}/${name}.ko${ext}"
-    install -d -m 0755 -o root -g root "${dir}" || return 1
-    tmp="$(mktemp --suffix=".ko${ext}" "${dir}/.${name}.XXXXXX")" || return 1
-    if ! install -m 0644 -o root -g root "${src}" "${tmp}" || ! nv_rs_check_release "${tmp}" "$4"; then
-        rm -f -- "${tmp}"
-        return 1
-    fi
-    mv -f -- "${tmp}" "${dst}" || return 1
-    printf '%s\n' "${dst}"
+    modinfo -k "$1" -n "$2" 2>/dev/null
 }
 
 # Sets NV_RS_RELEASE and NV_RS_FORM (580 or 615). The release is NV_RS_DRIVER_VERSION when set, else the version
 # of the installed stock nvidia-modeset.ko (the module Stage 1 loads), else NV_RS_RELEASE_DEFAULT.
-# A stock-module override must be an absolute path (the boot hook loads its snapshot as root at boot, with no
-# working directory of the caller) to a file only root can change: the file it resolves to and every directory above
-# it, and every directory above the path as given, are owned by root and writable by no one else. The release check
-# does not authenticate the bytes, and with signature enforcement off they would reach the kernel.
 nv_rs_desktop_release() { # nv_rs_desktop_release KVER
-    local ko var
-    for var in NV_RS_STOCK_MODESET_KO NV_RS_STOCK_DRM_KO; do
-        [ -n "${!var:-}" ] || continue
-        case "${!var}" in
-            /*) ;;
-            *)
-                echo "error: ${var} must be an absolute path (${!var})" >&2
-                return 1
-                ;;
-        esac
-        if ! nv_rs_root_only_writable "$(dirname -- "${!var}")" \
-            || ! nv_rs_root_only_writable "$(readlink -f -- "${!var}")"; then
-            echo "error: ${var} (${!var}) must be a root-owned file in root-owned directories that only root can" \
-                "write" >&2
-            return 1
-        fi
-    done
+    local ko
     NV_RS_RELEASE="${NV_RS_DRIVER_VERSION:-}"
     if [ -z "${NV_RS_RELEASE}" ]; then
         ko="$(nv_rs_stock_ko "$1" nvidia-modeset)" || ko=""
@@ -157,8 +94,7 @@ nv_rs_check_release() { # nv_rs_check_release KO RELEASE
 # helpers such as drm_display_helper or drm_client_lib (on the user's Void 7.3 kernel nvidia_drm uses both, and
 # `insmod nvidia-drm.ko` failed with "Unknown symbol in module" while only drm_ttm_helper and video were loaded).
 # 615 reads the list from the module NAME as the running kernel's module index resolves it (root-owned
-# /lib/modules), never from an override file: an override's bytes only ever reach insmod and the kernel's checks,
-# and one that needs a module the indexed stock module does not is refused there ("Unknown symbol"). 580 loads its
+# /lib/modules), the same module Stage 1 loads by path. 580 loads its
 # stock modules from their canonical paths in the module tree and reads the list from those files (an absolute
 # path), so it does not depend on the index.
 # nv_rs_stock_deps prints the list, one per line, and fails when NAME is not in the module index or the file cannot
@@ -230,9 +166,9 @@ nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
 # shellcheck disable=SC2034 # read by the scripts that source this file
 NV_RS_RUNIT_HOOK=/etc/runit/core-services/99-nvidia-rs-boot.sh
 
-# install_desktop_boot.sh and uninstall_desktop_boot.sh share the boot hook, the menu and the stock-module snapshot
-# directory: one runs at a time (an exclusive lock held until the script exits), so neither removes what the other
-# has just published.
+# install_desktop_boot.sh, uninstall_desktop_boot.sh and reload_stage1.sh share the boot hook, the menu and the
+# installed nvidia_rs modules: one runs at a time (an exclusive lock held until the script exits), so none removes
+# or replaces what another has just published.
 nv_rs_desktop_lock() {
     exec 9> /run/nvidia-rs-desktop.lock || return 1
     if ! flock -n 9; then

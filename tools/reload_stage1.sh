@@ -31,30 +31,18 @@ else
     # Loaded by path (insmod; modprobe would pull in the stock nvidia.ko through `depends: video,nvidia`).
     # Refuse before any teardown unless both are this release.
     DRIVER_VER="${NV_RS_RELEASE}"
-    # the dependencies are read from the module index, not from an override
+    # the dependencies are read from the module index, which also resolves the modules below
     DEPS_MODESET=nvidia-modeset
     DEPS_DRM=nvidia-drm
     STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
     STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
     for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         if [ -z "${ko}" ] || ! nv_rs_check_release "${ko}" "${DRIVER_VER}"; then
-            echo "error: stock nvidia-modeset.ko / nvidia-drm.ko of ${DRIVER_VER} not usable (modinfo -n;" \
-                "NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO override); refusing to reload" >&2
+            echo "error: stock nvidia-modeset.ko / nvidia-drm.ko of ${DRIVER_VER} not usable (modinfo -n);" \
+                "refusing to reload" >&2
             exit 1
         fi
     done
-    # An override may name a file another account can change: dependency discovery, insertion and a rollback all
-    # load a root-owned snapshot of it (tools/desktop_release.sh, nv_rs_snapshot_ko), removed when this script ends.
-    if [ -n "${NV_RS_STOCK_MODESET_KO:-}${NV_RS_STOCK_DRM_KO:-}" ]; then
-        SNAPSHOT_DIR="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-        trap 'rm -rf -- "${SNAPSHOT_DIR}"' EXIT
-        if [ -n "${NV_RS_STOCK_MODESET_KO:-}" ]; then
-            STOCK_MODESET="$(nv_rs_snapshot_ko "${STOCK_MODESET}" "${SNAPSHOT_DIR}" nvidia-modeset "${DRIVER_VER}")"
-        fi
-        if [ -n "${NV_RS_STOCK_DRM_KO:-}" ]; then
-            STOCK_DRM="$(nv_rs_snapshot_ko "${STOCK_DRM}" "${SNAPSHOT_DIR}" nvidia-drm "${DRIVER_VER}")"
-        fi
-    fi
     # The bridge carries its NV_RS_MODESET_RELEASE as MODULE_VERSION and must be this release. Check the one that is
     # about to be loaded (the repository build when present, as it replaces the installed one below) before anything
     # is replaced or torn down.

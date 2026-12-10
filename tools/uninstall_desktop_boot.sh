@@ -21,9 +21,6 @@ fi
 rm -f /etc/systemd/system/nvidia-rs-boot.service
 rm -f "${NV_RS_RUNIT_HOOK}"
 rm -f /usr/local/sbin/nvidia-rs-boot.sh
-# root-owned snapshots of stock-module overrides (install_desktop_boot.sh)
-rm -rf -- /var/lib/nvidia-rs/stock
-rmdir --ignore-fail-on-non-empty /var/lib/nvidia-rs 2>/dev/null || true
 rm -f /etc/udev/rules.d/72-nvidia-rs.rules
 rm -f /etc/grub.d/42_nvidia_rs
 rm -f /etc/default/grub.d/42-nvidia-rs-saved.cfg

@@ -69,8 +69,7 @@ if [ "${NV_RS_FORM}" = 615 ]; then
     STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
     for module in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         if [[ -z "$module" || ! -f "$module" ]]; then
-            echo "error: stock nvidia-modeset.ko / nvidia-drm.ko of ${NV_RS_RELEASE} not found (modinfo -n;" \
-                "NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO override)" >&2
+            echo "error: stock nvidia-modeset.ko / nvidia-drm.ko of ${NV_RS_RELEASE} not found (modinfo -n)" >&2
             exit 1
         fi
         nv_rs_check_release "$module" "${NV_RS_RELEASE}"
@@ -101,23 +100,6 @@ nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
 install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
-# An override (NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO) may name a file another account can change. The boot
-# hook loads a root-owned snapshot in ${STOCK_SNAPSHOT_DIR} instead (tools/desktop_release.sh, nv_rs_snapshot_ko),
-# outside the module index; without an override the path is modinfo's, inside the module tree. Snapshots the new
-# hook does not name are removed only after it and the menu are in place (step 5), so an interrupted install never
-# leaves the previous hook naming a deleted file.
-STOCK_SNAPSHOT_DIR=/var/lib/nvidia-rs/stock
-stock_ko_for_boot() { # stock_ko_for_boot PATH MODULE OVERRIDE: prints the path the boot hook loads
-    if [ -n "$3" ]; then
-        nv_rs_snapshot_ko "$1" "${STOCK_SNAPSHOT_DIR}" "$2" "${NV_RS_RELEASE}"
-        return
-    fi
-    printf '%s\n' "$1"
-}
-if [ "${NV_RS_FORM}" = 615 ]; then
-    STOCK_MODESET="$(stock_ko_for_boot "${STOCK_MODESET}" nvidia-modeset "${NV_RS_STOCK_MODESET_KO:-}")"
-    STOCK_DRM="$(stock_ko_for_boot "${STOCK_DRM}" nvidia-drm "${NV_RS_STOCK_DRM_KO:-}")"
-fi
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
@@ -180,7 +162,7 @@ EOF
         declare -f nv_rs_check_release
         printf 'STOCK_MODESET=%q\nSTOCK_DRM=%q\nDRIVER_VER=%q\n' "${STOCK_MODESET}" "${STOCK_DRM}" "${NV_RS_RELEASE}"
         cat <<'EOF'
-# the dependencies are read from the module index, not from a snapshot of an override
+# the dependencies are read from the module index (the modules above, as modinfo resolved them at install)
 DEPS_MODESET=nvidia-modeset
 DEPS_DRM=nvidia-drm
 if [ "$STAGE" = "stage2" ]; then
@@ -431,26 +413,6 @@ chmod 0755 /etc/grub.d/42_nvidia_rs
 update-grub
 if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
-fi
-# Stock-module snapshots of an earlier install that the hook just published no longer names: a 615 hook names at
-# most STOCK_MODESET and STOCK_DRM, a 580 hook none (its stock paths are resolved inside the hook).
-KEEP_SNAPSHOTS=()
-if [ "${NV_RS_FORM}" = 615 ]; then
-    KEEP_SNAPSHOTS=("${STOCK_MODESET}" "${STOCK_DRM}")
-fi
-if [ -d "${STOCK_SNAPSHOT_DIR}" ]; then
-    for snapshot in "${STOCK_SNAPSHOT_DIR}"/* "${STOCK_SNAPSHOT_DIR}"/.*.ko*; do
-        [ -f "${snapshot}" ] || continue
-        keep=0
-        for kept in "${KEEP_SNAPSHOTS[@]}"; do
-            if [ "${snapshot}" -ef "${kept}" ]; then
-                keep=1
-            fi
-        done
-        if [ "${keep}" = 0 ]; then
-            rm -f -- "${snapshot}"
-        fi
-    done
 fi
 if [ "${NV_RS_FORM}" != 580 ]; then
     # No Stage 2 modules from an earlier 580 install next to a Stage 1 of another release. Withdrawn only now, after
