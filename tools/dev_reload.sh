@@ -107,9 +107,22 @@ rmmod_wait() {
     return 0
 }
 
-REBIND=0
+apply_saved_aliases() (
+    mode=$1
+    set -f
+    # The helper only emits validated basenames; keep splitting local to this subshell.
+    # shellcheck disable=SC2086
+    set -- $SAVED_ALIASES
+    sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+)
+
 PERSISTED=0
+SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
+    SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
+        echo "cannot snapshot device aliases; no reload attempted" >&2
+        exit 1
+    }
     systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     H=$(holders)
@@ -121,16 +134,20 @@ if [ -e /sys/module/nvidia_rs ]; then
         exit 1
     fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
-    if mountpoint -q /dev/nvidiactl 2>/dev/null || mountpoint -q /dev/nvidia-uvm 2>/dev/null; then
-        REBIND=1
-    fi
-    if ! sudo bash tools/bind_dev_nodes.sh --unbind; then
+    if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        if [ -n "$SAVED_ALIASES" ]; then
+            apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
+        fi
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
-        if ! rmmod_wait nvidia_rs_drm; then
-            [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
+        rmmod_rc=0
+        rmmod_wait nvidia_rs_drm || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            # A timed-out worker may still unregister devices; do not race it.
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1
         fi
@@ -139,11 +156,12 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            if [ "$rmmod_rc" -ne 124 ] && [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
-            [ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
+            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
             exit 1
         fi
@@ -221,8 +239,8 @@ if ! sudo udevadm settle; then
     UDEV_FAILED=1
 fi
 # Restore requested aliases before reporting a settle failure.
-if [ "$REBIND" -ne 0 ]; then
-    sudo bash tools/bind_dev_nodes.sh --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+if [ -n "$SAVED_ALIASES" ]; then
+    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then
