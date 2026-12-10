@@ -1562,7 +1562,6 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_cleanup(storage: *mut KernelGpu) {
 }
 
 /// The caller retains the PCI token and serializes register access for the operation.
-#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn with_pci_registers<T>(
     pci: *mut c_void,
     op: impl FnOnce(&mut DirectPciRegIo) -> T,
