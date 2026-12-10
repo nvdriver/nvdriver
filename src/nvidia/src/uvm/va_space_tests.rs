@@ -209,18 +209,24 @@ impl Backend for Mock {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
         if let Some(tree) = self.tree(token) {
+            let before = tree.mapped.len();
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
+            if tree.mapped.len() != before {
+                tree.pending_l2_eviction = true;
+            }
         }
         Ok(())
     }
     fn finish_external_unmaps(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.eviction_attempts += 1;
         if let Some((fail_token, st)) = self.fail_eviction_token {
-            if fail_token == token {
-                if let Some(tree) = self.tree(token) {
-                    tree.pending_l2_eviction = true;
-                }
+            if fail_token == token
+                && self
+                    .trees
+                    .iter()
+                    .any(|tree| tree.token == token && tree.pending_l2_eviction)
+            {
                 return Ok(st);
             }
         }
@@ -5386,4 +5392,90 @@ fn semaphore_pool_backing_is_retained_while_eviction_is_pending() {
     let log = mock.taken();
     assert!(log.iter().any(|line| line == "pool_free 200000"));
     assert!(!log.iter().any(|line| line == "pool_disown 200000"));
+}
+
+#[test]
+fn multi_gpu_map_rolls_back_all_mapped_gpus_after_eviction_errors() {
+    let base = 0x2_0000_0000u64;
+
+    // Case 1: Map installs GPU A, then replaces GPU B's existing mapping where B's L2 eviction
+    // fails. GPU A must be rolled back, B keeps pending eviction, and B's RM status is returned.
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            PAGE_SIZE,
+            &[attributes(&UUID_B, [0; 5])],
+            1
+        ),
+        0
+    );
+    mock.fail_eviction_token = Some((0x102, crate::rmapi::status::TIMEOUT));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            PAGE_SIZE,
+            &[attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])],
+            2
+        ),
+        crate::rmapi::status::TIMEOUT.0
+    );
+    assert!(mock.mapped(0x101).is_empty());
+    assert!(mock.mapped(0x102).is_empty());
+    assert_eq!(file.external_object(base, PAGE_SIZE), None);
+    assert!(mock.tree(0x102).unwrap().pending_l2_eviction);
+
+    // Case 2: Map installs GPU A and GPU B, then GPU C fails (unregistered VA space). During
+    // rollback, GPU A's L2 eviction fails, but GPU B must still be rolled back and C's original
+    // error is returned while GPU A retains pending eviction.
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    mock.fail_eviction_token = Some((0x101, crate::rmapi::status::GPU_IS_LOST));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            PAGE_SIZE,
+            &[
+                attributes(&UUID_A, [0; 5]),
+                attributes(&UUID_B, [0; 5]),
+                attributes(&UUID_C, [0; 5]),
+            ],
+            3
+        ),
+        status::INVALID_DEVICE.0
+    );
+    assert!(mock.mapped(0x101).is_empty());
+    assert!(mock.mapped(0x102).is_empty());
+    assert_eq!(file.external_object(base, PAGE_SIZE), None);
+    assert!(mock.tree(0x101).unwrap().pending_l2_eviction);
+    assert!(!mock.tree(0x102).unwrap().pending_l2_eviction);
 }

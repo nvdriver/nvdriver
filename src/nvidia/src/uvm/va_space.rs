@@ -1538,14 +1538,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             mapped |= 1 << gpu.id;
         }
         if result != status::OK {
-            // Tear down only the mappings this call created.
+            // Tear down every mapping this call created even if an earlier GPU's eviction fails;
+            // each failed target retains its pending eviction on its page tree.
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    let st = self.unmap_maps_within(backend, gpu, token, base, end)?;
-                    if st != status::OK {
-                        return Ok(st);
-                    }
+                    let _ = self.unmap_maps_within(backend, gpu, token, base, end)?;
                 }
             }
         }
