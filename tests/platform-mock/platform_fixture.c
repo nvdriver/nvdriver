@@ -147,6 +147,22 @@ static bool nv_rs_rmapi_io_node_live(int gpu, unsigned int generation)
     return gpu == 0 && nv_rs_mock_io_node_is_live && generation == nv_rs_mock_plat_node_gen;
 }
 
+static int nv_rs_mock_wc_reserved;
+static int nv_rs_mock_wc_freed;
+static int arch_io_reserve_memtype_wc(unsigned long long base, unsigned long long size)
+{
+    (void)base;
+    (void)size;
+    nv_rs_mock_wc_reserved++;
+    return 0;
+}
+static void arch_io_free_memtype_wc(unsigned long long base, unsigned long long size)
+{
+    (void)base;
+    (void)size;
+    nv_rs_mock_wc_freed++;
+}
+
 #include "rmapi_plat_io.h"
 
 static void test_platform_io_vma_revocation(void)
@@ -237,12 +253,15 @@ static void test_eager_pci_vma_revocation(void)
     struct file f = { .f_mapping = &mapping, .refs = 1 };
     struct vm_area_struct vma = { .vm_start = 0x50000, .vm_end = 0x52000, .vm_pgoff = 0 };
     struct vm_fault vmf;
-    int zaps_before, inserts_before;
+    int zaps_before, inserts_before, wc_reserved_before, wc_freed_before;
 
     nv_rs_mock_plat_node_is_live = false;
     nv_rs_mock_io_node_is_live = true;
     nv_rs_mock_plat_node_gen = 9;
+    wc_reserved_before = nv_rs_mock_wc_reserved;
+    wc_freed_before = nv_rs_mock_wc_freed;
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0) == 0);
+    assert(nv_rs_mock_wc_reserved == wc_reserved_before + 1);
     assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
     assert(vma.vm_private_data != NULL);
     assert(vma.vm_pgoff >= (1UL << 20));
@@ -267,6 +286,7 @@ static void test_eager_pci_vma_revocation(void)
     assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
 
     vma.vm_ops->close(&vma);
+    assert(nv_rs_mock_wc_freed == wc_freed_before + 1);
     assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
     assert(nv_rs_mock_vma_allocs == 0);
 }
@@ -281,11 +301,15 @@ static void test_eager_scatter_faults(void)
         { .io_phys = 0x17004000, .io_bytes = 0x1000 },
     };
     struct vm_fault vmf;
+    int wc_reserved_before, wc_freed_before;
 
     nv_rs_mock_plat_node_is_live = false;
     nv_rs_mock_io_node_is_live = true;
     nv_rs_mock_plat_node_gen = 10;
+    wc_reserved_before = nv_rs_mock_wc_reserved;
+    wc_freed_before = nv_rs_mock_wc_freed;
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2) == 0);
+    assert(nv_rs_mock_wc_reserved == wc_reserved_before + 2);
 
     /* Page 1 belongs to the second segment; the cumulative-end search must pick it. */
     vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = vma.vm_pgoff + 1 };
@@ -293,6 +317,7 @@ static void test_eager_scatter_faults(void)
     assert(nv_rs_mock_last_pfn == (0x17004000ULL >> PAGE_SHIFT));
 
     vma.vm_ops->close(&vma);
+    assert(nv_rs_mock_wc_freed == wc_freed_before + 2);
     assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
     assert(nv_rs_mock_vma_allocs == 0);
 }

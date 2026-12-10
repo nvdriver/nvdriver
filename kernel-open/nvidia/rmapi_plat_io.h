@@ -26,6 +26,7 @@ struct nv_rs_plat_io_vma {
     u64 *ends;
     u32 seg_count;
     bool platform;
+    bool wc;
     bool revoked;
 };
 
@@ -35,6 +36,45 @@ static LIST_HEAD(nv_rs_rmapi_plat_io_vmas);
  * This global cursor advances monotonically without recycling freed ranges and returns
  * -ENOMEM if exhausted against (MAX_LFS_FILESIZE >> PAGE_SHIFT). */
 static unsigned long nv_rs_rmapi_plat_io_next_pgoff = 1UL << 20;
+
+/* The fault path no longer goes through remap_pfn_range(), which reserved the write-combining
+ * memtype. Reserve each eager BAR1 range explicitly; the reservation lasts until the last VMA
+ * reference closes. */
+static void nv_rs_rmapi_eager_wc_free(struct nv_rs_plat_io_vma *map)
+{
+    u32 i;
+
+    if (!map->wc)
+        return;
+    map->wc = false;
+    if (map->segs) {
+        for (i = 0; i < map->seg_count; i++)
+            arch_io_free_memtype_wc(map->segs[i].io_phys, map->segs[i].io_bytes);
+    } else {
+        arch_io_free_memtype_wc(map->io_phys, map->io_bytes);
+    }
+}
+
+static int nv_rs_rmapi_eager_wc_reserve(struct nv_rs_plat_io_vma *map)
+{
+    u32 i;
+
+    if (map->segs) {
+        for (i = 0; i < map->seg_count; i++) {
+            if (arch_io_reserve_memtype_wc(map->segs[i].io_phys, map->segs[i].io_bytes)) {
+                while (i > 0) {
+                    i--;
+                    arch_io_free_memtype_wc(map->segs[i].io_phys, map->segs[i].io_bytes);
+                }
+                return -ENOMEM;
+            }
+        }
+    } else if (arch_io_reserve_memtype_wc(map->io_phys, map->io_bytes)) {
+        return -ENOMEM;
+    }
+    map->wc = true;
+    return 0;
+}
 
 static void nv_rs_plat_io_vma_unlink_locked(struct kref *kref)
 {
@@ -62,6 +102,7 @@ static void nv_rs_rmapi_plat_io_vma_close(struct vm_area_struct *vma)
     released = kref_put(&map->refcount, nv_rs_plat_io_vma_unlink_locked);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     if (released) {
+        nv_rs_rmapi_eager_wc_free(map);
         kfree(map->ends);
         kfree(map->segs);
         kfree(map);
@@ -192,9 +233,16 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
         }
         map->seg_count = seg_count;
     }
+    if (nv_rs_rmapi_eager_wc_reserve(map)) {
+        kfree(map->ends);
+        kfree(map->segs);
+        kfree(map);
+        return -ENOMEM;
+    }
     mutex_lock(&nv_rs_rmapi_plat_io_lock);
     if (!nv_rs_rmapi_io_node_live(gpu, generation)) {
         mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        nv_rs_rmapi_eager_wc_free(map);
         kfree(map->ends);
         kfree(map->segs);
         kfree(map);
@@ -203,6 +251,7 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
     if (!pages || pages > (MAX_LFS_FILESIZE >> PAGE_SHIFT) ||
         nv_rs_rmapi_plat_io_next_pgoff > (MAX_LFS_FILESIZE >> PAGE_SHIFT) - pages) {
         mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        nv_rs_rmapi_eager_wc_free(map);
         kfree(map->ends);
         kfree(map->segs);
         kfree(map);
@@ -259,6 +308,7 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *file)
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     list_for_each_entry_safe(map, tmp, &orphans, link) {
         list_del_init(&map->link);
+        nv_rs_rmapi_eager_wc_free(map);
         kfree(map->ends);
         kfree(map->segs);
         kfree(map);
