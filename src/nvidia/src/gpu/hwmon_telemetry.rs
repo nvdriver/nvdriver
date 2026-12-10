@@ -64,6 +64,9 @@ pub const VALID_MEM_CLK: u32 = 1 << 7;
 pub const VALID_GPU_UTIL: u32 = 1 << 8;
 pub const VALID_MEM_UTIL: u32 = 1 << 9;
 pub const VALID_PSTATE: u32 = 1 << 10;
+/// Not a channel: the provider measures the limits (`TEMP_MAX`, `TEMP_CRIT`, `POWER_CAP`) at every poll, so a limit
+/// bit it leaves out means there is no current value (the adapter then stops serving it) rather than "unchanged".
+pub const VALID_LIMITS_LIVE: u32 = 1 << 11;
 
 /// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
 /// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h`.
@@ -412,11 +415,60 @@ pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
 /// 615.71.09 and 620.85.02); a profile with a larger one leaves that section out.
 const RUSD_SECTION_MAX: usize = 64;
 
+/// The RUSD sections [`sample_from_rusd`] reads, in [`RusdFreshness`] order: temperature, instantaneous power,
+/// power limit, clocks, P-state.
+const RUSD_SECTIONS: usize = 5;
+
+/// How recently each section [`sample_from_rusd`] reads last changed. A section GSP-RM stopped updating keeps a valid
+/// timestamp, so validity alone would serve its last values indefinitely: a section's fields are served only while
+/// its `lastModifiedTimestamp` (or sequence number) has changed within the allowed age, measured from the change this
+/// state observed, not from the read. The first value seen after [`RusdFreshness::new`] (a GPU's RUSD buffer just
+/// linked, or linked again) is a baseline of unknown age and is not served until it changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RusdFreshness {
+    seq: [Option<u64>; RUSD_SECTIONS],
+    changed_ns: [Option<u64>; RUSD_SECTIONS],
+}
+
+impl RusdFreshness {
+    pub const fn new() -> Self {
+        Self {
+            seq: [None; RUSD_SECTIONS],
+            changed_ns: [None; RUSD_SECTIONS],
+        }
+    }
+
+    /// Records section `i`'s valid timestamp `seq` read at `now_ns`; whether its last observed change is at most
+    /// `max_age_ns` old.
+    fn fresh(&mut self, i: usize, seq: u64, now_ns: u64, max_age_ns: u64) -> bool {
+        match self.seq[i] {
+            Some(last) if last == seq => {}
+            Some(_) => {
+                self.seq[i] = Some(seq);
+                self.changed_ns[i] = Some(now_ns);
+            }
+            None => self.seq[i] = Some(seq),
+        }
+        self.changed_ns[i].is_some_and(|t| now_ns.saturating_sub(t) <= max_age_ns)
+    }
+}
+
+/// When a section's fields are read: the freshness state, the section's index in it, the time of the read and the
+/// allowed age of the section's last change.
+struct RusdClock<'a> {
+    fresh: &'a mut RusdFreshness,
+    now_ns: u64,
+    max_age_ns: u64,
+}
+
 /// Reads the RUSD section `(offset, bytes)` into `buf` and returns the u32 fields at the absolute buffer offsets
-/// `at` (`None` for a field outside the section, or every field when the read fails).
+/// `at` (`None` for a field outside the section, or every field when the read fails or the section is not fresh,
+/// [`RusdFreshness`]).
 fn rusd_fields<const N: usize>(
     read_section: &mut impl FnMut(u64, &mut [u8]) -> bool,
     buf: &mut [u8; RUSD_SECTION_MAX],
+    clock: &mut RusdClock<'_>,
+    index: usize,
     section: u32,
     bytes: u32,
     at: [u32; N],
@@ -424,12 +476,19 @@ fn rusd_fields<const N: usize>(
     let mut out = [None; N];
     let Some(len) = usize::try_from(bytes)
         .ok()
-        .filter(|&n| n <= RUSD_SECTION_MAX)
+        .filter(|n| (8..=RUSD_SECTION_MAX).contains(n))
     else {
         return out;
     };
     let data = &mut buf[..len];
     if !read_section(u64::from(section), data) {
+        return out;
+    }
+    let seq = crate::le::idx::u64(data, 0);
+    if !clock
+        .fresh
+        .fresh(index, seq, clock.now_ns, clock.max_age_ns)
+    {
         return out;
     }
     for (slot, off) in out.iter_mut().zip(at) {
@@ -448,18 +507,35 @@ fn rusd_fields<const N: usize>(
 /// `actualClkKHz`, both from one read of the section) and the current P-state (`perfCurrentPstate`, the
 /// `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` value). The stock 615 kernel-side RM reads the temperature section the
 /// same way (`subdevice_ctrl_gpu_kernel.c`, `THERMAL_SYSTEM_EXECUTE_V2`). A section without data (not polled yet)
-/// leaves its fields invalid; the plausibility filters are the 580 decoders'.
+/// leaves its fields invalid, and so does a section that has not changed within `max_age_ns` of `now_ns`
+/// ([`RusdFreshness`]); the plausibility filters are the 580 decoders'. The power limit is measured like the other
+/// fields ([`VALID_LIMITS_LIVE`]).
 ///
 /// Not read: the utilisation (`perfDevUtil.gpuPercentBusy` / `memoryPercentBusy`: GSP-RM writes them and their unit
 /// is not stated in the open sources), the voltage and the temperature limits (no RUSD section).
-pub fn sample_from_rusd(access: &mut impl crate::rmapi::rusd::SectionAccess) -> HwmonSample {
+pub fn sample_from_rusd(
+    access: &mut impl crate::rmapi::rusd::SectionAccess,
+    fresh: &mut RusdFreshness,
+    now_ns: u64,
+    max_age_ns: u64,
+) -> HwmonSample {
     let t = &crate::profile::current().rusd.telemetry;
     let rd = &mut |off: u64, out: &mut [u8]| crate::rmapi::rusd::read_section(access, off, out);
     let mut buf = [0u8; RUSD_SECTION_MAX];
-    let mut s = HwmonSample::default();
+    let clock = &mut RusdClock {
+        fresh,
+        now_ns,
+        max_age_ns,
+    };
+    let mut s = HwmonSample {
+        valid_mask: VALID_LIMITS_LIVE,
+        ..HwmonSample::default()
+    };
     let [temp] = rusd_fields(
         rd,
         &mut buf,
+        clock,
+        0,
         t.temp_gpu,
         t.temp_gpu_bytes,
         [t.temp_gpu_value],
@@ -471,6 +547,8 @@ pub fn sample_from_rusd(access: &mut impl crate::rmapi::rusd::SectionAccess) -> 
     let [power] = rusd_fields(
         rd,
         &mut buf,
+        clock,
+        1,
         t.inst_power,
         t.inst_power_bytes,
         [t.inst_power_gpu_mw],
@@ -482,6 +560,8 @@ pub fn sample_from_rusd(access: &mut impl crate::rmapi::rusd::SectionAccess) -> 
     let [cap] = rusd_fields(
         rd,
         &mut buf,
+        clock,
+        2,
         t.power_limit,
         t.power_limit_bytes,
         [t.power_limit_enforced_mw],
@@ -493,6 +573,8 @@ pub fn sample_from_rusd(access: &mut impl crate::rmapi::rusd::SectionAccess) -> 
     let [gpc, mem] = rusd_fields(
         rd,
         &mut buf,
+        clock,
+        3,
         t.clk,
         t.clk_bytes,
         [t.clk_graphics_khz, t.clk_memory_khz],
@@ -505,7 +587,15 @@ pub fn sample_from_rusd(access: &mut impl crate::rmapi::rusd::SectionAccess) -> 
         s.mem_mhz = m;
         s.valid_mask |= VALID_MEM_CLK;
     }
-    let [pstate] = rusd_fields(rd, &mut buf, t.pstate, t.pstate_bytes, [t.pstate_current]);
+    let [pstate] = rusd_fields(
+        rd,
+        &mut buf,
+        clock,
+        4,
+        t.pstate,
+        t.pstate_bytes,
+        [t.pstate_current],
+    );
     if let Some(ps) = pstate.and_then(pstate_index) {
         s.pstate = ps;
         s.valid_mask |= VALID_PSTATE;
@@ -988,41 +1078,97 @@ mod tests {
         }
     }
 
+    const MS: u64 = 1_000_000;
+    const MAX_AGE: u64 = 2000 * MS;
+
+    /// Sets every section's timestamp the RUSD sample reads to `ts`.
+    fn stamp_all(b: &mut Rusd, ts: u64) {
+        let t = &crate::profile::current().rusd.telemetry;
+        for sec in [t.temp_gpu, t.inst_power, t.power_limit, t.clk, t.pstate] {
+            b.put64(sec, ts);
+        }
+    }
+
+    fn filled_rusd() -> Rusd {
+        let t = &crate::profile::current().rusd.telemetry;
+        let mut b = Rusd(vec![0u8; crate::rmapi::rusd::shared_data_bytes() as usize]);
+        b.put32(t.temp_gpu_value, 45 << 8); // NvTemp 45.0 C
+        b.put32(t.inst_power_gpu_mw, 150_000);
+        b.put32(t.power_limit_enforced_mw, 250_000);
+        b.put32(t.clk_graphics_khz, 1_500_000);
+        b.put32(t.clk_memory_khz, 9_501_000);
+        b.put32(t.pstate_current, 1 << 8); // NV2080_CTRL_PERF_PSTATES_P8
+        b
+    }
+
+    const ALL_RUSD: u32 =
+        VALID_TEMP | VALID_POWER | VALID_POWER_CAP | VALID_GPC_CLK | VALID_MEM_CLK | VALID_PSTATE;
+
     #[test]
     fn rusd_sample_reads_the_polled_sections_of_the_profile() {
         let t = &crate::profile::current().rusd.telemetry;
-        let mut b = Rusd(vec![0u8; crate::rmapi::rusd::shared_data_bytes() as usize]);
-        // nothing polled yet: no field is valid
-        assert_eq!(sample_from_rusd(&mut b).valid_mask, 0);
-        b.put64(t.temp_gpu, 0x100);
-        b.put32(t.temp_gpu_value, 45 << 8); // NvTemp 45.0 C
-        b.put64(t.inst_power, 0x100);
-        b.put32(t.inst_power_gpu_mw, 150_000);
-        b.put64(t.power_limit, 0x100);
-        b.put32(t.power_limit_enforced_mw, 250_000);
-        b.put64(t.clk, 0x100);
-        b.put32(t.clk_graphics_khz, 1_500_000);
-        b.put32(t.clk_memory_khz, 9_501_000);
-        b.put64(t.pstate, 0x100);
-        b.put32(t.pstate_current, 1 << 8); // NV2080_CTRL_PERF_PSTATES_P8
-        let s = sample_from_rusd(&mut b);
+        let mut b = filled_rusd();
+        let mut fresh = RusdFreshness::new();
+        // nothing polled yet: no field is valid (the limits are measured, so their absence is reported)
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 0, MAX_AGE).valid_mask,
+            VALID_LIMITS_LIVE
+        );
+        // the first values seen are a baseline of unknown age
+        stamp_all(&mut b, 0x100);
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 100 * MS, MAX_AGE).valid_mask,
+            VALID_LIMITS_LIVE
+        );
+        // GSP-RM writes them again: served
+        stamp_all(&mut b, 0x200);
+        let s = sample_from_rusd(&mut b, &mut fresh, 600 * MS, MAX_AGE);
         assert_eq!(s.temp_mc, 45_000);
         assert_eq!(s.power_uw, 150_000_000);
         assert_eq!(s.power_cap_uw, 250_000_000);
         assert_eq!((s.gpc_mhz, s.mem_mhz), (1500, 9501));
         assert_eq!(s.pstate, 8);
-        assert_eq!(
-            s.valid_mask,
-            VALID_TEMP
-                | VALID_POWER
-                | VALID_POWER_CAP
-                | VALID_GPC_CLK
-                | VALID_MEM_CLK
-                | VALID_PSTATE
-        );
+        assert_eq!(s.valid_mask, ALL_RUSD | VALID_LIMITS_LIVE);
         // a section still being written (an odd sequence number throughout) stays invalid
         b.put64(t.temp_gpu, crate::rmapi::rusd::SEQ_START | 1);
-        assert_eq!(sample_from_rusd(&mut b).valid_mask & VALID_TEMP, 0);
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 700 * MS, MAX_AGE).valid_mask & VALID_TEMP,
+            0
+        );
+    }
+
+    #[test]
+    fn a_rusd_section_that_stops_changing_is_no_longer_served() {
+        let mut b = filled_rusd();
+        let mut fresh = RusdFreshness::new();
+        stamp_all(&mut b, 0x100);
+        let _ = sample_from_rusd(&mut b, &mut fresh, 0, MAX_AGE);
+        stamp_all(&mut b, 0x200);
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 500 * MS, MAX_AGE).valid_mask,
+            ALL_RUSD | VALID_LIMITS_LIVE
+        );
+        // still valid but unchanged: served up to the allowed age of the change, then not
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 2500 * MS, MAX_AGE).valid_mask,
+            ALL_RUSD | VALID_LIMITS_LIVE
+        );
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 2501 * MS, MAX_AGE).valid_mask,
+            VALID_LIMITS_LIVE
+        );
+        // GSP-RM writes again: served again
+        stamp_all(&mut b, 0x300);
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut fresh, 3000 * MS, MAX_AGE).valid_mask,
+            ALL_RUSD | VALID_LIMITS_LIVE
+        );
+        // a new link starts from a baseline: the unchanged values are not served
+        let mut relinked = RusdFreshness::new();
+        assert_eq!(
+            sample_from_rusd(&mut b, &mut relinked, 3100 * MS, MAX_AGE).valid_mask,
+            VALID_LIMITS_LIVE
+        );
     }
 
     #[test]

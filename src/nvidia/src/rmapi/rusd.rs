@@ -699,10 +699,26 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// nvdriver's kernel side needs `mask` polled on `gpu` (hwmon in GMCAPI mode), recorded without a request: the
+    /// next [`Self::link`] (or any later update) sends it as part of the union.
+    pub fn add_kernel_mask(&mut self, gpu: u32, mask: u64) {
+        if let Some(b) = self.buffer_mut(gpu) {
+            b.kernel_mask |= mask;
+        }
+    }
+
+    /// Whether GSP-RM has confirmed a request that includes `mask` for `gpu`: what it polls, as opposed to what the
+    /// kernel side has only asked for ([`Buffer::kernel_mask`]).
+    pub fn kernel_subscribed(&self, gpu: u32, mask: u64) -> bool {
+        self.buffer(gpu)
+            .is_some_and(|b| !b.unconfirmed && b.last_mask & mask == mask)
+    }
+
     /// nvdriver's kernel side needs `mask` polled on `gpu` (hwmon in GMCAPI mode): added to [`Buffer::kernel_mask`]
-    /// and, when that adds anything, sent as the union like a permanent request of stock's (`_handlePollMaskHelper(
-    /// pGpu, NV_TRUE, NV_FALSE)`: the interval stays). A request GSP-RM refuses takes its new bits out again, so the
-    /// next read asks again; an unconfirmed one keeps them and stays pending for [`Self::reconcile`].
+    /// and sent as the union like a permanent request of stock's (`_handlePollMaskHelper(pGpu, NV_TRUE, NV_FALSE)`:
+    /// the interval stays). Bits already recorded are sent again unless GSP-RM's confirmed state already is the union
+    /// (`send_rpc`), so an unconfirmed or failed earlier request is retried. A request GSP-RM refuses takes its new bits
+    /// out again; an unconfirmed one keeps them and stays pending for [`Self::reconcile`].
     pub fn request_kernel_poll(
         &mut self,
         gpu: u32,
@@ -713,9 +729,6 @@ impl<A: RmAlloc> Table<A> {
             return status::NOT_SUPPORTED;
         };
         let added = mask & !b.kernel_mask;
-        if added == 0 {
-            return status::OK;
-        }
         b.kernel_mask |= added;
         let st = self.helper(gpu, send);
         if st != status::OK && st != UNCONFIRMED {

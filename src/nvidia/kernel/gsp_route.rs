@@ -7656,6 +7656,14 @@ pub(crate) fn rusd_link(
     if !g.rusd_linked {
         return;
     }
+    // A GMCAPI release serves hwmon from this buffer: its sections are part of every request from the start, so an
+    // hwmon read never has to wait for a poll request ([`rusd_hwmon_sample`]). Values written for an earlier link are
+    // not served until they change.
+    if g.gmc() {
+        node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
+    }
+    g.rusd_fresh = nv_rs_core::gpu::hwmon_telemetry::RusdFreshness::new();
+    g.rusd_poll_retry_ns = 0;
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;
@@ -7668,9 +7676,13 @@ pub(crate) fn rusd_link(
 
 /// The hwmon sample of a GPU run by a GMCAPI-release GSP-RM, read from its RUSD buffer
 /// (`hwmon_telemetry::sample_from_rusd`) through the buffer's kernel mapping, as the stock 615 kernel-side RM reads
-/// it (`pGpu->userSharedData.pMapBuffer`). The first read asks GSP-RM to poll the sections it needs
-/// (`Table::request_kernel_poll`); until GSP-RM has written them, and on a GPU without a linked buffer, the sample
-/// stays empty. The caller holds the RM API node's lock, under which the buffer is released.
+/// it (`pGpu->userSharedData.pMapBuffer`). The sections are requested when the buffer is linked ([`rusd_link`]), so a
+/// read normally sends nothing. Only while GSP-RM has not confirmed that request (refused, unconfirmed, retries of
+/// [`rusd::Table::reconcile`] used up) does a read send it again, at most once per [`RUSD_POLL_RETRY_NS`], to bound
+/// how often a sysfs read waits for GSP-RM under the node lock. A section that has not changed within twice the poll
+/// interval plus a second is not served (`hwmon_telemetry::RusdFreshness`). Until GSP-RM has written the sections,
+/// and on a GPU without a linked buffer, the sample stays empty. The caller holds the RM API node's lock, under which
+/// the buffer is released.
 #[inline(never)]
 pub(crate) fn rusd_hwmon_sample(
     node: &mut Node,
@@ -7682,19 +7694,25 @@ pub(crate) fn rusd_hwmon_sample(
         return ht::HwmonSample::default();
     }
     let gpu = g.gpu_id;
-    // a GMCAPI release, so every request carries the interval (`rusd_send`: `with_interval` is `g.gmc()`)
-    let st = node
-        .classes
-        .rusd
-        .request_kernel_poll(gpu, rusd::hwmon_poll_mask(), |_, req| {
-            rusd_send_on(g, req, true)
-        });
-    if st != nv_rs_abi::NvStatus(0) && st != rusd::UNCONFIRMED {
-        trace(b"RUSD hwmon poll request refused (status)\0", st.0, 0, 0, 0);
+    let now = crate::ga10x_gsp::now_ns();
+    let mask = rusd::hwmon_poll_mask();
+    if !node.classes.rusd.kernel_subscribed(gpu, mask)
+        && (g.rusd_poll_retry_ns == 0 || now.saturating_sub(g.rusd_poll_retry_ns) >= RUSD_POLL_RETRY_NS)
+    {
+        g.rusd_poll_retry_ns = now.max(1);
+        // a GMCAPI release, so every request carries the interval (`rusd_send`: `with_interval` is `g.gmc()`)
+        let st = node
+            .classes
+            .rusd
+            .request_kernel_poll(gpu, mask, |_, req| rusd_send_on(g, req, true));
+        if st != nv_rs_abi::NvStatus(0) {
+            trace(b"RUSD hwmon poll request not confirmed (status)\0", st.0, 0, 0, 0);
+        }
     }
     let Some(b) = node.classes.rusd.buffer(gpu) else {
         return ht::HwmonSample::default();
     };
+    let max_age_ns = (2 * u64::from(b.interval_ms) + 1000) * 1_000_000;
     let Ok(base) = os.kernel_address(b.pages) else {
         return ht::HwmonSample::default();
     };
@@ -7702,8 +7720,11 @@ pub(crate) fn rusd_hwmon_sample(
         base,
         len: rusd::shared_data_bytes(),
     };
-    ht::sample_from_rusd(&mut access)
+    ht::sample_from_rusd(&mut access, &mut g.rusd_fresh, now, max_age_ns)
 }
+
+/// How often an hwmon read may send the RUSD poll request again while GSP-RM has not confirmed it.
+const RUSD_POLL_RETRY_NS: u64 = 10_000_000_000;
 
 /// A GPU's RUSD buffer through its kernel mapping, which GSP-RM writes by DMA while it is read: every load is
 /// volatile, and fenced around a copy as `RusdReadData` (`RusdFenceFunction`).

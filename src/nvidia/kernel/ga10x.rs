@@ -282,6 +282,11 @@ pub(crate) struct Ga10xGpu {
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
+    /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
+    /// the buffer is linked to a GSP-RM.
+    pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
+    /// `ga10x_gsp::now_ns` of the last hwmon retry of the RUSD poll request (0: none yet).
+    pub rusd_poll_retry_ns: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

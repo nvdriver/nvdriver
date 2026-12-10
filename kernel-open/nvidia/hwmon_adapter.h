@@ -19,6 +19,9 @@ struct pci_dev;
 #define NV_RS_HWMON_VALID_GPU_UTIL  (1u << 8)
 #define NV_RS_HWMON_VALID_MEM_UTIL  (1u << 9)
 #define NV_RS_HWMON_VALID_PSTATE    (1u << 10)
+/* Not a channel: the provider measures the limits at every poll, so a limit bit it
+ * leaves out of a successful sample means there is no current value. */
+#define NV_RS_HWMON_VALID_LIMITS_LIVE (1u << 11)
 
 /* Layout-identical to Rust `nv_rs_core::gpu::hwmon_telemetry::HwmonSample` (56 bytes). */
 struct nv_rs_hwmon_sample {

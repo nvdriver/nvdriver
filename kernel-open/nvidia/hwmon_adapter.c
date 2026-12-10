@@ -316,10 +316,15 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     }
     if (rc == 0) {
         struct nv_rs_hwmon_sample s = sample;
+        u32 limits = NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT |
+                     NV_RS_HWMON_VALID_POWER_CAP;
 
-        s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
-                         NV_RS_HWMON_VALID_TEMP_CRIT |
-                         NV_RS_HWMON_VALID_POWER_CAP);
+        /* A provider that measures the limits at every poll (the RUSD
+         * one) leaves out a limit it has no current value for: stop
+         * serving it instead of keeping the last one. */
+        if (sample.valid_mask & NV_RS_HWMON_VALID_LIMITS_LIVE)
+            atomic_andnot(limits & ~sample.valid_mask, &slot->valid_mask);
+        s.valid_mask &= limits;
         nv_rs_hwmon_apply_sample(slot, &s);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);

@@ -635,6 +635,33 @@ fn a_refused_kernel_poll_is_asked_again_and_an_unconfirmed_one_kept() {
     assert_eq!(gsp.sent, [(GPU, req(0x1b, 500)), (GPU, req(0x1b, 500))]);
 }
 
+#[test]
+fn an_unconfirmed_kernel_poll_is_retried_with_the_same_mask() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    gsp.reply = UNCONFIRMED;
+    assert_eq!(t.request_kernel_poll(GPU, 0x1b, gsp.send()), UNCONFIRMED);
+    assert!(!t.kernel_subscribed(GPU, 0x1b));
+    // the transport is back: the same mask is sent again although it is already recorded
+    gsp.reply = status::OK;
+    assert_eq!(t.request_kernel_poll(GPU, 0x1b, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x1b));
+    // confirmed: nothing more is sent
+    assert_eq!(t.request_kernel_poll(GPU, 0x1b, gsp.send()), status::OK);
+    assert_eq!(gsp.sent, [(GPU, req(0x1b, 500)), (GPU, req(0x1b, 500))]);
+}
+
+#[test]
+fn a_kernel_mask_recorded_before_the_link_is_part_of_its_request() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x1b);
+    assert!(!t.kernel_subscribed(GPU, 0x1b));
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x1b));
+    assert_eq!(gsp.sent, [(GPU, req(0, 500)), (GPU, req(0x1b, 500))]);
+}
+
 /// A RUSD buffer: `timestamps` answers the timestamp loads in turn (then the buffer's own value).
 struct View {
     mem: Vec<u8>,
