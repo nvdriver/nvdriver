@@ -758,7 +758,8 @@ impl<A: RmAlloc> Table<A> {
     /// stock adds the permanent one. Stock's permanent mask is its own, which GSP-RM takes; the kernel side's is not
     /// stock's, so an update for the objects never fails because of it: when GSP-RM refuses the union and the kernel
     /// side's mask adds bits to the objects', the objects' union is sent alone and, taken, the kernel side's mask is
-    /// dropped (it asks again: [`Self::request_kernel_poll`]).
+    /// dropped (it asks again: [`Self::request_kernel_poll`]). With no object left (the last one freed, or a link) the
+    /// objects' union is stock's empty mask, so a refused kernel mask cannot keep GSP-RM on freed objects' bits.
     fn helper(&mut self, gpu: u32, send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
         self.update(gpu, send, true)
     }
@@ -779,9 +780,7 @@ impl<A: RmAlloc> Table<A> {
             mask: 0,
             interval_ms: b.default_interval_ms,
         };
-        let mut any = false;
         for o in self.objects.iter().flatten().filter(|o| o.gpu == gpu) {
-            any = true;
             objects.mask |= o.mask;
             objects.interval_ms = objects.interval_ms.min(o.interval_ms);
         }
@@ -790,12 +789,7 @@ impl<A: RmAlloc> Table<A> {
             ..objects
         };
         let mut st = self.send_rpc(gpu, union, &mut send);
-        if for_objects
-            && any
-            && st != status::OK
-            && st != UNCONFIRMED
-            && kernel & !objects.mask != 0
-        {
+        if for_objects && st != status::OK && st != UNCONFIRMED && kernel & !objects.mask != 0 {
             st = self.send_rpc(gpu, objects, &mut send);
             if st == status::OK {
                 if let Some(b) = self.buffer_mut(gpu) {

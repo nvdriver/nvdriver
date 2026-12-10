@@ -7783,8 +7783,9 @@ pub(crate) fn rusd_link(
         return;
     }
     // A GMCAPI release serves hwmon from this buffer: its sections are part of every request from the start, so an
-    // hwmon read never has to wait for a poll request ([`rusd_hwmon_sample`]). Values written for an earlier link are
-    // not served until they change.
+    // hwmon read never has to wait for a poll request ([`rusd_hwmon_sample`]). This is the firmware collection
+    // policy; the adapter's `hwmon_poll_ms` only sets how often the host reads the buffer, and its passive setting
+    // does not withdraw the request. Values written for an earlier link are not served until they change.
     if g.gmc() {
         node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
     }

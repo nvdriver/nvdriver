@@ -671,6 +671,38 @@ fn an_object_request_is_not_refused_because_of_the_kernel_mask() {
 }
 
 #[test]
+fn freeing_the_last_object_falls_back_to_the_empty_mask_when_the_kernel_mask_is_refused() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM takes the object's bits but refuses the kernel side's alone
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask == 0x18 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    t.remove_object(1, 0x10);
+    t.reconcile(&mut send);
+    // GSP-RM no longer polls the freed object's bit; the kernel side asks again later
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x18, 500)),
+            (GPU, req(0, 500))
+        ]
+    );
+}
+
+#[test]
 fn an_unconfirmed_kernel_poll_is_retried_with_the_same_mask() {
     let mut t = table();
     let mut gsp = Gsp::new();

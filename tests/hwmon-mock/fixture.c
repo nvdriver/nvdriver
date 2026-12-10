@@ -569,6 +569,23 @@ static void test_live_limits_provider_is_observed_between_reads(void)
     CHECK(!slot->observe_work.pending && !slot->observing, "observer stops without a provider");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 
+    /* a poll interval above the RUSD age bound does not slow the observer */
+    reset_slot();
+    sample_live_limits();
+    mock_set_hwmon_poll_ms(5000);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 23) == 0, "register slow");
+    slot = slot_of(&mock_dev);
+    CHECK(read_temp() == 40000, "first read polls (slow interval)");
+    CHECK(slot->observe_work.pending &&
+              slot->observe_work.delay == msecs_to_jiffies(NV_RS_HWMON_OBSERVE_MAX_MS),
+          "observer period is capped below the age bound");
+    calls = mock_poll_calls;
+    mock_jiffies += NV_RS_HWMON_OBSERVE_MAX_MS;
+    mock_run_delayed_work(&slot->observe_work);
+    CHECK(mock_poll_calls == calls + 1, "observer polls at its own period, not hwmon_poll_ms");
+    CHECK(read_temp() == 40000, "slow-interval reader is served from the observer's poll");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
     /* a static provider is never observed */
     reset_slot();
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 21) == 0, "register static");

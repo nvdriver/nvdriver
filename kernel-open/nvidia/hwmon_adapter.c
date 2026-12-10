@@ -43,6 +43,13 @@
  * than serving stale data. */
 #define NV_RS_HWMON_MIRROR_MAX_AGE_MS 2000u
 #define NV_RS_HWMON_ACTIVE_MAX_AGE_MS 2000u
+/* Longest period between two polls of a live-limits provider by its
+ * observer (nv_rs_hwmon_observe_fn), whatever hwmon_poll_ms is. The RUSD
+ * provider dates a change against the poll before and serves it only
+ * within 2 x its poll interval + 1 s (gsp_route::rusd_hwmon_sample), at
+ * least 1200 ms for the shortest interval GSP-RM takes (100 ms), so a
+ * healthy producer is never rejected; a stopped one still is. */
+#define NV_RS_HWMON_OBSERVE_MAX_MS 500u
 #define NV_RS_HWMON_LIVE_MASK                                             \
     (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER |                   \
      NV_RS_HWMON_VALID_VOLT | NV_RS_HWMON_VALID_GPC_CLK |                 \
@@ -83,7 +90,7 @@ static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
 static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
 MODULE_PARM_DESC(hwmon_poll_ms,
-                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap)");
+                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap). A GPU served from its RUSD buffer (GMCAPI releases) is read by its own observer at least every 500 ms while this is not 0. This controls host-side reads only: GSP-RM is asked to collect the hwmon sections into the buffer when the buffer is linked, whatever this is");
 
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
@@ -245,10 +252,19 @@ static unsigned long nv_rs_hwmon_poll_ttl(void)
     return msecs_to_jiffies(poll_ms);
 }
 
-static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
+/* The observer's period: the poll interval, at most
+ * NV_RS_HWMON_OBSERVE_MAX_MS. */
+static unsigned long nv_rs_hwmon_observe_ttl(void)
+{
+    return min_t(unsigned long, nv_rs_hwmon_poll_ttl(),
+                 msecs_to_jiffies(NV_RS_HWMON_OBSERVE_MAX_MS));
+}
+
+/* Polls the provider unless the last attempt is younger than ttl (sysfs
+ * readers: the poll interval; the observer: its own period). */
+static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl)
 {
     unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
-    unsigned long ttl;
     unsigned long flags;
     struct nv_rs_hwmon_sample sample;
     u64 seq_before[NV_RS_HWMON_LIVE_COUNT];
@@ -260,7 +276,6 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
 
     if (!slot || poll_ms == 0 || READ_ONCE(slot->removing))
         return;
-    ttl = nv_rs_hwmon_poll_ttl();
 
     /* Rate-limit repeated attempts with the poll interval, but never
      * gate the very first attempt: a freshly registered slot must
@@ -393,13 +408,19 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
         WRITE_ONCE(slot->has_poll, true);
     /* A live-limits provider dates a change of its values only against
      * the poll before (gsp_route::rusd_hwmon_sample): keep polling it at
-     * the poll interval, so readers slower than its age bound are still
-     * served. The observer re-arms itself while the provider is live. */
+     * the observer's period, so neither readers slower than its age bound
+     * nor a hwmon_poll_ms above it starve a healthy producer. The
+     * observer re-arms itself while the provider is live. */
     if (slot->limits_live && !slot->observing && !READ_ONCE(slot->removing)) {
         slot->observing = true;
-        schedule_delayed_work(&slot->observe_work, ttl);
+        schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_observe_ttl());
     }
     mutex_unlock(&slot->poll_lock);
+}
+
+static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
+{
+    nv_rs_hwmon_refresh(slot, nv_rs_hwmon_poll_ttl());
 }
 
 static void nv_rs_hwmon_observe_fn(struct work_struct *work)
@@ -407,12 +428,12 @@ static void nv_rs_hwmon_observe_fn(struct work_struct *work)
     struct nv_rs_hwmon_slot *slot =
         container_of(to_delayed_work(work), struct nv_rs_hwmon_slot, observe_work);
 
-    nv_rs_hwmon_maybe_refresh(slot);
+    nv_rs_hwmon_refresh(slot, nv_rs_hwmon_observe_ttl());
     mutex_lock(&slot->poll_lock);
     if (READ_ONCE(slot->removing) || READ_ONCE(hwmon_poll_ms) == 0 || !slot->limits_live)
         slot->observing = false;
     else
-        schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_poll_ttl());
+        schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_observe_ttl());
     mutex_unlock(&slot->poll_lock);
 }
 
