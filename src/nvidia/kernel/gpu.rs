@@ -110,6 +110,8 @@ pub struct KernelGpu {
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
+    // Survives adapter teardown, but never leaves the PCI probe owner.
+    vpr_recovery: AtomicU64,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -783,6 +785,33 @@ impl Drop for PowerReference {
 }
 
 impl LockedGpuRegisters {
+    pub(crate) fn vpr_recovery(&self) -> nv_rs_core::gpu::gp10x_vpr_scrub::Recovery {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Recovery};
+        let raw = unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .vpr_recovery
+                .load(Ordering::Acquire)
+        };
+        Recovery::from_pending((raw != 0).then_some(Engine {
+            base: raw as u32,
+            reset: (raw >> 32) as u32,
+        }))
+    }
+
+    pub(crate) fn store_vpr_recovery(
+        &mut self,
+        recovery: nv_rs_core::gpu::gp10x_vpr_scrub::Recovery,
+    ) {
+        let raw = recovery.pending_engine().map_or(0, |engine| {
+            u64::from(engine.base) | (u64::from(engine.reset) << 32)
+        });
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .vpr_recovery
+                .store(raw, Ordering::Release);
+        }
+    }
+
     /// Execute a sleepable adapter operation under a temporary PCI runtime
     /// power reference. The reference is always released before unlocking.
     /// # Safety
@@ -1164,6 +1193,7 @@ impl KernelGpu {
                 gv100_slot_owned: Cell::new(false),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
+                vpr_recovery: AtomicU64::new(0),
             })
         }
     }
@@ -1210,10 +1240,22 @@ impl KernelGpu {
             let pending_volt = self.retained_gv100_pmu_volt.take();
             handoff_gv100_recovery_at_removal(self.gv100_owner_gen, pending_p0, pending_volt);
         }
+        let removed = self.lifetime.load(Ordering::Acquire) & REMOVED != 0;
+        if self.vpr_recovery.load(Ordering::Acquire) != 0 {
+            if removed {
+                let _ = self.retry_vpr_recovery();
+                self.vpr_recovery.store(0, Ordering::Release);
+            } else {
+                self.retry_vpr_recovery()?;
+            }
+        }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.close_children)(owner.allocation)? };
         }
         self.close_dma()?;
+        if !removed && self.vpr_recovery.load(Ordering::Acquire) != 0 {
+            self.retry_vpr_recovery()?;
+        }
         if let Some(owner) = self.software.get_mut().as_ref() {
             unsafe { (owner.operations.finish)(owner.allocation)? };
             *self.software.get_mut() = None;
@@ -1240,6 +1282,28 @@ impl KernelGpu {
             }
         }
     }
+    fn retry_vpr_recovery(&self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gp10x_vpr_scrub::{Engine, Error, Recovery};
+        let raw = self.vpr_recovery.load(Ordering::Acquire);
+        if raw == 0 {
+            return Ok(());
+        }
+        let mut recovery = Recovery::from_pending(Some(Engine {
+            base: raw as u32,
+            reset: (raw >> 32) as u32,
+        }));
+        let mut io = DirectPciRegIo::new(self.pci.as_ptr());
+        let result = recovery.recover(&mut io);
+        let next = recovery.pending_engine().map_or(0, |engine| {
+            u64::from(engine.base) | (u64::from(engine.reset) << 32)
+        });
+        self.vpr_recovery.store(next, Ordering::Release);
+        result.map_err(|err| match err {
+            Error::Timeout => -110,
+            Error::Register(_) if io.last_error == -19 => -19,
+            _ => -5,
+        })
+    }
     pub const fn hardware_ready(&self) -> bool {
         false
     }
@@ -1265,7 +1329,10 @@ impl KernelGpu {
                 ptr::addr_of_mut!((*storage).retained_devinit_dma),
                 self.retained_devinit_dma,
             );
-            ptr::write(ptr::addr_of_mut!((*storage).devinit_progress), self.devinit_progress);
+            ptr::write(
+                ptr::addr_of_mut!((*storage).devinit_progress),
+                self.devinit_progress,
+            );
             ptr::write(ptr::addr_of_mut!((*storage).boot), self.boot);
             ptr::write(ptr::addr_of_mut!((*storage).device), self.device);
             ptr::write(
@@ -1305,6 +1372,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_pmu_volt),
                 self.retained_gv100_pmu_volt,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).vpr_recovery),
+                self.vpr_recovery,
             );
         }
     }
@@ -1567,24 +1638,43 @@ pub(crate) unsafe fn with_pci_registers<T>(
     pci: *mut c_void,
     op: impl FnOnce(&mut DirectPciRegIo) -> T,
 ) -> T {
-    op(&mut DirectPciRegIo(pci))
+    op(&mut DirectPciRegIo::new(pci))
 }
 
-pub(crate) struct DirectPciRegIo(*mut c_void);
+pub(crate) struct DirectPciRegIo {
+    pci: *mut c_void,
+    last_error: i32,
+}
+
+impl DirectPciRegIo {
+    fn new(pci: *mut c_void) -> Self {
+        Self { pci, last_error: 0 }
+    }
+}
 
 impl nv_rs_core::gpu::registers::RegisterIo for DirectPciRegIo {
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         let mut value = 0u32;
-        if unsafe { nv_rs_pci_read32(self.0, u64::from(offset), &mut value) } != 0 {
+        let rc = unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut value) };
+        if rc != 0 {
+            self.last_error = rc;
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(value)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        if unsafe { nv_rs_pci_write32(self.0, u64::from(offset), value) } != 0 {
+        let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(offset), value) };
+        if rc != 0 {
+            self.last_error = rc;
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(())
+    }
+}
+
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for DirectPciRegIo {
+    fn delay_us(&mut self, microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
     }
 }
 
@@ -1641,7 +1731,12 @@ fn reserve_gp100_baseline_slot(id: PciIdentity, dsn: u64, boot0: u32) -> bool {
     false
 }
 
-fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, baseline: u32) -> bool {
+fn retain_gp100_baseline_for_identity(
+    id: PciIdentity,
+    dsn: u64,
+    boot0: u32,
+    baseline: u32,
+) -> bool {
     if baseline == 0 {
         return true;
     }
@@ -1650,9 +1745,9 @@ fn retain_gp100_baseline_for_identity(id: PciIdentity, dsn: u64, boot0: u32, bas
         if slot.bdf_key.load(Ordering::Acquire) == key {
             slot.dsn.store(dsn, Ordering::Release);
             slot.boot0.store(boot0, Ordering::Release);
-            let _ = slot
-                .baseline
-                .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
+            let _ =
+                slot.baseline
+                    .compare_exchange(0, baseline, Ordering::AcqRel, Ordering::Acquire);
             return true;
         }
     }
@@ -2145,7 +2240,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             return -22;
         }
         if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
-            let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+            let mut io = DirectPciRegIo::new((*storage).pci.as_ptr());
             if nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                 &mut io,
                 saved_p0,
@@ -2188,7 +2283,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         if baseline == 0 {
             return 0;
         }
-        let mut io = DirectPciRegIo((*storage).pci.as_ptr());
+        let mut io = DirectPciRegIo::new((*storage).pci.as_ptr());
         if nv_rs_core::gpu::hbm_clock::restore_hbm_for_profile(
             &mut io,
             &nv_rs_core::gpu::hbm_clock::PROFILE_GP100,
@@ -2203,14 +2298,30 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
         } else {
             if let Some(id) = (*storage).pci_identity {
                 let dsn = nv_rs_pci_dsn((*storage).pci.as_ptr());
-                let _ = retain_gp100_baseline_for_identity(
-                    id,
-                    dsn,
-                    (*storage).boot.boot0,
-                    baseline,
-                );
+                let _ =
+                    retain_gp100_baseline_for_identity(id, dsn, (*storage).boot.boot0, baseline);
             }
             -5
+        }
+    }
+}
+
+/// Retries stopping any pending GP10x NVDEC VPR scrubber engine during device teardown
+/// while the PCI operation mutex is held and BAR0 is still mapped.
+/// Returns `0` when no stop was pending or PMC readback confirmed reset, `-110` on
+/// unconfirmed readback, or `-5` on register I/O error (preserving the pending record).
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_vpr_recovery(storage: *mut KernelGpu) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        match (&*storage).retry_vpr_recovery() {
+            Ok(()) => 0,
+            Err(err) => err,
         }
     }
 }
