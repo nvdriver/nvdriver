@@ -73,12 +73,12 @@ they match stock. Stock references are to the open-gpu-kernel-modules 580.178.04
     `tools/driver_profile.py add` generates them for each profile's release (`docs/DRIVER_PROFILES.md`). They
     are data only: generating them for a release tests nothing by itself.
   - *Rust test coverage* (`cargo test -p nv-rs-core gmc`, `cargo test -p nv-rs-core nvkv`):
-    - every profile (615.71.09, 620.85.02, 621.73.03, through `profile::with_profiles!`): the GMCAPI event and
-      drain steps of `vectors/gmcapi.rs` (`gmcapi_events_and_drains_match_every_profile`) and the system-info
-      calls of `vectors/sysinfo.rs` (the `gsp_gmc` tests), each replayed under its own profile;
-    - **615.71.09** only (`profile/v615_71_09/vectors/`, included by path): the GMCAPI request steps
-      (`gmcapi_matches_reference_trace`; 620.85.02 changed `gpuSendGmcRpc_KERNEL`, not ported yet) and the
-      `msgq_gmc` and `nvkv` vectors.
+    - every profile (615.71.09, 620.85.02, 621.73.03, through `profile::with_profiles!`): the GMCAPI event,
+      request, and drain steps of `vectors/gmcapi.rs` (`gmcapi_events_and_drains_match_every_profile`) and the
+      system-info calls of `vectors/sysinfo.rs` (the `gsp_gmc` tests), each replayed under its own profile;
+    - **615.71.09** (`profile/v615_71_09/vectors/`, included by path; byte-identical to 620.85.02 and
+      621.73.03): `gmcapi_matches_reference_trace`, `msgq_gmc`, and the `nvkv` / `hs_binary` / `static_info`
+      vectors.
 
 ## Fuzz / property tests
 

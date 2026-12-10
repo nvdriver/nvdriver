@@ -124,7 +124,7 @@ driver warns when it is selected.
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
 `reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's), not in the
-release's own. 620.85.02 and 621.73.03 currently have 0 open items (all 30 report items of 620.85.02 reviewed and
+release's own. 620.85.02 and 621.73.03 currently have 0 open items (all 31 report items of 620.85.02 reviewed and
 ported in `analysis/driver-profiles/620.85.02/reviewed.json`).
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose

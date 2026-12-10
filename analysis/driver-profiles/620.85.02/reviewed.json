@@ -11,6 +11,10 @@
   "evidence": "729c8adeda62c77f",
   "note": "NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS: ROUTE_TO_PHYSICAL (0x50158), size grew 1664 -> 1824 (new ECC units); profile table carries 1824, gsp_route forwards flat to GSP-RM, and native_body_applies is false (580 is 1464)"
  },
+ "control:0x4b01b3:0x20800a5c": {
+  "evidence": "6807f7f99df765af",
+  "note": "NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE: size grew 2112 (0x840) -> 2128 (0x850) (appended disabledGinMessage); ga10x_events::setup now sizes the buffer from control_info(0x2080_0a5c), tableLen (+0) and table[128] (+4, 16-byte stride) are unchanged"
+ },
  "control:0x4b01b3:0x20801112": {
   "evidence": "d900b8e376435214",
   "note": "NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE: size grew 3340 -> 3468 (ENGINE_DATA_TYPES 17 -> 18, entry 104 -> 108); profile carries device_info_table_bytes 3468 and device_info_entry_bytes 108, engineData indices RM_ENGINE_TYPE (2) and RUNLIST (3) and entries offset 12 are unchanged, and ga10x::device_info reads sizes from rm_layout"

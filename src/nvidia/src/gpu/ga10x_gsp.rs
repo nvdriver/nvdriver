@@ -1034,20 +1034,30 @@ impl FbLayout {
 
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`): the heap is the
-    /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
-    /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed.
+    /// OS carveout + 8 MiB base + 96 KiB per GB of FB + 96 MiB of client allocations + ucode reclaim, clamped to
+    /// the release minimum and inside the 256 MiB at the top of FB the VBIOS scrubbed.
+    ///
+    /// - Turing / LibOS2: carveout 0, reclaim 0, min 64 MiB.
+    /// - 580 / 615 LibOS3 bare-metal: carveout 22 MiB, reclaim 0, min 88 MiB.
+    /// - 620 / 621+ LibOS3 bare-metal (`gsp_fw_heap.h`, `g_kernel_gsp_nvoc.c`): carveout 7 MiB
+    ///   (`GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS3_BAREMETAL`), reclaim 55 MiB (`GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X`),
+    ///   min 37 MiB (`GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS3_BAREMETAL_MIN_MB`).
     pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64, libos2: bool) -> Result<()> {
         let gb = self.fb_size.div_ceil(1 << 30);
-        let (carveout, min) = if libos2 {
-            (0, 64u64 << 20)
+        let gmc_620_plus = crate::profile::active().is_some_and(|p| p.major() >= 620);
+        let (carveout, reclaim, min) = if libos2 {
+            (0, 0, 64u64 << 20)
+        } else if gmc_620_plus {
+            (7u64 << 20, 55u64 << 20, 37u64 << 20)
         } else {
-            (22u64 << 20, 88u64 << 20)
+            (22u64 << 20, 0, 88u64 << 20)
         };
         let heap = (carveout
             + (8u64 << 20)
             + align_up((96u64 << 10) * gb, 1 << 20)
-            + align_up((48u64 << 10) * 2048, 1 << 20))
-        .max(min);
+            + align_up((48u64 << 10) * 2048, 1 << 20)
+            + reclaim)
+            .max(min);
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
