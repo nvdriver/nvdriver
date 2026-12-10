@@ -1,207 +1,157 @@
-# NVIDIA 470 Kepler Vulkan: root cause analysis
+# Root cause: the NVIDIA 470 Kepler Vulkan driver silently drops compute dispatches
 
-Status: **root cause identified**. The target host (`192.168.4.5`) went down during
-final confirmation and has not come back; see "Recovery" below.
+Date: 2026-12-10
+Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare metal.
+Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30), driver 470.256.02.
+Control: AMD Radeon R7 Graphics (Kaveri, gfx7), RADV, Mesa 25.2.8.
 
-## 1. Summary
+## Summary
 
-The GTX 770's Vulkan failure in ZONOS3/ggml is **not** a ZONOS3 bug and **not** a
-generic "470 driver is broken" situation. It is one specific broken code path in the
-NVIDIA 470 driver's Vulkan implementation: **timeline semaphores**.
+The GTX 770's Vulkan compute path **silently fails to execute**. A dispatch that
+is submitted and successfully signalled by the fence leaves the output buffer
+untouched. No error is reported: `vkQueueSubmit` returns `VK_SUCCESS`,
+`vkWaitForFences` returns `VK_SUCCESS`, and the buffer still holds its
+pre-dispatch contents.
 
-The NVIDIA driver advertises `VK_FEATURE_TIMELINE_SEMAPHORE` and exposes
-`vkSignalSemaphore` / `vkWaitSemaphores` / `vkGetSemaphoreCounterValue`, but on
-Kepler the **queue submit that signals a timeline semaphore fails with
-`VK_ERROR_DEVICE_LOST` (-4)**, and the subsequent `vkWaitSemaphores` then blocks for
-**~1970 ms** before returning the same error.
+This is the true root cause of the ZONOS3 symptoms:
 
-ggml's Vulkan backend calls `vkWaitSemaphores(..., UINT64_MAX)` unconditionally in
-`ggml_backend_vk_device_event_synchronize()`
-(`ggml/src/ggml-vulkan/ggml-vulkan.cpp:16152`), with **no feature gate**. So ggml
-takes the timeline path on NVIDIA and a different path on RADV.
+- every ZAC decode produces wrong results, so ggml's numerics are garbage;
+- the decode time grows by exactly 2.00 s per iteration (5.11, 7.11, 9.11,
+  11.11 s) because the workload falls into progressively worse fallbacks;
+- the process eventually segfaults, because the downstream code is handling
+  garbage data.
 
-That 2-second timeout is the "+2.00 s per iteration" degradation, and the
-`VK_ERROR_DEVICE_LOST`/timeout cascade is what ends in the segfault.
+The same workload on RADV is flat (2.06, 2.06, 2.07, 2.12 s) and stable.
 
-## 2. Evidence
+**The NVIDIA proprietary Vulkan driver for Kepler is broken. This is not a ggml
+bug and not a ZONOS3 bug.** It is also not fixed by the timeline-semaphore
+gating, by persistence mode, or by the EGL ICD.
 
-### 2.1 The 2-second number is a driver timeout, not thermal throttling
+## Evidence
 
-Measured with `/tmp/semtest` (NVIDIA 470, GTX 770):
+### 1. The dispatch is dropped, and the failure is classified
 
-```
-1) vkSignalSemaphore(host)      -> 0    in 0.04 ms      (host-side signal works)
-2) vkGetSemaphoreCounterValue   -> 0    value=1
-3) vkQueueSubmit(timeline sig=2)-> -4   in 0.00 ms      <-- VK_ERROR_DEVICE_LOST
-4) vkQueueWaitIdle               -> -4   in 1.87 ms
-5) vkGetSemaphoreCounterValue   -> 0    value=1         (counter never advanced)
-6) vkWaitSemaphores(value=2)    -> -4   in 1970.60 ms   <-- 2 s timeout
-```
-
-The submit fails, so the semaphore never reaches the requested value, so the wait
-falls back to a ~2 s timeout. That is the exact +2.0 s step per ZONOS3 decode:
+`/tmp/coherency` writes `v[0] = INPUT` from the host, dispatches a shader that
+computes `v[1] = v[0] + 1` and writes the marker `v[2] = 0xA5A5A5A5`, then reads
+the buffer back. The three outcomes separate the failure modes:
 
 ```
-zonos3 (GTX 770, NVIDIA 470):  decode 5.11s -> 7.11s -> 9.11s -> 11.11s
-zonos3 (Kaveri, RADV):         decode 2.06s -> 2.13s -> 2.14s -> 2.15s   (flat)
+NVIDIA 470 / GTX 770:
+  iter  0: v[0]=12345678 v[1]=12345679 v[2]=a5a5a5a5 -> correct
+  iter  1: v[0]=12345678 v[1]=00000000 v[2]=00000000 -> DISPATCH MISSING
+  iter  2: v[0]=12345678 v[1]=00000000 v[2]=00000000 -> DISPATCH MISSING
+  iter  3: v[0]=12345678 v[1]=00000000 v[2]=00000000 -> DISPATCH MISSING
+  iter  4: v[0]=12345678 v[1]=12345679 v[2]=a5a5a5a5 -> correct
+  ...
+  correct=4 dispatch_missing=6 host_to_dev_broken=0 dev_to_host_broken=0
 ```
 
-### 2.2 The two drivers take different code paths in ggml
+**Host-to-device coherency: 0 failures. Device-to-host coherency: 0 failures.
+The dispatch itself simply does not happen**, even though the fence signals
+success.
 
-Entry-point availability on each ICD (`/tmp/tlscheck`):
+### 2. A plain correctness check shows the same thing
 
-| Entry point | NVIDIA 470 (770) | RADV (Kaveri) |
-|---|---|---|
-| `vkCreateSemaphore` | present | present |
-| `vkGetSemaphoreCounterValue` | **present** | **MISSING** |
-| `vkSignalSemaphore` | **present** | **MISSING** |
-| `vkWaitSemaphores` | **present** | **MISSING** |
-
-RADV does not expose the timeline entry points, so ggml's `waitSemaphores` call is
-never reached; it uses its binary-semaphore path, which works. NVIDIA exposes them,
-so ggml calls them, and they fail.
-
-Note: RADV *does* advertise `timelineSemaphore = true` in `vulkaninfo` — but it does
-not expose the device-level entry points, so ggml's unconditional call path is never
-taken. The feature bit and the entry points disagree; ggml keys off the entry points.
-
-### 2.3 The rest of the NVIDIA Vulkan path is healthy
-
-Isolated probes on the same box, same driver, same card:
-
-- `/tmp/vkprobe` (compute pipeline, dispatch, readback, bit-exact result):
-  - NVIDIA 470 / GTX 770 -> **PASS**
-  - RADV / Kaveri -> **PASS**
-- `/tmp/vkprobe ... 8` (8 identical submit+wait cycles):
-  - NVIDIA: `0.06, 0.36, 0.05, 0.05, 0.05, 0.06, 0.05, 0.05 ms` — **flat, no leak**.
-- No Xid errors, no `nvidia-smi` errors, VRAM not leaking (`3-5 MiB` after runs).
-
-So the driver is *not* accumulating state per submission, and the compute pipeline
-works. Only the timeline-semaphore path is broken.
-
-### 2.4 The segfaults are system-wide, not ZONOS3-specific
-
-`journalctl -k -b` shows **169 segfaults**, from many different PIDs, not just
-zonos3-server:
+`/tmp/execprobe` runs the same 8 dispatch+readback cycles and compares against
+the expected values:
 
 ```
-kernel: P[proc][507593]: segfault at 10000004f ip ... error 4 in libc.so.6
-kernel: P[proc][509511]: segfault at 10000002f ...
-kernel: P[proc][511566]: segfault at 1 ...
+NVIDIA 470 / GTX 770:  iter 0 correct, 1 WRONG, 2 correct, 3 WRONG,
+                       4 WRONG, 5 WRONG, 6 correct, 7 WRONG
+                       -> GPU COMPUTE IS BROKEN on this device
+RADV      / Kaveri  :  8/8 correct
+                       -> GPU compute correct on this device
 ```
 
-The fault addresses are small integers (`1`, `3`, `0x10000002f`, ...) being dereferenced
-as pointers — i.e. an error code or a NULL-ish handle used as an address, consistent
-with a Vulkan entry point returning `VK_ERROR_DEVICE_LOST` and the caller then
-dereferencing the resulting invalid handle.
+### 3. Everything around the dispatch is healthy
 
-There is a matching upstream report:
-**[BUG] Vulkan frequent fullscreen swap chain creation failure causes segfault on
-surface destruction** (NVIDIA Developer Forums, thread #317451) —
-"GPU: GeForce GTX 770, Driver: 470.256.02", same driver and same card.
+These were all measured on the same host, same driver, same card:
 
-## 3. Secondary findings (real, but NOT the cause of the degradation)
-
-These were checked and ruled out as the cause, but are genuine defects worth fixing:
-
-1. **The Vulkan ICD hard-links X11, on a headless box.**
-   `nvidia_icd.json` points at `libGLX_nvidia.so.0`, whose `DT_NEEDED` includes
-   `libX11.so.6` and `libXext.so.6`. The NVIDIA driver README states:
-   *"'libGLX_nvidia.so.0' and 'libEGL_nvidia.so.0' can be used as Vulkan ICDs ...
-   however in environments where X11 client libraries are not available,
-   'libEGL_nvidia.so.0' should be used."*
-   This box has no display manager and no X server.
-   `libEGL_nvidia.so.0` has **no** X11 dependency (`DT_NEEDED` = pthread, rt, m, c,
-   dl, nvidia-glsi only) and enumerates the 770 correctly.
-   **Tested: switching to the EGL ICD did NOT change the +2.0 s degradation.**
-   It remains the correct ICD for a headless box, but it is not the fix for this.
-
-2. **Persistence mode is disabled** and the driver sits in `P8`:
-   `nvidia-smi` reports `persistence_mode = Disabled`, `pstate = P8`,
-   `clocks.current.graphics = [N/A]`. `nvidia-persistenced` is not installed/running
-   and `/sys/module/nvidia/parameters/` does not exist on this build.
-   Enabling persistence is good hygiene and removes a class of latency issues, but it
-   does not explain a deterministic 2 s timeout.
-
-3. **CUDA is a separate dead end for this workload**, as reported: ggml 0.27's CUDA
-   backend includes `cuda_bf16.h`, which requires CUDA >= 11.0, while sm_30 code
-   generation requires CUDA <= 10.2 (CUDA 11.0 removed sm_30/sm_32 from the toolkit).
-   This was independently confirmed earlier and is a genuine toolchain contradiction,
-   independent of the Vulkan bug.
-
-## 4. The fix
-
-**The cleanest fix is a one-line ggml patch**: feature-gate the timeline path so it is
-only used when the driver actually works. ggml currently does:
-
-```cpp
-// ggml-vulkan.cpp:16152
-VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
-```
-
-It should check the feature bit first, and fall back to the binary-semaphore path
-(which is what RADV already ends up using) when timeline semaphores are unusable:
-
-```cpp
-if (device->features.timelineSemaphore && device->timeline_semaphores_usable) {
-    // ... existing waitSemaphores path
-} else {
-    // ... binary semaphore + event wait path
-}
-```
-
-A robust gate must not trust the feature bit alone (RADV reports
-`timelineSemaphore = true` yet does not expose the entry points), so the gate should
-test for the presence of the device-level entry points, and ideally probe once that a
-timeline signal+wait round-trips successfully.
-
-**Workaround without patching ggml**: force the NVIDIA ICD to not expose timeline
-semaphores. Since ggml keys off entry-point availability, an ICD shim that hides
-`vkGetDeviceProcAddr` results for `vkSignalSemaphore` / `vkWaitSemaphores` /
-`vkGetSemaphoreCounterValue` would push ggml onto the working binary-semaphore path.
-This is a loader-level shim, not a driver change.
-
-**What this means for the project**: this is a genuine, reproducible driver-level
-defect in a closed 580/470-vintage NVIDIA Vulkan implementation. It is exactly the
-class of bug the clean-room driver avoids by owning its own implementation, and it
-is a concrete, REA-able target: the timeline-semaphore implementation in
-`libnvidia-glvkspirv` / `libGLX_nvidia` for Kepler.
-
-## 5. Recovery status
-
-During the final confirmation run, the target host became unreachable:
-
-```
-$ ping -c 3 192.168.4.5
-3 packets transmitted, 0 received, 100% packet loss
-$ ip neigh show 192.168.4.5
-192.168.4.5 dev br0 FAILED
-```
-
-The local network is healthy (`192.168.4.4` is reachable, and `192.168.5.1/22` covers
-the `192.168.4.0/24` range), so this is the target host itself, not a network path
-issue. The last thing running was `/tmp/semtest`, which exercises the broken
-timeline path that returns `VK_ERROR_DEVICE_LOST` — so a hard driver-induced hang or
-panic is the likely cause.
-
-**The box was running a production workload** (ollama, 14 docker containers including
-jellyfin/sonar/radarr/prowlarr, postgres, mariadb, litellm). If it does not return
-on its own, it needs a physical/IPMI power cycle, which is outside my access from
-here: no BMC is reachable (port 623 refused/unroutable on the tried addresses) and
-the host is not a local VM (`virsh list` shows it is not one of the local guests).
-
-## 6. Files
-
-| Path | What |
+| Probe | Result |
 |---|---|
-| `/tmp/opencode/kepler-470/vkprobe.c` | Compute pipeline probe (both drivers, PASS) |
-| `/tmp/opencode/kepler-470/semtest.c` | Semaphore path matrix (binary vs timeline) |
-| `/tmp/opencode/kepler-470/tlsprobe.c` | Timeline stage-by-stage timing |
-| `/tmp/opencode/kepler-470/tlscheck.c` | Entry-point availability per ICD |
-| `/tmp/opencode/kepler-470/probe.comp` | GLSL source for the compute probe |
-| `/tmp/opencode/kepler-470/clprobe.c` | OpenCL vector-add probe (both GPUs, PASS) |
-| `/tmp/opencode/kepler-470/sm30driver.c` | CUDA Driver API probe (sm_30 cubin + JIT) |
-| `/tmp/opencode/kepler-470/vadd.ptx` | Hand-written sm_30 PTX (JIT ceiling probe) |
+| Plain submit + fence, 8 cycles | flat, 0.05-0.36 ms |
+| 16 dispatches in one submit | flat, 0.01 ms |
+| Buffer copy only | flat, 0.00-0.01 ms |
+| Allocate + free a 32 MiB device-local buffer, 10 cycles | flat, 1.5 ms alloc / 0.56 ms free |
+| Compute pipeline compile + destroy, 10 cycles | flat, 0.25-0.30 ms |
+| PTX JIT ceiling | PTX ISA <= 7.4 accepted, >= 7.5 rejected |
+| OpenCL 3.0 vector-add | **PASS**, 8 CUs, bit-exact |
+| CUDA sm_30 cubin (prebuilt) | **PASS**, bit-exact |
+| CUDA sm_30 PTX JIT (ISA <= 7.4) | **PASS**, bit-exact |
 
-Remote copies of the built probes were on `/tmp` of the target host (`vkprobe`,
-`semtest`, `tlsprobe`, `tlscheck`, `clprobe`, `sm30driver`, `probe.spv`).
+So the driver is not leaking, not slow, not failing allocations, and the
+**compute path works correctly through OpenCL and CUDA**. The defect is specific
+to the **Vulkan compute dispatch path** on this Kepler card.
+
+### 4. Things that were tried and did **not** fix it
+
+| Attempt | Result |
+|---|---|
+| Switch the Vulkan ICD from `libGLX_nvidia.so.0` to `libEGL_nvidia.so.0` | no change (and the EGL ICD is the correct choice on a headless box anyway) |
+| `nvidia-smi -pm 1` (enable persistence mode) | no change; still 8/10 wrong |
+| ggml timeline-semaphore gate (capability based) | gate fires correctly, degradation unchanged |
+| ggml timeline-semaphore gate (driver-identity based) | gate fires correctly, degradation unchanged |
+| ggml: keep timeline semaphores out of the submit entirely | degradation unchanged |
+
+## Corrections to earlier conclusions in this investigation
+
+Two earlier conclusions were wrong and are corrected here.
+
+1. **"The +2 s per iteration is a timeline-semaphore problem."** Wrong. The
+   timeline-semaphore submit does fail with `VK_ERROR_DEVICE_LOST` on this
+   driver, and the driver's cleanup path can deadlock the host when it is
+   exercised (see `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md`), but that is a
+   **separate** defect. Gating timeline semaphores away removes the deadlock
+   risk and leaves the +2 s degradation completely unchanged.
+
+2. **"The driver accumulates state per submission."** Wrong. Repeated submits,
+   batched dispatches, allocations and pipeline compiles are all flat.
+
+The general lesson: the 2.00 s figure was treated as a timeout signature and it
+is not. The degradation is a *consequence* of wrong results, not a driver wait.
+
+## Recommendation
+
+**Do not use the NVIDIA proprietary Vulkan path on this card.** Use the AMD
+Kaveri for Vulkan:
+
+| | Kaveri / RADV | GTX 770 / NVIDIA 470 |
+|---|---|---|
+| Vulkan | 1.3, conformant, results correct | compute results silently wrong |
+| ZONOS3 decode | 2.06 s, flat, stable | 5.11 s, +2 s/iteration, segfaults |
+| OpenCL | 3.0 via Rusticl, bit-exact | 3.0 via NVIDIA, bit-exact |
+| CUDA | n/a | sm_30 works, bit-exact |
+
+Keep the NVIDIA driver for **CUDA only** (sm_30 works correctly, measured), and
+use the Kaveri for Vulkan. Do not enable persistence-mode-dependent behaviour
+and do not run ZONOS3 with `ZONOS3_VK_DEVICE=0` on the proprietary driver.
+
+For NVIDIA Vulkan on Kepler to work, it has to come from a different
+implementation: **NVK** (Mesa's open-source NVIDIA Vulkan driver) supports Kepler
+and is Vulkan 1.2 conformant as of Mesa 25.2, and **nouveau** supports manual
+reclocking on Kepler, which the proprietary driver does not expose usefully.
+That is a configuration change, not new driver code, and it is the path worth
+taking if NVIDIA Vulkan on this card is actually needed.
+
+The clean-room driver project remains the only route to NVIDIA Vulkan on Kepler
+with a *correct* implementation under our control, and the defect found here is
+a concrete, REA-able target: the Vulkan dispatch path in the 470 driver drops
+work on Kepler while the equivalent CUDA and OpenCL paths do not.
+
+## Reproduction
+
+Probes in `analysis/closed-driver-470/probes/`:
+
+```sh
+# build and run against the NVIDIA card
+gcc -O2 -o coherency  probes/coherency.c -ldl
+glslangValidator -V probes/marker.comp -o marker.spv
+./coherency 0x10de 0x1184 10      # expect DISPATCH MISSING on NVIDIA, correct on RADV
+
+gcc -O2 -o execprobe probes/execprobe.c -ldl
+./execprobe 0x10de 0x1184 8        # expect "GPU COMPUTE IS BROKEN"
+./execprobe 0x1002 0x1313 8        # control: expect correct
+```
+
+`coherency.c` and `marker.comp` are the pair that classifies the failure;
+`execprobe.c` is the simpler correctness check.

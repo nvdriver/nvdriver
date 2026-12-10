@@ -27,10 +27,18 @@ run the smallest test that answers the question, and prefer a bounded wait.
 
 | File | What it establishes |
 |---|---|
-| `vkprobe.c` | Compute pipeline: create device, allocate, bind, dispatch, read back, verify bit-exact. Proves the compute path is healthy. Also times repeated submit+wait cycles to detect per-submission state accumulation. |
+| `coherency.c` + `marker.comp` | **The decisive one.** Classifies a failed Vulkan compute dispatch as "dispatch missing" vs "host→device broken" vs "device→host broken". On the NVIDIA 470 Kepler driver the dispatch is missing: the fence signals success and the output buffer is untouched. |
+| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. Reports "GPU COMPUTE IS BROKEN" on NVIDIA, correct on RADV. |
+| `vkprobe.c` | Compute pipeline: create device, allocate, bind, dispatch, read back, verify bit-exact. Proves the pipeline *construction* is healthy. Also times repeated submit+wait cycles to detect per-submission state accumulation. |
 | `semtest.c` | Semaphore path matrix: plain submit, binary-semaphore signal, binary-semaphore wait, timeline-signal submit, timeline wait. Isolates which path the driver mishandles. |
 | `tlsprobe.c` | Timeline-semaphore stages timed separately: host signal, counter read, submit-with-signal, queue idle, counter read, wait. Shows exactly which stage fails and how long the failure takes. |
 | `tlscheck.c` | Which timeline entry points each ICD exposes at device level. This is what makes ggml pick different code paths per driver. |
+| `capcheck.c` | Reports the feature bit, the advertised extension and the device-level entry points per device: the inputs to a capability gate. |
+| `drvident.c` | Reports the driver's self-reported identity (`driverName`, `driverInfo`): the only non-behavioural way to tell the broken NVIDIA 470 implementation from a working one. |
+| `semprops.c` | Compares timeline vs binary semaphore creation and host-side timeline signalling between drivers, without issuing a submit. Shows NVIDIA's host-side timeline signal *works*, so only the submit side is broken. |
+| `perfprobe.c` | Times single and batched dispatches plus buffer copies: shows the per-operation cost is flat. |
+| `allocprobe.c` | Times repeated allocate+free of a device-local buffer: shows no allocation growth. |
+| `pipeprobe.c` | Times repeated pipeline compile+destroy: shows pipeline compilation does not get slower. |
 | `clprobe.c` | OpenCL vector-add over every platform: verifies compute actually executes, not merely enumerates. |
 | `sm30driver.c` | CUDA Driver API: loads either a prebuilt `sm_30` cubin or PTX that the driver JITs at runtime, then executes and verifies. Establishes the CUDA support envelope without involving CUDA 10.2's frontend. |
 | `probe.comp` | GLSL source for the compute probe. Compile with `glslangValidator -V probe.comp -o probe.spv`; hand-written SPIR-V is easy to get malformed. |
@@ -60,11 +68,20 @@ pointer is an immediate segfault that looks like a driver crash).
 
 | Probe | NVIDIA 470 / GTX 770 | RADV / Kaveri |
 |---|---|---|
-| `vkprobe` compute | PASS | PASS |
+| `coherency` 10 cycles | **4 correct, 6 DISPATCH MISSING** | 10/10 correct |
+| `execprobe` 8 cycles | **GPU COMPUTE IS BROKEN (5/8 wrong)** | 8/8 correct |
+| `vkprobe` compute | PASS (single cycle) | PASS |
 | `vkprobe` 8x submit+wait | flat, ~0.05 ms | flat |
+| `perfprobe` dispatch/copy | flat | flat |
+| `allocprobe` alloc+free | flat | flat |
+| `pipeprobe` compile+destroy | flat | flat |
 | `tlscheck` timeline entry points | all present | all missing |
 | `semtest` timeline signal submit | **`VK_ERROR_DEVICE_LOST` (-4)** | n/a |
 | `tlsprobe` timeline wait | **blocks 1970.60 ms, returns -4** | n/a |
 | `clprobe` vector-add | PASS (8 CUs) | PASS (6 CUs) |
 | `sm30driver` cubin | PASS | n/a |
 | `sm30driver` PTX JIT (ISA <= 7.4) | PASS | n/a |
+
+**Conclusion: the NVIDIA 470 Vulkan compute path on Kepler silently drops
+dispatches.** OpenCL and CUDA compute on the same card are correct, so the
+defect is specific to Vulkan. See `../../../docs/KEPLER_VULKAN_ROOTCAUSE.md`.
