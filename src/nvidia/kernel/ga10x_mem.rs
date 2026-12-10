@@ -150,6 +150,12 @@ pub(crate) unsafe fn kept_bus(gpu_id: u32) -> Option<u64> {
     unsafe { kept(gpu_id) }.map(|k| k.bus)
 }
 
+/// The end of the identity part of `gpu_id`'s BAR1 window `[0, first)` while its pages are kept. The caller holds the
+/// node lock.
+pub(crate) unsafe fn kept_identity_end(gpu_id: u32) -> Option<u64> {
+    unsafe { kept(gpu_id) }.map(|k| unsafe { (*k.pages).first() })
+}
+
 /// `gpu_id` was removed, after its GSP-RM ended: its pages are not kept for a later boot. Nothing given back for it
 /// counts any more (its files belong to a generation that is gone). The caller holds the node lock.
 pub(crate) unsafe fn bar1_forget(gpu_id: u32) {
@@ -866,7 +872,13 @@ impl Ga10xMem {
             {
                 // Under the node lock: what is given back while GSP-RM is down goes to the kept tracker under it.
                 unsafe { nv_rs_rmapi_node_lock() };
-                let r = self.bar1_pages_attach(gpu_id, (pages >> PAGE_SHIFT) as usize, spare - pages, pd0, at);
+                let r = self.bar1_pages_attach(
+                    gpu_id,
+                    (pages >> PAGE_SHIFT) as usize,
+                    spare - pages,
+                    pd0,
+                    at,
+                );
                 unsafe { nv_rs_rmapi_node_unlock() };
                 match r {
                     Ok(true) => {
@@ -945,10 +957,14 @@ impl Ga10xMem {
             }
             None => {
                 // SAFETY: as in `kept`.
-                let Some(k) = unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() }.find(|k| !k.used) else {
+                let Some(k) =
+                    unsafe { (*core::ptr::addr_of_mut!(KEPT)).iter_mut() }.find(|k| !k.used)
+                else {
                     return Ok(false);
                 };
-                let t = crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Bar1Pages<{ PAGES }>>()).cast::<Bar1Pages<{ PAGES }>>();
+                let t =
+                    crate::ga10x_gsp::alloc_zeroed(core::mem::size_of::<Bar1Pages<{ PAGES }>>())
+                        .cast::<Bar1Pages<{ PAGES }>>();
                 if t.is_null() {
                     return Ok(false);
                 }
@@ -968,7 +984,9 @@ impl Ga10xMem {
         self.bar1_tables = tables;
         self.bar1_pages = tracker;
         if again {
-            let (n, used) = self.pages().map_or((0, 0), |p| ((p.bytes() >> PAGE_SHIFT) as usize, p.used()));
+            let (n, used) = self
+                .pages()
+                .map_or((0, 0), |p| ((p.bytes() >> PAGE_SHIFT) as usize, p.used()));
             if let Err(e) = self.bar1_render(0, n) {
                 self.bar1_pages = core::ptr::null_mut();
                 return Err(e);
@@ -1003,7 +1021,10 @@ impl Ga10xMem {
         if end > self.info.fb_length {
             return Err(EINVAL);
         }
-        let got = self.pages().and_then(|p| p.get(phys, bytes)).ok_or(ENOSPC)?;
+        let got = self
+            .pages()
+            .and_then(|p| p.get(phys, bytes))
+            .ok_or(ENOSPC)?;
         let offset =
             self.bar1_mapped + ((got.page as u64) << PAGE_SHIFT) + (phys & ((1 << PAGE_SHIFT) - 1));
         if got.pointed {

@@ -6666,6 +6666,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let server = &self.server;
         self.classes
             .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
+        self.classes.memory.unpin_gpu(gpu_id);
         self.classes.channels.recover_retired_channels_with_memory(
             engine,
             &mut self.classes.memory,

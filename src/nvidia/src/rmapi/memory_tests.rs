@@ -17,7 +17,9 @@
 use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
-use super::memory::{Backing, MappingContext, OsMemory, OsToken, VideoRegion};
+use super::memory::{
+    identity_bar1_offset, Backing, MappingContext, OsMemory, OsToken, VideoRegion,
+};
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
 use super::status;
@@ -284,6 +286,27 @@ fn video_region(line: &str) -> VideoRegion {
         base: number(fields[0]),
         last: number(fields[1]),
     }
+}
+
+#[test]
+fn identity_bar1_lease_stays_below_the_kept_extent() {
+    // No kept tracker: the whole window is identity.
+    assert_eq!(identity_bar1_offset(0x1000, 0x1000, None), Ok(0x1000));
+    // Up to the kept extent is identity.
+    assert_eq!(
+        identity_bar1_offset(0x1000, 0x1000, Some(0x2000)),
+        Ok(0x1000)
+    );
+    // Past it belongs to the tracker.
+    assert_eq!(
+        identity_bar1_offset(0x1000, 0x1001, Some(0x2000)),
+        Err(status::NOT_READY)
+    );
+    // Overflow is an argument error, not a tracker refusal.
+    assert_eq!(
+        identity_bar1_offset(u64::MAX, 1, Some(0x2000)),
+        Err(status::INVALID_ARGUMENT)
+    );
 }
 
 #[test]

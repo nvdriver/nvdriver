@@ -169,6 +169,11 @@ impl<const N: usize> Bar1Pages<N> {
         (self.len as u64) << PAGE_SHIFT
     }
 
+    /// Where the tracked pages start in BAR1: `[0, first)` is the identity extent.
+    pub fn first(&self) -> u64 {
+        self.first
+    }
+
     /// Pages in use.
     pub fn used(&self) -> usize {
         self.page[..self.len].iter().filter(|p| p.refs != 0).count()

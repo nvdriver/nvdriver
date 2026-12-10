@@ -101,6 +101,8 @@ static void nv_rs_mock_vma_free(void *p)
 #undef kfree
 #define kzalloc(sz, flags) ((void)(flags), nv_rs_mock_vma_alloc(sz))
 #define kfree(p) nv_rs_mock_vma_free(p)
+#define kmalloc_array(n, sz, flags) \
+    ((void)(flags), nv_rs_mock_vma_alloc((size_t)(n) * (size_t)(sz)))
 
 static int nv_rs_mock_pfn_inserts;
 static unsigned long nv_rs_mock_last_pfn;
@@ -137,6 +139,11 @@ static unsigned int nv_rs_mock_plat_node_gen = 1;
 static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 {
     return gpu == 0 && nv_rs_mock_plat_node_is_live && generation == nv_rs_mock_plat_node_gen;
+}
+
+static bool nv_rs_rmapi_io_node_live(int gpu, unsigned int generation)
+{
+    return nv_rs_rmapi_plat_node_live(gpu, generation);
 }
 
 #include "rmapi_plat_io.h"
@@ -219,6 +226,44 @@ static void test_platform_io_vma_revocation(void)
     assert(f_orphan.refs == 0);
     assert(nv_rs_mock_zap_count == zaps_before);
     nv_rs_rmapi_plat_io_release_file(&f_orphan);
+    assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
+    assert(nv_rs_mock_vma_allocs == 0);
+}
+
+static void test_eager_pci_vma_revocation(void)
+{
+    struct address_space mapping = { 0 };
+    struct file f = { .f_mapping = &mapping, .refs = 1 };
+    struct vm_area_struct vma = { .vm_start = 0x50000, .vm_end = 0x52000, .vm_pgoff = 0 };
+    struct vm_fault vmf;
+    int zaps_before, inserts_before;
+
+    nv_rs_mock_plat_node_is_live = true;
+    nv_rs_mock_plat_node_gen = 9;
+    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0) == 0);
+    assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
+    assert(vma.vm_private_data != NULL);
+
+    /* Populate at fault time; page 1 maps the second BAR1 page. */
+    inserts_before = nv_rs_mock_pfn_inserts;
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = 1 };
+    assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
+    assert(nv_rs_mock_pfn_inserts == inserts_before + 1);
+    assert(nv_rs_mock_last_pfn == ((0x17000000ULL + PAGE_SIZE) >> PAGE_SHIFT));
+
+    nv_rs_mock_plat_node_is_live = false;
+    zaps_before = nv_rs_mock_zap_count;
+    nv_rs_rmapi_revoke_gpu_plat_io(0, 9);
+    assert(nv_rs_mock_zap_count == zaps_before + 1);
+    assert(nv_rs_mock_zaps[zaps_before].mapping == &mapping);
+    assert(nv_rs_mock_zaps[zaps_before].start == 0);
+    assert(nv_rs_mock_zaps[zaps_before].len == 0x2000);
+
+    /* A VMA linked only after removal faults closed instead of keeping PTEs. */
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start, .pgoff = 0 };
+    assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
+
+    vma.vm_ops->close(&vma);
     assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
     assert(nv_rs_mock_vma_allocs == 0);
 }
@@ -888,6 +933,7 @@ int main(void) {
     assert(nv_rs_mock_plat_registered == 0);
     test_platform_hwmon_live_poll();
     test_platform_io_vma_revocation();
+    test_eager_pci_vma_revocation();
     printf("platform_driver.c host fixture: PASS\n");
     return 0;
 }

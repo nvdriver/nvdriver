@@ -2,10 +2,16 @@
 #ifndef NV_RS_RMAPI_PLAT_IO_H
 #define NV_RS_RMAPI_PLAT_IO_H
 
-/* Platform GPU BAR IO VMA tracking and removal-time revocation shared by
- * rmapi_node.c and host fixture tests. The includer must provide:
+/* Platform and eager PCI GPU BAR IO VMA tracking and removal-time revocation shared
+ * by rmapi_node.c and host fixture tests. The includer must provide:
  *   static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation);
+ *   static bool nv_rs_rmapi_io_node_live(int gpu, unsigned int generation);
  */
+
+struct nv_rs_rmapi_eager_seg {
+    u64 io_phys;
+    u64 io_bytes;
+};
 
 struct nv_rs_plat_io_vma {
     struct kref refcount;
@@ -16,6 +22,9 @@ struct nv_rs_plat_io_vma {
     unsigned long pgoff;
     u64 io_phys;
     u64 io_bytes;
+    struct nv_rs_rmapi_eager_seg *segs;
+    u32 seg_count;
+    bool platform;
     bool revoked;
 };
 
@@ -51,8 +60,10 @@ static void nv_rs_rmapi_plat_io_vma_close(struct vm_area_struct *vma)
     mutex_lock(&nv_rs_rmapi_plat_io_lock);
     released = kref_put(&map->refcount, nv_rs_plat_io_vma_unlink_locked);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
-    if (released)
+    if (released) {
+        kfree(map->segs);
         kfree(map);
+    }
 }
 
 static vm_fault_t nv_rs_rmapi_plat_io_fault(struct vm_fault *vmf)
@@ -67,11 +78,30 @@ static vm_fault_t nv_rs_rmapi_plat_io_fault(struct vm_fault *vmf)
     if (!map->revoked && map->gpu >= 0 && map->gpu < NV_RS_RMAPI_MAX_GPUS &&
         vmf->pgoff >= map->pgoff) {
         u64 off = (u64)(vmf->pgoff - map->pgoff) << PAGE_SHIFT;
+        bool live = map->platform
+                        ? nv_rs_rmapi_plat_node_live(map->gpu, map->generation)
+                        : nv_rs_rmapi_io_node_live(map->gpu, map->generation);
+        u64 phys = 0;
 
-        if (nv_rs_rmapi_plat_node_live(map->gpu, map->generation) && off < map->io_bytes)
-            result = vmf_insert_pfn_prot(vma, vmf->address,
-                                         (map->io_phys + off) >> PAGE_SHIFT,
-                                         vma->vm_page_prot);
+        if (live) {
+            if (map->segs) {
+                u64 pos = 0;
+                u32 i;
+                for (i = 0; i < map->seg_count; i++) {
+                    if (off >= pos && off < pos + map->segs[i].io_bytes) {
+                        phys = map->segs[i].io_phys + (off - pos);
+                        break;
+                    }
+                    pos += map->segs[i].io_bytes;
+                }
+            } else if (off < map->io_bytes) {
+                phys = map->io_phys + off;
+            }
+            if (phys)
+                result = vmf_insert_pfn_prot(vma, vmf->address,
+                                             phys >> PAGE_SHIFT,
+                                             vma->vm_page_prot);
+        }
     }
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     return result;
@@ -112,12 +142,57 @@ static int nv_rs_rmapi_plat_io_mmap_setup(struct file *file, struct vm_area_stru
     nv_rs_rmapi_plat_io_next_pgoff += pages;
     map->io_phys = io_phys;
     map->io_bytes = size;
+    map->platform = true;
     list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     /* Synthetic pgoff (>= 1 << 20) keeps unmap_mapping_range() aligned to this BAR VMA
      * without touching sysmem mappings; as a trade-off, /proc/<pid>/maps shows this
      * synthetic offset and ptrace/gdb access fails because .access is omitted. */
     vma->vm_pgoff = map->pgoff;
+    vma->vm_private_data = map;
+    vma->vm_ops = &nv_rs_rmapi_plat_io_vm_operations;
+    return 0;
+}
+
+/*
+ * PCI BAR windows are populated at fault time behind the same revocation check as the
+ * platform path. Populating inside ->mmap would leave PTEs that removal cannot zap while
+ * the VMA is not yet linked into file->f_mapping->i_mmap.
+ */
+static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct *vma,
+                                       int gpu, unsigned int generation,
+                                       u64 io_phys, u64 io_bytes,
+                                       const void *segs, u32 seg_count)
+{
+    struct nv_rs_plat_io_vma *map = kzalloc(sizeof(*map), GFP_KERNEL);
+
+    if (!map)
+        return -ENOMEM;
+    if (seg_count) {
+        map->segs = kmalloc_array(seg_count, sizeof(*map->segs), GFP_KERNEL);
+        if (!map->segs) {
+            kfree(map);
+            return -ENOMEM;
+        }
+        memcpy(map->segs, segs, (size_t)seg_count * sizeof(*map->segs));
+        map->seg_count = seg_count;
+    }
+    mutex_lock(&nv_rs_rmapi_plat_io_lock);
+    if (!nv_rs_rmapi_io_node_live(gpu, generation)) {
+        mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        kfree(map->segs);
+        kfree(map);
+        return -ENODEV;
+    }
+    kref_init(&map->refcount);
+    map->file = file;
+    map->gpu = gpu;
+    map->generation = generation;
+    map->pgoff = vma->vm_pgoff;
+    map->io_phys = io_phys;
+    map->io_bytes = io_bytes;
+    list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
+    mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     vma->vm_private_data = map;
     vma->vm_ops = &nv_rs_rmapi_plat_io_vm_operations;
     return 0;
@@ -158,6 +233,7 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *file)
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     list_for_each_entry_safe(map, tmp, &orphans, link) {
         list_del_init(&map->link);
+        kfree(map->segs);
         kfree(map);
     }
 }

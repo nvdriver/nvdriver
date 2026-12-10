@@ -202,6 +202,22 @@ impl Params {
 
 /// `stdmemValidateParams` for a caller below kernel privilege. The edits it makes before a
 /// failing check stay in the block the caller gets back.
+/// An identity BAR1 lease `[phys, phys + bytes)` is safe only inside the kept tracker's
+/// identity extent `[0, kept_first)`. `None`: no kept tracker, so the whole window is identity.
+pub fn identity_bar1_offset(
+    phys: u64,
+    bytes: u64,
+    kept_first: Option<u64>,
+) -> Result<u64, NvStatus> {
+    if let Some(first) = kept_first {
+        let end = phys.checked_add(bytes).ok_or(status::INVALID_ARGUMENT)?;
+        if end > first {
+            return Err(status::NOT_READY);
+        }
+    }
+    Ok(phys)
+}
+
 pub fn validate(params: &mut Params) -> Result<(), NvStatus> {
     if params.internal != 0 || params.size == 0 {
         return Err(status::INVALID_ARGUMENT);
@@ -2870,6 +2886,11 @@ impl<A: RmAlloc> Table<A> {
         self.export_pins.iter().flatten().count()
     }
 
+    #[cfg(test)]
+    pub fn file_pin_count(&self) -> usize {
+        self.file_pins.iter().flatten().count()
+    }
+
     /// Reserves a pin on `backing` for a user mapping that is about to be made, and returns its
     /// slot. [`Self::set_file_pin`] then names the file, or drops the pin.
     pub fn pin_file_mapping(&mut self, gpu: u32, backing: Backing) -> Option<usize> {
@@ -2900,6 +2921,21 @@ impl<A: RmAlloc> Table<A> {
                 if let Some((_, gpu, backing)) = self.file_pins.clear_slot(idx) {
                     self.video_cache_on_remove(gpu, backing);
                     if !self.has_backing_ref(gpu, backing) {
+                        self.release_video_scatter(backing);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends every file pin on `gpu`, which was removed: a replacement GPU that reuses the
+    /// id must not inherit the old backing.
+    pub fn unpin_gpu(&mut self, gpu: u32) {
+        for idx in 0..self.file_pins.len() {
+            if self.file_pins[idx].is_some_and(|pin| pin.1 == gpu) {
+                if let Some((_, pin_gpu, backing)) = self.file_pins.clear_slot(idx) {
+                    self.video_cache_on_remove(pin_gpu, backing);
+                    if !self.has_backing_ref(pin_gpu, backing) {
                         self.release_video_scatter(backing);
                     }
                 }
@@ -5432,6 +5468,31 @@ mod tests {
         let reply = Params::read(&fixed_underflow);
         assert_eq!(reply.size, 0x1000u64.wrapping_sub(0x2000));
         assert_eq!(reply.limit, reply.size.wrapping_sub(1));
+    }
+
+    #[test]
+    fn unpin_gpu_drops_only_that_gpus_file_pins() {
+        let mut table: Table = Table::new();
+        let backing = Backing::Video {
+            offset: 0x0040_0000,
+            bytes: 0x0040_0000,
+            page: PAGE_2M,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let five = table.pin_file_mapping(5, backing).unwrap();
+        table.set_file_pin(five, 9);
+        let six = table.pin_file_mapping(6, backing).unwrap();
+        table.set_file_pin(six, 10);
+        assert_eq!(table.file_pin_count(), 2);
+
+        table.unpin_gpu(5);
+        assert_eq!(table.file_pin_count(), 1);
+        // The file that mapped on the removed GPU must not release the other GPU's pin.
+        table.unpin_file(9);
+        assert_eq!(table.file_pin_count(), 1);
+        table.unpin_file(10);
+        assert_eq!(table.file_pin_count(), 0);
     }
 
     #[test]

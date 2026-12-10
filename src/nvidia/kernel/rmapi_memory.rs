@@ -228,6 +228,15 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
     }
 }
 
+/// An identity BAR1 lease is safe only below the kept tracker's identity extent. The caller
+/// holds the RM API node lock.
+#[cfg(not(nv_rs_edu_guest))]
+fn kept_identity_bar1_offset(gpu: u32, phys: u64, bytes: u64) -> Result<u64, NvStatus> {
+    // SAFETY: the caller holds the node lock.
+    let first = unsafe { crate::ga10x_mem::kept_identity_end(gpu) };
+    nv_rs_core::rmapi::memory::identity_bar1_offset(phys, bytes, first)
+}
+
 impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
@@ -699,7 +708,7 @@ impl OsMemory for KernelOs {
             // Same refusal as the C take: a known GA10x without an active
             // tracker must not be handed a tracker-owned offset as identity.
             None if crate::ga10x::has_slot(gpu) => Err(nv_rs_core::rmapi::status::NOT_READY),
-            None => Ok(phys),
+            None => kept_identity_bar1_offset(gpu, phys, length),
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -1572,10 +1581,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_bar1_take(
         // A known GA10x slot without an active tracker has no identity extent:
         // offsets above bar1_mapped belong to the kept tracker.
         None if crate::ga10x::has_slot(gpu) => Err(nv_rs_core::rmapi::status::NOT_READY),
-        None => Ok(nv_rs_abi::Bar1Lease {
+        None => kept_identity_bar1_offset(gpu, phys, bytes).map(|offset| nv_rs_abi::Bar1Lease {
             gpu,
-            offset: phys,
-            io_phys: crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + phys),
+            offset,
+            io_phys: crate::gsp_route::bar1_phys(gpu).map_or(0, |bar1| bar1 + offset),
             bytes,
         }),
     };
