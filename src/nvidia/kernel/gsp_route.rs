@@ -6381,27 +6381,32 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
         });
     }
 }
+/// The GPUs whose root mirror authorizes work on `client` for `owner`.
+///
+/// Handles are per-file names, not identities: two processes can own a root with the same value,
+/// and a client freed by numeric handle travels to every GPU session that mirrors it.  Only the
+/// caller's own mirror authorizes the free, so the mirror is filtered by owner here rather than
+/// trusted by the handle alone.  The scope must be read while the mirrors still exist: the close
+/// failure path forgets them, and after that no owner-scoped cleanup can name this client again.
+fn authorized_gpus(client: u32, owner: u64) -> ([u32; 8], usize) {
+    let mut a = [0u32; 8];
+    let mut n = 0;
+    for m in table().iter() {
+        if m.used && m.class == CLASS_ROOT && m.client == client && m.owner == owner && n < 8 {
+            a[n] = m.gpu;
+            n += 1;
+        }
+    }
+    (a, n)
+}
+
 #[inline(never)]
 fn free_client(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     client: u32,
     owner: u64,
 ) -> u32 {
-    let (authorized, nauth) = {
-        let mut a = [0u32; 8];
-        let mut n = 0;
-        for m in table().iter() {
-            // Handles are per-file names, not identities: two processes can own a root with the
-            // same value, and a client freed by numeric handle travels to every GPU session that
-            // mirrors it.  Only the caller's own mirror authorizes the free, so filter by owner
-            // here rather than trusting the handle alone.
-            if m.used && m.class == CLASS_ROOT && m.client == client && m.owner == owner && n < 8 {
-                a[n] = m.gpu;
-                n += 1;
-            }
-        }
-        (a, n)
-    };
+    let (authorized, nauth) = authorized_gpus(client, owner);
     let authorized = &authorized[..nauth];
     // Every host-side cleanup below runs on the same authorization: after a handle is reused by a
     // session on another GPU, an unscoped purge would wipe that session's records and still leave
@@ -6645,7 +6650,14 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         }
         if status != 0 {
             trace(b"close: client free failed (client, status)\0", c, status, 0, 0);
+            // The scope must be read before the mirrors go: once they are forgotten no
+            // owner-scoped cleanup can name this client again, and the scheduler records it may
+            // have left behind would then occupy their slots for the life of the machine.
+            let (authorized, nauth) = authorized_gpus(c, owner);
             forget_client(c, owner);
+            // The TSGs stay behind only when the firmware refused the free; a handle another
+            // session reuses on another GPU keeps its records.
+            gpu_nice.remove_client_scoped(c, Some(&authorized[..nauth]));
         }
     }
 }
