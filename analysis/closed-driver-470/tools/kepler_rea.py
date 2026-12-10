@@ -25,7 +25,20 @@ HERE = pathlib.Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
 PROJECTS = HERE.parent / "projects"
 
-SCRIPT_NAMES = ["KeplerProbe.java", "KeplerHalSurface.java", "KeplerArchMap.java"]
+SCRIPT_NAMES = [
+    "KeplerProbe.java",
+    "KeplerHalSurface.java",
+    "KeplerArchMap.java",
+    "KeplerBoot42.java",
+]
+
+# The UVM module is a separate Ghidra program in the same project: the kernel
+# module carries only UVM interface stubs, while the page-table implementation
+# lives in nvidia-uvm.ko.
+UVM_SCRIPT_NAMES = [
+    "KeplerUvmShape.java",
+    "KeplerPageGeom.java",
+]
 
 
 def ghidra_headless():
@@ -38,10 +51,10 @@ def ghidra_headless():
     return str(headless)
 
 
-def run(headless, project, script, out_dir):
+def run(headless, project, script, out_dir, program="nvidia.ko"):
     cmd = [
         headless, str(project), pathlib.Path(project).name,
-        "-process", "nvidia.ko",
+        "-process", program,
         "-scriptPath", str(SCRIPTS),
         "-postScript", script,
         "-noanalysis",
@@ -81,6 +94,8 @@ def main():
 
     for script in SCRIPT_NAMES:
         run(headless, project, script, out_dir)
+    for script in UVM_SCRIPT_NAMES:
+        run(headless, project, script, out_dir, program="nvidia-uvm.ko")
     print(f"evidence written to {out_dir}")
 
 
