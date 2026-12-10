@@ -127,6 +127,9 @@ pub(crate) struct Ga10xMem {
     /// A TU10x / TU11x, GA100 or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
+    /// SEC2 is an exposed engine: the 580 class list is in use and its database has a SEC2 class (AD106M [O]), set
+    /// in `class_list_580_boot`. False on Turing, GB20x and the 615/GMC path (no evidence there).
+    pub sec2_class: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
     pub ce_stubbed: u32,
@@ -1675,15 +1678,17 @@ impl Ga10xMem {
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
-    /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
-    /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
+    /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). On the RTX 3090 NVIDIA's kernel side exposes all but SEC2 and
+    /// COPY4 (its GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on that card; CE4 work faults with RC 71 when a client
+    /// uses it); with `ce_class_db` the rule is `gsp_split_turing::engine_exposed` (SEC2 only with `sec2_class`).
     pub fn engine_exposed(&self, t: u32) -> bool {
         if self.ce_class_db {
-            // every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
+            // every engine with a class (SEC2 only where the chip has a SEC2 class) but the copy engines GSP-RM reports stubbed
             // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116 and on a GB205
             return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
                 &self.info.engine_caps,
                 self.ce_stubbed,
+                self.sec2_class,
                 t,
             );
         }
