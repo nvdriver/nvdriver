@@ -35,7 +35,7 @@ handler, the attribution of each answer to `nvidia_rs` is an inference.
 ## Relation to earlier reports
 
 #1242 recorded `nvidia-smi` stopping at `NV_ESC_RM_ALLOC` → `EBADF`. That run
-had the stock modules still loaded (the stock driver had re-initialized the
-device and its procfs tree), so the failure belonged to the mixed state, not to
-the client path with `nvidia_rs` alone. The transcript above is the clean-state
-counterexample.
+went through the synthetic major-195 chardev and the stale `nvidia-caps` nodes
+left behind by the stock modules, so the failure belongs to that chardev and
+node state, not to the client path with `nvidia_rs` alone. The transcript above
+is the clean-state counterexample.
