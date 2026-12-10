@@ -42,24 +42,21 @@ GB205 work in #416.
 
 ## Firmware
 
-Firmware runs in two stages: the booter/FSP stage loads the GSP-RM image into
-WPR2, then the image itself boots. The ga10x path loads
-`nvidia/<release>/gsp_ga10x.bin` as that image (`0x4783000` bytes reported by
-the loader); `nvidia/gb202/gsp/bootloader-580.bin` and `fmc-580.bin` are the
-FSP/FMC files that the separate `gsp_bringup` resolver asks for. Until those
-files were staged, the default `gsp_abi=620` stopped with `-ENOENT`; after
-staging all three, both settings boot:
+Two boot paths exist and the report must not conflate them:
 
-- `gsp_abi=580`: `GSP-RM up` result `50a` (and `506` on one retry);
-- `gsp_abi=620`: `GSP-RM up` result `50b` (and `508` on one retry).
+- **Default (`ga10x_gsp=1`):** the ga10x runtime boots GSP-RM release 580
+  (`gsp_ga10x.bin`, `0x4783000` bytes reported by the loader) and logs that it
+  does not read `gsp_abi`:
+  `ga10x: GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)`.
+  Every run below used this path, and the image was the same regardless of the
+  `gsp_abi` value passed to `insmod`.
+- **`ga10x_gsp=0`:** the `gsp_bringup` path resolves per-chip firmware. Its
+  first attempt, with only the 580 image set extracted, stopped with `-ENOENT`
+  on `nvidia/gb202/gsp/bootloader-580.bin`; after staging the FSP/FMC files it
+  has what it asks for, but the path was not exercised further.
 
-The ga10x runtime logs that it does not read `gsp_abi` at all --
-`ga10x: GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one;
-driver_version picks 580.178.04 or 580.196.07)` -- so on this path
-`driver_version`, not `gsp_abi`, selects the image release. All runs used
-`gsp_ga10x.bin` (`0x4783000` bytes reported by the loader).
-
-Neither ships with the 590 package. Both were extracted from
+The FSP/FMC files are the booter stage for the GB20x layout; `gsp_ga10x.bin` is
+the image for the ga10x layout. All files came from
 `NVIDIA-Linux-x86_64-580.178.04.run`:
 
 - `/lib/firmware/nvidia/580.178.04/gsp_ga10x.bin` (75028464 bytes, from the .run)
@@ -73,9 +70,8 @@ Neither ships with the 590 package. Both were extracted from
       --chip gb202 --out-dir /lib/firmware/nvidia
   ```
 
-  (the tool writes directly under `/lib/firmware/nvidia`, so it needs root;
-  extracting to a user directory and copying the files in with `sudo` also
-  works).
+  (the tool writes directly under `/lib/firmware/nvidia`; extracting to a user
+  directory and copying the files in with `sudo` also works.)
 
 - `/lib/firmware/nvidia/gb202/gsp/fmc-580.bin` (216204 bytes,
   sha256 `343dd4e5e9eb7ed8…`, same command)
@@ -95,10 +91,10 @@ ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 sh
 ```
 
 Open and close of `/dev/nvidia-rs-rmapi-gpu0` succeed; unload halts GSP cleanly
-(`GSP halted, RISCV_CPUCTL, mailbox 0`). Retries reported `result 506`, `508` and
-`50b` instead of `50a`; every run produced dmesg lines with no failure line. The raw logs
-stayed on the test host (`dmesg-gb203-gsp-boot.log`, `dmesg-gb203-compat-smi.log`);
-the lines above are the boot trail, copied verbatim.
+(`GSP halted, RISCV_CPUCTL, mailbox 0`). Retries across the session reported
+`result 50a`, `506`, `50b` and `508` with the same image and no failure line. The
+complete bring-up and teardown trail of the last run is in Appendix A,
+copied verbatim from dmesg.
 
 Stock driver was restored afterwards, each module loaded separately:
 
@@ -114,12 +110,11 @@ the session the card was on stock 590.48.01.
 
 ## Gaps
 
-1. **`gsp_abi` does not select the image on this path.** The ga10x runtime
-   states it ignores `gsp_abi` and picks the release from `driver_version`; the
-   per-chip FSP/FMC set under `nvidia/gb202/gsp/` is only what the earlier
-   `gsp_bringup` resolution asked for. Both settings boot GB203 here, but which
-   of the two the stock 580.178.04 driver uses for GB203 is still open and needs
-   REA evidence, not a default.
+1. **Which boot path GB203 should use.** With `ga10x_gsp=1` the runtime boots
+   the 580 ga10x image and ignores `gsp_abi`; with `ga10x_gsp=0` the
+   `gsp_bringup` path wants the per-chip GB20x FSP/FMC files. Both paths exist
+   in the driver, only the first was booted end-to-end, and which one stock
+   580.178.04 uses for GB203 needs REA evidence, not a default.
 2. **NVML.** With `compat_chardev_major=Y` and the stock modules unloaded,
    `/proc/driver/nvidia` exists (including `capabilities/mig/{config,monitor}`,
    which the stock 590 driver also exposes on this card) and NVML opens
@@ -136,7 +131,9 @@ the session the card was on stock 590.48.01.
 
 ## Reproduction outline
 
-Rust setup is `docs/INSTALL.md` Step 2 (pinned `1.100.0`, `x86_64-unknown-none`).
+Rust setup is `docs/INSTALL.md` Step 2: the pinned `1.100.0` toolchain with
+`rustfmt`, `clippy` and the `x86_64-unknown-none` target (the offline gate runs
+`cargo fmt`, `cargo clippy --workspace --all-targets` and `cargo test`).
 
 ```sh
 # deps: gcc make clang llvm kernel-devel elfutils-libelf-devel openssl-devel bc
@@ -160,4 +157,49 @@ sudo rmmod nvidia_rs
 echo 0000:05:00.0 | sudo tee /sys/bus/pci/drivers/nvidia/bind
 sudo udevadm control --start-exec-queue
 sudo systemctl start plasmalogin
+```
+
+
+## Appendix A: full bring-up and teardown trail (last run, `ga10x_gsp=1`)
+
+```
+nvidia_rs: /proc/driver/nvidia already exists; skipping procfs tree
+nvidia_rs: 0000:05:00.0: skipping BAR1 ReBAR expansion on SR-IOV PF/target device to preserve VF BAR1/BAR3 bridge windows
+nvidia_rs 0000:05:00.0: nvidia_rs: SR-IOV VF BARs already assigned; keeping firmware BAR1 size
+nvidia_rs 0000:05:00.0: Rust PCI/DMA preparation complete; runtime engines armed for first open
+nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=1)
+nvidia_rs 0000:05:00.0: bringup note 47530002 00000009
+nvidia_rs 0000:05:00.0: bringup note 47530001 00000001
+nvidia_rs 0000:05:00.0: ga10x: GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07) 0 0 0 0
+nvidia_rs 0000:05:00.0: streaming DMA mask raised to 47 bits (DMA leases and the coherent mask stay at 32)
+nvidia_rs 0000:05:00.0: ga10x: GSP-RM release (580.196.07 = 1, else 580.178.04) 0 0 0 0
+nvidia_rs 0000:05:00.0: ga10x: PMC_BOOT_0, GFW boot, WPR2 hi, GSP debug fuse 1b3000a1 0 0 0
+nvidia_rs 0000:05:00.0: ga10x: sysmem flush buffer programmed (dma, hi, lo) b37bf000 0 b37bf0 0
+nvidia_rs 0000:05:00.0: ga10x: gsp_ga10x.bin: .fwimage bytes, pages, runs, signature bytes 4783000 4783 24 1000
+nvidia_rs 0000:05:00.0: ga10x: LibOS args, queues (dma, PTEs, entries) b7edf000 bb700000 81 3f
+nvidia_rs 0000:05:00.0: ga10x: sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis) 4 0 10221480 0
+nvidia_rs 0000:05:00.0: ga10x: ACPI sysinfo: primary=1 dod=ffff(n=0) jt=ffff(caps=0) opt=ffff(caps=0)
+nvidia_rs 0000:05:00.0: ga10x: WPR2: start, heap, ELF, FRTS 3ee600000 3ee700000 3f6720000 3faee0000
+nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 18 f3d72200 10
+nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 20 f3d72200 18
+nvidia_rs 0000:05:00.0: ga10x: GSP-RM up: ms after booter-load, result 50b 0 0 0
+nvidia_rs 0000:05:00.0: ga10x: static info: FB length, heap base, limit, BAR1 root 3faf00000 0 3e5f1ffff 3ebf84000
+nvidia_rs 0000:05:00.0: ga10x: static info: internal client, device, subdevice, engineCaps[0] c2000005 abcd0080 abcd2080 30086202
+nvidia_rs 0000:05:00.0: ga10x: heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release) 3c6bfffff 3c6c00000 3e5e00000 0
+nvidia_rs 0000:05:00.0: ga10x: BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1) 6a102b1a 51de0ba1 0 0
+nvidia_rs 0000:05:00.0: ga10x: BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root) 10000000 3c6c00000 3c6c03000 3ebf84000
+nvidia_rs 0000:05:00.0: ga10x: GR0 context buffers: main, PM, patch, FECS event 359000 16d00 9000 10000
+nvidia_rs 0000:05:00.0: ga10x: GR0 global buffers: bundle CB, pagepool, attribute CB, RTV CB 3000 20000 3258000 80000
+nvidia_rs 0000:05:00.0: ga10x: runlists: GR0, CE2, NVDEC0, NVENC0 0 0 9 ffffffffffffffff
+nvidia_rs 0000:05:00.0: ga10x: display instmem: pa, size, rc 3ca000000 10000 0 0
+nvidia_rs 0000:05:00.0: ga10x: CE class DB (stubbed CE mask, status, error), engineCaps[0] 2 0 0 30086202
+nvidia_rs 0000:05:00.0: ga10x: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask) 0 1 d 2
+nvidia_rs 0000:05:00.0: ga10x: events: GR0, CE2, CE3 non-stall vectors, leaf registers 0 ffffffff ffffffff 3
+nvidia_rs 0000:05:00.0: ga10x: events: GSP, DISP_LOW stall vectors 9b b2 0 0
+nvidia_rs 0000:05:00.0: ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 shadow) b3463000 0 1f4 1
+nvidia_rs 0000:05:00.0: ga10x: events: stopped (interrupts, GR0 seen, posts, busy retries) 0 0 0 0
+nvidia_rs 0000:05:00.0: ga10x: events: stopped (GSP seen, DISP seen, unhandled GSP, unhandled DISP) 0 0 0 0
+nvidia_rs 0000:05:00.0: ga10x: kernel-side video memory: peak, in use at teardown, reserved 3410000 5000 1f200000 0
+nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 28 f3d72200 20
+nvidia_rs 0000:05:00.0: ga10x: unload: GSP halted, RISCV_CPUCTL, mailbox 0, 1 1 410 80000000 0
 ```
