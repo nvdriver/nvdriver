@@ -138,9 +138,15 @@ if [ -f /etc/grub.d/42_nvidia_rs ]; then
     if nv_rs_hook_differs "${NV_RS_FORM}" "${NV_RS_RELEASE}"; then
         echo "=== 1b. Withdrawing the entries of the installed ${HOOK_FORM} ${HOOK_VER} boot hook from the GRUB menu ==="
         withdraw_entries ".*"
-    elif [ "${NV_RS_FORM}" != 580 ] && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
-        echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
-        withdraw_entries ".* \\(Stage 2\\)'"
+    elif [ "${NV_RS_FORM}" != 580 ]; then
+        if grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
+            echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
+            withdraw_entries ".* \\(Stage 2\\)'"
+        elif [ -f "${NV_RS_GRUB_CFG}" ] && grep -q "nv_rs_desktop=stage2" "${NV_RS_GRUB_CFG}"; then
+            # An earlier run withdrew Stage 2 from the source but stopped before the menu was regenerated.
+            echo "=== 1b. Regenerating the GRUB menu without the withdrawn Stage 2 entry ==="
+            nv_rs_grub_update
+        fi
     fi
 fi
 
