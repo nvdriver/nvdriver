@@ -51,7 +51,7 @@ unsafe extern "C" {
         out_handle: *mut *mut c_void,
     ) -> i32;
     fn nv_rs_gsp_radix3_free(handle: *mut c_void);
-    fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void) -> i32;
+    fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_text(
@@ -453,17 +453,14 @@ impl Radix3 {
     /// Drops the image's PCI lease without freeing it, for a teardown that could not prove the falcons
     /// stopped: firmware may still read the pages, so they stay mapped, but BAR0 must not stay claimed
     /// or the slot cannot be rebound. The caller has already verified PCIe DMA quiescence.
-    fn abandon_pci(&mut self) -> bool {
+    fn abandon_pci(&mut self) {
         if self.handle.is_null() {
-            return true;
+            return;
         }
-        if unsafe { nv_rs_gsp_radix3_abandon_pci(self.handle) } != 0 {
-            return false;
-        }
+        unsafe { nv_rs_gsp_radix3_abandon_pci(self.handle) };
         self.handle = ptr::null_mut();
         self.addr = 0;
         self.bytes = 0;
-        true
     }
 }
 
@@ -4270,8 +4267,8 @@ impl Ga10xGsp {
     }
 
     /// Abandons the DMA context and the radix3 images after PCIe DMA quiescence was verified: their
-    /// PCI leases are dropped, the memory stays (a leaked image, not a freed one). Every mapping that
-    /// holds a lease must be abandoned before this reports success, or the lease keeps BAR0 claimed.
+    /// PCI leases are dropped, the memory stays (a leaked image, not a freed one). The radix3 handover
+    /// cannot fail; `false` means the DMA context could not be abandoned, so BAR0 may stay claimed.
     pub(crate) fn abandon_dma_pci(&mut self) -> bool {
         if self.dma_open {
             if self.dma.abandon_pci().is_err() {
@@ -4279,9 +4276,9 @@ impl Ga10xGsp {
             }
             self.dma_open = false;
         }
-        let radix3 = self.radix3.abandon_pci();
-        let ucodes = self.ucodes_radix3.abandon_pci();
-        radix3 && ucodes
+        self.radix3.abandon_pci();
+        self.ucodes_radix3.abandon_pci();
+        true
     }
 }
 

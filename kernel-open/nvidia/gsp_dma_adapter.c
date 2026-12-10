@@ -86,17 +86,16 @@ void nv_rs_gsp_radix3_free(void *handle)
  * nv_rs_dma_context_abandon_pci(). The caller verifies PCIe DMA quiescence
  * before calling; a handle that already lost its lease is left alone.
  */
-int nv_rs_gsp_radix3_abandon_pci(void *handle)
+void nv_rs_gsp_radix3_abandon_pci(void *handle)
 {
 	struct nv_rs_gsp_radix3 *r = handle;
 
 	if (!r)
-		return 0;
+		return;
 	if (r->pci) {
 		nv_rs_pci_put(r->pci);
 		r->pci = NULL;
 	}
-	return 0;
 }
 
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
