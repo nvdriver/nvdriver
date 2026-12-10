@@ -818,6 +818,102 @@ static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 	return cmd.status;
 }
 
+/* A display notifier whose client free GSP-RM refused cannot go back to the
+ * allocator while firmware may still own the ctxdma that binds it, but the KMS
+ * device holding the descriptor is about to be freed with it.  Park the
+ * descriptor here instead, so ownership outlives the device: the next close on
+ * the same GPU retries the client free through the same RM path and hands the
+ * buffer back once the client is gone. */
+#define NV_RS_KMS_MAX_RETAINED_BUFS 4
+struct kms_retained_buf {
+	struct nv_rs_modeset_dma_buf buf;
+	u32 gpu_id;
+	u32 h_client;
+};
+static struct kms_retained_buf kms_retained_bufs[NV_RS_KMS_MAX_RETAINED_BUFS];
+static DEFINE_MUTEX(kms_retained_lock);
+
+static void kms_retain_buf(u32 gpu_id, u32 h_client,
+			   struct nv_rs_modeset_dma_buf *buf)
+{
+	unsigned int i;
+
+	mutex_lock(&kms_retained_lock);
+	for (i = 0; i < NV_RS_KMS_MAX_RETAINED_BUFS; i++) {
+		if (kms_retained_bufs[i].buf.os_handle)
+			continue;
+		kms_retained_bufs[i].buf = *buf;
+		kms_retained_bufs[i].gpu_id = gpu_id;
+		kms_retained_bufs[i].h_client = h_client;
+		memset(buf, 0, sizeof(*buf));
+		mutex_unlock(&kms_retained_lock);
+		pr_warn("nvidia_rs_modeset: notifier buffer retained for client 0x%x\n",
+			h_client);
+		return;
+	}
+	mutex_unlock(&kms_retained_lock);
+	/* Another teardown already holds every slot.  The descriptor is the only
+	 * thing that can release this allocation, so it cannot be dropped. */
+	pr_err("nvidia_rs_modeset: no slot for the retained notifier buffer, releasing it\n");
+	nv_rs_modeset_dma_free(buf);
+}
+
+static void kms_reclaim_retained_bufs(u32 gpu_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_KMS_MAX_RETAINED_BUFS; i++) {
+		struct nv_rs_modeset_dma_buf buf = { 0 };
+		u32 h_client = 0, rc;
+
+		mutex_lock(&kms_retained_lock);
+		if (kms_retained_bufs[i].buf.os_handle &&
+		    kms_retained_bufs[i].gpu_id == gpu_id) {
+			buf = kms_retained_bufs[i].buf;
+			h_client = kms_retained_bufs[i].h_client;
+			memset(&kms_retained_bufs[i], 0,
+			       sizeof(kms_retained_bufs[i]));
+		}
+		mutex_unlock(&kms_retained_lock);
+		if (!buf.os_handle)
+			continue;
+		rc = kms_rm_free(h_client, 0, h_client);
+		if (rc != 0U) {
+			pr_warn("nvidia_rs_modeset: retained client 0x%x free rc=0x%x, buffer kept\n",
+				h_client, rc);
+			kms_retain_buf(gpu_id, h_client, &buf);
+			continue;
+		}
+		pr_info("nvidia_rs_modeset: released retained notifier buffer for client 0x%x\n",
+			h_client);
+		nv_rs_modeset_dma_free(&buf);
+	}
+}
+
+static void kms_drain_retained_bufs(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_KMS_MAX_RETAINED_BUFS; i++) {
+		struct nv_rs_modeset_dma_buf buf = { 0 };
+		u32 h_client = 0;
+
+		mutex_lock(&kms_retained_lock);
+		if (kms_retained_bufs[i].buf.os_handle) {
+			buf = kms_retained_bufs[i].buf;
+			h_client = kms_retained_bufs[i].h_client;
+			memset(&kms_retained_bufs[i], 0,
+			       sizeof(kms_retained_bufs[i]));
+		}
+		mutex_unlock(&kms_retained_lock);
+		if (!buf.os_handle)
+			continue;
+		pr_warn("nvidia_rs_modeset: releasing retained notifier buffer on unload, client 0x%x\n",
+			h_client);
+		nv_rs_modeset_dma_free(&buf);
+	}
+}
+
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
 		      u32 h_client_src, u32 h_object_src, u32 flags)
 {
@@ -1646,6 +1742,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
+	u32 client_h = 0;
 	int i;
 
 	if (!dev)
@@ -1878,20 +1975,27 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		}
 		pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n", rc, tries);
 		client_freed = rc == 0U;
+		client_h = dev->h_client;
 		dev->h_client = 0;
 	}
 	if (dev->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&dev->core_pb);
+	/* A buffer retained by an earlier failed teardown on this GPU gets its
+	 * client free retried here: the RM path is alive again and the client may
+	 * be releasable now. */
+	kms_reclaim_retained_bufs(dev->gpu_id);
 	/* The notifier ctxdma goes away with the client; the coherent buffer it
 	 * was bound to is ours and must not outlive the device.  Return it only
 	 * once the client free is confirmed: while GSP-RM still owns the client
 	 * it may also still own the ctxdma that binds this buffer, and a
-	 * recycled one could be written by the GPU behind its next owner. */
+	 * recycled one could be written by the GPU behind its next owner.  A
+	 * failed free hands the descriptor to the retained list instead, which
+	 * outlives this device and releases the buffer once the client is gone. */
 	if (dev->notify_pb.os_handle) {
 		if (client_freed)
 			nv_rs_modeset_dma_free(&dev->notify_pb);
 		else
-			pr_warn("nvidia_rs_modeset: notifier buffer kept, client free failed\n");
+			kms_retain_buf(dev->gpu_id, client_h, &dev->notify_pb);
 	}
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].crc_notifier_ready = false;
@@ -3296,9 +3400,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * -> SOR_SET_CONTROL = 0.  Leaving the SOR enabled keeps the
 		 * output clocking after the driver is gone, and a freshly booted
 		 * GSP-RM then fails to allocate the display core push buffer with
-		 * NV_ERR_TIMEOUT (0x65) when the next driver loads. */
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
+		 * NV_ERR_TIMEOUT (0x65) when the next driver loads.
+		 * Only a head that was assigned a display owns an SOR: an
+		 * unassigned one still has hw_sor == 0 from its initial state, and
+		 * writing SOR[0] there would detach whatever head currently drives
+		 * it.  hw_dpy_id survives a timed-out disable, so a retry still
+		 * detaches the SOR it was left owning. */
+		if (hs->hw_dpy_id != 0)
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
 		/* Detach window from head and issue Core UPDATE. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
@@ -8311,6 +8421,10 @@ static int __init nv_rs_modeset_init(void)
 static void __exit nv_rs_modeset_exit(void)
 {
 	nv_rs_modeset_set_callbacks(NULL);
+	/* Last owner of the buffers whose client free never confirmed: the KMS
+	 * devices are gone and the RM session is being torn down with this
+	 * unload, so nothing can reclaim them afterwards. */
+	kms_drain_retained_bufs();
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);
 		nv_rs_modeset_compat_registered = false;

@@ -2944,14 +2944,14 @@ pub(crate) fn post(
                 // else is not ours to free: `post` runs for every file, and the host-side ownership check
                 // that just rejected the free is the only authorization this path has.
                 if object == root && has_root_mirror(root, owner) {
-                    let st = free_client(&mut node.gpu_nice, root);
+                    let st = free_client(&mut node.gpu_nice, root, owner);
                     wr(top, 12, st);
                 }
                 clear_pre_unmapped_dma();
                 return;
             }
             if object == root {
-                let st = free_client(&mut node.gpu_nice, root);
+                let st = free_client(&mut node.gpu_nice, root, owner);
                 // NVOS00 status word: same offset the non-root free writes.
                 wr(top, 12, st);
             } else {
@@ -6198,7 +6198,11 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     }
 }
 #[inline(never)]
-fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) -> u32 {
+fn free_client(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    owner: u64,
+) -> u32 {
     purge_deferred_kcbs(client, 0);
     ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(client, 0);
@@ -6209,7 +6213,11 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) -
         let mut r = [None; 8];
         let mut n = 0;
         for m in table().iter() {
-            if m.used && m.class == CLASS_ROOT && m.client == client && n < 8 {
+            // Handles are per-file names, not identities: two processes can own a root with the
+            // same value, and a client freed by numeric handle travels to every GPU session that
+            // mirrors it.  Only the caller's own mirror authorizes the free, so filter by owner
+            // here rather than trusting the handle alone.
+            if m.used && m.class == CLASS_ROOT && m.client == client && m.owner == owner && n < 8 {
                 r[n] = Some(m.gpu);
                 n += 1;
             }
@@ -6431,7 +6439,7 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         let mut status = 0u32;
 
         for _ in 0..CLOSE_FREE_TRIES {
-            status = free_client(gpu_nice, c);
+            status = free_client(gpu_nice, c, owner);
             if status == 0 {
                 break;
             }
