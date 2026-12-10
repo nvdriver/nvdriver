@@ -179,9 +179,10 @@ Rust setup is `docs/INSTALL.md` Step 2: the pinned `1.100.0` toolchain with
 # images; sanitizer runtimes: libasan libubsan
 NV_RS_SKIP_LIVE=0 make modules && NV_RS_SKIP_LIVE=0 sh tools/validate_all.sh
 # require the "PASS live" step before the takeover below, not just a zero exit.
-# That step runs `sudo -n python3 tools/run_live_control.py`, so it needs a
-# passwordless sudo rule for the command (for example /etc/sudoers.d/nvdriver-rs);
-# without one the live step fails and the run must stop.
+# That step runs `sudo -n python3 tools/run_live_control.py`: it succeeds with a
+# passwordless sudo rule for the command (for example /etc/sudoers.d/nvdriver-rs)
+# or with a still-valid cached sudo credential; otherwise it fails and the run
+# must stop.
 # stage firmware from the 580.178.04 .run (see above)
 sudo systemctl stop plasmalogin
 # wait until this prints nothing (a stopped login manager needs a moment).
