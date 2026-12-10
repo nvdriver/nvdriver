@@ -23,8 +23,10 @@ GB205 work in #416.
 
 1. `make modules` on `7.0.5`: `nvidia_rs.ko` links; `check_kernel_module.py` passes
    (IBT enforced, largest stack 1008 bytes, 597 data relocations, 0 unresolved).
-2. `tools/validate_all.sh --offline`: no failures. `live` is skipped by `--offline`,
-   and `test_native_compute` skips without a V100 (see `tools/validate_all.sh`).
+2. `tools/validate_all.sh --offline`: no failures. `live` is skipped by `--offline`;
+   `test_native_compute` skips when the open-gpu-doc compute headers are absent
+   (`OPEN_GPU_DOC_COMPUTE`, default
+   `analysis/reference/open-gpu-doc/classes/compute`); set that variable to run it.
    Finding: `test_file_cleanup` needs the sanitizer runtimes (`libasan.so.8`,
    `libubsan.so.1`); they are not pulled in by the build dependencies on this
    distro. After `dnf install --nogpgcheck libasan libubsan` the step is green.
@@ -40,10 +42,13 @@ GB205 work in #416.
 
 ## Firmware
 
-Two firmware layouts were staged. The first attempt with the default
-`gsp_abi=620` failed with `-ENOENT` on `nvidia/gb202/gsp/bootloader-580.bin`
-because only the 580 image set had been extracted; after staging the FSP/FMC
-files from the same `.run`, both settings boot:
+Firmware runs in two stages: the booter/FSP stage loads the GSP-RM image into
+WPR2, then the image itself boots. The ga10x path loads
+`nvidia/<release>/gsp_ga10x.bin` as that image (`0x4783000` bytes reported by
+the loader); `nvidia/gb202/gsp/bootloader-580.bin` and `fmc-580.bin` are the
+FSP/FMC files that the separate `gsp_bringup` resolver asks for. Until those
+files were staged, the default `gsp_abi=620` stopped with `-ENOENT`; after
+staging all three, both settings boot:
 
 - `gsp_abi=580`: `GSP-RM up` result `50a` (and `506` on one retry);
 - `gsp_abi=620`: `GSP-RM up` result `50b` (and `508` on one retry).
@@ -63,10 +68,14 @@ Neither ships with the 590 package. Both were extracted from
   sha256 `462a0e0941f151a1…`), extracted with
 
   ```sh
-  python3 tools/extract_gsp_boot_ucode.py \
+  sudo python3 tools/extract_gsp_boot_ucode.py \
       --rm-object /tmp/nv580/kernel-open/nvidia/nv-kernel.o_binary \
       --chip gb202 --out-dir /lib/firmware/nvidia
   ```
+
+  (the tool writes directly under `/lib/firmware/nvidia`, so it needs root;
+  extracting to a user directory and copying the files in with `sudo` also
+  works).
 
 - `/lib/firmware/nvidia/gb202/gsp/fmc-580.bin` (216204 bytes,
   sha256 `343dd4e5e9eb7ed8…`, same command)
@@ -135,9 +144,20 @@ Rust setup is `docs/INSTALL.md` Step 2 (pinned `1.100.0`, `x86_64-unknown-none`)
 make modules && sh tools/validate_all.sh --offline
 # stage firmware from the 580.178.04 .run (see above)
 sudo systemctl stop plasmalogin
-# wait until fuser /dev/dri/card0 /dev/nvidia* prints nothing
-sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia
-sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:05:00.0 gsp_abi=580
-sudo python3 -c 'import os; os.close(os.open("/dev/nvidia-rs-rmapi-gpu0", os.O_RDWR))'
+# wait until this prints nothing (a stopped login manager needs a moment):
+sudo fuser /dev/nvidia* /dev/dri/card0
+sudo udevadm settle --timeout=10
+sudo udevadm control --stop-exec-queue
+# detach the stock module without unloading it; udev must not re-bind it
+echo 0000:05:00.0 | sudo tee /sys/bus/pci/drivers/nvidia/unbind
+sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:05:00.0 gsp_abi=620
+# arm the first open; a timeout cannot release a task stuck in uninterruptible
+# kernel sleep, so if this hangs, stop GPU work and power cycle the host
+timeout 20 sudo python3 -c 'import os; os.close(os.open("/dev/nvidia-rs-rmapi-gpu0", os.O_RDWR))'
 sudo dmesg | tail -40
+# restore
+sudo rmmod nvidia_rs
+echo 0000:05:00.0 | sudo tee /sys/bus/pci/drivers/nvidia/bind
+sudo udevadm control --start-exec-queue
+sudo systemctl start plasmalogin
 ```
