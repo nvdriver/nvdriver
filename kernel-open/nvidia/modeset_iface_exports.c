@@ -365,12 +365,22 @@ struct nv_rs_retained_dma {
 	struct list_head link;
 };
 
+/* One failed teardown parks at most ten buffers (core push buffer, notifier, and a CRC notifier and
+ * a window push buffer per head), so the budget covers a run of failed teardowns across several
+ * devices.  Like the DMA quarantine budget this fails closed: once it is exhausted a buffer is no
+ * longer parked, it stays allocated and unreachable, which is what the alternative -- handing it
+ * back to the allocator while the firmware may still write through it -- was ruled out for.  The
+ * count is read and written under `nv_rs_retained_dma_lock` only. */
+#define NV_RS_MODESET_MAX_RETAINED 128U
+
 static LIST_HEAD(nv_rs_retained_dma_list);
 static DEFINE_MUTEX(nv_rs_retained_dma_lock);
+static unsigned int nv_rs_retained_dma_count;
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
 	struct nv_rs_retained_dma *r;
+	bool parked = false;
 
 	if (!buf || !buf->os_handle)
 		return;
@@ -382,25 +392,32 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 		       h_client);
 		return;
 	}
-	r->buf = *buf;
-	r->gpu_id = gpu_id;
-	r->h_client = h_client;
-	memset(buf, 0, sizeof(*buf));
 	mutex_lock(&nv_rs_retained_dma_lock);
-	list_add_tail(&r->link, &nv_rs_retained_dma_list);
+	if (nv_rs_retained_dma_count < NV_RS_MODESET_MAX_RETAINED) {
+		nv_rs_retained_dma_count++;
+		r->buf = *buf;
+		r->gpu_id = gpu_id;
+		r->h_client = h_client;
+		list_add_tail(&r->link, &nv_rs_retained_dma_list);
+		/* The descriptor is only cleared once its copy is on the list: an
+		 * unparked buffer keeps its handle, so the leak stays visible. */
+		memset(buf, 0, sizeof(*buf));
+		parked = true;
+	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
+	if (!parked) {
+		pr_err("nvidia_rs: no room to park a buffer of client 0x%x, keeping it alive\n",
+		       h_client);
+		kfree(r);
+		return;
+	}
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
-	struct {
-		u32 h_client;
-		u32 status;
-	} done[8];
 	LIST_HEAD(todo);
 	struct nv_rs_retained_dma *r, *tmp;
-	unsigned int ndone = 0;
 	u32 released = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
@@ -412,60 +429,49 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
-	list_for_each_entry_safe(r, tmp, &todo, link) {
-		u32 status = 0xffffU;
-		bool known = false;
-		unsigned int i;
+	/* One free covers the whole client, so the retry runs client by client: each pass takes
+	 * one distinct handle out of `todo`, sends it to the firmware once and settles every buffer
+	 * parked for it.  A client whose free is refused goes back on the parked list, but this
+	 * pass has already moved on to the next handle, so a client that keeps failing cannot keep
+	 * another one from being retried. */
+	while (!list_empty(&todo)) {
+		struct nv_rs_rm_free_cmd cmd;
+		u32 h_client;
+		bool freed;
 
-		for (i = 0; i < ndone; i++) {
-			if (done[i].h_client == r->h_client) {
-				status = done[i].status;
-				known = true;
-				break;
-			}
-		}
-		if (!known) {
-			struct nv_rs_rm_free_cmd cmd;
+		r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
+		h_client = r->h_client;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.op = NV_RS_RM_OP_FREE;
+		cmd.h_root = h_client;
+		cmd.h_old = h_client;
+		/* The kernel RM op leaves the word untouched when the node is not
+		 * usable, so only a status the free itself wrote may confirm it. */
+		cmd.status = 0xffffU;
+		nv_rs_modeset_op(NULL, &cmd);
+		freed = cmd.status == 0U;
+		if (!freed)
+			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
+				h_client, cmd.status);
 
-			if (ndone == ARRAY_SIZE(done)) {
-				/* More clients parked than this pass tracks; leave the rest
-				 * for the next open rather than send unverified frees. */
-				list_del(&r->link);
+		list_for_each_entry_safe(r, tmp, &todo, link) {
+			if (r->h_client != h_client)
+				continue;
+			list_del(&r->link);
+			if (!freed) {
 				mutex_lock(&nv_rs_retained_dma_lock);
 				list_add_tail(&r->link, &nv_rs_retained_dma_list);
 				mutex_unlock(&nv_rs_retained_dma_lock);
 				continue;
 			}
-			memset(&cmd, 0, sizeof(cmd));
-			cmd.op = NV_RS_RM_OP_FREE;
-			cmd.h_root = r->h_client;
-			cmd.h_old = r->h_client;
-			/* The kernel RM op leaves the word untouched when the node is
-			 * not usable, so only a status the free itself wrote may
-			 * confirm it. */
-			cmd.status = 0xffffU;
-			nv_rs_modeset_op(NULL, &cmd);
-			status = cmd.status;
-			done[ndone].h_client = r->h_client;
-			done[ndone].status = status;
-			ndone++;
-		}
-		list_del(&r->link);
-		if (status != 0U) {
-			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
-				r->h_client, status);
+			pr_info("nvidia_rs: released the parked buffer of client 0x%x\n", h_client);
 			mutex_lock(&nv_rs_retained_dma_lock);
-			list_add_tail(&r->link, &nv_rs_retained_dma_list);
+			nv_rs_retained_dma_count--;
 			mutex_unlock(&nv_rs_retained_dma_lock);
-			continue;
+			nv_rs_modeset_dma_free(&r->buf);
+			kfree(r);
+			released++;
 		}
-		/* One free covers the whole client, so every buffer parked for it
-		 * shares the verdict.  The frees are deduplicated through `done`. */
-		pr_info("nvidia_rs: released the parked buffer of client 0x%x\n",
-			r->h_client);
-		nv_rs_modeset_dma_free(&r->buf);
-		kfree(r);
-		released++;
 	}
 
 	return released;
@@ -475,10 +481,16 @@ void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
 	struct nv_rs_retained_dma *r, *tmp;
+	unsigned int drained;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
+	drained = nv_rs_retained_dma_count;
+	nv_rs_retained_dma_count = 0;
 	mutex_unlock(&nv_rs_retained_dma_lock);
+
+	if (drained)
+		pr_warn("nvidia_rs: draining %u parked buffer(s), the GPU is gone\n", drained);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
