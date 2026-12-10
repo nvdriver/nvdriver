@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -551,14 +552,113 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfile: Optional[str] = None) -> str:
+def build_vfio_device_arg(
+    bdf: str,
+    bus: str,
+    *,
+    rombar_off: bool = False,
+    romfile: Optional[str] = None,
+    addr: Optional[str] = None,
+    multifunction: bool = False,
+) -> str:
     """Constructs the QEMU `-device vfio-pci,...` argument."""
     parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
+    if addr:
+        parts.append(f"addr={addr}")
+    if multifunction:
+        parts.append("multifunction=on")
     if rombar_off:
         parts.append("rombar=0")
     if romfile:
         parts.append(f"romfile={romfile.replace(',', ',,')}")
     return ",".join(parts)
+
+
+def _aml_pkg_length(payload_len: int) -> bytes:
+    """Encode an ACPI AML PkgLength covering `payload_len` + the PkgLength itself."""
+    if payload_len + 1 <= 0x3F:
+        return bytes([payload_len + 1])
+    if payload_len + 2 <= 0xFFF:
+        total = payload_len + 2
+        return bytes([0x40 | (total & 0x0F), (total >> 4) & 0xFF])
+    if payload_len + 3 <= 0xFFFFF:
+        total = payload_len + 3
+        return bytes([0x80 | (total & 0x0F), (total >> 4) & 0xFF, (total >> 12) & 0xFF])
+    total = payload_len + 4
+    return bytes([0xC0 | (total & 0x0F), (total >> 4) & 0xFF, (total >> 12) & 0xFF, (total >> 20) & 0xFF])
+
+
+def _aml_nameseg(seg: str) -> bytes:
+    if len(seg) > 4 or not seg.isascii():
+        raise ValueError(f"invalid ACPI NameSeg: {seg!r}")
+    return seg.upper().ljust(4, "_").encode("ascii")
+
+
+def _aml_method(name: str, arg_count: int, body: bytes) -> bytes:
+    inner = _aml_nameseg(name) + bytes([arg_count & 0x07]) + body
+    return b"\x14" + _aml_pkg_length(len(inner)) + inner
+
+
+def build_pr3_ssdt_aml(root_port_dev: int = 0x1C, root_port_fn: int = 0) -> bytes:
+    """Build a valid ACPI SSDT attaching a _PR3 PowerResource + _S0W(4)/_DSW to a q35 root port.
+
+    QEMU q35 names PCIe root ports on PCI0 as `S%.02X` where byte = (dev << 3) | fn.
+    For `dev=0x1c, fn=0`, `devfn=0xe0`, so the ACPI path is `\\_SB_.PCI0.SE0_`.
+    """
+    devfn = ((root_port_dev & 0x1F) << 3) | (root_port_fn & 0x07)
+    rp_seg = f"S{devfn:02X}"
+    rp_path = b"\x5c\x2f\x03" + _aml_nameseg("_SB") + _aml_nameseg("PCI0") + _aml_nameseg(rp_seg)
+
+    # External(\_SB.PCI0.Sxx, DeviceObj, 0)
+    ext_op = b"\x15" + rp_path + b"\x06\x00"
+
+    # PowerResource(PR3P, 0x00, 0x0000) { Name(PSTA, 1); _STA; _ON; _OFF }
+    psta = b"\x08" + _aml_nameseg("PSTA") + b"\x01"
+    m_sta = _aml_method("_STA", 0, b"\xA4" + _aml_nameseg("PSTA"))
+    m_on = _aml_method("_ON", 0, b"\x70\x01" + _aml_nameseg("PSTA"))
+    m_off = _aml_method("_OFF", 0, b"\x70\x00" + _aml_nameseg("PSTA"))
+    pr_inner = _aml_nameseg("PR3P") + b"\x00\x00\x00" + psta + m_sta + m_on + m_off
+    pr_res = b"\x5B\x84" + _aml_pkg_length(len(pr_inner)) + pr_inner
+
+    pkg_inner = b"\x01" + _aml_nameseg("PR3P")
+    pkg = b"\x12" + _aml_pkg_length(len(pkg_inner)) + pkg_inner
+    name_pr0 = b"\x08" + _aml_nameseg("_PR0") + pkg
+    name_pr3 = b"\x08" + _aml_nameseg("_PR3") + pkg
+    m_s0w = _aml_method("_S0W", 0, b"\xA4\x0A\x04")
+    m_dsw = _aml_method("_DSW", 3, b"")
+
+    scope_inner = rp_path + pr_res + name_pr0 + name_pr3 + m_s0w + m_dsw
+    scope_op = b"\x10" + _aml_pkg_length(len(scope_inner)) + scope_inner
+    aml_body = ext_op + scope_op
+
+    total_len = 36 + len(aml_body)
+    hdr = bytearray(
+        struct.pack(
+            "<4sIBB6s8sI4sI",
+            b"SSDT",
+            total_len,
+            2,
+            0,
+            b"NVRS  ",
+            b"NVRSPR3 ",
+            1,
+            b"NVRS",
+            1,
+        )
+    )
+    table = bytes(hdr) + aml_body
+    checksum = (-sum(table)) & 0xFF
+    hdr[9] = checksum
+    return bytes(hdr) + aml_body
+
+
+def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
+    """Return non-GPU sibling functions in the same IOMMU group/slot (e.g. .1 HDA audio)."""
+    iommu_dir = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+    if not iommu_dir.is_dir():
+        return []
+    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+    return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
@@ -583,7 +683,31 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def stage_stock_kmods(stock_kmods_dir: Path, dst_dir: Path) -> bool:
+    """Stage `nvidia.ko` (and optional `nvidia-uvm.ko`) from a host directory into `dst_dir`."""
+    if not stock_kmods_dir.is_dir():
+        return False
+    nvidia_ko = resolve_host_kmod(stock_kmods_dir, "nvidia.ko")
+    if nvidia_ko is None:
+        return False
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    stage_kmod(nvidia_ko, dst_dir, "nvidia")
+    uvm_ko = resolve_host_kmod(stock_kmods_dir, "nvidia-uvm.ko")
+    if uvm_ko is not None:
+        stage_kmod(uvm_ko, dst_dir, "nvidia-uvm")
+    return True
+
+
+def build_initramfs(
+    guest_cmd: str,
+    extra_modparams: str,
+    driver: str,
+    out_dir: Path,
+    initramfs_path: Path,
+    mount_block: str = "",
+    stage_virtio: bool = False,
+    stock_kmods_dir: Optional[Path] = None,
+) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -633,14 +757,25 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
+    staged_stock = False
+    if driver == "stock" and stock_kmods_dir is not None:
+        staged_stock = stage_stock_kmods(stock_kmods_dir, fs / "kmods/stock")
+        if not staged_stock:
+            raise FileNotFoundError(
+                f"--stock-kmods-dir {stock_kmods_dir} does not contain nvidia.ko (or compressed .ko.zst/.ko.xz/.ko.gz)"
+            )
 
     if driver == "stock":
+        if staged_stock:
+            stock_dir_init = 'STOCK_DIR="/kmods/stock"'
+        else:
+            stock_dir_init = f"""STOCK_DIR="/repo/target/stock-580-kmods"
+[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms" """.rstrip()
         load_block = f"""
-STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
-[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
+{stock_dir_init}
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
-insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
+( [ ! -f "$STOCK_DIR/nvidia-uvm.ko" ] || insmod "$STOCK_DIR/nvidia-uvm.ko" ) && \\
 echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
 mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null || true
 i=0
@@ -767,7 +902,11 @@ echo "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
-poweroff -f
+if dmesg | grep -q 'Waking up from system sleep state S3'; then
+    reboot -f
+else
+    poweroff -f
+fi
 """
     init_path = fs / "init"
     init_path.write_text(init_script)
@@ -844,6 +983,8 @@ def build_qemu_cmd(
     cpu: str | None = None,
     rombar_off: bool = False,
     romfile: Optional[str] = None,
+    acpi_ssdt: Optional[Path] = None,
+    companions: Optional[Dict[str, List[str]]] = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -860,26 +1001,65 @@ def build_qemu_cmd(
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
+    if acpi_ssdt is not None:
+        qemu_cmd += ["-acpitable", f"file={acpi_ssdt}"]
+    comp_map = companions or {}
     if len(bdfs) >= 2:
         # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
         # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
+        rp_arg = "pcie-root-port,id=rp0,slot=1,chassis=1"
+        if acpi_ssdt is not None:
+            rp_arg += ",bus=pcie.0,addr=1c.0"
         qemu_cmd += [
-            "-device", "pcie-root-port,id=rp0,slot=1,chassis=1",
+            "-device", rp_arg,
             "-device", "x3130-upstream,id=sw_up,bus=rp0",
         ]
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
+            bus_id = f"sw_dn{idx}"
+            comps = comp_map.get(bdf, [])
             qemu_cmd += [
-                "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", f"xio3130-downstream,id={bus_id},bus=sw_up,slot={slot},chassis={slot + 1}",
+                "-device", build_vfio_device_arg(
+                    bdf,
+                    bus_id,
+                    rombar_off=rombar_off,
+                    romfile=romfile,
+                    addr="0x00.0" if comps else None,
+                    multifunction=bool(comps),
+                ),
             ]
+            for comp in comps:
+                fn = int(comp.rsplit(".", 1)[1], 16)
+                qemu_cmd += [
+                    "-device",
+                    build_vfio_device_arg(comp, bus_id, addr=f"0x00.{fn}"),
+                ]
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
+            rp_id = f"rp{idx}"
+            rp_arg = f"pcie-root-port,id={rp_id},slot={slot},chassis={slot}"
+            if acpi_ssdt is not None and idx == 0:
+                rp_arg += ",bus=pcie.0,addr=1c.0"
+            comps = comp_map.get(bdf, [])
             qemu_cmd += [
-                "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", rp_arg,
+                "-device", build_vfio_device_arg(
+                    bdf,
+                    rp_id,
+                    rombar_off=rombar_off,
+                    romfile=romfile,
+                    addr="0x00.0" if comps else None,
+                    multifunction=bool(comps),
+                ),
             ]
+            for comp in comps:
+                fn = int(comp.rsplit(".", 1)[1], 16)
+                qemu_cmd += [
+                    "-device",
+                    build_vfio_device_arg(comp, rp_id, addr=f"0x00.{fn}"),
+                ]
     qemu_cmd += [
         "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
@@ -1129,6 +1309,31 @@ def main() -> int:
     ap.add_argument("--romfile", default=None, help="Optional dumped VBIOS ROM file passed via romfile=<path> to QEMU vfio-pci")
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
+        "--stock-kmods-dir",
+        default=os.environ.get("NV_RS_STOCK_KMODS_DIR"),
+        help="Directory holding stock nvidia.ko / nvidia-uvm.ko (or .ko.zst/.xz/.gz) for --driver stock",
+    )
+    ap.add_argument(
+        "--acpi-pr3",
+        action="store_true",
+        help="Inject a synthetic ACPI SSDT with _PR3/_PR0/_S0W/_DSW on root port 00:1c.0 for guest RTD3 testing",
+    )
+    ap.add_argument(
+        "--with-companions",
+        action="store_true",
+        help="Pass through same-slot IOMMU companion functions (e.g. .1 HDA audio) as multifunction VFIO devices",
+    )
+    ap.add_argument(
+        "--report-out",
+        default=None,
+        help="Override path for JSON result report (default: reports/vfio-guest-<tag>.json)",
+    )
+    ap.add_argument(
+        "--log-out",
+        default=None,
+        help="Override path for serial log (default: reports/vfio-guest-<tag>.log)",
+    )
+    ap.add_argument(
         "--cmd",
         default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
@@ -1147,8 +1352,10 @@ def main() -> int:
     out_dir = OUT / tag
     out_dir.mkdir(parents=True, exist_ok=True)
     initramfs_path = out_dir / "initramfs.cpio.gz"
-    log_out = ROOT / f"reports/vfio-guest-{tag}.log"
-    report_out = ROOT / f"reports/vfio-guest-{tag}.json"
+    log_out = Path(args.log_out) if args.log_out else ROOT / f"reports/vfio-guest-{tag}.log"
+    report_out = Path(args.report_out) if args.report_out else ROOT / f"reports/vfio-guest-{tag}.json"
+    log_out.parent.mkdir(parents=True, exist_ok=True)
+    report_out.parent.mkdir(parents=True, exist_ok=True)
 
     mount_lines = []
     extra_args = []
@@ -1173,9 +1380,27 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
+    companions: Dict[str, List[str]] = {}
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+        if args.with_companions:
+            companions[bdf] = companion_bdfs_for(bdf)
+    stock_kmods_dir = Path(args.stock_kmods_dir) if args.stock_kmods_dir else None
+    build_initramfs(
+        args.cmd,
+        args.modparams,
+        args.driver,
+        out_dir,
+        initramfs_path,
+        mount_block,
+        bool(args.extra_blk),
+        stock_kmods_dir=stock_kmods_dir,
+    )
+
+    acpi_ssdt: Optional[Path] = None
+    if args.acpi_pr3:
+        acpi_ssdt = out_dir / "pr3-ssdt.aml"
+        acpi_ssdt.write_bytes(build_pr3_ssdt_aml())
 
     hole64_gb = hole64_gb_for(bdfs)
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
@@ -1189,6 +1414,8 @@ def main() -> int:
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
+        acpi_ssdt=acpi_ssdt,
+        companions=companions,
     )
 
     t0 = time.monotonic()

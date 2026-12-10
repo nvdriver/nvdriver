@@ -530,6 +530,63 @@ class BuildQemuCmdTests(unittest.TestCase):
         )
         self.assertLess(cmd.index("-drive"), cmd.index("-kernel"))
 
+    def test_acpi_pr3_and_companions_wire_root_port_and_multifunction(self) -> None:
+        ssdt = Path("/tmp/test-pr3.aml")
+        cmd = self._cmd(
+            ["0000:01:00.0"],
+            acpi_ssdt=ssdt,
+            companions={"0000:01:00.0": ["0000:01:00.1"]},
+        )
+        joined = " ".join(cmd)
+        self.assertIn(f"-acpitable file={ssdt}", joined)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=1c.0", joined)
+        self.assertIn("vfio-pci,host=0000:01:00.0,bus=rp0,addr=0x00.0,multifunction=on", joined)
+        self.assertIn("vfio-pci,host=0000:01:00.1,bus=rp0,addr=0x00.1", joined)
+
+
+class AcpiPr3AndStockKmodsTests(unittest.TestCase):
+    def test_pr3_ssdt_aml_has_valid_checksum_and_methods(self) -> None:
+        import struct
+
+        aml = vfio.build_pr3_ssdt_aml(root_port_dev=0x1C, root_port_fn=0)
+        sig, length, rev, _csum, oem_id, oem_tid, _rev, cid, _crev = struct.unpack_from(
+            "<4sIBB6s8sI4sI", aml, 0
+        )
+        self.assertEqual(sig, b"SSDT")
+        self.assertEqual(length, len(aml))
+        self.assertEqual(rev, 2)
+        self.assertEqual(oem_id, b"NVRS  ")
+        self.assertEqual(oem_tid, b"NVRSPR3 ")
+        self.assertEqual(cid, b"NVRS")
+        self.assertEqual(sum(aml) & 0xFF, 0)
+        for token in (b"SE0_", b"PR3P", b"PSTA", b"_PR0", b"_PR3", b"_S0W", b"_DSW", b"_STA", b"_ON_", b"_OFF"):
+            self.assertIn(token, aml)
+
+    def test_companion_bdfs_for_returns_non_gpu_siblings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sys_root = Path(td)
+            iommu = sys_root / "bus/pci/devices/0000:01:00.0/iommu_group/devices"
+            iommu.mkdir(parents=True)
+            (iommu / "0000:01:00.0").mkdir()
+            (iommu / "0000:01:00.1").mkdir()
+            self.assertEqual(
+                vfio.companion_bdfs_for("0000:01:00.0", sys_root=sys_root),
+                ["0000:01:00.1"],
+            )
+
+    def test_stage_stock_kmods_decompresses_gzip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src"
+            dst_dir = Path(td) / "dst"
+            src_dir.mkdir()
+            with gzip.open(src_dir / "nvidia.ko.gz", "wb") as gz:
+                gz.write(b"NVKO")
+            with gzip.open(src_dir / "nvidia-uvm.ko.gz", "wb") as gz:
+                gz.write(b"UVMKO")
+            self.assertTrue(vfio.stage_stock_kmods(src_dir, dst_dir))
+            self.assertEqual((dst_dir / "nvidia.ko").read_bytes(), b"NVKO")
+            self.assertEqual((dst_dir / "nvidia-uvm.ko").read_bytes(), b"UVMKO")
+
 
 class StockLoadBlockTests(unittest.TestCase):
     def test_drm_insmod_is_best_effort(self) -> None:
