@@ -15,17 +15,19 @@ The raw transcript is in
 - `libcuda.so.1`: `cuInit` → 0, `cuDeviceGet` → 0, `cuCtxCreate_v2` → 0,
   `cuMemAlloc_v2` (1 MiB) → 0, `cuMemFree_v2` → 0, `cuCtxDestroy_v2` → 0.
 
-The stock modules were confirmed gone (`lsmod | grep -c '^nvidia '` → 0), so the
-ioctls went to `nvidia_rs`; the `/dev/nvidia*` nodes supplied the surface.
+The stock modules were confirmed gone (`lsmod | grep -c '^nvidia '` → 0) and the
+`/dev/nvidia*` nodes existed, which is consistent with `nvidia_rs` serving the
+sockets. This transcript does not prove per-ioctl routing: without a trace of the
+handler, the attribution of each answer to `nvidia_rs` is an inference.
 
 ## Caveats
 
-- The module logged `/proc/driver/nvidia already exists; skipping procfs tree`
-  because the stock driver had created that tree before it was removed. NVML
-  reported `590.48.01`; whether the version string came from a leftover proc
-  entry rather than from the module's own registry path is unresolved. The
-  value-bearing queries (memory, clocks, temperature) came back with data, so
-  the ioctl path served them.
+- The module logged `/proc/driver/nvidia already exists; skipping procfs tree`.
+  The tree was present before this run; this transcript does not establish which
+  driver created it. NVML reported `590.48.01`; whether the version string came
+  from that leftover tree rather than from the module's own registry path is
+  unresolved. The value-bearing queries (memory, clocks, temperature) came back
+  with data, so an ioctl path served them.
 - `nvidia-smi` was run as root; non-root behavior was not tested.
 - `nvidia_rs_drm` was not loaded for this run (its `drm_ttm_helper` dependency
   needs `modprobe`, not `insmod`), so no display result is claimed here.
