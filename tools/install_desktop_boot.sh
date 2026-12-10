@@ -134,19 +134,27 @@ withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
 # refuses what this install puts in place of a module it shares (it checks the bridge's release; a 615 hook refuses
 # Stage 2). They are withdrawn from the menu first, before any module, hook or rule changes: if this fails or is
 # interrupted the earlier install stays complete, and once it succeeded no menu offers an entry its hook would refuse.
-if [ -f /etc/grub.d/42_nvidia_rs ]; then
-    if nv_rs_hook_differs "${NV_RS_FORM}" "${NV_RS_RELEASE}"; then
+# The published menu is checked too: an interrupted run (or uninstall) may have changed or removed the source without
+# regenerating the menu, which then still offers entries the hook installed below would refuse.
+published_has() { # published_has PATTERN: the generated menu boots an entry matching PATTERN
+    [ -f "${NV_RS_GRUB_CFG}" ] && grep -q "$1" "${NV_RS_GRUB_CFG}"
+}
+if nv_rs_hook_differs "${NV_RS_FORM}" "${NV_RS_RELEASE}"; then
+    if [ -f /etc/grub.d/42_nvidia_rs ]; then
         echo "=== 1b. Withdrawing the entries of the installed ${HOOK_FORM} ${HOOK_VER} boot hook from the GRUB menu ==="
         withdraw_entries ".*"
-    elif [ "${NV_RS_FORM}" != 580 ]; then
-        if grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
-            echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
-            withdraw_entries ".* \\(Stage 2\\)'"
-        elif [ -f "${NV_RS_GRUB_CFG}" ] && grep -q "nv_rs_desktop=stage2" "${NV_RS_GRUB_CFG}"; then
-            # An earlier run withdrew Stage 2 from the source but stopped before the menu was regenerated.
-            echo "=== 1b. Regenerating the GRUB menu without the withdrawn Stage 2 entry ==="
-            nv_rs_grub_update
-        fi
+    elif published_has "nv_rs_desktop="; then
+        echo "=== 1b. Regenerating the GRUB menu without the entries of the installed ${HOOK_FORM} ${HOOK_VER} hook ==="
+        nv_rs_grub_update
+    fi
+elif [ "${NV_RS_FORM}" != 580 ]; then
+    if [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
+        echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
+        withdraw_entries ".* \\(Stage 2\\)'"
+    elif published_has "nv_rs_desktop=stage2"; then
+        # The source no longer offers Stage 2 (withdrawn or removed by an interrupted run) but the menu still does.
+        echo "=== 1b. Regenerating the GRUB menu without the stale Stage 2 entry ==="
+        nv_rs_grub_update
     fi
 fi
 

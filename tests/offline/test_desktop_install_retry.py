@@ -1,4 +1,4 @@
-"""A 615 install retried after an earlier run stopped between withdrawing Stage 2 and regenerating the menu."""
+"""A 615 install over a GRUB menu that an interrupted run left with a stale Stage 2 entry."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -34,12 +34,14 @@ update-grub() {
     local n hook
     n=$(( $(cat /work/update-count 2>/dev/null || echo 0) + 1 ))
     echo "$n" > /work/update-count
-    if grep -q EARLIER_HOOK /usr/local/sbin/nvidia-rs-boot.sh; then hook=earlier; else hook=new; fi
+    if [ ! -f /usr/local/sbin/nvidia-rs-boot.sh ]; then hook=missing
+    elif grep -q EARLIER_HOOK /usr/local/sbin/nvidia-rs-boot.sh; then hook=earlier; else hook=new; fi
     echo "update-grub $n hook=$hook" >> /work/ops
     if [ "$n" = "${FAIL_UPDATE_AT:-0}" ]; then
         return 1
     fi
-    { echo "menuentry Ubuntu {}"; tail -n +4 /etc/grub.d/42_nvidia_rs; } > /boot/grub/grub.cfg
+    { echo "menuentry Ubuntu {}"; [ ! -f /etc/grub.d/42_nvidia_rs ] || tail -n +4 /etc/grub.d/42_nvidia_rs; } \
+        > /boot/grub/grub.cfg
 }
 findmnt() {
     case "$*" in
@@ -66,10 +68,11 @@ HEADER = "#!/bin/sh\nexec tail -n +3 $0\n# Managed by tools/install_desktop_boot
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopInstallRetryTests(unittest.TestCase):
-    def retry(self, fail_update_at=0):
-        """Run the installer on the state an interrupted earlier run left: /etc/grub.d/42_nvidia_rs already without
-        Stage 2 (the filtered source was moved into place), /boot/grub/grub.cfg still offering it (the menu was not
-        regenerated), and the installed boot hook still the earlier 615.71.09 one."""
+    def retry(self, fail_update_at=0, after_uninstall=False):
+        """Run the installer on the state an interrupted earlier run left, with /boot/grub/grub.cfg still offering
+        Stage 2 (the menu was not regenerated). By default an interrupted install: /etc/grub.d/42_nvidia_rs already
+        without Stage 2 (the filtered source was moved into place) and the earlier 615.71.09 hook installed. With
+        after_uninstall, an interrupted uninstall: the source and the hook are both gone."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             for directory in ("tools", "etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
@@ -86,10 +89,12 @@ class DesktopInstallRetryTests(unittest.TestCase):
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/os-release").write_text("ID=ubuntu\nID_LIKE=debian\n")
             (work / "etc/default/grub").write_text("GRUB_TIMEOUT=5\n")
-            (work / "etc/grub.d/42_nvidia_rs").write_text(HEADER + STAGE1 + "\n")
+            if not after_uninstall:
+                (work / "etc/grub.d/42_nvidia_rs").write_text(HEADER + STAGE1 + "\n")
             (work / "boot/grub/grub.cfg").write_text("menuentry Ubuntu {}\n" + STAGE1 + "\n" + STAGE2)
-            (work / "sbin/nvidia-rs-boot.sh").write_text(
-                f"#!/usr/bin/env bash\n# EARLIER_HOOK\nFORM=615\nDRIVER_VER={RELEASE}\n")
+            if not after_uninstall:
+                (work / "sbin/nvidia-rs-boot.sh").write_text(
+                    f"#!/usr/bin/env bash\n# EARLIER_HOOK\nFORM=615\nDRIVER_VER={RELEASE}\n")
             (work / "hooks.sh").write_text(HOOKS)
             result = subprocess.run(
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
@@ -129,6 +134,17 @@ class DesktopInstallRetryTests(unittest.TestCase):
         self.assertLess(ops.index("update-grub 1 hook=earlier"), self.first_module_replacement(ops), ops)
         self.assertIn("update-grub 2 hook=new", ops, ops)
         self.assertNotIn("nv_rs_desktop=stage2", menu)
+
+    def test_missing_source_after_an_interrupted_uninstall(self):
+        # The source and the hook are gone, the menu still offers Stage 2: regenerated before any replacement, and a
+        # failing final publisher leaves no Stage 2 entry behind either.
+        for fail_update_at in (0, 2):
+            with self.subTest(fail_update_at=fail_update_at):
+                result, ops, menu = self.retry(fail_update_at, after_uninstall=True)
+                self.assertEqual(result.returncode == 0, fail_update_at == 0, result.stdout + result.stderr)
+                self.assertIn("update-grub 1 hook=missing", ops, ops)
+                self.assertLess(ops.index("update-grub 1 hook=missing"), self.first_module_replacement(ops), ops)
+                self.assertNotIn("nv_rs_desktop=stage2", menu)
 
     def test_failed_early_regeneration_replaces_nothing(self):
         result, ops, menu = self.retry(fail_update_at=1)
