@@ -85,7 +85,7 @@ nv_rs_desktop_release() { # nv_rs_desktop_release KVER
         "${NV_RS_RELEASE_615}") NV_RS_FORM=615 ;;
         *)
             echo "error: driver release '${NV_RS_RELEASE}' is not supported by the nvidia_rs desktop" \
-                "(580.x or ${NV_RS_RELEASE_615})" >&2
+                "(580.x or ${NV_RS_RELEASE_615}); for the 580 Stage 2 stack alone set NV_RS_DRIVER_VERSION=580.178.04" >&2
             return 1
             ;;
     esac
@@ -188,9 +188,24 @@ NV_RS_RUNIT_HOOK=/etc/runit/core-services/99-nvidia-rs-boot.sh
 nv_rs_desktop_lock() {
     exec 9> /run/nvidia-rs-desktop.lock || return 1
     if ! flock -n 9; then
-        echo "error: another install_desktop_boot.sh / uninstall_desktop_boot.sh is running" >&2
+        echo "error: another install_desktop_boot.sh / uninstall_desktop_boot.sh / reload_stage1.sh is running" >&2
         return 1
     fi
+}
+
+NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
+# Prints the form the installed boot hook loads and, for 615, its release ("580 " or "615 615.71.09"); nothing
+# without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes with printf %q (FORM=
+# and, for 615, DRIVER_VER=); the hook is never executed. A hook without FORM= was written by the 580-only scripts.
+nv_rs_hook_release() {
+    local form ver=""
+    [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
+    form="$(sed -n 's/^FORM=\([0-9][0-9]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
+    form="${form:-580}"
+    if [ "${form}" = 615 ]; then
+        ver="$(sed -n 's/^DRIVER_VER=\([0-9][0-9.]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
+    fi
+    printf '%s %s\n' "${form}" "${ver}"
 }
 
 nv_rs_init_system() { # prints systemd or runit

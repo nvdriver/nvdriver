@@ -18,6 +18,7 @@ MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 # shellcheck source=tools/desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
+nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
 if [ "${NV_RS_FORM}" = 580 ]; then
     STOCK_DIR="/lib/modules/${KVER}/kernel/nvidia-580-open"
@@ -79,6 +80,16 @@ if [ -r /sys/module/nvidia_modeset/version ]; then
             "teardown could not restore the running stack. Boot the Stage 1 entry instead." >&2
         exit 1
     fi
+fi
+# This reload replaces nvidia_rs.ko and the bridge that the installed boot hook loads at the next Stage 1 boot. Refuse
+# before anything is replaced when the hook is for another release: the hook would refuse the replaced bridge.
+read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
+if [ -n "${HOOK_FORM}" ] && { [ "${HOOK_FORM}" != "${NV_RS_FORM}" ] \
+    || { [ "${NV_RS_FORM}" = 615 ] && [ "${HOOK_VER}" != "${DRIVER_VER}" ]; }; }; then
+    echo "error: the installed boot hook (${NV_RS_BOOT_HOOK}) loads form ${HOOK_FORM} ${HOOK_VER}; this reload" \
+        "(${DRIVER_VER}) would replace the modules it uses. Run install_desktop_boot.sh for ${DRIVER_VER} first," \
+        "or select the hook's release with NV_RS_DRIVER_VERSION." >&2
+    exit 1
 fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
 INIT_SYSTEM="$(nv_rs_init_system)"
@@ -243,6 +254,13 @@ for pair in \
         exit 1
     fi
 done
+# The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the modules are
+# signed or installed, the display manager is stopped and the running stack is torn down.
+if ! nv_rs_load_stock_deps nvidia-modeset || ! nv_rs_load_stock_deps nvidia-drm; then
+    echo "error: the stock modules' dependencies could not be loaded; nothing was replaced or torn down" >&2
+    exit 1
+fi
+
 # Without a signing key the modules are checked only when the kernel requires signatures (nv_rs_sign_modules leaves
 # them unsigned otherwise).
 VERIFY_SIGNATURES=0
@@ -268,13 +286,6 @@ for inst_ko in "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko
         exit 1
     fi
 done
-
-# The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the display
-# manager is stopped and the running stack is torn down.
-if ! nv_rs_load_stock_deps nvidia-modeset || ! nv_rs_load_stock_deps nvidia-drm; then
-    echo "error: the stock modules' dependencies could not be loaded; nothing was torn down" >&2
-    exit 1
-fi
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then

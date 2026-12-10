@@ -8,7 +8,9 @@
 # - Starts its boot hook from a systemd unit (systemd) or from a core service of its own, before the services (runit)
 # - The installed driver release (tools/desktop_release.sh: 580.x or 615.71.09, NV_RS_DRIVER_VERSION overrides)
 #   selects what Stage 1 loads; for 615.71.09 build the bridge with
-#   `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` first
+#   `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` first. Stage 2 is 580-only: on a host whose installed
+#   release is not 580.x, NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack (its Stage 2 entry needs no stock
+#   module; its Stage 1 entry needs the 580 stock modules)
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -538,5 +540,5 @@ else
     fi
 fi
 if [ "${NV_RS_FORM}" != 580 ]; then
-    echo "No Stage 2 entry: Stage 2 (own nvidia_rs_modeset.ko) is 580-only."
+    echo "No Stage 2 entry: Stage 2 (own nvidia_rs_modeset.ko) is 580-only (NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack instead)."
 fi
