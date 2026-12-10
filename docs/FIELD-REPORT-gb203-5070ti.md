@@ -1,6 +1,8 @@
 # Field report: GSP-RM boots on a GeForce RTX 5070 Ti (GB203)
 
-Status: **observed on physical silicon, 2026-12-10**. Not parity. No CUDA, no NVML, no KMS.
+Status: **observed on physical silicon, 2026-12-10**. Not parity. The initial
+bring-up exercised neither CUDA compute nor NVML nor KMS; a later clean-state run
+exercised NVML queries and the libcuda client path (see the NVML section).
 
 This report documents the first successful `nvidia_rs` GSP-RM boot on a consumer
 Blackwell GB203 card and the exact gaps that remain before the card is usable.
@@ -64,6 +66,14 @@ the image for the ga10x layout. All files came from
 - `/lib/firmware/nvidia/580.178.04/gsp_tu10x.bin` (30483544 bytes, from the .run)
 - `/lib/firmware/nvidia/gb202/gsp/bootloader-580.bin` (217196 bytes,
   sha256 `462a0e0941f151a1…`), extracted with
+
+  The RM object comes from the 580.178.04 open modules; extract it first:
+
+  ```sh
+  cd /tmp
+  curl -sSLO https://us.download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04.run
+  sh NVIDIA-Linux-x86_64-580.178.04.run -x --target /tmp/nv580
+  ```
 
   ```sh
   sudo python3 tools/extract_gsp_boot_ucode.py \
@@ -135,8 +145,10 @@ the session the card was on stock 590.48.01.
    see [#1255](https://github.com/nvdriver/nvdriver/pull/1255). The `EBADF`
    above therefore belongs to the synthetic chardev and the stale
    `nvidia-caps` nodes, not to the NVML client path as such.
-3. **Not tried:** CUDA, UVM, DRM/KMS, Vulkan, suspend/resume, power management.
-   None of these were exercised; nothing here supports a parity claim for them.
+3. **Not tried by the initial bring-up:** CUDA compute, UVM, DRM/KMS, Vulkan,
+   suspend/resume, power management. The later clean-state run only created a
+   libcuda context and did one 1 MiB allocation/free; it did not exercise a
+   CUDA kernel, and nothing here supports a compute or parity claim.
 
 ## Reproduction outline
 
