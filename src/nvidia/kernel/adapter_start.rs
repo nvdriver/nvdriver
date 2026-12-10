@@ -2487,7 +2487,7 @@ fn serve_gp107_runtime(
         }
         let park_res = park_legacy_runtime(pci, clock);
         if gp102 {
-            crate::gp102_events::stop(pci);
+            crate::gp102_events::stop(pci, !stopped);
         }
         let lost = !matches!(park_res, Ok(true));
         let retired = crate::rmapi_node::deactivate_runtime_checked(pci, lost)
