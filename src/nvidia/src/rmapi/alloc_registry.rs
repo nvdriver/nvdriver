@@ -2120,6 +2120,69 @@ mod tests {
     }
 
     #[test]
+    fn detached_batch_preserves_order_and_interleaved_reuse() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let insert =
+            |l: &mut UvmCpuDmaLedger, s: &mut Vec<UvmCpuDmaSlot>, r| match l.insert_reusing(s, r) {
+                Ok(()) => {}
+                Err(None) => {
+                    let idx = s.len();
+                    s.push(UvmCpuDmaSlot::new_pending(r));
+                    assert!(l.link_appended(s, idx));
+                }
+                Err(Some(_)) => panic!("duplicate"),
+            };
+        let rec = |i: usize, dev: usize| UvmCpuDmaRecord {
+            cpu_ptr: i * 4096,
+            page: i,
+            gpu_id: dev as u32,
+            dev,
+            dma: i as u64 * 4096,
+        };
+        for capacity in [1usize, 2, 7, 16] {
+            let mut a = UvmCpuDmaLedger::new();
+            let mut b = UvmCpuDmaLedger::new();
+            let mut sa = Vec::new();
+            let mut sb = Vec::new();
+            for i in 1..=257 {
+                let r = rec(i, i % 3 + 1);
+                insert(&mut a, &mut sa, r);
+                insert(&mut b, &mut sb, r);
+            }
+            let mut da = a.detach_for_dev(&mut sa, 2);
+            let mut db = b.detach_for_dev(&mut sb, 2);
+            assert_eq!(da, db);
+            assert_eq!(b.pop_detached_batch(&mut sb, &mut db, &mut []), 0);
+            assert_eq!(da, db);
+            let mut out = [UvmCpuDmaRecord::default(); 16];
+            let mut count = 0;
+            loop {
+                let n = b.pop_detached_batch(&mut sb, &mut db, &mut out[..capacity]);
+                if n == 0 {
+                    break;
+                }
+                for r in &out[..n] {
+                    assert_eq!(a.pop_detached(&mut sa, &mut da), Some(*r));
+                    assert_eq!(r.dev, 2);
+                    count += 1;
+                }
+                assert_eq!(da, db);
+                assert_eq!(sa, sb);
+                let r = rec(1000 + count, 3);
+                insert(&mut a, &mut sa, r);
+                insert(&mut b, &mut sb, r);
+                assert_eq!(a.find(&sa, r.cpu_ptr, r.gpu_id), Some(r.dma));
+                assert_eq!(b.find(&sb, r.cpu_ptr, r.gpu_id), Some(r.dma));
+            }
+            assert_eq!(count, 86);
+            assert_eq!(a.pop_detached(&mut sa, &mut da), None);
+            assert_eq!(a.live_count(), b.live_count());
+            assert_eq!(sa, sb);
+        }
+    }
+
+    #[test]
     fn uvm_batch_drain_matches_single_drain_with_detached_records_and_reuse() {
         extern crate alloc;
         use alloc::vec::Vec;
@@ -4130,6 +4193,26 @@ impl UvmCpuDmaLedger {
         slots[idx].next = self.free_head;
         self.free_head = cur;
         Some(slot.rec)
+    }
+
+    /// Drain a caller-owned detached chain into a bounded output slice.
+    /// Preserve the single-pop order; each returned record transfers its
+    /// page/device/DMA ownership to the caller, which releases it unlocked.
+    pub fn pop_detached_batch(
+        &mut self,
+        slots: &mut [UvmCpuDmaSlot],
+        dead_head: &mut u32,
+        out: &mut [UvmCpuDmaRecord],
+    ) -> usize {
+        let mut count = 0;
+        for entry in out {
+            let Some(rec) = self.pop_detached(slots, dead_head) else {
+                break;
+            };
+            *entry = rec;
+            count += 1;
+        }
+        count
     }
 
     /// Pops any remaining mapping (called in a loop on UVM node exit).
