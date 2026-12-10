@@ -51,6 +51,7 @@
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
 use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
+use crate::gpu::chip_arch::{ArchFamily, MmuFormat};
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -3119,6 +3120,12 @@ impl GpuFacts {
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
     }
+    /// GMMU format of the chip's architecture; an architecture `chip_arch` does not list
+    /// answers as version 2, which is what this module assumed for every chip before.
+    pub fn mmu_format(&self) -> MmuFormat {
+        ArchFamily::from_boot42_arch(self.arch()[0] >> 4)
+            .map_or(MmuFormat::Ver2, ArchFamily::mmu_format)
+    }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -6076,8 +6083,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .map(|entry| match entry.space {
-                Constructed::New(space) => space,
-                Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
+                Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             })
     }
     /// Whether the entries slab can accept another object entry.
@@ -6253,7 +6259,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .find(|entry| entry.client == client && entry.handle == va_space_handle)
                 .copied();
             match space_entry.map(|entry| (entry.space_id, entry.space)) {
-                Some((space_id, Constructed::DeviceDefault)) => {
+                Some((space_id, Constructed::DeviceDefault(_))) => {
                     let alias_dev = self.ancestor_device(client, va_space_handle);
                     if let Some(caller_dev) = device_default {
                         if space_id != caller_dev.default_space_id
@@ -7239,6 +7245,9 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
             return match self.device {
                 Some(device) if device.va_mode != 2 && device.va_plain => Ok(SpaceInfo {
                     handle: 0,
+                    // The channel classes read only the limit of this, for the instance
+                    // block; it stays the version 2 one until the instance block has a
+                    // version 1 form (see `Bound::default_space` for the client's view).
                     space: VaSpace::DEVICE_DEFAULT,
                     directory: None,
                 }),
@@ -7267,8 +7276,7 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         Ok(SpaceInfo {
             handle,
             space: match entry.space {
-                Constructed::New(space) => space,
-                Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
+                Constructed::New(space) | Constructed::DeviceDefault(space) => space,
             },
             directory: entry.directory,
         })
@@ -7453,22 +7461,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
+        let Some(format) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.boot0 != 0)
-        {
+            .filter(|facts| facts.boot0 != 0)
+            .map(|facts| facts.mmu_format())
+        else {
             return status::NOT_SUPPORTED;
-        }
-        let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
+        };
+        let default =
+            (device.va_mode != 2 && device.va_plain).then_some(VaSpace::device_default(format));
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
         }
-        let space = match vaspace::construct(params, device.va_mode, default.as_ref()) {
+        let space = match vaspace::construct(params, device.va_mode, default.as_ref(), format) {
             Ok(space) => space,
             Err(status) => return status,
         };
-        let space_id = if matches!(space, Constructed::DeviceDefault) {
+        let space_id = if matches!(space, Constructed::DeviceDefault(_)) {
             device.default_space_id
         } else {
             self.classes.alloc_space_id()
@@ -7602,6 +7612,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// 0x801806 on a device: the space named by the handle at +164, or the device's own.
     fn va_caps(&self, device: &Entry, params: &mut [u8]) -> NvStatus {
         let handle = get(params, 164);
+        let format = self.mmu_format(device);
         let space = if handle == 0 {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
@@ -7609,7 +7620,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if !device.default_va_geometry {
                 return status::NOT_SUPPORTED;
             }
-            VaSpace::DEVICE_DEFAULT
+            VaSpace::device_default(format)
         } else {
             match self.classes.find(device.client, handle) {
                 None => return status::OBJECT_NOT_FOUND,
@@ -7620,7 +7631,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
             }
         };
-        vaspace::va_caps(&space, params)
+        vaspace::va_caps(&space, format, params)
+    }
+
+    /// GMMU format of the chip a device is on.
+    fn mmu_format(&self, device: &Entry) -> MmuFormat {
+        self.gpus
+            .facts(device.gpu_id)
+            .map_or(MmuFormat::Ver2, GpuFacts::mmu_format)
+    }
+
+    /// The space a device of VA mode 0 or 1 is constructed with, on its chip's format.
+    fn default_space(&self, device: &Entry) -> VaSpace {
+        VaSpace::device_default(self.mmu_format(device))
     }
 
     /// The device above the parent of a new object, with the GPU id.
@@ -7983,7 +8006,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             if device.va_mode == 2 {
                 return status::INVALID_STATE;
             }
-            VaSpace::DEVICE_DEFAULT
+            self.default_space(&device)
         } else {
             match self.classes.find(object.client, handle) {
                 None => return status::OBJECT_NOT_FOUND,

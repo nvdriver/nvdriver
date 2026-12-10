@@ -367,6 +367,209 @@ fn gv100_graphics_caps_use_the_loaded_engine_for_all_three_layouts() {
     }
 }
 
+/// What a client sees of the address spaces of one chip.
+#[derive(Debug, PartialEq, Eq)]
+struct VaReplies {
+    /// 0x801806 on the device default space: vaBitCount, pdeCoverageBitCount, the big and
+    /// the 4 KiB page-table format (bytes, coverage), compressionPageSize and
+    /// supportedPageSizeMask.
+    default_caps: (u32, u32, [u32; 4], u32, u64),
+    /// vaBitCount through a 0x90f1 index-3 alias of the default space.
+    alias_bits: u32,
+    /// vaSize a 0x90f1 space gets when it asks for the whole space from 1 MiB.
+    whole_size: u64,
+    /// Status of a 0x90f1 space whose limit is bit 40.
+    past_bit_39: u32,
+    /// Last address of a grows-down 64 KiB virtual range in the default space, and of
+    /// one in the index-3 alias of it.
+    top_range_last: [u64; 2],
+}
+
+fn va_replies(boot0: u32, device_id: u16) -> VaReplies {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gsp_gpu(0, 0xb300, device_id, boot0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let mut device_params = [0u8; 56];
+    device_params[4..8].copy_from_slice(&client.to_le_bytes());
+    let (status, device) = alloc_for_client(
+        &mut node,
+        &who,
+        client,
+        client,
+        CLASS_DEVICE,
+        &device_params,
+    );
+    assert_eq!(status, 0, "device on {boot0:#x}");
+    let va_caps = |node: &mut Node, space: u32| {
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut request = [0u8; 32];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+        let mut caps = std::vec![0; super::vaspace::VA_CAPS_BYTES];
+        caps[164..168].copy_from_slice(&space.to_le_bytes());
+        let (rc, reply) = escape_call(node, &call, &request, &mut caps);
+        assert_eq!((rc, word(&reply, 28)), (0, 0), "va caps on {boot0:#x}");
+        caps
+    };
+    let space = |node: &mut Node, index: u32, size: u64| {
+        let mut params = [0u8; super::vaspace::PARAMS_BYTES];
+        params[0..4].copy_from_slice(&index.to_le_bytes());
+        params[8..16].copy_from_slice(&size.to_le_bytes());
+        params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut request = [0u8; 0x30];
+        request[0..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&device.to_le_bytes());
+        request[12..16].copy_from_slice(&super::vaspace::CLASS_VASPACE.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut block = params.to_vec();
+        let (rc, top) = escape_call(node, &call, &request, &mut block);
+        assert_eq!(rc, 0);
+        (
+            word(&top, 40),
+            word(&top, 8),
+            u64::from_le_bytes(block[8..16].try_into().unwrap()),
+        )
+    };
+    let caps = va_caps(&mut node, 0);
+    let default_caps = (
+        word(&caps, 0),
+        word(&caps, 4),
+        [
+            word(&caps, 28),
+            word(&caps, 32),
+            word(&caps, 36),
+            word(&caps, 40),
+        ],
+        word(&caps, 16),
+        u64::from_le_bytes(caps[184..192].try_into().unwrap()),
+    );
+    let (status, alias, _) = space(&mut node, 3, 0);
+    assert_eq!(status, 0, "alias on {boot0:#x}");
+    let alias_bits = word(&va_caps(&mut node, alias), 0);
+    let (status, _, whole_size) = space(&mut node, 0, 0);
+    assert_eq!(status, 0, "whole space on {boot0:#x}");
+    // Base 1 MiB and this size put the limit exactly on bit 40.
+    let (past_bit_39, _, _) = space(&mut node, 0, (1 << 40) - 0x10_0000 + 1);
+    let mut top_of = |space: u32| {
+        let mut virt = [0u8; super::memory::PARAMS];
+        virt[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt[8..12].copy_from_slice(
+            &(super::memory::FLAG_VIRTUAL
+                | super::memory::FLAG_LAZY
+                | super::memory::FLAG_GROWS_DOWN)
+                .to_le_bytes(),
+        );
+        virt[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        virt[108..112].copy_from_slice(&space.to_le_bytes());
+        let (status, range) = alloc_for_client(
+            &mut node,
+            &who,
+            client,
+            device,
+            super::memory::CLASS_VIRTUAL,
+            &virt,
+        );
+        assert_eq!(status, 0, "virtual range on {boot0:#x}");
+        match node.classes.memory.find(client, range).unwrap().backing {
+            super::memory::Backing::Virtual {
+                range: Some(range), ..
+            } => range.last,
+            other => panic!("expected a placed virtual range, got {other:?}"),
+        }
+    };
+    let top_range_last = [top_of(0), top_of(alias)];
+    VaReplies {
+        default_caps,
+        alias_bits,
+        whole_size,
+        past_bit_39,
+        top_range_last,
+    }
+}
+
+/// GM10x and GM20x (arch 0x110 / 0x120) have the 40-bit version 1 GMMU format; stock
+/// `_nv034588rm` and `_nv034563rm` read the width from the root level `_nv040761rm` fills.
+/// Before this the GV100 numbers were given out on every chip, and a client placed
+/// mappings just under bit 49, which a version 1 page table cannot hold.
+#[test]
+fn maxwell_va_spaces_are_40_bits_wide() {
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x1380), // GM107, GTX 750 Ti
+        (0x1180_00a1, 0x1340), // GM108
+        (0x1200_00a1, 0x17c8), // GM200, GTX 980 Ti
+        (0x1240_00a1, 0x13c2), // GM204, GTX 970
+        (0x1260_00a1, 0x1401), // GM206, GTX 960
+    ] {
+        assert_eq!(
+            va_replies(boot0, device_id),
+            VaReplies {
+                default_caps: (
+                    40,
+                    26,
+                    [0x2000, 1 << 26, 0x2_0000, 1 << 26],
+                    0x2_0000,
+                    0x1_1000
+                ),
+                alias_bits: 40,
+                whole_size: 0xff_fff0_0000,
+                past_bit_39: status::INVALID_ARGUMENT.0,
+                // The two ranges share one space: the second sits under the first.
+                top_range_last: [0xff_ffff_ffff, 0xff_fffe_ffff],
+            },
+            "boot0 {boot0:#x}"
+        );
+    }
+}
+
+/// Pascal, Volta and the GSP-RM families answer exactly as before.
+#[test]
+fn va_spaces_of_other_families_keep_the_49_bit_replies() {
+    for (boot0, device_id) in [
+        (0x1300_00a1, 0x15f8), // GP100, Tesla P100
+        (0x1320_00a1, 0x1b06), // GP102, GTX 1080 Ti
+        (0x1340_00a1, 0x1b80), // GP104
+        (0x1400_00a1, 0x1db5), // GV100, Tesla V100
+        (0x1620_00a1, 0x1e04), // TU102
+        (0x1720_00a1, 0x2204), // GA102
+        (0x1800_00a1, 0x2330), // GH100
+        (0x1920_00a1, 0x2684), // AD102
+        (0x1a00_00a1, 0x2901), // GB100
+        (0x1b20_00a1, 0x2b85), // GB202
+    ] {
+        assert_eq!(
+            va_replies(boot0, device_id),
+            VaReplies {
+                default_caps: (
+                    49,
+                    21,
+                    [0x100, 0x20_0000, 0x1000, 0x20_0000],
+                    0x1_0000,
+                    0x21_1000
+                ),
+                alias_bits: 49,
+                whole_size: 0x1_ffff_fff0_0000,
+                past_bit_39: status::OK.0,
+                top_range_last: [0x1_ffff_ffff_ffff, 0x1_ffff_fffe_ffff],
+            },
+            "boot0 {boot0:#x}"
+        );
+    }
+}
+
 #[test]
 fn device_default_va_caps_with_pte_retry() {
     let mut node = Box::new(Node::new());
