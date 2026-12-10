@@ -121,7 +121,13 @@ if [ "${NV_RS_FORM}" != 580 ] && [ -f /etc/grub.d/42_nvidia_rs ] \
 fi
 
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
-nv_rs_sign_modules "${REPO_ROOT}" "${KERNEL_CMDLINE}" "${desktop_modules[@]}"
+# The modules are replaced in place, so the entries still published from an earlier install load them too until the
+# new menu is generated: if any of their command lines requires signatures, so does this install.
+PUBLISHED_CMDLINES=""
+if [ -f /etc/grub.d/42_nvidia_rs ]; then
+    PUBLISHED_CMDLINES="$(sed -n 's/^[[:space:]]*linux[[:space:]]\+[^[:space:]]*[[:space:]]*//p' /etc/grub.d/42_nvidia_rs | tr '\n' ' ')"
+fi
+nv_rs_sign_modules "${REPO_ROOT}" "${KERNEL_CMDLINE} ${PUBLISHED_CMDLINES}" "${desktop_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
