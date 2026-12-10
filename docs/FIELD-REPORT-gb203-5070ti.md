@@ -70,10 +70,13 @@ the image for the ga10x layout. All files came from
   The RM object comes from the 580.178.04 open modules; extract it first:
 
   ```sh
-  cd /tmp
-  curl -sSLO https://us.download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04.run
-  sh NVIDIA-Linux-x86_64-580.178.04.run -x --target /tmp/nv580
+  curl -sSLo /tmp/NVIDIA-Linux-x86_64-580.178.04.run \
+      https://us.download.nvidia.com/XFree86/Linux-x86_64/580.178.04/NVIDIA-Linux-x86_64-580.178.04.run
+  sh /tmp/NVIDIA-Linux-x86_64-580.178.04.run -x --target /tmp/nv580
   ```
+
+  Run the extractor from the repository root, so `tools/extract_gsp_boot_ucode.py`
+  resolves, and not from `/tmp`.
 
   ```sh
   sudo python3 tools/extract_gsp_boot_ucode.py \
