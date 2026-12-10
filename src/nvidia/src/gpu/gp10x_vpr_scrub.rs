@@ -351,6 +351,9 @@ pub fn scrub<I: Io>(io: &mut I, blob: &[u8], recovery: &mut Recovery) -> Result<
     recovery.recover(io)?;
     let scrubber = Scrubber::parse(blob).ok_or(Error::Image)?;
     let engine = top_engine(io, TOP_NVDEC)?.ok_or(Error::NoEngine)?;
+    if !scrub_required(io)? {
+        return Ok(());
+    }
     // A failed MMIO write may still have changed hardware; retain ownership before enabling.
     recovery.engine = Some(engine);
     if let Err(error) = boot(io, &scrubber, engine) {
@@ -605,6 +608,7 @@ mod tests {
             (NVDEC + 0x084, 0x1320_00a1),
         ];
         let mut expected = Vec::new();
+        expected.push((VPR_INFO, 2));
         expected.extend(enable);
         expected.extend([
             (NVDEC + 0x048, 0),
@@ -831,7 +835,7 @@ mod tests {
         let image = blob(0x100);
         let mut successful = Device::new();
         assert_eq!(scrub(&mut successful, &image), Ok(()));
-        // Six TOP reads precede boot; the final two accesses check VPR after halt.
+        // Six TOP reads precede the pre-boot VPR recheck and boot; the final two accesses check VPR after halt.
         for fail_at in 7..=successful.accesses - 2 {
             let mut device = Device::new();
             device.fail_at = Some(fail_at);
@@ -917,6 +921,47 @@ mod tests {
         assert_eq!(recovery.pending_engine(), None);
         assert!(!device.started);
         assert_eq!(device.pmc & (1 << 15), 0);
+    }
+
+    #[test]
+    fn scrub_skips_boot_when_vpr_is_already_clear() {
+        let mut device = Device::new();
+        device.locked = false;
+        let mut recovery = Recovery::default();
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Ok(())
+        );
+        assert_eq!(device.writes, [(VPR_INFO, 2)]);
+        assert_eq!(device.enables, 0);
+        assert_eq!(recovery.pending_engine(), None);
+
+        // Error order before the recheck is preserved.
+        assert_eq!(
+            super::scrub(&mut device, &[0u8; 64], &mut recovery),
+            Err(Error::Image)
+        );
+        device.top[5] = 0x0020_0012;
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Err(Error::NoEngine)
+        );
+
+        // A pending recovery is still completed before skipping the boot.
+        let mut device = Device::new();
+        device.locked = false;
+        device.pmc |= 1 << 15;
+        let mut recovery = Recovery::from_pending(Some(Engine {
+            base: NVDEC,
+            reset: 1 << 15,
+        }));
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Ok(())
+        );
+        assert_eq!(recovery.pending_engine(), None);
+        assert_eq!(device.pmc & (1 << 15), 0);
+        assert_eq!(device.enables, 0);
     }
 
     #[test]
