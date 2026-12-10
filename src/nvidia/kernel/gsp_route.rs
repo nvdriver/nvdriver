@@ -450,10 +450,12 @@ fn drop_mem_mapper(client: u32, object: u32) {
     }
 }
 
-fn drop_mem_mapper_client(client: u32) {
+fn drop_mem_mapper_client(client: u32, owner: u64) {
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
-        if mm.used && mm.client == client {
+        // Same per-file naming as the root mirror: this tears down the DMA mappings the firmware may
+        // still be writing through, so only the owner of the mapper may release it.
+        if mm.used && mm.client == client && mm.owner == owner {
             mm_clear_queue(i);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
         }
@@ -685,14 +687,14 @@ fn has_root_mirror(client: u32, owner: u64) -> bool {
         .any(|e| e.used && e.class == CLASS_ROOT && e.client == client && e.owner == owner)
 }
 
-/// Forgets every mirror of `client`, root entries included.  Used when GSP-RM refused the free and no caller
-/// is left to retry it: the mirror describes an object the firmware has already forgotten about, or one we
-/// report as leaked, but keeping it would make the caller loop over it forever.
-fn forget_client(client: u32) {
+/// Forgets every mirror of `client` owned by `owner`, root entries included.  Used when GSP-RM refused the
+/// free and no caller is left to retry it: the mirror describes an object the firmware has already forgotten
+/// about, or one we report as leaked, but keeping it would make the caller loop over it forever.
+fn forget_client(client: u32, owner: u64) {
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
-        if e.used && e.client == client {
+        if e.used && e.client == client && e.owner == owner {
             clear_mirror_slot(i);
         }
     }
@@ -6207,7 +6209,7 @@ fn free_client(
     ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(client, 0);
     });
-    drop_mem_mapper_client(client);
+    drop_mem_mapper_client(client, owner);
     clear_nonstall_actions_client(client);
     let roots: [Option<u32>; 8] = {
         let mut r = [None; 8];
@@ -6446,7 +6448,7 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         }
         if status != 0 {
             trace(b"close: client free failed (client, status)\0", c, status, 0, 0);
-            forget_client(c);
+            forget_client(c, owner);
         }
     }
 }

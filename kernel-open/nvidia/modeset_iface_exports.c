@@ -7,10 +7,13 @@
  * the exact 580.178.04 C prototype and CONFIG_MODVERSIONS CRC to stock
  * nvidia-modeset.ko and nvidia-drm.ko. */
 #include <linux/dma-mapping.h>
+#include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
@@ -344,6 +347,112 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 		pci_dev_put(h->pdev);
 	kfree(h);
 }
+
+/* A notifier buffer whose client free GSP-RM refused cannot go back to the allocator while the
+ * firmware may still own the ctxdma that binds it.  The descriptor is parked here, in the core
+ * module, rather than in the modeset device that is freed along with it: ownership then survives
+ * the modeset unload, the next KMS close on the same GPU retries the free and hands the buffer
+ * back once the client is really gone, and nvidia_rs exit releases whatever is left after the GPU
+ * itself is gone.  A parked entry is never returned to the allocator without a confirmed free. */
+void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
+u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
+void nv_rs_modeset_dma_drain(void);
+
+struct nv_rs_retained_dma {
+	struct nv_rs_modeset_dma_buf buf;
+	u32 gpu_id;
+	u32 h_client;
+	struct list_head link;
+};
+
+static LIST_HEAD(nv_rs_retained_dma_list);
+static DEFINE_MUTEX(nv_rs_retained_dma_lock);
+
+void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
+{
+	struct nv_rs_retained_dma *r;
+
+	if (!buf || !buf->os_handle)
+		return;
+	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) {
+		/* Nothing left to name this allocation with.  Freeing it while the firmware can still
+		 * write through it would be worse than losing it, so it stays allocated. */
+		pr_err("nvidia_rs: cannot park the notifier buffer of client 0x%x, keeping it alive\n",
+		       h_client);
+		return;
+	}
+	r->buf = *buf;
+	r->gpu_id = gpu_id;
+	r->h_client = h_client;
+	memset(buf, 0, sizeof(*buf));
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_add_tail(&r->link, &nv_rs_retained_dma_list);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	pr_warn("nvidia_rs: notifier buffer parked for client 0x%x\n", h_client);
+}
+
+u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
+{
+	LIST_HEAD(todo);
+	struct nv_rs_retained_dma *r, *tmp;
+	u32 released = 0;
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
+		if (r->gpu_id != gpu_id)
+			continue;
+		list_del(&r->link);
+		list_add_tail(&r->link, &todo);
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+
+	list_for_each_entry_safe(r, tmp, &todo, link) {
+		struct nv_rs_rm_free_cmd cmd;
+
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.op = NV_RS_RM_OP_FREE;
+		cmd.h_root = r->h_client;
+		cmd.h_old = r->h_client;
+		nv_rs_modeset_op(NULL, &cmd);
+		list_del(&r->link);
+		if (cmd.status != 0U) {
+			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
+				r->h_client, cmd.status);
+			mutex_lock(&nv_rs_retained_dma_lock);
+			list_add_tail(&r->link, &nv_rs_retained_dma_list);
+			mutex_unlock(&nv_rs_retained_dma_lock);
+			continue;
+		}
+		pr_info("nvidia_rs: released the notifier buffer of client 0x%x\n", r->h_client);
+		nv_rs_modeset_dma_free(&r->buf);
+		kfree(r);
+		released++;
+	}
+
+	return released;
+}
+
+void nv_rs_modeset_dma_drain(void)
+{
+	LIST_HEAD(todo);
+	struct nv_rs_retained_dma *r, *tmp;
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_splice_init(&nv_rs_retained_dma_list, &todo);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+
+	list_for_each_entry_safe(r, tmp, &todo, link) {
+		list_del(&r->link);
+		pr_warn("nvidia_rs: releasing the parked notifier buffer of client 0x%x, the GPU is gone\n",
+			r->h_client);
+		nv_rs_modeset_dma_free(&r->buf);
+		kfree(r);
+	}
+}
+
+EXPORT_SYMBOL(nv_rs_modeset_dma_park);
+EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);

@@ -132,6 +132,19 @@ struct nv_rs_modeset_dma_buf {
 	void *os_handle;
 };
 
+/* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
+ * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
+ * buffer it holds, without the modeset module being loaded. */
+#define NV_RS_RM_OP_FREE 0x00U
+struct nv_rs_rm_free_cmd {
+	u32 op;
+	u32 pad;
+	u32 h_root;
+	u32 h_parent;
+	u32 h_old;
+	u32 status;
+};
+
 struct nv_rs_kms_memory {
 	u64 handle_id;
 	u64 size;
