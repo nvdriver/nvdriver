@@ -126,6 +126,12 @@ nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
 # service. The scripts differ only in how the boot hook is started, how the display manager is stopped and
 # started, and whether the modules must be signed.
 
+# Under runit the boot hook is started from a core service of its own: runit stage 1 (/etc/runit/1) sources every
+# /etc/runit/core-services/*.sh once udev and the file systems are up, and stage 2 starts the display manager after
+# that. /etc/rc.local stays as the administrator left it.
+# shellcheck disable=SC2034 # read by the scripts that source this file
+NV_RS_RUNIT_HOOK=/etc/runit/core-services/99-nvidia-rs-boot.sh
+
 nv_rs_init_system() { # prints systemd or runit
     if [ -d /run/systemd/system ]; then
         echo systemd
@@ -173,9 +179,12 @@ nv_rs_signature_required() {
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
         return 0
     fi
-    if command -v mokutil >/dev/null 2>&1; then
-        mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'
-        return
+    # mokutil's answer when it gives one; when it fails (no EFI variable access, no shim), the EFI variable itself
+    if command -v mokutil >/dev/null 2>&1 && sb="$(mokutil --sb-state 2>/dev/null)"; then
+        case "${sb}" in
+            *'SecureBoot enabled'*) return 0 ;;
+            *) return 1 ;;
+        esac
     fi
     sb="$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c \
         2>/dev/null | tr -d ' ')"

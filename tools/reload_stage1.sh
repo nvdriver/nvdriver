@@ -37,6 +37,17 @@ else
             exit 1
         fi
     done
+    # The bridge carries its NV_RS_MODESET_RELEASE as MODULE_VERSION and must be this release. Check the one that is
+    # about to be loaded (the repository build when present, as it replaces the installed one below) before anything
+    # is replaced or torn down.
+    BRIDGE_SRC="${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
+    if [ ! -f "${BRIDGE_SRC}" ]; then
+        BRIDGE_SRC="${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
+    fi
+    if ! nv_rs_check_release "${BRIDGE_SRC}" "${DRIVER_VER}"; then
+        echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
+        exit 1
+    fi
 fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
 INIT_SYSTEM="$(nv_rs_init_system)"
@@ -226,11 +237,11 @@ for inst_ko in "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko
         exit 1
     fi
 done
-# 615: the bridge carries its NV_RS_MODESET_RELEASE as MODULE_VERSION and must be this release.
-if [ "${NV_RS_FORM}" != 580 ] && ! nv_rs_check_release "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${DRIVER_VER}"; then
-    echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
-    exit 1
-fi
+
+# The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the display
+# manager is stopped and the running stack is torn down.
+nv_rs_load_stock_deps "${STOCK_MODESET}"
+nv_rs_load_stock_deps "${STOCK_DRM}"
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
@@ -350,14 +361,12 @@ if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
 fi
 
 insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-nv_rs_load_stock_deps "${STOCK_MODESET}"
 insmod "${STOCK_MODESET}"
 if [ ! -e /dev/nvidia-modeset ]; then
     mknod -m 0666 /dev/nvidia-modeset c 195 254
 else
     chmod 0666 /dev/nvidia-modeset
 fi
-nv_rs_load_stock_deps "${STOCK_DRM}"
 insmod "${STOCK_DRM}" modeset=1
 
 udevadm trigger --subsystem-match=drm --action=add || true

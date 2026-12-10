@@ -18,10 +18,7 @@ if [ "${INIT_SYSTEM}" = systemd ]; then
     systemctl disable nvidia-rs-boot.service 2>/dev/null || true
 fi
 rm -f /etc/systemd/system/nvidia-rs-boot.service
-# the line install_desktop_boot.sh appended to /etc/rc.local (runit)
-if [ -f /etc/rc.local ]; then
-    sed -i '\|  # nvidia-rs-boot (tools/install_desktop_boot.sh)$|d' /etc/rc.local
-fi
+rm -f "${NV_RS_RUNIT_HOOK}"
 rm -f /usr/local/sbin/nvidia-rs-boot.sh
 rm -f /etc/udev/rules.d/72-nvidia-rs.rules
 rm -f /etc/grub.d/42_nvidia_rs

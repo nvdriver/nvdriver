@@ -5,7 +5,7 @@
 # - Keeps the distribution's entry with the stock nvidia as permanent default GRUB entry 0
 # - Adds GRUB entries for Stage 1 and (580 only) Stage 2: one-shot via `sudo grub-reboot` on Ubuntu, picked in the
 #   GRUB menu elsewhere (GRUB_DEFAULT stays as it is and nothing writes grubenv)
-# - Starts its boot hook from a systemd unit (systemd) or from /etc/rc.local, before the services (runit)
+# - Starts its boot hook from a systemd unit (systemd) or from a core service of its own, before the services (runit)
 # - The installed driver release (tools/desktop_release.sh: 580.x or 615.71.09, NV_RS_DRIVER_VERSION overrides)
 #   selects what Stage 1 loads; for 615.71.09 build the bridge with
 #   `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` first
@@ -35,6 +35,10 @@ if [ -r /etc/os-release ]; then
     esac
 fi
 echo "Init system: ${INIT_SYSTEM}; GRUB entry style: ${GRUB_STYLE}"
+if [ "${INIT_SYSTEM}" = runit ] && [ ! -d "$(dirname "${NV_RS_RUNIT_HOOK}")" ]; then
+    echo "error: no $(dirname "${NV_RS_RUNIT_HOOK}") (the runit layout of Void Linux); refusing to install" >&2
+    exit 1
+fi
 
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 BRIDGE_KO="${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
@@ -81,12 +85,6 @@ nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
 install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
-if [ "${NV_RS_FORM}" != 580 ]; then
-    # no Stage 2 modules from an earlier 580 install next to a Stage 1 of another release
-    for module in "${STAGE2_MODULES[@]}"; do
-        rm -f -- "${DEST_DIR}/${module}.ko"
-    done
-fi
 depmod -a "${KVER}"
 
 echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
@@ -265,17 +263,18 @@ EOF
 } > /usr/local/sbin/nvidia-rs-boot.sh
 chmod 0755 /usr/local/sbin/nvidia-rs-boot.sh
 
-RC_LOCAL_LINE='[ -x /usr/local/sbin/nvidia-rs-boot.sh ] && /usr/local/sbin/nvidia-rs-boot.sh || true  # nvidia-rs-boot (tools/install_desktop_boot.sh)'
 if [ "${INIT_SYSTEM}" = runit ]; then
-    # runit stage 2 runs an executable /etc/rc.local before it starts the services (/etc/runit/2), so before the
-    # display manager. The hook does nothing without nv_rs_desktop= on the kernel command line.
-    if [ ! -e /etc/rc.local ]; then
-        printf '#!/bin/sh\n' > /etc/rc.local
-    fi
-    if ! grep -qxF "${RC_LOCAL_LINE}" /etc/rc.local; then
-        printf '%s\n' "${RC_LOCAL_LINE}" >> /etc/rc.local
-    fi
-    chmod 0755 /etc/rc.local
+    # A core service of its own (tools/desktop_release.sh, NV_RS_RUNIT_HOOK), sourced by runit stage 1 before stage 2
+    # starts the display manager. The hook does nothing without nv_rs_desktop= on the kernel command line; a refusal
+    # is reported on the console, and this boot then has no NVIDIA driver (the stock modules are blacklisted).
+    cat > "${NV_RS_RUNIT_HOOK}" <<'EOF'
+# nvidia-rs-boot (tools/install_desktop_boot.sh): sourced by runit stage 1 (/etc/runit/1).
+if [ -x /usr/local/sbin/nvidia-rs-boot.sh ]; then
+    /usr/local/sbin/nvidia-rs-boot.sh ||
+        echo "nvidia-rs-boot: failed (status $?); no NVIDIA driver in this boot, start the stock entry" >&2
+fi
+EOF
+    chmod 0644 "${NV_RS_RUNIT_HOOK}"
 else
 cat > /etc/systemd/system/nvidia-rs-boot.service <<'EOF'
 [Unit]
@@ -400,6 +399,15 @@ chmod 0755 /etc/grub.d/42_nvidia_rs
 update-grub
 if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
+fi
+if [ "${NV_RS_FORM}" != 580 ]; then
+    # No Stage 2 modules from an earlier 580 install next to a Stage 1 of another release. Withdrawn only now, after
+    # the boot hook and the menu were replaced, so an interrupted install never leaves the old menu's Stage 2 entry
+    # without its modules.
+    for module in "${STAGE2_MODULES[@]}"; do
+        rm -f -- "${DEST_DIR}/${module}.ko"
+    done
+    depmod -a "${KVER}"
 fi
 
 echo "=== 6. Verifying GRUB menu entries (entry 0 must remain stock ${GRUB_DIST}) ==="
