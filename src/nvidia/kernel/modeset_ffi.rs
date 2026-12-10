@@ -658,6 +658,8 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu_reset_aware(
 }
 
 /// `close_gpu` of the 615 form (`nvidia_dev_put(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5502-5519`).
+/// The RM API node is released, and the external client uncounted, only for an open this GPU registration holds
+/// (`ModesetRegistry::close_gpu`): a late close from before a removal and reprobe leaves the successor alone.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_close_gpu_reset_aware(
     gpu_id: u32,

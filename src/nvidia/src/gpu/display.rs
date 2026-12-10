@@ -694,11 +694,17 @@ impl ModesetRegistry {
         Err(-19) // -ENODEV
     }
 
+    /// Drops one open of `gpu_id`. A close this registration holds no open for (a session opened before the GPU was
+    /// removed and probed again at the same address, whose opens went with [`Self::unregister_gpu`]) is refused
+    /// (`-EINVAL`), so the caller does not release, and uncount, an open the successor never made.
     pub fn close_gpu(&mut self, gpu_id: u32) -> Result<u32, i32> {
         let mut i = 0;
         while i < self.count {
             if self.gpus[i].gpu_id == gpu_id {
-                self.open_refs[i] = self.open_refs[i].saturating_sub(1);
+                if self.open_refs[i] == 0 {
+                    return Err(-22); // -EINVAL
+                }
+                self.open_refs[i] -= 1;
                 return Ok(self.open_refs[i]);
             }
             i += 1;
@@ -859,6 +865,12 @@ mod tests {
         assert_eq!(reg.enumerate_gpus(&mut out), 1);
         assert!(reg.unregister_gpu(0x0000_b300));
         assert_eq!(reg.enumerate_gpus(&mut out), 0);
+        // a close after the removal, and after a reprobe at the same address, finds no open of this registration
+        assert_eq!(reg.close_gpu(0x0000_b300), Err(-19));
+        assert!(reg.register_gpu(gpu));
+        assert_eq!(reg.close_gpu(0x0000_b300), Err(-22));
+        assert_eq!(reg.open_gpu(0x0000_b300), Ok(1));
+        assert_eq!(reg.close_gpu(0x0000_b300), Ok(0));
     }
 
     /// [OGKM 615] `nv-gpu-info.h:36` puts `is_soc_disp` in the padding byte after `needs_numa_setup`.
