@@ -39,9 +39,13 @@ It is evidence for [#416](https://github.com/nvdriver/nvdriver/issues/416) and
 
 ## Firmware
 
-`gsp_abi=620` (default) asks for `nvidia/gb202/gsp/bootloader-580.bin`;
-`gsp_abi=580` asks for `nvidia/580.178.04/gsp_ga10x.bin`. Neither ships with the
-590 package. Both were extracted from `NVIDIA-Linux-x86_64-580.178.04.run`:
+The default `ga10x_gsp=1` path boots the 580 `gsp_ga10x.bin` through the ga10x
+runtime and does not read `gsp_abi` (it logs `gsp_abi is for gsp_bringup's path,
+not this one`). `ga10x_gsp=0` selects `gsp_bringup`, whose firmware filenames come
+from `gsp_ucode` and which is the only path that reads `gsp_abi`: there,
+`gsp_abi=620` resolved `nvidia/gb202/gsp/bootloader-580.bin` and `gsp_abi=580`
+resolved `nvidia/580.178.04/gsp_ga10x.bin`. Neither file ships with the 590
+package. Both were extracted from `NVIDIA-Linux-x86_64-580.178.04.run`:
 
 - `/lib/firmware/nvidia/580.178.04/gsp_ga10x.bin` (75028464 bytes, from the .run)
 - `/lib/firmware/nvidia/580.178.04/gsp_tu10x.bin` (30483544 bytes, from the .run)
@@ -67,7 +71,9 @@ ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 sh
 Open and close of `/dev/nvidia-rs-rmapi-gpu0` succeed; unload halts GSP cleanly
 (`GSP halted, RISCV_CPUCTL, mailbox 0`). A second run reported `result 506` instead
 of `50a`; both runs completed with no error line in dmesg. Full logs:
-`dmesg-gb203-gsp-boot.log` (33 lines, no failures) and `dmesg-gb203-compat-smi.log`.
+[`dmesg-gb203-gsp-boot.log`](../reports/captures/gb203-5070ti/dmesg-gb203-gsp-boot.log)
+(33 lines, no failures) and
+[`dmesg-gb203-compat-smi.log`](../reports/captures/gb203-5070ti/dmesg-gb203-compat-smi.log).
 
 Stock driver was restored afterwards: `modprobe nvidia_drm nvidia_modeset nvidia_uvm nvidia`,
 binding `nvidia`, `nvidia-smi -L` reports the card. At the time of writing the card
@@ -91,11 +97,16 @@ is on stock 590.48.01 and healthy.
 
 ```sh
 # deps: gcc make clang llvm kernel-devel elfutils-libelf-devel openssl-devel bc
+# Rust 1.100.0 with rustfmt and clippy (rust-toolchain.toml pins it; `make check`
+# runs cargo fmt/clippy/test): rustup toolchain install 1.100.0 &&
+# rustup component add rustfmt clippy --toolchain 1.100.0
 # sanitizer runtimes for the offline gate: libasan libubsan
 make modules && sh tools/validate_all.sh --offline
 # stage firmware from the 580.178.04 .run (see above)
 sudo systemctl stop display-manager 2>/dev/null || true   # no display manager here
-# stop the graphical session, unload stock modules, unbind from nvidia
+# stop the graphical session; run the safe unload procedure in
+# docs/GPU_BRINGUP_GUIDE.md (holder check, stop signal) before unloading
+# stock modules and unbinding from nvidia
 sudo insmod kernel-open/nvidia_rs.ko pci_target=0000:05:00.0 gsp_abi=580
 sudo python3 -c 'import os; os.close(os.open("/dev/nvidia-rs-rmapi-gpu0", os.O_RDWR))'
 sudo dmesg | tail -40

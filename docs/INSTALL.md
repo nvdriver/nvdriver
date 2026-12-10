@@ -41,7 +41,8 @@ sudo dnf install -y \
 sanitizer runtimes must be present even when the kernel build succeeds without
 them. Install the package that matches the compiler's libasan soname: on
 Fedora/Nobara and Arch that is `libasan`/`libubsan` (gcc 14+, providing
-`libasan.so.8`), on Ubuntu/Debian `libasan8`/`libubsan1`. A version mismatch
+`libasan.so.8`), on Ubuntu/Debian `libasan8`/`libubsan1` (Ubuntu 22.04's GCC 11
+uses `libasan6`/`libubsan6` and reports `libasan.so.6`). A version mismatch
 leaves the same failure: without a matching runtime the `test_file_cleanup` step
 stops with `libasan.so.8: cannot open shared object file`.
 

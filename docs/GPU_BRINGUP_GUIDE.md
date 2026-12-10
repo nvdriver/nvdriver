@@ -26,10 +26,11 @@ did not complete (sshd answered and sent its banner, but authentication hung
 until a power cycle). Treat a stock-module unload that has not returned within
 about 15 s as a stop signal: do not repeat it, keep the console open, and power
 cycle the host. Before unloading, wait until
-`sudo fuser /dev/nvidia* /dev/dri/card0 /dev/dri/renderD1*` prints nothing after
+`sudo fuser /dev/nvidia* /dev/dri/card* /dev/dri/renderD*` prints nothing after
 the display manager reports `stopped`, not merely until `systemctl stop`
-returns. The holder check needs `sudo` to list PIDs of other users, and the
-render nodes matter because a compositor or a compute process can hold
+returns. The holder check needs `sudo` to list PIDs of other users; if `fuser` exits
+with an error other than "no holders", treat the check as unverified and do not
+unload. The render nodes matter because a compositor or a compute process can hold
 `/dev/dri/renderD*` without keeping `card0` open.
 
 ---
