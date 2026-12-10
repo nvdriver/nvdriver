@@ -19,13 +19,14 @@ mean every model of the series reached it. Evidence column links the report or P
 
 Notes:
 
-- The 5070 Ti results come from the default `ga10x_gsp=1` path, which boots
-  the 580 `gsp_ga10x.bin` through the ga10x runtime and does not read `gsp_abi`
-  (the report logs `gsp_abi is for gsp_bringup's path, not this one`). The GB202
-  FSP/FMC set (`bootloader-580.bin`, `fmc-580.bin`) belongs to the
-  `ga10x_gsp=0` (`gsp_bringup`) path: that path stopped with `-ENOENT` on
-  `bootloader-580.bin` with only the 580 image set staged, has the files now,
-  and was not exercised further. Report #1242 records both paths.
+- Two boot paths exist. Both request `nvidia/gb202/gsp/bootloader-580.bin` on
+  GB20x (`bootloader_load`). The default `ga10x_gsp=1` path also requests
+  `fmc-580.bin` in its FSP boot step, boots the 580 `gsp_ga10x.bin` through the
+  ga10x runtime and does not read `gsp_abi` (the report logs `gsp_abi is for
+  gsp_bringup's path, not this one`). The `ga10x_gsp=0` (`gsp_bringup`) attempt
+  stopped with `-ENOENT` on the bootloader with only the 580 image set staged;
+  after the FSP/FMC set was staged it has what it asks for, and it was not
+  exercised further. Report #1242 records both paths.
 - The 5070 Ti runs had the stock driver unloaded through sysfs unbind only; a
   stock-module `rmmod` livelocked this host twice and is not part of any result
   above.
