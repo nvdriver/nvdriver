@@ -35,8 +35,19 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
 
 # Sets NV_RS_RELEASE and NV_RS_FORM (580 or 615). The release is NV_RS_DRIVER_VERSION when set, else the version
 # of the installed stock nvidia-modeset.ko (the module Stage 1 loads), else NV_RS_RELEASE_DEFAULT.
+# A stock-module override must be an absolute path: the boot hook loads the same string as root at boot, with no
+# working directory of the caller.
 nv_rs_desktop_release() { # nv_rs_desktop_release KVER
-    local ko
+    local ko var
+    for var in NV_RS_STOCK_MODESET_KO NV_RS_STOCK_DRM_KO; do
+        case "${!var:-/}" in
+            /*) ;;
+            *)
+                echo "error: ${var} must be an absolute path (${!var})" >&2
+                return 1
+                ;;
+        esac
+    done
     NV_RS_RELEASE="${NV_RS_DRIVER_VERSION:-}"
     if [ -z "${NV_RS_RELEASE}" ]; then
         ko="$(nv_rs_stock_ko "$1" nvidia-modeset)" || ko=""

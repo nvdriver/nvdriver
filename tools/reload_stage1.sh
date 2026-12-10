@@ -49,6 +49,17 @@ else
         exit 1
     fi
 fi
+# A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
+# the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
+# boot the Stage 1 entry instead.
+if [ -r /sys/module/nvidia_modeset/version ]; then
+    RUNNING_VER="$(cat /sys/module/nvidia_modeset/version)"
+    if [ "${RUNNING_VER}" != "${DRIVER_VER}" ]; then
+        echo "error: the running nvidia-modeset is ${RUNNING_VER}, this reload loads ${DRIVER_VER}; a failed" \
+            "teardown could not restore the running stack. Boot the Stage 1 entry instead." >&2
+        exit 1
+    fi
+fi
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}")"
 INIT_SYSTEM="$(nv_rs_init_system)"
 DM_SERVICE="$(nv_rs_dm_service "${INIT_SYSTEM}")"
@@ -248,14 +259,14 @@ if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
     GDM_WAS_ACTIVE=1
 fi
 
-restore_module() {
+restore_module() { # fails when the module could not be loaded again
     local mod="$1"
     case "${mod}" in
         nvidia_rs_modeset_bridge)
-            insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" || true
+            insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" || return 1
             ;;
         nvidia_modeset)
-            insmod "${STOCK_MODESET}" || true
+            insmod "${STOCK_MODESET}" || return 1
             if [ ! -e /dev/nvidia-modeset ]; then
                 mknod -m 0666 /dev/nvidia-modeset c 195 254 || true
             else
@@ -263,16 +274,16 @@ restore_module() {
             fi
             ;;
         nvidia_drm)
-            insmod "${STOCK_DRM}" modeset=1 || true
+            insmod "${STOCK_DRM}" modeset=1 || return 1
             ;;
         nvidia_rs_modeset)
-            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" || true
+            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" || return 1
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
             fi
             ;;
         nvidia_rs_drm)
-            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || true
+            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || return 1
             ;;
     esac
 }
@@ -283,12 +294,17 @@ rollback_teardown() {
     if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ] && [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
         echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
     fi
-    local i
+    local i failed=0
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
         echo "  restoring ${REMOVED_MODS[$i]}" >&2
-        restore_module "${REMOVED_MODS[$i]}"
+        if ! restore_module "${REMOVED_MODS[$i]}"; then
+            echo "  failed to restore ${REMOVED_MODS[$i]}" >&2
+            failed=1
+        fi
     done
-    if [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then
+    if [ "${failed}" -eq 1 ]; then
+        echo "  not restarting ${DM_SERVICE}: the stack is incomplete; boot the stock entry" >&2
+    elif [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then
         echo "  restarting ${DM_SERVICE}" >&2
         nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}" || true
     fi
