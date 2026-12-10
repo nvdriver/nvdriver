@@ -24,6 +24,7 @@ struct nv_rs_modeset_dma_handle {
 };
 
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
+extern u32 nv_rs_modeset_get_rm_ops_form(void *rm_ops, u32 form);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
@@ -348,6 +349,7 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
+EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops_form);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
 EXPORT_SYMBOL(nv_rs_modeset_free_stack);
 EXPORT_SYMBOL(nv_rs_modeset_enumerate_gpus);

@@ -19,9 +19,10 @@ Checks:
 `--release` (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`) names the release the
 bridge is built for (580.178.04, another 580.x, or a driver profile's such as 615.71.09); the
 exact stock gate runs when the stock nvidia.ko is that release (default: `REFERENCE_DRIVER_VERSION`
-of version.mk). Without CONFIG_MODVERSIONS the CRC checks pass vacuously; `--stock-symvers` then
-still compares the stock nvidia-drm.ko <- nvidia-modeset.ko pair against the release's
-Module.symvers.
+of version.mk). Without CONFIG_MODVERSIONS the CRC checks pass vacuously: run the check without
+`--stock-symvers` there. The stock nvidia-drm.ko <- nvidia-modeset.ko pair comparison reads the DRM
+module's import CRC records, which only a CONFIG_MODVERSIONS build has; `--stock-symvers` makes that
+comparison required, so without the records the check fails.
 
 By default the stock modules are the ones installed on the host
 (`modinfo -n nvidia-modeset` / `nvidia-drm` / `nvidia`).  `--stock-modeset-ko`,
@@ -58,7 +59,7 @@ BRIDGE_SYMVERS = ROOT / "kernel-open/modeset_bridge/Module.symvers"
 UVM_BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 UVM_BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/modeset-symbol-conformance.json"
-# nv_rs_modeset_* the bridge imports in either interface form: get_rm_ops, alloc_stack, free_stack,
+# nv_rs_modeset_* the bridge imports in either interface form: get_rm_ops_form, alloc_stack, free_stack,
 # enumerate_gpus, open_gpu_reset_aware, close_gpu_reset_aware, op, set_callbacks, interface.
 BRIDGE_RUST_FFI_COUNT = 9
 

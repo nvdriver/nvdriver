@@ -1299,8 +1299,25 @@ unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {
 /// Permissive userspace RMAPI negotiation (`strict_version_check=0`) intentionally does NOT
 /// relax this kernel-to-kernel callback handshake: a `nvidia-modeset.ko` of another branch
 /// declares `open_gpu`/`close_gpu` signatures this table does not implement.
+///
+/// This entry point is the 580 form's (`nvidia_rs_modeset.ko`, and a modeset bridge built before the
+/// form was named): with a driver profile in effect it is refused like another release's version
+/// string, so such a caller cannot install two-argument `open_gpu`/`close_gpu` over the 615 table.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
+    unsafe { get_rm_ops(rm_ops, ModesetInterface::R580.id()) }
+}
+
+/// `nv_rs_modeset_get_rm_ops` for a caller that names the interface form it implements (`form`:
+/// `ModesetInterface::id`, the bridge's `NV_RS_MODESET_INTERFACE`). A form other than the one in effect
+/// is refused like another release's version string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops_form(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
+    unsafe { get_rm_ops(rm_ops, form) }
+}
+
+#[inline(never)]
+unsafe fn get_rm_ops(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
     unsafe {
         if rm_ops.is_null() {
             return NvStatus(0x1f).0; // NV_ERR_INVALID_ARGUMENT
@@ -1332,7 +1349,7 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut cfg_ver)
         };
         let expected = interface.expected_version(&cfg_ver[..cfg_len]);
-        let mut matched = found_nul && caller_len == expected.len();
+        let mut matched = form == interface.id() && found_nul && caller_len == expected.len();
         if matched {
             let mut i = 0usize;
             while i < caller_len {

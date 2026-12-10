@@ -16,7 +16,7 @@
 #define NV_RS_MODESET_RELEASE "580.178.04"
 #endif
 
-extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
+extern u32 nv_rs_modeset_get_rm_ops_form(void *rm_ops, u32 form);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
@@ -163,7 +163,9 @@ static int bridge_set_callbacks(const nvidia_modeset_callbacks_t *cb)
 
 NV_STATUS nvidia_get_rm_ops(nvidia_modeset_rm_ops_t *rm_ops)
 {
-	NV_STATUS status = nv_rs_modeset_get_rm_ops((void *)rm_ops);
+	/* Naming the form lets nvidia_rs refuse a bridge of the other form here too, not only at
+	 * module init (an older bridge calls the 580-form nv_rs_modeset_get_rm_ops). */
+	NV_STATUS status = nv_rs_modeset_get_rm_ops_form((void *)rm_ops, NV_RS_MODESET_INTERFACE);
 
 	if (status == 0 && rm_ops) {
 		rm_ops->alloc_stack = bridge_alloc_stack;
