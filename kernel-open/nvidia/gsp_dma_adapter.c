@@ -233,8 +233,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	last_hp = last_off >> PAGE_SHIFT;
 	last_page_off = last_off & (PAGE_SIZE - 1);
 	last_gsp_dma = (u64)r->data_dmas[last_hp] + (u64)last_page_off;
-	nv_rs_gsp_log(pci, 125, (u32)((u64)r->data_dmas[0] >> 32), (u32)r->data_dmas[0]);
-	nv_rs_gsp_log(pci, 126, (u32)(last_gsp_dma >> 32), (u32)last_gsp_dma);
 	*out_lvl0_dma = (u64)r->lvl0_dma;
 	*out_handle = r;
 	return 0;
