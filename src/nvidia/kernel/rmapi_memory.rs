@@ -469,6 +469,8 @@ impl OsMemory for KernelOs {
         let bar1_base = super::bar1_identity_base(gpu);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            // GA10x translates each extent through the lease path; the identity checks apply only to GPUs without it.
+            let ga10x = crate::ga10x::get(gpu).is_some();
             let id_bytes = super::bar1_identity_bytes(gpu);
             let doorbell = crate::gsp_route::bar1_doorbell(gpu);
             for ext in extents {
@@ -478,16 +480,18 @@ impl OsMemory for KernelOs {
                 let seg_len = (ext.last - ext.base)
                     .checked_add(1)
                     .ok_or(status::INVALID_ARGUMENT)?;
-                let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
-                    ext.base, seg_len, bar1_base, id_bytes,
-                )
-                .ok_or(status::INVALID_ADDRESS)?;
-                let bar1_end = bar1_offset
-                    .checked_add(seg_len)
+                if !ga10x {
+                    let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+                        ext.base, seg_len, bar1_base, id_bytes,
+                    )
                     .ok_or(status::INVALID_ADDRESS)?;
-                if doorbell.is_some_and(|d| bar1_end > d) {
-                    // The doorbell's slot of the window is not video memory.
-                    return Err(status::INVALID_ADDRESS);
+                    let bar1_end = bar1_offset
+                        .checked_add(seg_len)
+                        .ok_or(status::INVALID_ADDRESS)?;
+                    if doorbell.is_some_and(|d| bar1_end > d) {
+                        // The doorbell's slot of the window is not video memory.
+                        return Err(status::INVALID_ADDRESS);
+                    }
                 }
             }
         }

@@ -135,6 +135,7 @@ static void unmap_mapping_range(struct address_space *mapping, loff_t holebegin,
 }
 
 static bool nv_rs_mock_plat_node_is_live;
+static bool nv_rs_mock_io_node_is_live = true;
 static unsigned int nv_rs_mock_plat_node_gen = 1;
 static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 {
@@ -143,7 +144,7 @@ static bool nv_rs_rmapi_plat_node_live(int gpu, unsigned int generation)
 
 static bool nv_rs_rmapi_io_node_live(int gpu, unsigned int generation)
 {
-    return nv_rs_rmapi_plat_node_live(gpu, generation);
+    return gpu == 0 && nv_rs_mock_io_node_is_live && generation == nv_rs_mock_plat_node_gen;
 }
 
 #include "rmapi_plat_io.h"
@@ -238,7 +239,8 @@ static void test_eager_pci_vma_revocation(void)
     struct vm_fault vmf;
     int zaps_before, inserts_before;
 
-    nv_rs_mock_plat_node_is_live = true;
+    nv_rs_mock_plat_node_is_live = false;
+    nv_rs_mock_io_node_is_live = true;
     nv_rs_mock_plat_node_gen = 9;
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0) == 0);
     assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
@@ -251,7 +253,7 @@ static void test_eager_pci_vma_revocation(void)
     assert(nv_rs_mock_pfn_inserts == inserts_before + 1);
     assert(nv_rs_mock_last_pfn == ((0x17000000ULL + PAGE_SIZE) >> PAGE_SHIFT));
 
-    nv_rs_mock_plat_node_is_live = false;
+    nv_rs_mock_io_node_is_live = false;
     zaps_before = nv_rs_mock_zap_count;
     nv_rs_rmapi_revoke_gpu_plat_io(0, 9);
     assert(nv_rs_mock_zap_count == zaps_before + 1);
@@ -279,7 +281,8 @@ static void test_eager_scatter_faults(void)
     };
     struct vm_fault vmf;
 
-    nv_rs_mock_plat_node_is_live = true;
+    nv_rs_mock_plat_node_is_live = false;
+    nv_rs_mock_io_node_is_live = true;
     nv_rs_mock_plat_node_gen = 10;
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2) == 0);
 

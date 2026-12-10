@@ -4560,8 +4560,13 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         else {
             return -19; // -ENODEV
         };
-        if let Some(at) =
-            modeset_hold_find(&*node_ptr, gpu_id, vram_offset, end).filter(|_| bar1_phys_base != 0)
+        // A held range is a BAR1 address only while the pages are attached: when a GSP-RM restart could not bring
+        // them back, their range points at nothing (`Bar1Window::Hole`).
+        let paged = bar1_phys_base != 0
+            && crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.has_bar1_pages());
+        if let Some(at) = paged
+            .then(|| modeset_hold_find(&*node_ptr, gpu_id, vram_offset, end))
+            .flatten()
         {
             *out_bar1_phys = bar1_phys_base.saturating_add(at);
             return 0;

@@ -1013,6 +1013,11 @@ impl Ga10xMem {
         unsafe { self.bar1_pages.as_mut() }
     }
 
+    /// Whether the BAR1 pages are attached: a modeset hold names a BAR1 address only then.
+    pub fn has_bar1_pages(&self) -> bool {
+        !self.bar1_pages.is_null()
+    }
+
     /// Where in BAR1 the video memory `[phys, phys + bytes)` is: in the 1:1 part, or in pages that show it, which are
     /// pointed there if need be. `bar1_give` ends the use.
     #[inline(never)]
