@@ -24,7 +24,7 @@ pub struct AllocRecord {
     pub users: u32,
     pub user_pinned: bool,
     pub freed: bool,
-    cached_gpus: [u32; 16],
+    cached_gpus: [u32; MAX_GPU_SLOTS],
 }
 
 /// Result of releasing the RM-object hold on a token (`free_pages` / `unlock_user_pages`).
@@ -393,7 +393,7 @@ impl AllocLedger {
             users: 1,
             user_pinned,
             freed: false,
-            cached_gpus: [0; 16],
+            cached_gpus: [0; MAX_GPU_SLOTS],
         });
         let charge = if charge > count { count } else { charge };
         // The record pays what its admission reserved: the reservation becomes this record's charge instead of
@@ -1165,16 +1165,16 @@ mod tests {
         let mut slots = [None; 1];
         let token = ledger.insert(&mut slots, 0x1000, 16, 16, 0, false).unwrap();
         assert!(!ledger.mark_cached_gpu(&mut slots, token, 0));
-        for gpu in 1..=16 {
+        for gpu in 1..=MAX_GPU_SLOTS as u32 {
             assert!(ledger.mark_cached_gpu(&mut slots, token, gpu));
             assert!(ledger.mark_cached_gpu(&mut slots, token, gpu));
         }
-        assert!(!ledger.mark_cached_gpu(&mut slots, token, 17));
+        assert!(!ledger.mark_cached_gpu(&mut slots, token, MAX_GPU_SLOTS as u32 + 1));
         assert!(!ledger.mark_cached_gpu(&mut slots, token + (1 << 32), 1));
         assert_eq!(ledger.retain_live(&mut slots, token), 0x1000);
         assert!(!ledger.mark_freed_and_put(&mut slots, token).destroy);
         assert!(!ledger.mark_cached_gpu(&mut slots, token, 1));
-        for index in 0..16 {
+        for index in 0..MAX_GPU_SLOTS {
             assert_eq!(ledger.cached_gpu(&slots, token, index), index as u32 + 1);
         }
         let released = ledger.put_token(&mut slots, token);
