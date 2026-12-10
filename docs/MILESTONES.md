@@ -24,17 +24,18 @@ script prints one PASS/FAIL/SKIP line per step and no aggregate summary; the doc
 stock-binary parity ledger and for `--offline` do not count as failures, and a step added to the script must be
 added here and to AGENTS.md §1.4 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
 and a CUDA round trip with stock parity digests; GPU support matrix rows for Maxwell 1/2, Pascal and Volta show
-"verified", not "partial".
+"verified", not "partial"; and every open pre-GSP issue named in the target is either fixed with a field report or
+carries a stock-equivalent explanation.
 
 ## M2 - Turing/Ampere GSP parity
 
 **Target.** GSP-RM boot, unload, CUDA, UVM and hwmon on TU10x and GA10x match stock 580.178.04 byte-for-byte on
 the documented workloads.
 
-**Exit criteria.** For each named workload (GSP-RM boot, unload, CUDA, UVM, hwmon) a stock-comparison run is
-recorded with the same digests as stock and no unexplained field difference; a workload that was never compared,
-including UVM or hwmon left untested, does not count; `docs/PARITY_AND_UNLOCKS.md` rows for Turing and Ampere
-lose their remaining caveats.
+**Exit criteria.** For each named workload (GSP-RM boot, unload, CUDA, UVM, hwmon), on both Turing and Ampere, a
+stock-comparison run is recorded with the same digests as stock and no unexplained field difference; a workload
+that was never compared, including UVM or hwmon left untested on one of the two architectures, does not count;
+`docs/PARITY_AND_UNLOCKS.md` rows for Turing and Ampere lose their remaining caveats.
 
 ## M3 - Ada parity
 
