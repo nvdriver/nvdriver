@@ -280,8 +280,12 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     // nvkm_falcon_reset (falcon/base.c:242-252).
     disable(io, engine, false)?;
     enable(io, engine)?;
-    let dmem_bytes = (io.read32(engine.base + 0x108)? & 0x3fe00) >> 1;
-    if scrubber.data.1 > dmem_bytes as usize {
+    let hwcfg = io.read32(engine.base + 0x108)?;
+    let imem_bytes = (hwcfg & 0x1ff) << 8;
+    let dmem_bytes = (hwcfg & 0x3fe00) >> 1;
+    let plain_end = scrubber.plain_base + scrubber.plain_bytes as u32;
+    let secure_end = scrubber.secure_base + scrubber.secure.1 as u32;
+    if plain_end > imem_bytes || secure_end > imem_bytes || scrubber.data.1 > dmem_bytes as usize {
         return Err(Error::Image);
     }
     // gm200_flcn_fw_load (falcon/gm200.c:248-322).
@@ -416,7 +420,7 @@ mod tests {
                 scrub_timeout_enable: None,
                 enables: 0,
                 mailbox_read_fails: false,
-                hwcfg: 0x40 << 9,
+                hwcfg: 0x40 | (0x40 << 9),
                 top: [
                     // GR: type 0, a chain of three entries.
                     0x8000_0003,
@@ -740,6 +744,41 @@ mod tests {
             image[0x148..0x14c].copy_from_slice(&plain_base.to_le_bytes());
             image[0x15c..0x160].copy_from_slice(&secure_offset.to_le_bytes());
             assert!(Scrubber::parse(&image).is_some());
+        }
+    }
+
+    #[test]
+    fn code_upload_must_fit_the_hwcfg_imem_capacity() {
+        for (plain_base, secure_size, exact_imem) in
+            [(0u32, 0x200u32, 0x300u32), (0x300, 0x200, 0x400)]
+        {
+            let mut image = blob(secure_size);
+            image[0x148..0x14c].copy_from_slice(&plain_base.to_le_bytes());
+            assert!(Scrubber::parse(&image).is_some());
+            for (imem_bytes, should_fit) in [(exact_imem - 0x100, false), (exact_imem, true)] {
+                let mut device = Device::new();
+                // Set all non-IMEM/DMEM HWCFG bits to catch unmasked field extraction.
+                device.hwcfg = (imem_bytes >> 8) | (0x40 << 9) | !0x3ffff;
+                let mut recovery = Recovery::default();
+                let result = super::scrub(&mut device, &image, &mut recovery);
+                if should_fit {
+                    assert_eq!(result, Ok(()));
+                } else {
+                    assert_eq!(result, Err(Error::Image));
+                    assert!(!device.writes.iter().any(|(r, _)| {
+                        [
+                            NVDEC + 0x180,
+                            NVDEC + 0x184,
+                            NVDEC + 0x1c0,
+                            NVDEC + 0x1c4,
+                            NVDEC + 0x100,
+                        ]
+                        .contains(r)
+                    }));
+                    assert_eq!(device.pmc & (1 << 15), 0);
+                    assert_eq!(recovery.pending_engine(), None);
+                }
+            }
         }
     }
 
