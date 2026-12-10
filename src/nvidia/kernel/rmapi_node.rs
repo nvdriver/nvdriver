@@ -43,6 +43,7 @@ const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 #[cfg(not(test))]
 unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_hwmon_update_gp10x_telemetry(gpu_id: u32, power_mw: u32, volt_uv: u32, gpc_mhz: u32);
 }
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
@@ -2568,9 +2569,6 @@ pub(crate) fn gp10x_publish_vid_calibration(
 ) {
     #[cfg(not(test))]
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-        }
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
@@ -2589,9 +2587,6 @@ pub(crate) fn gp10x_publish_vid_calibration(
 pub(crate) fn gp10x_clear_vid_calibration(pci: *mut core::ffi::c_void) {
     #[cfg(not(test))]
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-        }
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
@@ -2612,9 +2607,6 @@ pub(crate) fn gp10x_clear_vid_calibration(pci: *mut core::ffi::c_void) {
 pub(crate) fn gp10x_stored_power_limit_mw(pci: *mut core::ffi::c_void) -> u32 {
     #[cfg(not(test))]
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-        }
         if pci.is_null() {
             return 0;
         }
@@ -2643,21 +2635,6 @@ pub(crate) fn gp10x_publish_power_volt(
 ) {
     #[cfg(not(test))]
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_hwmon_set_limits(
-                gpu_id: u32,
-                power_cap_mw: u32,
-                temp_max_c: u32,
-                temp_crit_c: u32,
-            );
-            fn nv_rs_hwmon_update_gp10x_telemetry(
-                gpu_id: u32,
-                power_mw: u32,
-                volt_uv: u32,
-                gpc_mhz: u32,
-            );
-        }
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
@@ -2870,7 +2847,6 @@ pub(crate) unsafe fn update_live_telemetry(
                     mem_util_pct: u32,
                 );
                 fn nv_rs_hwmon_update_pwm(gpu_id: u32, pwm: i32);
-                fn nv_rs_hwmon_update_gp10x_telemetry(gpu_id: u32, power_mw: u32, volt_uv: u32, gpc_mhz: u32);
             }
             nv_rs_hwmon_update(
                 gpu_id,
@@ -6508,7 +6484,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             {
                                 let p = block(params, params_length);
                                 let req_mw = if p.len() >= 8 {
-                                    u32::from_le_bytes([p[4], p[5], p[6], p[7]])
+                                    nv_rs_core::le::idx::u32(p, 4)
                                 } else {
                                     0
                                 };
