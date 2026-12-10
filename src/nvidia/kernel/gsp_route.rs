@@ -1451,7 +1451,7 @@ pub(crate) fn pre(
                 })
             {
                 let st = if action <= 2 {
-                    set_nonstall_action(client, object, ev_idx, action);
+                    set_nonstall_action(client, g.gpu_id, object, ev_idx, action);
                     if action != 0 {
                         crate::ga10x_events::arm(g);
                     }
@@ -5487,6 +5487,9 @@ const MAX_NONSTALL_ACTIONS: usize = 128;
 #[derive(Clone, Copy)]
 struct NonstallAction {
     used: bool,
+    /// GPU the client was authorized on. A client handle is a per-file name, so the same number can
+    /// belong to another session on another GPU; the record must carry the instance it was made for.
+    gpu: u32,
     client: u32,
     source: u32,
     ev_idx: u32,
@@ -5495,6 +5498,7 @@ struct NonstallAction {
 
 const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
     used: false,
+    gpu: 0,
     client: 0,
     source: 0,
     ev_idx: 0,
@@ -5504,11 +5508,17 @@ const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
 static mut NONSTALL_ACTIONS: [NonstallAction; MAX_NONSTALL_ACTIONS] =
     [EMPTY_NONSTALL_ACTION; MAX_NONSTALL_ACTIONS];
 
-fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
+fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     if let Some(slot) = table
         .iter_mut()
-        .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+        .find(|e| {
+            e.used
+                && e.gpu == gpu
+                && e.client == client
+                && e.source == source
+                && e.ev_idx == ev_idx
+        })
     {
         slot.action = action;
         return;
@@ -5516,6 +5526,7 @@ fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
     if let Some(slot) = table.iter_mut().find(|e| !e.used) {
         *slot = NonstallAction {
             used: true,
+            gpu,
             client,
             source,
             ev_idx,
@@ -5524,18 +5535,27 @@ fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
     }
 }
 
-fn nonstall_action(client: u32, source: u32, ev_idx: u32) -> u32 {
+fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
     let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
     table
         .iter()
-        .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+        .find(|e| {
+            e.used
+                && e.gpu == gpu
+                && e.client == client
+                && e.source == source
+                && e.ev_idx == ev_idx
+        })
         .map_or(2, |e| e.action)
 }
 
-fn clear_nonstall_actions_client(client: u32) {
+/// Drops the nonstall action records of `client`, but only on the GPUs this session was authorized
+/// on. The handle alone is not an identity: after it is reused by a session on another GPU, clearing
+/// by number would wipe that session's records while leaving its firmware state untouched.
+fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     for e in table.iter_mut() {
-        if e.used && e.client == client {
+        if e.used && e.client == client && authorized.contains(&e.gpu) {
             *e = EMPTY_NONSTALL_ACTION;
         }
     }
@@ -5577,11 +5597,27 @@ pub(crate) fn has_deferred_kcbs(gpu: u32) -> bool {
 
 /// Drops deferred kernel callbacks for `(client, h_event)` (or all for `client` if `h_event == 0`).
 fn purge_deferred_kcbs(client: u32, h_event: u32) {
+    purge_deferred_kcbs_scoped(client, h_event, None);
+}
+
+/// Same, optionally restricted to the GPUs the session was authorized on. `None` keeps the whole
+/// table in scope, which is right for a live owner; a retry under a stale owner must pass the
+/// authorized set, because by then the handle may name another session on another GPU.
+fn purge_deferred_kcbs_scoped(client: u32, h_event: u32, authorized: Option<&[u32]>) {
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
-        if slot.used && slot.cb.client == client && (h_event == 0 || slot.cb.h_event == h_event) {
-            slot.used = false;
+        if !slot.used || slot.cb.client != client {
+            continue;
         }
+        if h_event != 0 && slot.cb.h_event != h_event {
+            continue;
+        }
+        if let Some(authorized) = authorized {
+            if !authorized.contains(&slot.gpu) {
+                continue;
+            }
+        }
+        slot.used = false;
     }
 }
 
@@ -6272,14 +6308,8 @@ fn free_client(
     client: u32,
     owner: u64,
 ) -> u32 {
-    purge_deferred_kcbs(client, 0);
-    ga10x::each_active(|g| {
-        g.ev.cancel_kernel_cb(client, 0);
-    });
-    drop_mem_mapper_client(client, owner);
-    clear_nonstall_actions_client(client);
-    let roots: [Option<u32>; 8] = {
-        let mut r = [None; 8];
+    let (authorized, nauth) = {
+        let mut a = [0u32; 8];
         let mut n = 0;
         for m in table().iter() {
             // Handles are per-file names, not identities: two processes can own a root with the
@@ -6287,14 +6317,26 @@ fn free_client(
             // mirrors it.  Only the caller's own mirror authorizes the free, so filter by owner
             // here rather than trusting the handle alone.
             if m.used && m.class == CLASS_ROOT && m.client == client && m.owner == owner && n < 8 {
-                r[n] = Some(m.gpu);
+                a[n] = m.gpu;
                 n += 1;
             }
         }
-        r
+        (a, n)
     };
+    let authorized = &authorized[..nauth];
+    // Every host-side cleanup below runs on the same authorization: after a handle is reused by a
+    // session on another GPU, an unscoped purge would wipe that session's records and still leave
+    // its firmware root bound.
+    purge_deferred_kcbs_scoped(client, 0, Some(authorized));
+    for &gpu in authorized {
+        if let Some(g) = ga10x::get(gpu) {
+            g.ev.cancel_kernel_cb(client, 0);
+        }
+    }
+    drop_mem_mapper_client(client, owner);
+    clear_nonstall_actions_client(client, authorized);
     let mut status = 0u32;
-    for gpu in roots.into_iter().flatten() {
+    for &gpu in authorized {
         if let Some(g) = ga10x::get(gpu) {
             g.clear_nvenc_overflow_client(client);
             disp_instmem_unbind_client(g, client);
@@ -6332,6 +6374,10 @@ fn free_client(
         }
     }
     if status == 0 {
+        // Deliberately not scoped by owner: the table keys a TSG by its numeric client because
+        // that is what the scheduling policy the host asked for is indexed by, and a freed handle
+        // cannot belong to a live TSG of another session -- the session that would have reused it
+        // registers its own entries when it creates the TSG.
         gpu_nice.remove_client(client);
     }
     status
@@ -6988,7 +7034,7 @@ unsafe fn gpu_events(
                 continue;
             }
             let nidx = e.notify_index & 0xffff;
-            if nonstall_action(e.client, e.source, nidx) == 0 {
+            if nonstall_action(gpu, e.client, e.source, nidx) == 0 {
                 continue;
             }
             // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
