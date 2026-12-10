@@ -72,8 +72,11 @@ const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
 /// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
 /// single contiguous allocation while staying far below the per-context DMA slot count.
 const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
-/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
-const GSP_RADIX3_MAX_CHUNKS: usize = 32;
+/// Runs needed to cover 128 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
+/// The GB20x bundle is ~72 MiB (`0x478d7f0` observed on GB203), so 32 runs capped
+/// the allocation at 64 MiB and `boot_gsp_rm` returned `-ENOMEM` before the
+/// bootloader was even requested.
+const GSP_RADIX3_MAX_CHUNKS: usize = 64;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
