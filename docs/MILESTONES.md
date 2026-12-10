@@ -77,7 +77,9 @@ just once in the milestone; the AGENTS.md §3 merge gate is followed for every m
 documentation-only merges (an automated review on the head, findings resolved). The only SKIP a release candidate may
 carry is the stock-binary parity ledger when the closed binaries are absent; a VM step is not skipped for a release
 (the harness is built with `tools/vm/build_guest_test.sh` and the step runs), and the kernel-object gate is never
-skipped. The release record names the SKIP and its reason; "green" means no FAIL on any step that ran, with every
+skipped. The kernel-object gate runs its IBT case with `NV_RS_KERNEL_IBT=1` and the release record quotes that
+evidence: a green run where IBT was not enforced is a skipped rule, not a pass. The release record names the SKIP and
+its reason; "green" means no FAIL on any step that ran, with every
 SKIP accounted for in the record.
 
 ## Current status
