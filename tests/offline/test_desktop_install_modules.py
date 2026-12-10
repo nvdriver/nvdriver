@@ -29,7 +29,7 @@ class DesktopInstallModules(unittest.TestCase):
             (work / "fixture.der").touch()
             (work / "hooks.sh").write_text(
                 "uname() { echo test-kernel; }\ndepmod() { return 85; }\n"
-                "mokutil() { :; }\nmodinfo() { echo fixture; }\n"
+                "mokutil() { :; }\nmodinfo() { echo fixture; }\nupdate-grub() { :; }\n"
             )
             for relative in DESKTOP_MODULES:
                 source = work / "kernel-open" / relative

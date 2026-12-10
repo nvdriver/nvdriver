@@ -107,6 +107,19 @@ KERNEL_CMDLINE="$(
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
 )"
 
+if [ "${NV_RS_FORM}" != 580 ] && [ -f /etc/grub.d/42_nvidia_rs ] \
+    && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
+    # An earlier 580 install published a Stage 2 entry. The boot hook installed below refuses Stage 2, so that entry
+    # is withdrawn from the menu first, before any module, hook or rule changes: if this fails or is interrupted, the
+    # earlier install stays complete, and once it succeeded no menu offers a Stage 2 the new hook would refuse.
+    echo "=== 0. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
+    awk "/^menuentry '.* \\(Stage 2\\)'/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
+        /etc/grub.d/42_nvidia_rs > /etc/grub.d/.42_nvidia_rs.new
+    chmod 0755 /etc/grub.d/.42_nvidia_rs.new
+    mv -f /etc/grub.d/.42_nvidia_rs.new /etc/grub.d/42_nvidia_rs
+    nv_rs_grub_update
+fi
+
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
 nv_rs_sign_modules "${REPO_ROOT}" "${KERNEL_CMDLINE}" "${desktop_modules[@]}"
 
@@ -418,9 +431,8 @@ if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
 fi
 if [ "${NV_RS_FORM}" != 580 ]; then
-    # No Stage 2 modules from an earlier 580 install next to a Stage 1 of another release. Withdrawn only now, after
-    # the boot hook and the menu were replaced, so an interrupted install never leaves the old menu's Stage 2 entry
-    # without its modules.
+    # No Stage 2 modules from an earlier 580 install next to a Stage 1 of another release. Its menu entry was withdrawn
+    # in step 0, before anything else changed; the modules go only now, after the menu was regenerated again.
     for module in "${STAGE2_MODULES[@]}"; do
         rm -f -- "${DEST_DIR}/${module}.ko"
     done
