@@ -1595,7 +1595,7 @@ int nv_rs_pci_bar1_flush(struct nv_rs_pci *p)
     void __iomem *va;
 
     if (nv_rs_pci_is_removed(p)) return -ENODEV;
-    va = ioremap_wc(pci_resource_start(p->pdev, 1), PAGE_SIZE);
+    va = ioremap_wc(pci_resource_start(p->pdev, nv_rs_pci_bar_index(p->pdev, 1)), PAGE_SIZE);
     if (!va) return -ENOMEM;
     nv_rs_pci_context_wc_flush();
     (void)readl(va);
