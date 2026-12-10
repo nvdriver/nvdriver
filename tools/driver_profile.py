@@ -1378,8 +1378,9 @@ def referenced_controls():
     out, absent = {}, []
     # every file that answers controls on the GMCAPI path
     for path in [ROOT / "src/nvidia/kernel/gsp_route.rs", ROOT / "src/nvidia/kernel/ga10x.rs",
-                 ROOT / "src/nvidia/kernel/ga10x_objects.rs", ROOT / "src/nvidia/src/rmapi/rusd.rs",
-                 ROOT / "src/nvidia/src/rmapi/abi.rs", ROOT / "src/nvidia/src/gpu/cpu_rm_info.rs",
+                 ROOT / "src/nvidia/kernel/ga10x_objects.rs", ROOT / "src/nvidia/kernel/ga10x_events.rs",
+                 ROOT / "src/nvidia/src/rmapi/rusd.rs", ROOT / "src/nvidia/src/rmapi/abi.rs",
+                 ROOT / "src/nvidia/src/gpu/cpu_rm_info.rs",
                  ROOT / "src/nvidia/src/rmapi/gpu.rs"]:  # the controls CPU-RM answers natively
         if not path.is_file():
             absent.append(str(path.relative_to(ROOT)))

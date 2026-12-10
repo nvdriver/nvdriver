@@ -124,7 +124,8 @@ driver warns when it is selected.
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the
 `reviewed.json` of the release whose report raised them (for 621.73.03's inherited items, 620.85.02's), not in the
-release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries the 24 still open in 620.85.02.
+release's own. 620.85.02 and 621.73.03 currently have 0 open items (all 31 report items of 620.85.02 reviewed and
+ported in `analysis/driver-profiles/620.85.02/reviewed.json`).
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
@@ -138,8 +139,8 @@ For a run watched over SSH, use `sudo NO_REBOOT=1 GSP_RM=<release> bash tools/ad
 `sudo`, which does not pass the caller's environment on): neither the script nor its watchdog restarts the machine, and
 the operator restarts with `sudo bash tools/ada_single_gpu_trial.sh reboot`. `NO_REBOOT=1` covers those two restarts
 only: a kernel panic still restarts the host after 30 seconds, through the `panic=30` the script requires on the
-kernel command line. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
-firmware and userspace checks are per release, so a new release needs them added first.
+kernel command line. The script supports `GSP_RM=580` (580.178.04), `615` (615.71.09), `620` (620.85.02), and `621`
+(621.73.03) (exact release strings are also accepted); newer releases need their firmware and userspace checks added.
 
 ## Regenerating
 

@@ -58,18 +58,19 @@
 # as it is; only files under /lib/firmware/nvidia/580.178.04/ and /lib/firmware/nvidia/ad102/gsp/
 # are added (an existing file with different content is never overwritten).
 #
-# GSP_RM=615, e.g. `sudo GSP_RM=615 bash tools/ada_single_gpu_trial.sh run`: boots
-# GSP-RM 615.71.09 instead (insmod ... ga10x_gsp_rm=615.71.09 driver_version=615.71.09; GSP_RM=615.71.09 is the same) from the files the installed 615.71.09 driver
-# put under /lib/firmware/nvidia/615.71.09/ (gsp_ga10x.bin, ucodes_ga10x.bin; nothing is installed or
-# changed there; the AD102 boot ucode of 615 is byte-identical to the 580 files above). nvidia_rs boots
-# GSP-RM, sends GMCAPI GSP_INIT, sets up the kernel-side RM over 615 RPCs (heap, BAR1 window, GR buffers,
-# device info, events) and keeps the GPU up, presenting the 615.71.09 RM API (control tables decoded from
-# the 615 nv-kernel.o_binary, driver version 615.71.09). The steps are nvidia-smi (first open, recorded),
-# nvidia-smi -L and nvidia-smi -q of the INSTALLED 615.71.09 userspace (/usr/bin/nvidia-smi and the
-# system's libnvidia-ml, nothing from the 580 package), then tools/ioctl_capture/cuda_basic.py under the
-# recorder with the installed libcuda.so.1, and when its round trip matched, the parity suite and the
-# benchmark as in 580 mode (the CUDA 12 libraries of the suite on LD_LIBRARY_PATH, libcuda/NVML from the
-# system). nvidia_rs boots GSP-RM at most once per module load in this mode. `prepare` is the
+# GSP_RM=<615|620|621> (or exact release 615.71.09, 620.85.02, 621.73.03), e.g.
+# `sudo GSP_RM=621 bash tools/ada_single_gpu_trial.sh run`: boots that GMCAPI-generation GSP-RM instead
+# (insmod ... ga10x_gsp_rm=<release> driver_version=<release>) from the files the installed driver put
+# under /lib/firmware/nvidia/<release>/ (gsp_ga10x.bin, ucodes_ga10x.bin; nothing is installed or
+# changed there; the AD102 boot ucode is byte-identical to the 580 files above). nvidia_rs boots
+# GSP-RM, sends GMCAPI GSP_INIT, sets up the kernel-side RM over the profile's RPCs (heap, BAR1 window,
+# GR buffers, device info, events) and keeps the GPU up, presenting that release's RM API (control
+# tables decoded from its nv-kernel.o_binary, driver version <release>). The steps are nvidia-smi (first
+# open, recorded), nvidia-smi -L and nvidia-smi -q of the INSTALLED userspace (/usr/bin/nvidia-smi and
+# the system's libnvidia-ml, nothing from the 580 package), then tools/ioctl_capture/cuda_basic.py under
+# the recorder with the installed libcuda.so.1, and when its round trip matched, the parity suite and
+# the benchmark as in 580 mode (the CUDA 12 libraries of the suite on LD_LIBRARY_PATH, libcuda/NVML
+# from the system). nvidia_rs boots GSP-RM at most once per module load in this mode. `prepare` is the
 # same as for 580 (it provides the boot ucode files).
 set -u
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -103,13 +104,17 @@ CONFLICTING_MODULES="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau nvidia_
 TAINT_STOP_MASK=$(( 16 | 128 | 16384 ))   # M (machine check), D (oops/die), L (soft lockup)
 INSMOD_ARGS="runtime_engines=1 enable_resizable_bar=0 ga10x_gsp=1 gsp_abi=580"
 GSP_RM=${GSP_RM:-580}
-case "$GSP_RM" in 615.71.09) GSP_RM=615 ;; 580.178.04) GSP_RM=580 ;; esac  # the exact release names the same mode
+case "$GSP_RM" in
+    580|580.178.04) GSP_RM=580; GSP_RM_REL=580.178.04 ;;
+    615|615.71.09)  GSP_RM=615; GSP_RM_REL=615.71.09 ;;
+    620|620.85.02)  GSP_RM=620; GSP_RM_REL=620.85.02 ;;
+    621|621.73.03)  GSP_RM=621; GSP_RM_REL=621.73.03 ;;
+    *) echo "ABORT: GSP_RM must be 580 (580.178.04), 615 (615.71.09), 620 (620.85.02), or 621 (621.73.03)" >&2; exit 1 ;;
+esac
 case "$GSP_RM" in
     580) INSMOD_ARGS="$INSMOD_ARGS driver_version=$NV_VER" ;;
-    # the exact release, not the major: the firmware and userspace checks are for 615.71.09, and `615` would pick
-    # the newest compiled-in 615 profile
-    615) INSMOD_ARGS="$INSMOD_ARGS ga10x_gsp_rm=615.71.09 driver_version=615.71.09" ;;
-    *) echo "ABORT: GSP_RM must be 580 (580.178.04) or 615 (615.71.09)" >&2; exit 1 ;;
+    # pass the exact release, not just the major: the firmware and userspace checks below are for $GSP_RM_REL
+    *)   INSMOD_ARGS="$INSMOD_ARGS ga10x_gsp_rm=$GSP_RM_REL driver_version=$GSP_RM_REL" ;;
 esac
 # EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1". The ones
 # that select the release, the userspace interface or the GPU are the mode's own and cannot be overridden.
@@ -130,11 +135,11 @@ for _p in "${_words[@]}"; do
     esac
     EXTRA_ARGS+=("$_p")
 done
-export GSP_RM   # the namespace child (__ns) picks the userspace by it
+export GSP_RM GSP_RM_REL   # the namespace child (__ns) picks the userspace by it
 NO_REBOOT=${NO_REBOOT:-0}
 export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1 either
-FW615_DIR=$FW_ROOT/nvidia/615.71.09
-FW615_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
+FW_GMC_DIR=$FW_ROOT/nvidia/$GSP_RM_REL
+FW_GMC_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
 B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3
 
@@ -266,17 +271,17 @@ sys.exit(3)
 PY
 }
 
-check_fw615() {
+check_fw_gmc() {
     local f v
-    for f in $FW615_NAMES; do
-        [ -s "$FW615_DIR/$f" ] || die "$FW615_DIR/$f missing (it comes with the installed 615.71.09 driver)"
+    for f in $FW_GMC_NAMES; do
+        [ -s "$FW_GMC_DIR/$f" ] || die "$FW_GMC_DIR/$f missing (it comes with the installed $GSP_RM_REL driver)"
     done
-    v=$(fw_version "$FW615_DIR/gsp_ga10x.bin") || die "$FW615_DIR/gsp_ga10x.bin is not a GSP-RM ELF container"
-    [ "$v" = 615.71.09 ] || die "$FW615_DIR/gsp_ga10x.bin is version '$v', not 615.71.09"
+    v=$(fw_version "$FW_GMC_DIR/gsp_ga10x.bin") || die "$FW_GMC_DIR/gsp_ga10x.bin is not a GSP-RM ELF container"
+    [ "$v" = "$GSP_RM_REL" ] || die "$FW_GMC_DIR/gsp_ga10x.bin is version '$v', not $GSP_RM_REL"
 }
 
-# One line on how far the 615 trial got, from the kernel log.
-r615_verdict() { # r615_verdict KERNEL_LOG
+# One line on how far the GMCAPI trial got, from the kernel log.
+r_gmc_verdict() { # r_gmc_verdict KERNEL_LOG
     local k=$1 l s u d=""
     grep -qE 'ga10x: (615|gmc): static info decode' "$k" && d="; static info decode FAILED"
     grep -qE 'ga10x: (615|gmc): EXEC_HS_BINARY failed' "$k" && d="$d; EXEC_HS_BINARY FAILED"
@@ -291,7 +296,7 @@ r615_verdict() { # r615_verdict KERNEL_LOG
         s=$(printf '%s\n' "$l" | sed 's/.*bytes) //' | cut -d' ' -f2)
         u="GPU not published"
         grep -qE 'ga10x: (615|gmc): GSP-RM suspended' "$k" && u="GSP-RM suspended (unloaded)"
-        grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up; GPU published' "$k" && u="GPU published (615 RM API)"
+        grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up; GPU published' "$k" && u="GPU published ($GSP_RM RM API)"
         r="kernel-side RM not reached"
         grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up' "$k" && r="kernel-side RM UP"
         grep -q 'ga10x: kernel-side RM setup failed' "$k" && r="kernel-side RM FAILED"
@@ -306,26 +311,26 @@ r615_verdict() { # r615_verdict KERNEL_LOG
     elif grep -q 'ga10x: booter-load (halted' "$k"; then
         echo "booter-load ran, status queue not linked$d"
     else
-        echo "GSP-RM 615 not started (see the kernel log)$d"
+        echo "GSP-RM $GSP_RM not started (see the kernel log)$d"
     fi
 }
 
-# The installed 615.71.09 nvidia-smi and NVML (the 615 trial runs these, not the 580 package's).
-SMI615=/usr/bin/nvidia-smi
-check_userspace615() {
+# The installed GMCAPI-release nvidia-smi and NVML (the GMCAPI trial runs these, not the 580 package's).
+SMI_GMC=/usr/bin/nvidia-smi
+check_userspace_gmc() {
     local nvml cuda
-    [ -x "$SMI615" ] || die "$SMI615 missing (it comes with the installed 615.71.09 driver)"
+    [ -x "$SMI_GMC" ] || die "$SMI_GMC missing (it comes with the installed $GSP_RM_REL driver)"
     nvml=$(ldconfig -p 2>/dev/null | sed -n 's/.*libnvidia-ml\.so\.1 (libc6,x86-64) => //p' | head -n 1)
     [ -n "$nvml" ] || die "libnvidia-ml.so.1 not found by ldconfig"
     case "$(readlink -f "$nvml")" in
-        */*.so.615.71.09) ;;  # the release exactly, not a longer one that contains it
-        *) die "libnvidia-ml.so.1 is $(readlink -f "$nvml"), not 615.71.09" ;;
+        */*.so."$GSP_RM_REL") ;;  # the release exactly, not a longer one that contains it
+        *) die "libnvidia-ml.so.1 is $(readlink -f "$nvml"), not $GSP_RM_REL" ;;
     esac
     cuda=$(ldconfig -p 2>/dev/null | sed -n 's/.*libcuda\.so\.1 (libc6,x86-64) => //p' | head -n 1)
     [ -n "$cuda" ] || die "libcuda.so.1 not found by ldconfig"
     case "$(readlink -f "$cuda")" in
-        */*.so.615.71.09) ;;  # the release exactly, not a longer one that contains it
-        *) die "libcuda.so.1 is $(readlink -f "$cuda"), not 615.71.09" ;;
+        */*.so."$GSP_RM_REL") ;;  # the release exactly, not a longer one that contains it
+        *) die "libcuda.so.1 is $(readlink -f "$cuda"), not $GSP_RM_REL" ;;
     esac
 }
 
@@ -362,11 +367,11 @@ gate_key() {
 }
 
 worst_case_minutes() {
-    if [ "$GSP_RM" = 615 ]; then
-        local perf615=0
-        [ "${SKIP_PERF:-0}" = 1 ] || perf615=$(( PERF_RUNS * (B_PERF + 70) ))
+    if [ "$GSP_RM" != 580 ]; then
+        local perf_gmc=0
+        [ "${SKIP_PERF:-0}" = 1 ] || perf_gmc=$(( PERF_RUNS * (B_PERF + 70) ))
         echo $(( (300 + B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY + 6 * 70 \
-                  + perf615 + 240 + 59) / 60 ))
+                  + perf_gmc + 240 + 59) / 60 ))
         return
     fi
     local perf=0
@@ -570,11 +575,11 @@ starts with 'linux':
 
 boot with Ctrl-X, do not start X, log in on a text console and run ONE of:
 
-  sudo GSP_RM=615 bash $SELF run     (GSP-RM 615.71.09 with the installed 615 userspace)
+  sudo GSP_RM=621 bash $SELF run     (GSP-RM 621.73.03 with the installed 621 userspace; also 620, 615)
   sudo bash $SELF run                (GSP-RM 580.178.04 with the 580 userspace prepared here)
 
 The screen stops updating when the trial starts; the machine restarts by itself within about
-$(GSP_RM=615 worst_case_minutes) (615) or $(GSP_RM=580 worst_case_minutes) (580) minutes. After that (normal boot):
+$(GSP_RM=621 worst_case_minutes) (615/620/621) or $(GSP_RM=580 worst_case_minutes) (580) minutes. After that (normal boot):
 bash $SELF report
 EOF
 }
@@ -766,9 +771,9 @@ ns_child() { # ns_child RUNDIR BDF CMD...
     for p in /usr/bin/nvidia-modprobe /bin/nvidia-modprobe /usr/local/bin/nvidia-modprobe; do
         if [ -e "$p" ]; then mount --bind /bin/true "$p" || exit 237; fi
     done
-    # 615: the installed userspace and its own libraries; 580: the extracted package's
-    if [ "${GSP_RM:-580}" = 615 ]; then
-        # the installed 615 libcuda/NVML from the system paths; only the CUDA 12 libraries of the parity suite
+    # GMCAPI profiles (615/620/621): the installed userspace and its own libraries; 580: the extracted package's
+    if [ "${GSP_RM:-580}" != 580 ]; then
+        # the installed libcuda/NVML from the system paths; only the CUDA 12 libraries of the parity suite
         if [ -n "${NS_EXTRA_LD:-}" ]; then export LD_LIBRARY_PATH="$NS_EXTRA_LD"; else unset LD_LIBRARY_PATH; fi
     else
         export LD_LIBRARY_PATH="$PREP/lib${NS_EXTRA_LD:+:$NS_EXTRA_LD}"
@@ -923,11 +928,10 @@ run() {
     [ ! -e "/sys/bus/pci/devices/$BDF/driver" ] || die "GPU $BDF is bound to $(basename "$(readlink -f "/sys/bus/pci/devices/$BDF/driver")")"
     sha_ok "$GSP_FW_DST" "$GSP_FW_SHA256" || die "$GSP_FW_DST missing or wrong"
     for f in $BOOT_FW_NAMES; do sha_ok "$BOOT_FW_DIR/$f" "$(boot_fw_sha256 "$f")" || die "$BOOT_FW_DIR/$f missing or wrong"; done
-    [ "$GSP_RM" != 615 ] || { check_fw615; check_userspace615; }
-    case "$GSP_RM:$(cfg REF_DRIVER)" in
-        615:615.71.09|580:580.178.04) ;;
-        *) log "WARN: the reference results were recorded on driver '$(cfg REF_DRIVER)', not the GSP_RM=$GSP_RM release; the run is not compared with its own release (rerun prepare on that driver)" ;;
-    esac
+    [ "$GSP_RM" = 580 ] || { check_fw_gmc; check_userspace_gmc; }
+    if [ "$(cfg REF_DRIVER)" != "$GSP_RM_REL" ]; then
+        log "WARN: the reference results were recorded on driver '$(cfg REF_DRIVER)', not the GSP_RM=$GSP_RM ($GSP_RM_REL) release; the run is not compared with its own release (rerun prepare on that driver)"
+    fi
     for f in lib/libcuda.so.1 bin/nvidia-smi cuda-parity-suite native_hello.ptx nv_ioctl_capture.so; do
         [ -e "$PREP/$f" ] || die "$PREP/$f missing; rerun prepare"
     done
@@ -985,12 +989,12 @@ EOF
         echo "git: $(cfg GIT_REV)"; echo "kernel: $(uname -a)"; echo "cmdline: $(cat /proc/cmdline)"
         echo "tainted before: $TAINT0"; echo "device: $BDF $(cfg DEVID)"
         echo "ko sha256: $ko_sha"; echo "insmod: ${EXTRA_ARGS[*]} $INSMOD_ARGS pci_target=$BDF"; echo "extra insmod: ${EXTRA_INSMOD:-none}"
-        echo "gsp_rm: $GSP_RM"
+        echo "gsp_rm: $GSP_RM ($GSP_RM_REL)"
         echo "reference driver: $(cfg REF_DRIVER)"
         echo "offline gate: $(cfg OFFLINE_GATE)"
-        if [ "$GSP_RM" = 615 ]; then
-            for f in $FW615_NAMES; do echo "fw615 $f sha256: $(sha_of "$FW615_DIR/$f") bytes: $(stat -c %s "$FW615_DIR/$f")"; done
-            echo "userspace615: $SMI615 sha256 $(sha_of "$SMI615"); nvml $(readlink -f "$(ldconfig -p | sed -n 's/.*libnvidia-ml\.so\.1 (libc6,x86-64) => //p' | head -n 1)")"
+        if [ "$GSP_RM" != 580 ]; then
+            for f in $FW_GMC_NAMES; do echo "fw$GSP_RM $f sha256: $(sha_of "$FW_GMC_DIR/$f") bytes: $(stat -c %s "$FW_GMC_DIR/$f")"; done
+            echo "userspace$GSP_RM: $SMI_GMC sha256 $(sha_of "$SMI_GMC"); nvml $(readlink -f "$(ldconfig -p | sed -n 's/.*libnvidia-ml\.so\.1 (libc6,x86-64) => //p' | head -n 1)")"
         fi
         [ -z "$unlock_note" ] || echo "note: $unlock_note"
     } > "$RUN/info.txt"
@@ -1034,42 +1038,42 @@ EOF
     gate "device-node discovery"
     [ "$STEP_RC" -eq 0 ] || finish "device nodes did not appear"
 
-    if [ "$GSP_RM" = 615 ]; then
-        # GSP-RM 615 with the 615 RM API: the installed 615 nvidia-smi, first open recorded. A failed first
-        # open is not retried (nvidia_rs refuses a second 615 boot anyway).
-        local v615
+    if [ "$GSP_RM" != 580 ]; then
+        # GMCAPI GSP-RM (615/620/621) with the profile's RM API: the installed nvidia-smi, first open recorded.
+        # A failed first open is not retried (nvidia_rs refuses a second GMCAPI boot anyway).
+        local vgmc
         step first_open "$B_FIRST_OPEN" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-nvidia-smi.jsonl" \
-            "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI615"
-        gate "the first open (615 nvidia-smi)"
-        dmesg > "$RUN/dmesg-615.txt" 2>&1
-        grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-615.txt" > "$RUN/r615.txt"
-        v615=$(r615_verdict "$RUN/dmesg-615.txt")
-        [ "$STEP_RC" -eq 0 ] || finish "615: first open failed (nvidia-smi rc $STEP_RC); $v615"
+            "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI_GMC"
+        gate "the first open ($GSP_RM nvidia-smi)"
+        dmesg > "$RUN/dmesg-$GSP_RM.txt" 2>&1
+        grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-$GSP_RM.txt" > "$RUN/r$GSP_RM.txt"
+        vgmc=$(r_gmc_verdict "$RUN/dmesg-$GSP_RM.txt")
+        [ "$STEP_RC" -eq 0 ] || finish "$GSP_RM: first open failed (nvidia-smi rc $STEP_RC); $vgmc"
         recorded capture-nvidia-smi.jsonl "first open"
-        # 615 evidence only with positive proof that GSP-RM 615 runs under the 615 RM API: a fallback to 580 (or
-        # a GPU that was not published by the GMC path) stops here instead of running under the 615 label
-        grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up; GPU published' "$RUN/dmesg-615.txt" \
-            || finish "615: nvidia-smi ran, but the kernel log does not confirm GSP-RM 615 with its RM API; $v615"
-        step smi_L "$B_SMI" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-615-smi-L.jsonl" \
-            "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI615" -L
-        gate "nvidia-smi -L (615)"
+        # GMCAPI evidence only with positive proof that GSP-RM ran under the profile's RM API: a fallback to 580
+        # (or a GPU that was not published by the GMC path) stops here instead of running under the profile label
+        grep -qE 'ga10x: (615|gmc): GSP-RM and kernel-side RM up; GPU published' "$RUN/dmesg-$GSP_RM.txt" \
+            || finish "$GSP_RM: nvidia-smi ran, but the kernel log does not confirm GSP-RM $GSP_RM with its RM API; $vgmc"
+        step smi_L "$B_SMI" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-$GSP_RM-smi-L.jsonl" \
+            "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI_GMC" -L
+        gate "nvidia-smi -L ($GSP_RM)"
         required "nvidia-smi -L"
-        recorded capture-615-smi-L.jsonl "nvidia-smi -L"
-        step smi_q "$B_SMI" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-615-smi-q.jsonl" \
-            "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI615" -q
-        gate "nvidia-smi -q (615)"
+        recorded "capture-$GSP_RM-smi-L.jsonl" "nvidia-smi -L"
+        step smi_q "$B_SMI" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-$GSP_RM-smi-q.jsonl" \
+            "LD_PRELOAD=$PREP/nv_ioctl_capture.so" "$SMI_GMC" -q
+        gate "nvidia-smi -q ($GSP_RM)"
         required "nvidia-smi -q"
-        recorded capture-615-smi-q.jsonl "nvidia-smi -q"
+        recorded "capture-$GSP_RM-smi-q.jsonl" "nvidia-smi -q"
         # the FB split as nvidia_rs reports it, before any CUDA load (compared with reference-fb-stats.json)
         step fb_stats 60 "${NS[@]}" python3 "$REPO/tools/probe_fb_stats.py"
         # rc 3: the probe's own deadline expired, a timeout like 124 (2: queries completed, some failed)
         [ "$STEP_RC" -ne 3 ] || STEP_RC=124
-        gate "the FB accounting probe (615)"
+        gate "the FB accounting probe ($GSP_RM)"
         local fb_rc=$STEP_RC  # 0 every FB query answered, 2 some, 1 none or setup failed: counts toward the result
-        # CUDA with the installed 615 libcuda (LD_LIBRARY_PATH is unset in the namespace in 615 mode)
+        # CUDA with the installed libcuda (LD_LIBRARY_PATH is unset in the namespace in GMCAPI mode)
         step capture_cuda_basic "$B_CUDA_BASIC" "${NS[@]}" env "NV_CAPTURE_OUT=$RUN/capture-cuda-basic.jsonl" \
             "LD_PRELOAD=$PREP/nv_ioctl_capture.so" python3 "$REPO/tools/ioctl_capture/cuda_basic.py"
-        gate "cuda_basic.py (615)"
+        gate "cuda_basic.py ($GSP_RM)"
         recorded capture-cuda-basic.jsonl "cuda_basic.py"
         local cuda_verdict="cuda_basic rc $STEP_RC" passed=0
         if [ "$STEP_RC" -eq 0 ] && grep -q '^roundtrip_match True' "$RUN/capture_cuda_basic.out"; then
@@ -1079,7 +1083,7 @@ EOF
             local cu12 i
             cu12=$(ls -d "$PREP"/cu12libs/nvidia/*/lib 2>/dev/null | paste -sd: -)
             NS_EXTRA_LD=$cu12 step parity "$B_PARITY" "${NS[@]}" "$PREP/cuda-parity-suite" "$PREP/native_hello.ptx" "$BDF"
-            gate "the parity suite (615)"
+            gate "the parity suite ($GSP_RM)"
             cuda_verdict="$cuda_verdict; parity rc $STEP_RC"
             [ "$STEP_RC" -eq 0 ] && passed=1
             # no benchmark after a failed parity run, no further perf run after a failed one (as in 580 mode)
@@ -1088,7 +1092,7 @@ EOF
             elif [ "${SKIP_PERF:-0}" != 1 ]; then
                 for i in $(seq "$PERF_RUNS"); do
                     step "perf$i" "$B_PERF" "${NS[@]}" "$PREP/venv-cu128/bin/python" -c "$(perf_snippet)"
-                    gate "perf run $i (615)"
+                    gate "perf run $i ($GSP_RM)"
                     if [ "$STEP_RC" -ne 0 ]; then
                         passed=0; cuda_verdict="$cuda_verdict; perf run $i rc $STEP_RC, later runs skipped"
                         break
@@ -1100,9 +1104,9 @@ EOF
             cuda_verdict="$cuda_verdict, round trip NOT confirmed"
         fi
         [ "$fb_rc" -eq 0 ] || { passed=0; cuda_verdict="$cuda_verdict; FB probe rc $fb_rc"; }
-        dmesg > "$RUN/dmesg-615.txt" 2>&1
-        grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-615.txt" > "$RUN/r615.txt"
-        finish "615: nvidia-smi steps ran; $cuda_verdict; $v615" "$passed"
+        dmesg > "$RUN/dmesg-$GSP_RM.txt" 2>&1
+        grep -E 'ga10x: |nvidia_rs' "$RUN/dmesg-$GSP_RM.txt" > "$RUN/r$GSP_RM.txt"
+        finish "$GSP_RM: nvidia-smi steps ran; $cuda_verdict; $vgmc" "$passed"
     fi
     # First open of the GPU node boots GSP-RM; record it, and stop if it fails (a failed boot is
     # retried in full by every later open, on a GPU in an unknown state).
@@ -1166,10 +1170,12 @@ report() {
         echo "--- kernel messages of interest ($last)"
         grep -iE 'nvidia_rs|nv_rs|gsp|xid|bug|oops|panic|call trace|warning|error|fail' "$last" | tail -n 60
     fi
-    if [ -f "$run/r615.txt" ]; then
-        echo "--- 615 ($run/r615.txt)"
-        grep -E 'ga10x: (615|gmc|GSP-RM|RUSD|gsp|ucodes|booter|fwsec|WPR2|boot failed|unload|static info|heap|BAR1|GR0|runlists|events|internal control|kernel-side)|nvidia_rs: ga10x_gsp_rm' "$run/r615.txt" | tail -n 80
-    fi
+    local gmc_log
+    for gmc_log in "$run"/r6*.txt; do
+        [ -f "$gmc_log" ] || continue
+        echo "--- $(basename "$gmc_log" .txt) ($gmc_log)"
+        grep -E 'ga10x: (615|gmc|GSP-RM|RUSD|gsp|ucodes|booter|fwsec|WPR2|boot failed|unload|static info|heap|BAR1|GR0|runlists|events|internal control|kernel-side)|nvidia_rs: ga10x_gsp_rm' "$gmc_log" | tail -n 80
+    done
     for f in first_open smi_L capture_cuda_basic parity perf1; do
         [ -f "$run/$f.out" ] && { echo "--- $f"; tail -c 2000 "$run/$f.out"; echo; }
     done

@@ -78,6 +78,35 @@ fn v100() -> Gpu {
     }
 }
 
+fn ad102() -> Gpu {
+    Gpu {
+        card: CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0x01,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x2684,
+            },
+            gpu_id: 0x0100,
+            interrupt_line: 0x10,
+            reg_address: 0xf600_0000,
+            reg_size: 0x100_0000,
+            fb_address: 0x0000_0004_0000_0000,
+            fb_size: 0x6_0000_0000,
+            minor_number: 0,
+            dev_name: [0; 10],
+        },
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x2684_10de, 0xa1)),
+        opens: 0,
+    }
+}
+
 fn who() -> Caller {
     Caller {
         owner: 0x1000,
@@ -114,9 +143,9 @@ fn alloc(node: &mut Node, parent: u32, class: u32, params: &[u8]) -> u32 {
 }
 
 /// A node with a client, a device, a subdevice and a BinaryApi object; returns the handles.
-fn setup() -> (Box<Node>, [u32; 4]) {
+fn setup_with(gpu: Gpu) -> (Box<Node>, [u32; 4]) {
     let mut node = Box::new(Node::new());
-    node.gpus.add(v100()).unwrap();
+    node.gpus.add(gpu).unwrap();
     node.gpu_open(0).unwrap();
     let client = alloc(&mut node, 0, 0x41, &[]);
     let mut block = [0u8; 56];
@@ -126,6 +155,10 @@ fn setup() -> (Box<Node>, [u32; 4]) {
     let sub = alloc(&mut node, device, CLASS_SUBDEVICE, &[0; 4]);
     let bin = alloc(&mut node, sub, CLASS_BINARY_API, &[0; 4]);
     (node, [client, device, sub, bin])
+}
+
+fn setup() -> (Box<Node>, [u32; 4]) {
+    setup_with(v100())
 }
 
 /// One RM_CONTROL escape, lazily filling `params` only when `prepare` requests `Step::Copy`.
@@ -220,13 +253,18 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 }
 
 /// Runs every case once; returns (transcript hash, failures).
-fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
-    let (mut node, objects) = setup();
+fn sweep_with(
+    gpu: Gpu,
+    methods: &[super::control_table::ControlMethod],
+    seed: u64,
+    iterations: usize,
+) -> (u64, Vec<String>) {
+    let (mut node, objects) = setup_with(gpu);
     let mut rng = Rng(seed);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut failures = Vec::new();
     let mut params_buf = Vec::new();
-    let mut commands: Vec<(u32, u32)> = METHODS.iter().map(|m| (m.id, m.param_size)).collect();
+    let mut commands: Vec<(u32, u32)> = methods.iter().map(|m| (m.id, m.param_size)).collect();
     commands.dedup();
     // Commands outside the table too (unknown, null, deprecated converters).
     commands.extend([
@@ -290,6 +328,10 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
     (hash, failures)
 }
 
+fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
+    sweep_with(v100(), &METHODS, seed, iterations)
+}
+
 /// A panic is caught and reported as a failure; the process-wide panic hook is left alone, so
 /// tests running in parallel keep their messages.
 #[test]
@@ -303,6 +345,31 @@ fn fuzz_control_never_panics_and_is_deterministic() {
         first.1.join("\n")
     );
     assert_eq!(first.0, second.0, "same seed, different transcript");
+}
+
+#[test]
+fn fuzz_621_ad102_control_never_panics_and_is_deterministic() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::profile::set_thread_override(None);
+        }
+    }
+    let _reset = Reset;
+    let p = &crate::profile::v621_73_03::PROFILE;
+    crate::profile::set_thread_override(Some(Some(p)));
+    let first = sweep_with(ad102(), p.tables.methods, 0x6217_303a_d102_4090, iters());
+    let second = sweep_with(ad102(), p.tables.methods, 0x6217_303a_d102_4090, iters());
+    assert!(
+        first.1.is_empty(),
+        "{} failures:\n{}",
+        first.1.len(),
+        first.1.join("\n")
+    );
+    assert_eq!(
+        first.0, second.0,
+        "same seed, different transcript under 621"
+    );
 }
 
 #[test]

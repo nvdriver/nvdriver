@@ -305,6 +305,30 @@ pub fn extra_control_size_matches(cmd: u32, size: u32) -> bool {
     }
 }
 
+/// Whether a userspace `SET_INTERLEAVE_LEVEL` (`0xa06c0107` / `0xa06f0109`) call is permitted.
+///
+/// - On 580.178.04 and 615.71.09, both controls carry `RS_ACCESS_NICE` (`access_right == 2`) in the
+///   export table, so an unprivileged caller is refused unless `gpu_nice` `desktop_boost` permits `HIGH`.
+/// - From 620.85.02 on, `RS_ACCESS_NICE` is removed from the export table and enforced inside
+///   `kfifoValidateInterleaveLevelAccess` (`kernel_fifo.c:4421`): `LOW` (0) and `MEDIUM` (1) are allowed
+///   without `RS_ACCESS_NICE`, while `HIGH` (2) still requires `RS_ACCESS_NICE` (or `desktop_boost`).
+pub fn interleave_level_permitted(
+    cmd: u32,
+    req_level: u32,
+    eff_level: u32,
+    has_nice_cap: bool,
+    can_unpriv_high: bool,
+) -> bool {
+    if has_nice_cap {
+        return true;
+    }
+    if control_info(cmd).is_some_and(|m| m.access_right != 0) {
+        eff_level == 2 && can_unpriv_high
+    } else {
+        (req_level != 2 && eff_level != 2) || can_unpriv_high
+    }
+}
+
 /// Returns `true` when `size` matches either the active table's size, the 620.73.04 or
 /// 595.112.07 resized control size (580 interface only), or the deprecated `0x101` (40-byte)
 /// build-version converter.

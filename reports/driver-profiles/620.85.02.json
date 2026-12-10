@@ -268,6 +268,14 @@
   },
   {
    "section": "controls",
+   "id": "control:0x4b01b3:0x20800a5c",
+   "text": "control 0x20800a5c (class 0x4b01b3) (flags, access, size) (192, 0, 2112) -> (192, 0, 2128); nvdriver names it in src/nvidia/kernel/ga10x_events.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "6807f7f99df765af"
+  },
+  {
+   "section": "controls",
    "id": "control:0x4b01b3:0x20801112",
    "text": "control 0x20801112 (class 0x4b01b3) (flags, access, size) (376896, 0, 3340) -> (376896, 0, 3468); nvdriver names it in src/nvidia/kernel/ga10x.rs",
    "blocking": true,

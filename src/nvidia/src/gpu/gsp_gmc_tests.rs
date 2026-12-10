@@ -90,36 +90,18 @@ fn gmcapi_matches_reference_trace() {
                 max_response,
                 status,
                 answer_size,
-            } => {
-                log.push(format!("request {command:#x} {sequence} {size}"));
-                // the caller places the request data behind the header (`portMemCopy(pRpcHdr->data, ...)`)
-                let n = (size as usize).min(buf.len() - GMCAPI_HEADER_BYTES);
-                buf[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + n].copy_from_slice(&data[..n]);
-                match stage_gmc_request(&mut buf, command, sequence, size, max_response) {
-                    Err(s) => {
-                        log.push(String::from("ASSERT"));
-                        log.push(format!("-> {s} {max_response} {size} 0"));
-                    }
-                    Ok(len) => {
-                        log.push(format!("SEND 38 {len} 1 {}", fnv(&buf[..len as usize])));
-                        // GSP-RM's answer, as the fake kgspSendRpc writes it
-                        GmcApiHeader::response(command, answer_size, u64::from(sequence), status)
-                            .encode(&mut buf)
-                            .unwrap();
-                        match finish_gmc_response(&buf, max_response) {
-                            Err(s) => {
-                                log.push(String::from("ASSERT"));
-                                log.push(format!("-> {s} {max_response} {size} {sequence}"));
-                            }
-                            Ok((st, sz)) => {
-                                assert_eq!(st, status);
-                                assert_eq!(sz, if status == 0 { answer_size } else { 0 });
-                                log.push(format!("-> 0 {st} {answer_size} {sequence}"));
-                            }
-                        }
-                    }
-                }
-            }
+            } => replay_request(
+                &mut log,
+                &mut buf,
+                &data,
+                command,
+                sequence,
+                size,
+                max_response,
+                status,
+                answer_size,
+                false,
+            ),
             GmcStep::Drain {
                 nvdm_type,
                 word,
@@ -195,9 +177,65 @@ fn replay_drain(
     log.push(format!("-> {r}"));
 }
 
-/// The event and drain steps of every profile's `vectors/gmcapi.rs`, replayed under that profile (its GMCAPI table
-/// and NVKV keys). The request steps are replayed for 615.71.09 only (`gmcapi_matches_reference_trace`): 620.85.02
-/// changed `gpuSendGmcRpc_KERNEL` (`GMCAPI_CONTEXT`, the large-RPC limit), an open item of its report until ported.
+/// One `GmcStep::Request` (`gpuSendGmcRpc_KERNEL`), in either the 615 (`GMCAPI_HEADER`: 4-field `->`) or 620+
+/// (`GMCAPI_CONTEXT`: 5-field `->`) oracle log shape.
+#[allow(clippy::too_many_arguments)]
+fn replay_request(
+    log: &mut Vec<String>,
+    buf: &mut [u8],
+    data: &[u8],
+    command: u32,
+    sequence: u32,
+    size: u32,
+    max_response: u32,
+    status: u32,
+    answer_size: u32,
+    ctx_shape: bool,
+) {
+    log.push(format!("request {command:#x} {sequence} {size}"));
+    // the caller places the request data behind the header (`portMemCopy(pRpcHdr->data, ...)`)
+    let n = (size as usize).min(buf.len() - GMCAPI_HEADER_BYTES);
+    buf[GMCAPI_HEADER_BYTES..GMCAPI_HEADER_BYTES + n].copy_from_slice(&data[..n]);
+    match stage_gmc_request(buf, command, sequence, size, max_response) {
+        Err(s) => {
+            log.push(String::from("ASSERT"));
+            if ctx_shape {
+                log.push(format!("-> {s} 0 0 0 0"));
+            } else {
+                log.push(format!("-> {s} {max_response} {size} 0"));
+            }
+        }
+        Ok(len) => {
+            log.push(format!("SEND 38 {len} 1 {}", fnv(&buf[..len as usize])));
+            // GSP-RM's answer, as the fake kgspSendRpc writes it
+            GmcApiHeader::response(command, answer_size, u64::from(sequence), status)
+                .encode(buf)
+                .unwrap();
+            match finish_gmc_response(buf, max_response) {
+                Err(s) => {
+                    log.push(String::from("ASSERT"));
+                    if ctx_shape {
+                        log.push(format!("-> {s} 0 {status} {answer_size} {sequence}"));
+                    } else {
+                        log.push(format!("-> {s} {max_response} {size} {sequence}"));
+                    }
+                }
+                Ok((st, sz)) => {
+                    assert_eq!(st, status);
+                    assert_eq!(sz, if status == 0 { answer_size } else { 0 });
+                    if ctx_shape {
+                        log.push(format!("-> {st} {sz} {status} {answer_size} {sequence}"));
+                    } else {
+                        log.push(format!("-> 0 {st} {answer_size} {sequence}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every step (events, requests and drains) of every profile's `vectors/gmcapi.rs`, replayed under that profile
+/// (its GMCAPI table, NVKV keys and queue/RPC limits).
 #[test]
 fn gmcapi_events_and_drains_match_every_profile() {
     macro_rules! gmcapi_vectors {
@@ -252,7 +290,31 @@ fn gmcapi_events_and_drains_match_every_profile() {
                     expected_func,
                     expected_sequence,
                 ),
-                GmcStep::Request { .. } => continue,
+                GmcStep::Request {
+                    command,
+                    sequence,
+                    size,
+                    max_response,
+                    status,
+                    answer_size,
+                } => {
+                    // 615 logs 4 words after "->", 620+ (`GMCAPI_CONTEXT`) logs 5
+                    let ctx_shape = want
+                        .last()
+                        .is_some_and(|l| l.split_whitespace().count() == 6);
+                    replay_request(
+                        &mut log,
+                        &mut buf,
+                        &data,
+                        command,
+                        sequence,
+                        size,
+                        max_response,
+                        status,
+                        answer_size,
+                        ctx_shape,
+                    );
+                }
             }
             assert_eq!(log, *want, "{}: step {i}", profile.version);
         }
@@ -711,4 +773,140 @@ fn rm_rpc_record_too_short_for_its_header_is_ignored() {
             sequence: 5
         }
     );
+}
+
+/// End-to-end offline boot pipeline check for 620.85.02 and 621.73.03 on a 24 GiB RTX 4090 (AD102):
+/// verifies WPR2 heap sizing (with 620+ 7 MiB carveout + 55 MiB ucode reclaim = 169 MiB vs 129 MiB on 615),
+/// 512 KiB status queue + 193-PTE shared memory layout, 200-byte `GSP_ARGUMENTS_CACHED`, `GSP_INIT` request
+/// staging, and every boot/channel RM control and alloc parameter size that grew between 615 and 620/621.
+#[test]
+fn rtx4090_620_and_621_offline_boot_pipeline() {
+    use crate::gpu::ga10x_gsp::{fb_layout, rd32, rd64};
+    use crate::profile::{self, PROFILES};
+    use crate::rmapi::{abi, server};
+
+    // Real 621.73.03 firmware image sizes (analysis/driver-profiles/621.73.03/sources.json)
+    const GSP_GA10X_621_BYTES: u64 = 18_294_936;
+    const UCODES_GA10X_621_BYTES: u64 = 56_128_512;
+    assert!(UCODES_GA10X_621_BYTES.div_ceil(RM_PAGE_SIZE) <= 512 * 512);
+    assert!(UCODES_GA10X_621_BYTES.div_ceil(2 << 20) <= 48);
+
+    // Baseline 615.71.09 on 24 GiB RTX 4090: 22 + 8 + 3 + 96 = 129 MiB WPR2 heap
+    profile::set_thread_override(Some(Some(PROFILES[0])));
+    let mut l615 = fb_layout(24_576, 1).unwrap();
+    l615.place_wpr2(0x6000, GSP_GA10X_621_BYTES, false).unwrap();
+    assert_eq!(l615.heap_size, 129 << 20);
+
+    for ver in ["620.85.02", "621.73.03"] {
+        let p = PROFILES
+            .iter()
+            .copied()
+            .find(|p| p.version == ver)
+            .expect(ver);
+        profile::set_thread_override(Some(Some(p)));
+        abi::set_thread_override(Some(abi::Abi::Gmc));
+
+        assert_eq!(p.open_items, 0, "{ver}");
+        assert!(p.major() >= 620, "{ver}");
+
+        // 1. WPR2 layout: 7 MiB carveout + 8 MiB base + 3 MiB (24 GiB) + 96 MiB client + 55 MiB ucode reclaim = 169 MiB
+        let mut l = fb_layout(24_576, 1).unwrap();
+        l.place_wpr2(0x6000, GSP_GA10X_621_BYTES, false).unwrap();
+        assert_eq!(l.heap_size, 169 << 20, "{ver}: 4090 WPR2 heap size");
+        assert!(l.nonwpr_addr < l.wpr2_addr, "{ver}");
+        assert!(l.wpr2_addr < l.heap_addr, "{ver}");
+        assert!(l.heap_addr + l.heap_size <= l.elf_addr, "{ver}");
+        assert!(l.elf_addr + l.elf_size <= l.boot_addr, "{ver}");
+        assert!(l.boot_addr + l.boot_size <= l.frts_addr, "{ver}");
+        assert_eq!(
+            l.wpr2_addr + l.wpr2_size,
+            l.frts_addr + l.frts_size,
+            "{ver}"
+        );
+
+        // 2. Message queues: 256 KiB cmd + 512 KiB status -> 192 pages + 1 PTE page = 193 PTEs, 4 KiB PT
+        assert_eq!(queue::command_queue_bytes(), 0x4_0000, "{ver}");
+        assert_eq!(queue::status_queue_bytes(), 0x8_0000, "{ver}");
+        let (ptes, pt_bytes) =
+            queue_page_table(queue::command_queue_bytes(), queue::status_queue_bytes());
+        assert_eq!((ptes, pt_bytes), (193, 0x1000), "{ver}");
+
+        // 3. GSP_ARGUMENTS_CACHED: 200 bytes (ctxswDumpArgs zeroed at +184..200)
+        assert_eq!(rm_args::bytes(), 200, "{ver}");
+        let mut page = [0xa5u8; 0x1000];
+        let args = RmArgs {
+            shared_mem_pa: 0x1_2345_6000,
+            pte_count: ptes,
+            page_table_bytes: pt_bytes,
+            command_queue_bytes: queue::command_queue_bytes(),
+            stack_in_dmem: true,
+            gpu_instance: 0,
+        };
+        write_rm_args(&mut page, &args).unwrap();
+        assert_eq!(&page[0..4], b"GSP ", "{ver}");
+        assert_eq!(rd32(&page, rm_args::size()).unwrap() & 0xffff, 200, "{ver}");
+        assert_eq!(rd32(&page, rm_args::mq_pte_count()).unwrap(), 193, "{ver}");
+        assert_eq!(
+            rd64(&page, rm_args::mq_stat_queue_offset()).unwrap(),
+            0x4_1000,
+            "{ver}"
+        );
+        assert!(
+            page[184..200].iter().all(|&b| b == 0),
+            "{ver}: ctxswDumpArgs zeroed"
+        );
+        assert_eq!(page[200], 0xa5, "{ver}: bytes past struct untouched");
+
+        // 4. GMCAPI GSP_INIT request staging + 620+ max_response_size guard
+        let mut payload = std::vec![0u8; 0x10000];
+        assert!(stage_gmc_request(
+            &mut payload,
+            crate::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT,
+            0,
+            0x1800,
+            gmc::gsp_init_max_response()
+        )
+        .is_ok());
+        assert_eq!(
+            stage_gmc_request(
+                &mut payload,
+                crate::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT,
+                1,
+                0x40,
+                gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32 + 1
+            ),
+            Err(gmc::err_request_size_too_large()),
+            "{ver}"
+        );
+
+        // 5. Boot-time internal controls and channel/ctxshare alloc sizes
+        assert_eq!(
+            server::control_info(0x2080_0a5c).unwrap().param_size,
+            2128,
+            "{ver}: INTR_GET_KERNEL_TABLE"
+        );
+        assert_eq!(rm_layout::device_info_table_bytes(), 3468, "{ver}");
+        assert_eq!(rm_layout::device_info_entry_bytes(), 108, "{ver}");
+        assert_eq!(
+            server::control_info(0x2080_1112).unwrap().param_size,
+            3468,
+            "{ver}"
+        );
+        assert_eq!(
+            server::control_info(0x2080_0102).unwrap().param_size,
+            588,
+            "{ver}"
+        );
+        assert_eq!(
+            server::control_info(0x2080_012f).unwrap().param_size,
+            1824,
+            "{ver}"
+        );
+        assert_eq!(abi::parameter_size(0xa06c, true), Ok(32), "{ver}: TSG");
+        assert_eq!(abi::parameter_size(0x9067, true), Ok(16), "{ver}: CtxShare");
+        assert_eq!(p.rusd.poll_interval_default_ms, 250, "{ver}");
+    }
+
+    abi::set_thread_override(None);
+    profile::set_thread_override(None);
 }

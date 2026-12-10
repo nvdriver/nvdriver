@@ -460,3 +460,81 @@ fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
     desktop.set_mobile(0x100, true);
     assert_eq!(ask(&desktop), 0x5);
 }
+
+#[test]
+fn interleave_permission_matches_580_615_and_620_621() {
+    use crate::profile::{self, PROFILES};
+    use crate::rmapi::server::interleave_level_permitted;
+
+    // 580.178.04 (no profile) and 615.71.09: access_right == 2 (RS_ACCESS_NICE) on both controls
+    for prof in [None, Some(PROFILES[0])] {
+        profile::set_thread_override(Some(prof));
+        abi::set_thread_override(Some(if prof.is_some() { Abi::Gmc } else { Abi::R580 }));
+        for cmd in [0xa06c_0107, 0xa06f_0109] {
+            assert!(interleave_level_permitted(cmd, 0, 0, true, false));
+            assert!(interleave_level_permitted(cmd, 2, 2, true, false));
+            assert!(!interleave_level_permitted(cmd, 0, 0, false, false));
+            assert!(!interleave_level_permitted(cmd, 1, 1, false, false));
+            assert!(!interleave_level_permitted(cmd, 2, 2, false, false));
+            assert!(interleave_level_permitted(cmd, 2, 2, false, true));
+        }
+    }
+
+    // 620.85.02 and 621.73.03: access_right == 0; LOW/MEDIUM allowed unprivileged, HIGH gated
+    for ver in ["620.85.02", "621.73.03"] {
+        let p = PROFILES
+            .iter()
+            .copied()
+            .find(|p| p.version == ver)
+            .expect(ver);
+        profile::set_thread_override(Some(Some(p)));
+        abi::set_thread_override(Some(Abi::Gmc));
+        for cmd in [0xa06c_0107, 0xa06f_0109] {
+            assert!(interleave_level_permitted(cmd, 0, 0, false, false), "{ver}");
+            assert!(interleave_level_permitted(cmd, 1, 1, false, false), "{ver}");
+            assert!(
+                !interleave_level_permitted(cmd, 2, 2, false, false),
+                "{ver}"
+            );
+            assert!(
+                !interleave_level_permitted(cmd, 2, 1, false, false),
+                "{ver}: clamped HIGH request must still require NICE"
+            );
+            assert!(interleave_level_permitted(cmd, 2, 2, false, true), "{ver}");
+            assert!(interleave_level_permitted(cmd, 2, 2, true, false), "{ver}");
+        }
+        // Check 620/621 resized control table entries and GPU_INFO max list size
+        assert_eq!(abi::gpu_info_max_list_size(), 0x49, "{ver}");
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x2080_0102).unwrap().param_size,
+            588
+        );
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x2080_012f).unwrap().param_size,
+            1824
+        );
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x2080_1112).unwrap().param_size,
+            3468
+        );
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x2080_3001).unwrap().param_size,
+            64
+        );
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x2080_3002).unwrap().param_size,
+            27704
+        );
+        assert_eq!(
+            control_info_in(Abi::Gmc, 0x2080_3083).unwrap().param_size,
+            40
+        );
+        assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_0102, 588));
+        assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_012f, 1824));
+        assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_3001, 64));
+        assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_3002, 27704));
+        assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_3083, 40));
+    }
+    abi::set_thread_override(None);
+    profile::set_thread_override(None);
+}

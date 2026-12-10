@@ -53,6 +53,24 @@ pub struct DriverProfile {
     pub open_items: u32,
 }
 
+impl DriverProfile {
+    /// Leading decimal major version (e.g. `615` for `"615.71.09"`, `621` for `"621.73.03"`).
+    pub const fn major(&self) -> u32 {
+        let b = self.version.as_bytes();
+        let mut n = 0u32;
+        let mut i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            if c < b'0' || c > b'9' {
+                break;
+            }
+            n = n * 10 + (c - b'0') as u32;
+            i += 1;
+        }
+        n
+    }
+}
+
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
 pub struct Firmware {
     pub gsp_ga10x: &'static [u8],

@@ -718,9 +718,13 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     if !unsafe { nv_rs_ga10x_events_enabled() } {
         return Ok(());
     }
-    let mut p = crate::ga10x_mem::params(0x840)?;
+    // NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE: 0x840 (2112 B) on 580/615, 0x850 (2128 B) on 620/621
+    // (appended `disabledGinMessage`); `tableLen` (+0) and `table[128]` (+4, 16-byte stride) are unchanged.
+    let len = nv_rs_core::rmapi::server::control_info(0x2080_0a5c)
+        .map_or(0x840, |m| m.param_size as usize);
+    let mut p = crate::ga10x_mem::params(len)?;
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
-    let st = g.rm_control(c, s, 0x2080_0a5c, &mut p.get()[..0x840])?;
+    let st = g.rm_control(c, s, 0x2080_0a5c, &mut p.get()[..len])?;
     if st != 0 {
         return Err(crate::ga10x::status_to_errno(st));
     }

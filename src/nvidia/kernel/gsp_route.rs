@@ -852,7 +852,7 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
     let n = (rd(v2, 0) as usize).min((v2.len() - 4) / 8);
     match cmd {
         0x2080_1823 => cpu_rm_info::patch_bus_info_list(v2, 4, n, || g.link_caps()),
-        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n),
+        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, || g.uptime_secs()),
         _ => {}
     }
 }
@@ -1937,7 +1937,13 @@ pub(crate) fn pre(
                 has_nice_cap,
             )
             .unwrap_or(req_level);
-            if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+            if !nv_rs_core::rmapi::server::interleave_level_permitted(
+                cmd,
+                req_level,
+                eff_level,
+                has_nice_cap,
+                can_unpriv_high,
+            ) {
                 wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
                 return Some(0);
             }

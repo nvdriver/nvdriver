@@ -2153,6 +2153,10 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
     Some(g.objs.chan[c].chid)
 }
 
+pub(crate) fn monotonic_ns() -> u64 {
+    unsafe { nv_rs_os_cpu_clock(3) }
+}
+
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     let r = g.mem.regs;
     loop {
