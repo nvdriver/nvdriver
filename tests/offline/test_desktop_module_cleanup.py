@@ -32,16 +32,20 @@ class DesktopUninstallTests(unittest.TestCase):
                     "uname() { echo test-kernel; }\nsystemctl() { :; }\ndepmod() { :; }\n"
                     "udevadm() { :; }\nupdate-grub() { :; }\n"
                 )
-                shutil.copyfile(ROOT / "tools/uninstall_desktop_boot.sh", work / "uninstall.sh")
+                (work / "tools").mkdir()
+                for script in ("uninstall_desktop_boot.sh", "desktop_release.sh"):
+                    shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
                 proc = subprocess.run(
                     ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent",
                      "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                      "--dev", "/dev", "--tmpfs", "/etc", "--tmpfs", "/usr/local",
+                     # systemd (tools/desktop_release.sh, nv_rs_init_system); /run also holds the lock
+                     "--dir", "/run/systemd/system",
                      "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                      "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",
                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
-                     "/bin/bash", "/work/uninstall.sh"], capture_output=True, text=True, timeout=5,
+                     "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertFalse(any(module.exists() for module in owned))

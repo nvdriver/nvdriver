@@ -182,6 +182,17 @@ nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
 # shellcheck disable=SC2034 # read by the scripts that source this file
 NV_RS_RUNIT_HOOK=/etc/runit/core-services/99-nvidia-rs-boot.sh
 
+# install_desktop_boot.sh and uninstall_desktop_boot.sh share the boot hook, the menu and the stock-module snapshot
+# directory: one runs at a time (an exclusive lock held until the script exits), so neither removes what the other
+# has just published.
+nv_rs_desktop_lock() {
+    exec 9> /run/nvidia-rs-desktop.lock || return 1
+    if ! flock -n 9; then
+        echo "error: another install_desktop_boot.sh / uninstall_desktop_boot.sh is running" >&2
+        return 1
+    fi
+}
+
 nv_rs_init_system() { # prints systemd or runit
     if [ -d /run/systemd/system ]; then
         echo systemd

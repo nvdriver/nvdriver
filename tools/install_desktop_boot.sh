@@ -22,6 +22,7 @@ DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 # shellcheck source=tools/desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
+nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
 echo "Installed driver release: ${NV_RS_RELEASE} (Stage 1 form ${NV_RS_FORM})"
 INIT_SYSTEM="$(nv_rs_init_system)"
@@ -76,13 +77,21 @@ if [ "${NV_RS_FORM}" = 615 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${NV_RS_RELEASE}" >&2
         exit 1
     fi
+    # Stage 1 is the only 615 entry, and its hook loads the stock modules' dependencies by name from the module
+    # index (nv_rs_load_stock_deps): both must be indexed.
+    for module in nvidia-modeset nvidia-drm; do
+        nv_rs_stock_deps "${module}" > /dev/null || exit 1
+    done
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
+else
+    # 580 also installs Stage 2, which loads no stock module: without indexed stock modules the install goes on and
+    # only the Stage 1 entry refuses at boot, before it changes anything.
+    for module in nvidia-modeset nvidia-drm; do
+        if ! nv_rs_stock_deps "${module}" > /dev/null; then
+            echo "note: the Stage 1 entry will refuse to load (${module} not indexed); Stage 2 does not need it" >&2
+        fi
+    done
 fi
-# The boot hook loads the stock modules' dependencies by name from the module index (nv_rs_load_stock_deps): both
-# must be indexed.
-for module in nvidia-modeset nvidia-drm; do
-    nv_rs_stock_deps "${module}" > /dev/null || exit 1
-done
 
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
 nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
@@ -189,6 +198,12 @@ EOF
     fi
     cat <<'EOF'
 read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
+# Stage 1's stock-module dependencies are looked up and loaded before anything else is changed: a failure leaves
+# this boot without the module mask and without nvidia_rs or the bridge.
+if [ "$STAGE" = "stage1" ]; then
+    nv_rs_load_stock_deps nvidia-modeset
+    nv_rs_load_stock_deps nvidia-drm
+fi
 
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
@@ -258,14 +273,12 @@ fi
 
 if [ "$STAGE" = "stage1" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-    nv_rs_load_stock_deps nvidia-modeset
     insmod "$STOCK_MODESET"
     if [ ! -e /dev/nvidia-modeset ]; then
         mknod -m 0666 /dev/nvidia-modeset c 195 254
     else
         chmod 0666 /dev/nvidia-modeset
     fi
-    nv_rs_load_stock_deps nvidia-drm
     insmod "$STOCK_DRM" modeset=1
 elif [ "$STAGE" = "stage2" ]; then
     insmod "${MOD_DIR}/nvidia_rs_modeset.ko"

@@ -12,6 +12,7 @@ KVER="$(uname -r)"
 DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 # shellcheck source=tools/desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
+nv_rs_desktop_lock || exit 1
 INIT_SYSTEM="$(nv_rs_init_system)"
 
 if [ "${INIT_SYSTEM}" = systemd ]; then
