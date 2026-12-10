@@ -1435,11 +1435,8 @@ pub(crate) fn drain_gpu_nice_sync_node_budget(node: &mut Node, max_actions: usiz
         // Budgeted batch: resume the pass in progress with its earlier timeouts.
         let (restart, carried) = node.gpu_nice.drain_timeouts();
         next_cursor = restart;
-        let n = carried.len().min(timed_out_gpus.len());
-        while timed_out_count < n {
-            timed_out_gpus[timed_out_count] = core::hint::black_box(carried[timed_out_count]);
-            timed_out_count += 1;
-        }
+        timed_out_count = carried.len().min(timed_out_gpus.len());
+        nv_rs_core::le::idx::copy(&mut timed_out_gpus[..timed_out_count], &carried[..timed_out_count]);
     }
     let mut drained = 0usize;
     while drained < limit {

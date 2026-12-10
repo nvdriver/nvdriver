@@ -905,12 +905,7 @@ impl GpuNiceTable {
     pub fn set_drain_timeouts(&mut self, restart: Option<usize>, timed_out_gpus: &[u32]) {
         self.drain_restart = restart.map(|c| c % MAX_TRACKED_TSGS);
         let n = timed_out_gpus.len().min(self.drain_timed_out.len());
-        // Explicit loop: the kernel object must not call memcpy.
-        let mut i = 0usize;
-        while i < n {
-            self.drain_timed_out[i] = core::hint::black_box(timed_out_gpus[i]);
-            i += 1;
-        }
+        crate::le::idx::copy(&mut self.drain_timed_out[..n], &timed_out_gpus[..n]);
         self.drain_timed_out_count = n;
     }
 
