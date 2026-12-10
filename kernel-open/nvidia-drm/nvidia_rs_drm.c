@@ -487,6 +487,7 @@ struct nv_rs_drm_fb {
 	u32 prime_staging_pitch;
 	bool has_modifier;
 	bool has_unscannable_import;
+	bool prime_staging_valid;
 };
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
@@ -2744,20 +2745,58 @@ static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
 	return false;
 }
 
-static int nv_rs_fb_sync_prime_staging(struct nv_rs_drm_fb *nv_fb)
+#ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
+typedef struct iosys_map nv_rs_dma_buf_map_t;
+#define NV_RS_DMA_BUF_MAP_INIT IOSYS_MAP_INIT_VADDR(NULL)
+#else
+typedef struct dma_buf_map nv_rs_dma_buf_map_t;
+#define NV_RS_DMA_BUF_MAP_INIT DMA_BUF_MAP_INIT_VADDR(NULL)
+#endif
+
+static int nv_rs_dma_buf_vmap(struct dma_buf *dmabuf, nv_rs_dma_buf_map_t *map)
+{
+	int ret;
+
+#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
+	ret = dma_buf_vmap_unlocked(dmabuf, map);
+#else
+	ret = dma_buf_vmap(dmabuf, map);
+#endif
+	if (ret)
+		return ret;
+
+	if (map->is_iomem ? !map->vaddr_iomem : !map->vaddr) {
+#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
+		dma_buf_vunmap_unlocked(dmabuf, map);
+#else
+		dma_buf_vunmap(dmabuf, map);
+#endif
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static void nv_rs_dma_buf_vunmap(struct dma_buf *dmabuf, nv_rs_dma_buf_map_t *map)
+{
+#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
+	dma_buf_vunmap_unlocked(dmabuf, map);
+#else
+	dma_buf_vunmap(dmabuf, map);
+#endif
+}
+
+static int nv_rs_fb_validate_prime_staging(struct nv_rs_drm_fb *nv_fb,
+					   struct dma_buf **out_dmabuf,
+					   void __iomem **out_dst,
+					   u64 *out_plane_bytes)
 {
 	struct drm_framebuffer *fb;
 	struct dma_buf *dmabuf;
 	void __iomem *dst;
 	u64 src_pitch, dst_pitch, row_bytes, src_off;
 	u64 plane_bytes, required_dmabuf;
-	unsigned int height, y, lines;
-	int ret;
-#ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
-	struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
-#else
-	struct dma_buf_map map = DMA_BUF_MAP_INIT_VADDR(NULL);
-#endif
+	unsigned int height;
 
 	if (!nv_fb || !nv_fb->prime_staging_mem || !nv_fb->nv_gem ||
 	    !nv_fb->nv_gem->base.import_attach ||
@@ -2783,26 +2822,56 @@ static int nv_rs_fb_sync_prime_staging(struct nv_rs_drm_fb *nv_fb)
 	    (u64)height * dst_pitch > nv_fb->prime_staging_mem->size)
 		return -EINVAL;
 
+	if (out_dmabuf)
+		*out_dmabuf = dmabuf;
+	if (out_dst)
+		*out_dst = dst;
+	if (out_plane_bytes)
+		*out_plane_bytes = plane_bytes;
+	return 0;
+}
+
+static int nv_rs_fb_sync_prime_staging(struct nv_rs_drm_fb *nv_fb)
+{
+	struct drm_framebuffer *fb;
+	struct dma_buf *dmabuf;
+	void __iomem *dst;
+	u64 src_pitch, dst_pitch, row_bytes, src_off, plane_bytes;
+	unsigned int height, y, lines;
+	nv_rs_dma_buf_map_t map = NV_RS_DMA_BUF_MAP_INIT;
+	int ret;
+
+	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, &dst, &plane_bytes);
+	if (ret) {
+		if (nv_fb)
+			nv_fb->prime_staging_valid = false;
+		return ret;
+	}
+
+	fb = &nv_fb->base;
+	src_pitch = fb->pitches[0];
+	dst_pitch = nv_fb->prime_staging_pitch;
+	src_off = fb->offsets[0];
+	height = fb->height;
+	row_bytes = nv_fb->prime_staging_row_bytes;
+
 	ret = dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
 	if (ret) {
 		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_begin_cpu_access failed (%d)\n",
 				    ret);
+		nv_fb->prime_staging_valid = false;
 		return ret;
 	}
 
-#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
-	ret = dma_buf_vmap_unlocked(dmabuf, &map);
-#else
-	ret = dma_buf_vmap(dmabuf, &map);
-#endif
+	ret = nv_rs_dma_buf_vmap(dmabuf, &map);
 	if (ret) {
 		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_vmap failed (%d)\n",
 				    ret);
 		dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+		nv_fb->prime_staging_valid = false;
 		return ret;
 	}
 
-	ret = 0;
 	lines = (src_pitch == dst_pitch) ? 1U : height;
 	for (y = 0; y < lines; y++) {
 		u64 len = (src_pitch == dst_pitch) ? plane_bytes : row_bytes;
@@ -2810,19 +2879,11 @@ static int nv_rs_fb_sync_prime_staging(struct nv_rs_drm_fb *nv_fb)
 		u64 d_off = (u64)y * dst_pitch;
 
 		if (!map.is_iomem) {
-			if (!map.vaddr) {
-				ret = -EINVAL;
-				break;
-			}
 			memcpy_toio(dst + d_off, (const u8 *)map.vaddr + s_off, (size_t)len);
 		} else {
 			u8 bounce[256];
 			u64 pos = 0;
 
-			if (!map.vaddr_iomem) {
-				ret = -EINVAL;
-				break;
-			}
 			while (pos < len) {
 				size_t chunk = (size_t)min_t(u64, len - pos, sizeof(bounce));
 
@@ -2833,24 +2894,21 @@ static int nv_rs_fb_sync_prime_staging(struct nv_rs_drm_fb *nv_fb)
 		}
 	}
 
-	if (!ret) {
-		/* Flush write-combining writes before NVDISP scanout reads staging VRAM. */
-		wmb();
-	}
+	/* Flush write-combining writes before NVDISP scanout reads staging VRAM. */
+	wmb();
 
-#ifdef NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
-	dma_buf_vunmap_unlocked(dmabuf, &map);
-#else
-	dma_buf_vunmap(dmabuf, &map);
-#endif
+	nv_rs_dma_buf_vunmap(dmabuf, &map);
 	dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
-	return ret;
+	nv_fb->prime_staging_valid = true;
+	return 0;
 }
 
 static int nv_rs_plane_prepare_fb(struct drm_plane *plane,
 				  struct drm_plane_state *new_state)
 {
 	struct nv_rs_drm_fb *nv_fb;
+	struct dma_buf *dmabuf;
+	nv_rs_dma_buf_map_t map = NV_RS_DMA_BUF_MAP_INIT;
 	int ret;
 
 	ret = drm_gem_plane_helper_prepare_fb(plane, new_state);
@@ -2861,16 +2919,24 @@ static int nv_rs_plane_prepare_fb(struct drm_plane *plane,
 	if (!nv_fb->prime_staging_mem)
 		return 0;
 
-	if (new_state->fence) {
-		long wret = dma_fence_wait(new_state->fence, true);
+	ret = nv_rs_fb_validate_prime_staging(nv_fb, &dmabuf, NULL, NULL);
+	if (ret)
+		return ret;
 
-		if (wret < 0)
-			return (int)wret;
-		dma_fence_put(new_state->fence);
-		new_state->fence = NULL;
+	/*
+	 * Verify that the imported dma-buf can be vmap'd during synchronous
+	 * prepare_fb without waiting on rendering fences; drm_atomic_helper_commit()
+	 * waits on new_state->fence asynchronously before atomic_flush copies.
+	 */
+	ret = nv_rs_dma_buf_vmap(dmabuf, &map);
+	if (ret) {
+		pr_warn_ratelimited("nvidia_rs_drm: PRIME dma_buf_vmap prepare failed (%d)\n",
+				    ret);
+		return ret;
 	}
 
-	return nv_rs_fb_sync_prime_staging(nv_fb);
+	nv_rs_dma_buf_vunmap(dmabuf, &map);
+	return 0;
 }
 
 static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
@@ -3013,10 +3079,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->prime_staging_mem) {
-				commit.primary_mem = nv_fb->prime_staging_mem;
-				commit.fb_pitch = nv_fb->prime_staging_pitch;
-				commit.fb_modifier = DRM_FORMAT_MOD_LINEAR;
-				commit.fb_offset = 0;
+				if (!crtc->primary ||
+				    drm_atomic_get_new_plane_state(state, crtc->primary) ||
+				    drm_atomic_crtc_needs_modeset(crtc_state))
+					(void)nv_rs_fb_sync_prime_staging(nv_fb);
+				if (nv_fb->prime_staging_valid) {
+					commit.primary_mem = nv_fb->prime_staging_mem;
+					commit.fb_pitch = nv_fb->prime_staging_pitch;
+					commit.fb_modifier = DRM_FORMAT_MOD_LINEAR;
+					commit.fb_offset = 0;
+				}
 			} else if (nv_fb->nv_gem) {
 				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
 				    nv_fb->nv_gem->import_sgt &&
@@ -3036,7 +3108,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			commit.cursor_w = cs->crtc_w;
 			commit.cursor_h = cs->crtc_h;
 			if (cur_fb->prime_staging_mem) {
-				commit.cursor_mem = cur_fb->prime_staging_mem;
+				if (!crtc->cursor ||
+				    drm_atomic_get_new_plane_state(state, crtc->cursor) ||
+				    drm_atomic_crtc_needs_modeset(crtc_state))
+					(void)nv_rs_fb_sync_prime_staging(cur_fb);
+				if (cur_fb->prime_staging_valid)
+					commit.cursor_mem = cur_fb->prime_staging_mem;
 			} else if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem) {
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 			}
