@@ -23,6 +23,7 @@ struct nv_rs_plat_io_vma {
     u64 io_phys;
     u64 io_bytes;
     struct nv_rs_rmapi_eager_seg *segs;
+    u64 *ends;
     u32 seg_count;
     bool platform;
     bool revoked;
@@ -61,6 +62,7 @@ static void nv_rs_rmapi_plat_io_vma_close(struct vm_area_struct *vma)
     released = kref_put(&map->refcount, nv_rs_plat_io_vma_unlink_locked);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     if (released) {
+        kfree(map->ends);
         kfree(map->segs);
         kfree(map);
     }
@@ -85,14 +87,17 @@ static vm_fault_t nv_rs_rmapi_plat_io_fault(struct vm_fault *vmf)
 
         if (live) {
             if (map->segs) {
-                u64 pos = 0;
-                u32 i;
-                for (i = 0; i < map->seg_count; i++) {
-                    if (off >= pos && off < pos + map->segs[i].io_bytes) {
-                        phys = map->segs[i].io_phys + (off - pos);
-                        break;
-                    }
-                    pos += map->segs[i].io_bytes;
+                u32 lo = 0, hi = map->seg_count;
+                while (lo < hi) {
+                    u32 mid = lo + (hi - lo) / 2;
+                    if (off < map->ends[mid])
+                        hi = mid;
+                    else
+                        lo = mid + 1;
+                }
+                if (lo < map->seg_count) {
+                    u64 start = lo ? map->ends[lo - 1] : 0;
+                    phys = map->segs[lo].io_phys + (off - start);
                 }
             } else if (off < map->io_bytes) {
                 phys = map->io_phys + off;
@@ -169,17 +174,27 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
     if (!map)
         return -ENOMEM;
     if (seg_count) {
+        u32 i;
+        u64 pos = 0;
         map->segs = kmalloc_array(seg_count, sizeof(*map->segs), GFP_KERNEL);
-        if (!map->segs) {
+        map->ends = kmalloc_array(seg_count, sizeof(*map->ends), GFP_KERNEL);
+        if (!map->segs || !map->ends) {
+            kfree(map->ends);
+            kfree(map->segs);
             kfree(map);
             return -ENOMEM;
         }
         memcpy(map->segs, segs, (size_t)seg_count * sizeof(*map->segs));
+        for (i = 0; i < seg_count; i++) {
+            pos += map->segs[i].io_bytes;
+            map->ends[i] = pos;
+        }
         map->seg_count = seg_count;
     }
     mutex_lock(&nv_rs_rmapi_plat_io_lock);
     if (!nv_rs_rmapi_io_node_live(gpu, generation)) {
         mutex_unlock(&nv_rs_rmapi_plat_io_lock);
+        kfree(map->ends);
         kfree(map->segs);
         kfree(map);
         return -ENODEV;
@@ -233,6 +248,7 @@ static void nv_rs_rmapi_plat_io_release_file(struct file *file)
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     list_for_each_entry_safe(map, tmp, &orphans, link) {
         list_del_init(&map->link);
+        kfree(map->ends);
         kfree(map->segs);
         kfree(map);
     }

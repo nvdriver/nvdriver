@@ -268,6 +268,31 @@ static void test_eager_pci_vma_revocation(void)
     assert(nv_rs_mock_vma_allocs == 0);
 }
 
+static void test_eager_scatter_faults(void)
+{
+    struct address_space mapping = { 0 };
+    struct file f = { .f_mapping = &mapping, .refs = 1 };
+    struct vm_area_struct vma = { .vm_start = 0x60000, .vm_end = 0x62000, .vm_pgoff = 0 };
+    struct nv_rs_rmapi_eager_seg segs[2] = {
+        { .io_phys = 0x17000000, .io_bytes = 0x1000 },
+        { .io_phys = 0x17004000, .io_bytes = 0x1000 },
+    };
+    struct vm_fault vmf;
+
+    nv_rs_mock_plat_node_is_live = true;
+    nv_rs_mock_plat_node_gen = 10;
+    assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2) == 0);
+
+    /* Page 1 belongs to the second segment; the cumulative-end search must pick it. */
+    vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = 1 };
+    assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
+    assert(nv_rs_mock_last_pfn == (0x17004000ULL >> PAGE_SHIFT));
+
+    vma.vm_ops->close(&vma);
+    assert(list_empty(&nv_rs_rmapi_plat_io_vmas));
+    assert(nv_rs_mock_vma_allocs == 0);
+}
+
 static const u32 *nv_rs_mock_bar2_addr;
 static u32 nv_rs_mock_bar2_read_mask = 0xffffffffU;
 static u32 nv_rs_mock_bar2_read_set;
@@ -934,6 +959,7 @@ int main(void) {
     test_platform_hwmon_live_poll();
     test_platform_io_vma_revocation();
     test_eager_pci_vma_revocation();
+    test_eager_scatter_faults();
     printf("platform_driver.c host fixture: PASS\n");
     return 0;
 }
