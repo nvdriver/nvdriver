@@ -94,8 +94,20 @@ else
     done
 fi
 
+# GRUB defaults are shell configuration. Evaluate local overrides in the same
+# order as grub-mkconfig, keeping their assignments inside this subshell. Read before signing: the entries boot
+# with this command line, so its signature policy decides whether a signing key is required.
+KERNEL_CMDLINE="$(
+    set +u
+    . /etc/default/grub >&2
+    for config in /etc/default/grub.d/*.cfg; do
+        if [ -f "$config" ]; then . "$config" >&2; fi
+    done
+    printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
+)"
+
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
-nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
+nv_rs_sign_modules "${REPO_ROOT}" "${KERNEL_CMDLINE}" "${desktop_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
 install -d -m 0755 "${DEST_DIR}"
@@ -331,16 +343,6 @@ if [ "${BOOT_MNT}" = "/boot" ]; then
 else
     BOOT_PREFIX="/boot"
 fi
-# GRUB defaults are shell configuration. Evaluate local overrides in the same
-# order as grub-mkconfig, keeping their assignments inside this subshell.
-KERNEL_CMDLINE="$(
-    set +u
-    . /etc/default/grub >&2
-    for config in /etc/default/grub.d/*.cfg; do
-        if [ -f "$config" ]; then . "$config" >&2; fi
-    done
-    printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
-)"
 GRUB_DIST="Ubuntu"
 if [ "${GRUB_STYLE}" = generic ]; then
     # shellcheck disable=SC1091

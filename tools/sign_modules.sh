@@ -6,7 +6,8 @@
 #   sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko ...
 #   sudo MOK_KEY=/path/to/MOK.priv MOK_CERT=/path/to/MOK.der sh tools/sign_modules.sh
 #
-# NV_RS_SIGN_OPTIONAL=1 (set by nv_rs_sign_modules in tools/desktop_release.sh when the kernel does not require
+# NV_RS_SIGN_OPTIONAL=1 (set by nv_rs_sign_modules in tools/desktop_release.sh when neither the running kernel nor
+# the boot entry being installed requires
 # signatures): without sign-file or a signing key the modules stay unsigned and this exits 0.
 set -eu
 

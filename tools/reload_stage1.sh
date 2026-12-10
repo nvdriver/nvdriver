@@ -262,7 +262,7 @@ if [ -n "${SELECTED_MOK_CERT}" ] || nv_rs_signature_required; then
 fi
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
-    nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
+    nv_rs_sign_modules "${REPO_ROOT}" "" "${SIGN_TARGETS[@]}"
 fi
 if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
     install -d -m 0755 "${MOD_DIR}"

@@ -234,8 +234,16 @@ nv_rs_dm() { # nv_rs_dm INIT is-active|stop|start SERVICE
 
 # 0 when the kernel loads only signed modules: Secure Boot (lockdown) or module.sig_enforce. Otherwise an unsigned
 # module loads and taints the kernel (E), and tools/sign_modules.sh may skip a machine without a signing key.
-nv_rs_signature_required() {
-    local sb
+# CMDLINE, when given, is the command line of a boot entry still to be published: its module.sig_enforce or lockdown
+# requires signatures in that boot even when the running one does not.
+nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
+    local sb tok
+    for tok in ${1:-}; do
+        case "${tok}" in
+            module.sig_enforce | module.sig_enforce=1 | module.sig_enforce=[yY]*) return 0 ;;
+            lockdown=integrity | lockdown=confidentiality) return 0 ;;
+        esac
+    done
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
         return 0
     fi
@@ -251,11 +259,12 @@ nv_rs_signature_required() {
     [ "${sb}" = 1 ]
 }
 
-# Signs the modules with tools/sign_modules.sh; a missing signing key is an error only when signatures are required.
-nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT KO...
-    local root="$1" optional=1
-    shift
-    if nv_rs_signature_required; then
+# Signs the modules with tools/sign_modules.sh; a missing signing key is an error only when signatures are required,
+# by the running kernel or by CMDLINE (the boot entry the modules are installed for; empty for the running kernel).
+nv_rs_sign_modules() { # nv_rs_sign_modules REPO_ROOT CMDLINE KO...
+    local root="$1" cmdline="$2" optional=1
+    shift 2
+    if nv_rs_signature_required "${cmdline}"; then
         optional=0
     fi
     NV_RS_SIGN_OPTIONAL="${optional}" bash "${root}/tools/sign_modules.sh" "$@"
