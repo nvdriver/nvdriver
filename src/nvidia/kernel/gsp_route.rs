@@ -6254,7 +6254,13 @@ fn free_client(
             }
         } else {
             // No live GSP-RM session for this GPU, so nothing can be freed any
-            // more; drop the stale mirror instead of retrying forever.
+            // more; drop the stale mirror instead of retrying forever.  Report
+            // that as a failure: "no session" is not the firmware confirming the
+            // free, and a caller that reads it as one hands a still-bound buffer
+            // back to the allocator.
+            if status == 0 {
+                status = ST_INVALID_STATE;
+            }
             drop_client(gpu, client);
         }
     }
@@ -7834,10 +7840,9 @@ pub(crate) fn modeset_gsp_detach_pushbuf(gpu_id: u32, h_client: u32, class: u32,
     // The 580 ABI carries the display subdevice instance in the last dword; nouveau always uses BIT(0).
     wr(&mut pb, 0x30, 1);
     pb[0x24] = if (class & 0xff) != 0x7a { 1 } else { 0 };
-    let rc = match g.internal_control(0x2080_0a58, &mut pb) {
-        Ok(()) => 0,
-        Err(_) => 0xffff,
-    };
+    // The firmware's own status, not a collapsed 0xffff: the teardown log has to show whether GSP-RM
+    // refused the detach or the control never reached it (`0x8000_0000 | errno` from `err()`).
+    let rc = err(g.internal_control_status(0x2080_0a58, &mut pb));
     trace(
         b"modeset gsp detach_pushbuf (class, inst, client, status)\0",
         class,

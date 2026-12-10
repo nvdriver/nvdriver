@@ -348,12 +348,12 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 	kfree(h);
 }
 
-/* A notifier buffer whose client free GSP-RM refused cannot go back to the allocator while the
- * firmware may still own the ctxdma that binds it.  The descriptor is parked here, in the core
- * module, rather than in the modeset device that is freed along with it: ownership then survives
- * the modeset unload, the next KMS close on the same GPU retries the free and hands the buffer
- * back once the client is really gone, and nvidia_rs exit releases whatever is left after the GPU
- * itself is gone.  A parked entry is never returned to the allocator without a confirmed free. */
+/* A firmware-bound buffer whose client free GSP-RM refused cannot go back to the allocator while the
+ * firmware may still own the ctxdma that binds it.  The descriptor is parked here, in the core module,
+ * rather than in the modeset device that is freed along with it: ownership then survives the modeset
+ * unload, the next KMS open of the same GPU retries the free and hands the buffers back once the client
+ * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
+ * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_drain(void);
@@ -378,7 +378,7 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	if (!r) {
 		/* Nothing left to name this allocation with.  Freeing it while the firmware can still
 		 * write through it would be worse than losing it, so it stays allocated. */
-		pr_err("nvidia_rs: cannot park the notifier buffer of client 0x%x, keeping it alive\n",
+		pr_err("nvidia_rs: cannot park a buffer of client 0x%x, keeping it alive\n",
 		       h_client);
 		return;
 	}
@@ -389,13 +389,18 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_add_tail(&r->link, &nv_rs_retained_dma_list);
 	mutex_unlock(&nv_rs_retained_dma_lock);
-	pr_warn("nvidia_rs: notifier buffer parked for client 0x%x\n", h_client);
+	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
+	struct {
+		u32 h_client;
+		u32 status;
+	} done[8];
 	LIST_HEAD(todo);
 	struct nv_rs_retained_dma *r, *tmp;
+	unsigned int ndone = 0;
 	u32 released = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
@@ -408,23 +413,56 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
-		struct nv_rs_rm_free_cmd cmd;
+		u32 status = 0xffffU;
+		bool known = false;
+		unsigned int i;
 
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.op = NV_RS_RM_OP_FREE;
-		cmd.h_root = r->h_client;
-		cmd.h_old = r->h_client;
-		nv_rs_modeset_op(NULL, &cmd);
+		for (i = 0; i < ndone; i++) {
+			if (done[i].h_client == r->h_client) {
+				status = done[i].status;
+				known = true;
+				break;
+			}
+		}
+		if (!known) {
+			struct nv_rs_rm_free_cmd cmd;
+
+			if (ndone == ARRAY_SIZE(done)) {
+				/* More clients parked than this pass tracks; leave the rest
+				 * for the next open rather than send unverified frees. */
+				list_del(&r->link);
+				mutex_lock(&nv_rs_retained_dma_lock);
+				list_add_tail(&r->link, &nv_rs_retained_dma_list);
+				mutex_unlock(&nv_rs_retained_dma_lock);
+				continue;
+			}
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.op = NV_RS_RM_OP_FREE;
+			cmd.h_root = r->h_client;
+			cmd.h_old = r->h_client;
+			/* The kernel RM op leaves the word untouched when the node is
+			 * not usable, so only a status the free itself wrote may
+			 * confirm it. */
+			cmd.status = 0xffffU;
+			nv_rs_modeset_op(NULL, &cmd);
+			status = cmd.status;
+			done[ndone].h_client = r->h_client;
+			done[ndone].status = status;
+			ndone++;
+		}
 		list_del(&r->link);
-		if (cmd.status != 0U) {
+		if (status != 0U) {
 			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
-				r->h_client, cmd.status);
+				r->h_client, status);
 			mutex_lock(&nv_rs_retained_dma_lock);
 			list_add_tail(&r->link, &nv_rs_retained_dma_list);
 			mutex_unlock(&nv_rs_retained_dma_lock);
 			continue;
 		}
-		pr_info("nvidia_rs: released the notifier buffer of client 0x%x\n", r->h_client);
+		/* One free covers the whole client, so every buffer parked for it
+		 * shares the verdict.  The frees are deduplicated through `done`. */
+		pr_info("nvidia_rs: released the parked buffer of client 0x%x\n",
+			r->h_client);
 		nv_rs_modeset_dma_free(&r->buf);
 		kfree(r);
 		released++;
@@ -444,7 +482,7 @@ void nv_rs_modeset_dma_drain(void)
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
-		pr_warn("nvidia_rs: releasing the parked notifier buffer of client 0x%x, the GPU is gone\n",
+		pr_warn("nvidia_rs: releasing the parked buffer of client 0x%x, the GPU is gone\n",
 			r->h_client);
 		nv_rs_modeset_dma_free(&r->buf);
 		kfree(r);

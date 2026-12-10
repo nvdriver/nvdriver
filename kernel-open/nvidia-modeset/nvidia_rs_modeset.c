@@ -698,9 +698,11 @@ struct nv_rs_kms_device {
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
-	/* BAR0 window over the NVDISP front end (0x610000..0x640000).  Read-only
-	 * diagnostic mapping: the FE registers show whether the raster and the
-	 * push-buffer client are still armed when we hand the engine back. */
+	/* BAR0 window over the NVDISP front end (0x610000..0x640000).  Diagnostic
+	 * mapping: the FE registers show whether the raster and the push-buffer
+	 * client are still armed when we hand the engine back.  The single write
+	 * through it is the teardown stop of the FE push-buffer client, which has
+	 * to run before the channels lose their instance memory. */
 	void __iomem *disp_fe;
 	struct nv_rs_modeset_dma_buf core_pb;
 	u32 core_put;
@@ -809,8 +811,27 @@ static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 	cmd.h_root = h_root;
 	cmd.h_parent = h_parent;
 	cmd.h_old = h_old;
+	/* The status word is the only evidence that the free ran: the kernel RM
+	 * op returns without touching it when the node is not usable, and a zero
+	 * would then read as a confirmed free.  A failure value makes an
+	 * unreachable node indistinguishable from a refused free, which is what
+	 * the teardown needs -- neither may hand a bound buffer back. */
+	cmd.status = 0xffffU;
 	nv_rs_modeset_op(NULL, &cmd);
 	return cmd.status;
+}
+
+/* Returns a firmware-bound buffer to the allocator, or parks its descriptor in the core module when the
+ * client free that would release the binding never went through. */
+static void kms_dma_release(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
+			    u32 client_h, bool client_freed)
+{
+	if (!buf->os_handle)
+		return;
+	if (client_freed)
+		nv_rs_modeset_dma_free(buf);
+	else
+		nv_rs_modeset_dma_park(buf, gpu_id, client_h);
 }
 
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
@@ -1526,6 +1547,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		if (rc == 0) {
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
+				/* A teardown whose client free GSP-RM refused parked its
+				 * buffers in the core module.  Retry that free here: the RM
+				 * path is alive again, and no client of this open exists yet,
+				 * so the numeric handle the parked entry names cannot belong
+				 * to a live client of ours. */
+				nv_rs_modeset_dma_reclaim(gpu_id);
 				kms_map_disp_bar0(dev);
 				kms_init_rm_display_session(dev);
 			}
@@ -1752,8 +1779,11 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		/* Host-side FE push-buffer client: the state the next RM cannot
 		 * reprogram while it waits for the engine to go idle.  Stop it
 		 * here, while the display instance memory it points at is still
-		 * alive, and log the transition. */
-		if (dev->disp_fe) {
+		 * alive, and log the transition.  This is the only write through
+		 * the FE window, and it has to stay ahead of both the unmapping
+		 * below and nv_rs_modeset_gsp_detach_pushbuf(): once the channels
+		 * are detached the FE must no longer be polling their memory. */
+		if (dev->disp_fe && dev->rm_disp_ready) {
 			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
 			u32 addr_before = readl(dev->disp_fe + 0x10014U);
 
@@ -1878,18 +1908,16 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		dev->h_client = 0;
 	}
 	if (dev->core_pb.os_handle)
-		nv_rs_modeset_dma_free(&dev->core_pb);
-	/* A buffer parked by an earlier failed teardown on this GPU gets its
-	 * client free retried here: the RM path is alive again and the client may
-	 * be releasable now. */
-	nv_rs_modeset_dma_reclaim(dev->gpu_id);
-	/* The notifier ctxdma goes away with the client; the coherent buffer it
-	 * was bound to is ours and must not outlive the device.  Return it only
-	 * once the client free is confirmed: while GSP-RM still owns the client
-	 * it may also still own the ctxdma that binds this buffer, and a
-	 * recycled one could be written by the GPU behind its next owner.  A
-	 * failed free parks the descriptor in the core module instead, which
-	 * outlives this device and releases the buffer once the client is gone. */
+		kms_dma_release(&dev->core_pb, dev->gpu_id, client_h, client_freed);
+	/* Every buffer below is reached by GSP-RM through a ctxdma of the client
+	 * that is going away: the core push buffer, the per-head CRC notifiers and
+	 * the per-head window push buffers.  While the client free is unconfirmed
+	 * the firmware may still own those bindings, so none of them may go back
+	 * to the allocator -- a recycled buffer could be written by the GPU behind
+	 * its next owner.  They are parked in the core module, which outlives this
+	 * device, and are released once a later teardown gets the client free
+	 * through.  The per-channel frees above are logged but not trusted: a
+	 * channel that was already gone reports the same way as one that leaked. */
 	if (dev->notify_pb.os_handle) {
 		if (client_freed)
 			nv_rs_modeset_dma_free(&dev->notify_pb);
@@ -1900,10 +1928,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].crc_notifier_ready = false;
 		dev->heads[i].crc_notifier_ctxdma = 0;
-		if (dev->heads[i].crc_notifier_buf.os_handle)
-			nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
-		if (dev->win_pb[i].os_handle)
-			nv_rs_modeset_dma_free(&dev->win_pb[i]);
+		kms_dma_release(&dev->heads[i].crc_notifier_buf, dev->gpu_id,
+				client_h, client_freed);
+		kms_dma_release(&dev->win_pb[i], dev->gpu_id, client_h,
+				client_freed);
 	}
 	if (dev->rm_open) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
