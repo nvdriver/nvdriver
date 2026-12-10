@@ -834,9 +834,12 @@ impl Ga10xMem {
             small = Some(pt);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
-        let r = self
-            .update_bar1_root(root, entry, turing)
-            .and_then(|()| self.bar1_check(vram));
+        let r = self.update_bar1_root(root, entry, turing).and_then(|()| {
+            // The last 2 MiB below the doorbell are the kernel's own (`zero`), so the check cannot write a
+            // client's page after a GSP-RM restart.
+            let check_at = vram.checked_sub(1 << REGION_SHIFT).ok_or(EINVAL)?;
+            self.bar1_check(check_at, vram)
+        });
         if let Err(e) = r {
             let rollback = self.update_bar1_root(root, old, turing);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
@@ -1145,10 +1148,11 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// A word written through the BAR0 window reads back through BAR1, and the other way round.
+    /// A word written through the BAR0 window reads back through BAR1, and the other way round. `check_at` is the
+    /// kernel-owned page below the doorbell; its two words are put back.
     #[inline(never)]
-    fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
-        let va = self.info.heap_base.checked_add(0x1000).ok_or(EINVAL)?;
+    fn bar1_check(&self, check_at: u64, mapped_len: u64) -> Result<(), i32> {
+        let va = check_at;
         if va.checked_add(0x1000).is_none_or(|end| end > mapped_len) {
             return Err(EINVAL);
         }
@@ -1156,6 +1160,7 @@ impl Ga10xMem {
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
         }
+        let kept = [self.rd32(va), self.rd32(va + 4)];
         self.wr32(va, 0x6a10_2b1a);
         let (mut got, mut flush) = (0u32, 0u32);
         unsafe {
@@ -1165,8 +1170,8 @@ impl Ga10xMem {
             nv_rs_pci_bar1_unmap(pci);
         }
         let back = self.rd32(va + 4);
-        self.wr32(va, 0);
-        self.wr32(va + 4, 0);
+        self.wr32(va, kept[0]);
+        self.wr32(va + 4, kept[1]);
         crate::ga10x_gsp::note(
             pci,
             b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
