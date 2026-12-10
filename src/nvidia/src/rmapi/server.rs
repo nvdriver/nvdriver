@@ -214,6 +214,8 @@ struct Client {
     gpus_overflow: bool,
 }
 
+const MAX_SHARED_TARGETS: usize = 16;
+
 #[derive(Clone, Copy)]
 struct Resource {
     instance_id: u64,
@@ -227,10 +229,65 @@ struct Resource {
     invalidated: bool,
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
     shared_all: bool,
-    shared_pid: u32,
+    shared_pids: [u32; MAX_SHARED_TARGETS],
+    shared_clients: [u32; MAX_SHARED_TARGETS],
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
+}
+
+impl Resource {
+    const fn new(
+        client: u32,
+        handle: u32,
+        parent: u32,
+        class: u32,
+        internal_class: u32,
+        high_priority: bool,
+    ) -> Self {
+        Self {
+            instance_id: 0,
+            client,
+            handle,
+            parent,
+            class,
+            internal_class,
+            high_priority,
+            invalidated: false,
+            shared_all: false,
+            shared_pids: [0; MAX_SHARED_TARGETS],
+            shared_clients: [0; MAX_SHARED_TARGETS],
+            child_count: 0,
+        }
+    }
+}
+
+fn update_share_targets<const N: usize>(
+    slots: &mut [u32; N],
+    target: u32,
+    revoke: bool,
+    stale: impl Fn(u32) -> bool,
+) -> NvStatus {
+    if revoke {
+        for entry in slots.iter_mut() {
+            if target == 0 || *entry == target {
+                *entry = 0;
+            }
+        }
+        return status::OK;
+    }
+    if slots.contains(&target) {
+        return status::OK;
+    }
+    if let Some(empty) = slots.iter_mut().find(|v| **v == 0) {
+        *empty = target;
+        return status::OK;
+    }
+    if let Some(dead) = slots.iter_mut().find(|v| stale(**v)) {
+        *dead = target;
+        return status::OK;
+    }
+    status::INSUFFICIENT_RESOURCES
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -725,24 +782,49 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
-    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
-    /// source object when this table holds it; without it only the client-level rules apply.
-    fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
+    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`) or
+    /// `CMD_SET_INHERITED_SHARE_POLICY` (`0xd04`). `src` is the source object when this
+    /// table holds it; without it only the client-level rules apply.
+    fn may_share_from(
+        &self,
+        caller: &Caller,
+        src_client: u32,
+        dst_client: Option<u32>,
+        src: Option<&Resource>,
+    ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         self.client_owned_by(src_client, caller)
             || caller.admin
             || (caller.pid != 0 && src_pid == caller.pid)
             || src.is_some_and(|r| {
-                r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+                r.shared_all
+                    || (caller.pid != 0 && r.shared_pids.contains(&caller.pid))
+                    || dst_client.is_some_and(|dc| dc != 0 && r.shared_clients.contains(&dc))
+            })
+            || self.share_list(src_client).is_some_and(|list| {
+                list.entries().any(|p| {
+                    p.action & (client::SHARE_ACTION_REVOKE | client::SHARE_ACTION_REQUIRE) == 0
+                        && p.access_mask & client::ACCESS_DUP_OBJECT != 0
+                        && (p.kind == 1
+                            || (p.kind == 4 && caller.pid != 0 && p.target == caller.pid)
+                            || (p.kind == client::SHARE_TYPE_CLIENT
+                                && dst_client.is_some_and(|dc| dc != 0 && p.target == dc)))
+                })
             })
     }
-    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it.
-    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+    /// `may_share_from` for `(src_client, src_handle)` into `dst_client`, using the
+    /// object's share flags when this table holds it.
+    pub fn may_dup_from(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
-        self.may_share_from(caller, src_client, src.as_ref())
+        self.may_share_from(caller, src_client, Some(dst_client), src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
@@ -767,14 +849,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Whether `caller` may take a reference to `(client, handle)` under the share policy in
     /// [`Self::may_share_from`], after checking the object exists. Returns the resource slot.
-    fn share_check(&self, caller: &Caller, client: u32, handle: u32) -> Result<usize, NvStatus> {
+    fn share_check(
+        &self,
+        caller: &Caller,
+        client: u32,
+        dst_client: Option<u32>,
+        handle: u32,
+    ) -> Result<usize, NvStatus> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if !self.may_share_from(caller, client, Some(&res)) {
+        if !self.may_share_from(caller, client, dst_client, Some(&res)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(slot)
@@ -784,7 +872,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// a user's object without an RM dup of their own (the integrated UVM node's
     /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
     pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
-        self.share_check(caller, client, handle).map(|_| ())
+        self.share_check(caller, client, None, handle).map(|_| ())
     }
 
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
@@ -807,7 +895,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let src_slot = self.share_check(caller, src_client, src_handle)?;
+        let src_slot = self.share_check(caller, src_client, Some(dst_client), src_handle)?;
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
@@ -828,19 +916,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let dup = Resource {
-            instance_id: 0,
-            client: dst_client,
+        let dup = Resource::new(
+            dst_client,
             handle,
-            parent: dst_parent,
-            class: src.class,
-            internal_class: src.internal_class,
-            high_priority: src.high_priority,
-            invalidated: false,
-            shared_all: false,
-            shared_pid: 0,
-            child_count: 0,
-        };
+            dst_parent,
+            src.class,
+            src.internal_class,
+            src.high_priority,
+        );
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
     }
@@ -878,19 +961,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let res = Resource {
-            instance_id: 0,
-            client: dst_client,
-            handle,
-            parent: dst_parent,
-            class,
-            internal_class: class,
-            high_priority: false,
-            invalidated: false,
-            shared_all: false,
-            shared_pid: 0,
-            child_count: 0,
-        };
+        let res = Resource::new(dst_client, handle, dst_parent, class, class, false);
         self.insert_resource_at(slot, res);
         Ok(res.object())
     }
@@ -919,37 +990,66 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Some(res) = self.resources[slot].as_mut() else {
+        let Some(existing) = self.resources[slot] else {
             return status::OBJECT_NOT_FOUND;
         };
         // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
-        // _COMPOSE = NVBIT(2); action 0 = plain share (what CUDA IPC sends).
-        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_PID = 4 (target = non-zero PID).
-        // The policy here is one ALL flag plus one PID, so REQUIRE (a restriction, never a
-        // grant) and COMPOSE (adds to or removes from a policy list) are refused without
-        // touching the existing grants. Everything is validated before anything changes.
+        // _COMPOSE = NVBIT(2); action 0 = plain share, action 4 = compose share.
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_CLIENT = 3, RS_SHARE_TYPE_PID = 4.
         if action & !0x7 != 0 {
             return status::INVALID_ARGUMENT;
         }
-        if action & 0x6 != 0 {
+        if action & 0x2 != 0 {
             return status::NOT_SUPPORTED;
         }
+        let revoke = action & 0x1 != 0;
+        let compose = action & 0x4 != 0;
         match share_type {
             1 => {}
-            4 => {
-                if action == 0 && target == 0 {
+            3 | 4 => {
+                if !revoke && target == 0 {
                     return status::INVALID_ARGUMENT;
                 }
             }
             _ => return status::NOT_SUPPORTED,
         }
-        if action & 0x1 != 0 {
-            res.shared_all = false;
-            res.shared_pid = 0;
-        } else if share_type == 4 {
-            res.shared_pid = target;
+        if share_type == client::SHARE_TYPE_CLIENT && !revoke && !self.client_exists(target) {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        // Compute updated target arrays before mutating `self.resources[slot]` so
+        // stale client handles can be pruned via `self.client_exists` without split borrows.
+        let mut next_clients = if compose {
+            existing.shared_clients
         } else {
-            res.shared_all = true;
+            [0u32; MAX_SHARED_TARGETS]
+        };
+        let mut next_pids = if compose {
+            existing.shared_pids
+        } else {
+            [0u32; MAX_SHARED_TARGETS]
+        };
+        let update_status = match share_type {
+            client::SHARE_TYPE_CLIENT => {
+                update_share_targets(&mut next_clients, target, revoke, |c| {
+                    !self.client_exists(c)
+                })
+            }
+            4 => update_share_targets(&mut next_pids, target, revoke, |_| false),
+            _ => status::OK,
+        };
+        if update_status != status::OK {
+            return update_status;
+        }
+        let Some(res) = self.resources[slot].as_mut() else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if !compose {
+            res.shared_all = false;
+        }
+        res.shared_clients = next_clients;
+        res.shared_pids = next_pids;
+        if share_type == 1 {
+            res.shared_all = !revoke;
         }
         status::OK
     }
@@ -1000,19 +1100,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resources.alloc_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let dup = Resource {
-            instance_id: 0,
-            client: dst_client,
+        let dup = Resource::new(
+            dst_client,
             handle,
-            parent: dst_parent,
+            dst_parent,
             class,
             internal_class,
             high_priority,
-            invalidated: false,
-            shared_all: false,
-            shared_pid: 0,
-            child_count: 0,
-        };
+        );
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
     }
@@ -1297,19 +1392,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resources.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        let resource = Resource {
-            instance_id: 0,
-            client: request.root,
+        let resource = Resource::new(
+            request.root,
             handle,
-            parent: parent.map_or(request.root, |parent| parent.handle),
-            class: request.class,
-            internal_class: descriptor.internal_class,
-            high_priority: descriptor.free_priority != 0,
-            invalidated: false,
-            shared_all: false,
-            shared_pid: 0,
-            child_count: 0,
-        };
+            parent.map_or(request.root, |parent| parent.handle),
+            request.class,
+            descriptor.internal_class,
+            descriptor.free_priority != 0,
+        );
         let clients = &self.clients;
         let owner_of = |handle: u32| {
             clients
@@ -1400,19 +1490,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if let Some(child_slot) = self.resources.alloc_slot() {
                 self.insert_resource_at(
                     child_slot,
-                    Resource {
-                        instance_id: 0,
-                        client: request.root,
-                        handle: *handle,
-                        parent: *parent,
-                        class: *class,
-                        internal_class: descriptor.internal_class,
-                        high_priority: descriptor.free_priority != 0,
-                        invalidated: false,
-                        shared_all: false,
-                        shared_pid: 0,
-                        child_count: 0,
-                    },
+                    Resource::new(
+                        request.root,
+                        *handle,
+                        *parent,
+                        *class,
+                        descriptor.internal_class,
+                        descriptor.free_priority != 0,
+                    ),
                 );
             }
         }
@@ -1462,19 +1547,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.insert_resource_at(
             slot,
-            Resource {
-                instance_id: 0,
-                client: root,
+            Resource::new(
+                root,
                 handle,
-                parent: parent_obj.handle,
+                parent_obj.handle,
                 class,
-                internal_class: descriptor.internal_class,
-                high_priority: descriptor.free_priority != 0,
-                invalidated: false,
-                shared_all: false,
-                shared_pid: 0,
-                child_count: 0,
-            },
+                descriptor.internal_class,
+                descriptor.free_priority != 0,
+            ),
         );
         status::OK
     }
@@ -1755,6 +1835,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+        for res in self.resources.as_mut_slice().iter_mut().flatten() {
+            for entry in &mut res.shared_clients {
+                if *entry == client.handle {
+                    *entry = 0;
+                }
+            }
+        }
+        for other in self.clients.as_mut_slice().iter_mut().flatten() {
+            other.share.remove_client(client.handle);
+        }
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the

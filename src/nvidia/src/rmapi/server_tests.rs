@@ -675,13 +675,13 @@ fn may_share_follows_the_dup_share_policy() {
         server.share_resource(&CALLER, root, 0x200, 0, 99, 0),
         status::NOT_SUPPORTED
     );
-    // REQUIRE and COMPOSE are refused and leave the grants alone; an unsupported type is
-    // refused before a revoke clears anything.
+    // REQUIRE (0x2, 0x6) is refused and leaves the grants alone; COMPOSE (0x4, 0x5) adds/revokes
+    // policies cleanly including RS_SHARE_TYPE_CLIENT (3). An unsupported type is refused first.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
         status::OK
     );
-    for action in [2u16, 4, 5, 6] {
+    for action in [2u16, 6] {
         assert_eq!(
             server.share_resource(&CALLER, root, 0x200, 99, 4, action),
             status::NOT_SUPPORTED
@@ -696,6 +696,130 @@ fn may_share_follows_the_dup_share_policy() {
         server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
         status::OK
     );
+    // Sharing to a nonexistent client is refused.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 4),
+        status::INVALID_OBJECT_HANDLE
+    );
+    // Allocate destination client 0xc1d0_9999 owned by `stranger`.
+    let mut dst_req = Alloc {
+        root: 0xc1d0_9999,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_8888, root, 0x200));
+    // Freeing 0xc1d0_9999 removes incoming CLIENT grants so handle reuse cannot inherit them.
+    assert!(server.free_client_by_handle(0xc1d0_9999, &mut objects));
+    assert_eq!(
+        server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    // Re-grant and revoke via COMPOSE|REVOKE (5).
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 5),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    // COMPOSE PID grants retain prior PIDs.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 99, 4, 4),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 100, 4, 4),
+        status::OK
+    );
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
+    assert_eq!(
+        server.may_share(
+            &Caller {
+                pid: 100,
+                ..stranger
+            },
+            root,
+            0x200
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 99, 4, 5),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 100, 4, 5),
+        status::OK
+    );
+    // Inherited CLIENT share policy honors access_mask revocation and client teardown.
+    let set_share =
+        |srv: &mut Server<4, 64>, objs: &mut AnyClass, target: u32, mask: u32, action: u8| {
+            let mut p = [0u8; 12];
+            p[0..4].copy_from_slice(&target.to_le_bytes());
+            p[4..8].copy_from_slice(&mask.to_le_bytes());
+            p[8..10].copy_from_slice(&3u16.to_le_bytes());
+            p[10] = action;
+            srv.control(
+                &CALLER,
+                &Control {
+                    client: root,
+                    object: root,
+                    cmd: 0xd04,
+                    flags: 0,
+                    params_size: 12,
+                    pointer_nonnull: true,
+                },
+                &mut p,
+                &EMPTY,
+                objs,
+                &mut UserWrites::default(),
+            )
+        };
+    assert_eq!(
+        set_share(&mut server, &mut objects, 0xc1d0_8888, 0xffff_ffff, 4),
+        status::INVALID_OBJECT_HANDLE
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_8888, root, 0x200));
+    assert_eq!(
+        set_share(&mut server, &mut objects, 0xc1d0_9999, 0xffff_ffff, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        set_share(&mut server, &mut objects, 0xc1d0_9999, 0xffff_ffff, 5),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        set_share(&mut server, &mut objects, 0xc1d0_9999, 1, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(server.free_client_by_handle(0xc1d0_9999, &mut objects));
+    assert_eq!(
+        server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
     // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 7, 5, 0),
