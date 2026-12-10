@@ -280,8 +280,8 @@ const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
-/// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
-/// and PCE 1 + PCE 8 in NVLink mode (`GV100_NVLINK_PCE2LCE`). Reserved top TSG/ChID `0xffe`.
+/// GV100 internal CE scrubber channel on LCE 3 (`runlist 7`), which every CE auto-config
+/// record exposes (`GV100_CE_AUTOCONFIG`). Reserved top TSG/ChID `0xffe`.
 const SCRUB_RUNLIST: u32 = 7;
 const SCRUB_TSG: u16 = 0xffe;
 const SCRUB_CHID: u16 = 0xffe;
@@ -499,8 +499,6 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
-    /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
-    pub ce_pce2lce_key: u64,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
@@ -576,7 +574,6 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
-            ce_pce2lce_key: u64::MAX,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -2094,11 +2091,6 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
-        let mut hw_pce_key = 0u64;
-        for i in 0..9u64 {
-            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
-        }
-        self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         self.bar1_identity_bytes = bar1_bytes;
@@ -5378,9 +5370,10 @@ impl LiveEnginePool {
     }
 
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
-    /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
+    /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs. The CE map
+    /// stays the record bring-up programmed (#500); following the trained peers is #735.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -5715,74 +5708,6 @@ impl LiveEnginePool {
                             u32::from(st),
                             u32::from(nvl::LINK_STATE_ACTIVE),
                         );
-                    }
-                }
-            }
-            // Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count.
-            let mut peer_ids = [0u32; 6];
-            let mut peer_counts = [0u32; 6];
-            let mut num_peers = 0usize;
-            for link in 0..6usize {
-                let info = eng.nvlink_links[link];
-                if info.active && info.remote_gpu_id != 0 {
-                    let mut found = false;
-                    for p in 0..num_peers {
-                        if peer_ids[p] == info.remote_gpu_id {
-                            peer_counts[p] += 1;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found && num_peers < 6 {
-                        peer_ids[num_peers] = info.remote_gpu_id;
-                        peer_counts[num_peers] = 1;
-                        num_peers += 1;
-                    }
-                }
-            }
-            if num_peers > 0 {
-                let mut max_links = 0u32;
-                for p in 0..num_peers {
-                    if peer_counts[p] > max_links {
-                        max_links = peer_counts[p];
-                    }
-                }
-                let fused_off = nvl::nvlink_is_fused_off(eng);
-                let topo =
-                    nvl::select_gv100_pce2lce_topology(fused_off, 0, max_links, num_peers as u32);
-                let mut topo_key = 0u64;
-                for i in 0..9usize {
-                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
-                }
-                if eng.ce_pce2lce_key != topo_key {
-                    // Quiesce & unbind the internal CE3 scrubber, then reset CE0..CE8 in
-                    // NV_PMC_ENABLE (0x200) before changing PCE2LCE so newly-bonded PCEs
-                    // (notably PCE8 -> LCE3) latch the updated PCE-to-LCE mapping cleanly
-                    // instead of faulting with UNBOUND_INST_BLOCK.
-                    let had_scrub = eng.scrub_ce.active;
-                    let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
-                    if quiesced {
-                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
-                            | (1 << 7)
-                            | (1 << 9)
-                            | (1 << 10)
-                            | (1 << 11)
-                            | (1 << 21)
-                            | (1 << 22)
-                            | (1 << 23)
-                            | (1 << 24);
-                        let pmc = eng.rd32(0x200);
-                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
-                        let _ = eng.rd32(0x200);
-                        unsafe { nv_rs_os_busy_us(20) };
-                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
-                        let _ = eng.rd32(0x200);
-                        unsafe { nv_rs_os_busy_us(20) };
-                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
-                        eng.ce_pce2lce_key = topo_key;
-                        if had_scrub {
-                            eng.init_scrub_ce(runlists);
-                        }
                     }
                 }
             }

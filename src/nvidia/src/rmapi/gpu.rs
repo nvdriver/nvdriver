@@ -4474,7 +4474,13 @@ pub fn gr_global_sm_order_for_arch(
     status::OK
 }
 
-/// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
+/// The per-LCE cap words stock 580.178.04 returned on the 8-GPU SXM2 mesh (record 13).
+const GV100_CE_CAPS: [u16; 8] = [
+    0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0,
+];
+
+/// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes), from the link
+/// state alone. A GV100 with a known map answers through [`gv100_ce_caps`] instead.
 ///
 /// Matches GV100 PCE-LCE auto-config table (`DAT_00f8f4a0` in `_nv039739rm`):
 /// - 0 active NVLink links (`active_nvlink_mask == 0`, e.g. single-GPU VFIO / PCIe):
@@ -4483,9 +4489,6 @@ pub fn gr_global_sm_order_for_arch(
 ///   `presentMask = 0xff` (CE0..CE7 -> 2 GRCE + 6 async CE -> `async_engine_count = 6`).
 pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     clear(params);
-    const GV100_CE_CAPS: [u16; 8] = [
-        0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0,
-    ];
     let (ce_count, present_mask): (usize, u8) = if active_nvlink_mask != 0 {
         (8, 0xff)
     } else {
@@ -4500,6 +4503,71 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     if params.len() >= 0x84 {
         params[0x80] = present_mask;
     }
+    status::OK
+}
+
+/// GV100 copy-engine capabilities from the map the GPU holds: the present mask (bit `i` =
+/// LCE `i`) and the `NV2080_CTRL_CE_CAPS` word of each LCE in it (0 for the others).
+///
+/// `[A]` 580.178.04 `_nv057479rm` walks the KernelCE objects (GPU+0x21d0), skips each one
+/// whose stubbed byte (+0x24d) is set and ORs `1 << i` into the mask at reply+0x80 for the
+/// rest. The stubbed byte comes from the PCE-LCE map (`_nv019120rm`,
+/// [`CeMapping::stubbed`]), not from the link state. So an LCE no PCE is assigned to is
+/// never present, whatever `active_nvlink_mask` says: with record 0 installed and links
+/// trained, LCE 4..7 are not listed.
+///
+/// The cap words are the captured ones ([`ce_all_caps`]). The link state still bounds
+/// LCE 4..7, the engines that carry `NVLINK_P2P`: `_nv039699rm` -> `_nv039741rm` sets that
+/// bit only with a KernelNvlink, and with no active link the reply keeps the four engines it
+/// always had even if the map backs more (a cold card's 1:1 map).
+pub fn gv100_ce_caps(active_nvlink_mask: u32, mapping: &CeMapping) -> (u8, [u16; 8]) {
+    let by_links: u32 = if active_nvlink_mask != 0 { 0xff } else { 0x0f };
+    let present = !mapping.stubbed() & by_links;
+    let mut caps = GV100_CE_CAPS;
+    for (lce, cap) in caps.iter_mut().enumerate() {
+        if (present >> lce) & 1 == 0 {
+            *cap = 0;
+        }
+    }
+    (present as u8, caps)
+}
+
+/// GV100 `0x20802a0a` reply from [`gv100_ce_caps`].
+fn ce_all_caps_gv100(active_nvlink_mask: u32, mapping: &CeMapping, params: &mut [u8]) -> NvStatus {
+    clear(params);
+    let (present, caps) = gv100_ce_caps(active_nvlink_mask, mapping);
+    for (slot, cap) in params.as_chunks_mut::<2>().0.iter_mut().zip(caps) {
+        *slot = cap.to_le_bytes();
+    }
+    if let Some(mask) = params.get_mut(0x80) {
+        *mask = present;
+    }
+    status::OK
+}
+
+/// GV100 `0x20802a02` `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (8 bytes: engine type, PCE mask)
+/// from the map the GPU holds.
+///
+/// `[A]` 580.178.04 `_nv057488rm`: the engine type less 9 (`COPY0`) above 19 is
+/// `INVALID_ARGUMENT`. A CE object (GPU+0x2130) that is absent or stubbed (+0x488) is
+/// `NOT_SUPPORTED` and leaves the mask alone. Otherwise the mask is what the CE HAL entry
+/// +0x300 returns ([`CeMapping::pce_mask`]).
+///
+/// The stubbed engines are the ones [`CeMapping::stubbed`] gives, as for the engine list
+/// and [`gv100_ce_caps`]. The short-buffer answer is the one this control always gave.
+pub fn gv100_ce_pce_mask(mapping: &CeMapping, params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_ARGUMENT;
+    }
+    let engine = get(params, 0);
+    if !(9..29).contains(&engine) {
+        return status::INVALID_ARGUMENT;
+    }
+    let lce = (engine - 9) as usize;
+    if lce >= kernel_ce::LCE_COUNT || (mapping.stubbed() >> lce) & 1 != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 4, mapping.pce_mask(lce));
     status::OK
 }
 
@@ -4564,7 +4632,8 @@ pub fn ce_all_caps_for_gpu(
 ///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
 ///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
 ///   For physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only), use [`ce_all_caps_for_gpu`].
-/// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
+/// - Volta (`0x140`, GV100): present mask from `mapping` ([`gv100_ce_caps`]).
+/// - Default: delegates verbatim to [`ce_all_caps`].
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
     active_nvlink_mask: u32,
@@ -4693,6 +4762,7 @@ pub fn ce_all_caps_for_arch(
             }
             status::OK
         }
+        0x140 => ce_all_caps_gv100(active_nvlink_mask, mapping, params),
         _ => ce_all_caps(active_nvlink_mask, params),
     }
 }
@@ -11337,6 +11407,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,
             },
+            // A GV100 whose map was read answers from it (#500). Other chips, and a GV100
+            // with no map, keep the `ctrl_ext3` reply.
+            ctrl_ext3::CMD_CE_2A02
+                if let (true, CeState::Loaded(mapping)) = (gpu.is_gv100(), gpu.ce) =>
+            {
+                gv100_ce_pce_mask(&mapping, params)
+            }
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.

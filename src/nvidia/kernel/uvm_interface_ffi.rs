@@ -13,6 +13,7 @@
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
+use nv_rs_core::rmapi::gpu::CeState;
 use nv_rs_core::uvm::interface_abi::{
     UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo, UvmGpuAddressSpaceInfo, UvmGpuAllocInfo,
     UvmGpuCaps, UvmGpuChannelAllocParams, UvmGpuClientInfo, UvmGpuCopyEnginesCaps, UvmGpuEccInfo,
@@ -399,9 +400,26 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_query_copy_engines_caps(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        iface_mut()
-            .query_copy_engines_caps_into(device, &mut *out_caps)
-            .0
+        // A GV100 answers from the CE map the RM read after bring-up, not from the family
+        // table: only the engines that map backs are offered to UVM (#500).
+        let facts = match iface_mut().device_hw_ids(device) {
+            Some((gpu_id, _)) => crate::rmapi_node::gv100_ce_facts(gpu_id),
+            None => None,
+        };
+        match facts {
+            Some((links, CeState::Loaded(mapping))) => {
+                iface_mut()
+                    .query_gv100_copy_engines_caps_into(device, links, &mapping, &mut *out_caps)
+                    .0
+            }
+            // The map could not be read: the RM refuses the CE caps too.
+            Some((_, CeState::Unknown)) => NvStatus::NOT_SUPPORTED.0,
+            _ => {
+                iface_mut()
+                    .query_copy_engines_caps_into(device, &mut *out_caps)
+                    .0
+            }
+        }
     }
 }
 

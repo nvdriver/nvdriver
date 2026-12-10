@@ -343,7 +343,11 @@ const STEP_SEC2_UNLOAD: u32 = 1 << 5;
 const STEP_GRAPHICS: u32 = 1 << 6;
 const STEP_PMU_UNLOAD: u32 = 1 << 7;
 const STEP_CLEANUP: u32 = 1 << 8;
-const STEPS_ALL: u32 = 0x1ff;
+/// The #500 CE map bring-up did not fail (also set when it does not apply, or the starts
+/// never reach it). A failure leaves CE0..CE8 unconfigured: the level must not report
+/// completion although every other step ran.
+const STEP_CE_MAP: u32 = 1 << 9;
+const STEPS_ALL: u32 = 0x3ff;
 
 const PAGE: u64 = 0x1000;
 /// The PMC bit of the PMU in the interrupt table (`_nv037647rm`, engine 0xe).
@@ -1882,6 +1886,8 @@ impl WhileLoaded for Inner<'_> {
             if init_locked(registers, &mut parts) {
                 steps |= STEP_FILLS;
             }
+            // Cleared by the starts if the CE map bring-up fails.
+            steps |= STEP_CE_MAP;
             let mut start = Start {
                 parts: &mut parts,
                 descriptor,
@@ -3542,44 +3548,41 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     *field!(tmp_io, budget) = saved_budget;
                                     hshub_ok && seq_ok
                                 };
+                                // #500: before PFIFO and the CEs come up, program the CE
+                                // auto-config record for a topology with no trained link
+                                // (stock's record 0), whether or not MINION booted. Stock does
+                                // the same in KernelNvlink's state load.
                                 let mut ce_ready = true;
-                                if nvlink_ready {
-                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
-                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
-                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
-                                    let fused_off =
-                                        nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                            io.registers,
-                                        );
-                                    let topo = if fused_off {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[0]
-                                    } else {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[4]
-                                    };
-                                    // Hold the CEs in reset if the map changes: a GPU handed over
-                                    // warm from stock nvidia.ko has PCE 8 unassigned, and it only
-                                    // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(
-                                        io.registers,
-                                        topo,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    )
-                                    .is_err()
-                                    {
-                                        // Do not enter runtime hold with CE0..CE8 left disabled;
-                                        // fall through to normal teardown so clocks/SEC2 unwind.
-                                        ce_ready = false;
+                                match nv_rs_core::gpu::nvlink_gv100::gv100_ce_bringup(
+                                    io.registers,
+                                    unsafe { nv_rs_nvlink_enabled() },
+                                    nvlink_ready,
+                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                ) {
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::Skipped) => {}
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::FusedOff {
+                                        changed,
+                                    }) => {
+                                        io.parts
+                                            .notes
+                                            .note(NOTE_CE_BRINGUP, 0x00ff_0000 | u32::from(changed));
                                     }
-                                } else if unsafe { nv_rs_nvlink_enabled() }
-                                    && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                        io.registers,
-                                    )
-                                {
-                                    // Clear any prebonded entry-4 map when NVLink boot did not
-                                    // succeed so LCE0/LCE1 keep valid PCE mappings.
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
+                                    Ok(nv_rs_core::gpu::nvlink_gv100::Gv100CeBringup::AutoConfig {
+                                        choice,
+                                        changed,
+                                    }) => {
+                                        io.parts.notes.note(
+                                            NOTE_CE_BRINGUP,
+                                            (choice.index() as u32) << 8 | u32::from(changed),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        // Do not enter runtime hold with CE0..CE8 left disabled;
+                                        // fall through to normal teardown so clocks/SEC2 unwind,
+                                        // and fail the level.
+                                        ce_ready = false;
+                                        self.steps &= !STEP_CE_MAP;
+                                    }
                                 }
                                 if ce_ready {
                                     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
@@ -4168,6 +4171,10 @@ fn log_hbm_outcome(
         );
     }
 }
+
+/// Bring-up note for the #500 CE map: bit 0 set when the map changed, `[15:8]` the auto-config
+/// record; `0x00ff_0000` marks the fused-off record-0 path.
+const NOTE_CE_BRINGUP: u32 = 0x4345_0001;
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]

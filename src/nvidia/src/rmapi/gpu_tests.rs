@@ -2153,6 +2153,177 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
 }
 
+/// GV100 `CeMapping` holding auto-config record `index`, as the attach read stores it.
+fn gv100_ce_record_mapping(index: usize) -> CeMapping {
+    let record = &crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG[index];
+    CeMapping::from_registers(&record.map_words()).unwrap()
+}
+
+/// The reply follows the map the GPU holds. After NVLink trains the map stays record 0
+/// (#500 phase 1), which backs LCE 0..3 only: the link mask must not add LCE 4..7.
+#[test]
+fn gv100_ce_all_caps_present_mask_follows_the_installed_map() {
+    let gv100 = [0x140, 0, 0xa1];
+    let reply = |index: usize, links: u32| {
+        let mut params = [0xa5u8; 136];
+        let mapping = gv100_ce_record_mapping(index);
+        assert_eq!(
+            crate::rmapi::gpu::ce_all_caps_for_gpu(
+                gv100,
+                0x1db5_10de,
+                links,
+                &mapping,
+                &mut params
+            ),
+            status::OK
+        );
+        let caps: [u16; 8] =
+            core::array::from_fn(|i| u16::from_le_bytes([params[2 * i], params[2 * i + 1]]));
+        let present = u64::from_le_bytes(params[0x80..0x88].try_into().unwrap());
+        assert!(params[16..0x80].iter().all(|&b| b == 0));
+        (present, caps)
+    };
+    // Record 0 with trained links: four engines, and no entry for the ones it does not back.
+    let (present, caps) = reply(0, 0x3f);
+    assert_eq!(present, 0x0f);
+    assert_eq!(caps, [0x01e3, 0x01e3, 0x03e4, 0x03e8, 0, 0, 0, 0]);
+    // The same reply as with no link at all.
+    assert_eq!(reply(0, 0), (present, caps));
+    // A map that backs LCE 4..7 with trained links (record 13): the mesh reply, as before.
+    let (present, caps) = reply(13, 0x3f);
+    assert_eq!(present, 0xff);
+    assert_eq!(
+        caps,
+        [0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0]
+    );
+    // That map with no trained link keeps the four engines the reply always had.
+    assert_eq!(reply(13, 0).0, 0x0f);
+    // Record 5 (two GPUs, two links) backs LCE 0..4.
+    assert_eq!(reply(5, 0x03).0, 0x1f);
+    // An engine among the first four that the map does not back is not listed either.
+    let mut mapping = gv100_ce_record_mapping(0);
+    mapping.pce2lce[2] = 0xf;
+    let mut params = [0u8; 136];
+    assert_eq!(
+        crate::rmapi::gpu::ce_all_caps_for_gpu(gv100, 0x1db5_10de, 0x3f, &mapping, &mut params),
+        status::OK
+    );
+    assert_eq!((params[0x80], &params[6..8]), (0x07, &[0u8, 0][..]));
+}
+
+/// `0x20802a02` on a GV100 answers from the map the GPU holds, like the engine list and
+/// `CE_GET_ALL_CAPS`. With record 0 installed (#500) LCE 2 is PCE 1, not the PCE 0 of the
+/// map the driver bonded before.
+#[test]
+fn gv100_ce_pce_mask_follows_the_installed_map() {
+    const NOT_SUPPORTED: u32 = 0x56;
+    const INVALID_ARGUMENT: u32 = 0x1f;
+    let attach = |index: usize| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [0u32; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        let map = crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG[index].map_words();
+        values[2..2 + map.len()].copy_from_slice(&map);
+        node.gpu_attach_registers(0, &values).unwrap();
+        assert_eq!(
+            node.gpus.facts(0xb300).unwrap().ce,
+            CeState::Loaded(gv100_ce_record_mapping(index))
+        );
+        node
+    };
+    let masks = |index: usize| {
+        let mut node = attach(index);
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        // NV2080_ENGINE_TYPE_COPY0 is 9. Engine 8 and engine 29 are not copy engines.
+        let reply: Vec<(u32, u32)> = (8u32..=29)
+            .map(|engine| {
+                let mut request = [0u8; 0x20];
+                request[0..4].copy_from_slice(&client.to_le_bytes());
+                request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+                request[8..12].copy_from_slice(&0x2080_2a02u32.to_le_bytes());
+                request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+                request[24..28].copy_from_slice(&8u32.to_le_bytes());
+                let call = Call {
+                    caller: who,
+                    escape: escape::RM_CONTROL,
+                    control_node: true,
+                };
+                let mut params = std::vec![0xa5u8; 8];
+                params[..4].copy_from_slice(&engine.to_le_bytes());
+                let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+                assert_eq!(rc, 0);
+                assert_eq!(word(&params, 0), engine);
+                (word(&reply, 28), word(&params, 4))
+            })
+            .collect();
+        reply
+    };
+    // Record 0, [f,2,3,0,1,f,f,f,f]: LCE 0..3 are PCE 3, 4, 1, 2. LCE 4..7 have no PCE.
+    let reply = masks(0);
+    assert_eq!(reply[0].0, INVALID_ARGUMENT);
+    assert_eq!(
+        &reply[1..5],
+        &[(0, 1 << 3), (0, 1 << 4), (0, 1 << 1), (0, 1 << 2)]
+    );
+    for (engine, &(status, mask)) in reply.iter().enumerate().skip(5).take(16) {
+        assert_eq!(
+            (status, mask),
+            (NOT_SUPPORTED, 0xa5a5_a5a5),
+            "engine {}",
+            engine + 8
+        );
+    }
+    assert_eq!(reply[21].0, INVALID_ARGUMENT);
+    // Record 13, [2,3,4,4,5,5,6,7,f] with GRCE 0/1 sharing LCE 4/5: a GRCE with no PCE of
+    // its own reports the PCEs of the LCE it shares (`_nv018887rm`).
+    let reply = masks(13);
+    assert_eq!(
+        &reply[1..9],
+        &[
+            (0, 0x0c),
+            (0, 0x30),
+            (0, 1 << 0),
+            (0, 1 << 1),
+            (0, 0x0c),
+            (0, 0x30),
+            (0, 1 << 6),
+            (0, 1 << 7)
+        ]
+    );
+    assert_eq!(reply[9].0, NOT_SUPPORTED);
+}
+
+/// The UVM copy-engine caps query reads the GV100 CE facts holding `nv_rs_rm_api_lock`. The
+/// first open of a device node writes them holding only the node mutex
+/// (`nv_rs_rmapi_gpu_open_index`), so the read takes the node mutex too. The kernel glue is
+/// not run by these tests: this reads its source.
+#[test]
+fn gv100_ce_facts_are_read_under_the_node_mutex() {
+    let glue = include_str!("../../kernel/rmapi_node.rs");
+    let start = glue
+        .find("pub(crate) unsafe fn gv100_ce_facts(")
+        .expect("the kernel reader of the CE facts");
+    let body = &glue[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    // A named guard: `let _ = ...` would drop it before the read.
+    let lock = body
+        .find("let _node_lock = NodeLock::acquire();")
+        .expect("the reader takes the node mutex");
+    let node = body.find("RMAPI_NODE_PTR").unwrap();
+    let read = body.find(".gpus.facts(gpu_id)").unwrap();
+    assert!(lock < node && node < read);
+}
+
 #[test]
 fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];

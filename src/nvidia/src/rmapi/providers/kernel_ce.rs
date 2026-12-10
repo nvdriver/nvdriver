@@ -298,6 +298,35 @@ impl CeMapping {
         mask
     }
 
+    /// The PCE mask of LCE `lce`: bit `i` set when the map assigns PCE `i` to it. A GRCE with
+    /// no PCE of its own that shares another LCE gives that LCE's mask.
+    ///
+    /// `[A]` 580.178.04 `_nv018887rm` (the CE HAL entry +0x300 with the GV100 register
+    /// layout, called by `_nv057488rm`): ORs `1 << i` for every PCE `i` of the PCE map whose
+    /// `PCE2LCE_CONFIG(i) & 0xf` is this engine. When that is 0 and the engine is a GRCE
+    /// whose `GRCE_CONFIG` has bit 30 set, it returns what the same entry gives for the CE
+    /// named in `GRCE_CONFIG & 0xf`, and 0 when that CE does not exist.
+    pub fn pce_mask(&self, lce: usize) -> u32 {
+        let mut lce = lce;
+        // Two GRCEs: a chain of shared GRCEs ends or repeats within two steps.
+        for _ in 0..=GRCE_COUNT {
+            if lce >= LCE_COUNT {
+                return 0;
+            }
+            let mut mask = 0;
+            for (pce, word) in self.pce2lce.iter().enumerate() {
+                if (word & 0xf) as usize == lce {
+                    mask |= 1 << pce;
+                }
+            }
+            if mask != 0 || !self.grce_shared(lce) {
+                return mask;
+            }
+            lce = (self.grce[lce] & 0xf) as usize;
+        }
+        0
+    }
+
     /// Whether GRCE `lce` (`0` or `1`) has its `GRCE_SHARED` bit set.
     pub const fn grce_shared(&self, lce: usize) -> bool {
         lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0

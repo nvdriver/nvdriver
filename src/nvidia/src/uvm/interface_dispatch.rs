@@ -9,6 +9,8 @@ use super::va_space::GpuProperties;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::gv11b_gr::{GV11B_GPC_COUNT, GV11B_TPC_PER_GPC};
 use crate::gpu::multi_gpu::PeerLink;
+use crate::rmapi::gpu::gv100_ce_caps;
+use crate::rmapi::providers::kernel_ce::CeMapping;
 use crate::uvm::interface_abi::{
     arch_uvm_classes_for_chip, ce_cap_bits, UvmGpuAccessCntrConfig, UvmGpuAccessCntrInfo,
     UvmGpuAddressSpaceInfo, UvmGpuAllocInfo, UvmGpuCaps, UvmGpuChannelAllocParams,
@@ -1214,6 +1216,65 @@ impl UvmInterfaceRegistry {
                 };
             }
             idx += 1;
+        }
+        NvStatus::OK
+    }
+
+    /// `nvUvmInterfaceQueryCopyEnginesCaps` for a GV100 whose CE map the RM has read, from
+    /// that map instead of the GPU family.
+    ///
+    /// `[A]` 580.178.04 `rm_gpu_ops_query_ces_caps` -> `_nv046851rm` asks the RM: the engine
+    /// list (`0x20800123`), then per copy engine in it `NV2080_CTRL_CMD_CE_GET_CAPS`
+    /// (`0x20802a01`) and `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x20802a02`). It copies cap
+    /// byte 0 bits 0, 1, 2, 3, 4, 5, 6 to `GRCE`, `SHARED`, `SYSMEM_READ`, `SYSMEM_WRITE`,
+    /// `NVLINK_P2P`, `SYSMEM`, `P2P` and byte 1 bit 2 to `SECURE`, stores the PCE mask and
+    /// sets `SUPPORTED`. An engine the map stubs is not in the list and stays zero.
+    ///
+    /// Here the same RM facts answer directly: [`gv100_ce_caps`] gives the present mask and
+    /// the cap words `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` returns, and `mapping` the PCEs of
+    /// each LCE. With record 0 installed that is LCE 0..3, whether or not a link trained.
+    pub fn query_gv100_copy_engines_caps_into(
+        &self,
+        device: u64,
+        active_nvlink_mask: u32,
+        mapping: &CeMapping,
+        caps: &mut UvmGpuCopyEnginesCaps,
+    ) -> NvStatus {
+        if let Err(st) = self.device_gpu(device) {
+            return st;
+        }
+        let (present, words) = gv100_ce_caps(active_nvlink_mask, mapping);
+        let rm_bits = [
+            (0x0001u16, ce_cap_bits::GRCE),
+            (0x0002, ce_cap_bits::SHARED),
+            (0x0004, ce_cap_bits::SYSMEM_READ),
+            (0x0008, ce_cap_bits::SYSMEM_WRITE),
+            (0x0010, ce_cap_bits::NVLINK_P2P),
+            (0x0020, ce_cap_bits::SYSMEM),
+            (0x0040, ce_cap_bits::P2P),
+            (0x0400, ce_cap_bits::SECURE),
+        ];
+        for (lce, slot) in caps.copy_engine_caps.iter_mut().enumerate() {
+            let word = match words.get(lce) {
+                Some(&word) if (present >> lce) & 1 != 0 => word,
+                _ => {
+                    *slot = UvmGpuCopyEngineCaps {
+                        flags: 0,
+                        ce_pce_mask: 0,
+                    };
+                    continue;
+                }
+            };
+            let mut flags = ce_cap_bits::SUPPORTED;
+            for (rm, uvm) in rm_bits {
+                if word & rm != 0 {
+                    flags |= uvm;
+                }
+            }
+            *slot = UvmGpuCopyEngineCaps {
+                flags,
+                ce_pce_mask: mapping.pce_mask(lce),
+            };
         }
         NvStatus::OK
     }
@@ -3463,6 +3524,84 @@ mod tests {
             reg.get_fb_info(dev_v100).unwrap().max_allocatable_address,
             0
         );
+    }
+
+    /// A GV100 answers from the CE map the RM read, as stock builds the reply from the RM's
+    /// engine list and CE caps. Record 0 backs LCE 0..3, so LCE 4 is not `SUPPORTED |
+    /// NVLINK_P2P` any more, trained links or not.
+    #[test]
+    fn gv100_copy_engines_caps_follow_the_installed_ce_map() {
+        use crate::gpu::nvlink_gv100::GV100_CE_AUTOCONFIG;
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x64u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let query = |record: usize, links: u32| {
+            let mapping = CeMapping::from_registers(&GV100_CE_AUTOCONFIG[record].map_words());
+            let mut caps = UvmGpuCopyEnginesCaps::default();
+            // Stale entries must not survive the query.
+            caps.copy_engine_caps[40].flags = ce_cap_bits::SUPPORTED;
+            let st =
+                reg.query_gv100_copy_engines_caps_into(dev, links, &mapping.unwrap(), &mut caps);
+            assert_eq!(st, NvStatus::OK);
+            caps
+        };
+        const BASE: u16 = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+        for links in [0, 0x3f] {
+            // Record 0: [f,2,3,0,1,f,f,f,f].
+            let caps = query(0, links);
+            let grce = BASE | ce_cap_bits::GRCE | ce_cap_bits::SHARED;
+            let expected = [
+                (grce, 1 << 3),
+                (grce, 1 << 4),
+                (BASE | ce_cap_bits::SYSMEM_READ, 1 << 1),
+                (BASE | ce_cap_bits::SYSMEM_WRITE, 1 << 2),
+            ];
+            for (idx, ce) in caps.copy_engine_caps.iter().enumerate() {
+                let (flags, ce_pce_mask) = expected.get(idx).copied().unwrap_or((0, 0));
+                assert_eq!(
+                    *ce,
+                    UvmGpuCopyEngineCaps { flags, ce_pce_mask },
+                    "CE {idx}, links {links:#x}"
+                );
+            }
+        }
+        // Record 13 with trained links: [2,3,4,4,5,5,6,7,f], GRCE 0/1 share LCE 4/5 and
+        // report their PCEs, as `0x20802a02` does.
+        let caps = query(13, 0x3f);
+        let p2p = BASE | ce_cap_bits::NVLINK_P2P;
+        let grce = BASE | ce_cap_bits::GRCE | ce_cap_bits::SHARED;
+        let expected = [
+            (grce, 0x0c),
+            (grce, 0x30),
+            (BASE | ce_cap_bits::SYSMEM_READ, 1 << 0),
+            (BASE | ce_cap_bits::SYSMEM_WRITE, 1 << 1),
+            (p2p | ce_cap_bits::SHARED, 0x0c),
+            (p2p | ce_cap_bits::SHARED, 0x30),
+            (p2p, 1 << 6),
+            (p2p, 1 << 7),
+        ];
+        for (idx, ce) in caps.copy_engine_caps.iter().enumerate() {
+            let (flags, ce_pce_mask) = expected.get(idx).copied().unwrap_or((0, 0));
+            assert_eq!(*ce, UvmGpuCopyEngineCaps { flags, ce_pce_mask }, "CE {idx}");
+        }
+        // The same map with no trained link: the four engines the RM reply lists.
+        let caps = query(13, 0);
+        for (idx, ce) in caps.copy_engine_caps.iter().enumerate() {
+            assert_eq!(ce.flags & ce_cap_bits::SUPPORTED != 0, idx < 4, "CE {idx}");
+            assert_eq!(ce.flags & ce_cap_bits::NVLINK_P2P, 0, "CE {idx}");
+        }
+        // An unknown device is refused and the caller's buffer is left alone.
+        let mapping = CeMapping::from_registers(&GV100_CE_AUTOCONFIG[0].map_words()).unwrap();
+        let mut caps = UvmGpuCopyEnginesCaps::default();
+        caps.copy_engine_caps[1].flags = 0x1234;
+        assert_eq!(
+            reg.query_gv100_copy_engines_caps_into(0x9999, 0, &mapping, &mut caps),
+            NV_ERR_INVALID_OBJECT_HANDLE
+        );
+        assert_eq!(caps.copy_engine_caps[1].flags, 0x1234);
     }
 
     #[test]

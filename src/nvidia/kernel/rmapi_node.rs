@@ -458,6 +458,71 @@ pub(crate) unsafe fn p2p_peer_ids(_gpu_a: u32, _gpu_b: u32) -> Option<(u8, u8)> 
     None
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
+}
+
+/// Holds the node mutex (`nv_rs_rmapi_lock`, `kernel-open/nvidia/rmapi_node.c`) until
+/// dropped. Lock order: `nv_rs_rm_api_lock`, then this one, never the reverse.
+#[cfg(not(nv_rs_edu_guest))]
+struct NodeLock;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl NodeLock {
+    /// # Safety
+    /// The caller does not hold the node mutex already.
+    #[inline(always)]
+    unsafe fn acquire() -> Self {
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for NodeLock {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
+/// The copy-engine facts the RM holds for GV100 `gpu_id`: its active NVLink mask and the
+/// PCE-LCE map read at attach, after bring-up. `None` for another chip or a GPU the RM has
+/// not read yet.
+///
+/// The facts are copied out under the node mutex. The first open of a device node writes
+/// them (`nv_rs_rmapi_gpu_open`, `nv_rs_rmapi_gpu_attach_registers`) holding only that
+/// mutex, not the `nv_rs_rm_api_lock` the UVM caller holds.
+///
+/// # Safety
+/// The caller may hold `nv_rs_rm_api_lock` and does not hold the node mutex.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gv100_ce_facts(
+    gpu_id: u32,
+) -> Option<(u32, nv_rs_core::rmapi::gpu::CeState)> {
+    unsafe {
+        let _node_lock = NodeLock::acquire();
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let facts = (&*ptr).gpus.facts(gpu_id)?;
+        if !facts.is_gv100() {
+            return None;
+        }
+        Some((facts.active_nvlink_mask, facts.ce))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn gv100_ce_facts(
+    _gpu_id: u32,
+) -> Option<(u32, nv_rs_core::rmapi::gpu::CeState)> {
+    None
+}
+
 /// Returns the number of ACTIVE NVLink 2.0 links from `gpu_a` to `gpu_b` (0 if PCIe-only).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn nvlink_link_count(gpu_a: u32, gpu_b: u32) -> u32 {
@@ -1903,7 +1968,7 @@ pub(crate) unsafe fn activate_runtime(
         );
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
+            engines.set_nvlink_ready_and_train(gpu_id);
             engines.for_each_nvlink_state(|gid, mask, links| {
                 if let Some(f) = node.gpus.facts_mut(gid) {
                     f.active_nvlink_mask = mask;
@@ -2356,8 +2421,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_rm_api_lock();
             fn nv_rs_rm_api_unlock();
-            fn nv_rs_rmapi_node_lock();
-            fn nv_rs_rmapi_node_unlock();
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
@@ -2420,7 +2483,6 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe extern "C" {
         fn nv_rs_rmapi_node_trylock() -> i32;
-        fn nv_rs_rmapi_node_unlock();
     }
     unsafe {
         if nv_rs_rmapi_node_trylock() == 0 {
