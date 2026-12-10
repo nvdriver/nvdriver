@@ -71,7 +71,10 @@ class DesktopInstallModules(unittest.TestCase):
         result, contents, signed = self.exercise()
         self.assertEqual(result.returncode, 85, result.stderr)  # stopped at the depmod stub
         self.assertEqual(contents, {r: "updated " + r for r in DESKTOP_MODULES})
-        self.assertCountEqual(signed, ["/work/kernel-open/" + r for r in DESKTOP_MODULES])
+        # The installer signs and installs private copies of the built modules (one staging directory under /run).
+        self.assertCountEqual([Path(p).name for p in signed], [Path(r).name for r in DESKTOP_MODULES])
+        self.assertEqual(len({str(Path(p).parent) for p in signed}), 1, signed)
+        self.assertTrue(all(p.startswith("/run/nvidia-rs-install.") for p in signed), signed)
 
 
 if __name__ == "__main__":

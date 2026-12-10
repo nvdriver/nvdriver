@@ -64,6 +64,21 @@ for module in "${desktop_modules[@]}"; do
         exit 1
     fi
 done
+# Everything below checks, signs and installs private copies of the built modules, made here before any check: the
+# desktop lock keeps the other desktop scripts out, not a build, and a module rebuilt after this point must change
+# neither what was checked (the bridge's release) nor what is signed and installed.
+STAGE="$(mktemp -d /run/nvidia-rs-install.XXXXXX)"
+trap 'rm -rf -- "${STAGE}"' EXIT
+staged_modules=()
+for module in "${desktop_modules[@]}"; do
+    if ! cp -- "$module" "${STAGE}/$(basename -- "$module")"; then
+        echo "error: cannot copy $module; nothing was changed" >&2
+        exit 1
+    fi
+    staged_modules+=("${STAGE}/$(basename -- "$module")")
+done
+desktop_modules=("${staged_modules[@]}")
+BRIDGE_KO="${STAGE}/$(basename -- "${BRIDGE_KO}")"
 
 STOCK_DESC="kernel/nvidia-580-open"
 if [ "${NV_RS_FORM}" = 615 ]; then
