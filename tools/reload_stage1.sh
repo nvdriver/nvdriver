@@ -76,9 +76,7 @@ if [ -r /sys/module/nvidia_modeset/version ]; then
 fi
 # This reload replaces nvidia_rs.ko and the bridge that the installed boot hook loads at the next Stage 1 boot. Refuse
 # before anything is replaced when the hook is for another release: the hook would refuse the replaced bridge.
-read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
-if [ -n "${HOOK_FORM}" ] && { [ "${HOOK_FORM}" != "${NV_RS_FORM}" ] \
-    || { [ "${NV_RS_FORM}" = 615 ] && [ "${HOOK_VER}" != "${DRIVER_VER}" ]; }; }; then
+if nv_rs_hook_differs "${NV_RS_FORM}" "${DRIVER_VER}"; then
     echo "error: the installed boot hook (${NV_RS_BOOT_HOOK}) loads form ${HOOK_FORM} ${HOOK_VER}; this reload" \
         "(${DRIVER_VER}) would replace the modules it uses. Run install_desktop_boot.sh for ${DRIVER_VER} first," \
         "or select the hook's release with NV_RS_DRIVER_VERSION." >&2

@@ -192,6 +192,14 @@ nv_rs_hook_release() {
     printf '%s %s\n' "${form}" "${ver}"
 }
 
+# 0 when an installed boot hook loads another form than FORM, or for 615 another release than RELEASE: it would
+# refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
+nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
+    read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
+    [ -n "${HOOK_FORM}" ] || return 1
+    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
+}
+
 nv_rs_init_system() { # prints systemd or runit
     if [ -d /run/systemd/system ]; then
         echo systemd

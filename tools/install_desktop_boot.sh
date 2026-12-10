@@ -107,26 +107,40 @@ KERNEL_CMDLINE="$(
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
 )"
 
-if [ "${NV_RS_FORM}" != 580 ] && [ -f /etc/grub.d/42_nvidia_rs ] \
-    && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
-    # An earlier 580 install published a Stage 2 entry. The boot hook installed below refuses Stage 2, so that entry
-    # is withdrawn from the menu first, before any module, hook or rule changes: if this fails or is interrupted, the
-    # earlier install stays complete, and once it succeeded no menu offers a Stage 2 the new hook would refuse.
-    echo "=== 0. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
-    awk "/^menuentry '.* \\(Stage 2\\)'/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
+# Withdraws the menu entries whose titles match the awk pattern from /etc/grub.d/42_nvidia_rs and regenerates the
+# menu (written to a non-executable temporary file first, which grub-mkconfig skips).
+withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
+    awk "/^menuentry '$1/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
         /etc/grub.d/42_nvidia_rs > /etc/grub.d/.42_nvidia_rs.new
     chmod 0755 /etc/grub.d/.42_nvidia_rs.new
     mv -f /etc/grub.d/.42_nvidia_rs.new /etc/grub.d/42_nvidia_rs
     nv_rs_grub_update
+}
+# Entries an earlier install published keep running its boot hook until this install replaces it, and that hook
+# refuses what this install puts in place of a module it shares (it checks the bridge's release; a 615 hook refuses
+# Stage 2). They are withdrawn from the menu first, before any module, hook or rule changes: if this fails or is
+# interrupted the earlier install stays complete, and once it succeeded no menu offers an entry its hook would refuse.
+if [ -f /etc/grub.d/42_nvidia_rs ]; then
+    if nv_rs_hook_differs "${NV_RS_FORM}" "${NV_RS_RELEASE}"; then
+        echo "=== 0. Withdrawing the entries of the installed ${HOOK_FORM} ${HOOK_VER} boot hook from the GRUB menu ==="
+        withdraw_entries ".*"
+    elif [ "${NV_RS_FORM}" != 580 ] && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
+        echo "=== 0. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
+        withdraw_entries ".* \\(Stage 2\\)'"
+    fi
 fi
 
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
 # The modules are replaced in place, so the entries still published from an earlier install load them too until the
 # new menu is generated: if any of their command lines requires signatures, so does this install.
+# Both the source and the generated menu: an interrupted earlier run may have replaced the one but not the other.
 PUBLISHED_CMDLINES=""
-if [ -f /etc/grub.d/42_nvidia_rs ]; then
-    PUBLISHED_CMDLINES="$(sed -n 's/^[[:space:]]*linux[[:space:]]\+[^[:space:]]*[[:space:]]*//p' /etc/grub.d/42_nvidia_rs | tr '\n' ' ')"
-fi
+for published in /etc/grub.d/42_nvidia_rs "${NV_RS_GRUB_CFG}"; do
+    if [ -f "${published}" ]; then
+        PUBLISHED_CMDLINES="${PUBLISHED_CMDLINES} $(sed -n '/nv_rs_desktop=stage[12]/s/^[[:space:]]*linux[[:space:]]\+[^[:space:]]*[[:space:]]*//p' \
+            "${published}" | tr '\n' ' ')"
+    fi
+done
 nv_rs_sign_modules "${REPO_ROOT}" "${KERNEL_CMDLINE} ${PUBLISHED_CMDLINES}" "${desktop_modules[@]}"
 
 echo "=== 2. Installing signed modules to ${DEST_DIR} (stock ${STOCK_DESC} untouched) ==="
