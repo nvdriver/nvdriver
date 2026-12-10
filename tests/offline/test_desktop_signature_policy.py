@@ -28,9 +28,12 @@ class CmdlineSignaturePolicyTests(unittest.TestCase):
         self.assertFalse(requires_signatures("ro quiet splash"))
         self.assertFalse(requires_signatures(""))
 
-    def test_last_occurrence_wins(self):
-        self.assertFalse(requires_signatures("module.sig_enforce=1 module.sig_enforce=0"))
+    def test_true_is_not_cleared(self):
+        # module.sig_enforce is bool_enable_only (kernel/module/signing.c): a later false is refused with -EROFS.
+        self.assertTrue(requires_signatures("module.sig_enforce=1 module.sig_enforce=0"))
+        self.assertTrue(requires_signatures("module.sig_enforce=true module.sig_enforce=off"))
         self.assertTrue(requires_signatures("module.sig_enforce=0 module.sig_enforce=true"))
+        self.assertFalse(requires_signatures("module.sig_enforce=0 module.sig_enforce=off"))
         # A value kstrtobool refuses leaves the parameter as it was.
         self.assertTrue(requires_signatures("module.sig_enforce=1 module.sig_enforce=maybe"))
         self.assertFalse(requires_signatures("module.sig_enforce=maybe"))

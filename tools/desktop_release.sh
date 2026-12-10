@@ -256,26 +256,58 @@ nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
     [ "${sb}" = 1 ]
 }
 
-# 0 when the kernel command line CMDLINE makes the kernel load only signed modules: the last module.sig_enforce
-# (module.sig-enforce; the kernel treats - and _ alike in parameter names) is true as the kernel parses a bool
-# (kstrtobool: y, Y, t, T, 1 or on/On/oN/ON first; bare means true; n, N, f, F, 0 or off is false, anything else is
-# refused and changes nothing), or lockdown is integrity or confidentiality.
+# 0 when the kernel command line CMDLINE makes the kernel load only signed modules: any module.sig_enforce
+# (module.sig-enforce; the kernel treats - and _ alike in parameter names) that is true as the kernel parses a bool
+# (kstrtobool: y, Y, t, T, 1 or on/On/oN/ON first; bare means true), or lockdown integrity or confidentiality. The
+# parameter is bool_enable_only (kernel/module/signing.c): once true, a later false is refused (-EROFS) and leaves
+# enforcement on, and a value kstrtobool refuses changes nothing, so only a true value counts.
 nv_rs_cmdline_requires_signatures() { # nv_rs_cmdline_requires_signatures CMDLINE
-    local tok enforce=0 locked=0
+    local tok
     for tok in $1; do
         case "${tok}" in
-            module.sig_enforce | module.sig-enforce) enforce=1 ;;
+            module.sig_enforce | module.sig-enforce) return 0 ;;
             module.sig_enforce=* | module.sig-enforce=*)
                 case "${tok#*=}" in
-                    [yYtT1]* | [oO][nN]*) enforce=1 ;;
-                    [nNfF0]* | [oO][fF]*) enforce=0 ;;
-                    *) ;; # kstrtobool refuses it and the parameter keeps its value
+                    [yYtT1]* | [oO][nN]*) return 0 ;;
                 esac
                 ;;
-            lockdown=integrity | lockdown=confidentiality) locked=1 ;;
+            lockdown=integrity | lockdown=confidentiality) return 0 ;;
         esac
     done
-    [ "${enforce}" = 1 ] || [ "${locked}" = 1 ]
+    return 1
+}
+
+# Selects how the GRUB menu is regenerated, before anything is changed: update-grub where the distribution has it
+# (Debian/Ubuntu; Void ships one too), else grub-mkconfig (or grub2-mkconfig) writing the configuration file GRUB
+# reads. Sets NV_RS_GRUB_CFG and NV_RS_GRUB_MKCONFIG (empty for update-grub); fails when there is neither.
+nv_rs_grub_select() {
+    local mk cfg
+    NV_RS_GRUB_MKCONFIG=""
+    if command -v update-grub >/dev/null 2>&1; then
+        NV_RS_GRUB_CFG=/boot/grub/grub.cfg
+        return 0
+    fi
+    for mk in grub-mkconfig grub2-mkconfig; do
+        command -v "${mk}" >/dev/null 2>&1 || continue
+        for cfg in /boot/grub/grub.cfg /boot/grub2/grub.cfg; do
+            if [ -f "${cfg}" ]; then
+                NV_RS_GRUB_MKCONFIG="${mk}"
+                NV_RS_GRUB_CFG="${cfg}"
+                return 0
+            fi
+        done
+    done
+    echo "error: no update-grub, and no grub-mkconfig/grub2-mkconfig with /boot/grub/grub.cfg or /boot/grub2/grub.cfg" >&2
+    return 1
+}
+
+# Regenerates the GRUB menu the way nv_rs_grub_select chose.
+nv_rs_grub_update() {
+    if [ -z "${NV_RS_GRUB_MKCONFIG}" ]; then
+        update-grub
+    else
+        "${NV_RS_GRUB_MKCONFIG}" -o "${NV_RS_GRUB_CFG}"
+    fi
 }
 
 # Signs the modules with tools/sign_modules.sh; a missing signing key is an error only when signatures are required,

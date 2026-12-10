@@ -37,7 +37,8 @@ if [ -r /etc/os-release ]; then
         *" ubuntu "* | *" debian "*) GRUB_STYLE=debian ;;
     esac
 fi
-echo "Init system: ${INIT_SYSTEM}; GRUB entry style: ${GRUB_STYLE}"
+nv_rs_grub_select || exit 1
+echo "Init system: ${INIT_SYSTEM}; GRUB entry style: ${GRUB_STYLE}; GRUB menu: ${NV_RS_GRUB_MKCONFIG:-update-grub} -> ${NV_RS_GRUB_CFG}"
 if [ "${INIT_SYSTEM}" = runit ] && [ ! -d "$(dirname "${NV_RS_RUNIT_HOOK}")" ]; then
     echo "error: no $(dirname "${NV_RS_RUNIT_HOOK}") (the runit layout of Void Linux); refusing to install" >&2
     exit 1
@@ -412,7 +413,7 @@ EOF
 } > /etc/grub.d/42_nvidia_rs
 chmod 0755 /etc/grub.d/42_nvidia_rs
 
-update-grub
+nv_rs_grub_update
 if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
 fi
@@ -427,7 +428,7 @@ if [ "${NV_RS_FORM}" != 580 ]; then
 fi
 
 echo "=== 6. Verifying GRUB menu entries (entry 0 must remain stock ${GRUB_DIST}) ==="
-grep -E "^menuentry " /boot/grub/grub.cfg | nl -v 0
+grep -E "^menuentry " "${NV_RS_GRUB_CFG}" | nl -v 0
 if [ -r "/sys/bus/pci/devices/${PCI_BDF}/device" ]; then
     PCI_DEV_HEX="$(cat "/sys/bus/pci/devices/${PCI_BDF}/device" 2>/dev/null || echo 0)"
     PCI_DEV_NUM=$((PCI_DEV_HEX))
