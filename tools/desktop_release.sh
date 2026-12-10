@@ -123,14 +123,30 @@ nv_rs_check_release() { # nv_rs_check_release KO RELEASE
 # The list is read from the module NAME as the running kernel's module index resolves it (root-owned
 # /lib/modules), never from an override file: an override's bytes only ever reach insmod and the kernel's checks,
 # and one that needs a module the indexed stock module does not is refused there ("Unknown symbol").
-nv_rs_load_stock_deps() { # nv_rs_load_stock_deps NAME (nvidia-modeset or nvidia-drm)
+# nv_rs_stock_deps prints the list, one per line, and fails when NAME is not in the module index; an indexed module
+# without dependencies prints nothing and succeeds. Install and reload check both stock modules with it before any
+# change, and nv_rs_load_stock_deps fails on a lookup or modprobe failure, so a reload stops before its teardown.
+nv_rs_stock_deps() { # nv_rs_stock_deps NAME (nvidia-modeset or nvidia-drm)
     local deps dep
-    deps="$(modinfo -F depends "$1" 2>/dev/null)" || deps=""
+    if ! modinfo -n "$1" >/dev/null 2>&1 || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
+        echo "error: $1 is not in the module index of $(uname -r): its dependencies are read from there" >&2
+        return 1
+    fi
     for dep in ${deps//,/ }; do
         case "${dep//-/_}" in
             nvidia | nvidia_modeset | nvidia_drm | nvidia_uvm) ;;
-            *) modprobe "${dep}" ;;
+            *) printf '%s\n' "${dep}" ;;
         esac
+    done
+}
+nv_rs_load_stock_deps() { # nv_rs_load_stock_deps NAME (nvidia-modeset or nvidia-drm)
+    local deps dep
+    deps="$(nv_rs_stock_deps "$1")" || return 1
+    for dep in ${deps}; do
+        if ! modprobe "${dep}"; then
+            echo "error: modprobe ${dep} (a dependency of $1) failed" >&2
+            return 1
+        fi
     done
 }
 

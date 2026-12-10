@@ -78,6 +78,11 @@ if [ "${NV_RS_FORM}" = 615 ]; then
     fi
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
 fi
+# The boot hook loads the stock modules' dependencies by name from the module index (nv_rs_load_stock_deps): both
+# must be indexed.
+for module in nvidia-modeset nvidia-drm; do
+    nv_rs_stock_deps "${module}" > /dev/null || exit 1
+done
 
 echo "=== 1. MOK-signing ${#desktop_modules[@]} nvidia_rs modules ==="
 nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
@@ -149,7 +154,7 @@ MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 EOF
     printf 'PCI_BDF=%q\nFORM=%q\n' "${PCI_BDF}" "${NV_RS_FORM}"
     # the shared rules, copied from tools/desktop_release.sh
-    declare -f nv_rs_release_args nv_rs_load_stock_deps
+    declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
         cat <<'EOF'
 STOCK_DIR="/lib/modules/${KVER}/kernel/nvidia-580-open"
@@ -417,10 +422,22 @@ update-grub
 if [ "${GRUB_STYLE}" = debian ]; then
     grub-set-default 0
 fi
-# Stock-module snapshots of an earlier install that the hook just published no longer names.
+# Stock-module snapshots of an earlier install that the hook just published no longer names: a 615 hook names at
+# most STOCK_MODESET and STOCK_DRM, a 580 hook none (its stock paths are resolved inside the hook).
+KEEP_SNAPSHOTS=()
+if [ "${NV_RS_FORM}" = 615 ]; then
+    KEEP_SNAPSHOTS=("${STOCK_MODESET}" "${STOCK_DRM}")
+fi
 if [ -d "${STOCK_SNAPSHOT_DIR}" ]; then
     for snapshot in "${STOCK_SNAPSHOT_DIR}"/* "${STOCK_SNAPSHOT_DIR}"/.*.ko*; do
-        if [ -f "${snapshot}" ] && [ ! "${snapshot}" -ef "${STOCK_MODESET}" ] && [ ! "${snapshot}" -ef "${STOCK_DRM}" ]; then
+        [ -f "${snapshot}" ] || continue
+        keep=0
+        for kept in "${KEEP_SNAPSHOTS[@]}"; do
+            if [ "${snapshot}" -ef "${kept}" ]; then
+                keep=1
+            fi
+        done
+        if [ "${keep}" = 0 ]; then
             rm -f -- "${snapshot}"
         fi
     done

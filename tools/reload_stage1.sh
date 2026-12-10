@@ -271,8 +271,10 @@ done
 
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the display
 # manager is stopped and the running stack is torn down.
-nv_rs_load_stock_deps nvidia-modeset
-nv_rs_load_stock_deps nvidia-drm
+if ! nv_rs_load_stock_deps nvidia-modeset || ! nv_rs_load_stock_deps nvidia-drm; then
+    echo "error: the stock modules' dependencies could not be loaded; nothing was torn down" >&2
+    exit 1
+fi
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
