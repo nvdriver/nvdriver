@@ -27,8 +27,10 @@ class GuestModuleBuildTests(unittest.TestCase):
             # Run the actual staging commands and Makefile, skipping code generation.
             bin_dir = scratch / "bin"
             bin_dir.mkdir()
-            for name in ("gcc", "ld", "objcopy", "python3"):
-                (bin_dir / name).symlink_to(shutil.which("true"))
+            for name in ("guest-cc", "guest-ld", "guest-objcopy", "guest-nm", "python3"):
+                stub = bin_dir / name
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
             kernel = scratch / "kernel"
             header = kernel / "include/linux/timer.h"
             header.parent.mkdir(parents=True)
@@ -40,6 +42,7 @@ class GuestModuleBuildTests(unittest.TestCase):
                 "include $(src)/Makefile\n"
                 "modules:\n"
                 '\t@test -n "$(filter -DNV_RS_HAVE_TIMER_DELETE_SYNC,$(ccflags-y))"\n'
+                '\t@test "$(CC) $(LD) $(OBJCOPY)" = "guest-cc guest-ld guest-objcopy"\n'
             )
             # Keep failures inside the fixture even if a selector is ignored.
             make = bin_dir / "make"
@@ -51,7 +54,8 @@ class GuestModuleBuildTests(unittest.TestCase):
             make.chmod(0o755)
             for selector in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                 with self.subTest(selector=selector):
-                    env = dict(os.environ, RUSTC="true", EXPECTED_TREE=str(kernel),
+                    env = dict(os.environ, RUSTC="true", CC="guest-cc", LD="guest-ld",
+                               OBJCOPY="guest-objcopy", NM="guest-nm", EXPECTED_TREE=str(kernel),
                                PATH=f"{bin_dir}:{os.environ['PATH']}")
                     for name in ("KERNEL_OUTPUT", "SYSOUT", "KERNEL_SOURCES", "KDIR", "SYSSRC"):
                         env.pop(name, None)

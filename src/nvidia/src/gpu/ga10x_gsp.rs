@@ -2884,6 +2884,51 @@ mod tests {
     }
 
     #[test]
+    fn ada_wpr2_layout_uses_the_selected_release_heap() {
+        use crate::profile::{self, v615_71_09, v620_85_02, v621_73_03};
+
+        // AD102, 24 GiB, with the bootloader and .fwimage lengths of 621.73.03.
+        // Hold both lengths fixed to isolate the profile's effect on the layout.
+        for (profile, heap_mib, heap_addr, wpr_addr) in [
+            (None, 129, 0x5_f6b0_0000, 0x5_f6a0_0000),
+            (
+                Some(&v615_71_09::PROFILE),
+                129,
+                0x5_f6b0_0000,
+                0x5_f6a0_0000,
+            ),
+            (
+                Some(&v620_85_02::PROFILE),
+                169,
+                0x5_f430_0000,
+                0x5_f420_0000,
+            ),
+            (
+                Some(&v621_73_03::PROFILE),
+                169,
+                0x5_f430_0000,
+                0x5_f420_0000,
+            ),
+        ] {
+            profile::set_thread_override(Some(profile));
+            let mut layout = fb_layout(24 * 1024, 0).unwrap();
+            let result = layout.place_wpr2(0x9000, 0x0116_6000, false);
+            profile::set_thread_override(None);
+            result.unwrap();
+
+            let mut meta = GspFwWprMeta::zeroed();
+            layout.fill_wpr_meta(&mut meta, 0, 0x0116_6000, 0, 0x9000, 0, 0, 0, 0, 0);
+            assert_eq!(meta.boot_bin_offset, 0x5_ffdf_7000);
+            assert_eq!(meta.gsp_fw_offset, 0x5_fec9_0000);
+            assert_eq!(meta.gsp_fw_heap_size, heap_mib << 20);
+            assert_eq!(meta.gsp_fw_heap_offset, heap_addr);
+            assert_eq!(meta.gsp_fw_wpr_start, wpr_addr);
+            assert_eq!(meta.non_wpr_heap_offset, wpr_addr - (1 << 20));
+            assert_eq!(meta.gsp_fw_wpr_end, 0x5_fff0_0000);
+        }
+    }
+
+    #[test]
     fn queues_match_the_boot_logs() {
         let q = Queues::new(0x4_0000);
         assert_eq!(

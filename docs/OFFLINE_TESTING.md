@@ -80,6 +80,32 @@ they match stock. Stock references are to the open-gpu-kernel-modules 580.178.04
       621.73.03): `gmcapi_matches_reference_trace`, `msgq_gmc`, and the `nvkv` / `hs_binary` / `static_info`
       vectors.
 
+## 621.73.03 firmware and Ada boot layout
+
+`ada_wpr2_layout_uses_the_selected_release_heap` runs the production layout and WPR metadata builders
+with the same 24 GiB AD102 inputs under 580, 615, 620 and 621. It checks the firmware heap size and the
+addresses passed to Booter Load. The real GSP image and Radix3 checks take the extracted 621 firmware directory.
+
+```sh
+NV_RS_GMC_FIRMWARE_DIR=/path/to/extracted-621/firmware \
+  cargo test -p nv-rs-core --lib real_621_ada_firmware_parses_and_sizes -- --ignored
+```
+
+Compare the two firmware SHA-256 digests with `analysis/driver-profiles/621.73.03/sources.json`.
+The test checks the embedded release, AD102 signature section size, and Radix3 page counts for the GSP image
+and the external ucode bundle. To compare the boot files, run `tools/extract_gsp_boot_ucode.py --chip ad102`
+on the extracted `kernel-open/nvidia/nv-kernel.o_binary` with `--out-dir` pointing into `target/`, then compare
+the resulting files with the SHA-256 digests in `tools/ada_single_gpu_trial.sh`.
+
+[D] Extraction from the stock 580.178.04 and 621.73.03 packages produced identical bootloader and scrubber files.
+Both SEC2 Booters have different signed images (`ec5bcd117e18166c…` and `0745087776b7548e…` for the 621 Load
+and Unload files), with different image sizes and signature offsets. The extractor uses the `-580.bin`
+suffix for both releases. Keep each release in a separate output directory.
+
+The production parser accepts both releases' Booters, and both signature slots fit the declared patch ranges.
+The 621 trial currently uses the 580 Booters. SEC2 authentication and compatibility of that combination
+remain unverified.
+
 ## Fuzz / property tests
 
 `src/nvidia/src/rmapi/fuzz_tests.rs` (seeded xorshift, no extra dependencies):

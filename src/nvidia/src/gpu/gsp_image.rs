@@ -888,6 +888,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the 621.73.03 firmware files in NV_RS_GMC_FIRMWARE_DIR"]
+    fn real_621_ada_firmware_parses_and_sizes() {
+        use crate::gpu::ga10x_gsp::Radix3;
+        use crate::profile::v621_73_03::PROFILE;
+
+        let directory = std::env::var_os("NV_RS_GMC_FIRMWARE_DIR").expect("set firmware directory");
+        let directory = std::path::Path::new(&directory);
+        let container = std::fs::read(directory.join("gsp_ga10x.bin")).expect("read GSP firmware");
+        let fw = GspFirmware::parse(&container).expect("parse GSP firmware");
+        assert!(fw.validate_version(PROFILE.version));
+        let ad102 = profile_for(0x19, 0x2).expect("AD102 profile");
+        let signature = fw.signature_for(&ad102, false).expect("AD102 signature");
+        assert_eq!(signature.len(), 0x1000);
+
+        let image = fw.fwimage().expect(".fwimage");
+        let ucodes =
+            std::fs::metadata(directory.join("ucodes_ga10x.bin")).expect("read ucode size");
+        for (size, expected_bytes, pages, tables) in [
+            (image.len() as u64, 0x0116_6000, 4454, 9),
+            (ucodes.len(), 56_128_512, 13704, 27),
+        ] {
+            assert_eq!(size, expected_bytes);
+            let radix3 = Radix3::new(size).expect("size radix3 for Ada runtime");
+            assert_eq!((radix3.image_pages, radix3.l2_pages), (pages, tables));
+        }
+    }
+
+    #[test]
     fn r620_sessions_cover_both_620_patch_releases() {
         use super::{
             accepted_fw_versions, firmware_filename_for_abi, firmware_filename_for_release,

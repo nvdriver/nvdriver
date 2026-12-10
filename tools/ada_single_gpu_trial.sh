@@ -62,8 +62,9 @@
 # `sudo GSP_RM=621 bash tools/ada_single_gpu_trial.sh run`: boots that GMCAPI-generation GSP-RM instead
 # (insmod ... ga10x_gsp_rm=<release> driver_version=<release>) from the files the installed driver put
 # under /lib/firmware/nvidia/<release>/ (gsp_ga10x.bin, ucodes_ga10x.bin; nothing is installed or
-# changed there; the AD102 boot ucode is byte-identical to the 580 files above). nvidia_rs boots
-# GSP-RM, sends GMCAPI GSP_INIT, sets up the kernel-side RM over the profile's RPCs (heap, BAR1 window,
+# changed there). The driver still loads the AD102 boot files from the 580 paths above.
+# See docs/OFFLINE_TESTING.md for the 621 SEC2 Booter comparison.
+# nvidia_rs boots GSP-RM, sends GMCAPI GSP_INIT, sets up the kernel-side RM over the profile's RPCs (heap, BAR1 window,
 # GR buffers, device info, events) and keeps the GPU up, presenting that release's RM API (control
 # tables decoded from its nv-kernel.o_binary, driver version <release>). The steps are nvidia-smi (first
 # open, recorded), nvidia-smi -L and nvidia-smi -q of the INSTALLED userspace (/usr/bin/nvidia-smi and
