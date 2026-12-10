@@ -187,6 +187,9 @@ sudo systemctl stop plasmalogin
 gpu=/sys/bus/pci/devices/0000:05:00.0/drm
 sudo fuser /dev/nvidia* /dev/dri/card0 \
     $(ls -d "$gpu"/renderD* 2>/dev/null | xargs -r -n1 basename | sed 's|^|/dev/dri/|')
+# on a multi-GPU host /dev/nvidia* matches every card's nodes, so this wait also
+# requires other GPUs' clients to stop; narrow it to the target's nodes
+# (/dev/nvidia0) when another GPU must keep serving workloads
 sudo udevadm settle --timeout=10
 sudo udevadm control --stop-exec-queue
 # detach the stock module without unloading it; udev must not re-bind it
