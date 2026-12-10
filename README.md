@@ -379,6 +379,16 @@ and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report als
 edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
 and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
 
+### GeForce RTX 4090 (AD102, 24 GB), Void Linux, kernel 7.3.1 — [full report](docs/FIELD-REPORT-rtx-4090-ad102-615.md)
+
+Single card, bare metal, display GPU, on the GMCAPI path with GSP-RM 615.71.09 and the installed 615.71.09 stack, on
+`master` plus open PRs (listed in the report). With the 615 userspace the CUDA parity suite passes with every digest
+equal to stock 615; in the trial's `perf` steps FP16 GEMM measured 169.7–172.4 TFLOPS against 170–173 on stock.
+Stage 1 (`nvidia_rs` + modeset bridge + stock 615 `nvidia-modeset`/`nvidia-drm`) runs Xorg with the stock DDX on three
+1080p monitors at 144 Hz with vsync, sddm and an Openbox session, OpenGL 4.6 as a normal user, Vulkan (`vkcube`, a
+game under Proton for ~30 min) and `hwmon` from the RUSD buffer. Still open: `cuInit` 999 in the desktop
+configuration, VDPAU and one Vulkan client (`libplacebo`).
+
 ---
 
 ## Documentation
