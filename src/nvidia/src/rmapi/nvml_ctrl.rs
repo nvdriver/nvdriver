@@ -503,9 +503,12 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     }
 
     // Maxwell VBIOS ships Virtual P-state Table 1.0 (`0x10`), which the 2.0 decoder below
-    // never reads.
-    if let Some(boost_gpc_khz) =
-        prom_vpstate_v10_boost_khz(&mut rd32, vpstate_raw, image0_end, expansion_delta)
+    // never reads. A P-state 5.0 board keeps the decoder below whatever its table says.
+    let pstate50 = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)
+        .is_some_and(|pptr| prom_u8(&mut rd32, pptr) == 0x50);
+    if !pstate50
+        && let Some(boost_gpc_khz) =
+            prom_vpstate_v10_boost_khz(&mut rd32, vpstate_raw, image0_end, expansion_delta)
     {
         return Some(VbiosP0Clocks {
             base_gpc_khz: 0,
@@ -3399,6 +3402,16 @@ mod tests {
                 prom_with_vpstate_v10(&low, &[[0x0f, 0x00, 0x00, 0x00, 0x00, clock[0], clock[1]]]);
             assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
         }
+
+        // A P-state 5.0 table keeps the 1.0 path off.
+        let mut prom = prom_with_vpstate_v10(
+            &VPSTATE_V10_HEADER,
+            &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]],
+        );
+        prom[0x300] = 0x00;
+        prom[0x301] = 0x06;
+        prom[0x600] = 0x50;
+        assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
     }
 
     #[test]
