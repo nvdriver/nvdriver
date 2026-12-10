@@ -129,7 +129,7 @@ struct nv_rs_hwmon_slot {
      * Kept separate from valid_mask/live_stamps so active GSP-RM polls over nv_rs_hwmon_sample
      * never invalidate mirror-published fan channels. */
     bool has_fan;
-    u64 fan_pub_seq;
+    u64 fan_pub_seq[NV_RS_HWMON_FAN_COUNT];
     unsigned long fan_stamps[NV_RS_HWMON_FAN_COUNT];
     atomic_t fan_valid_mask;
     atomic_t fan_rpm;
@@ -775,7 +775,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     slot->poll_cookie = cookie;
     slot->label = nv_rs_hwmon_label(dev);
     slot->has_fan = nv_rs_hwmon_has_fan(dev);
-    slot->fan_pub_seq = 0;
+    memset(slot->fan_pub_seq, 0, sizeof(slot->fan_pub_seq));
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
@@ -856,7 +856,7 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             mutex_unlock(&slot->poll_lock);
             mutex_lock(&nv_rs_hwmon_lock);
             WRITE_ONCE(slot->has_fan, false);
-            slot->fan_pub_seq = 0;
+            memset(slot->fan_pub_seq, 0, sizeof(slot->fan_pub_seq));
             atomic_set(&slot->fan_valid_mask, 0);
             WRITE_ONCE(slot->gpu_id, 0);
             WRITE_ONCE(slot->in_use, false);
@@ -975,28 +975,32 @@ void nv_rs_hwmon_update_fan(u32 gpu_id,
                 spin_lock_irqsave(&slot->sample_lock, flags);
                 if (READ_ONCE(slot->in_use) && !READ_ONCE(slot->removing) &&
                     READ_ONCE(slot->gpu_id) == gpu_id && READ_ONCE(slot->has_fan)) {
-                    if (seq != 0 && seq < slot->fan_pub_seq) {
-                        spin_unlock_irqrestore(&slot->sample_lock, flags);
-                        return;
-                    }
-                    if (seq > slot->fan_pub_seq)
-                        slot->fan_pub_seq = seq;
-                    if (rpm_valid) {
+                    if (rpm_valid &&
+                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM])) {
+                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM])
+                            slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM] = seq;
                         atomic_set(&slot->fan_rpm, (int)min_t(u32, rpm, (u32)INT_MAX));
                         slot->fan_stamps[NV_RS_HWMON_FAN_RPM] = jiffies;
                         bits |= 1u << NV_RS_HWMON_FAN_RPM;
                     }
-                    if (pwm_valid) {
+                    if (pwm_valid &&
+                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM])) {
+                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM])
+                            slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM] = seq;
                         atomic_set(&slot->pwm_val, (int)min_t(u32, pwm_0_255, 255u));
                         slot->fan_stamps[NV_RS_HWMON_FAN_PWM] = jiffies;
                         bits |= 1u << NV_RS_HWMON_FAN_PWM;
                     }
-                    if (mode_valid) {
+                    if (mode_valid &&
+                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])) {
+                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])
+                            slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE] = seq;
                         atomic_set(&slot->pwm_enable, (pwm_enable == 1u) ? 1 : 2);
                         slot->fan_stamps[NV_RS_HWMON_FAN_PWM_ENABLE] = jiffies;
                         bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
                     }
-                    atomic_or((int)bits, &slot->fan_valid_mask);
+                    if (bits)
+                        atomic_or((int)bits, &slot->fan_valid_mask);
                 }
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
                 return;

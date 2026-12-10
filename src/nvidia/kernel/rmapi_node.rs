@@ -2867,8 +2867,14 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct DeactivateOutcome {
+    pub engine_retired: bool,
+    pub fan_restored: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> DeactivateOutcome {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -2917,12 +2923,18 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
-            if !retired || !fan_restored {
-                return Err(-5);
+            if retired {
+                crate::uvm_interface_ffi::reclaim_retired_engine_backings();
             }
-            crate::uvm_interface_ffi::reclaim_retired_engine_backings();
+            return DeactivateOutcome {
+                engine_retired: retired,
+                fan_restored,
+            };
         }
-        Ok(())
+        DeactivateOutcome {
+            engine_retired: true,
+            fan_restored: true,
+        }
     }
 }
 
@@ -3863,6 +3875,7 @@ struct FanRuntimeSlot {
     manual_override_mask: u32,
     hw_override_applied_mask: u32,
     hw_override_pending_mask: u32,
+    removing: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3883,6 +3896,7 @@ impl FanRuntimeSlot {
         manual_override_mask: 0,
         hw_override_applied_mask: 0,
         hw_override_pending_mask: 0,
+        removing: false,
     };
 
     /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset avoids emitting a
@@ -3907,6 +3921,7 @@ impl FanRuntimeSlot {
         self.manual_override_mask = 0;
         self.hw_override_applied_mask = 0;
         self.hw_override_pending_mask = 0;
+        self.removing = false;
     }
 
     #[inline]
@@ -4092,6 +4107,10 @@ fn seed_gpu_fan_slot(gpu_id: u32, fan: &nv_rs_core::gpu::fan_cooler::FanCoolerSt
     }
     with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, true) {
+            if slot.removing && slot.hw_override_applied_mask == 0 {
+                slot.reset_in_place();
+                slot.gpu_id = gpu_id;
+            }
             if matches!(slot.vbios_kind, FanVbiosKind::Unset) {
                 slot.load_poll_cfg_from_state(fan);
             }
@@ -4141,12 +4160,18 @@ pub(crate) fn set_gpu_vbios_fan_config(
 }
 
 /// Resets and releases `gpu_id`'s fan runtime slot on PCI device removal.
+/// If a manual hardware PWM override is still applied, defers clearing the saved
+/// boot duty until `restore_gpu_fan_hw_on_teardown` confirms hardware restoration.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn reset_gpu_fan_slot(gpu_id: u32) {
     with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
-            slot.reset_in_place();
+            if slot.hw_override_applied_mask != 0 {
+                slot.removing = true;
+            } else {
+                slot.reset_in_place();
+            }
         }
     });
 }
@@ -4653,6 +4678,10 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
 
     let hwmon_pub = with_fan_slots(|slots| {
         let slot = find_fan_slot_mut(slots, gpu_id, false)?;
+        if remaining_hw_applied == 0 && slot.removing {
+            slot.reset_in_place();
+            return None;
+        }
         slot.hw_override_applied_mask = remaining_hw_applied;
         slot.manual_override_mask = remaining_hw_applied;
         slot.hw_override_pending_mask = 0;

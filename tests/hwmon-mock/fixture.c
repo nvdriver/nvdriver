@@ -911,6 +911,19 @@ static void test_active_fan_visibility_and_freshness(void)
     CHECK(read_pwm_dev(&active_pci.dev) == 255,
           "mode-only update preserves previous measured pwm1");
 
+    /* Per-channel sequence ordering: a higher-seq RPM-only poll must not drop an earlier
+     * mode-only AUTO publication, while an older mode sample still cannot overwrite a newer one. */
+    nv_rs_hwmon_update_fan(active_gpu_id, 2200, 0, 1, true, false, true, 10);
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == 1, "seq 10 sets MANUAL mode");
+    nv_rs_hwmon_update_fan(active_gpu_id, 2300, 0, 0, true, false, false, 12);
+    CHECK(read_fan_rpm_dev(&active_pci.dev) == 2300, "seq 12 updates RPM channel only");
+    nv_rs_hwmon_update_fan(active_gpu_id, 0, 0, 2, false, false, true, 11);
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
+          "seq 11 AUTO mode still applies after seq 12 RPM-only update");
+    nv_rs_hwmon_update_fan(active_gpu_id, 0, 0, 1, false, false, true, 10);
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
+          "stale seq 10 MANUAL mode cannot overwrite seq 11 AUTO mode");
+
     /* Active sample poll (temp only) must NOT invalidate mirror-published fan channels. */
     mock_jiffies += 600;
     sample_temp(55000);
@@ -920,14 +933,14 @@ static void test_active_fan_visibility_and_freshness(void)
               temp_val == 55000,
               "active poll refreshes temp1_input on active-fan slot");
     }
-    CHECK(read_fan_rpm_dev(&active_pci.dev) == 2150,
+    CHECK(read_fan_rpm_dev(&active_pci.dev) == 2300,
           "active poll over nv_rs_hwmon_sample does not invalidate fan1_input");
     CHECK(read_pwm_dev(&active_pci.dev) == 255,
           "active poll over nv_rs_hwmon_sample does not invalidate pwm1");
 
     /* Mirror-only fan channels use fixed 2000 ms TTL even when hwmon_poll_ms=50 (no 1100 ms flap). */
     hwmon_poll_ms = 50;
-    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 5);
+    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 13);
     mock_jiffies += 1500;
     CHECK(read_fan_rpm_dev(&active_pci.dev) == 2400,
           "fan1_input stays fresh at 1500 ms with hwmon_poll_ms=50");
