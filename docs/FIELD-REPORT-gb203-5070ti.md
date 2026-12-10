@@ -178,18 +178,23 @@ Rust setup is `docs/INSTALL.md` Step 2: the pinned `1.100.0` toolchain with
 # offline gate also needs busybox, cpio and qemu-system-x86_64 for the guest
 # images; sanitizer runtimes: libasan libubsan
 NV_RS_SKIP_LIVE=0 make modules && NV_RS_SKIP_LIVE=0 sh tools/validate_all.sh
-# require the "PASS live" step before the takeover below, not just a zero exit
+# require the "PASS live" step before the takeover below, not just a zero exit.
+# That step runs `sudo -n python3 tools/run_live_control.py`, so it needs a
+# passwordless sudo rule for the command (for example /etc/sudoers.d/nvdriver-rs);
+# without one the live step fails and the run must stop.
 # stage firmware from the 580.178.04 .run (see above)
 sudo systemctl stop plasmalogin
-# wait until this prints nothing (a stopped login manager needs a moment). Resolve
-# the target GPU's own DRM nodes from its PCI address; other GPUs' nodes do not
-# block this takeover:
+# wait until this prints nothing (a stopped login manager needs a moment).
+# Resolve the target's DRM nodes (card and render) from its PCI address; other
+# GPUs' nodes do not block this takeover:
 gpu=/sys/bus/pci/devices/0000:05:00.0/drm
-sudo fuser /dev/nvidia* /dev/dri/card0 \
-    $(ls -d "$gpu"/renderD* 2>/dev/null | xargs -r -n1 basename | sed 's|^|/dev/dri/|')
+nodes=$(ls -d "$gpu"/card[0-9]* "$gpu"/renderD* 2>/dev/null \
+    | xargs -r -n1 basename | sed 's|^|/dev/dri/|')
+sudo fuser /dev/nvidia* $nodes
 # on a multi-GPU host /dev/nvidia* matches every card's nodes, so this wait also
-# requires other GPUs' clients to stop; narrow it to the target's nodes
-# (/dev/nvidia0) when another GPU must keep serving workloads
+# requires other GPUs' clients to stop; to keep another GPU serving workloads,
+# read the target's "Device Minor" from
+# /proc/driver/nvidia/gpus/0000:05:00.0/information and pass only /dev/nvidia<N>
 sudo udevadm settle --timeout=10
 sudo udevadm control --stop-exec-queue
 # detach the stock module without unloading it; udev must not re-bind it
