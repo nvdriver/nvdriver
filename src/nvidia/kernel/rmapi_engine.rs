@@ -3596,6 +3596,9 @@ impl LiveEngine {
                     sys_membar: true,
                     ack_type: 1,
                 });
+                // Stock order: `_nv040639rm` (PRI FIFO space), then the writes and the
+                // `PRI_FIFO_EMPTY` wait of `_nv040663rm`.
+                self.poll_mmu_ctrl_checked(mmu_v1::invalidate_space)?;
                 for op in ops {
                     if let Err(e) = self.exec_legacy_mmio_checked(op) {
                         self.note(0x4d58_008b, 1);
