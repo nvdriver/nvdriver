@@ -237,13 +237,10 @@ nv_rs_dm() { # nv_rs_dm INIT is-active|stop|start SERVICE
 # CMDLINE, when given, is the command line of a boot entry still to be published: its module.sig_enforce or lockdown
 # requires signatures in that boot even when the running one does not.
 nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
-    local sb tok
-    for tok in ${1:-}; do
-        case "${tok}" in
-            module.sig_enforce | module.sig_enforce=1 | module.sig_enforce=[yY]*) return 0 ;;
-            lockdown=integrity | lockdown=confidentiality) return 0 ;;
-        esac
-    done
+    local sb
+    if nv_rs_cmdline_requires_signatures "${1:-}"; then
+        return 0
+    fi
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
         return 0
     fi
@@ -257,6 +254,28 @@ nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
     sb="$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c \
         2>/dev/null | tr -d ' ')"
     [ "${sb}" = 1 ]
+}
+
+# 0 when the kernel command line CMDLINE makes the kernel load only signed modules: the last module.sig_enforce
+# (module.sig-enforce; the kernel treats - and _ alike in parameter names) is true as the kernel parses a bool
+# (kstrtobool: y, Y, t, T, 1 or on/On/oN/ON first; bare means true; n, N, f, F, 0 or off is false, anything else is
+# refused and changes nothing), or lockdown is integrity or confidentiality.
+nv_rs_cmdline_requires_signatures() { # nv_rs_cmdline_requires_signatures CMDLINE
+    local tok enforce=0 locked=0
+    for tok in $1; do
+        case "${tok}" in
+            module.sig_enforce | module.sig-enforce) enforce=1 ;;
+            module.sig_enforce=* | module.sig-enforce=*)
+                case "${tok#*=}" in
+                    [yYtT1]* | [oO][nN]*) enforce=1 ;;
+                    [nNfF0]* | [oO][fF]*) enforce=0 ;;
+                    *) ;; # kstrtobool refuses it and the parameter keeps its value
+                esac
+                ;;
+            lockdown=integrity | lockdown=confidentiality) locked=1 ;;
+        esac
+    done
+    [ "${enforce}" = 1 ] || [ "${locked}" = 1 ]
 }
 
 # Signs the modules with tools/sign_modules.sh; a missing signing key is an error only when signatures are required,
