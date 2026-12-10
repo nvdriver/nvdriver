@@ -125,14 +125,15 @@ struct SysmemPageTree {
 }
 
 impl SysmemPageTree {
-    fn finish_l2_eviction(&mut self) -> Result<(), Unavailable> {
+    fn finish_l2_eviction(&mut self) -> NvStatus {
         if self.pending_l2_eviction {
-            if unsafe { rmapi_node::flush_gpu_l2_sysmem(self.gpu_id) } != status::OK {
-                return Err(Unavailable("GPU L2 sysmem eviction failed"));
+            let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(self.gpu_id) };
+            if st != status::OK {
+                return st;
             }
             self.pending_l2_eviction = false;
         }
-        Ok(())
+        status::OK
     }
 
     const fn new() -> Self {
@@ -933,7 +934,7 @@ impl Backend for KernelUvmBackend {
         Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
     }
 
-    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
@@ -941,7 +942,7 @@ impl Backend for KernelUvmBackend {
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
         if st != status::OK {
-            return Ok(());
+            return Ok(status::OK);
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             let had_cached_sysmem = tree.has_cached_sysmem || tree.pending_l2_eviction;
@@ -949,18 +950,17 @@ impl Backend for KernelUvmBackend {
             unsafe { rmapi_node::flush_gpu_tlb(gpu_id, tree.root_phys) };
             if had_cached_sysmem {
                 tree.pending_l2_eviction = true;
-                let st = unsafe { rmapi_node::flush_gpu_l2_sysmem(gpu_id) };
+                let st = tree.finish_l2_eviction();
                 if st != status::OK {
                     if tree.hold == TreeHold::Normal {
                         tree.hold = TreeHold::Unstopped;
                     }
-                    return Err(Unavailable("GPU L2 sysmem eviction failed"));
+                    return Ok(st);
                 }
-                tree.pending_l2_eviction = false;
             }
             tree.destroy();
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -1251,11 +1251,11 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
-    fn finish_external_unmaps(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+    fn finish_external_unmaps(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.finish_l2_eviction()?;
+            return Ok(tree.finish_l2_eviction());
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn retain_channel(
@@ -1469,7 +1469,7 @@ impl Backend for KernelUvmBackend {
         &mut self,
         base: u64,
         gpu_va_space: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
@@ -1481,10 +1481,10 @@ impl Backend for KernelUvmBackend {
                 }
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
                 tree.pending_l2_eviction |= had_cached_sysmem;
-                tree.finish_l2_eviction()?;
+                return Ok(tree.finish_l2_eviction());
             }
         }
-        Ok(())
+        Ok(status::OK)
     }
 
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {

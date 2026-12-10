@@ -35,12 +35,6 @@ use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unavailable(pub &'static str);
 
-impl Unavailable {
-    pub fn is_cache_eviction(self) -> bool {
-        crate::le::idx::eq(self.0.as_bytes(), b"GPU L2 sysmem eviction failed")
-    }
-}
-
 /// Parameter block of an allocation.
 pub enum AllocParams<'a> {
     /// NULL pointer, size 0.

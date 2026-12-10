@@ -49,11 +49,11 @@ struct Mock {
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
     /// Optional GPU VA space token whose `destroy_gpu_va_space` simulates a failed L2 eviction
-    /// (retaining the tree as `TreeHold::Unstopped` and returning `Unavailable`).
-    fail_destroy_token: Option<u64>,
+    /// (retaining the tree as `TreeHold::Unstopped` and returning the executed RM status).
+    fail_destroy_token: Option<(u64, NvStatus)>,
     fail_unset_token: Option<u64>,
-    fail_eviction_token: Option<u64>,
-    fail_pool_eviction_token: Option<u64>,
+    fail_eviction_token: Option<(u64, NvStatus)>,
+    fail_pool_eviction_token: Option<(u64, NvStatus)>,
     eviction_attempts: usize,
 }
 
@@ -144,21 +144,24 @@ impl Backend for Mock {
             format!("set_page_directory {token:x}"),
         ))
     }
-    fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
+    fn destroy_gpu_va_space(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
         if self.fail_unset_token == Some(token) {
-            return Ok(());
+            return Ok(status::OK);
         }
-        if self.fail_destroy_token == Some(token) {
-            if let Some(tree) = self.tree(token) {
-                if tree.hold == TreeHold::Normal {
-                    tree.hold = TreeHold::Unstopped;
+        if let Some((fail_token, st)) = self.fail_destroy_token {
+            if fail_token == token {
+                if let Some(tree) = self.tree(token) {
+                    if tree.hold == TreeHold::Normal {
+                        tree.hold = TreeHold::Unstopped;
+                    }
+                    tree.pending_l2_eviction = true;
                 }
+                return Ok(st);
             }
-            return Err(Unavailable("GPU L2 sysmem eviction failed"));
         }
         self.trees.retain(|tree| tree.token != token);
-        Ok(())
+        Ok(status::OK)
     }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("hold_gpu_va_space {token:x}"));
@@ -211,18 +214,20 @@ impl Backend for Mock {
         }
         Ok(())
     }
-    fn finish_external_unmaps(&mut self, token: u64) -> Result<(), Unavailable> {
+    fn finish_external_unmaps(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.eviction_attempts += 1;
-        if self.fail_eviction_token == Some(token) {
-            if let Some(tree) = self.tree(token) {
-                tree.pending_l2_eviction = true;
+        if let Some((fail_token, st)) = self.fail_eviction_token {
+            if fail_token == token {
+                if let Some(tree) = self.tree(token) {
+                    tree.pending_l2_eviction = true;
+                }
+                return Ok(st);
             }
-            return Err(Unavailable("GPU L2 sysmem eviction failed"));
         }
         if let Some(tree) = self.tree(token) {
             tree.pending_l2_eviction = false;
         }
-        Ok(())
+        Ok(status::OK)
     }
     fn retain_channel(
         &mut self,
@@ -336,18 +341,24 @@ impl Backend for Mock {
             format!("pool_map_user {base:x} {token:x} {protection:?} {cacheable}"),
         ))
     }
-    fn semaphore_pool_unmap_user(&mut self, base: u64, token: u64) -> Result<(), Unavailable> {
+    fn semaphore_pool_unmap_user(
+        &mut self,
+        base: u64,
+        token: u64,
+    ) -> Result<NvStatus, Unavailable> {
         self.log.push(format!("pool_unmap_user {base:x} {token:x}"));
-        if self.fail_pool_eviction_token == Some(token) {
-            if let Some(tree) = self.tree(token) {
-                tree.pending_l2_eviction = true;
+        if let Some((fail_token, st)) = self.fail_pool_eviction_token {
+            if fail_token == token {
+                if let Some(tree) = self.tree(token) {
+                    tree.pending_l2_eviction = true;
+                }
+                return Ok(st);
             }
-            return Err(Unavailable("GPU L2 sysmem eviction failed"));
         }
         if let Some(tree) = self.tree(token) {
             tree.pending_l2_eviction = false;
         }
-        Ok(())
+        Ok(status::OK)
     }
     fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
         Ok(self.step("pool_map_cpu", format!("pool_map_cpu {base:x}")))
@@ -5199,9 +5210,8 @@ fn release_completes_remaining_gpu_teardown_after_eviction_failure() {
 
     // Inject an L2 eviction failure on GPU A (token 0x101); GPU B (token 0x102) must still
     // stop its channel, destroy its tree, disown the semaphore pool, and release both GPUs.
-    mock.fail_destroy_token = Some(0x101);
-    let err = file.release(&mut mock).unwrap_err();
-    assert_eq!(err.0, "GPU L2 sysmem eviction failed");
+    mock.fail_destroy_token = Some((0x101, crate::rmapi::status::TIMEOUT));
+    assert_eq!(file.release(&mut mock), Ok(crate::rmapi::status::TIMEOUT));
     let log = mock.taken();
     assert!(log.iter().any(|l| l == "stop_channel 9060"), "{log:?}");
     assert!(
@@ -5226,10 +5236,10 @@ fn release_completes_remaining_gpu_teardown_after_eviction_failure() {
 #[test]
 fn unregister_gpu_va_space_still_propagates_eviction_failure() {
     let (mut file, mut mock) = ready();
-    mock.fail_destroy_token = Some(0x101);
+    mock.fail_destroy_token = Some((0x101, crate::rmapi::status::GPU_IS_LOST));
     let mut block = [0u8; 20];
     block[..16].copy_from_slice(&UUID_A);
-    let err = file
+    let rc = file
         .ioctl(
             &ENV,
             &mut mock,
@@ -5237,8 +5247,12 @@ fn unregister_gpu_va_space_still_propagates_eviction_failure() {
             &mut block,
             MmTarget::NotUvm,
         )
-        .unwrap_err();
-    assert_eq!(err.0, "GPU L2 sysmem eviction failed");
+        .unwrap();
+    assert_eq!(rc, 0);
+    assert_eq!(
+        u32::from_le_bytes(block[16..20].try_into().unwrap()),
+        crate::rmapi::status::GPU_IS_LOST.0
+    );
 }
 
 #[test]
@@ -5267,13 +5281,13 @@ fn eviction_failure_removes_external_lookup_and_retries_without_ptes() {
         0
     );
     assert!(file.external_object(base, PAGE_SIZE).is_some());
-    mock.fail_eviction_token = Some(0x101);
+    mock.fail_eviction_token = Some((0x101, crate::rmapi::status::TIMEOUT));
     let mut block = [0u8; 40];
     put64(&mut block, 0, base);
     put64(&mut block, 8, PAGE_SIZE);
     block[16..32].copy_from_slice(&UUID_A);
     for _ in 0..2 {
-        let err = file
+        let rc = file
             .ioctl(
                 &ENV,
                 &mut mock,
@@ -5281,8 +5295,12 @@ fn eviction_failure_removes_external_lookup_and_retries_without_ptes() {
                 &mut block,
                 MmTarget::NotUvm,
             )
-            .unwrap_err();
-        assert!(err.is_cache_eviction());
+            .unwrap();
+        assert_eq!(rc, 0);
+        assert_eq!(
+            u32::from_le_bytes(block[32..36].try_into().unwrap()),
+            crate::rmapi::status::TIMEOUT.0
+        );
         assert_eq!(file.external_object(base, PAGE_SIZE), None);
         assert!(mock.mapped(0x101).is_empty());
     }
@@ -5324,8 +5342,8 @@ fn eviction_failure_still_finishes_same_gpu_unmaps_and_destroy() {
     }
     assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
     mock.taken();
-    mock.fail_eviction_token = Some(0x101);
-    assert!(file.release(&mut mock).unwrap_err().is_cache_eviction());
+    mock.fail_eviction_token = Some((0x101, crate::rmapi::status::TIMEOUT));
+    assert_eq!(file.release(&mut mock), Ok(crate::rmapi::status::TIMEOUT));
     let log = mock.taken();
     assert_eq!(
         log.iter()
@@ -5350,9 +5368,9 @@ fn semaphore_pool_backing_is_retained_while_eviction_is_pending() {
     mock.taken();
     // Semaphore unmap fails L2 eviction while hold stays Normal, and UNSET also fails so the
     // tree remains live without destroy_gpu_va_space retrying eviction or setting Unstopped.
-    mock.fail_pool_eviction_token = Some(0x101);
+    mock.fail_pool_eviction_token = Some((0x101, crate::rmapi::status::TIMEOUT));
     mock.fail_unset_token = Some(0x101);
-    assert!(file.release(&mut mock).unwrap_err().is_cache_eviction());
+    assert_eq!(file.release(&mut mock), Ok(crate::rmapi::status::TIMEOUT));
     let log = mock.taken();
     assert!(log.iter().any(|line| line == "pool_disown 200000"));
     assert!(!log.iter().any(|line| line == "pool_free 200000"));
@@ -5364,7 +5382,7 @@ fn semaphore_pool_backing_is_retained_while_eviction_is_pending() {
     let (mut file, mut mock) = ready();
     assert_eq!(pool(&mut file, &mut mock, 0x20_0000, 0x1000, &[], 0), 0);
     mock.taken();
-    file.release(&mut mock).unwrap();
+    assert_eq!(file.release(&mut mock), Ok(status::OK));
     let log = mock.taken();
     assert!(log.iter().any(|line| line == "pool_free 200000"));
     assert!(!log.iter().any(|line| line == "pool_disown 200000"));
