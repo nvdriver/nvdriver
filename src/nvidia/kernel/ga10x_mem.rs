@@ -75,6 +75,7 @@ unsafe extern "C" {
         flags: u64,
         count: u32,
     ) -> i32;
+    fn nv_rs_pci_context_wc_flush();
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
@@ -202,8 +203,8 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
-    /// Turing BAR1 entry changes need `VfTlbInvalidate::TuringBar1`, not `AllPdbs`.
-    bar1_turing: bool,
+    /// BAR1 PD0/PTE invalidate. All-zero is the generic `tlb_invalidate(0)`.
+    bar1_invalidate_kind: fw::Bar1Invalidate,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
@@ -659,34 +660,72 @@ impl Ga10xMem {
         )
     }
 
-    /// Invalidates the BAR1 translations after a PD0/PTE entry change. Turing
-    /// requires the BAR1-entries command; the generic one does not cover them.
+    /// Invalidates BAR1 translations after a PD0/PTE change. Turing issues
+    /// `TuringBar1`, GA10x issues `AmpereBar1`, and every other chip calls
+    /// `tlb_invalidate(0)`. Does not rebind.
     fn bar1_invalidate(&self) -> Result<(), i32> {
-        if self.bar1_turing {
-            VfTlbInvalidate::TuringBar1(self.info.bar1_pde).issue(
+        match self.bar1_invalidate_kind.command(self.info.bar1_pde) {
+            Some(command) => command.issue(
                 || self.invalidate_wait(),
                 |reg, value| self.regs.wr(reg, value),
-            )
-        } else {
-            self.tlb_invalidate(0)
+            ),
+            None => self.tlb_invalidate(0),
         }
     }
 
-    fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
+    fn update_bar1_root(
+        &self,
+        root: u64,
+        entry: u64,
+        command: Option<VfTlbInvalidate>,
+    ) -> Result<(), i32> {
         self.wr64(root, entry);
-        if !turing {
+        let Some(command) = command else {
             let _ = self.rd32(root);
             return self.tlb_invalidate(0);
-        }
+        };
 
         // Drain the PRAMIN writes and verify the root before invalidating BAR1.
         if self.rd64(root) != entry {
             return Err(EIO);
         }
-        VfTlbInvalidate::TuringBar1(root).issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
-        )
+        if matches!(command, VfTlbInvalidate::AmpereBar1(_)) {
+            self.rebind_bar1()?;
+        }
+        self.bar1_invalidate()
+    }
+
+    /// Re-fetches the BAR1 instance block. Only the root write calls this, and only
+    /// for `AmpereBar1`. The block must already be enabled, target video memory, and
+    /// name this PDB (580.178.04: `_nv039291rm`).
+    fn rebind_bar1(&self) -> Result<(), i32> {
+        const BLOCK: u32 = 0xb8_0f40;
+        const STATUS: u32 = 0xb8_0f50;
+        let value = self.regs.rd(BLOCK);
+        let block = u64::from(value & 0x0fff_ffff) << 12;
+        if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > self.info.fb_length {
+            return Err(EIO);
+        }
+        let pdb = (u64::from(self.rd32(block + 0x204)) << 32)
+            | u64::from(self.rd32(block + 0x200) & 0xffff_f000);
+        if pdb != self.info.bar1_pde {
+            return Err(EIO);
+        }
+        self.regs.wr(BLOCK, value);
+        unsafe { nv_rs_pci_context_wc_flush() };
+        let mut read_failed = false;
+        let done = crate::ga10x_gsp::poll_busy(200_000, || {
+            let status = self.regs.rd(STATUS);
+            read_failed = nv_rs_core::gpu::gr_golden::is_pri_error(status);
+            read_failed || status & 3 == 0
+        });
+        if read_failed {
+            Err(EIO)
+        } else if done {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
     }
 
     // ---- page-table entries ----
@@ -755,8 +794,13 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self, gpu_id: u32, turing: bool) -> Result<(), i32> {
-        self.bar1_turing = turing;
+    pub fn bar1_identity(
+        &mut self,
+        gpu_id: u32,
+        chip: nv_rs_core::gpu::chip_arch::BootId,
+    ) -> Result<(), i32> {
+        self.bar1_invalidate_kind = fw::Bar1Invalidate::from_boot(chip);
+        let turing = self.bar1_invalidate_kind == fw::Bar1Invalidate::Turing;
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -775,6 +819,7 @@ impl Ga10xMem {
             return Err(EINVAL);
         };
         let root = self.info.bar1_pde;
+        let command = self.bar1_invalidate_kind.command(root);
         let old = self.rd64(root);
         if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
             crate::ga10x_gsp::error(
@@ -835,7 +880,7 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         let check_page = self.alloc(0x1000, 0x1000);
-        let r = self.update_bar1_root(root, entry, turing).and_then(|()| {
+        let r = self.update_bar1_root(root, entry, command).and_then(|()| {
             // Probe a page from the kernel's own allocation, inside the 1:1 window: the check cannot write a client's
             // page after a GSP-RM restart. No kernel page in the window: skip the destructive probe.
             let Some(check_at) =
@@ -857,7 +902,7 @@ impl Ga10xMem {
             self.free(page, 0x1000);
         }
         if let Err(e) = r {
-            let rollback = self.update_bar1_root(root, old, turing);
+            let rollback = self.update_bar1_root(root, old, command);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
