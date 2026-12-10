@@ -79,6 +79,26 @@ void nv_rs_gsp_radix3_free(void *handle)
 	kfree(r);
 }
 
+/*
+ * Drop the PCI lease of a radix3 image whose device can no longer be reset or
+ * waited for. The pages, their DMA mappings and the table pages stay: firmware
+ * may still read them, so this is a deliberate leak, like
+ * nv_rs_dma_context_abandon_pci(). The caller verifies PCIe DMA quiescence
+ * before calling; a handle that already lost its lease is left alone.
+ */
+int nv_rs_gsp_radix3_abandon_pci(void *handle)
+{
+	struct nv_rs_gsp_radix3 *r = handle;
+
+	if (!r)
+		return 0;
+	if (r->pci) {
+		nv_rs_pci_put(r->pci);
+		r->pci = NULL;
+	}
+	return 0;
+}
+
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle)
 {
