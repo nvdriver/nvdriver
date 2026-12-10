@@ -34,7 +34,9 @@ struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt; };
+struct nv_rs_kms_memory { int unused; };
+struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt;
+                          struct nv_rs_kms_memory *kms_mem; };
 struct nv_rs_drm_device { u64 modifiers[8]; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
@@ -68,7 +70,10 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     struct scatterlist sg = {.len = first_len};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
     struct nv_rs_gem_object native = {.base.size = 8192};
-    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt};
+    struct nv_rs_kms_memory mem;
+    /* A native (NVKMS) buffer has a scanout source; an import has its scatterlist. */
+    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt,
+                                   .kms_mem = imported ? NULL : &mem};
     struct drm_file file = { .objects = {&native, &buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
                                    .handles = {planes == 1 ? 2 : 1, 2}, .pitches = {256, 256}};
@@ -89,7 +94,27 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     }
     assert(!native.base.refs && !buf.base.refs);
 }
+/* A primary fb without any scanout source is refused; the cursor plane is not affected. */
+static void check_no_scanout_source(void) {
+    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct nv_rs_gem_object native = {.base.size = 8192};
+    struct nv_rs_gem_object buf = {.base.size = 8192};
+    struct drm_file file = { .objects = {&native, &buf} };
+    struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                   .handles = {2}, .pitches = {256}};
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    assert((intptr_t)fb > 0);
+    nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
+    struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+    assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
+    plane.type = DRM_PLANE_TYPE_CURSOR;
+    assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+}
 int main(void) {
+    check_no_scanout_source();
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
     check(1, 1, 4096, 8192, true, -EINVAL, 0);
@@ -111,9 +136,14 @@ class ImportedFramebufferTest(unittest.TestCase):
         source = DRIVER.read_text()
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
+                     definition(source, "static bool nv_rs_fb_has_scanout_source(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

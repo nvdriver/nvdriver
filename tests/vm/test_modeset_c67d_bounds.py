@@ -16,7 +16,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, core_put; };
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
-struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
+struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; u32 fb_width; };
 static u32 payload[0x3000 / 4];
 static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
@@ -43,42 +43,54 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
         self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
+        selects = "\n".join(line for line in commit.splitlines()
+                            if "bool is_c67d_plus =" in line or "u32 max_px =" in line)
+        helper = function(source, "static u32 kms_c67d_max_px(")
         wrapper = r"""
-u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
+u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method, unsigned int fb_width) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
     struct { u32 hdisplay; } mode = {width}, *m = &mode;
     struct memory mem = {true, 0x10000, 0x1234};
-    struct nv_rs_kms_head_commit commit = {cursor_width ? &mem : 0, cursor_width};
+    struct nv_rs_kms_head_commit commit_val = {cursor_width ? &mem : 0, cursor_width, fb_width}, *commit = &commit_val;
     u32 hbase = 0x2000, win = 0;
     (void)m;
 """ + selects + "\n" + "\n".join(selected) + r"""
     if (method == 0) {
-        kms_hw_push_cursor_core(dev, hbase, &commit);
+        kms_hw_push_cursor_core(dev, hbase, commit);
         method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
     }
     return payload[method / 4];
 }
 """
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
-        program = "\n".join((MOCK, defines, function(source, "static u32 nvdisp_cursor_size_code("),
+        program = "\n".join((MOCK, defines, function(source, "static u32 nvdisp_cursor_size_code("), helper,
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
             subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
                             "-", "-o", lib], input=program, text=True, check=True)
             run = ctypes.CDLL(str(lib)).run
-            run.argtypes = [ctypes.c_uint32] * 4
+            run.argtypes = [ctypes.c_uint32] * 5
             run.restype = ctypes.c_uint32
             for core in (0xc67d, 0xc77d):
                 for width in (640, 1920, 3840, 16384):
                     for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
                                              (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
                         with self.subTest(core=hex(core), width=width, method=method):
-                            self.assertEqual(run(core, width, 0, method), expected)
+                            self.assertEqual(run(core, width, 0, method, width), expected)
                 for size, index in [(32, 0), (64, 1), (128, 2), (256, 3)]:
                     with self.subTest(core=hex(core), size=size):
-                        self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
+                        self.assertEqual(run(core, 1920, size, 0, 1920), 0x800000cf | (index << 8))
+            # fb_width is independent of hdisplay: the larger drives the bound, and it clamps at 0x7fff.
+            for core in (0xc67d, 0xc77d):
+                for hdisplay, fb_width in [(1920, 3840), (3840, 1920), (1920, 0x7ff0), (0x7ff0, 1920), (1920, 0xffff)]:
+                    with self.subTest(core=hex(core), hdisplay=hdisplay, fb_width=fb_width):
+                        want = min(0x7fff, max(hdisplay, fb_width) + 22)
+                        self.assertEqual(run(core, hdisplay, 0, 0x1010, fb_width), 0x10110000 | want)
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
                                      (0x2030, 4), (0x209c, 0), (0, 0)]:
-                self.assertEqual(run(0xc37d, 1920, 0, method), expected)
+                self.assertEqual(run(0xc37d, 1920, 0, method, 1920), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

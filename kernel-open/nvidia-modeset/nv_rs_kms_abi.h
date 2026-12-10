@@ -256,8 +256,11 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+
+	/* Appended last so every older slot keeps its offset. */
+	int (*quiesce_scanout)(struct nv_rs_kms_device *dev);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops, size_t ops_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */
