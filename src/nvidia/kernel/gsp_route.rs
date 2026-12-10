@@ -6374,11 +6374,10 @@ fn free_client(
         }
     }
     if status == 0 {
-        // Deliberately not scoped by owner: the table keys a TSG by its numeric client because
-        // that is what the scheduling policy the host asked for is indexed by, and a freed handle
-        // cannot belong to a live TSG of another session -- the session that would have reused it
-        // registers its own entries when it creates the TSG.
-        gpu_nice.remove_client(client);
+        // Scoped like the firmware free above: a client handle is a per-file name, not an identity,
+        // so the same number may already belong to another session on another GPU.  That session's
+        // TSGs must survive this retry and keep receiving their policy updates.
+        gpu_nice.remove_client_scoped(client, Some(authorized));
     }
     status
 }

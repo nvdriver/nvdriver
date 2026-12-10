@@ -18,11 +18,17 @@
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
 
+struct nv_rs_retained_dma;
+
 struct nv_rs_modeset_dma_handle {
 	struct pci_dev *pdev;
 	void *cpu_va;
 	dma_addr_t dma_addr;
 	size_t size;
+	/* Parked-descriptor reserved along with this handle, so that parking a buffer after a refused
+	 * client free cannot fail for want of an allocation.  Consumed by nv_rs_modeset_dma_park() or
+	 * released by nv_rs_modeset_dma_free(). */
+	struct nv_rs_retained_dma *park;
 };
 
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
@@ -315,6 +321,16 @@ static void nv_rs_retained_slot_drop(void)
 	mutex_unlock(&nv_rs_retained_dma_lock);
 }
 
+/* One entry of the parked list.  It is allocated together with the buffer it will describe, never at
+ * park time: after a refused client free the buffer must stay reachable, and an allocation there could
+ * fail exactly when nothing else is left to name it with. */
+struct nv_rs_retained_dma {
+	struct nv_rs_modeset_dma_buf buf;
+	u32 gpu_id;
+	u32 h_client;
+	struct list_head link;
+};
+
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out)
 {
@@ -352,10 +368,20 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 		nv_rs_retained_slot_drop();
 		return -ENOMEM;
 	}
+	/* The parked-list entry is reserved here, while the buffer is still being built, so that
+	 * parking it later cannot fail for want of memory. */
+	h->park = kzalloc(sizeof(*h->park), GFP_KERNEL);
+	if (!h->park) {
+		kfree(h);
+		pci_dev_put(pdev);
+		nv_rs_retained_slot_drop();
+		return -ENOMEM;
+	}
 
 	cpu_va = dma_alloc_coherent(&pdev->dev, aligned_size, &dma_addr,
 				    GFP_KERNEL | __GFP_ZERO);
 	if (!cpu_va) {
+		kfree(h->park);
 		kfree(h);
 		pci_dev_put(pdev);
 		nv_rs_retained_slot_drop();
@@ -391,6 +417,9 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 				  h->dma_addr);
 	if (h->pdev)
 		pci_dev_put(h->pdev);
+	/* A descriptor still reserved here means the buffer was never parked; a parked one was handed
+	 * to the list and is freed by the reclaim or drain that releases it. */
+	kfree(h->park);
 	kfree(h);
 	/* The buffer is really gone: the slot it held can serve the next one.  A parked descriptor runs
 	 * through here too, once the firmware confirmed the client free. */
@@ -410,28 +439,24 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_drain(void);
 
-struct nv_rs_retained_dma {
-	struct nv_rs_modeset_dma_buf buf;
-	u32 gpu_id;
-	u32 h_client;
-	struct list_head link;
-};
-
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
+	struct nv_rs_modeset_dma_handle *h;
 	struct nv_rs_retained_dma *r;
 
 	if (!buf || !buf->os_handle)
 		return;
-	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	h = (struct nv_rs_modeset_dma_handle *)buf->os_handle;
+	r = h->park;
 	if (!r) {
-		/* Nothing left to name this allocation with.  Freeing it while the firmware can still
-		 * write through it would be worse than losing it, so it stays allocated, keeps its slot
-		 * and is never handed back. */
-		pr_err("nvidia_rs: cannot park a buffer of client 0x%x, keeping it alive\n",
+		/* Unreachable by construction: every handle is created with a descriptor already
+		 * reserved.  A buffer that lost it cannot be listed, so keeping it allocated and
+		 * unreachable is still better than freeing it while the firmware may own the ctxdma. */
+		pr_err("nvidia_rs: no reserved descriptor to park a buffer of client 0x%x, keeping it alive\n",
 		       h_client);
 		return;
 	}
+	h->park = NULL;
 	/* The slot travels with the copy: the descriptor below keeps it and hands it back through
 	 * nv_rs_modeset_dma_free() once the firmware confirms the client free. */
 	r->buf = *buf;
