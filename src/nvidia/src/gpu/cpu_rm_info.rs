@@ -18,9 +18,13 @@
 //! * `NONCOHERENT_DMA_FLAGS` (0xc): CTXDMA and GPUGART unconditionally (`BIF_DMA_CAPS_NOSNOOP_CTXDMA`,
 //!   `DMA_GPU_GART_CAPS_NOSNOOP`): 5.
 //!
-//! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
-//! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
-//! kernel has it) and the CPU is not ppc64le.
+//! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`):
+//! * `GPU_UPTIME` (0x1c, 620.85.02+): seconds since GPU init (`(now - gpuInitUptimeValueUs) / 1e6`);
+//! * `DMABUF_CAPABILITY` (0x3d): YES when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always
+//!   builds its dma-buf exporter, so the kernel has it) and the CPU is not ppc64le;
+//! * `GPU_CXL_DEVICE` (0x48, 620.85.02+): `osGpuIsCxlDevice(pGpu)` (0 = NO on PCIe GPUs).
+
+use crate::le::idx;
 
 /// The registers the CPU-RM reads from PCI config space for the link-capability indices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,7 +42,9 @@ pub const BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS: u32 = 0x06;
 pub const BUS_INFO_INDEX_COHERENT_DMA_FLAGS: u32 = 0x0b;
 pub const BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS: u32 = 0x0c;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS: u32 = 0x16;
+pub const GPU_INFO_INDEX_GPU_UPTIME: u32 = 0x1c;
 pub const GPU_INFO_INDEX_DMABUF_CAPABILITY: u32 = 0x3d;
+pub const GPU_INFO_INDEX_GPU_CXL_DEVICE: u32 = 0x48;
 
 /// CTXDMA (0:0) | GPUGART (2:2)
 const DMA_FLAGS_CTXDMA_GPUGART: u32 = 0x5;
@@ -73,16 +79,12 @@ pub const fn bus_info(index: u32, caps: LinkCaps) -> Option<u32> {
 }
 
 /// The CPU-RM's own answer for a GPU-info index; `None` for one whose answer is GSP-RM's.
-pub const fn gpu_info(index: u32) -> Option<u32> {
+pub const fn gpu_info(index: u32, uptime_secs: u32) -> Option<u32> {
     match index {
+        GPU_INFO_INDEX_GPU_UPTIME => Some(uptime_secs),
         GPU_INFO_INDEX_DMABUF_CAPABILITY => Some(1),
+        GPU_INFO_INDEX_GPU_CXL_DEVICE => Some(0),
         _ => None,
-    }
-}
-
-fn put(entry: &mut [u8], v: u32) {
-    for (k, b) in v.to_le_bytes().into_iter().enumerate() {
-        entry[4 + k] = b;
     }
 }
 
@@ -105,20 +107,27 @@ pub fn patch_bus_info_list(
         if entry.len() < 8 {
             return;
         }
-        let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+        let index = idx::u32(entry, 0);
         let c = if bus_info_needs_link_caps(index) {
             *read.get_or_insert_with(&mut caps)
         } else {
             LinkCaps::default()
         };
         if let Some(v) = bus_info(index, c) {
-            put(entry, v);
+            idx::put_u32(entry, 4, v);
         }
     }
 }
 
-/// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`.
-pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize) {
+/// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`; `uptime_secs` is asked for at most once,
+/// when `GPU_INFO_INDEX_GPU_UPTIME` is present.
+pub fn patch_gpu_info_list(
+    list: &mut [u8],
+    at: usize,
+    count: usize,
+    mut uptime_secs: impl FnMut() -> u32,
+) {
+    let mut uptime: Option<u32> = None;
     for i in 0..count {
         let Some(off) = i.checked_mul(8).and_then(|o| o.checked_add(at)) else {
             return;
@@ -129,9 +138,14 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize) {
         if entry.len() < 8 {
             return;
         }
-        let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        if let Some(v) = gpu_info(index) {
-            put(entry, v);
+        let index = idx::u32(entry, 0);
+        let up = if index == GPU_INFO_INDEX_GPU_UPTIME {
+            *uptime.get_or_insert_with(&mut uptime_secs)
+        } else {
+            0
+        };
+        if let Some(v) = gpu_info(index, up) {
+            idx::put_u32(entry, 4, v);
         }
     }
 }

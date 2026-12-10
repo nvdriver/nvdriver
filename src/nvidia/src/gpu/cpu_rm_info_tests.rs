@@ -71,8 +71,26 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
 
 #[test]
 fn gpu_info_dmabuf_capability() {
-    let entries = [(0x37, 1), (0x3d, 0), (0x3a, 0)];
+    let entries = [(0x37, 1), (0x3d, 0), (0x3a, 0), (0x48, 9)];
     let mut b = list(&entries);
-    patch_gpu_info_list(&mut b, 4, entries.len());
-    assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (1, 1, 0));
+    patch_gpu_info_list(&mut b, 4, entries.len(), || {
+        panic!("uptime should not be read without index 0x1c")
+    });
+    assert_eq!(
+        (data(&b, 0), data(&b, 1), data(&b, 2), data(&b, 3)),
+        (1, 1, 0, 0)
+    );
+}
+
+#[test]
+fn gpu_info_uptime_and_cxl_620() {
+    let entries = [(0x1c, 0), (0x48, 7), (0x1c, 99)];
+    let mut b = list(&entries);
+    let mut reads = 0;
+    patch_gpu_info_list(&mut b, 4, entries.len(), || {
+        reads += 1;
+        42
+    });
+    assert_eq!(reads, 1);
+    assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (42, 0, 42));
 }

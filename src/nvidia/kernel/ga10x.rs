@@ -317,6 +317,8 @@ pub(crate) struct Ga10xGpu {
     nvenc_overflow: [NvencOverflowSlot; 64],
     /// Boot-time `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` already applied to this GSP-RM session.
     boot_clk_offsets_applied: bool,
+    /// `CLOCK_MONOTONIC_RAW` nanoseconds when this GPU finished RM boot (`GPU_INFO_INDEX_GPU_UPTIME`).
+    init_time_ns: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -577,6 +579,15 @@ impl Ga10xGpu {
         let (mut gpu, mut root) = (0u32, 0u32);
         unsafe { nv_rs_ga10x_link_caps(self.pci, &mut gpu, &mut root) };
         nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
+    }
+
+    /// Seconds elapsed since this GPU finished RM boot (`NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME`).
+    pub(crate) fn uptime_secs(&self) -> u32 {
+        if self.init_time_ns == 0 {
+            return 0;
+        }
+        let elapsed = crate::ga10x_objects::monotonic_ns().saturating_sub(self.init_time_ns);
+        (elapsed / 1_000_000_000) as u32
     }
 
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {
@@ -2250,6 +2261,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         };
         firmware_started = true;
         let rm = g.boot_rm();
+        if rm.is_ok() {
+            g.init_time_ns = crate::ga10x_objects::monotonic_ns();
+        }
         if rm.is_ok() && g.gmc() {
             // ga10x_gsp_rm=615: GSP-RM and the kernel-side RM are up and stay up; the RM API presents the 615.71.09
             // interface (rmapi::abi, selected at module load)

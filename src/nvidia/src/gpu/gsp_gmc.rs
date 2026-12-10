@@ -1635,6 +1635,10 @@ pub mod gmc {
 /// from the RPC sequence counter, `max_response_size`, reserved words zero) at the start of `payload` (the queue
 /// element's `noEncryption.payload`). The request data must already be at `payload[GMCAPI_HEADER_BYTES..]`.
 /// Returns the NVDM payload size to send (`size + sizeof(GMCAPI_HEADER)`) or an `NV_STATUS`.
+///
+/// Follows 620.85.02+ `gpuSendGmcRpc_KERNEL` (`src/kernel/gpu/gpu.c:8064-8067`): both `request_size` and
+/// `max_response_size` must fit within `max_rpc_size - sizeof(GMCAPI_HEADER)` (on GSP, `largeRpcSize ==
+/// maxRpcSize`, `kernel_gsp.c:4199`).
 pub fn stage_gmc_request(
     payload: &mut [u8],
     command: u32,
@@ -1643,7 +1647,13 @@ pub fn stage_gmc_request(
     max_response_size: u32,
 ) -> core::result::Result<u32, u32> {
     use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
-    if request_size > gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32 {
+    let Some(max_payload) = gmc::max_rpc_size().checked_sub(GMCAPI_HEADER_BYTES as u32) else {
+        return Err(gmc::err_internal_rm_error());
+    };
+    if max_payload == 0 {
+        return Err(gmc::err_internal_rm_error());
+    }
+    if request_size > max_payload || max_response_size > max_payload {
         return Err(gmc::err_request_size_too_large());
     }
     GmcApiHeader::request(
