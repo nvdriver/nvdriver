@@ -177,12 +177,16 @@ Rust setup is `docs/INSTALL.md` Step 2: the pinned `1.100.0` toolchain with
 # deps: gcc make clang llvm kernel-devel elfutils-libelf-devel openssl-devel bc
 # offline gate also needs busybox, cpio and qemu-system-x86_64 for the guest
 # images; sanitizer runtimes: libasan libubsan
-make modules && sh tools/validate_all.sh
+NV_RS_SKIP_LIVE=0 make modules && NV_RS_SKIP_LIVE=0 sh tools/validate_all.sh
+# require the "PASS live" step before the takeover below, not just a zero exit
 # stage firmware from the 580.178.04 .run (see above)
 sudo systemctl stop plasmalogin
-# wait until this prints nothing (a stopped login manager needs a moment); add
-# the target GPU's render node (for example /dev/dri/renderD128) if it has one:
-sudo fuser /dev/nvidia* /dev/dri/card0 /dev/dri/renderD*
+# wait until this prints nothing (a stopped login manager needs a moment). Resolve
+# the target GPU's own DRM nodes from its PCI address; other GPUs' nodes do not
+# block this takeover:
+gpu=/sys/bus/pci/devices/0000:05:00.0/drm
+sudo fuser /dev/nvidia* /dev/dri/card0 \
+    $(ls -d "$gpu"/renderD* 2>/dev/null | xargs -r -n1 basename | sed 's|^|/dev/dri/|')
 sudo udevadm settle --timeout=10
 sudo udevadm control --stop-exec-queue
 # detach the stock module without unloading it; udev must not re-bind it
