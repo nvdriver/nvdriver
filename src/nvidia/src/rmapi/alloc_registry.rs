@@ -24,6 +24,7 @@ pub struct AllocRecord {
     pub users: u32,
     pub user_pinned: bool,
     pub freed: bool,
+    cached_gpus: [u32; 16],
 }
 
 /// Result of releasing the RM-object hold on a token (`free_pages` / `unlock_user_pages`).
@@ -392,6 +393,7 @@ impl AllocLedger {
             users: 1,
             user_pinned,
             freed: false,
+            cached_gpus: [0; 16],
         });
         let charge = if charge > count { count } else { charge };
         // The record pays what its admission reserved: the reservation becomes this record's charge instead of
@@ -524,6 +526,34 @@ impl AllocLedger {
     /// Returns a shared-file extent's charge when its last record is released.
     pub fn uncharge_shared(&mut self, pages: u64) {
         self.uncharge_detached(pages, true);
+    }
+
+    pub fn mark_cached_gpu(&self, slots: &mut [Option<AllocRecord>], token: u64, gpu: u32) -> bool {
+        let Some(Some(rec)) = Self::slot_of(token).and_then(|i| slots.get_mut(i)) else {
+            return false;
+        };
+        if rec.token != token || rec.freed || gpu == 0 {
+            return false;
+        }
+        for target in &mut rec.cached_gpus {
+            if *target == gpu {
+                return true;
+            }
+            if *target == 0 {
+                *target = gpu;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn cached_gpu(&self, slots: &[Option<AllocRecord>], token: u64, index: usize) -> u32 {
+        match Self::slot_of(token).and_then(|i| slots.get(i)) {
+            Some(Some(rec)) if rec.token == token => {
+                rec.cached_gpus.get(index).copied().unwrap_or(0)
+            }
+            _ => 0,
+        }
     }
 
     /// Looks up a live (`!freed`) allocation by `token`, returning its C pointer.
@@ -1128,6 +1158,34 @@ impl DmaMapLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_gpu_obligations_live_with_the_backing() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 1];
+        let token = ledger.insert(&mut slots, 0x1000, 16, 16, 0, false).unwrap();
+        assert!(!ledger.mark_cached_gpu(&mut slots, token, 0));
+        for gpu in 1..=16 {
+            assert!(ledger.mark_cached_gpu(&mut slots, token, gpu));
+            assert!(ledger.mark_cached_gpu(&mut slots, token, gpu));
+        }
+        assert!(!ledger.mark_cached_gpu(&mut slots, token, 17));
+        assert!(!ledger.mark_cached_gpu(&mut slots, token + (1 << 32), 1));
+        assert_eq!(ledger.retain_live(&mut slots, token), 0x1000);
+        assert!(!ledger.mark_freed_and_put(&mut slots, token).destroy);
+        assert!(!ledger.mark_cached_gpu(&mut slots, token, 1));
+        for index in 0..16 {
+            assert_eq!(ledger.cached_gpu(&slots, token, index), index as u32 + 1);
+        }
+        let released = ledger.put_token(&mut slots, token);
+        assert!(released.destroy);
+        assert_eq!(ledger.total_pages(), 16);
+        assert!(!ledger.can_admit(1, false, false, 0, 16, 16));
+        assert_eq!(ledger.cached_gpu(&slots, token, 0), 0);
+        let replacement = ledger.insert(&mut slots, 0x2000, 1, 1, 0, false).unwrap();
+        assert_ne!(replacement, token);
+        assert_eq!(ledger.cached_gpu(&slots, replacement, 0), 0);
+    }
 
     #[test]
     fn insert_charges_only_what_the_caller_asks_for() {
