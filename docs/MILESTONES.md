@@ -51,8 +51,8 @@ reaches the same parity as 580.
 #1136, #1178).
 
 **Exit criteria.** Each of GB202, GB203 and GB205 has its own recorded evidence for GSP-RM boot, MMU format 3
-mappings and `vkCreateDevice`/CUDA without the format-2 page-table fault; a single chip's report does not satisfy
-the family row, and the matrix row stops saying "partial" only when all three are recorded.
+mappings, `vkCreateDevice` and a CUDA round trip without the format-2 page-table fault; a single chip's report does
+not satisfy the family row, and the matrix row stops saying "partial" only when all three are recorded.
 
 ## M5 - Display/desktop daily driver
 
@@ -61,15 +61,16 @@ PRIME, fbcon handover, suspend/resume, without Xid.
 
 **Exit criteria.** The display column of the field reports shows KMS modes, vblank, PRIME, fbcon handover and
 suspend/resume, plus a full session (compositor + game/video) with no Xid, on at least two architectures, with no
-stock-driver fallback.
+stock-driver fallback. The evidence is recorded in the field-report issue (captures and kernel lines) and the
+corresponding rows of `docs/PARITY_AND_UNLOCKS.md` are updated from the report.
 
 ## M6 - Validation and release hygiene
 
 **Target.** The 36-step gate, the kernel-object gate and the VM tests are the only release gate; no merge lands
 without an automated review on the head.
 
-**Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware; the AGENTS.md §3 merge gate is
-followed for every merge in a milestone.
+**Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware for every release candidate, not
+just once in the milestone; the AGENTS.md §3 merge gate is followed for every merge in a milestone.
 
 ## Current status
 
