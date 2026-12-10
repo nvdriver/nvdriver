@@ -233,6 +233,8 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
         }
         map->seg_count = seg_count;
     }
+    map->io_phys = io_phys;
+    map->io_bytes = io_bytes;
     if (nv_rs_rmapi_eager_wc_reserve(map)) {
         kfree(map->ends);
         kfree(map->segs);
@@ -263,8 +265,6 @@ static int nv_rs_rmapi_eager_vma_setup(struct file *file, struct vm_area_struct 
     map->generation = generation;
     map->pgoff = nv_rs_rmapi_plat_io_next_pgoff;
     nv_rs_rmapi_plat_io_next_pgoff += pages;
-    map->io_phys = io_phys;
-    map->io_bytes = io_bytes;
     list_add_tail(&map->link, &nv_rs_rmapi_plat_io_vmas);
     mutex_unlock(&nv_rs_rmapi_plat_io_lock);
     vma->vm_pgoff = map->pgoff;

@@ -149,10 +149,12 @@ static bool nv_rs_rmapi_io_node_live(int gpu, unsigned int generation)
 
 static int nv_rs_mock_wc_reserved;
 static int nv_rs_mock_wc_freed;
+static unsigned long long nv_rs_mock_wc_last_base;
+static unsigned long long nv_rs_mock_wc_last_size;
 static int arch_io_reserve_memtype_wc(unsigned long long base, unsigned long long size)
 {
-    (void)base;
-    (void)size;
+    nv_rs_mock_wc_last_base = base;
+    nv_rs_mock_wc_last_size = size;
     nv_rs_mock_wc_reserved++;
     return 0;
 }
@@ -262,6 +264,7 @@ static void test_eager_pci_vma_revocation(void)
     wc_freed_before = nv_rs_mock_wc_freed;
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 9, 0x17000000, 0x2000, NULL, 0) == 0);
     assert(nv_rs_mock_wc_reserved == wc_reserved_before + 1);
+    assert(nv_rs_mock_wc_last_base == 0x17000000ULL && nv_rs_mock_wc_last_size == 0x2000);
     assert(vma.vm_ops == &nv_rs_rmapi_plat_io_vm_operations);
     assert(vma.vm_private_data != NULL);
     assert(vma.vm_pgoff >= (1UL << 20));
@@ -310,6 +313,7 @@ static void test_eager_scatter_faults(void)
     wc_freed_before = nv_rs_mock_wc_freed;
     assert(nv_rs_rmapi_eager_vma_setup(&f, &vma, 0, 10, 0, 0x2000, segs, 2) == 0);
     assert(nv_rs_mock_wc_reserved == wc_reserved_before + 2);
+    assert(nv_rs_mock_wc_last_base == 0x17004000ULL && nv_rs_mock_wc_last_size == 0x1000);
 
     /* Page 1 belongs to the second segment; the cumulative-end search must pick it. */
     vmf = (struct vm_fault){ .vma = &vma, .address = vma.vm_start + PAGE_SIZE, .pgoff = vma.vm_pgoff + 1 };
