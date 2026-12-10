@@ -69,6 +69,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      # Several offline checks compile Rust fixtures with the pinned toolchain,
+      # so the matrix needs it even though the gate itself is python-only.
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc --version
+      - name: Install python dependencies of the offline checks
+        run: python3 -m pip install --disable-pip-version-check pyyaml
       - name: unittest discover tests/offline
         run: python3 -m unittest discover -s tests/offline -p 'test_*.py' -v
 
