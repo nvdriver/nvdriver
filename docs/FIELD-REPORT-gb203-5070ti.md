@@ -137,10 +137,13 @@ the session the card was on stock 590.48.01.
 ## Gaps
 
 1. **Which boot path GB203 should use.** With `ga10x_gsp=1` the runtime boots
-   the 580 ga10x image and ignores `gsp_abi`; with `ga10x_gsp=0` the
-   `gsp_bringup` path wants the per-chip GB20x FSP/FMC files. Both paths exist
-   in the driver, only the first was booted end-to-end, and which one stock
-   580.178.04 uses for GB203 needs REA evidence, not a default.
+   the 580 ga10x image and ignores `gsp_abi`, but on GB203 that path still goes
+   through the GB20x booter stage: `bootloader_load` reads
+   `nvidia/gb202/gsp/bootloader-580.bin` and `fsp_boot` sends the FMC boot
+   message from `nvidia/gb202/gsp/fmc-580.bin`, so the default run needs both
+   files as well. The `-ENOENT` below was seen on the `gsp_bringup` path before
+   they were staged. Which path stock 580.178.04 uses for GB203 needs REA
+   evidence, not a default.
 2. **NVML.** With `compat_chardev_major=Y` and the stock modules unloaded,
    `/proc/driver/nvidia` exists (including `capabilities/mig/{config,monitor}`,
    which the stock 590 driver also exposes on this card) and NVML opens
@@ -172,12 +175,14 @@ Rust setup is `docs/INSTALL.md` Step 2: the pinned `1.100.0` toolchain with
 
 ```sh
 # deps: gcc make clang llvm kernel-devel elfutils-libelf-devel openssl-devel bc
-# sanitizer runtimes for the offline gate: libasan libubsan
-make modules && sh tools/validate_all.sh --offline
+# offline gate also needs busybox, cpio and qemu-system-x86_64 for the guest
+# images; sanitizer runtimes: libasan libubsan
+make modules && sh tools/validate_all.sh
 # stage firmware from the 580.178.04 .run (see above)
 sudo systemctl stop plasmalogin
-# wait until this prints nothing (a stopped login manager needs a moment):
-sudo fuser /dev/nvidia* /dev/dri/card0
+# wait until this prints nothing (a stopped login manager needs a moment); add
+# the target GPU's render node (for example /dev/dri/renderD128) if it has one:
+sudo fuser /dev/nvidia* /dev/dri/card0 /dev/dri/renderD*
 sudo udevadm settle --timeout=10
 sudo udevadm control --stop-exec-queue
 # detach the stock module without unloading it; udev must not re-bind it
