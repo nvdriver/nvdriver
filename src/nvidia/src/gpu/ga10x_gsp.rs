@@ -1084,6 +1084,21 @@ impl FbLayout {
         Ok(())
     }
 
+    /// Stock board exception for CLOCK_BOOST: GA100 `10de:20bb` with
+    /// subsystem `10de:14a1` clears bBootGspRmWithBoostClocks before
+    /// filling WPR metadata (580.178.04 kernel_gsp_tu102.c:855-861).
+    pub fn boost_clocks_for_board(
+        vendor: u16,
+        device: u16,
+        subsystem_vendor: u16,
+        subsystem_device: u16,
+    ) -> bool {
+        !(vendor == 0x10de
+            && device == 0x20bb
+            && subsystem_vendor == 0x10de
+            && subsystem_device == 0x14a1)
+    }
+
     /// Fills `m` (zeroed) as the `GspFwWprMeta` for Booter Load, with the system-memory addresses of the radix3
     /// image, the bootloader and the signature (in place: the structure is 256 bytes).
     #[allow(clippy::too_many_arguments)]
@@ -1099,6 +1114,7 @@ impl FbLayout {
         boot_manifest: u64,
         sig: u64,
         sig_len: u64,
+        boost_clocks: bool,
     ) {
         m.magic = crate::gpu::gsp_boot::GSP_FW_WPR_META_MAGIC;
         m.revision = crate::gpu::gsp_boot::GSP_FW_WPR_META_REVISION;
@@ -1125,6 +1141,12 @@ impl FbLayout {
         m.fb_size = self.fb_size;
         m.vga_workspace_offset = self.vga_addr;
         m.vga_workspace_size = self.vga_size;
+        // Stock OpenRM defaults bBootGspRmWithBoostClocks=NV_TRUE
+        // (regkey RmBootGspRmWithBoostClocks), with a board exception
+        // resolved by the caller (see `boost_clocks_for_board`).
+        if boost_clocks {
+            m.flags |= crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        }
     }
 }
 
@@ -2798,8 +2820,17 @@ mod tests {
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
         let mut m = GspFwWprMeta::zeroed();
-        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0, true);
         assert_eq!(m.gsp_fw_wpr_end, 0x9_fec0_0000);
+        assert!(FbLayout::boost_clocks_for_board(
+            0x10de, 0x24dd, 0x1028, 0x0a5c
+        ));
+        assert!(!FbLayout::boost_clocks_for_board(
+            0x10de, 0x20bb, 0x10de, 0x14a1
+        ));
+        assert!(FbLayout::boost_clocks_for_board(
+            0x10de, 0x20bb, 0x10de, 0x14a2
+        ));
         assert_eq!(l.wpr2_end(), m.gsp_fw_wpr_end);
         assert_eq!(m.vga_workspace_offset, 0x9_fff0_0000);
         // a lock above the VGA workspace or at 0 changes nothing
@@ -2815,7 +2846,7 @@ mod tests {
         assert_eq!(l, before);
         // with no cap (Turing, GA10x) the WPR2 end is the old value, align_down(vga_addr, 128 KiB)
         let mut m = GspFwWprMeta::zeroed();
-        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0, true);
         assert_eq!(m.gsp_fw_wpr_end, align_down(l.vga_addr, 0x2_0000));
     }
 

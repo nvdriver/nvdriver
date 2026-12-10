@@ -85,6 +85,8 @@ pub struct Event {
     pub nonstall: bool,
     /// GPU id of `source`, cached at event construction so IRQ dispatch never scans `GpuClasses`.
     pub gpu_id: u32,
+    /// Cached slot index into `Table::os` for O(1) lookup (`u32::MAX` when unused).
+    pub os_slot: u32,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -183,11 +185,31 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
+        self.record_with_slot(client, fd).map(|(_, record)| record)
+    }
+    fn record_with_slot(&self, client: u32, fd: u32) -> Option<(usize, OsEvent)> {
+        self.os.iter().enumerate().find_map(|(idx, slot)| {
+            let record = (*slot)?;
+            (record.client == client && record.fd == fd).then_some((idx, record))
+        })
+    }
+
+    /// O(1) lookup of the OS event file pointer for `event`, verified against its serial.
+    #[inline]
+    pub fn os_file_for_event(&self, event: &Event) -> Option<u64> {
+        if event.record == 0 {
+            return None;
+        }
+        if let Some(o) = self.os.get(event.os_slot as usize) {
+            if o.serial == event.record {
+                return Some(o.file);
+            }
+        }
         self.os
             .iter()
             .flatten()
-            .find(|record| record.client == client && record.fd == fd)
-            .copied()
+            .find(|o| o.serial == event.record)
+            .map(|o| o.file)
     }
     pub fn os_event_count(&self) -> usize {
         self.os.iter().flatten().count()
@@ -330,25 +352,25 @@ impl<A: RmAlloc> Table<A> {
         let Some((kind, gpu_id)) = source(source_handle) else {
             return status::INVALID_OBJECT;
         };
-        let (record_serial, callback_fn, callback_arg) = match request.class {
+        let (record_serial, os_slot, callback_fn, callback_arg) = match request.class {
             CLASS_OS_EVENT => {
                 // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
                 let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
-                let Some(record) = u32::try_from(fd)
+                let Some((slot_idx, record)) = u32::try_from(fd)
                     .ok()
-                    .and_then(|fd| self.record(request.client, fd))
+                    .and_then(|fd| self.record_with_slot(request.client, fd))
                 else {
                     return status::OBJECT_NOT_FOUND;
                 };
                 params[16..24].copy_from_slice(&record.serial.to_le_bytes());
-                (record.serial, 0, 0)
+                (record.serial, slot_idx as u32, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
                 let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
                 if func == 0 {
                     return status::INVALID_ARGUMENT;
                 }
-                (0, func, 0)
+                (0, u32::MAX, func, 0)
             }
             CLASS_KERNEL_CALLBACK_EX => {
                 let Some((func, arg)) = request.kernel_cb_ex else {
@@ -357,7 +379,7 @@ impl<A: RmAlloc> Table<A> {
                 if func == 0 {
                     return status::INVALID_ARGUMENT;
                 }
-                (0, func, arg)
+                (0, u32::MAX, func, arg)
             }
             _ => return status::INVALID_CLASS,
         };
@@ -385,6 +407,7 @@ impl<A: RmAlloc> Table<A> {
             callback_arg,
             nonstall,
             gpu_id,
+            os_slot,
         });
         status::OK
     }

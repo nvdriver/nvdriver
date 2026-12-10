@@ -2340,6 +2340,45 @@ pub trait OsMemory {
     ) -> Result<u32, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Retains an opaque lockless kernel-mapping handle for hot-path semaphore reads/writes,
+    /// returning `0` when unsupported or unavailable. Must be paired with [`Self::release_kernel_status_ptr`].
+    fn retain_kernel_status_ptr(&mut self, _gpu: u32, _pages: OsToken) -> u64 {
+        0
+    }
+    /// Releases a handle previously returned by [`Self::retain_kernel_status_ptr`].
+    fn release_kernel_status_ptr(&mut self, _handle: u64) {}
+    /// Lockless fast path for [`Self::kernel_read_u64_status`] when a retained `handle` is held;
+    /// falls back to the locked token lookup when `handle == 0` or a DMA unmap/sync is active.
+    fn fast_read_u64_status(
+        &mut self,
+        gpu: u32,
+        _handle: u64,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u64, NvStatus> {
+        self.kernel_read_u64_status(gpu, pages, offset)
+    }
+    /// Lockless fast path for [`Self::kernel_read_u32_status`] when a retained `handle` is held.
+    fn fast_read_u32_status(
+        &mut self,
+        gpu: u32,
+        _handle: u64,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u32, NvStatus> {
+        self.kernel_read_u32_status(gpu, pages, offset)
+    }
+    /// Lockless fast path for [`Self::kernel_write`] when a retained `handle` is held.
+    fn fast_write(
+        &mut self,
+        gpu: u32,
+        _handle: u64,
+        pages: OsToken,
+        offset: u64,
+        bytes: &[u8],
+    ) -> NvStatus {
+        self.kernel_write(gpu, pages, offset, bytes)
+    }
     /// Kernel-mode `NvRmMapMemory` (`NVOS33`) for BAR0 registers: `ioremap` and return kernel VA.
     fn kernel_map_register(
         &mut self,

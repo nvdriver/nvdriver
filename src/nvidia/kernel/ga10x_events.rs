@@ -136,7 +136,13 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
             unsafe { nv_rs_rmapi_engine_events_later() };
             return;
         }
-        ga10x_gsp::sleep_us(75);
+        if tries <= 8 {
+            ga10x_gsp::busy_us(1);
+        } else if tries <= 32 {
+            ga10x_gsp::sleep_us(15);
+        } else {
+            ga10x_gsp::sleep_us(75);
+        }
     }
 }
 

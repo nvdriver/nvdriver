@@ -126,6 +126,30 @@ unsafe extern "C" {
         offset: u64,
         val_out: *mut u32,
     ) -> u32;
+    fn nv_rs_rmapi_fast_mem_retain(token: u64) -> u64;
+    fn nv_rs_rmapi_fast_mem_release(fast_handle: u64);
+    fn nv_rs_rmapi_fast_read_u64(
+        gpu_id: u32,
+        fast_handle: u64,
+        token: u64,
+        offset: u64,
+        val_out: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_fast_read_u32(
+        gpu_id: u32,
+        fast_handle: u64,
+        token: u64,
+        offset: u64,
+        val_out: *mut u32,
+    ) -> u32;
+    fn nv_rs_rmapi_fast_write(
+        gpu_id: u32,
+        fast_handle: u64,
+        token: u64,
+        offset: u64,
+        bytes: *const u8,
+        length: usize,
+    ) -> u32;
     fn nv_rs_rmapi_os_kernel_unmap_io(address: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_map_pascal_userd(
@@ -704,6 +728,61 @@ impl OsMemory for KernelOs {
         match unsafe { nv_rs_rmapi_os_kernel_read_u32_status(gpu, pages, offset, &mut val) } {
             0 => Ok(val),
             error => Err(NvStatus(error)),
+        }
+    }
+    fn retain_kernel_status_ptr(&mut self, _gpu: u32, pages: OsToken) -> u64 {
+        unsafe { nv_rs_rmapi_fast_mem_retain(pages) }
+    }
+    fn release_kernel_status_ptr(&mut self, handle: u64) {
+        if handle != 0 {
+            unsafe { nv_rs_rmapi_fast_mem_release(handle) };
+        }
+    }
+    fn fast_read_u64_status(
+        &mut self,
+        gpu: u32,
+        handle: u64,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u64, NvStatus> {
+        let mut val = 0u64;
+        match unsafe { nv_rs_rmapi_fast_read_u64(gpu, handle, pages, offset, &mut val) } {
+            0 => Ok(val),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn fast_read_u32_status(
+        &mut self,
+        gpu: u32,
+        handle: u64,
+        pages: OsToken,
+        offset: u64,
+    ) -> Result<u32, NvStatus> {
+        let mut val = 0u32;
+        match unsafe { nv_rs_rmapi_fast_read_u32(gpu, handle, pages, offset, &mut val) } {
+            0 => Ok(val),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn fast_write(
+        &mut self,
+        gpu: u32,
+        handle: u64,
+        pages: OsToken,
+        offset: u64,
+        bytes: &[u8],
+    ) -> NvStatus {
+        const MAX_RETRIES: u32 = 20;
+        let mut attempt = 0u32;
+        loop {
+            let st = NvStatus(unsafe {
+                nv_rs_rmapi_fast_write(gpu, handle, pages, offset, bytes.as_ptr(), bytes.len())
+            });
+            if st != status::BUSY_RETRY || attempt >= MAX_RETRIES {
+                return st;
+            }
+            attempt += 1;
+            unsafe { nv_rs_rmapi_os_sleep_us(50) };
         }
     }
     fn kernel_map_register(&mut self, gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {

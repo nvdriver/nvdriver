@@ -373,6 +373,50 @@ static bool nv_rs_ga10x_is_primary(struct pci_dev *pdev)
 #endif
 }
 
+#if defined(CONFIG_ACPI) && defined(CONFIG_X86)
+/* Stock _acpiCacheMethodData mux fill (acpi_common.c) via nv_acpi_mux_method
+ * (nv-acpi.c): MXDM/MXDS are ACPI methods on the child device whose _ADR is
+ * the DOD acpiId, taking one integer argument (0 from the cache fill) and
+ * returning an integer. MXID is an os_stubs.c NOT_SUPPORTED stub on Linux. */
+static u32 nv_rs_ga10x_acpi_mux_method(acpi_handle handle, u32 acpi_id,
+                                       const char *method, u32 *out)
+{
+    acpi_handle child = NULL, mux_handle = NULL;
+    struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object arg = { ACPI_TYPE_INTEGER };
+    struct acpi_object_list input = { 1, &arg };
+    acpi_status ast;
+
+    *out = 0;
+    while (acpi_get_next_object(ACPI_TYPE_DEVICE, handle, child, &child) == AE_OK && child) {
+        unsigned long long adr = 0;
+        if (ACPI_SUCCESS(acpi_evaluate_integer(child, "_ADR", NULL, &adr)) &&
+            adr == acpi_id) {
+            mux_handle = child;
+            break;
+        }
+    }
+    if (!mux_handle)
+        return 0xffffu; /* NV_ERR_GENERIC */
+    arg.integer.type = ACPI_TYPE_INTEGER;
+    arg.integer.value = 0;
+    ast = acpi_evaluate_object(mux_handle, (acpi_string)method, &input, &output);
+    if (ACPI_FAILURE(ast))
+        return 0xffffu;
+    if (!output.pointer)
+        return 0xffffu;
+    {
+        union acpi_object *obj = output.pointer;
+        bool ok = obj->type == ACPI_TYPE_INTEGER;
+
+        if (ok)
+            *out = (u32)obj->integer.value; /* an integer zero is a valid result */
+        kfree(output.pointer);
+        return ok ? 0 : 0xffffu;
+    }
+}
+#endif
+
 void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len);
 void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
 {
@@ -439,6 +483,35 @@ void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
             memcpy(sysinfo + 0x0a4, &dod_status, sizeof(dod_status));
             memcpy(sysinfo + 0x0a8, &dod_len, sizeof(dod_len));
 
+            /* muxMethodData at 0x0f8: { tableLen(4), mode/part/state tables of
+             * 16 x { acpiId, mode, status } (12 each) } ending at caps 0x33c.
+             * Stock fills it per DOD id (MXDM/MXID/MXDS); leaving it zeroed
+             * tells GSP-RM no display has mux state. */
+            if (dod_status == 0) {
+                u32 table_len = dod_len / 4, i;
+
+                if (table_len > 16)
+                    table_len = 16;
+                memcpy(sysinfo + 0x0f8, &table_len, sizeof(table_len));
+                for (i = 0; i < table_len; i++) {
+                    u32 id, mode = 0, state = 0, st, mxdm_st, mxds_st;
+                    memcpy(&id, sysinfo + 0x0ac + i * 4, sizeof(id));
+                    st = mxdm_st = nv_rs_ga10x_acpi_mux_method(handle, id, "MXDM", &mode);
+                    memcpy(sysinfo + 0x0fc + i * 12, &id, 4);
+                    memcpy(sysinfo + 0x100 + i * 12, &mode, 4);
+                    memcpy(sysinfo + 0x104 + i * 12, &st, 4);
+                    st = 0x56u; /* MXID: NV_ERR_NOT_SUPPORTED stub, mode 0 */
+                    mode = 0;
+                    memcpy(sysinfo + 0x1bc + i * 12, &id, 4);
+                    memcpy(sysinfo + 0x1c0 + i * 12, &mode, 4);
+                    memcpy(sysinfo + 0x1c4 + i * 12, &st, 4);
+                    st = mxds_st = nv_rs_ga10x_acpi_mux_method(handle, id, "MXDS", &state);
+                    memcpy(sysinfo + 0x27c + i * 12, &id, 4);
+                    memcpy(sysinfo + 0x280 + i * 12, &state, 4);
+                    memcpy(sysinfo + 0x284 + i * 12, &st, 4);
+                }
+            }
+
             /* jtMethodData at 0x0ec: { status(4), jtCaps(4), jtRevId(2), bSBIOSCaps(1) } */
             in_buf = 0;
             argv4.buffer.type = ACPI_TYPE_BUFFER;
@@ -480,12 +553,127 @@ void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *pci, u8 *sysinfo, u32 len)
             }
             memcpy(sysinfo + 0x33c, &opt_status, sizeof(opt_status));
 
+            /* GspSystemInfo.bSystemHasMux (0x88) stays 0: stock OpenRM
+             * never assigns pGpu->bSystemHasMux on Linux, so stock sends 0
+             * even with muxMethodData filled. Setting 1 forces GSP-RM AUX
+             * brightness mode and breaks panel PWM brightness (GA104M). */
             dev_info(&pdev->dev,
                      "ga10x: ACPI sysinfo: primary=%u dod=%x(n=%u) jt=%x(caps=%x) opt=%x(caps=%x)\n",
                      primary, dod_status, dod_len / 4, jt_status, jt_caps, opt_status, opt_caps);
         }
     }
 #endif
+}
+
+/* Stock kdispInitBrightcStateLoad (kern_disp.c): the host evaluates the ACPI
+ * _DSM GETBACKLIGHT generic subfunction (NBCI/NVHG subfunction 0x14, rev
+ * 0x102; NBCI first in dsmOrderOfPrecedenceList, acpi_common.c) and sends the
+ * returned backlight table to GSP-RM in NV2080_CTRL_CMD_INTERNAL_INIT_BRIGHTC
+ * _STATE_LOAD (0x20800ac6). Without it GSP-RM's brightc state is unloaded and
+ * NV0073 GET/SET_BACKLIGHT_BRIGHTNESS (0x730291/2) answer NOT_SUPPORTED, so
+ * modeset registers no /sys/class/backlight device. This is not _BCL/_BCM
+ * (osCallACPI_BCL is a NOT_SUPPORTED stub with no caller in 580.178.04) and
+ * not a GspSystemInfo.acpiMethodData field (that struct is bValid/DOD/JT/mux/
+ * caps only). Returns an NV_STATUS (0, 0x56 NOT_SUPPORTED, 0xffff GENERIC);
+ * *len is the extracted table size, *which 1=NBCI, 2=NVHG, 0=none. */
+#if defined(CONFIG_ACPI) && defined(CONFIG_X86)
+/* nv_acpi_extract_object (nv-acpi.c): flatten integer/buffer/package. */
+static u32 nv_rs_ga10x_acpi_extract(const union acpi_object *obj, u8 *out,
+                                    u32 cap, u32 *len, unsigned int depth)
+{
+    u32 i, n;
+
+    *len = 0;
+    if (!obj || depth > 8)
+        return 0xffffu;
+    switch (obj->type) {
+    case ACPI_TYPE_INTEGER:
+        n = (obj->integer.value & ~0xffffffffULL) ? 8u : 4u;
+        if (cap < n)
+            return 0xffffu;
+        memcpy(out, &obj->integer.value, n);
+        *len = n;
+        return 0;
+    case ACPI_TYPE_BUFFER:
+        if (!obj->buffer.pointer || cap < obj->buffer.length)
+            return 0xffffu;
+        memcpy(out, obj->buffer.pointer, obj->buffer.length);
+        *len = obj->buffer.length;
+        return 0;
+    case ACPI_TYPE_PACKAGE:
+        if (obj->package.count && !obj->package.elements)
+            return 0xffffu;
+        for (i = 0; i < obj->package.count; i++) {
+            u32 elen = 0, st;
+
+            st = nv_rs_ga10x_acpi_extract(&obj->package.elements[i],
+                                          out + *len, cap - *len, &elen,
+                                          depth + 1);
+            if (st)
+                return st;
+            *len += elen;
+        }
+        return 0;
+    case ACPI_TYPE_ANY:
+        return 0;
+    default:
+        return 0x56u;
+    }
+}
+#endif
+
+u32 nv_rs_ga10x_acpi_getbacklight(struct nv_rs_pci *pci, u8 *out, u32 cap,
+                                  u32 *len, u32 *which);
+u32 nv_rs_ga10x_acpi_getbacklight(struct nv_rs_pci *pci, u8 *out, u32 cap,
+                                  u32 *len, u32 *which)
+{
+    if (len)
+        *len = 0;
+    if (which)
+        *which = 0;
+#if defined(CONFIG_ACPI) && defined(CONFIG_X86)
+    {
+        struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
+        acpi_handle handle = pdev ? ACPI_HANDLE(&pdev->dev) : NULL;
+        static const guid_t nbci_guid = GUID_INIT(
+            0xD4A50B75u, 0x65C7u, 0x46F7u,
+            0xBFu, 0xB7u, 0x41u, 0x51u, 0x4Cu, 0xEAu, 0x02u, 0x44u);
+        static const guid_t nvhg_guid = GUID_INIT(
+            0x9D95A0A0u, 0x0060u, 0x4D48u,
+            0xB3u, 0x4Du, 0x7Eu, 0x5Fu, 0xEAu, 0x12u, 0x9Fu, 0xD4u);
+        const guid_t *guids[2] = { &nbci_guid, &nvhg_guid };
+        unsigned int i;
+
+        if (!handle || !out || !len || !which || !cap)
+            return 0x56u;
+        for (i = 0; i < ARRAY_SIZE(guids); i++) {
+            union acpi_object argv4;
+            union acpi_object *obj;
+            u32 in_buf = 0, st;
+
+            /* stock checkDsmCall: only a GUID whose supported-functions
+             * list advertises subfunction 0x14 is called */
+            if (!acpi_check_dsm(handle, guids[i], 0x102u, BIT_ULL(0x14)))
+                continue;
+            argv4.buffer.type = ACPI_TYPE_BUFFER;
+            argv4.buffer.length = sizeof(in_buf);
+            argv4.buffer.pointer = (u8 *)&in_buf;
+            obj = acpi_evaluate_dsm(handle, guids[i], 0x102u, 0x14u, &argv4);
+            if (!obj)
+                continue;
+            st = nv_rs_ga10x_acpi_extract(obj, out, cap, len, 0);
+            ACPI_FREE(obj);
+            if (st == 0 && *len) {
+                *which = i + 1;
+                dev_info(&pdev->dev, "ga10x: ACPI GETBACKLIGHT %s len=%u\n",
+                         i ? "NVHG" : "NBCI", *len);
+                return 0;
+            }
+            *len = 0;
+        }
+    }
+#endif
+    return 0x56u; /* NV_ERR_NOT_SUPPORTED, as stock passes in status */
 }
 
 int nv_rs_ga10x_cfg_read32(struct nv_rs_pci *pci, u32 offset, u32 *value);

@@ -3416,6 +3416,17 @@ impl Ga10xGsp {
             };
         } else {
             let layout = &self.layout;
+            let mut info = PciInfo::default();
+            let boost_clocks = if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } == 0 {
+                fw::FbLayout::boost_clocks_for_board(
+                    info.vendor,
+                    info.device,
+                    info.subsystem_vendor,
+                    info.subsystem_device,
+                )
+            } else {
+                true
+            };
             layout.fill_wpr_meta(
                 &mut self.wpr,
                 radix3,
@@ -3427,6 +3438,7 @@ impl Ga10xGsp {
                 manifest,
                 sig,
                 sig_len,
+                boost_clocks,
             );
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };

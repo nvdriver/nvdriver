@@ -941,6 +941,7 @@ struct nv_rs_rmapi_alloc {
  * teardown, final-release unmaps, and failed new-batch rollbacks. */
 static u64 nv_rs_rmapi_total_atomic_pins;
 static u32 nv_rs_rmapi_total_pending_dma_unmaps;
+static atomic_t nv_rs_rmapi_total_pending_dma_unmaps_atomic = ATOMIC_INIT(0);
 static bool nv_rs_rmapi_pending_unmap_had_busy;
 static LIST_HEAD(nv_rs_rmapi_pending_unmap_list);
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_pending_unmap_wq);
@@ -2122,6 +2123,12 @@ u32 nv_rs_rmapi_os_kernel_video_phys(u32 gpu_id, u64 offset, u64 length, u64 *ph
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out);
 u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64 *val_out);
 u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32 *val_out);
+u64 nv_rs_rmapi_fast_mem_retain(u64 token);
+void nv_rs_rmapi_fast_mem_release(u64 fast_handle);
+u32 nv_rs_rmapi_fast_read_u64(u32 gpu_id, u64 fast_handle, u64 token, u64 offset, u64 *val_out);
+u32 nv_rs_rmapi_fast_read_u32(u32 gpu_id, u64 fast_handle, u64 token, u64 offset, u32 *val_out);
+u32 nv_rs_rmapi_fast_write(u32 gpu_id, u64 fast_handle, u64 token, u64 offset,
+                           const u8 *bytes, size_t length);
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address);
 void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
@@ -2469,13 +2476,18 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
         dm->pending_owner_alloc = alloc;
         list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
         nv_rs_rmapi_total_pending_dma_unmaps++;
+        atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic,
+                   (int)nv_rs_rmapi_total_pending_dma_unmaps);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         nv_rs_rmapi_dma_map_unmap_hw(dm, unmap_attrs);
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         list_del_init(&dm->pending_unmap_node);
         dm->pending_owner_alloc = NULL;
-        if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
+        if (nv_rs_rmapi_total_pending_dma_unmaps > 0) {
             nv_rs_rmapi_total_pending_dma_unmaps--;
+            atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic,
+                       (int)nv_rs_rmapi_total_pending_dma_unmaps);
+        }
         if (nv_rs_rmapi_pending_unmap_had_busy) {
             nv_rs_rmapi_pending_unmap_had_busy = false;
             kick_events = true;
@@ -2573,6 +2585,8 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
             dm->pending_owner_alloc = alloc;
             list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
             nv_rs_rmapi_total_pending_dma_unmaps++;
+            atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic,
+                       (int)nv_rs_rmapi_total_pending_dma_unmaps);
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (publish) {
@@ -2582,8 +2596,11 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
             mutex_lock(&nv_rs_rmapi_alloc_lock);
             list_del_init(&dm->pending_unmap_node);
             dm->pending_owner_alloc = NULL;
-            if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
+            if (nv_rs_rmapi_total_pending_dma_unmaps > 0) {
                 nv_rs_rmapi_total_pending_dma_unmaps--;
+                atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic,
+                           (int)nv_rs_rmapi_total_pending_dma_unmaps);
+            }
             if (nv_rs_rmapi_pending_unmap_had_busy) {
                 nv_rs_rmapi_pending_unmap_had_busy = false;
                 kick_events = true;
@@ -2637,6 +2654,8 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
                 dm->pending_owner_alloc = alloc;
                 list_add(&dm->pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
                 nv_rs_rmapi_total_pending_dma_unmaps++;
+                atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic,
+                           (int)nv_rs_rmapi_total_pending_dma_unmaps);
             }
             /* When retention fails (final release already removed the allocation slot and
              * `nv_rs_rmapi_alloc_destroy` is about to drain), keep `nv_rs_rmapi_alloc_lock`
@@ -2669,8 +2688,11 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
             if (publish) {
                 list_del_init(&dm->pending_unmap_node);
                 dm->pending_owner_alloc = NULL;
-                if (nv_rs_rmapi_total_pending_dma_unmaps > 0)
+                if (nv_rs_rmapi_total_pending_dma_unmaps > 0) {
                     nv_rs_rmapi_total_pending_dma_unmaps--;
+                    atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic,
+                               (int)nv_rs_rmapi_total_pending_dma_unmaps);
+                }
                 if (nv_rs_rmapi_pending_unmap_had_busy) {
                     nv_rs_rmapi_pending_unmap_had_busy = false;
                     kick_events = true;
@@ -4151,8 +4173,10 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
                     .filter_gpu = true,
                     .dir = DMA_BIDIRECTIONAL,
                 };
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
-                nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, false);
+                if (nv_rs_dma_reg_has_any_needs_sync()) {
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                    nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, false);
+                }
                 if (length == 4 && (offset & 3) == 0) {
                     u32 v;
                     memcpy(&v, bytes, sizeof(v));
@@ -4166,8 +4190,10 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
                 } else {
                     memcpy((u8 *)alloc->kernel + offset, bytes, length);
                 }
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
-                nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, true);
+                if (nv_rs_dma_reg_has_any_needs_sync()) {
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);
+                    nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, true);
+                }
             }
         }
     }
@@ -4232,8 +4258,10 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
                  * because on bounced (SWIOTLB) DMA_BIDIRECTIONAL mappings that copies the
                  * CPU shadow buffer back over the bounce buffer and can revert concurrent
                  * GPU writes in the read range. */
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
-                nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, false);
+                if (nv_rs_dma_reg_has_any_needs_sync()) {
+                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                    nv_rs_rmapi_sync_bounced_range_locked(alloc, &sync_ctx, false);
+                }
                 memcpy(bytes, (const u8 *)alloc->kernel + offset, length);
             }
         }
@@ -7457,8 +7485,10 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu_id, u64 token, u64 offset, u64
                         .filter_gpu = gpu_id != 0,
                         .dir = DMA_BIDIRECTIONAL,
                     };
-                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
-                    nv_rs_rmapi_sync_bounced_page_locked(alloc, &sync_ctx, offset, 8, false);
+                    if (nv_rs_dma_reg_has_any_needs_sync()) {
+                        nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                        nv_rs_rmapi_sync_bounced_page_locked(alloc, &sync_ctx, offset, 8, false);
+                    }
                     *val_out = READ_ONCE(*(volatile u64 *)((u8 *)alloc->kernel + offset));
                 }
             }
@@ -7503,8 +7533,10 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32
                         .filter_gpu = gpu_id != 0,
                         .dir = DMA_BIDIRECTIONAL,
                     };
-                    nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
-                    nv_rs_rmapi_sync_bounced_page_locked(alloc, &sync_ctx, offset, 4, false);
+                    if (nv_rs_dma_reg_has_any_needs_sync()) {
+                        nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_cpu, &sync_ctx);
+                        nv_rs_rmapi_sync_bounced_page_locked(alloc, &sync_ctx, offset, 4, false);
+                    }
                     *val_out = READ_ONCE(*(volatile u32 *)((u8 *)alloc->kernel + offset));
                 }
             }
@@ -7521,6 +7553,88 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu_id, u64 token, u64 offset, u32
 u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out)
 {
     return nv_rs_rmapi_os_kernel_read_u64_status(0, token, offset, val_out);
+}
+
+/* Retain a pinned kernel mapping handle for hot-path semaphore reads/writes. */
+u64 nv_rs_rmapi_fast_mem_retain(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct nv_rs_rmapi_alloc *retained = NULL;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc && !alloc->external_dma && nv_rs_rmapi_alloc_ensure_kernel_locked(alloc) == 0)
+        retained = nv_rs_alloc_reg_retain(token);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return (u64)(uintptr_t)retained;
+}
+
+void nv_rs_rmapi_fast_mem_release(u64 fast_handle)
+{
+    if (fast_handle)
+        nv_rs_rmapi_alloc_put((struct nv_rs_rmapi_alloc *)(uintptr_t)fast_handle);
+}
+
+u32 nv_rs_rmapi_fast_read_u64(u32 gpu_id, u64 fast_handle, u64 token, u64 offset, u64 *val_out)
+{
+    if (likely(fast_handle && val_out && !(offset & 7) &&
+               atomic_read(&nv_rs_rmapi_total_pending_dma_unmaps_atomic) == 0 &&
+               !nv_rs_dma_reg_has_any_needs_sync())) {
+        struct nv_rs_rmapi_alloc *alloc = (struct nv_rs_rmapi_alloc *)(uintptr_t)fast_handle;
+        void *k = READ_ONCE(alloc->kernel);
+        u64 total = alloc->count << PAGE_SHIFT;
+
+        if (likely(k && offset <= total && 8 <= total - offset)) {
+            *val_out = READ_ONCE(*(volatile u64 *)((u8 *)k + offset));
+            return 0;
+        }
+    }
+    return nv_rs_rmapi_os_kernel_read_u64_status(gpu_id, token, offset, val_out);
+}
+
+u32 nv_rs_rmapi_fast_read_u32(u32 gpu_id, u64 fast_handle, u64 token, u64 offset, u32 *val_out)
+{
+    if (likely(fast_handle && val_out && !(offset & 3) &&
+               atomic_read(&nv_rs_rmapi_total_pending_dma_unmaps_atomic) == 0 &&
+               !nv_rs_dma_reg_has_any_needs_sync())) {
+        struct nv_rs_rmapi_alloc *alloc = (struct nv_rs_rmapi_alloc *)(uintptr_t)fast_handle;
+        void *k = READ_ONCE(alloc->kernel);
+        u64 total = alloc->count << PAGE_SHIFT;
+
+        if (likely(k && offset <= total && 4 <= total - offset)) {
+            *val_out = READ_ONCE(*(volatile u32 *)((u8 *)k + offset));
+            return 0;
+        }
+    }
+    return nv_rs_rmapi_os_kernel_read_u32_status(gpu_id, token, offset, val_out);
+}
+
+u32 nv_rs_rmapi_fast_write(u32 gpu_id, u64 fast_handle, u64 token, u64 offset,
+                           const u8 *bytes, size_t length)
+{
+    if (likely(fast_handle && bytes &&
+               atomic_read(&nv_rs_rmapi_total_pending_dma_unmaps_atomic) == 0 &&
+               !nv_rs_dma_reg_has_any_needs_sync())) {
+        struct nv_rs_rmapi_alloc *alloc = (struct nv_rs_rmapi_alloc *)(uintptr_t)fast_handle;
+        void *k = READ_ONCE(alloc->kernel);
+        u64 total = alloc->count << PAGE_SHIFT;
+
+        if (likely(k && alloc->writable && offset <= total && length <= total - offset)) {
+            if (length == 8 && !(offset & 7)) {
+                u64 v;
+                memcpy(&v, bytes, 8);
+                WRITE_ONCE(*(volatile u64 *)((u8 *)k + offset), v);
+                return 0;
+            }
+            if (length == 4 && !(offset & 3)) {
+                u32 v;
+                memcpy(&v, bytes, 4);
+                WRITE_ONCE(*(volatile u32 *)((u8 *)k + offset), v);
+                return 0;
+            }
+        }
+    }
+    return nv_rs_rmapi_os_kernel_write(gpu_id, token, offset, bytes, length);
 }
 
 void nv_rs_rmapi_os_kernel_unmap_io(u64 address)
@@ -8951,8 +9065,8 @@ void nv_rs_rmapi_file_post(u64 owner)
     struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     if (!context)
         return;
-    set_bit(0, &context->events);
-    wake_up_interruptible(&context->wait);
+    if (!test_bit(0, &context->events) && !test_and_set_bit(0, &context->events))
+        wake_up_interruptible(&context->wait);
 }
 
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
@@ -8960,13 +9074,27 @@ void nv_rs_rmapi_file_post(u64 owner)
  * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
  * the number of non-stall events registered on the GPU. */
 #ifndef NV_RS_PCI_TEST_EDU /* the guest test module has no GA10x / GV100 event code */
+static inline bool nv_rs_rmapi_trylock_brief(void)
+{
+    int spin;
+
+    if (mutex_trylock(&nv_rs_rmapi_lock))
+        return true;
+    for (spin = 0; spin < 32; spin++) {
+        cpu_relax();
+        if (!mutex_is_locked(&nv_rs_rmapi_lock) && mutex_trylock(&nv_rs_rmapi_lock))
+            return true;
+    }
+    return false;
+}
+
 int nv_rs_rmapi_engine_events(u32 gpu, u32 mask);
 int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
 {
     extern u32 nv_rs_gpu_events(void *node, u32 gpu, u32 mask);
     int n;
 
-    if (!mutex_trylock(&nv_rs_rmapi_lock))
+    if (!nv_rs_rmapi_trylock_brief())
         return -EBUSY;
     n = nv_rs_rmapi_state ? (int)nv_rs_gpu_events(nv_rs_rmapi_state, gpu, mask) : 0;
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -8993,7 +9121,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
 
-    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
+    if (!nv_rs_rmapi_trylock_brief()) {
         schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
         return;
     }
@@ -9944,6 +10072,7 @@ void nv_rs_rmapi_node_exit(void)
             nv_rs_rmapi_alloc_destroy(rem, charge);
         nv_rs_rmapi_total_atomic_pins = 0;
         nv_rs_rmapi_total_pending_dma_unmaps = 0;
+        atomic_set(&nv_rs_rmapi_total_pending_dma_unmaps_atomic, 0);
         nv_rs_rmapi_pending_unmap_had_busy = false;
         INIT_LIST_HEAD(&nv_rs_rmapi_pending_unmap_list);
         nv_rs_alloc_reg_release_storage();

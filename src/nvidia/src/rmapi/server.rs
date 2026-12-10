@@ -1236,8 +1236,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_CLIENT;
         }
         // _nv056299rm from here on.
-        if descriptor.flags & CLASS_KERNEL_PRIVILEGED != 0
-            || (descriptor.flags & CLASS_PRIVILEGED != 0 && !caller.admin)
+        if (descriptor.flags & CLASS_KERNEL_PRIVILEGED != 0 && !caller.is_kernel())
+            || (descriptor.flags & CLASS_PRIVILEGED != 0 && !caller.admin && !caller.is_kernel())
         {
             return status::INSUFFICIENT_PERMISSIONS;
         }

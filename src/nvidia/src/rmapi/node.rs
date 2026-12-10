@@ -5294,6 +5294,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os_record,
                     order: 0,
                     threshold_pending: false,
+                    semsurf_slot: u32::MAX,
                 };
                 self.classes.register_semsurf_waiter(&rec, waiter, os)
             }

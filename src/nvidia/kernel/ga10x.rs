@@ -34,6 +34,13 @@ unsafe extern "C" {
     fn nv_rs_pci_notify_boot_ended();
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_link_caps(pci: *mut c_void, gpu: *mut u32, root: *mut u32);
+    fn nv_rs_ga10x_acpi_getbacklight(
+        pci: *mut c_void,
+        out: *mut u8,
+        cap: u32,
+        len: *mut u32,
+        which: *mut u32,
+    ) -> u32;
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
@@ -647,6 +654,32 @@ impl Ga10xGpu {
         cmd: u32,
         params: &mut [u8],
     ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_copyback_staged(client, object, cmd, params, false)
+    }
+
+    /// Like [`Self::rm_control_with_copyback_staged`], but a full reply body is copied back
+    /// even when GSP-RM returns an error status. DP wake controls carry their diagnostics
+    /// (`err`, `retryTimeMs`, reply type) in the parameter block on failure; discarding them
+    /// left modeset with `retryTimeMs == 0` on `NV_ERR_NOT_READY`, so it raced link training
+    /// unpaced. `copied_back` then means the reply body was present, success or not.
+    pub fn rm_control_copyback_on_error_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_copyback_staged(client, object, cmd, params, true)
+    }
+
+    fn rm_control_copyback_staged(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        copyback_on_error: bool,
+    ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -665,7 +698,7 @@ impl Ga10xGpu {
         } else {
             0x40
         };
-        let copied_back = st == 0 && len > 0 && n >= h + len;
+        let copied_back = (st == 0 || copyback_on_error) && len > 0 && n >= h + len;
         if copied_back {
             fw::copy(params, &b[h..h + len]);
         }
@@ -1517,6 +1550,82 @@ impl Ga10xGpu {
             u64::from(self.mem.info.engine_caps[0]),
         );
     }
+    /// Stock `kdispInitBrightcStateLoad` (`kern_disp.c:358`, called from
+    /// `kdispStateInitLocked`): evaluate ACPI `_DSM` GETBACKLIGHT on the host
+    /// (`ga10x_adapter.c`) and load the table into GSP-RM with
+    /// `NV2080_CTRL_CMD_INTERNAL_INIT_BRIGHTC_STATE_LOAD` (`0x2080_0ac6`,
+    /// 4104 B on 580/615: status u32, backLightDataSize u16, data[4096] at
+    /// +6). Without this, GSP-RM answers NV0073 GET/SET_BACKLIGHT_BRIGHTNESS
+    /// NOT_SUPPORTED and modeset registers no backlight device. A DSM or
+    /// control failure is logged, not fatal (stock fails display init when
+    /// the control itself fails; keeping the GPU up is the safer test step).
+    #[inline(never)]
+    fn init_brightc(&mut self) {
+        let Ok(mut p) = crate::ga10x_mem::params(4104) else {
+            return;
+        };
+        let b = &mut p.get()[..4104];
+        fw::zero(b);
+        let (mut len, mut which) = (0u32, 0u32);
+        let dsm_status = unsafe {
+            nv_rs_ga10x_acpi_getbacklight(
+                self.pci,
+                b[6..6 + 4096].as_mut_ptr(),
+                4096,
+                &mut len,
+                &mut which,
+            )
+        };
+        if dsm_status != 0 {
+            len = 0;
+        }
+        let _ = fw::wr32(b, 0, dsm_status);
+        b[4..6].copy_from_slice(&(len.min(4096) as u16).to_le_bytes());
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let rc = self.rm_control(c, s, 0x2080_0ac6, b);
+        ga10x_gsp::note(
+            self.pci,
+            b"brightc INIT_BRIGHTC_STATE_LOAD (dsm status, data len, which 1=NBCI 2=NVHG, control status)\0",
+            u64::from(dsm_status),
+            u64::from(len),
+            u64::from(which),
+            u64::from(rc.unwrap_or(u32::MAX)),
+        );
+    }
+    /// Stock display ACPI activation: after the brightc table load,
+    /// CPU-RM tells GSP-RM the host ACPI display subsystem is live with
+    /// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED`
+    /// (`0x2080_0af0`, NULL params, 0 B in the 580/615/620 control
+    /// tables). nvdriver never sent it, so GSP-RM's display ACPI state
+    /// stayed unactivated: a candidate root cause for the GA104M eDP
+    /// panel refusing to wake after modeset's detach powerdown
+    /// (NV_ERR_NOT_READY on link training), currently papered over by
+    /// the opt-in powerOff-train suppression in `gsp_route`. Sent
+    /// unconditionally with the rest of display init; failure is
+    /// logged, not fatal, matching `init_brightc`.
+    ///
+    /// Deliberately NOT sent: `SET_STATIC_EDID_DATA` (`0x2080_0adf`,
+    /// stock `kern_disp.c` `_DDC` per DOD id). Its parameter block is
+    /// 8388 B in every table here but no verified field layout exists
+    /// in this tree, and the DOD acpiId -> RM displayId mapping stock
+    /// uses is likewise unverified; guessing either risks feeding
+    /// GSP-RM a malformed EDID table. The panel EDID already arrives
+    /// over DP AUX (44 successful AUX transactions in boot traces),
+    /// so this is not on the wake path. Revisit only with the exact
+    /// 580.178.04 layout in hand.
+    #[inline(never)]
+    fn display_acpi_activated(&mut self) {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        let rc = self.rm_control(c, s, 0x2080_0af0, &mut []);
+        ga10x_gsp::note(
+            self.pci,
+            b"display ACPI subsystem activated 0x20800af0 (control status)\0",
+            u64::from(rc.unwrap_or(u32::MAX)),
+            0,
+            0,
+            0,
+        );
+    }
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
@@ -1590,6 +1699,10 @@ impl Ga10xGpu {
                     // longer access the region.
                 }
             }
+        }
+        if !self.display_fused_off() {
+            self.init_brightc();
+            self.display_acpi_activated();
         }
         if self.gmc() {
             // the PMGR/CLK/PERF telemetry controls are not in the open 615 headers: their 615 layouts are not

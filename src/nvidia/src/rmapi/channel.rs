@@ -3935,6 +3935,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    pub fn has_pending_xid_notifications(&self) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.pending_xid.is_some() && ch.notifier.is_some())
+    }
+
     /// 0x80170d `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` (24 bytes: numChannels and two
     /// user pointers). `nested` holds the `numChannels` handles the adapter copied in
     /// from `pChannelHandleList`; on return it holds the channel ids to copy out to
