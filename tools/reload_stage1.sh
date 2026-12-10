@@ -21,14 +21,19 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
 if [ "${NV_RS_FORM}" = 580 ]; then
-    STOCK_DIR="/lib/modules/${KVER}/kernel/nvidia-580-open"
-    DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_DIR}/nvidia-modeset.ko" 2>/dev/null || echo 580.178.04)}"
-    STOCK_MODESET="${STOCK_DIR}/nvidia-modeset.ko"
-    STOCK_DRM="${STOCK_DIR}/nvidia-drm.ko"
+    STOCK_MODESET="$(nv_rs_stock_580_ko "${KVER}" nvidia-modeset)"
+    STOCK_DRM="$(nv_rs_stock_580_ko "${KVER}" nvidia-drm)"
+    DRIVER_VER="${NV_RS_DRIVER_VERSION:-$(modinfo -F version "${STOCK_MODESET}" 2>/dev/null || echo 580.178.04)}"
+    # the dependencies are read from the canonical files this reload loads
+    DEPS_MODESET="${STOCK_MODESET}"
+    DEPS_DRM="${STOCK_DRM}"
 else
     # Loaded by path (insmod; modprobe would pull in the stock nvidia.ko through `depends: video,nvidia`).
     # Refuse before any teardown unless both are this release.
     DRIVER_VER="${NV_RS_RELEASE}"
+    # the dependencies are read from the module index, not from an override
+    DEPS_MODESET=nvidia-modeset
+    DEPS_DRM=nvidia-drm
     STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
     STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
     for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
@@ -256,7 +261,7 @@ for pair in \
 done
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the modules are
 # signed or installed, the display manager is stopped and the running stack is torn down.
-if ! nv_rs_load_stock_deps nvidia-modeset || ! nv_rs_load_stock_deps nvidia-drm; then
+if ! nv_rs_load_stock_deps "${DEPS_MODESET}" || ! nv_rs_load_stock_deps "${DEPS_DRM}"; then
     echo "error: the stock modules' dependencies could not be loaded; nothing was replaced or torn down" >&2
     exit 1
 fi

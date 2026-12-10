@@ -26,6 +26,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             loader = subprocess.check_output(
                 ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)
             self.assertIn("nv_rs_load_stock_deps ()", loader)
+            self.assertIn("nv_rs_stock_580_ko ()", loader)
             (work / "loader").write_text(loader)
             (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
             stock = work / "modules/test-kernel/kernel/nvidia-580-open"

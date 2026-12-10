@@ -18,6 +18,33 @@ NV_RS_RELEASE_615=615.71.09
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
 NV_RS_RELEASE_DEFAULT=580.178.04
 
+# A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
+# none is, so diagnostics name it).
+nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
+    local base="/lib/modules/$1/kernel/nvidia-580-open/$2.ko" path
+    for path in "$base"{,.zst,.xz,.gz}; do
+        if [ -f "$path" ]; then
+            printf '%s\n' "$path"
+            return
+        fi
+    done
+    printf '%s\n' "$base"
+}
+
+# True when PATH and every directory above it are owned by root and writable by no one else (a group- or
+# world-writable directory, sticky or not, fails).
+nv_rs_root_only_writable() { # nv_rs_root_only_writable PATH
+    local p="$1" uid mode
+    while :; do
+        read -r uid mode <<< "$(stat -c '%u %a' -- "$p" 2>/dev/null)" || return 1
+        if [ "${uid:-x}" != 0 ] || [ $((8#${mode:-777} & 8#022)) -ne 0 ]; then
+            return 1
+        fi
+        [ "$p" = / ] && return 0
+        p="$(dirname -- "$p")"
+    done
+}
+
 # A stock module of the installed driver: NV_RS_STOCK_MODESET_KO / NV_RS_STOCK_DRM_KO, else `modinfo -n`. This is
 # the rule of tools/check_modeset_symbol_conformance.py, which checks the bridge against the same files.
 nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
@@ -55,18 +82,27 @@ nv_rs_snapshot_ko() { # nv_rs_snapshot_ko SRC DIR NAME RELEASE
 
 # Sets NV_RS_RELEASE and NV_RS_FORM (580 or 615). The release is NV_RS_DRIVER_VERSION when set, else the version
 # of the installed stock nvidia-modeset.ko (the module Stage 1 loads), else NV_RS_RELEASE_DEFAULT.
-# A stock-module override must be an absolute path: the boot hook loads the same string as root at boot, with no
-# working directory of the caller.
+# A stock-module override must be an absolute path (the boot hook loads its snapshot as root at boot, with no
+# working directory of the caller) to a file only root can change: the file it resolves to and every directory above
+# it, and every directory above the path as given, are owned by root and writable by no one else. The release check
+# does not authenticate the bytes, and with signature enforcement off they would reach the kernel.
 nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     local ko var
     for var in NV_RS_STOCK_MODESET_KO NV_RS_STOCK_DRM_KO; do
-        case "${!var:-/}" in
+        [ -n "${!var:-}" ] || continue
+        case "${!var}" in
             /*) ;;
             *)
                 echo "error: ${var} must be an absolute path (${!var})" >&2
                 return 1
                 ;;
         esac
+        if ! nv_rs_root_only_writable "$(dirname -- "${!var}")" \
+            || ! nv_rs_root_only_writable "$(readlink -f -- "${!var}")"; then
+            echo "error: ${var} (${!var}) must be a root-owned file in root-owned directories that only root can" \
+                "write" >&2
+            return 1
+        fi
     done
     NV_RS_RELEASE="${NV_RS_DRIVER_VERSION:-}"
     if [ -z "${NV_RS_RELEASE}" ]; then
@@ -120,18 +156,30 @@ nv_rs_check_release() { # nv_rs_check_release KO RELEASE
 # bridge stand in for: `insmod <path>` resolves no dependencies. Without the stock nvidia.ko nothing else pulls in
 # helpers such as drm_display_helper or drm_client_lib (on the user's Void 7.3 kernel nvidia_drm uses both, and
 # `insmod nvidia-drm.ko` failed with "Unknown symbol in module" while only drm_ttm_helper and video were loaded).
-# The list is read from the module NAME as the running kernel's module index resolves it (root-owned
+# 615 reads the list from the module NAME as the running kernel's module index resolves it (root-owned
 # /lib/modules), never from an override file: an override's bytes only ever reach insmod and the kernel's checks,
-# and one that needs a module the indexed stock module does not is refused there ("Unknown symbol").
-# nv_rs_stock_deps prints the list, one per line, and fails when NAME is not in the module index; an indexed module
-# without dependencies prints nothing and succeeds. Install and reload check both stock modules with it before any
+# and one that needs a module the indexed stock module does not is refused there ("Unknown symbol"). 580 loads its
+# stock modules from their canonical paths in the module tree and reads the list from those files (an absolute
+# path), so it does not depend on the index.
+# nv_rs_stock_deps prints the list, one per line, and fails when NAME is not in the module index or the file cannot
+# be read; a module without dependencies prints nothing and succeeds. Install and reload check both stock modules with it before any
 # change, and nv_rs_load_stock_deps fails on a lookup or modprobe failure, so a reload stops before its teardown.
-nv_rs_stock_deps() { # nv_rs_stock_deps NAME (nvidia-modeset or nvidia-drm)
+nv_rs_stock_deps() { # nv_rs_stock_deps NAME|PATH (nvidia-modeset or nvidia-drm; a 580 canonical path)
     local deps dep
-    if ! modinfo -n "$1" >/dev/null 2>&1 || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
-        echo "error: $1 is not in the module index of $(uname -r): its dependencies are read from there" >&2
-        return 1
-    fi
+    case "$1" in
+        /*)
+            if [ ! -f "$1" ] || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
+                echo "error: $1 cannot be read: its dependencies are read from there" >&2
+                return 1
+            fi
+            ;;
+        *)
+            if ! modinfo -n "$1" >/dev/null 2>&1 || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
+                echo "error: $1 is not in the module index of $(uname -r): its dependencies are read from there" >&2
+                return 1
+            fi
+            ;;
+    esac
     for dep in ${deps//,/ }; do
         case "${dep//-/_}" in
             nvidia | nvidia_modeset | nvidia_drm | nvidia_uvm) ;;
@@ -139,7 +187,7 @@ nv_rs_stock_deps() { # nv_rs_stock_deps NAME (nvidia-modeset or nvidia-drm)
         esac
     done
 }
-nv_rs_load_stock_deps() { # nv_rs_load_stock_deps NAME (nvidia-modeset or nvidia-drm)
+nv_rs_load_stock_deps() { # nv_rs_load_stock_deps NAME|PATH (as nv_rs_stock_deps)
     local deps dep
     deps="$(nv_rs_stock_deps "$1")" || return 1
     for dep in ${deps}; do

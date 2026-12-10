@@ -86,11 +86,11 @@ if [ "${NV_RS_FORM}" = 615 ]; then
     done
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
 else
-    # 580 also installs Stage 2, which loads no stock module: without indexed stock modules the install goes on and
-    # only the Stage 1 entry refuses at boot, before it changes anything.
+    # 580 also installs Stage 2, which loads no stock module: without readable stock modules at their canonical
+    # paths the install goes on and only the Stage 1 entry refuses at boot, before it changes anything.
     for module in nvidia-modeset nvidia-drm; do
-        if ! nv_rs_stock_deps "${module}" > /dev/null; then
-            echo "note: the Stage 1 entry will refuse to load (${module} not indexed); Stage 2 does not need it" >&2
+        if ! nv_rs_stock_deps "$(nv_rs_stock_580_ko "${KVER}" "${module}")" > /dev/null; then
+            echo "note: the Stage 1 entry will refuse to load (${module}); Stage 2 does not need it" >&2
         fi
     done
 fi
@@ -167,27 +167,22 @@ EOF
     # the shared rules, copied from tools/desktop_release.sh
     declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
+        declare -f nv_rs_stock_580_ko
         cat <<'EOF'
-STOCK_DIR="/lib/modules/${KVER}/kernel/nvidia-580-open"
-stock_module() {
-    local base="${STOCK_DIR}/$1.ko" path
-    for path in "$base"{,.zst,.xz,.gz}; do
-        if [ -f "$path" ]; then
-            printf '%s\n' "$path"
-            return
-        fi
-    done
-    # Keep the canonical path in diagnostics if no form is installed.
-    printf '%s\n' "$base"
-}
-STOCK_MODESET="$(stock_module nvidia-modeset)"
-STOCK_DRM="$(stock_module nvidia-drm)"
+STOCK_MODESET="$(nv_rs_stock_580_ko "$KVER" nvidia-modeset)"
+STOCK_DRM="$(nv_rs_stock_580_ko "$KVER" nvidia-drm)"
 DRIVER_VER="$(modinfo -F version "$STOCK_MODESET" 2>/dev/null || echo 580.178.04)"
+# the dependencies are read from the canonical files Stage 1 loads
+DEPS_MODESET="$STOCK_MODESET"
+DEPS_DRM="$STOCK_DRM"
 EOF
     else
         declare -f nv_rs_check_release
         printf 'STOCK_MODESET=%q\nSTOCK_DRM=%q\nDRIVER_VER=%q\n' "${STOCK_MODESET}" "${STOCK_DRM}" "${NV_RS_RELEASE}"
         cat <<'EOF'
+# the dependencies are read from the module index, not from a snapshot of an override
+DEPS_MODESET=nvidia-modeset
+DEPS_DRM=nvidia-drm
 if [ "$STAGE" = "stage2" ]; then
     echo "nvidia-rs-boot: Stage 2 (nvidia_rs_modeset.ko) is 580-only; this install is for ${DRIVER_VER}" >&2
     exit 1
@@ -203,8 +198,8 @@ read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
 # Stage 1's stock-module dependencies are looked up and loaded before anything else is changed: a failure leaves
 # this boot without the module mask and without nvidia_rs or the bridge.
 if [ "$STAGE" = "stage1" ]; then
-    nv_rs_load_stock_deps nvidia-modeset
-    nv_rs_load_stock_deps nvidia-drm
+    nv_rs_load_stock_deps "$DEPS_MODESET"
+    nv_rs_load_stock_deps "$DEPS_DRM"
 fi
 
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
