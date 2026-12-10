@@ -11164,6 +11164,73 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
 }
 
+/// Maxwell's VBIOS gives only the virtual P-state 0x400 clock, so the other three fields
+/// come from the GM10x architecture defaults instead of reporting a zero clock.
+#[test]
+fn maxwell_boost_only_vbios_clock_fills_the_missing_fields() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1391;
+    let mut facts = GpuFacts::new(0x1170_00a1, 0x1391_10de, 0, 0xa2);
+    facts.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 0,
+        boost_gpc_khz: 901_500,
+        cuda_max_gpc_khz: 0,
+        p0_mclk_khz: 0,
+    });
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    assert!(!node.gpus.facts(gpu_id).unwrap().live_mclk_observed);
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let query_vp = |node: &mut Node, vp_id: u32| -> (u32, u32) {
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+
+    // BOOST (0x400) is the VBIOS clock; CUDA_MAX falls back to the GM10x 1215 MHz boost.
+    assert_eq!(query_vp(&mut node, 0x0000_0400), (901_500, 1_752_000));
+    // BASE (0x800) keeps the GM10x 1126.5 MHz default: only 0x400 was observed on stock.
+    assert_eq!(query_vp(&mut node, 0x0000_0800), (1_126_500, 1_752_000));
+    assert_eq!(query_vp(&mut node, 0x0001_0000), (1_215_000, 1_752_000));
+}
+
 #[test]
 fn userspace_and_non_linux_controls_match_stock_580_not_supported() {
     let mut node = Box::new(Node::new());

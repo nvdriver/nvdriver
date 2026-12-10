@@ -11290,19 +11290,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
                 put(params, 12, 0x1); // P0
-                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) =
-                    match gpu.vbios_clocks {
-                        Some(c) => (
-                            c.base_gpc_khz,
-                            c.boost_gpc_khz,
-                            c.cuda_max_gpc_khz,
-                            c.p0_mclk_khz,
-                        ),
-                        None => {
-                            let (base, boost, mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
-                            (base, boost, boost, mclk)
-                        }
-                    };
+
+                // A zero clock in a parsed VBIOS entry means this VBIOS did not provide that
+                // field (Maxwell's Virtual P-state Table 1.0 gives only the boost clock), so
+                // each one falls back to its architecture default independently.
+                let (d_base, d_boost, d_mclk) = GpuFacts::arch_clock_defaults(gpu.boot0);
+                let or = |v: u32, default: u32| if v != 0 { v } else { default };
+                let (base_gpc_khz, boost_gpc_khz, cuda_max_gpc_khz, p0_mclk_khz) = gpu
+                    .vbios_clocks
+                    .map_or((d_base, d_boost, d_boost, d_mclk), |c| {
+                        (
+                            or(c.base_gpc_khz, d_base),
+                            or(c.boost_gpc_khz, d_boost),
+                            or(c.cuda_max_gpc_khz, d_boost),
+                            or(c.p0_mclk_khz, d_mclk),
+                        )
+                    });
                 let gpc_khz = match idx {
                     1 => cuda_max_gpc_khz,
                     3 => boost_gpc_khz,
@@ -11314,7 +11317,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // Before a live hardware sample arrives, do not let the arch seed override a lower
                 // VBIOS P0 MCLK rating.
                 let mclk_khz = match gpu.vbios_clocks {
-                    Some(c) if !gpu.live_mclk_observed => c.p0_mclk_khz,
+                    Some(c) if !gpu.live_mclk_observed && c.p0_mclk_khz != 0 => c.p0_mclk_khz,
                     _ => p0_mclk_khz.max(gpu.live_mclk_khz),
                 };
                 for i in 0..count {
