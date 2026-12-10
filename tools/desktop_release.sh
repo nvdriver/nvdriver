@@ -239,19 +239,40 @@ nv_rs_dm() { # nv_rs_dm INIT is-active|stop|start SERVICE
     esac
 }
 
-# 0 when the running kernel loads only signed modules: module.sig_enforce, an active lockdown at integrity or above
-# (module_sig_check: LOCKDOWN_MODULE_SIGNATURE; securityfs brackets the active level, e.g. "none [integrity]
-# confidentiality"), or Secure Boot.
+# Prints the running kernel's lockdown file (securityfs brackets the active level, e.g. "none [integrity]
+# confidentiality"), read from /sys/kernel/security or, when securityfs is not mounted there, from a private securityfs
+# mount; prints "absent" when securityfs is readable but has no lockdown file (no lockdown LSM), and nothing when
+# securityfs cannot be read at all.
+nv_rs_lockdown_state() {
+    local mnt
+    if [ -r /sys/kernel/security/lockdown ]; then
+        cat /sys/kernel/security/lockdown
+        return 0
+    fi
+    if [ -d /sys/kernel/security ] && grep -qs ' /sys/kernel/security securityfs ' /proc/mounts; then
+        echo absent
+        return 0
+    fi
+    mnt="$(mktemp -d /run/nvidia-rs-securityfs.XXXXXX 2>/dev/null)" || return 0
+    if mount -t securityfs securityfs "${mnt}" 2>/dev/null; then
+        if [ -r "${mnt}/lockdown" ]; then cat "${mnt}/lockdown"; else echo absent; fi
+        umount "${mnt}" 2>/dev/null || true
+    fi
+    rmdir "${mnt}" 2>/dev/null || true
+}
+
+# 0 when the running kernel loads only signed modules, or when that cannot be established: module.sig_enforce, an
+# active lockdown at integrity or above (module_sig_check: LOCKDOWN_MODULE_SIGNATURE), a lockdown state that cannot be
+# read (securityfs neither mounted nor mountable), or Secure Boot.
 nv_rs_signature_required() {
     local sb
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
         return 0
     fi
-    if [ -r /sys/kernel/security/lockdown ]; then
-        case "$(cat /sys/kernel/security/lockdown)" in
-            *"[integrity]"* | *"[confidentiality]"*) return 0 ;;
-        esac
-    fi
+    case "$(nv_rs_lockdown_state)" in
+        *"[none]"* | absent) ;;
+        *) return 0 ;;
+    esac
     # mokutil's answer when it gives one; when it fails (no EFI variable access, no shim), the EFI variable itself
     if command -v mokutil >/dev/null 2>&1 && sb="$(mokutil --sb-state 2>/dev/null)"; then
         case "${sb}" in

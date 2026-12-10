@@ -1,4 +1,4 @@
-"""reload_stage1.sh copies the stock modules before any teardown and stops when a copy cannot be made."""
+"""reload_stage1.sh copies every module it uses before any check and stops when a copy cannot be made."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -75,7 +75,7 @@ class ReloadSnapshotTests(unittest.TestCase):
     def test_module_missing_at_snapshot_stops_before_teardown(self):
         result, ops, _ = self.reload(drm_present=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cannot copy the stock module", result.stderr)
+        self.assertIn("cannot copy /work/stock/nvidia-drm.ko", result.stderr)
         self.assertEqual(ops, [], ops)
 
     def test_module_vanishing_during_the_copy_stops_although_it_reappears(self):
@@ -83,7 +83,7 @@ class ReloadSnapshotTests(unittest.TestCase):
         result, ops, reappeared = self.reload(vanish=True)
         self.assertTrue(reappeared)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cannot copy the stock module /work/stock/nvidia-drm.ko", result.stderr)
+        self.assertIn("cannot copy /work/stock/nvidia-drm.ko", result.stderr)
         self.assertEqual(ops, [], ops)
 
 

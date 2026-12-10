@@ -36,49 +36,41 @@ else
     DRIVER_VER="${NV_RS_RELEASE}"
     STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
     STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
-    # the dependencies are read from the files this reload loads
-    DEPS_MODESET="${STOCK_MODESET}"
-    DEPS_DRM="${STOCK_DRM}"
-    for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
-        if [ -z "${ko}" ] || ! nv_rs_check_release "${ko}" "${DRIVER_VER}"; then
-            echo "error: stock nvidia-modeset.ko / nvidia-drm.ko of ${DRIVER_VER} not usable (modinfo -n);" \
-                "refusing to reload" >&2
-            exit 1
-        fi
-    done
-    # The bridge carries its NV_RS_MODESET_RELEASE as MODULE_VERSION and must be this release. Check the one that is
-    # about to be loaded (the repository build when present, as it replaces the installed one below) before anything
-    # is replaced or torn down.
-    BRIDGE_SRC="${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
-    if [ ! -f "${BRIDGE_SRC}" ]; then
-        BRIDGE_SRC="${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-    fi
-    if ! nv_rs_check_release "${BRIDGE_SRC}" "${DRIVER_VER}"; then
-        echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
-        exit 1
-    fi
 fi
-# Work from private copies of the stock modules from here on: the desktop lock keeps the other desktop scripts out,
-# not the package manager, and an update that replaces or removes a checked file after this point must not take away
-# both the replacement and the files a failed teardown restores from. The copies are checked again and removed on exit.
-STOCK_SNAP="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-trap 'rm -rf -- "${STOCK_SNAP}"' EXIT
-for var in STOCK_MODESET STOCK_DRM; do
-    src="${!var}"
-    # Stage 1 loads both: a file missing now (or a copy that fails) stops the reload here, before any teardown, so no
-    # later step can fall back to the original path.
-    if [ -z "${src}" ] || [ ! -f "${src}" ] || ! cp -- "${src}" "${STOCK_SNAP}/$(basename -- "${src}")"; then
-        echo "error: cannot copy the stock module ${src:-<${var}>}; nothing was replaced or torn down" >&2
-        exit 1
+# Everything this reload checks, signs, installs and loads is a private copy made here, before any check: the desktop
+# lock keeps the other desktop scripts out, not the package manager or a build, and a file replaced or removed after
+# this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
+# bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
+STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
+trap 'rm -rf -- "${STAGE}"' EXIT
+stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
+    if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
+        echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
+        return 1
     fi
-    printf -v "${var}" '%s' "${STOCK_SNAP}/$(basename -- "${src}")"
-done
+    printf '%s\n' "${STAGE}/$(basename -- "$1")"
+}
+repo_or_installed() { # repo_or_installed REPO_PATH NAME
+    if [ -f "$1" ]; then printf '%s\n' "$1"; else printf '%s\n' "${MOD_DIR}/$2"; fi
+}
+RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
+BRIDGE_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
+    nvidia_rs_modeset_bridge.ko)")" || exit 1
+STOCK_MODESET="$(stage_module "${STOCK_MODESET}")" || exit 1
+STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
+# the stock modules' dependencies are read from the copies this reload loads
 DEPS_MODESET="${STOCK_MODESET}"
 DEPS_DRM="${STOCK_DRM}"
 if [ "${NV_RS_FORM}" = 615 ]; then
+    # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
+    # the copies, which are the bytes installed and loaded below.
     for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         nv_rs_check_release "${ko}" "${DRIVER_VER}" || exit 1
     done
+    if ! nv_rs_check_release "${BRIDGE_KO}" "${DRIVER_VER}"; then
+        echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
+        exit 1
+    fi
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
@@ -252,22 +244,9 @@ module_matches_mok() {
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
-for pair in \
-    "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
-    "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko:${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
-    repo_ko="${pair%%:*}"
-    inst_ko="${pair#*:}"
-    if [ -f "${repo_ko}" ]; then
-        if ! module_matches_mok "${repo_ko}"; then
-            SIGN_TARGETS+=("${repo_ko}")
-        fi
-    elif [ -f "${inst_ko}" ]; then
-        if ! module_matches_mok "${inst_ko}"; then
-            SIGN_TARGETS+=("${inst_ko}")
-        fi
-    else
-        echo "error: required module not found in repo or ${MOD_DIR}: $(basename "${inst_ko}")" >&2
-        exit 1
+for ko in "${RS_KO}" "${BRIDGE_KO}"; do
+    if ! module_matches_mok "${ko}"; then
+        SIGN_TARGETS+=("${ko}")
     fi
 done
 # The stock modules' dependencies (drm helpers, video) are loaded now: a failure stops here, before the modules are
@@ -291,25 +270,16 @@ if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
 fi
-INSTALL_PAIRS=()
-for pair in \
-    "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
-    "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko:${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
-    src="${pair%%:*}"
-    if [ ! -f "${src}" ]; then
-        src="${pair#*:}"
-    else
-        INSTALL_PAIRS+=("${pair}")
-    fi
-    if [ "${VERIFY_SIGNATURES}" -eq 1 ] && ! module_matches_mok "${src}"; then
-        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${src}" >&2
+for ko in "${RS_KO}" "${BRIDGE_KO}"; do
+    if [ "${VERIFY_SIGNATURES}" -eq 1 ] && ! module_matches_mok "${ko}"; then
+        echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${ko}" >&2
         exit 1
     fi
 done
-for pair in "${INSTALL_PAIRS[@]}"; do
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${pair%%:*}" "${pair#*:}"
-done
+# The installed files are the verified copies, which are also the ones loaded below.
+install -d -m 0755 "${MOD_DIR}"
+install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
+install -m 0644 "${BRIDGE_KO}" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
@@ -320,7 +290,7 @@ restore_module() { # fails when the module could not be loaded again
     local mod="$1"
     case "${mod}" in
         nvidia_rs_modeset_bridge)
-            insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" || return 1
+            insmod "${BRIDGE_KO}" || return 1
             ;;
         nvidia_modeset)
             insmod "${STOCK_MODESET}" || return 1
@@ -414,7 +384,7 @@ MASK
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-insmod "${MOD_DIR}/nvidia_rs.ko" \
+insmod "${RS_KO}" \
     compat_chardev_major=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
@@ -433,7 +403,7 @@ if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
 
-insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
+insmod "${BRIDGE_KO}"
 insmod "${STOCK_MODESET}"
 if [ ! -e /dev/nvidia-modeset ]; then
     mknod -m 0666 /dev/nvidia-modeset c 195 254
