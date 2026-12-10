@@ -75,7 +75,7 @@ impl Recovery {
 
     pub fn recover<I: Io>(&mut self, io: &mut I) -> Result<(), Error> {
         if let Some(engine) = self.engine {
-            disable(io, engine)?;
+            disable(io, engine, true)?;
             self.engine = None;
         }
         Ok(())
@@ -231,9 +231,16 @@ fn enable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
 }
 
 /// gm200_flcn_disable (falcon/gm200.c:183-215, nv04_mc_device_disable mc/nv04.c:33-37).
-fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
-    mask(io, engine.base + 0x048, 3, 0)?;
-    io.write32(engine.base + 0x014, u32::MAX)?;
+/// On recovery, Falcon-local cleanup is best-effort so a register error there cannot skip
+/// holding the engine in reset through `NV_PMC_ENABLE`.
+fn disable<I: Io>(io: &mut I, engine: Engine, best_effort_falcon: bool) -> Result<(), Error> {
+    if best_effort_falcon {
+        let _ = mask(io, engine.base + 0x048, 3, 0);
+        let _ = io.write32(engine.base + 0x014, u32::MAX);
+    } else {
+        mask(io, engine.base + 0x048, 3, 0)?;
+        io.write32(engine.base + 0x014, u32::MAX)?;
+    }
     mask(io, PMC_ENABLE, engine.reset, 0)?;
     if io.read32(PMC_ENABLE)? & engine.reset != 0 {
         return Err(Error::Timeout);
@@ -271,7 +278,7 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     enable(io, engine)?;
     let debug = io.read32(engine.base + 0xd00)? & 0x0010_0000 != 0;
     // nvkm_falcon_reset (falcon/base.c:242-252).
-    disable(io, engine)?;
+    disable(io, engine, false)?;
     enable(io, engine)?;
     let dmem_bytes = (io.read32(engine.base + 0x108)? & 0x3fe00) >> 1;
     if scrubber.data.1 > dmem_bytes as usize {
@@ -381,6 +388,7 @@ mod tests {
         accesses: usize,
         fail_at: Option<usize>,
         fail_cleanup: bool,
+        fail_pmc_cleanup: bool,
         ignore_reset: bool,
         scrub_timeout_enable: Option<usize>,
         enables: usize,
@@ -403,6 +411,7 @@ mod tests {
                 accesses: 0,
                 fail_at: None,
                 fail_cleanup: false,
+                fail_pmc_cleanup: false,
                 ignore_reset: false,
                 scrub_timeout_enable: None,
                 enables: 0,
@@ -436,6 +445,7 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.access()?;
             if (self.fail_cleanup && self.started && offset == NVDEC + 0x048)
+                || (self.fail_pmc_cleanup && self.started && offset == PMC_ENABLE)
                 || (self.mailbox_read_fails
                     && self.started
                     && matches!(offset, o if o == NVDEC + 0x040 || o == NVDEC + 0x044))
@@ -827,10 +837,25 @@ mod tests {
     }
 
     #[test]
-    fn failed_cleanup_is_retained_even_when_vpr_becomes_clear() {
+    fn falcon_local_cleanup_error_still_stops_nvdec_via_pmc() {
         let mut device = Device::new();
         device.halts = false;
         device.fail_cleanup = true;
+        let mut recovery = Recovery::default();
+        assert_eq!(
+            super::scrub(&mut device, &blob(0x100), &mut recovery),
+            Err(Error::Timeout)
+        );
+        assert_eq!(recovery.pending_engine(), None);
+        assert!(!device.started);
+        assert_eq!(device.pmc & (1 << 15), 0);
+    }
+
+    #[test]
+    fn failed_cleanup_is_retained_even_when_vpr_becomes_clear() {
+        let mut device = Device::new();
+        device.halts = false;
+        device.fail_pmc_cleanup = true;
         let mut recovery = Recovery::default();
         assert_eq!(
             super::scrub(&mut device, &blob(0x100), &mut recovery),
@@ -848,7 +873,7 @@ mod tests {
             Err(Error::Register(NvStatus::NOT_SUPPORTED))
         );
         assert_eq!(recovery.pending_engine(), pending);
-        device.fail_cleanup = false;
+        device.fail_pmc_cleanup = false;
         assert_eq!(recovery.recover(&mut device), Ok(()));
         assert_eq!(recovery.pending_engine(), None);
         assert!(!device.started);
