@@ -70,10 +70,12 @@ corresponding rows of `docs/PARITY_AND_UNLOCKS.md` are updated from the report.
 without an automated review on the head.
 
 **Exit criteria.** `tools/validate_all.sh` runs green on CI-equivalent hardware for every release candidate, not
-just once in the milestone; the AGENTS.md §3 merge gate is followed for every merge in a milestone.
+just once in the milestone; the AGENTS.md §3 merge gate is followed for every merge in a milestone, including
+documentation-only merges (an automated review on the head, findings resolved).
 
 ## Current status
 
-Status is the per-device table in [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md), not this page. This page is
+Status is the per-device table in the "Per-device status" section of [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md),
+not this page. This page is
 the index: pick the milestone row that matches the target, read the named evidence document, and only then claim
 progress.
