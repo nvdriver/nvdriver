@@ -2,7 +2,7 @@
 //!
 //! Boot order (nouveau `ga102_gsp` / `r535_gsp_oneinit`, checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090): the VBIOS is read through the PROM window and FWSEC located in it; the bootloader, the
-//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin` in 2 MiB runs under a radix3 table), the LibOS arguments and the two
+//! GSP-RM image (`.fwimage` of `gsp_ga10x.bin`, page by page under a radix3 table), the LibOS arguments and the two
 //! message queues go to system memory; `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` are queued; FWSEC-FRTS runs on the
 //! GSP falcon and carves WPR2; the GSP core is reset into RISC-V and Booter Load runs on SEC2 with the WPR metadata;
 //! GSP-RM then runs the CPU sequencer through us and sends `GSP_INIT_DONE`. Unload: `UNLOADING_GUEST_DRIVER`,

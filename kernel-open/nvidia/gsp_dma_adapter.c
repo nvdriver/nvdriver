@@ -103,8 +103,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 {
 	struct nv_rs_gsp_radix3 *r;
 	size_t num_gsp_pages, num_host_pages, last, num_lvl1, num_lvl2, i;
-	size_t last_off, last_hp, last_page_off;
-	u64 last_gsp_dma;
 
 	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
 		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
@@ -229,10 +227,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		((u64 *)r->lvl0_cpu)[i] = (u64)r->lvl1_dmas[i];
 
 	dma_wmb();
-	last_off = (num_gsp_pages - 1) << NV_GSP_PAGE_SHIFT;
-	last_hp = last_off >> PAGE_SHIFT;
-	last_page_off = last_off & (PAGE_SIZE - 1);
-	last_gsp_dma = (u64)r->data_dmas[last_hp] + (u64)last_page_off;
 	*out_lvl0_dma = (u64)r->lvl0_dma;
 	*out_handle = r;
 	return 0;
