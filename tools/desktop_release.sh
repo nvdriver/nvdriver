@@ -240,8 +240,8 @@ nv_rs_dm() { # nv_rs_dm INIT is-active|stop|start SERVICE
     esac
 }
 
-# 0 when the kernel loads only signed modules: Secure Boot (lockdown) or module.sig_enforce. Otherwise an unsigned
-# module loads and taints the kernel (E), and tools/sign_modules.sh may skip a machine without a signing key.
+# 0 when the kernel loads only signed modules: Secure Boot, module.sig_enforce or an active lockdown. Otherwise an
+# unsigned module loads and taints the kernel (E), and tools/sign_modules.sh may skip a machine without a signing key.
 # CMDLINE, when given, is the command line of a boot entry still to be published: its module.sig_enforce or lockdown
 # requires signatures in that boot even when the running one does not.
 nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
@@ -250,6 +250,16 @@ nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
         return 0
     fi
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
+        return 0
+    fi
+    # Kernel lockdown at integrity or above refuses unsigned modules even without sig_enforce (module_sig_check:
+    # LOCKDOWN_MODULE_SIGNATURE). securityfs marks the active level with brackets, e.g. "none [integrity]
+    # confidentiality"; without securityfs, the running kernel's own command line (lockdown=).
+    if [ -r /sys/kernel/security/lockdown ]; then
+        case "$(cat /sys/kernel/security/lockdown)" in
+            *"[integrity]"* | *"[confidentiality]"*) return 0 ;;
+        esac
+    elif nv_rs_cmdline_requires_signatures "$(cat /proc/cmdline 2>/dev/null)"; then
         return 0
     fi
     # mokutil's answer when it gives one; when it fails (no EFI variable access, no shim), the EFI variable itself
