@@ -4107,9 +4107,15 @@ fn seed_gpu_fan_slot(gpu_id: u32, fan: &nv_rs_core::gpu::fan_cooler::FanCoolerSt
     }
     with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, true) {
-            if slot.removing && slot.hw_override_applied_mask == 0 {
-                slot.reset_in_place();
-                slot.gpu_id = gpu_id;
+            if slot.removing {
+                if slot.hw_override_applied_mask == 0 {
+                    slot.reset_in_place();
+                    slot.gpu_id = gpu_id;
+                } else {
+                    // Same-BDF rebind reclaims the slot while retaining saved boot duty,
+                    // applied mask, and publication sequence until restore completes.
+                    slot.removing = false;
+                }
             }
             if matches!(slot.vbios_kind, FanVbiosKind::Unset) {
                 slot.load_poll_cfg_from_state(fan);
@@ -4132,6 +4138,7 @@ pub(crate) fn set_gpu_vbios_fan_config(
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, allocate) {
             match cfg {
                 Some(c) => {
+                    slot.removing = false;
                     slot.vbios_kind = FanVbiosKind::Active;
                     slot.vbios_cfg.copy_from_in_place(c);
                     slot.load_poll_cfg_from_vbios(c);
