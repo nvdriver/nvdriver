@@ -431,13 +431,14 @@ fn prom_vpstate_v10_boost_khz(
     const ENTRY_STRIDE: u32 = 7;
 
     let vptr = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta)?;
-    if vptr.checked_add(HEADER_BYTES)? > PROM_BYTES {
+    // Check the version before reading anything else: a failed page fetch for another table's
+    // bytes would discard the result of the 2.0 decoder.
+    if vptr.checked_add(HEADER_BYTES)? > PROM_BYTES || prom_u8(rd32, vptr) != 0x10 {
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
     let boost_idx = u32::from(prom_u8(rd32, vptr + RATED_TDP_INDEX_BYTE));
-    if u32::from(prom_u8(rd32, vptr)) != 0x10
-        || u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
+    if u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
         || u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
         || u32::from(prom_u8(rd32, vptr + 4)) != 1
