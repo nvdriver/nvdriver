@@ -38,7 +38,8 @@ typedef uint64_t u64;
 #define NV_RS_GEM_DMABUF 2
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
-struct dma_buf { size_t size; };
+struct dma_buf_ops { int (*vmap)(void); };
+struct dma_buf { size_t size; const struct dma_buf_ops *ops; };
 struct dma_buf_attachment { struct dma_buf *dmabuf; };
 struct drm_gem_object { u64 size; int refs; struct dma_buf_attachment *import_attach; };
 struct drm_device;
@@ -131,6 +132,10 @@ static void drm_gem_object_put(struct drm_gem_object *obj) { assert(obj->refs > 
 #define drm_atomic_helper_check_plane_state(...) 0
 '''
 CASES = r'''
+static int mock_dummy_vmap(void) { return 0; }
+static const struct dma_buf_ops mock_vmap_ops = {.vmap = mock_dummy_vmap};
+static const struct dma_buf_ops mock_no_vmap_ops = {.vmap = NULL};
+
 static void check_ex(u32 win_cls, struct nv_rs_kms_device *kms_dev,
                      unsigned int planes, unsigned int segments,
                      u64 first_len, u64 second_len, u64 size,
@@ -146,7 +151,7 @@ static void check_ex(u32 win_cls, struct nv_rs_kms_device *kms_dev,
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
     struct scatterlist sgs[2] = {{.len = first_len}, {.len = second_len}};
     struct sg_table sgt = {.nents = segments, .sgl = sgs};
-    struct dma_buf dmabuf = {.size = size};
+    struct dma_buf dmabuf = {.size = size, .ops = (pitch == 268) ? &mock_no_vmap_ops : &mock_vmap_ops};
     struct dma_buf_attachment attach = {.dmabuf = &dmabuf};
     struct nv_rs_gem_object native = {.base.size = 8192};
     struct nv_rs_gem_object buf = {
@@ -209,9 +214,10 @@ int main(void) {
     check_ex(0xc97eU, &kms, 1, 1, 8192, 0, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, 0, false);
     check_ex(0xc97eU, &kms, 1, 2, 4096, 4220, 8316, true, DRM_FORMAT_MOD_LINEAR, 260, 0, 0, true);
 
-    /* Non-linear modifier or multi-plane cannot use linear staging. */
+    /* Non-linear modifier, multi-plane, or missing dma_buf_ops.vmap cannot use linear staging. */
     check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, 0x0300000000000010ULL, 256, 0, -EINVAL, false);
     check_ex(0xc77eU, &kms, 2, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4504, 8600, true, DRM_FORMAT_MOD_LINEAR, 268, 0, -EINVAL, false);
 
     /* Staging failure paths fall back cleanly without leaking kms_mem. */
     kms.fail_alloc = 1;
