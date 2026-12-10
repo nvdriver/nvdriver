@@ -1,0 +1,107 @@
+name: Build gate
+
+# Portable build/test gate for PRs and master. The repository ships no
+# build or test CI today; everything here runs on stock GitHub-hosted
+# Ubuntu runners without a GPU or proprietary analysis artifacts.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+# Pull requests only run this gate when a maintainer adds the "ci-gate" label.
+# That keeps the open PRs free of red X marks until the gate has proven itself
+# on the branch that introduces it; flip to unconditional later.
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-fixtures:
+    name: cargo fmt/clippy/test + fixture gates
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install host tools used by the gates
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils \
+            bc bison flex libelf-dev dwarves zstd kmod
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc --version | grep -q '^rustc 1\.100\.0' || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          cargo --version
+          rustfmt --version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: make check
+        run: make check
+
+  offline-python:
+    name: offline python tests (py${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: unittest discover tests/offline
+        run: python3 -m unittest discover -s tests/offline -p 'test_*.py' -v
+
+  kernel-modules:
+    name: kernel module build (nvidia_rs)
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build deps and kernel headers
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils bc bison flex libelf-dev dwarves \
+            zstd kmod linux-headers-generic
+          hdr=$(ls -d /usr/src/linux-headers-*-generic 2>/dev/null | sort -V | tail -1)
+          test -n "$hdr" || { echo "no generic headers found"; ls -d /usr/src/linux-headers-* || true; exit 2; }
+          kv=${hdr##*/linux-headers-}
+          echo "headers: $hdr (kernel $kv)"
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=$kv" >> "$GITHUB_ENV"
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc --version
+      - name: make modules
+        run: make modules
+      - name: module metadata
+        run: |
+          set -euo pipefail
+          modinfo kernel-open/nvidia_rs.ko | head -20
