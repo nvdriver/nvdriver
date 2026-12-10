@@ -49,6 +49,11 @@ class CmdlineSignaturePolicyTests(unittest.TestCase):
         self.assertTrue(requires_signatures('ro lockdown="integrity"'))
         self.assertFalse(requires_signatures('ro module.sig_enforce="0"'))
 
+    def test_quoted_spaces_stay_in_one_argument(self):
+        # The quoted text is module.sig_enforce's whole (false) value, not a separate lockdown argument.
+        self.assertFalse(requires_signatures('ro module.sig_enforce="0 lockdown=integrity"'))
+        self.assertTrue(requires_signatures('ro module.sig_enforce="0 x" module.sig_enforce="1"'))
+
     def test_lockdown(self):
         self.assertTrue(requires_signatures("lockdown=integrity"))
         self.assertTrue(requires_signatures("lockdown=confidentiality"))

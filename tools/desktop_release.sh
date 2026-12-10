@@ -93,29 +93,22 @@ nv_rs_check_release() { # nv_rs_check_release KO RELEASE
 # bridge stand in for: `insmod <path>` resolves no dependencies. Without the stock nvidia.ko nothing else pulls in
 # helpers such as drm_display_helper or drm_client_lib (on the user's Void 7.3 kernel nvidia_drm uses both, and
 # `insmod nvidia-drm.ko` failed with "Unknown symbol in module" while only drm_ttm_helper and video were loaded).
-# 615 reads the list from the module NAME as the running kernel's module index resolves it (root-owned
-# /lib/modules), the same module Stage 1 loads by path. 580 loads its
-# stock modules from their canonical paths in the module tree and reads the list from those files (an absolute
-# path), so it does not depend on the index.
-# nv_rs_stock_deps prints the list, one per line, and fails when NAME is not in the module index or the file cannot
-# be read; a module without dependencies prints nothing and succeeds. Install and reload check both stock modules with it before any
+# The list is read from the very file Stage 1 loads (an absolute path in the root-owned module tree: 615's as
+# modinfo resolved it at install, 580's canonical one), so a later change of the module index cannot pair the loaded
+# file with another build's dependencies.
+# nv_rs_stock_deps prints the list, one per line, and fails when the file cannot be read; a module without
+# dependencies prints nothing and succeeds. Install and reload check both stock modules with it before any
 # change, and nv_rs_load_stock_deps fails on a lookup or modprobe failure, so a reload stops before its teardown.
-nv_rs_stock_deps() { # nv_rs_stock_deps NAME|PATH (nvidia-modeset or nvidia-drm; a 580 canonical path)
+nv_rs_stock_deps() { # nv_rs_stock_deps PATH (the stock nvidia-modeset.ko or nvidia-drm.ko Stage 1 loads)
     local deps dep
     case "$1" in
-        /*)
-            if [ ! -f "$1" ] || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
-                echo "error: $1 cannot be read: its dependencies are read from there" >&2
-                return 1
-            fi
-            ;;
-        *)
-            if ! modinfo -n "$1" >/dev/null 2>&1 || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
-                echo "error: $1 is not in the module index of $(uname -r): its dependencies are read from there" >&2
-                return 1
-            fi
-            ;;
+        /*) ;;
+        *) echo "error: nv_rs_stock_deps needs the module's absolute path, not '$1'" >&2; return 1 ;;
     esac
+    if [ ! -f "$1" ] || ! deps="$(modinfo -F depends "$1" 2>/dev/null)"; then
+        echo "error: $1 cannot be read: its dependencies are read from there" >&2
+        return 1
+    fi
     for dep in ${deps//,/ }; do
         case "${dep//-/_}" in
             nvidia | nvidia_modeset | nvidia_drm | nvidia_uvm) ;;
@@ -123,7 +116,7 @@ nv_rs_stock_deps() { # nv_rs_stock_deps NAME|PATH (nvidia-modeset or nvidia-drm;
         esac
     done
 }
-nv_rs_load_stock_deps() { # nv_rs_load_stock_deps NAME|PATH (as nv_rs_stock_deps)
+nv_rs_load_stock_deps() { # nv_rs_load_stock_deps PATH (as nv_rs_stock_deps)
     local deps dep
     deps="$(nv_rs_stock_deps "$1")" || return 1
     for dep in ${deps}; do
@@ -281,10 +274,7 @@ nv_rs_signature_required() { # nv_rs_signature_required [CMDLINE]
 # enforcement on, and a value kstrtobool refuses changes nothing, so only a true value counts.
 nv_rs_cmdline_requires_signatures() { # nv_rs_cmdline_requires_signatures CMDLINE
     local tok
-    for tok in $1; do
-        # The kernel strips double quotes from an argument and its value (next_arg, lib/cmdline.c), so
-        # module.sig_enforce="1" and "lockdown=integrity" take effect as written without them.
-        tok="${tok//\"/}"
+    while IFS= read -r tok; do
         case "${tok}" in
             module.sig_enforce | module.sig-enforce) return 0 ;;
             module.sig_enforce=* | module.sig-enforce=*)
@@ -294,8 +284,24 @@ nv_rs_cmdline_requires_signatures() { # nv_rs_cmdline_requires_signatures CMDLIN
                 ;;
             lockdown=integrity | lockdown=confidentiality) return 0 ;;
         esac
-    done
+    done < <(nv_rs_cmdline_args "$1")
     return 1
+}
+
+# Prints the arguments of the kernel command line CMDLINE one per line, split as the kernel splits them (next_arg,
+# lib/cmdline.c): whitespace inside double quotes does not end an argument, and the quotes themselves are dropped, so
+# module.sig_enforce="1" is module.sig_enforce=1 and module.sig_enforce="0 lockdown=integrity" is one argument.
+nv_rs_cmdline_args() { # nv_rs_cmdline_args CMDLINE
+    printf '%s\n' "$1" | awk '{
+        arg = ""; quoted = 0; have = 0
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (c == "\"") { quoted = !quoted; have = 1; continue }
+            if (!quoted && (c == " " || c == "\t")) { if (have) print arg; arg = ""; have = 0; continue }
+            arg = arg c; have = 1
+        }
+        if (have) print arg
+    }'
 }
 
 # Selects how the GRUB menu is regenerated, before anything is changed: update-grub where the distribution has it

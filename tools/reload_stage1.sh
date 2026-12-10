@@ -31,11 +31,11 @@ else
     # Loaded by path (insmod; modprobe would pull in the stock nvidia.ko through `depends: video,nvidia`).
     # Refuse before any teardown unless both are this release.
     DRIVER_VER="${NV_RS_RELEASE}"
-    # the dependencies are read from the module index, which also resolves the modules below
-    DEPS_MODESET=nvidia-modeset
-    DEPS_DRM=nvidia-drm
     STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
     STOCK_DRM="$(nv_rs_stock_ko "${KVER}" nvidia-drm)" || STOCK_DRM=""
+    # the dependencies are read from the files this reload loads
+    DEPS_MODESET="${STOCK_MODESET}"
+    DEPS_DRM="${STOCK_DRM}"
     for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         if [ -z "${ko}" ] || ! nv_rs_check_release "${ko}" "${DRIVER_VER}"; then
             echo "error: stock nvidia-modeset.ko / nvidia-drm.ko of ${DRIVER_VER} not usable (modinfo -n);" \

@@ -79,9 +79,8 @@ if [ "${NV_RS_FORM}" = 615 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${NV_RS_RELEASE}" >&2
         exit 1
     fi
-    # Stage 1 is the only 615 entry, and its hook loads the stock modules' dependencies by name from the module
-    # index (nv_rs_load_stock_deps): both must be indexed.
-    for module in nvidia-modeset nvidia-drm; do
+    # Stage 1 is the only 615 entry, and its hook reads the stock modules' dependencies from these files.
+    for module in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         nv_rs_stock_deps "${module}" > /dev/null || exit 1
     done
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
@@ -223,9 +222,9 @@ EOF
         declare -f nv_rs_check_release
         printf 'STOCK_MODESET=%q\nSTOCK_DRM=%q\nDRIVER_VER=%q\n' "${STOCK_MODESET}" "${STOCK_DRM}" "${NV_RS_RELEASE}"
         cat <<'EOF'
-# the dependencies are read from the module index (the modules above, as modinfo resolved them at install)
-DEPS_MODESET=nvidia-modeset
-DEPS_DRM=nvidia-drm
+# the dependencies are read from the files Stage 1 loads (as modinfo resolved them at install)
+DEPS_MODESET="$STOCK_MODESET"
+DEPS_DRM="$STOCK_DRM"
 if [ "$STAGE" = "stage2" ]; then
     echo "nvidia-rs-boot: Stage 2 (nvidia_rs_modeset.ko) is 580-only; this install is for ${DRIVER_VER}" >&2
     exit 1
