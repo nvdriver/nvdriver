@@ -459,11 +459,57 @@ fn prom_vpstate_v10_boost_khz(
     (100_000..=3_500_000).contains(&khz).then_some(khz)
 }
 
+/// Memory clocks (kHz) accepted from a VBIOS P-state table.
+const MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_000;
+
+/// P0 memory clock (kHz) from the Maxwell P-state Table 4.0 (`0x40`). Layout and the memory
+/// domain index follow Nouveau (`bios/perf.c`, `clk/gk104.c`): header `{ver, header size,
+/// base entry size, subentry size, subentry count, entry count}`, each entry starting with its
+/// P-state byte, subentry 3 holding the memory clock in MHz.
+///
+/// Returns `None` for any other version, a header too small for that subentry, no P0 entry, or
+/// a clock outside the memory range.
+#[inline(never)]
+fn prom_pstate40_p0_mclk_khz(
+    rd32: &mut impl FnMut(u64) -> u32,
+    perf_table_raw: u32,
+    image0_end: u32,
+    expansion_delta: u32,
+) -> Option<u32> {
+    const MCLK_SUBENTRY: u32 = 3;
+
+    let pptr = adjust_prom_ptr(perf_table_raw, image0_end, expansion_delta)?;
+    if pptr.checked_add(6)? > PROM_BYTES || prom_u8(rd32, pptr) != 0x40 {
+        return None;
+    }
+    let hdr = u32::from(prom_u8(rd32, pptr + 1));
+    let base = u32::from(prom_u8(rd32, pptr + 2));
+    let sub = u32::from(prom_u8(rd32, pptr + 3));
+    let subs = u32::from(prom_u8(rd32, pptr + 4));
+    let count = u32::from(prom_u8(rd32, pptr + 5));
+    if hdr < 6 || base < 1 || sub < 2 || subs <= MCLK_SUBENTRY || count > 32 {
+        return None;
+    }
+    let stride = base.checked_add(sub.checked_mul(subs)?)?;
+    for i in 0..count {
+        let entry = pptr.checked_add(hdr)?.checked_add(i.checked_mul(stride)?)?;
+        if entry.checked_add(stride)? > PROM_BYTES {
+            return None;
+        }
+        if prom_u8(rd32, entry) == 0x0f {
+            let clock = entry + base + MCLK_SUBENTRY * sub;
+            let khz = (u32::from(prom_u16(rd32, clock)) & 0x3fff).saturating_mul(1000);
+            return MCLK_KHZ_RANGE.contains(&khz).then_some(khz);
+        }
+    }
+    None
+}
+
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
 /// (`BIT 'C'` Clock Domains 3.0/3.5 `_nv013024rm`/`_nv059905rm`, `BIT 'P'` P-state 5.0
 /// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, and Virtual P-state 2.0 `_nv013055rm`)
 /// through 32-bit BAR0 reads with no stack ROM buffer. A Virtual P-state 1.0 table yields
-/// only `boost_gpc_khz`.
+/// only `boost_gpc_khz`, plus `p0_mclk_khz` when the P-state table is 4.0.
 #[inline(never)]
 pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     const TOKEN_CLOCK: u8 = 0x43;
@@ -515,7 +561,13 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
             base_gpc_khz: 0,
             boost_gpc_khz,
             cuda_max_gpc_khz: 0,
-            p0_mclk_khz: 0,
+            p0_mclk_khz: prom_pstate40_p0_mclk_khz(
+                &mut rd32,
+                perf_table_raw,
+                image0_end,
+                expansion_delta,
+            )
+            .unwrap_or(0),
         });
     }
 
@@ -706,7 +758,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     if !gpc_khz_range.contains(&base_gpc_khz)
         || !gpc_khz_range.contains(&boost_gpc_khz)
         || !gpc_khz_range.contains(&cuda_max_gpc_khz)
-        || !(100_000..=10_000_000).contains(&p0_mclk_khz)
+        || !MCLK_KHZ_RANGE.contains(&p0_mclk_khz)
     {
         return None;
     }
@@ -3415,6 +3467,44 @@ mod tests {
         prom[0x301] = 0x06;
         prom[0x600] = 0x50;
         assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
+    }
+
+    /// A synthetic P-state Table 4.0 beside Table 1.0 supplies the P0 memory clock from
+    /// subentry 3; an unusable one leaves the field 0 and keeps the GPC clock.
+    #[test]
+    fn read_prom_vbios_p0_clocks_reads_maxwell_pstate40_memory_clock() {
+        let mut prom = prom_with_vpstate_v10(
+            &VPSTATE_V10_HEADER,
+            &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]],
+        );
+        prom[0x300..0x304].copy_from_slice(&0x0600u32.to_le_bytes());
+        // Version, header size 6, base 2, subentry size 4, 4 subentries, 2 entries (stride 18).
+        prom[0x600..0x606].copy_from_slice(&[0x40, 0x06, 0x02, 0x04, 0x04, 0x02]);
+        let memory = |entry: usize| 0x606 + entry * 18 + 2 + 3 * 4;
+        prom[0x606] = 0x07;
+        prom[memory(0)..memory(0) + 2].copy_from_slice(&405u16.to_le_bytes());
+        prom[0x606 + 18] = 0x0f;
+        prom[memory(1)..memory(1) + 2].copy_from_slice(&900u16.to_le_bytes());
+
+        let clocks = |prom: &[u8]| {
+            read_prom_vbios_p0_clocks(prom_reader(prom)).map(|c| (c.boost_gpc_khz, c.p0_mclk_khz))
+        };
+        assert_eq!(clocks(&prom), Some((901_500, 900_000)));
+
+        // No P0 entry, too few subentries, another table version, a clock out of range.
+        for (at, value) in [
+            (0x606 + 18, 0x0a),
+            (0x604, 3),
+            (0x600, 0x20),
+            (memory(1) + 1, 0),
+        ] {
+            let mut bad = prom;
+            bad[at] = value;
+            if at == memory(1) + 1 {
+                bad[memory(1)] = 1;
+            }
+            assert_eq!(clocks(&bad), Some((901_500, 0)));
+        }
     }
 
     #[test]
