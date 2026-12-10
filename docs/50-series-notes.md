@@ -1,15 +1,16 @@
 # GeForce RTX 50 series (Blackwell 2) — per-model status
 
 This page records what has actually been observed on GB20x silicon. The README
-table only shows the aggregate dial for the series; a model missing from this
-page is untested, not unsupported. Evidence column links the report or PR.
+table only shows the highest milestone reached on any model of the series; a
+model missing from this page is untested, not unsupported, and a dial does not
+mean every model of the series reached it. Evidence column links the report or PR.
 
 | Model | Die | Observed on silicon | Not yet observed | Evidence |
 |---|---|---|---|---|
 | RTX 5090 / 5090 D | GB202 | — | everything | Blackwell 2 offline wiring only |
-| RTX 5080 | GB203 | — | everything | same GSP-RM 580 boot path as the 5070 Ti now runs |
-| RTX 5070 Ti | GB203 (`10de:2c05`) | GSP-RM 580 boot (retries `50a`/`506`/`50b`/`508`), `/dev/nvidia-rs-rmapi-gpu0` open/close, clean unload with `GSP halted`; fbcon bring-up in PR #857 | NVML/CUDA (NVML stops at `NV_ESC_RM_ALLOC` → `EBADF`), Vulkan | #1242 field report |
-| RTX 5070 | GB205 | Vulkan transfer and compute | CUDA/UVM | PR #417 (merged) |
+| RTX 5080 | GB203 (`10de:2c02`) | 2× cards, bare metal: master `vkCreateDevice` → `VK_ERROR_DEVICE_LOST`; Vulkan smoke and `ga10x_cuda_smoke` pass once PR #991 is stacked | display, PyTorch/NCCL | #991 comments (2× RTX 5080, GB203) |
+| RTX 5070 Ti | GB203 (`10de:2c05`) | CUDA smoke pass in a VFIO guest with 620.73.04 userspace + 580 GSP-RM, `driver_version=auto` and `=620.73.04` (#896); Vulkan 5/5 transfer+compute with #417 applied (#991), and a bare-metal Vulkan smoke pass with #857+#417+#991 (#991 comment); GSP-RM 580 boot, open/close, clean unload, NVML stopping at `NV_ESC_RM_ALLOC` → `EBADF` (#1242) | desktop compositor parity, PyTorch/NCCL | #896, #991, #1242 |
+| RTX 5070 | GB205 (`10de:2f04`) | Vulkan: 20/20 smoke processes with #417+#991 stacked (`vulkaninfo` 1.4.312), plus CUDA smoke/matmul; PR #417's own head reported `DEVICE_LOST` | Vulkan drawing | #991 comments, PR #417 |
 | RTX 5060 Ti | GB206 | live GSP boot, CUDA, direct PCIe P2P with 16 GiB BAR1 on a contributor build | same run on master | #430, #499, #609 |
 | RTX 5060 | GB206 | — | everything | — |
 | RTX 5050 | GB207 | level-0 first op | CUDA, Vulkan, display beyond connector bring-up | #379 |
