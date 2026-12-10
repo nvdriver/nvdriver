@@ -3991,6 +3991,26 @@ impl<A: RmAlloc> Table<A> {
         }
         Some(removed)
     }
+    /// Whether a `client` object on `gpu` ends above `first` and has no hold mapping
+    /// (`client`, `handle`): an identity BAR1 address above the new pages start.
+    pub fn has_unheld_object_above(&self, client: u32, gpu: u32, first: u64) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client
+                && object.gpu == gpu
+                && match object.backing {
+                    Backing::Video { offset, bytes, .. } => {
+                        offset.checked_add(bytes).is_some_and(|end| end > first)
+                    }
+                    _ => false,
+                }
+                && !self
+                    .mappings
+                    .iter()
+                    .flatten()
+                    .any(|mapping| mapping.client == client && mapping.memory == object.handle)
+        })
+    }
+
     /// Returns `true` if any remaining live memory handle, FD export slot or file mapping still
     /// references the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
     /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
@@ -5468,6 +5488,47 @@ mod tests {
         let reply = Params::read(&fixed_underflow);
         assert_eq!(reply.size, 0x1000u64.wrapping_sub(0x2000));
         assert_eq!(reply.limit, reply.size.wrapping_sub(1));
+    }
+
+    #[test]
+    fn unheld_modeset_object_above_the_pages_is_detected() {
+        let mut table: Table = Table::new();
+        let backing = Backing::Video {
+            offset: 0x0080_0000,
+            bytes: 0x0040_0000,
+            page: PAGE_2M,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        table
+            .insert(Object {
+                client: 7,
+                handle: 1,
+                gpu: 5,
+                size: 0x0040_0000,
+                backing,
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+        assert!(table.has_unheld_object_above(7, 5, 0x0040_0000));
+        assert!(!table.has_unheld_object_above(7, 5, 0x00c0_0000));
+
+        // A hold mapping means the pages carry the object; it is no longer an identity address.
+        table
+            .add_mapping(Mapping {
+                client: 7,
+                memory: 1,
+                address: 0x0080_0000,
+                video: true,
+                kernel: true,
+                phys_only: true,
+                kernel_io: false,
+                userd_cookie: 0,
+                window: (5, 0x0080_0000, 0x0040_0000),
+            })
+            .unwrap();
+        assert!(!table.has_unheld_object_above(7, 5, 0x0040_0000));
     }
 
     #[test]

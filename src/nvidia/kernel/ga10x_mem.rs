@@ -956,6 +956,18 @@ impl Ga10xMem {
         pd0: u64,
         tables: u64,
     ) -> Result<bool, i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if unsafe { crate::rmapi_node::modeset_identity_above(gpu_id, first) } {
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"BAR1 window: modeset identity range above the pages, keeping 1:1 (first)\0",
+                first,
+                0,
+                0,
+                0,
+            );
+            return Ok(false);
+        }
         let (tracker, again) = match unsafe { kept(gpu_id) } {
             Some(k) => {
                 // SAFETY: a used entry's tracker lives until `bar1_forget`.

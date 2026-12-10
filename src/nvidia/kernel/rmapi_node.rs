@@ -4153,6 +4153,20 @@ static mut MODESET_VRAM_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
 // A GA10x allocation `modeset_vram_alloc` made BAR1-mappable outside the 1:1 part of a short window holds a BAR1 range
 // until `modeset_vram_free`. The hold is a kernel mapping record of the allocation, `window` = (gpu, BAR1 offset, bytes).
 
+/// Whether a modeset object on `gpu` was published as an identity BAR1 address above `first`, the start of the pages:
+/// the window must stay 1:1. The caller holds the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn modeset_identity_above(gpu: u32, first: u64) -> bool {
+    let node = RMAPI_NODE_PTR;
+    if !valid(node) {
+        return false;
+    }
+    let node = unsafe { &*node };
+    node.classes
+        .memory
+        .has_unheld_object_above(MODESET_VRAM_CLIENT, gpu, first)
+}
+
 /// Records the range `at` the allocation `handle` holds. False: no room for the record.
 #[cfg(not(nv_rs_edu_guest))]
 fn modeset_hold_add(node: &mut Node, gpu: u32, handle: u32, at: u64, bytes: u64) -> bool {
