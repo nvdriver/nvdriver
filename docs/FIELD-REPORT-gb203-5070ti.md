@@ -127,7 +127,14 @@ the session the card was on stock 590.48.01.
    host only: the stale `/dev/nvidia-caps/nvidia-cap{1,2}` nodes pointed at
    major 238 while the driver registers 239; after recreating them NVML gets
    past the capability probes and fails as above. The next step is the
-   `/dev/nvidia0` open/alloc sequence, not the procfs tree. This remains open.
+   `/dev/nvidia0` open/alloc sequence, not the procfs tree. This remains open
+   for the `compat_chardev_major` configuration. A later run on the same card
+   without that parameter, with the stock modules removed and the stock
+   major-195 nodes in place, answered `nvidia-smi -L`/`--query-gpu` and the
+   libcuda client path (context, 1 MiB alloc/free) under 590.48.01 userspace;
+   see [#1255](https://github.com/nvdriver/nvdriver/pull/1255). The `EBADF`
+   above therefore belongs to the synthetic chardev and the stale
+   `nvidia-caps` nodes, not to the NVML client path as such.
 3. **Not tried:** CUDA, UVM, DRM/KMS, Vulkan, suspend/resume, power management.
    None of these were exercised; nothing here supports a parity claim for them.
 
