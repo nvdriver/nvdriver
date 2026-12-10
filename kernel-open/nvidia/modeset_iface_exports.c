@@ -280,6 +280,41 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
 void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
 
+/* Every buffer created through nv_rs_modeset_dma_alloc() takes one of these slots, before the
+ * allocation and the ctxdma binding that would make it unretainable.  One failed teardown has at most
+ * ten buffers to hold back (core push buffer, notifier, and a CRC notifier and a window push buffer per
+ * head), so the budget covers a run of failed teardowns across several devices rather than a single
+ * one.  A slot is taken at creation and goes back only when the buffer is really freed, so the cap
+ * fails closed where it can still refuse work: once the slots are gone, creating another buffer fails
+ * with -ENOSPC instead of producing one that would have to be leaked for want of a slot.  The count is
+ * read and written under `nv_rs_retained_dma_lock` only. */
+#define NV_RS_MODESET_MAX_RETAINED 128U
+
+static LIST_HEAD(nv_rs_retained_dma_list);
+static DEFINE_MUTEX(nv_rs_retained_dma_lock);
+static unsigned int nv_rs_retained_dma_count;
+
+static bool nv_rs_retained_slot_take(void)
+{
+	bool taken = false;
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	if (nv_rs_retained_dma_count < NV_RS_MODESET_MAX_RETAINED) {
+		nv_rs_retained_dma_count++;
+		taken = true;
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	return taken;
+}
+
+static void nv_rs_retained_slot_drop(void)
+{
+	mutex_lock(&nv_rs_retained_dma_lock);
+	if (nv_rs_retained_dma_count)
+		nv_rs_retained_dma_count--;
+	mutex_unlock(&nv_rs_retained_dma_lock);
+}
+
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out)
 {
@@ -292,20 +327,29 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	if (!out || size == 0 || size > (64ULL << 20))
 		return -EINVAL;
 	memset(out, 0, sizeof(*out));
+	/* The slot is taken before anything is allocated: a buffer that could not be held back has to
+	 * be refused here, while refusing still costs nothing. */
+	if (!nv_rs_retained_slot_take())
+		return -ENOSPC;
 
 	aligned_size = (size_t)PAGE_ALIGN(size);
-	if (aligned_size == 0)
+	if (aligned_size == 0) {
+		nv_rs_retained_slot_drop();
 		return -EINVAL;
+	}
 
 	pdev = pci_get_domain_bus_and_slot((int)((gpu_id >> 16) & 0xffffU),
 					   (gpu_id >> 8) & 0xffU,
 					   PCI_DEVFN(gpu_id & 0xffU, 0));
-	if (!pdev)
+	if (!pdev) {
+		nv_rs_retained_slot_drop();
 		return -ENODEV;
+	}
 
 	h = kzalloc(sizeof(*h), GFP_KERNEL);
 	if (!h) {
 		pci_dev_put(pdev);
+		nv_rs_retained_slot_drop();
 		return -ENOMEM;
 	}
 
@@ -314,6 +358,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	if (!cpu_va) {
 		kfree(h);
 		pci_dev_put(pdev);
+		nv_rs_retained_slot_drop();
 		return -ENOMEM;
 	}
 
@@ -326,6 +371,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	out->dma_addr = (u64)dma_addr;
 	out->size = (u64)aligned_size;
 	out->os_handle = h;
+	out->retained = true;
 	return 0;
 }
 
@@ -346,6 +392,12 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 	if (h->pdev)
 		pci_dev_put(h->pdev);
 	kfree(h);
+	/* The buffer is really gone: the slot it held can serve the next one.  A parked descriptor runs
+	 * through here too, once the firmware confirmed the client free. */
+	if (buf->retained) {
+		buf->retained = false;
+		nv_rs_retained_slot_drop();
+	}
 }
 
 /* A firmware-bound buffer whose client free GSP-RM refused cannot go back to the allocator while the
@@ -365,52 +417,31 @@ struct nv_rs_retained_dma {
 	struct list_head link;
 };
 
-/* One failed teardown parks at most ten buffers (core push buffer, notifier, and a CRC notifier and
- * a window push buffer per head), so the budget covers a run of failed teardowns across several
- * devices.  Like the DMA quarantine budget this fails closed: once it is exhausted a buffer is no
- * longer parked, it stays allocated and unreachable, which is what the alternative -- handing it
- * back to the allocator while the firmware may still write through it -- was ruled out for.  The
- * count is read and written under `nv_rs_retained_dma_lock` only. */
-#define NV_RS_MODESET_MAX_RETAINED 128U
-
-static LIST_HEAD(nv_rs_retained_dma_list);
-static DEFINE_MUTEX(nv_rs_retained_dma_lock);
-static unsigned int nv_rs_retained_dma_count;
-
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
 	struct nv_rs_retained_dma *r;
-	bool parked = false;
 
 	if (!buf || !buf->os_handle)
 		return;
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	if (!r) {
 		/* Nothing left to name this allocation with.  Freeing it while the firmware can still
-		 * write through it would be worse than losing it, so it stays allocated. */
+		 * write through it would be worse than losing it, so it stays allocated, keeps its slot
+		 * and is never handed back. */
 		pr_err("nvidia_rs: cannot park a buffer of client 0x%x, keeping it alive\n",
 		       h_client);
 		return;
 	}
+	/* The slot travels with the copy: the descriptor below keeps it and hands it back through
+	 * nv_rs_modeset_dma_free() once the firmware confirms the client free. */
+	r->buf = *buf;
+	r->gpu_id = gpu_id;
+	r->h_client = h_client;
+	/* The descriptor is only cleared once its copy is on the list. */
+	memset(buf, 0, sizeof(*buf));
 	mutex_lock(&nv_rs_retained_dma_lock);
-	if (nv_rs_retained_dma_count < NV_RS_MODESET_MAX_RETAINED) {
-		nv_rs_retained_dma_count++;
-		r->buf = *buf;
-		r->gpu_id = gpu_id;
-		r->h_client = h_client;
-		list_add_tail(&r->link, &nv_rs_retained_dma_list);
-		/* The descriptor is only cleared once its copy is on the list: an
-		 * unparked buffer keeps its handle, so the leak stays visible. */
-		memset(buf, 0, sizeof(*buf));
-		parked = true;
-	}
+	list_add_tail(&r->link, &nv_rs_retained_dma_list);
 	mutex_unlock(&nv_rs_retained_dma_lock);
-	if (!parked) {
-		pr_err("nvidia_rs: no room to park a buffer of client 0x%x, keeping it alive\n",
-		       h_client);
-		kfree(r);
-		return;
-	}
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
@@ -465,9 +496,6 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 				continue;
 			}
 			pr_info("nvidia_rs: released the parked buffer of client 0x%x\n", h_client);
-			mutex_lock(&nv_rs_retained_dma_lock);
-			nv_rs_retained_dma_count--;
-			mutex_unlock(&nv_rs_retained_dma_lock);
 			nv_rs_modeset_dma_free(&r->buf);
 			kfree(r);
 			released++;
@@ -481,14 +509,16 @@ void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
 	struct nv_rs_retained_dma *r, *tmp;
-	unsigned int drained;
+	unsigned int drained = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
-	drained = nv_rs_retained_dma_count;
-	nv_rs_retained_dma_count = 0;
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
+	/* Counted before the frees: each one returns its slot, so the live count would not tell how
+	 * many were still parked. */
+	list_for_each_entry(r, &todo, link)
+		drained++;
 	if (drained)
 		pr_warn("nvidia_rs: draining %u parked buffer(s), the GPU is gone\n", drained);
 
