@@ -3997,9 +3997,9 @@ impl<A: RmAlloc> Table<A> {
         self.objects.iter().flatten().any(|object| {
             object.client == client
                 && object.gpu == gpu
-                && match object.backing {
+                && match &object.backing {
                     Backing::Video { offset, bytes, .. } => {
-                        offset.checked_add(bytes).is_some_and(|end| end > first)
+                        offset.checked_add(*bytes).is_some_and(|end| end > first)
                     }
                     _ => false,
                 }
