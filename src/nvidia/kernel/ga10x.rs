@@ -303,6 +303,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_pwr_policy_idx: u8,
     hwmon_temp_max_mc: i32,
     hwmon_temp_crit_mc: i32,
+    hwmon_volt_rail_mask: u32,
+    hwmon_volt_rail_idx: u8,
     /// Power monitor channel mask (`0x2080_a612` `+0x008`) and TGP policy index (`0x2080_a618` `+0x028`).
     pub pwr_channel_mask: u32,
     pub pwr_tgp_policy_idx: u8,
@@ -433,6 +435,14 @@ impl Ga10xGpu {
             _ => None,
         };
         if let Some(domains) = domains {
+            for (tag, d) in [
+                (&b"GSP clock VBIOS bounds gpc (min_khz, max_khz, index)\0"[..], domains.gpc),
+                (&b"GSP clock VBIOS bounds mclk (min_khz, max_khz, index)\0"[..], domains.mclk),
+            ] {
+                if let Some(d) = d {
+                    ga10x_gsp::note(self.pci, tag, d.min_khz as u32 as u64, d.max_khz as u32 as u64, u64::from(d.index), 0);
+                }
+            }
             co::prepare_get_control(&domains, buf);
             if matches!(
                 self.rm_control_with_copyback(client, subdev, co::CMD_CLK_DOMAINS_GET_CONTROL, buf),
@@ -1158,6 +1168,33 @@ impl Ga10xGpu {
                 progress = true;
             }
         }
+        if self.hwmon_disc.volt_rail_state == ht::PROBE_PENDING {
+            match self.scratch_subdev_control_status(
+                ht::CMD_VOLT_RAILS_GET_INFO,
+                ht::LEN_VOLT_RAILS_GET_INFO,
+                |_| {},
+            ) {
+                Ok(rsp) => {
+                    if let Some((mask, idx)) = ht::parse_volt_rails_info(rsp) {
+                        self.hwmon_volt_rail_mask = mask;
+                        self.hwmon_volt_rail_idx = idx;
+                        self.hwmon_disc.volt_rail_state = ht::PROBE_READY;
+                    } else {
+                        self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
+                    }
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmPermanent) => {
+                    self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
+                    progress = true;
+                }
+                Err(SubdevCtrlErr::RmTransient) => {}
+                Err(SubdevCtrlErr::Transport) => {
+                    self.hwmon_disc.finish_probe(progress);
+                    return false;
+                }
+            }
+        }
         self.hwmon_disc.finish_probe(progress);
         true
     }
@@ -1174,6 +1211,21 @@ impl Ga10xGpu {
     pub(crate) fn primary_hwmon_therm_ch(&self) -> Option<u8> {
         (self.hwmon_disc.therm_ch_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
             .then_some(self.hwmon_therm_ch)
+    }
+
+    /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
+    pub(crate) fn record_hwmon_volt_rail(&mut self, mask: u32, idx: u8) {
+        if mask != 0 && idx < 32 {
+            self.hwmon_volt_rail_mask = mask;
+            self.hwmon_volt_rail_idx = idx;
+            self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+        }
+    }
+
+    /// Returns the discovered primary GPU logic voltage rail index, if known.
+    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+        (self.hwmon_disc.volt_rail_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
+            .then_some(self.hwmon_volt_rail_idx)
     }
 
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
@@ -1316,6 +1368,26 @@ impl Ga10xGpu {
             }
             Err(SubdevCtrlErr::Transport) => return s,
             Err(_) => {}
+        }
+        if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0 {
+            let mask = self.hwmon_volt_rail_mask;
+            let idx = self.hwmon_volt_rail_idx;
+            match self.scratch_subdev_control_status(
+                ht::CMD_VOLT_RAILS_GET_STATUS,
+                ht::LEN_VOLT_RAILS_GET_STATUS,
+                |buf| {
+                    let _ = ht::encode_volt_rails_status_req(buf, mask);
+                },
+            ) {
+                Ok(rsp) => {
+                    if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
+                        s.volt_mv = mv;
+                        s.valid_mask |= ht::VALID_VOLT;
+                    }
+                }
+                Err(SubdevCtrlErr::Transport) => return s,
+                Err(_) => {}
+            }
         }
         s
     }

@@ -45,7 +45,10 @@ class TestDevLoopScripts(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
 
-    def exercise_reload(self, settle_status=0):
+    def exercise_reload(self, persisted=False, bind_status=0, health_status=0,
+                        start_status=0, verify_status=0, insmod_status=0,
+                        fresh=False, display_status=None, restore_health_status=0,
+                        start_timeout=False, settle_status=0, restore_state="live"):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -56,10 +59,22 @@ class TestDevLoopScripts(unittest.TestCase):
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
-            params.mkdir(parents=True)
-            (params / "uvm_sysfs_compat").write_text("Y\n")
+            if not fresh:
+                params.mkdir(parents=True)
+                (params / "uvm_sysfs_compat").write_text("Y\n")
+            if display_status is not None:
+                (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
+                (root / "nvidia_rs_modeset.ko").touch()
             (root / "driver.ko").touch()
-            (tools / "dev_health.sh").write_text('printf "health:%s\\n" "$1"\n')
+            (tools / "dev_health.sh").write_text(
+                'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
+                'if [ "$1" = pre ] && [ -e "$TEST_ROOT/inserted" ]; then\n'
+                '  module="$TEST_ROOT/sys/module/nvidia_rs"\n'
+                '  if [ "$TEST_RESTORE_STATE" = missing ]; then rm -r "$module";\n'
+                '  else printf "%s\\n" "$TEST_RESTORE_STATE" > "$module/initstate"; fi\n'
+                '  exit "$TEST_RESTORE_HEALTH_STATUS"\n'
+                'fi\n'
+                '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
             for name in ("sys", "proc", "dev"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
@@ -68,11 +83,26 @@ class TestDevLoopScripts(unittest.TestCase):
             commands = {
                 "sudo": 'case "$1" in\n'
                 'rmmod) rm -r "$TEST_ROOT/sys/module/$2" ;;\n'
-                'insmod|bash) printf "%s\\n" "$*" ;;\n'
+                'insmod) printf "%s\\n" "$*"; case "$2" in\n'
+                '*nvidia_rs_modeset.ko) exit "$TEST_DISPLAY_STATUS" ;; esac\n'
+                '[ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS"\n'
+                'mkdir -p "$TEST_ROOT/sys/module/nvidia_rs" && touch "$TEST_ROOT/inserted" ;;\n'
+                'bash) printf "%s\\n" "$*"; [ "$3" != --bind ] || exit "$TEST_BIND_STATUS" ;;\n'
+                'systemctl|timeout) exec "$@" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
-                "systemctl": "exit 1\n",
+                "systemctl": 'printf "service:%s\\n" "$*" >> "$TEST_ROOT/services.log"\n'
+                'case "$1" in\n'
+                'is-active) if [ -e "$TEST_ROOT/restarted" ]; then exit "$TEST_VERIFY_STATUS"; fi\n'
+                '  [ "$TEST_PERSISTED" = 1 ] ;;\n'
+                'start) touch "$TEST_ROOT/restarted"; exit "$TEST_START_STATUS" ;;\n'
+                'stop) exit 0 ;;\nesac\n',
+                "timeout": 'printf "timeout:%s %s\\n" "$1" "$2" >> "$TEST_ROOT/services.log"\n'
+                '[ "$*" = "--kill-after=5s 30s systemctl start nvidia-persistenced" ] || exit 2\n'
+                'shift 2\n'
+                'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
+                'exec "$@"\n',
                 "ls": "exit 0\n",
             }
             for name, body in commands.items():
@@ -80,30 +110,178 @@ class TestDevLoopScripts(unittest.TestCase):
                 command.write_text("#!/bin/sh\n" + body)
                 command.chmod(0o755)
             env = dict(os.environ, PATH=f"{bin_dir}:{os.defpath}", TEST_ROOT=td,
-                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_SETTLE_STATUS=str(settle_status))
+                       NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
+                       TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
+                       TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
+                       TEST_INSMOD_STATUS=str(insmod_status),
+                       TEST_DISPLAY_STATUS=str(display_status or 0),
+                       TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
+                       TEST_RESTORE_STATE=restore_state,
+                       TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status))
             proc = subprocess.run(
                 ["sh", str(script), "driver.ko", "uvm_sysfs_compat=0"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
-            return proc
+            return proc, (root / "services.log").read_text()
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
-        proc = self.exercise_reload()
+        proc, calls = self.exercise_reload()
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
         insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
         self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
                          ["uvm_sysfs_compat=1", "uvm_sysfs_compat=0"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
-        self.assertIn("health:post", proc.stdout)
+        self.assertIn("health:post", calls)
+
+    def test_restores_original_persistence_after_core_load(self):
+        for options, expected in (
+            ({}, 0), ({"bind_status": 1}, 1), ({"display_status": 1}, 1),
+            ({"health_status": 7}, 7),
+            ({"start_status": 1}, 1), ({"verify_status": 1}, 1),
+            ({"bind_status": 1, "start_status": 1}, 1),
+        ):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, **options)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
+                if not options.get("start_status"):
+                    self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 2)
+                if not any(options.get(key) for key in ("bind_status", "display_status", "start_status", "verify_status")):
+                    self.assertLess(calls.index("start nvidia-persistenced"), calls.index("health:post"))
+                else:
+                    self.assertNotIn("health:post", calls)
+                if options.get("start_status") or options.get("verify_status"):
+                    self.assertIn("failed to restore nvidia-persistenced", proc.stderr)
+
+    def test_unsafe_replacement_does_not_restart_persistence(self):
+        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, restore_health_status=1, **options)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(calls.count("health:pre"), 2, calls)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
+
+    def test_persistence_needs_live_core_after_passive_check(self):
+        for state, options in (("missing", {}), ("going", {"bind_status": 1}),
+                               ("missing", {"display_status": 1}), ("coming", {"settle_status": 1})):
+            with self.subTest(state=state, options=options):
+                proc, calls = self.exercise_reload(persisted=True, restore_state=state, **options)
+                self.assertNotIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("nvidia_rs is not live", proc.stderr)
+
+    def test_persistence_start_timeout_stops_reload_without_gpu_probe(self):
+        for options in ({}, {"bind_status": 1}, {"display_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, start_timeout=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                self.assertEqual(calls.count("is-active --quiet nvidia-persistenced"), 1, calls)
+                self.assertNotIn("health:post", calls)
+                self.assertIn("systemd job may still be running", proc.stderr)
+
+    def test_settle_failure_restores_persistence_before_reporting_exit_three(self):
+        for options, expected in (({}, 3), ({"start_status": 1}, 1),
+                                  ({"start_timeout": True}, 1), ({"bind_status": 1}, 1)):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, settle_status=1, **options)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 1, calls)
+                if not options.get("start_timeout"):
+                    self.assertIn("start nvidia-persistenced", calls)
+                self.assertNotIn("health:post", calls)
+
+    def test_fresh_load_does_not_restart_persistence(self):
+        proc, calls = self.exercise_reload(fresh=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("start nvidia-persistenced", calls)
+
+    def test_does_not_start_persistence_when_new_core_insertion_fails(self):
+        proc, calls = self.exercise_reload(persisted=True, insmod_status=1)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("start nvidia-persistenced", calls)
+
 
     def test_dev_reload_reports_settle_failure_after_alias_restore(self):
         for status in (1, 124):
             with self.subTest(status=status):
-                proc = self.exercise_reload(settle_status=status)
+                proc, calls = self.exercise_reload(settle_status=status)
                 self.assertEqual(proc.returncode, 3)
                 self.assertIn("udev settle failed", proc.stderr)
                 self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
-                self.assertNotIn("health:post", proc.stdout)
+                self.assertNotIn("health:post", calls)
+
+    def test_capture_run_library_path_survives_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
+            fake_sudo = root / "fake-sudo"
+            # Model sudo's environment filtering without gaining privileges.
+            fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
+            fake_sudo.chmod(0o755)
+            env = dict(os.environ, CAPTURE_SUDO=str(fake_sudo),
+                       CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
+            env.pop("LD_PRELOAD", None)
+            env.pop("NV_CAPTURE_ALLOW_WORKLOAD_FAIL", None)
+            explicit = str(root / "versioned libs") + ":/another"
+            for value, sudo, expected, status in (
+                (None, True, "", 0),
+                ("", True, "", 0),
+                (explicit, True, explicit, 0),
+                (explicit, False, explicit, 0),
+                (explicit, True, explicit, 7),
+                (None, False, "/inherited", 0),
+            ):
+                with self.subTest(value=value, sudo=sudo, status=status):
+                    run_env = env.copy()
+                    run_env.pop("NV_CAPTURE_LIBRARY_PATH", None)
+                    if value is not None:
+                        run_env["NV_CAPTURE_LIBRARY_PATH"] = value
+                    if not sudo:
+                        run_env.pop("CAPTURE_SUDO")
+                    proc = subprocess.run(
+                        ["sh", str(tools / "capture_stock.sh"), "run", "library-path", "--",
+                         "sh", "-c", 'printf "%s\\n%s\\n" "${LD_LIBRARY_PATH:-}" "$1"; exit "$2"',
+                         "_", "argument with spaces", str(status)],
+                        env=run_env, capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+                    self.assertEqual((root / "captures/library-path.stdout").read_text(),
+                                     expected + "\nargument with spaces\n")
+
+    def test_capture_run_library_path_preserves_equals_in_executable(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tools = root / "tools/ioctl_capture"
+            tools.mkdir(parents=True)
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+                shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
+            fake_sudo = root / "fake-sudo"
+            fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
+            fake_sudo.chmod(0o755)
+            workload = root / "work=load"
+            workload.write_text('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\nprintf "<%s>\\n" "$@"\n')
+            workload.chmod(0o755)
+            explicit = str(root / "versioned libs")
+            env = {"PATH": os.environ["PATH"], "LC_ALL": "C",
+                   "CAPTURE_SUDO": str(fake_sudo), "CAPTURE_TIMEOUT": "10",
+                   "NV_CAPTURE_LIBRARY_PATH": explicit}
+            for args in ([], ["key=value", "argument with spaces"]):
+                with self.subTest(args=args):
+                    proc = subprocess.run(
+                        ["sh", str(tools / "capture_stock.sh"), "run", "equals", "--",
+                         str(workload), *args], env=env, capture_output=True, text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    expected = explicit + "\n" + ("".join(f"<{arg}>\n" for arg in args) or "<>\n")
+                    self.assertEqual((root / "captures/equals.stdout").read_text(), expected)
 
     def test_capture_restore_finalizes_live_core_without_hiding_reload_failure(self):
         for reload_rc, state, trigger_rc, health_rc in (
