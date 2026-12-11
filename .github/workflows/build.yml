@@ -3,6 +3,7 @@ name: Build gate
 # Portable build/test gate for PRs and master. The repository ships no build or
 # test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
 # without a GPU and without the proprietary analysis artefacts.
+# The gate runs `make check` and `make modules`, not tools/validate_all.sh.
 #
 # Pull requests only run the gate when a maintainer adds the "ci-gate" label
 # (labeled runs for other labels are filtered out by the job conditions),
@@ -162,6 +163,18 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
       - name: make modules
         run: make modules
+      - name: IBT rule status of this module
+        # make modules runs tools/check_kernel_module.py, which writes this
+        # report. A green job is not IBT coverage when the flag is false.
+        run: |
+          set -euo pipefail
+          ibt=$(python3 -c "import json; print(str(json.load(open('reports/kernel-module-codegen-validation.json'))['ibt_gate_enforced']).lower())")
+          echo "ibt_gate_enforced: $ibt"
+          if [ "$ibt" = true ]; then
+            echo "::notice title=IBT rule::ibt_gate_enforced=true: the IBT data-relocation rule was checked for this module."
+          else
+            echo "::notice title=IBT rule not enforced::ibt_gate_enforced=false: this module check ran WITHOUT the IBT data-relocation rule. make check only tests the checker (IBT fixtures), not this module."
+          fi
       - name: module metadata
         run: |
           set -euo pipefail
