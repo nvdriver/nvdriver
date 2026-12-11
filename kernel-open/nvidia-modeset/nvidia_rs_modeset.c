@@ -33,6 +33,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/sysfs.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
@@ -334,6 +335,13 @@ static bool detach_pushbuf = true;
 module_param(detach_pushbuf, bool, 0644);
 MODULE_PARM_DESC(detach_pushbuf,
 		 "Detach display channels from their push buffer at teardown (default 1)");
+
+static bool modeset_sysfs_compat = true;
+module_param(modeset_sysfs_compat, bool, 0444);
+MODULE_PARM_DESC(modeset_sysfs_compat,
+		 "Expose /sys/module/nvidia_modeset when /dev/nvidia-modeset compat node is registered (default 1)");
+static bool nv_rs_sysfs_nvidia_modeset_linked;
+
 
 /* Exact rm_kernel_rmapi_op opcodes (580.178.04). */
 #define NV_RM_OP_ALLOC      0x15U
@@ -8363,6 +8371,12 @@ static int __init nv_rs_modeset_init(void)
 	}
 	if (misc_register(&nv_rs_modeset_compat_misc) == 0)
 		nv_rs_modeset_compat_registered = true;
+	if (modeset_sysfs_compat && nv_rs_modeset_compat_registered &&
+	    THIS_MODULE->mkobj.kobj.parent)
+		nv_rs_sysfs_nvidia_modeset_linked =
+			sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
+						 &THIS_MODULE->mkobj.kobj,
+						 "nvidia_modeset") == 0;
 
 	pr_info("nvidia_rs_modeset: registered /dev/nvidia-rs-modeset%s (standalone KAPI, virtual_display=%u)\n",
 		nv_rs_modeset_compat_registered ? " and /dev/nvidia-modeset" : "",
@@ -8375,6 +8389,11 @@ static void __exit nv_rs_modeset_exit(void)
 	nv_rs_modeset_set_callbacks(NULL);
 	/* Buffers whose client free never confirmed stay parked in the core module: it owns them
 	 * after this unload and releases them once the GPU itself is gone. */
+	if (nv_rs_sysfs_nvidia_modeset_linked) {
+		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
+		nv_rs_sysfs_nvidia_modeset_linked = false;
+	}
+
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);
 		nv_rs_modeset_compat_registered = false;
