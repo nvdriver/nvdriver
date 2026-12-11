@@ -11144,8 +11144,14 @@ impl LiveEnginePool {
         if self.has_retained_recovery(gpu_id) {
             return Err(-16);
         }
-        let slot = self.engines.iter()
-            .position(|engine| engine.active && engine.gpu_id == gpu_id && engine.pci_generation == generation)
+        let slot = self
+            .engines
+            .iter()
+            .position(|engine| {
+                engine.gpu_id == gpu_id
+                    && ((engine.active && engine.pci_generation == generation)
+                        || (engine.hshub_clear_pending_mask != 0 && !engine.runtime_bar1_reserved))
+            })
             .or_else(|| self.engines.iter().position(LiveEngine::available))
             .ok_or(-28)?;
         let engine = &mut self.engines[slot];
@@ -11164,7 +11170,10 @@ impl LiveEnginePool {
         let engine = &mut self.engines[slot];
         engine.deferred_bar1 = deferred;
         engine.runtime_bar1_reserved = false;
-        if !engine.active && !engine.has_retirement_work() {
+        if !engine.active
+            && !engine.has_retirement_work()
+            && engine.hshub_clear_pending_mask == 0
+        {
             engine.gpu_id = 0;
         }
     }
@@ -24872,8 +24881,10 @@ mod tests {
         pool.teardown_p2p_mailbox(97, 99);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
 
-        // Case 5: `deactivate()` and subsequent `activate()` must preserve unconfirmed
-        // `hshub_clear_pending_mask` bits until a checked clear confirms PCIe routing.
+        // Case 5: `deactivate()`, `complete_runtime_bar1()`, and the next ordinary open
+        // (`reserve_runtime_bar1()` -> `activate()`) must preserve unconfirmed
+        // `hshub_clear_pending_mask` bits on the same slot without leaking slots across repeated
+        // failed clears, and release `gpu_id` once a checked clear confirms PCIe routing.
         mock.with(|m| {
             m.fecs_golden_ok = true;
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), u32::MAX);
@@ -24883,7 +24894,9 @@ mod tests {
             None
         );
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        pool.engines[0].runtime_bar1_reserved = true;
         let _ = pool.engines[0].deactivate();
+        pool.complete_runtime_bar1(0, None);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
         assert_eq!(pool.engines[0].gpu_id, 97);
         assert!(!pool.engines[0].available());
@@ -24891,33 +24904,46 @@ mod tests {
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let bar2_plan = test_gv100_bar2_plan();
         let runlists = NvlinkTestRunlists;
-        assert_eq!(
-            pool.activate(
-                97,
-                mock.pci(),
-                0x1000,
-                0,
-                0,
-                false,
-                0x4_0000_0000,
-                &golden,
-                &bar2_plan,
-                &runlists,
-            ),
-            Ok(())
-        );
-        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
-        assert_eq!(
-            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 99, 0xd000_0000, 0xe000_0000),
-            Some((1, 0))
-        );
-        pool.teardown_p2p_mailbox(97, 99);
-        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
-        // Once `HSHUB_CONFIG6` recovers, `deactivate()` confirms PCIe routing and releases the slot.
+        for cycle in 0..2u64 {
+            assert_eq!(pool.reserve_runtime_bar1(97, 1 + cycle), Ok(0));
+            assert_eq!(
+                pool.activate(
+                    97,
+                    mock.pci(),
+                    0x1000,
+                    0,
+                    0,
+                    false,
+                    0x4_0000_0000,
+                    &golden,
+                    &bar2_plan,
+                    &runlists,
+                ),
+                Ok(())
+            );
+            assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+            assert_eq!(
+                pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 99, 0xd000_0000, 0xe000_0000),
+                Some((1, 0))
+            );
+            pool.teardown_p2p_mailbox(97, 99);
+            assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+            if cycle == 0 {
+                // Failed clear on teardown + `complete_runtime_bar1` keeps slot 0 bound for reuse.
+                let _ = pool.engines[0].deactivate();
+                pool.complete_runtime_bar1(0, None);
+                assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+                assert_eq!(pool.engines[0].gpu_id, 97);
+                assert!(!pool.engines[0].available());
+            }
+        }
+        // Once `HSHUB_CONFIG6` recovers, `deactivate()` + `complete_runtime_bar1()` confirms PCIe
+        // routing and releases slot 0 cleanly.
         mock.with(|m| {
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), 0);
         });
         let _ = pool.engines[0].deactivate();
+        pool.complete_runtime_bar1(0, None);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
         assert_eq!(pool.engines[0].gpu_id, 0);
         assert!(pool.engines[0].available());
