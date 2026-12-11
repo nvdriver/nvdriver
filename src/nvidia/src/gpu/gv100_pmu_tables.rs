@@ -188,19 +188,20 @@ impl<'a> Vbios<'a> {
         if hs < 4 || count > 64 {
             return None;
         }
+        let table = crate::gpu::rom_bit::table_slice(self.rom, gpio, hs, es, count)?;
         let mut i = 0;
         while i < count {
-            let at = gpio + hs + i * es;
+            let off = hs + i * es;
             let decoded = if ver == 0x41 && es >= 5 {
-                let w0 = self.u32(at)?;
+                let w0 = crate::le::idx::u32(table, off);
                 let w1 = if es >= 6 {
-                    self.u16(at + 4)?
+                    crate::le::idx::u16(table, off + 4)
                 } else {
-                    u16::from(self.b(at + 4)?)
+                    u16::from(table[off + 4])
                 };
                 crate::gpu::rom_dcb::DcbGpioEntry::decode_v41(w0, w1)
             } else if ver == 0x40 && es >= 4 {
-                crate::gpu::rom_dcb::DcbGpioEntry::decode_v40(self.u32(at)?)
+                crate::gpu::rom_dcb::DcbGpioEntry::decode_v40(crate::le::idx::u32(table, off))
             } else {
                 return None;
             };
@@ -1331,57 +1332,29 @@ pub fn parse_fan_tables_into(
     if (ver & 0xf0) != 0x10 || hs < 4 || es < 22 || n > 32 {
         return false;
     }
+    let Some(cooler_tbl) = crate::gpu::rom_bit::table_slice(vb.rom, t, hs, es, n) else {
+        return false;
+    };
 
     if hs >= 8 {
         let mut k = 0;
         while k < COOLER_IDX_SLOTS {
-            let Some(idx) = vb.b(t + 4 + k) else {
-                cfg.reset_in_place();
-                return false;
-            };
-            cfg.cooler_idx[k] = idx;
+            cfg.cooler_idx[k] = cooler_tbl[4 + k];
             k += 1;
         }
     }
 
     let mut i = 0;
     while i < n {
-        let v = t + hs + i * es;
-        // Validate the entire `es`-byte entry lies in ROM bounds (even when `es` is 23..=25 or > 26).
-        if v.checked_add(es - 1).and_then(|end| vb.b(end)).is_none() {
-            cfg.reset_in_place();
-            return false;
-        }
-        let (
-            Some(ty),
-            Some(flags),
-            Some(param0),
-            Some(param1),
-            Some(param2),
-            Some(param3),
-            Some(param4),
-        ) = (
-            vb.b(v),
-            vb.b(v + 1),
-            vb.u32(v + 2),
-            vb.u32(v + 6),
-            vb.u32(v + 10),
-            vb.u32(v + 14),
-            vb.u32(v + 18),
-        )
-        else {
-            cfg.reset_in_place();
-            return false;
-        };
-        let param5 = if es >= 26 {
-            let Some(p5) = vb.u32(v + 22) else {
-                cfg.reset_in_place();
-                return false;
-            };
-            Some(p5)
-        } else {
-            None
-        };
+        let off = hs + i * es;
+        let ty = cooler_tbl[off];
+        let flags = cooler_tbl[off + 1];
+        let param0 = crate::le::idx::u32(cooler_tbl, off + 2);
+        let param1 = crate::le::idx::u32(cooler_tbl, off + 6);
+        let param2 = crate::le::idx::u32(cooler_tbl, off + 10);
+        let param3 = crate::le::idx::u32(cooler_tbl, off + 14);
+        let param4 = crate::le::idx::u32(cooler_tbl, off + 18);
+        let param5 = (es >= 26).then(|| crate::le::idx::u32(cooler_tbl, off + 22));
 
         if i < MAX_FAN_SLOTS
             && (ty == COOLER_TYPE_ACTIVE_PWM || ty == COOLER_TYPE_ACTIVE_PWM_TACH_CORR)
@@ -1520,53 +1493,31 @@ pub fn parse_fan_tables_into(
         cfg.reset_in_place();
         return false;
     }
+    let Some(policy_tbl) = crate::gpu::rom_bit::table_slice(vb.rom, pt, phs, pes, pn) else {
+        cfg.reset_in_place();
+        return false;
+    };
     if phs >= 5 {
-        if let Some(a) = vb.b(pt + 4) {
-            cfg.acoustic_policy_idx = a;
-        }
+        cfg.acoustic_policy_idx = policy_tbl[4];
     }
     if phs >= 6 {
-        if let Some(m) = vb.b(pt + 5) {
-            cfg.memory_policy_idx = m;
-        }
+        cfg.memory_policy_idx = policy_tbl[5];
     }
 
     let mut j = 0;
     while j < pn {
-        let pv = pt + phs + j * pes;
-        if vb.b(pv + pes - 1).is_none() {
-            cfg.reset_in_place();
-            return false;
-        }
-        let (
-            Some(pty),
-            Some(pflags),
-            Some(cooler_idx),
-            Some(sampling_period_ms),
-            Some(d0),
-            Some(d1),
-            Some(d2),
-            Some(d3),
-            Some(d4),
-            Some(d5),
-            Some(d6),
-        ) = (
-            vb.b(pv),
-            vb.b(pv + 1),
-            vb.b(pv + 2),
-            vb.u16(pv + 3),
-            vb.u32(pv + 5),
-            vb.u32(pv + 9),
-            vb.u32(pv + 13),
-            vb.u32(pv + 17),
-            vb.u32(pv + 21),
-            vb.u32(pv + 25),
-            vb.u32(pv + 29),
-        )
-        else {
-            cfg.reset_in_place();
-            return false;
-        };
+        let off = phs + j * pes;
+        let pty = policy_tbl[off];
+        let pflags = policy_tbl[off + 1];
+        let cooler_idx = policy_tbl[off + 2];
+        let sampling_period_ms = crate::le::idx::u16(policy_tbl, off + 3);
+        let d0 = crate::le::idx::u32(policy_tbl, off + 5);
+        let d1 = crate::le::idx::u32(policy_tbl, off + 9);
+        let d2 = crate::le::idx::u32(policy_tbl, off + 13);
+        let d3 = crate::le::idx::u32(policy_tbl, off + 17);
+        let d4 = crate::le::idx::u32(policy_tbl, off + 21);
+        let d5 = crate::le::idx::u32(policy_tbl, off + 25);
+        let d6 = crate::le::idx::u32(policy_tbl, off + 29);
         if j < MAX_FAN_SLOTS
             && pty == POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM
             && usize::from(cooler_idx) < MAX_FAN_SLOTS
@@ -1597,16 +1548,11 @@ pub fn parse_fan_tables_into(
             p.ctrl.curve_rpm[2] = d6 >> 16;
             p.ctrl.fan_stop_enable = (pflags & 4) != 0;
             if pes >= 53 {
-                let (Some(d7), Some(d8), Some(d9), Some(d10), Some(d11)) = (
-                    vb.u32(pv + 33),
-                    vb.u32(pv + 37),
-                    vb.u32(pv + 41),
-                    vb.u32(pv + 45),
-                    vb.u32(pv + 49),
-                ) else {
-                    cfg.reset_in_place();
-                    return false;
-                };
+                let d7 = crate::le::idx::u32(policy_tbl, off + 33);
+                let d8 = crate::le::idx::u32(policy_tbl, off + 37);
+                let d9 = crate::le::idx::u32(policy_tbl, off + 41);
+                let d10 = crate::le::idx::u32(policy_tbl, off + 45);
+                let d11 = crate::le::idx::u32(policy_tbl, off + 49);
                 p.ctrl.fan_stop_lower_limit = (d7 & 0xffff) << 3;
                 p.ctrl.fan_stop_upper_limit = (d7 >> 16) << 3;
                 p.ctrl.fan_stop_lower_hysteresis = d8;
@@ -1618,11 +1564,7 @@ pub fn parse_fan_tables_into(
                 p.fan_stop_power_min_hold_time_ms = 0;
                 p.fan_stop_pwr_topology_idx = 0xff;
             }
-            p.therm_ch_idx = if pes > 53 {
-                vb.b(pv + 53).unwrap_or(0xff)
-            } else {
-                0xff
-            };
+            p.therm_ch_idx = if pes > 53 { policy_tbl[off + 53] } else { 0xff };
         }
         j += 1;
     }

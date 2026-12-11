@@ -17,10 +17,13 @@
 //! - `NV_THERM_FAN_TACH` (`0x0002_0350`): `[18:0]` 19-bit period @ 1 MHz, `[26:25]` window log2 (0..3)
 //! - `NV_THERM_MAXFAN_STATUS` (`0x0002_04b0`): thermal max-fan event status mask
 
+use crate::gpu::bar0_poll::poll_until_checked;
 use crate::gpu::registers::RegisterIo;
 use crate::le::idx::{put_u16, put_u32, u32 as get_u32, zero};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
+
+pub use crate::gpu::bar0_poll::is_pri_fault_word as is_bad_reg_read;
 
 /// `NV_PMGR_PWM0` / `NV_PMGR_PWM1` (PWM source `2` = `RM_PMU_PMGR_PWM_SOURCE_PMGR_PWM`, 24-bit).
 pub const NV_PMGR_PWM0: u32 = 0x0000_e114;
@@ -104,7 +107,7 @@ pub const SIZE_580_POLICY_STATUS: usize = 584;
 pub const SIZE_580_POLICY_CONTROL: usize = 1_488;
 
 /// Poll budget for `PWM1[31]` (`SETTING_NEW_PENDING`): 50 × 100 µs = 5 ms (> 5 cycles at 1 kHz).
-const PWM_PENDING_POLL_LIMIT: usize = 50;
+const PWM_PENDING_POLL_LIMIT: u32 = 50;
 const PWM_PENDING_POLL_DELAY_US: u32 = 100;
 
 /// Hardware fan PWM generator block (`_nv051586rm` GPIO `outHwEnum` -> PWM source).
@@ -160,12 +163,6 @@ impl PwmSource {
             Self::ThermPwm | Self::SciFan => THERM_PWM_VALUE_MASK,
         }
     }
-}
-
-/// Returns true when a BAR0 read indicates a lost/unpowered GPU (`0xffffffff` or `0xbad_____`).
-#[inline]
-pub const fn is_bad_reg_read(raw: u32) -> bool {
-    raw == u32::MAX || (raw >> 20) == 0xbad
 }
 
 /// Converts a percentage (`0..=100`) to rounded UFXP16.16 (`0..=0x1_0000`).
@@ -331,6 +328,28 @@ pub fn write_pwm_duty_fxp16_16(
         .map_err(|e| e.status)
 }
 
+/// Polls `reg` until `PWM1_SETTING_NEW_PENDING` (bit 31) clears, failing fast on PRI faults.
+fn poll_pwm1_pending_clear(
+    io: &mut impl RegisterIo,
+    reg: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<u32, NvStatus> {
+    poll_until_checked(
+        PWM_PENDING_POLL_LIMIT,
+        PWM_PENDING_POLL_DELAY_US,
+        || {
+            let v = io.read32(reg)?;
+            if is_bad_reg_read(v) {
+                Err(NvStatus(0x0f))
+            } else {
+                Ok(v)
+            }
+        },
+        |v| (v & PWM1_SETTING_NEW_PENDING) == 0,
+        delay_us,
+    )
+}
+
 /// Like [`write_pwm_duty_fxp16_16`], returning [`PwmWriteError`] so callers can distinguish
 /// pre-write failures from post-trigger failures that require rollback/recovery tracking.
 pub fn write_pwm_duty_fxp16_16_checked(
@@ -434,28 +453,8 @@ pub fn write_pwm_duty_fxp16_16_checked(
         return Ok(clamped);
     }
 
-    let mut raw1 = 0u32;
-    let mut ready = false;
-    let mut polls = 0usize;
-    while polls < PWM_PENDING_POLL_LIMIT {
-        raw1 = io
-            .read32(source.pwm1_reg())
-            .map_err(PwmWriteError::pre_write)?;
-        if is_bad_reg_read(raw1) {
-            return Err(PwmWriteError::pre_write(NvStatus(0x0f)));
-        }
-        if (raw1 & PWM1_SETTING_NEW_PENDING) == 0 {
-            ready = true;
-            break;
-        }
-        polls += 1;
-        if polls < PWM_PENDING_POLL_LIMIT {
-            delay_us(PWM_PENDING_POLL_DELAY_US);
-        }
-    }
-    if !ready {
-        return Err(PwmWriteError::pre_write(NvStatus(0x65))); // NV_ERR_TIMEOUT
-    }
+    let raw1 = poll_pwm1_pending_clear(io, source.pwm1_reg(), &mut delay_us)
+        .map_err(PwmWriteError::pre_write)?;
 
     if (raw1 & mask) == hi {
         return Ok(clamped);
@@ -466,27 +465,11 @@ pub fn write_pwm_duty_fxp16_16_checked(
         (raw1 & !mask & !PWM1_SETTING_NEW_PENDING) | (hi & mask) | PWM1_SETTING_NEW_TRIGGER;
     io.write32(source.pwm1_reg(), new_pwm1)
         .map_err(PwmWriteError::post_write)?;
-    // Wait for `PWM1_SETTING_NEW_PENDING` (bit 31) to clear before confirming the new duty.
-    let mut latched = false;
-    let mut post_polls = 0usize;
-    while post_polls < PWM_PENDING_POLL_LIMIT {
-        let rb = io
-            .read32(source.pwm1_reg())
-            .map_err(PwmWriteError::post_write)?;
-        if is_bad_reg_read(rb) {
-            return Err(PwmWriteError::post_write(NvStatus(0x0f)));
-        }
-        if (rb & PWM1_SETTING_NEW_PENDING) == 0 {
-            latched = true;
-            break;
-        }
-        post_polls += 1;
-        if post_polls < PWM_PENDING_POLL_LIMIT {
-            delay_us(PWM_PENDING_POLL_DELAY_US);
-        }
-    }
-    if !latched {
-        return Err(PwmWriteError::post_write(NvStatus(0x65))); // NV_ERR_TIMEOUT
+    // Wait for `PWM1_SETTING_NEW_PENDING` (bit 31) to clear and confirm the masked duty latched.
+    let readback = poll_pwm1_pending_clear(io, source.pwm1_reg(), &mut delay_us)
+        .map_err(PwmWriteError::post_write)?;
+    if (readback & mask) != (hi & mask) {
+        return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
     }
     Ok(clamped)
 }
@@ -2095,89 +2078,19 @@ pub fn select_control_mask(params: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::test_mmio::MockBar0;
 
-    struct MockFanRegs {
-        therm_pwm0: u32,
-        therm_pwm1: u32,
-        pmgr_fan0: u32,
-        pmgr_fan1: u32,
-        pmgr_pwm0: u32,
-        pmgr_pwm1: u32,
-        tach: u32,
-        maxfan: u32,
-        gpio_cntl: [u32; 64],
-        pending_clear_after_reads: usize,
-        writes: [(u32, u32); 16],
-        write_count: usize,
-    }
-
-    impl MockFanRegs {
-        fn new() -> Self {
-            Self {
-                therm_pwm0: 1080, // 27 MHz / 25 kHz = 1080 ticks
-                therm_pwm1: 378,  // 35%
-                pmgr_fan0: 2160,  // 54 MHz / 25 kHz
-                pmgr_fan1: 1080,  // 50%
-                pmgr_pwm0: 1080,
-                pmgr_pwm1: 540,
-                tach: 15_000, // window=0 (1 period), 15,000 us @ 2 pulses/rev -> 2000 RPM
-                maxfan: 0,
-                gpio_cntl: [0; 64],
-                pending_clear_after_reads: 0,
-                writes: [(0, 0); 16],
-                write_count: 0,
-            }
-        }
-
-        fn clear_writes(&mut self) {
-            self.write_count = 0;
-        }
-    }
-
-    impl RegisterIo for MockFanRegs {
-        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            match offset {
-                NV_THERM_PWM0 => Ok(self.therm_pwm0),
-                NV_THERM_PWM1 => {
-                    if self.pending_clear_after_reads > 0 {
-                        self.pending_clear_after_reads -= 1;
-                        if self.pending_clear_after_reads == 0 {
-                            self.therm_pwm1 &= !PWM1_SETTING_NEW_PENDING;
-                        }
-                    }
-                    Ok(self.therm_pwm1)
-                }
-                NV_PMGR_FAN0 => Ok(self.pmgr_fan0),
-                NV_PMGR_FAN1 => Ok(self.pmgr_fan1),
-                NV_PMGR_PWM0 => Ok(self.pmgr_pwm0),
-                NV_PMGR_PWM1 => Ok(self.pmgr_pwm1),
-                NV_THERM_FAN_TACH => Ok(self.tach),
-                NV_THERM_MAXFAN_STATUS => Ok(self.maxfan),
-                o if (NV_GPIO_OUTPUT_CNTL_BASE..NV_GPIO_OUTPUT_CNTL_BASE + 256).contains(&o)
-                    && (o - NV_GPIO_OUTPUT_CNTL_BASE).is_multiple_of(4) =>
-                {
-                    Ok(self.gpio_cntl[((o - NV_GPIO_OUTPUT_CNTL_BASE) / 4) as usize])
-                }
-                _ => Ok(0),
-            }
-        }
-
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            if self.write_count < self.writes.len() {
-                self.writes[self.write_count] = (offset, value);
-                self.write_count += 1;
-            }
-            match offset {
-                NV_THERM_PWM0 => self.therm_pwm0 = value,
-                NV_THERM_PWM1 => self.therm_pwm1 = value,
-                NV_PMGR_FAN0 => self.pmgr_fan0 = value,
-                NV_PMGR_FAN1 => self.pmgr_fan1 = value,
-                NV_PMGR_PWM0 => self.pmgr_pwm0 = value,
-                NV_PMGR_PWM1 => self.pmgr_pwm1 = value,
-                _ => {}
-            }
-            Ok(())
-        }
+    fn mock_fan_bar0() -> MockBar0 {
+        let mut regs = MockBar0::new();
+        regs.set(NV_THERM_PWM0, 1080) // 27 MHz / 25 kHz = 1080 ticks
+            .set(NV_THERM_PWM1, 378) // 35%
+            .set(NV_PMGR_FAN0, 2160) // 54 MHz / 25 kHz
+            .set(NV_PMGR_FAN1, 1080) // 50%
+            .set(NV_PMGR_PWM0, 1080)
+            .set(NV_PMGR_PWM1, 540)
+            .set(NV_THERM_FAN_TACH, 15_000) // window=0 (1 period), 15,000 us @ 2 pulses/rev -> 2000 RPM
+            .set(NV_THERM_MAXFAN_STATUS, 0);
+        regs
     }
 
     #[test]
@@ -2201,7 +2114,7 @@ mod tests {
 
     #[test]
     fn pwm_read_write_polarity_trigger_order_noop_and_delays() {
-        let mut regs = MockFanRegs::new();
+        let mut regs = mock_fan_bar0();
         // THERM_PWM: 378 / 1080 = 35% -> 22938 in UFXP16.16.
         let duty = read_pwm_duty_fxp16_16(&mut regs, PwmSource::ThermPwm, false)
             .unwrap()
@@ -2214,7 +2127,7 @@ mod tests {
         assert_eq!(inv, pct_to_fxp16_16(65));
 
         // No-op write matching current duty (35% == 378 ticks) skips BAR0 writes entirely.
-        regs.clear_writes();
+        regs.clear_logs();
         let noop = write_pwm_duty_fxp16_16(
             &mut regs,
             PwmSource::ThermPwm,
@@ -2226,11 +2139,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(noop, pct_to_fxp16_16(35));
-        assert_eq!(regs.write_count, 0);
+        assert!(regs.writes.is_empty());
 
         // Write 75% duty writes PWM0 (preserving upper bits) BEFORE PWM1 | TRIGGER (`_nv059261rm`).
-        regs.therm_pwm0 = (1 << 24) | 1080;
-        regs.clear_writes();
+        regs.set(NV_THERM_PWM0, (1 << 24) | 1080);
+        regs.clear_logs();
         let applied = write_pwm_duty_fxp16_16(
             &mut regs,
             PwmSource::ThermPwm,
@@ -2242,16 +2155,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(applied, pct_to_fxp16_16(75));
-        assert_eq!(regs.write_count, 2);
-        assert_eq!(regs.writes[0], (NV_THERM_PWM0, (1 << 24) | 1080));
         assert_eq!(
-            regs.writes[1],
-            (NV_THERM_PWM1, PWM1_SETTING_NEW_TRIGGER | 810)
+            regs.writes.as_slice(),
+            &[
+                (NV_THERM_PWM0, (1 << 24) | 1080),
+                (NV_THERM_PWM1, PWM1_SETTING_NEW_TRIGGER | 810),
+            ]
         );
-        assert_eq!(regs.therm_pwm1 & PWM1_SETTING_NEW_PENDING, 0);
+        assert_eq!(regs.get(NV_THERM_PWM1) & PWM1_SETTING_NEW_PENDING, 0);
 
         // Request below min (10%) is clamped to 30% (324 ticks).
-        regs.clear_writes();
+        regs.clear_logs();
         let clamped = write_pwm_duty_fxp16_16(
             &mut regs,
             PwmSource::ThermPwm,
@@ -2263,10 +2177,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clamped, pct_to_fxp16_16(30));
-        assert_eq!(regs.therm_pwm1, PWM1_SETTING_NEW_TRIGGER | 324);
+        assert_eq!(regs.get(NV_THERM_PWM1), PWM1_SETTING_NEW_TRIGGER | 324);
 
         // Inverted PMGR_FAN write of 75% writes PMGR_FAN0 then 25% high ticks (540 / 2160) + bit 30.
-        regs.clear_writes();
+        regs.clear_logs();
         write_pwm_duty_fxp16_16(
             &mut regs,
             PwmSource::PmgrFan,
@@ -2277,17 +2191,24 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(regs.write_count, 2);
-        assert_eq!(regs.writes[0], (NV_PMGR_FAN0, 2160));
         assert_eq!(
-            regs.writes[1],
-            (NV_PMGR_FAN1, PWM1_SETTING_NEW_TRIGGER | 540)
+            regs.writes.as_slice(),
+            &[
+                (NV_PMGR_FAN0, 2160),
+                (NV_PMGR_FAN1, PWM1_SETTING_NEW_TRIGGER | 540),
+            ]
         );
 
         // Transient PENDING clears after 3 reads -> waits 2 × 100 us then succeeds.
-        regs.therm_pwm1 = PWM1_SETTING_NEW_PENDING | 324;
-        regs.pending_clear_after_reads = 3;
-        let mut delay_calls = 0usize;
+        regs.push_reads(
+            NV_THERM_PWM1,
+            &[
+                PWM1_SETTING_NEW_PENDING | 324,
+                PWM1_SETTING_NEW_PENDING | 324,
+                324,
+            ],
+        );
+        let mut delay_calls = 0u32;
         let mut total_us = 0u32;
         write_pwm_duty_fxp16_16(
             &mut regs,
@@ -2306,8 +2227,7 @@ mod tests {
         assert_eq!(total_us, 2 * PWM_PENDING_POLL_DELAY_US);
 
         // Stuck PENDING bit 31 waits PWM_PENDING_POLL_LIMIT - 1 delays then returns timeout (0x65).
-        regs.therm_pwm1 = PWM1_SETTING_NEW_PENDING;
-        regs.pending_clear_after_reads = 0;
+        regs.set(NV_THERM_PWM1, PWM1_SETTING_NEW_PENDING);
         delay_calls = 0;
         assert_eq!(
             write_pwm_duty_fxp16_16(
@@ -2323,9 +2243,29 @@ mod tests {
         );
         assert_eq!(delay_calls, PWM_PENDING_POLL_LIMIT - 1);
 
+        // Silently dropped non-SCI PWM1 write (PENDING stays clear, readback remains 378 != 810):
+        // must fail with a post-write error so callers verify rollback / retain restore obligation.
+        let mut dropped = mock_fan_bar0();
+        dropped.set_read_only(NV_THERM_PWM1);
+        assert_eq!(
+            write_pwm_duty_fxp16_16_checked(
+                &mut dropped,
+                PwmSource::ThermPwm,
+                pct_to_fxp16_16(75),
+                pct_to_fxp16_16(30),
+                FXP16_16_ONE,
+                false,
+                |_| {},
+            ),
+            Err(PwmWriteError {
+                status: status::INSUFFICIENT_PERMISSIONS,
+                hw_may_have_changed: true,
+            })
+        );
+        assert_eq!(dropped.get(NV_THERM_PWM1), 378);
+
         // Zero period refuses to write (INVALID_STATE).
-        regs.therm_pwm0 = 0;
-        regs.therm_pwm1 = 0;
+        regs.set(NV_THERM_PWM0, 0).set(NV_THERM_PWM1, 0);
         assert_eq!(
             write_pwm_duty_fxp16_16(
                 &mut regs,
@@ -2340,8 +2280,8 @@ mod tests {
         );
 
         // Lost GPU fails with NV_ERR_GPU_IS_LOST (0x0f).
-        regs.therm_pwm0 = u32::MAX;
-        regs.tach = u32::MAX;
+        regs.set(NV_THERM_PWM0, u32::MAX)
+            .set(NV_THERM_FAN_TACH, u32::MAX);
         assert_eq!(
             read_pwm_duty_fxp16_16(&mut regs, PwmSource::ThermPwm, false),
             Err(NvStatus(0x0f))
@@ -2435,7 +2375,7 @@ mod tests {
         fan.policies[0].default_ctrl.curve_rpm = [1000, 2800, 4800];
         fan.policies[0].ctrl = fan.policies[0].default_ctrl;
 
-        let mut regs = MockFanRegs::new();
+        let mut regs = mock_fan_bar0();
         // Probe-time default has unresolved PWM source: tach RPM polls while PWM read is skipped.
         fan.poll_hardware(&mut regs);
         assert_eq!(fan.hwmon_snapshot(), Some((2000, 0, 2, true, false)));
@@ -2704,34 +2644,6 @@ mod tests {
 
     #[test]
     fn sci_fan_pwm_source_resolution_read_and_write_match_580() {
-        struct SciIo {
-            gpio16: u32,
-            cfg0: u32,
-            cfg1: u32,
-            writes: [(u32, u32); 8],
-            wlen: usize,
-        }
-        impl RegisterIo for SciIo {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                Ok(match offset {
-                    o if o == NV_GPIO_OUTPUT_CNTL_BASE + 16 * 4 => self.gpio16,
-                    NV_PGC6_SCI_FAN_CFG0 => self.cfg0,
-                    NV_PGC6_SCI_FAN_CFG1 => self.cfg1,
-                    _ => 0,
-                })
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                self.writes[self.wlen] = (offset, value);
-                self.wlen += 1;
-                match offset {
-                    NV_PGC6_SCI_FAN_CFG0 => self.cfg0 = value,
-                    NV_PGC6_SCI_FAN_CFG1 => self.cfg1 = value,
-                    _ => {}
-                }
-                Ok(())
-            }
-        }
-
         // Pin 16 + outHwEnum=0 + off_en/on_en + SCI_FAN_CFG0[27]=1 resolves to PwmSource::SciFan.
         let mut cfg = VbiosFanConfig::EMPTY;
         cfg.coolers[0].active = true;
@@ -2740,13 +2652,10 @@ mod tests {
         cfg.coolers[0].pwm_source_resolved = false;
         cfg.coolers[0].pwm_inverted = true;
 
-        let mut io = SciIo {
-            gpio16: 0x0000_0000,
-            cfg0: SCI_FAN_CFG0_ENABLE | 1080,
-            cfg1: SCI_FAN_CFG1_UPDATE_TRIGGER | 734, // stale bit 31 + ~68% raw -> ~32% inverted
-            writes: [(0, 0); 8],
-            wlen: 0,
-        };
+        let mut io = MockBar0::new();
+        io.set(NV_GPIO_OUTPUT_CNTL_BASE + 16 * 4, 0x0000_0000)
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 734); // stale bit 31 + ~68% raw -> ~32% inverted
         cfg.resolve_pwm_sources_from_gpio(&mut io);
         assert_eq!(cfg.coolers[0].pwm_source, PwmSource::SciFan);
         assert!(cfg.coolers[0].pwm_source_resolved);
@@ -2770,20 +2679,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(applied, pct_to_fxp16_16(50));
-        assert_eq!(io.wlen, 3);
-        assert_eq!(io.writes[0], (NV_PGC6_SCI_FAN_CFG1, 734));
         assert_eq!(
-            io.writes[1],
-            (NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
-        );
-        assert_eq!(
-            io.writes[2],
-            (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540)
+            io.writes.as_slice(),
+            &[
+                (NV_PGC6_SCI_FAN_CFG1, 734),
+                (NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080),
+                (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540),
+            ]
         );
 
         // Writable SCI_FAN at same duty (50% -> hi == 540): probes shadowed write with bit 31
         // clear, restores exact `raw1`, and returns `Ok`.
-        io.wlen = 0;
+        io.clear_logs();
         let same_ok = write_pwm_duty_fxp16_16(
             &mut io,
             PwmSource::SciFan,
@@ -2795,38 +2702,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(same_ok, pct_to_fxp16_16(50));
-        assert_eq!(io.wlen, 2);
-        assert_eq!(io.writes[0], (NV_PGC6_SCI_FAN_CFG1, 541));
         assert_eq!(
-            io.writes[1],
-            (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540)
+            io.writes.as_slice(),
+            &[
+                (NV_PGC6_SCI_FAN_CFG1, 541),
+                (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540),
+            ]
         );
-        assert_eq!(io.cfg1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540);
+        assert_eq!(
+            io.get(NV_PGC6_SCI_FAN_CFG1),
+            SCI_FAN_CFG1_UPDATE_TRIGGER | 540
+        );
 
         // Priv-locked SCI_FAN (writes silently dropped by Level-2 mask, as on Quadro GV100):
         // must fail closed with INSUFFICIENT_PERMISSIONS both when changing duty AND when the
         // requested duty matches current hardware `CFG1` (so a priv-locked board can never enter
         // bogus MANUAL mode).
-        struct PrivLockedSciIo {
-            cfg0: u32,
-            cfg1: u32,
-        }
-        impl RegisterIo for PrivLockedSciIo {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                Ok(match offset {
-                    NV_PGC6_SCI_FAN_CFG0 => self.cfg0,
-                    NV_PGC6_SCI_FAN_CFG1 => self.cfg1,
-                    _ => 0,
-                })
-            }
-            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
-                Ok(()) // hardware silently ignores Level-0 BAR0 write
-            }
-        }
-        let mut locked = PrivLockedSciIo {
-            cfg0: SCI_FAN_CFG0_ENABLE | 1000,
-            cfg1: 0x2ea, // 746 / 1000 raw -> 254 / 1000 inverted (~25.4%)
-        };
+        let mut locked = MockBar0::new();
+        locked
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 0x2ea) // 746 / 1000 raw -> 254 / 1000 inverted (~25.4%)
+            .set_read_only(NV_PGC6_SCI_FAN_CFG0)
+            .set_read_only(NV_PGC6_SCI_FAN_CFG1);
         assert_eq!(
             write_pwm_duty_fxp16_16(
                 &mut locked,
