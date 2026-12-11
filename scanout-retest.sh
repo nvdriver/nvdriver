@@ -47,6 +47,9 @@ REPORT_DIR=""
 LOG_DIR=""
 # Per-run staging for the published copies; only ever set by init_work_dir().
 STAGE_DIR=""
+# Device and inode of the report directory that init_report_dir() approved:
+# every publication re-checks them instead of trusting the path alone.
+REPORT_ID=""
 CARD=""
 # Empty means "pick a default in init_work_dir": the helpers are executed from
 # here, so the choice has to be exec-capable, and a root run must not depend on
@@ -175,21 +178,29 @@ can_exec_in() {
     return 1
 }
 
-# Root executes the helpers it compiles, so a directory it uses may not be
-# writable by anyone else: a world-writable leaf, or a world-writable ancestor,
-# lets another account swap the binary between the build and the exec. The whole
-# chain is checked, because ownership of the leaf says nothing about /tmp above
-# it. Returns 0 only when every existing component is owned by root and is not
-# writable by group or other.
+# The helpers are compiled here and then executed, so no component of the path
+# may be writable by an account that is not the one running the gate: a
+# world-writable leaf, or a world-writable ancestor such as /tmp, lets another
+# account swap the binary between the build and the exec. The leaf additionally
+# has to belong to the expected account, while ancestors may belong to root as
+# long as they are not writable by group or other (/home is root-owned 0755 and
+# is fine). Returns 0 only when the whole chain passes.
 dir_is_trusted() {
-    local path=$1 entry mode owner
+    local path=$1 expect=$2 leaf=1 entry mode owner
 
     while :; do
         entry=$(realpath -m -- "$path") || return 1
         [[ -e $entry ]] || return 1
         read -r owner mode < <(stat -c '%u %a' -- "$entry" 2>/dev/null) || return 1
-        [[ $owner == 0 ]] || return 1
-        (( (8#$mode & 022) == 0 )) || return 1
+        if (( leaf )); then
+            (( (8#$mode & 022) == 0 )) || return 1
+            [[ $owner == "$expect" ]] || return 1
+            leaf=0
+        else
+            # A sticky world-writable ancestor (the standard /tmp and /var/tmp)
+            # cannot be used to swap our own entry, so it stays acceptable.
+            (( (8#$mode & 022) == 0 )) || (( (8#$mode & 01000) != 0 )) || return 1
+        fi
         [[ $entry == / ]] && return 0
         path=$(dirname -- "$entry")
     done
@@ -198,9 +209,11 @@ dir_is_trusted() {
 # The helpers run from this directory. Candidates follow the standards: an
 # explicit override, then the conventional location for root, then $TMPDIR and
 # /var/tmp, and only as a last resort the per-user cache. The first candidate
-# that passes can_exec_in() wins; under root a candidate must also be
-# dir_is_trusted(), which by construction rules out /tmp. The directory is
-# created with mkdir -p only - an existing one is used as it is.
+# that passes can_exec_in() wins, but only if the candidate also passes
+# dir_is_trusted() for the account running the gate: the leaf belongs to that
+# account and nothing on the way is writable by someone else, which by
+# construction rules out /tmp and /var/tmp. The directory is created with
+# mkdir -p only - an existing one is used as it is.
 init_work_dir() {
     local candidate
     local -a candidates=()
@@ -211,7 +224,7 @@ init_work_dir() {
                      "$HOME/.cache/nvdriver-scanout")
         for candidate in "${candidates[@]}"; do
             mkdir -p -- "$candidate" 2>/dev/null || continue
-            (( EUID == 0 )) && ! dir_is_trusted "$candidate" && continue
+            dir_is_trusted "$candidate" "$EUID" || continue
             if can_exec_in "$candidate"; then
                 WORK_DIR=$candidate
                 break
@@ -222,16 +235,22 @@ init_work_dir() {
     fi
     WORK_DIR=$(realpath -m -- "$WORK_DIR") || die "cannot resolve $WORK_DIR" 1
     mkdir -p "$WORK_DIR" || die "cannot create $WORK_DIR" 1
-    # An explicit override is used as given, but root may not execute from a tree
-    # another account can write to, so it is refused rather than silently changed.
-    if (( EUID == 0 )) && ! dir_is_trusted "$WORK_DIR"; then
-        die "$WORK_DIR is writable by a non-root account or not owned by root; root cannot execute helpers from it" 5
+    # An explicit override is used as given, but the gate may not execute from a
+    # tree another account can write to, so it is refused rather than silently
+    # changed. Under root the leaf must belong to root; otherwise it must belong
+    # to the account that is running the gate.
+    if ! dir_is_trusted "$WORK_DIR" "$EUID"; then
+        die "$WORK_DIR is writable by another account or not owned by the account running the gate; the helpers cannot be executed from it" 5
     fi
-    # One log directory per run: a shared one let a later run publish the previous
-    # run's stage1.log and verdict.txt, so a run that failed before stage 1 could
-    # report an earlier pass.
-    RUN_ID=$(date +%Y%m%d-%H%M%S)
-    LOG_DIR=$WORK_DIR/runs/$RUN_ID
+    # One log directory per run, and one that no second run can name: a shared
+    # directory let a later run publish the previous run's stage1.log and
+    # verdict.txt, so a run that failed before stage 1 could report an earlier
+    # pass. A timestamp repeats for two runs started in the same second, so the
+    # directory is allocated by the kernel instead.
+    mkdir -p -- "$WORK_DIR/runs" || die "cannot create $WORK_DIR/runs" 1
+    LOG_DIR=$(mktemp -d -- "$WORK_DIR/runs/run-XXXXXXXX") ||
+        die "cannot create a run directory under $WORK_DIR/runs" 1
+    RUN_ID=${LOG_DIR##*/}
     # The staging area lives in the run's own log directory: a shared one let a
     # second run publish, or delete, the copy the first one had just staged.
     STAGE_DIR=$LOG_DIR/publish
@@ -248,7 +267,8 @@ init_report_dir() {
     local raw
 
     if [[ -z $REPORT_DIR ]]; then
-        REPORT_DIR=${SCANOUT_REPORT_ROOT:-$HOME/nvdriver-scanout}/run-$RUN_ID
+        # RUN_ID already carries the run- prefix of the directory mktemp made.
+        REPORT_DIR=${SCANOUT_REPORT_ROOT:-$HOME/nvdriver-scanout}/$RUN_ID
     fi
     raw=$REPORT_DIR
     # realpath -m resolves an existing symlink, so the leaf is also tested as it
@@ -278,6 +298,12 @@ init_report_dir() {
     else
         mkdir -p -- "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
     fi
+    # The approvals above describe one directory. Publishing re-opens the path
+    # for every file, and a component replaced in the meantime would send the
+    # copy somewhere else, so the identity is recorded here and compared before
+    # each publication.
+    REPORT_ID=$(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) ||
+        die "cannot identify $REPORT_DIR" 1
 }
 
 # Copy a log into the user-visible report directory without ever writing through
@@ -290,6 +316,8 @@ publish() {
     local src=$LOG_DIR/$1 dst=$REPORT_DIR/$1 staged=$STAGE_DIR/$1
 
     [[ -e $src ]] || return 0
+    # The directory approved at setup is the only one this run may write into.
+    [[ $(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) == "$REPORT_ID" ]] || return 1
     cp -f -- "$src" "$staged" || return 1
     chmod 0644 "$staged" 2>/dev/null || true
     mv -fT -- "$staged" "$dst" || return 1
@@ -305,6 +333,12 @@ publish_all() {
     # turn into a successful run with no evidence behind it.
     if [[ ! -d $REPORT_DIR ]]; then
         printf '%s could not be published: %s is not a directory any more\n' \
+            "every report file" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        return 1
+    fi
+    # Same directory as the one approved at setup, not just the same name.
+    if [[ $(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) != "$REPORT_ID" ]]; then
+        printf '%s could not be published: %s is no longer the directory this run approved\n' \
             "every report file" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
         return 1
     fi
@@ -406,8 +440,14 @@ say "  card: $CARD (virtual_display=$(cat /sys/module/nvidia_rs_modeset/paramete
 if (( ! PROBE_ONLY )); then
     drm_clients=/sys/kernel/debug/dri/${CARD##*/card}/clients
     if [[ -r $drm_clients ]]; then
-        holders=$(grep -c '^' "$drm_clients" 2>/dev/null || true)
-        if [[ ${holders:-0} != 0 ]]; then
+        # The listing prints a header line even when nothing is attached, so only
+        # rows whose pid column is a number are clients; counting every line made
+        # a free card look busy and refused an otherwise valid run.
+        holders=$(awk 'NR > 1 && $2 ~ /^[0-9]+$/ { n++ } END { print n + 0 }' \
+                      "$drm_clients" 2>/dev/null) || holders=""
+        if [[ -z $holders ]]; then
+            say "  note: cannot count the clients of $CARD, assuming the display is free"
+        elif (( holders > 0 )); then
             die "$CARD is held by ${holders} userspace client(s) ($drm_clients); stop the compositor or run with --probe-only" 4
         fi
     else
