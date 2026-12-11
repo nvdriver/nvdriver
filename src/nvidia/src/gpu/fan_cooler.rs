@@ -1021,6 +1021,9 @@ pub struct CoolerState {
     pub level_sim: u32,
     pub pwm_sim: u32,
     pub level_current: u32,
+    /// Monotonic generation of the last [`LiveCoolerSample`] applied from `FanRuntimeSlot`,
+    /// preventing repeated `GET_STATUS` syncs of the same cached sample from advancing `rpm_last`.
+    pub sample_gen: u64,
 }
 
 impl CoolerState {
@@ -1067,6 +1070,7 @@ impl CoolerState {
         level_sim: 0,
         pwm_sim: 0,
         level_current: 0,
+        sample_gen: 0,
     };
 
     /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset duplicates `EMPTY`
@@ -1114,6 +1118,7 @@ impl CoolerState {
         self.level_sim = 0;
         self.pwm_sim = 0;
         self.level_current = 0;
+        self.sample_gen = 0;
     }
 
     pub fn load_vbios_in_place(&mut self, v: &VbiosCoolerEntry) {
@@ -1298,6 +1303,18 @@ impl CoolerState {
             self.pwm_valid = false;
         }
         self.max_fan_active = sample.max_fan_active;
+    }
+
+    /// Updates cached live readings from a cached [`LiveCoolerSample`] only when `sample_gen`
+    /// identifies a newly captured hardware sample (`sample_gen != 0 && sample_gen != self.sample_gen`).
+    /// Keeps `rpm_last` stable across repeated `GET_STATUS` syncs of the same sample while still
+    /// advancing `rpm_last` when a new sample arrives with an equal RPM reading.
+    pub fn apply_live_sample_with_gen(&mut self, sample: LiveCoolerSample, sample_gen: u64) {
+        if sample_gen == 0 || sample_gen == self.sample_gen {
+            return;
+        }
+        self.sample_gen = sample_gen;
+        self.apply_live_sample(sample);
     }
 }
 
@@ -3116,6 +3133,61 @@ mod tests {
                 status: status::INSUFFICIENT_PERMISSIONS,
                 hw_may_have_changed: false,
             })
+        );
+    }
+
+    #[test]
+    fn apply_live_sample_with_gen_advances_rpm_last_only_on_new_generation() {
+        let mut cooler = CoolerState::EMPTY;
+        cooler.active = true;
+
+        let s1 = LiveCoolerSample {
+            rpm_curr: 1200,
+            rpm_valid: true,
+            level_current: pct_to_fxp16_16(40),
+            pwm_valid: true,
+            max_fan_active: false,
+        };
+        let s2 = LiveCoolerSample {
+            rpm_curr: 1800,
+            rpm_valid: true,
+            level_current: pct_to_fxp16_16(60),
+            pwm_valid: true,
+            max_fan_active: false,
+        };
+
+        // Generation 0 (no captured sample yet) is a no-op.
+        cooler.apply_live_sample_with_gen(s1, 0);
+        assert!(!cooler.rpm_valid);
+        assert_eq!((cooler.rpm_curr, cooler.rpm_last), (0, 0));
+
+        // First captured sample (gen 1) sets rpm_curr and preserves initial rpm_last = 0.
+        cooler.apply_live_sample_with_gen(s1, 1);
+        assert_eq!(
+            (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
+            (1200, 0, 1)
+        );
+
+        // Repeated GET_STATUS sync with same generation must NOT advance rpm_last.
+        cooler.apply_live_sample_with_gen(s1, 1);
+        assert_eq!((cooler.rpm_curr, cooler.rpm_last), (1200, 0));
+
+        // New sample (gen 2) advances rpm_last to previous rpm_curr (1200).
+        cooler.apply_live_sample_with_gen(s2, 2);
+        assert_eq!(
+            (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
+            (1800, 1200, 2)
+        );
+
+        // Repeated sync with gen 2 still preserves rpm_last = 1200 (never collapses to 1800).
+        cooler.apply_live_sample_with_gen(s2, 2);
+        assert_eq!((cooler.rpm_curr, cooler.rpm_last), (1800, 1200));
+
+        // Distinct new sample (gen 3) with EQUAL RPM (1800) must advance rpm_last to 1800.
+        cooler.apply_live_sample_with_gen(s2, 3);
+        assert_eq!(
+            (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
+            (1800, 1800, 3)
         );
     }
 }

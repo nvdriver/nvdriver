@@ -3871,6 +3871,7 @@ struct FanRuntimeSlot {
     poll_cfg: [CoolerPollCfg; nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
     samples: [nv_rs_core::gpu::fan_cooler::LiveCoolerSample;
         nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
+    sample_gen: [u64; nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
     saved_boot_duty: [Option<u32>; nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
     manual_override_mask: u32,
     hw_override_applied_mask: u32,
@@ -3892,6 +3893,7 @@ impl FanRuntimeSlot {
         poll_cfg: [CoolerPollCfg::EMPTY; nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
         samples: [nv_rs_core::gpu::fan_cooler::LiveCoolerSample::EMPTY;
             nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
+        sample_gen: [0; nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
         saved_boot_duty: [None; nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS],
         manual_override_mask: 0,
         hw_override_applied_mask: 0,
@@ -3915,6 +3917,7 @@ impl FanRuntimeSlot {
         while i < nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS {
             self.poll_cfg[i] = CoolerPollCfg::EMPTY;
             self.samples[i] = nv_rs_core::gpu::fan_cooler::LiveCoolerSample::EMPTY;
+            self.sample_gen[i] = 0;
             self.saved_boot_duty[i] = None;
             i += 1;
         }
@@ -3928,6 +3931,17 @@ impl FanRuntimeSlot {
     fn next_hwmon_seq(&mut self) -> u64 {
         self.hwmon_pub_seq = self.hwmon_pub_seq.wrapping_add(1).max(1);
         self.hwmon_pub_seq
+    }
+
+    #[inline]
+    fn record_sample(
+        &mut self,
+        idx: usize,
+        sample: nv_rs_core::gpu::fan_cooler::LiveCoolerSample,
+    ) -> u64 {
+        self.samples[idx] = sample;
+        self.sample_gen[idx] = self.sample_gen[idx].wrapping_add(1).max(1);
+        self.sample_gen[idx]
     }
 
     fn load_poll_cfg_from_state(&mut self, fan: &nv_rs_core::gpu::fan_cooler::FanCoolerState) {
@@ -4177,6 +4191,7 @@ pub(crate) fn set_gpu_vbios_fan_config(
                     while i < nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS {
                         slot.poll_cfg[i] = CoolerPollCfg::EMPTY;
                         slot.samples[i] = nv_rs_core::gpu::fan_cooler::LiveCoolerSample::EMPTY;
+                        slot.sample_gen[i] = 0;
                         slot.saved_boot_duty[i] = None;
                         i += 1;
                     }
@@ -4293,7 +4308,7 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
         while i < MAX_FAN_SLOTS {
             let bit = 1u32 << i;
             if (active_mask & bit) != 0 {
-                slot.samples[i] = samples[i];
+                slot.record_sample(i, samples[i]);
                 if slot.saved_boot_duty[i].is_none()
                     && !slot.pwm_source_overridden(i)
                     && samples[i].pwm_valid
@@ -4340,7 +4355,7 @@ fn sync_gpu_fan_state_from_slot(
             let mut i = 0;
             while i < MAX_FAN_SLOTS {
                 if fan.coolers[i].active {
-                    fan.coolers[i].apply_live_sample(slot.samples[i]);
+                    fan.coolers[i].apply_live_sample_with_gen(slot.samples[i], slot.sample_gen[i]);
                 }
                 i += 1;
             }
@@ -4606,15 +4621,18 @@ unsafe fn apply_gpu_fan_hw_control(
             slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
             let mut i = 0;
             while i < MAX_FAN_SLOTS {
-                let c = &fan.coolers[i];
+                let c = &mut fan.coolers[i];
                 if c.active {
-                    slot.samples[i] = nv_rs_core::gpu::fan_cooler::LiveCoolerSample {
-                        rpm_curr: u32::from(c.rpm_curr),
-                        rpm_valid: c.rpm_valid,
-                        level_current: c.level_current,
-                        pwm_valid: c.pwm_valid,
-                        max_fan_active: c.max_fan_active,
-                    };
+                    c.sample_gen = slot.record_sample(
+                        i,
+                        nv_rs_core::gpu::fan_cooler::LiveCoolerSample {
+                            rpm_curr: u32::from(c.rpm_curr),
+                            rpm_valid: c.rpm_valid,
+                            level_current: c.level_current,
+                            pwm_valid: c.pwm_valid,
+                            max_fan_active: c.max_fan_active,
+                        },
+                    );
                 }
                 i += 1;
             }
@@ -4738,9 +4756,15 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             if (active_mask & (1u32 << i)) != 0 {
-                slot.samples[i] = fresh[i];
+                let sample_gen = slot.record_sample(i, fresh[i]);
+                if let Some(fan) = fan.as_deref_mut() {
+                    if fan.coolers[i].active {
+                        fan.coolers[i].sample_gen = sample_gen;
+                    }
+                }
             } else {
                 slot.samples[i] = LiveCoolerSample::EMPTY;
+                slot.sample_gen[i] = 0;
             }
             i += 1;
         }
