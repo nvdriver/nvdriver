@@ -42,7 +42,10 @@ if [[ -z ${NV_RS_SCANOUT_DIR:-} ]]; then
 else
     SCRATCH_DIR=$NV_RS_SCANOUT_DIR
 fi
-WORK_DIR=${NV_RS_SCANOUT_WORK:-/run/nvdriver-scanout}
+# The helper binaries are compiled here and executed as root, so this must be a
+# filesystem that allows execution: /run is mounted noexec on a stock Gentoo
+# tmpfs, which turned the helper into "Permission denied" mid-run.
+WORK_DIR=${NV_RS_SCANOUT_WORK:-/var/lib/nvdriver-scanout}
 
 CARD=${CARD:-}
 # The nvdriver DRM card is not necessarily card0: if the stock stack was still
@@ -621,7 +624,11 @@ WORK_DIR=$(realpath -m -- "$WORK_DIR") || die "cannot resolve $WORK_DIR" 1
 RECOVERY_FILE=$WORK_DIR/recovery
 install -d -m 0700 -o root -g root "$WORK_DIR" ||
     die "cannot create $WORK_DIR" 1
-LOG_DIR=$WORK_DIR/logs
+# One log directory per run: a shared one let a later run publish the previous
+# run's stage1.log and verdict.txt, so a run that failed before stage 1 could
+# report an earlier pass.
+RUN_ID=$(date +%Y%m%d-%H%M%S)
+LOG_DIR=$WORK_DIR/runs/$RUN_ID
 install -d -m 0700 -o root -g root "$LOG_DIR" ||
     die "cannot create $LOG_DIR" 1
 
@@ -653,7 +660,7 @@ if [[ ${NVDRIVER_DETACHED:-0} != 1 && ${NVDRIVER_NO_DETACH:-0} != 1 ]] &&
 fi
 
 if [[ -z $REPORT_DIR ]]; then
-    REPORT_DIR="$SCRATCH_DIR/run-$(date +%Y%m%d-%H%M%S)"
+    REPORT_DIR="$SCRATCH_DIR/run-$RUN_ID"
 fi
 REPORT_DIR=$(realpath -m -- "$REPORT_DIR") || die "cannot resolve $REPORT_DIR" 1
 # The work directory holds what root executes and every root-written log; giving

@@ -591,8 +591,24 @@ out:
      * starts, and a stale active CRTC would fake scanout evidence. */
     if (did_modeset) {
         drmModeAtomicReq *req = drmModeAtomicAlloc();
+        int built = -1;
 
-        if (!req) {
+        if (req) {
+            /* Tear the picture down in the state order the kernel validates:
+             * detach the plane, then clear the active flag and the mode, then
+             * drop the connector's CRTC. Clearing only FB_ID and ACTIVE is
+             * rejected with EINVAL, because an active CRTC must name a mode. */
+            built = drmModeAtomicAddProperty(req, plane_id, plane_crtc_prop, 0);
+            if (built >= 0)
+                built = drmModeAtomicAddProperty(req, plane_id, plane_fb_prop, 0);
+            if (built >= 0)
+                built = drmModeAtomicAddProperty(req, crtc_id, crtc_active_prop, 0);
+            if (built >= 0)
+                built = drmModeAtomicAddProperty(req, crtc_id, crtc_mode_prop, 0);
+            if (built >= 0)
+                built = drmModeAtomicAddProperty(req, conn_id, conn_crtc_prop, 0);
+        }
+        if (!req || built < 0) {
             /* Leaving the test pattern on the CRTC is a failed run, not a
              * cosmetic detail: a later KWin start would inherit a scanout this
              * helper owns, and the reported pass would hide it. */
@@ -600,19 +616,14 @@ out:
                   stderr);
             if (rc == 0)
                 rc = 6;
-        } else {
-            drmModeAtomicAddProperty(req, plane_id, plane_fb_prop, 0);
-            drmModeAtomicAddProperty(req, crtc_id, crtc_active_prop, 0);
-            drmModeAtomicAddProperty(req, conn_id, conn_crtc_prop, 0);
-            if (drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL)) {
-                int err = errno;
+        } else if (drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL)) {
+            int err = errno;
 
-                fprintf(stderr, "disable commit failed: %s\n", strerror(err));
-                if (rc == 0)
-                    rc = 6;
-            }
-            drmModeAtomicFree(req);
+            fprintf(stderr, "disable commit failed: %s\n", strerror(err));
+            if (rc == 0)
+                rc = 6;
         }
+        drmModeAtomicFree(req);
     }
     if (blob_id)
         drmModeDestroyPropertyBlob(fd, blob_id);
