@@ -183,13 +183,70 @@ if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
   PERSISTENCED_WAS_ACTIVE=1
 fi
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+# A live GP107 runtime holds a module reference until its verified teardown.
+prepared=()
+preparing=
+# prepare_remove logs this when a stopped GP107 runtime is quarantined.
+# nv_rs_gpu_owner_remove logs the same phrase when retirement fails.
+# A drain or a busy stop does not, and installation can be retried.
+driver_reports_reboot_required() {
+  local bdf=$1 log line
+  log=$(journalctl -k -o cat --no-pager 2>/dev/null || true)
+  if [ -z "$log" ]; then
+    log=$(dmesg 2>/dev/null || true)
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *"$bdf"*"reboot required before reuse or unload"*) return 0 ;;
+    esac
+  done <<<"$log"
+  return 1
+}
+restore_prepared_devices() {
+  if [ -n "$preparing" ]; then
+    if driver_reports_reboot_required "${preparing##*/}"; then
+      echo "Could not confirm removal preparation for $preparing. The driver reports that a reboot is required before binding this GPU again or unloading the module." >&2
+    else
+      echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+    fi
+  fi
+  for dev in "${prepared[@]}"; do
+    # Unbind already dropped this device. Leave it unbound.
+    [ -e "$dev" ] || continue
+    bdf=${dev##*/}
+    driver=${dev%/*}
+    if printf '%s\n' "$bdf" | sudo tee "$driver/unbind" >/dev/null &&
+       printf '%s\n' "$bdf" | sudo tee "$driver/bind" >/dev/null && [ -e "$dev" ]; then
+      echo "Rebound previously prepared device $bdf." >&2
+    else
+      echo "Could not restore $bdf. Check its driver binding before restarting workloads." >&2
+    fi
+  done
+  if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
+    sudo systemctl start nvidia-persistenced || true
+  fi
+}
+# Roll back only devices that confirmed preparation. An interrupted device
+# can still own live DMA, so leave its binding intact for a subsequent retry.
+trap restore_prepared_devices EXIT
+for prepare in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*/prepare_remove; do
+  [ -e "$prepare" ] || continue
+  preparing=${prepare%/prepare_remove}
+  printf '1\n' | sudo tee "$prepare" >/dev/null || exit 1
+  prepared+=("$preparing")
+  preparing=
+done
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    # A failed unbind leaves the device bound with its worker stopped.
+    # Check every device; rollback rebinds the ones still bound if unload aborts.
+    if ! echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1; then
+      continue
+    fi
   done
 fi
 if [ "$UNLOAD_STOCK" = "1" ]; then
@@ -219,34 +276,67 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1
 fi
+# Unbind and module unload finished. A later failure must not rebind devices
+# that have already left the driver.
+trap - EXIT
+preparing=
+prepared=()
 
 echo "== install =="
 # Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
+  # --family all writes gv100.fw before gm20x.fw, gp100.fw and gp10x.fw.
   pre_gsp_families=(gv100 gm20x gp100 gp10x)
-  missing_families=()
+  # An interrupted run can leave gv100.fw behind, so any missing family pack reruns --family all.
+  missing_pre_gsp=0
   for family in "${pre_gsp_families[@]}"; do
     if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
-      missing_families+=("$family")
+      missing_pre_gsp=1
+      break
     fi
   done
-  if [ "${#missing_families[@]}" -eq "${#pre_gsp_families[@]}" ]; then
-    missing_families=(all)
-  fi
-  if [ "${#missing_families[@]}" -gt 0 ]; then
+  gp107_packs=(gp107-acr gp107-pmu gp107-nvenc)
+  missing_gp107=()
+  for pack in "${gp107_packs[@]}"; do
+    if [ ! -f "$pre_gsp_dir/$pack.fw" ]; then
+      missing_gp107+=("$pack")
+    fi
+  done
+  if [ "$missing_pre_gsp" -eq 1 ] || [ "${#missing_gp107[@]}" -gt 0 ]; then
     for cand in \
       /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
-        for family in "${missing_families[@]}"; do
-          echo "Extracting pre-GSP firmware ($family) from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
-            echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
+        if [ "$missing_pre_gsp" -eq 1 ]; then
+          echo "Extracting pre-GSP firmware (all) from $cand ..."
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
+            echo "WARN: pre-GSP firmware extraction (all) from $cand failed; continuing." >&2
+        fi
+        for pack in "${missing_gp107[@]}"; do
+          [ -f "$pre_gsp_dir/$pack.fw" ] && continue
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" "--$pack" || \
+            echo "WARN: could not extract $pack.fw from $cand." >&2
         done
-        break
+        pre_gsp_complete=1
+        for family in "${pre_gsp_families[@]}"; do
+          if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
+            pre_gsp_complete=0
+            break
+          fi
+        done
+        gp107_complete=1
+        for pack in "${gp107_packs[@]}"; do
+          if [ ! -f "$pre_gsp_dir/$pack.fw" ]; then
+            gp107_complete=0
+            break
+          fi
+        done
+        if [ "$pre_gsp_complete" -eq 1 ] && [ "$gp107_complete" -eq 1 ]; then
+          break
+        fi
       fi
     done
   fi
@@ -285,6 +375,71 @@ if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
     echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
 fi
+
+# The Linux firmware package supplies GP107's graphics initialization lists.
+firmware_config=
+for config in "/boot/config-$KREL" "/lib/modules/$KREL/build/.config" /proc/config.gz; do
+  if [[ "$config" == /proc/config.gz && "$KREL" != "$RUNNING_KREL" ]]; then
+    continue
+  fi
+  [ -r "$config" ] || continue
+  if [[ "$config" == *.gz ]]; then
+    firmware_config=$(gzip -dc -- "$config") || continue
+  else
+    firmware_config=$(<"$config")
+  fi
+  break
+done
+# firmware_class.path first (request_firmware / nv_rs_firmware_installed order).
+# Trailing newlines and slashes are stripped, matching nv_rs_fw_custom_path.
+fw_roots=()
+if [ -r /sys/module/firmware_class/parameters/path ]; then
+  fw_custom=$(< /sys/module/firmware_class/parameters/path) || fw_custom=
+  while [ -n "$fw_custom" ]; do
+    fw_last=${fw_custom: -1}
+    if [ "$fw_last" != "/" ] && [ "$fw_last" != $'\n' ]; then
+      break
+    fi
+    fw_custom=${fw_custom%?}
+  done
+  if [ -n "$fw_custom" ]; then
+    fw_roots+=("$fw_custom")
+  fi
+fi
+fw_roots+=(
+  "/lib/firmware/updates/$KREL"
+  /lib/firmware/updates
+  "/lib/firmware/$KREL"
+  /lib/firmware
+)
+for dev in /sys/bus/pci/devices/*; do
+  [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+  [ "$(<"$dev/vendor")" = "0x10de" ] || continue
+  case "$(<"$dev/device")" in
+    0x1c[89a-f][0-9a-f]) ;;
+    *) continue ;;
+  esac
+  for asset in sw_nonctx.bin sw_ctx.bin sw_bundle_init.bin sw_method_init.bin; do
+    found=0
+    for fwroot in "${fw_roots[@]}"; do
+      base="$fwroot/nvidia/gp107/gr/$asset"
+      if [ -r "$base" ] ||
+         { [ -r "$base.zst" ] && grep -qx 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' <<<"$firmware_config"; } ||
+         { [ -r "$base.xz" ] && grep -Eqx 'CONFIG_FW_LOADER_COMPRESS(_XZ)?=y' <<<"$firmware_config" &&
+           ! grep -q '^# CONFIG_FW_LOADER_COMPRESS_XZ is not set$' <<<"$firmware_config"; }; then
+        found=1
+        break
+      fi
+    done
+    if [ "$found" -eq 0 ]; then
+      echo "WARN: GP107 CUDA needs nvidia/gp107/gr/$asset in a format supported by the target kernel." >&2
+      if [ -z "$firmware_config" ]; then
+        echo "WARN: could not verify compressed firmware support for $KREL." >&2
+      fi
+    fi
+  done
+  break
+done
 sudo install -d -m 0755 "$INSTALL_DIR"
 for ko in "${KO_FILES[@]}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
