@@ -139,6 +139,39 @@ def main(argv=None):
     else:
         print(f"ok  repo Kepler  quad {' '.join(expected)}")
 
+    # 4. The architecture ladder: the 470 driver's per-architecture HAL
+    #    dispatch table must list Kepler's architecture value 0x100 with its
+    #    HAL entry point, and the repository's boot0 decoder must agree.
+    tables = read("Kepler470PerChipHalTables.txt")
+    entries = read("Kepler470HalEntryPoints.txt")
+    for arch, function in (
+        ("0x100", "_nv036406rm"),
+        ("0x110", "_nv036356rm"),
+        ("0x120", "_nv036427rm"),
+        ("0x130", "_nv036383rm"),
+        ("0x140", "_nv036593rm"),
+        ("0x150", "_nv036574rm"),
+        ("0x160", "_nv036622rm"),
+        ("0x170", "_nv036481rm"),
+        ("0x180", "_nv036522rm"),
+    ):
+        if f"arch {arch}" not in entries:
+            failures.append(f"architecture {arch} missing from the HAL entry-point evidence")
+        elif function not in entries:
+            failures.append(f"architecture {arch} does not name {function}")
+        else:
+            print(f"ok  470 arch {arch} HAL entry {function}")
+
+    if "0x851f10" not in tables:
+        failures.append("the Kepler HAL table pointer 0x851f10 is missing")
+    else:
+        print("ok  470 Kepler HAL table @ 0x851f10")
+
+    if "0x100..=0x10f => Some(Self::Kepler)" not in repo:
+        failures.append("the repository's boot0 decoder does not map 0x100..=0x10f to Kepler")
+    else:
+        print("ok  repo boot0   0x100..=0x10f => Kepler")
+
     print()
     if failures:
         for failure in failures:

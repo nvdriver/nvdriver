@@ -10,6 +10,38 @@ Every value below was read out of the oracle with the Ghidra scripts in
 
 ## 1. Architecture family and boot encoding
 
+### 1.1 The decisive evidence: the per-architecture HAL dispatch table
+
+The 470 kernel module builds a **per-architecture HAL dispatch table** in
+`_nv036857rm`: it stores one function pointer per architecture at
+`base + 0x100`, `+0x110`, `+0x120`, ... `+0x180`, and the *displacement is
+the legacy `PMC_BOOT_0` architecture value itself*. The table therefore
+lists every architecture the driver supports, in the driver's own encoding
+(`Kepler470PerChipHalTables.java`, `Kepler470HalEntryPoints.java`):
+
+| `PMC_BOOT_0` architecture | HAL entry point | chip HAL object size |
+|---|---|---|
+| **`0x100`** | **`_nv036406rm`** | `0x78` |
+| `0x110` | `_nv036356rm` | `0x28` |
+| `0x120` | `_nv036427rm` | `0x510` |
+| `0x130` | `_nv036383rm` | `0x10` |
+| `0x140` | `_nv036593rm` | `0x56` |
+| `0x150` | `_nv036574rm` | `0x1c` |
+| `0x160` | `_nv036622rm` | `0x52` |
+| `0x170` | `_nv036481rm` | `0x3e8` |
+| `0x180` | `_nv036522rm` | `0xf0` |
+
+**This settles the architecture encoding.** The ladder is `0x100`-based with a
+`0x10` step, exactly as the repository's existing `arch_uvm_classes_for_boot0`
+already assumes for Maxwell1 (`0x110`) upwards, and **Kepler is `0x100`** —
+one step below Maxwell1.
+
+The Kepler entry point `_nv036406rm` allocates the chip HAL object
+(`MOV EDX,0x78`), stores the architecture at `+0x20` and the implementation at
+`+0x24` of the per-GPU block, and stores a third value at `+0x28`.
+
+### 1.2 The families the 470 driver names
+
 The 470 kernel module names its RM class implementations per architecture family.
 The families it names, and their symbol counts:
 
@@ -34,19 +66,18 @@ encoding (from `src/nvidia/src/uvm/interface_abi.rs`) is:
 ...
 ```
 
-Kepler therefore needs a new family below `Maxwell1`. The 470 module compares the
-architecture against **`0x100`** in **23** distinct compare sites (`KeplerBoot42.java`),
-which is one nibble below Maxwell1's `0x110` and matches the encoding exactly:
+Kepler therefore needs a new family below `Maxwell1`, and the table above
+gives its encoding directly:
 
 ```
 0x100..=0x10f  Kepler (GK10x)
 ```
 
-So the derivation is: **`boot0` architecture `0x100` = Kepler**, and the 9-bit
-implementation field distinguishes GK10x from GK11x, exactly as it distinguishes
-GP100 from GP102 in the existing code.
+So the derivation is: **`boot0` architecture `0x100` = Kepler**, and the
+implementation field distinguishes GK10x from GK11x, exactly as it
+distinguishes GP100 from GP102 in the existing code.
 
-### The 470 module has no `PMC_BOOT_42`
+### 1.3 The 470 module has no `PMC_BOOT_42`
 
 The 470 kernel module contains **no reference to `PMC_BOOT_42`** at all
 (`KeplerBoot42.java`). Every architecture in the 470 line, Kepler included, is
@@ -210,18 +241,39 @@ Kepler-specific; the actual Kepler class IDs are `0xa06f`/`0xa16f` (host) and
 `0xa0b5` (copy), read from the UVM's own per-architecture tables.
 
 The `0x10` high byte is worth noting though: the 470 kernel module does
-compare against `0x100` in 23 sites to detect the Kepler architecture, so
-`0x10xx` values in that module are **architecture numbers**, not class IDs.
-The two readings were confused because both use a `0x10` prefix.
+compare against `0x100` in 23 sites, and the per-architecture HAL dispatch
+table of section 1.1 shows that `0x100` **is** the Kepler architecture
+number. The two readings were confused because both use a `0x10` prefix:
+`0x10b5` and `0x106f` are not class IDs, while `0x100` is an architecture.
 
 ## 3. The Kepler HAL surface
 
-42 symbols name a Kepler generation in the 470 kernel module: 39 for `GK104`, 3 for `GK110`. They are the concrete bodies a Kepler target has to reproduce, and the
-addresses in their names are directly usable as decompilation targets.
+42 **name strings** in the 470 kernel module name a Kepler generation: 39 for
+`GK104`, 3 for `GK110`. They are the concrete interface a Kepler target has to
+reproduce.
+
+**Correction: these are not ELF symbols.** The 470 module has 40,085 text
+symbols and *none* of them is named `*_GK104`; `nm -a` and `readelf -s` both
+find zero. The names exist only as **string literals in `.rodata`**
+(`strings nvidia.ko | grep GK104` gives exactly 43, including two `secHdcpKeyDecrypt`
+messages), and Ghidra labels each string
+`s_<name>_<string-address>` (`Kepler470HalNameSymbols.java`). The address in
+that label is the **address of the string, not of an implementation** — the
+label's symbol type is `Label` and the data at the address is the string
+itself. An earlier pass here called those addresses "directly usable as
+decompilation targets"; that was wrong.
+
+The consequence is a real structural difference from the 580 driver: **the 470
+HAL is name-based.** The generic RM code compares a function pointer against the
+address of each name string (the references to `busDestroyPerfBuffer_GK104` at
+`0x1fd494`, `0x1fd57c`, `0x1fd5d5` and `0x1fd628` are all `CMP`-style
+immediates in code, not a data table), so the per-chip HAL slot table has to be
+recovered from that dispatch rather than from a symbol table. **Finding those
+implementation addresses is still open.**
 
 By subsystem:
 
-| Subsystem | Symbols | What it covers |
+| Subsystem | Names | What it covers |
 |---|---:|---|
 | `bus` | 12 | FB segment create/destroy, FB aperture map/unmap, BAR1 init, instblk init, RM aperture update, perf buffers, IFB init, flush |
 | `fifo` | 9 | channel alloc/free, HW state alloc, commit engine context, set channel in use, channel group enable/disable (GK110) |
@@ -330,12 +382,26 @@ comparison in the project directly applicable.
   Kepler never reads `PMC_BOOT_42`, so a Kepler card reports `boot42 == 0`
   and **cannot be admitted by the current code at all**. A Kepler bring-up
   therefore needs a boot0-based admission path (the `0x100..=0x10f`
-  architecture field plus the 9-bit implementation field), not just a new
-  `ArchFamily` arm. This is the first thing that has to change before a
+  architecture field of section 1.1 plus the implementation field), not just
+  a new `ArchFamily` arm. This is the first thing that has to change before a
   GTX 770 can be opened by this driver.
-- The **per-chip HAL slot table**. The 470 module selects a HAL slot per chip, but the
-  table was not located by symbol shape; `KeplerArchMap.java` lists the candidate
-  read-only data blocks for a follow-up pass.
+  - The `CHIPS` table is a hash-pinned fixture recovered from the 580
+    original (`abi/hardware/chip-tuples.json`, 113 tuples), so the 470
+    legacy ladder cannot simply be added to it: the boot0-based path needs
+    its own small table, and the `boot42 != 0` clause has to become
+    family-dependent.
+  - The 470 driver's own supported-chip list has **not** been recovered
+    yet. The architecture ladder of section 1.1 gives the families, but
+    which `(architecture, implementation)` pairs the 470 driver admits — and
+    how it maps them onto the nine HAL entry points — is still open.
+    `Kepler470SupportedChipTable2.java` scans the module's data for a
+    table of `(architecture, implementation)` pairs in four plausible
+    layouts and finds none, so the 470 list is not stored that way.
+- The **per-chip HAL implementation addresses**. The *entry* points are known
+  (section 1.1), but the per-chip HAL **bodies** behind the 42 name strings
+  of section 3 are not: the 470 HAL is name-based, and the implementation
+  pointers have to be recovered from the name dispatch rather than from a
+  symbol table.
 - The **firmware bundle**. The 470 module loads `nvidia/470.256.02/gsp.bin` (the GSP-RP0
   image, which Kepler uses in place of the per-chip `.fw` packs the 580 line uses for
   Maxwell/Pascal). The project's `extract_gv100_firmware.py` recovers `gm20x.fw` and

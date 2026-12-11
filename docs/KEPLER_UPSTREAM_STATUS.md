@@ -170,17 +170,40 @@ So #643's `KEPLER_CHANNEL_GPFIFO_B` (`0xa16f`) is confirmed as a **Kepler**
 class after all, not merely a Maxwell one that inherited it.
 
 **Kepler is decoded from `PMC_BOOT_0`, not `PMC_BOOT_42`.** The 470 module has
-no reference to `PMC_BOOT_42` at all; it compares the architecture against
-`0x100` in 23 sites, one nibble below Maxwell1's `0x110`. That is the first
-structural obstacle: the repository's admission gate
+no reference to `PMC_BOOT_42` at all. Its per-architecture HAL dispatch table
+(`_nv036857rm` stores one entry point per architecture at `base + 0x100`,
+`+0x110`, ... `+0x180`, with the displacement *being* the architecture value)
+gives the driver's own ladder:
+
+| `PMC_BOOT_0` architecture | HAL entry point |
+|---|---|
+| **`0x100`** (Kepler) | **`_nv036406rm`** |
+| `0x110` (Maxwell1) | `_nv036356rm` |
+| `0x120` (Maxwell2) | `_nv036427rm` |
+| `0x130` (Pascal) | `_nv036383rm` |
+| `0x140` / `0x150` (Volta) | `_nv036593rm` / `_nv036574rm` |
+| `0x160` (Turing) | `_nv036622rm` |
+| `0x170` (Ampere) | `_nv036481rm` |
+| `0x180` (Ada) | `_nv036522rm` |
+
+That matters because the repository's admission gate
 (`hardware::chip_dispatch`) selects a chip tuple with `boot42 != 0`, so a
 Kepler card **cannot be admitted by the current code** and needs a boot0-based
-admission path.
+admission path before anything else can work. The `CHIPS` table is a
+hash-pinned fixture recovered from the 580 original, so this is a deliberate
+change to the gate rather than an extra row.
 
 **Kepler's MMU is its own format**, not Maxwell's MMU v1: 8-byte entries,
 1 level, 64 KiB and 128 KiB big pages (10 and 14 index bits), and a 40-bit VA
 (`num_va_bits_kepler` = 0x28). It is carried in the code as
 `MmuFormat::Ver0`.
+
+**The 470 HAL is name-based.** The 42 per-chip HAL bodies are named with
+*string literals* (`busCreateFbSegment_GK104`), not ELF symbols — the module
+has 40,085 text symbols and none of them carries a `GK104` suffix. The
+generic RM code matches the names at runtime. That is a structural difference
+from the 580 driver, where a chip's HAL is a vtable, and it changes how a
+Kepler HAL has to be built.
 
 The full derivation, with the Ghidra scripts and the raw evidence, is in
 `analysis/closed-driver-470/KEPLER_FACTS.md`.
