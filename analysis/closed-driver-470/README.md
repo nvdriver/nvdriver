@@ -72,6 +72,41 @@ compile-clean.
 proprietary NVIDIA artifacts. Fetch them with the command above and verify the digests.
 The derived text files are small and are committed as evidence.
 
+### The HAL surface is name-based, and the names resolve to the bodies
+
+The 470 driver does not dispatch its per-chip HAL through a vtable.  Each HAL
+body carries its **name** as a string literal (`busCreateFbSegment_GK104`,
+`fifoChannelGroupEnable_GK110`, `flcnLoadUcode_GK104`, ...), and the
+resource manager selects a body by comparing the requested name against those
+literals.  So the name strings *are* the HAL surface, and the function that
+carries a name string *is* that operation's implementation for that chip.
+
+`tools/find_kepler_hal_bodies.py` turns that into a table by working from
+the module's **relocation table** (the module is a relocatable ELF, so every
+reference to a string literal is a relocation, not a resolved immediate).  For
+each of Kepler's 46 names it reports the body function with its address and
+size, the installer that stores the body into the chip's HAL structure, and
+the offset it writes:
+
+```
+busCreateFbSegment_GK104
+  _nv013792rm @ 0xf5a90 (size 1629), installed by _nv003085rm @ slot 0x438
+```
+
+The install is a plain store into the chip's HAL object
+(`mov qword ptr [rdi+0x438], body`), so the slot offset is the operation's
+index in that structure.  The same script also recovers the 470's **per-chip**
+table in `_nv036857rm` -- 142 populated 8-byte slots.
+
+> **Correction (2026-12-11).** An earlier version of this directory called
+> that table *per-architecture* and said the slot displacement is the legacy
+> `PMC_BOOT_0` architecture value.  It is not: the table's displacements are
+> not multiples of `0x10`, and the earlier Ghidra scripts' filter
+> (`0x100 <= arch <= 0x180 && (arch & 0xf) == 0`) had kept only the slots
+> that happened to look like architecture values.  The architecture ladder
+> itself is unaffected -- it comes from NVIDIA's own `ctrl2080mc.h` and
+> `uvm_hal.c`.
+
 ### The UVM module is the better source for class IDs
 
 `nvidia.ko` carries 38,640 `_nv*rm` symbols and is dense enough that a

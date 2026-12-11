@@ -109,21 +109,40 @@ DOMAIN_EVIDENCE = {
         ],
     ),
     "scheduler": (
-        "No Kepler scheduler evidence yet: the 470 driver carries 42 "
-        "Kepler-named HAL bodies, but their implementation addresses are not "
-        "recovered because the 470 HAL is name-based rather than a vtable.",
-        [],
+        "Kepler's channel scheduler surface is recovered: 12 fifo HAL "
+        "operations (channel alloc/destroy mem, HW state alloc, commit engine "
+        "context, release channel, set channel in use, set engine context mem "
+        "desc, unpark from engine, channel group enable/disable/timeslice, "
+        "set interleave level), each with its per-chip body function, its "
+        "installer and its slot in the chip's HAL structure. The 470's HAL is "
+        "name-based rather than a vtable, and the name strings resolve to "
+        "the bodies through the module's relocation table. The decision "
+        "stays unknown: the recovered surface is Kepler's, but equivalence "
+        "with the Maxwell1 reference is not established, and the group and "
+        "timeslice operations are shared with GK110 rather than GK104.",
+        ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
     ),
     "power_thermal": (
-        "No Kepler power/thermal evidence yet. The 470 driver does carry a "
-        "per-chip board-data path (the PROM's base-clock header and FLL "
-        "records differ from Maxwell1's), which is the shape of the work, but "
-        "nothing has been derived for Kepler yet.",
-        [],
+        "Kepler's HAL surface carries one lpwr operation "
+        "(lpwrInitializeDoublePrecisionState_GK110), and the PMU's own "
+        "firmware path is the falcon surface (flcnBootstrapOS, "
+        "flcnBootstrapWithNoLoader, flcnLoadUcode, flcnEnable, flcnHaltEngine, "
+        "flcnWaitForResetToFinish), whose per-chip bodies are recovered. The "
+        "decision stays unknown: the power and thermal HAL beyond those "
+        "operations has not been recovered, and the Kepler PMU register set "
+        "is not established.",
+        ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
     ),
     "interrupt_reset": (
-        "No Kepler interrupt/reset evidence yet.",
-        [],
+        "Kepler's RC watchdog surface is recovered: four operations "
+        "(rcWatchdog, rcInitWatchdog, rcTeardownWatchdog, "
+        "rcInitWatchdogPushbuffer), each with its per-chip body, its "
+        "installer and its slot. This is the same subsystem the repository "
+        "already implements for the 580 (src/nvidia/src/gpu/rc_watchdog.rs). "
+        "The decision stays unknown: the Kepler's interrupt delivery and "
+        "reset sequence itself has not been recovered, only the watchdog "
+        "half of it.",
+        ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
     ),
     "interconnect": (
         "Kepler has no NVLink: the link was introduced with the Pascal Tesla "

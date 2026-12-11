@@ -10,33 +10,49 @@ Every value below was read out of the oracle with the Ghidra scripts in
 
 ## 1. Architecture family and boot encoding
 
-### 1.1 The decisive evidence: the per-architecture HAL dispatch table
+### 1.1 Correction: the HAL dispatch table is indexed by chip, not by architecture
 
-The 470 kernel module builds a **per-architecture HAL dispatch table** in
-`_nv036857rm`: it stores one function pointer per architecture at
-`base + 0x100`, `+0x110`, `+0x120`, ... `+0x180`, and the *displacement is
-the legacy `PMC_BOOT_0` architecture value itself*. The table therefore
-lists every architecture the driver supports, in the driver's own encoding
-(`Kepler470PerChipHalTables.java`, `Kepler470HalEntryPoints.java`):
+> **Corrected 2026-12-11.** An earlier version of this section said that
+> `_nv036857rm` builds a *per-architecture* HAL dispatch table, that the slot
+> displacement *is* the legacy `PMC_BOOT_0` architecture value, and that
+> Kepler is therefore `0x100`.  **The table part of that is wrong.**  The
+> architecture ladder itself is unaffected -- it comes from NVIDIA's own
+> `ctrl2080mc.h` and `uvm_hal.c` (section 1.4), not from this table.
 
-| `PMC_BOOT_0` architecture | HAL entry point | chip HAL object size |
+The 470 kernel module builds a **per-chip** table in `_nv036857rm`: it stores
+one function pointer per populated chip entry, one 8-byte slot each.  The
+table has **142 populated slots**, at displacements
+
+```
+0x080 0x088 0x090 0x098 0x0a0 0x0a8 0x0b8 0x0c0 0x0c8 0x0d0 0x0d8 0x0e0
+0x0e8 0x0f0 0x0f8 0x100 0x108 0x110 ... 0x520
+```
+
+which no architecture encoding can produce: the architecture values are
+multiples of `0x10` (`0x0e0`, `0x0f0`, `0x100`, `0x110`, ...), and these
+displacements are not.  The slots are 8 bytes apart with gaps, which is the
+shape of a table indexed by a **byte-sized chip code**.
+
+The earlier extraction produced the nine rows it did because its filter was
+`0x100 <= arch <= 0x180 && (arch & 0xf) == 0` -- that kept only the slots
+that *looked* like architecture values and discarded the other 133, including
+the ones at `0x0e0` and `0x0f0` that a reader would most want to see.  The
+rows it did produce are real slots with real targets, but the column heading
+was wrong:
+
+| slot | target | note |
 |---|---|---|
-| **`0x100`** | **`_nv036406rm`** | `0x78` |
-| `0x110` | `_nv036356rm` | `0x28` |
-| `0x120` | `_nv036427rm` | `0x510` |
-| `0x130` | `_nv036383rm` | `0x10` |
-| `0x140` | `_nv036593rm` | `0x56` |
-| `0x150` | `_nv036574rm` | `0x1c` |
-| `0x160` | `_nv036622rm` | `0x52` |
-| `0x170` | `_nv036481rm` | `0x3e8` |
-| `0x180` | `_nv036522rm` | `0xf0` |
+| `0x100` | `_nv036406rm` | the row previously called "Kepler"; it is one per-chip init wrapper among 142, and which chip it belongs to is not established by the table |
+| `0x110` | `_nv036356rm` | |
+| `0x140` | `_nv036593rm` | |
+| `0x170` | `_nv036481rm` | |
 
-**This settles the architecture encoding.** The ladder is `0x100`-based with a
-`0x10` step, exactly as the repository's existing `arch_uvm_classes_for_boot0`
-already assumes for Maxwell1 (`0x110`) upwards, and **Kepler is `0x100`** —
-one step below Maxwell1.
+Every one of these wrappers is a small function that calls a common helper
+(`_nv036764rm`) and optionally one more (`_nv032177rm`); they are the
+per-chip entry points, not the HAL bodies themselves.  The bodies are
+recovered in section 3.
 
-The Kepler entry point `_nv036406rm` allocates the chip HAL object
+The wrapper at slot `0x100`, `_nv036406rm`, allocates the chip HAL object
 (`MOV EDX,0x78`), stores the architecture at `+0x20` and the implementation at
 `+0x24` of the per-GPU block, and stores a third value at `+0x28`.
 
@@ -393,21 +409,65 @@ HAL is name-based.** The generic RM code compares a function pointer against the
 address of each name string (the references to `busDestroyPerfBuffer_GK104` at
 `0x1fd494`, `0x1fd57c`, `0x1fd5d5` and `0x1fd628` are all `CMP`-style
 immediates in code, not a data table), so the per-chip HAL slot table has to be
-recovered from that dispatch rather than from a symbol table. **Finding those
-implementation addresses is still open.**
+recovered from that dispatch rather than from a symbol table.
+
+**Correction (2026-12-11): the implementation addresses are now found.** An
+earlier version of this section said finding them was still open.  It is not:
+the name strings are reachable from the module's relocation table, and the
+function that *carries* a name string is that operation's implementation for
+that chip.  The surface has three levels, and all three are recovered
+(`evidence/Kepler470HalBodies.txt`,
+`tools/find_kepler_hal_bodies.py`):
+
+| Level | What it is | Kepler example |
+|---|---|---|
+| **body** | the function that carries the name string, and so implements the operation for that chip | `busCreateFbSegment_GK104` -> `_nv013792rm` @ `0xf5a90`, 1629 bytes |
+| **installer** | the function that stores the body into the chip's HAL structure | `_nv003085rm` |
+| **slot** | the offset in that structure the installer writes | `0x438` |
+
+The install is a plain store into the chip's HAL object:
+
+```
+48 c7 87 38 04 00 00  <relocation: _nv013792rm>   ; mov qword ptr [rdi+0x438], body
+```
+
+So the Kepler HAL surface is fully specified: **46 operations** (41 named
+`GK104`, 5 named `GK110`), each with its body, its installer and its slot
+offset.  The `dma` bodies and `_memmgrScrubMemoryCpu_GK104` are the five that
+are only *called* rather than installed, so their slot is not recovered.
+
+The name-based mechanism is the 470's own, and the same module carries it for
+six other chip families, which is the control:
+
+| Chip suffix | names | Chip suffix | names |
+|---|---:|---|---:|
+| `GK104` | 41 | `GP100` | 3 |
+| `GK110` | 5 | `GM200` | 3 |
+| `GV100` | 5 | `GA10X` | 2 |
+| `GA102` | 1 | `TU102` | 1 |
+
+The per-chip variants of one operation are numbered consecutively, which is
+what a name-based dispatcher would produce:
+`fifoChannelGroupDisable_GK110` -> `_nv020231rm` and
+`fifoChannelGroupDisable_GV100` -> `_nv020232rm`.
 
 By subsystem:
 
 | Subsystem | Names | What it covers |
 |---|---:|---|
 | `bus` | 12 | FB segment create/destroy, FB aperture map/unmap, BAR1 init, instblk init, RM aperture update, perf buffers, IFB init, flush |
-| `fifo` | 9 | channel alloc/free, HW state alloc, commit engine context, set channel in use, channel group enable/disable (GK110) |
+| `fifo` | 12 | channel alloc/free, HW state alloc, commit engine context, set channel in use, channel group enable/disable/timeslice, interleave level, unpark from engine, set engine context mem desc |
 | `flcn` | 6 | falcon wait-for-reset, load ucode, bootstrap OS, bootstrap with no loader, enable, halt |
-| `sec` | 5 | HDCP key decrypt, DH key exchange setup / poke / can-start |
+| `sec` | 3 | DH key exchange setup / poke / can-start |
 | `rc` | 4 | watchdog init / teardown / pushbuffer init / watchdog |
 | `dma` | 3 | map buffer, free mapping, alloc mapping |
 | `gr` | 2 | wait idle, wait idle for SW method |
 | `_memmgr` | 1 | scrub memory CPU-side |
+| `lpwr` | 1 | initialise double-precision state (GK110) |
+
+(`sec` was listed with five names before; two of them, the `secHdcpKeyDecrypt`
+messages, are log strings rather than HAL names, and the count here is the
+number of names in the recovered surface.)
 
 `fifo` and `flcn` are the two that differ most from Maxwell, and they are exactly the
 subsystems the project already flags as incomplete for Maxwell (FECS/GPCCS boot in
@@ -736,24 +796,21 @@ per-chip directories come from `linux-firmware`, not from the installer.
     table needs its own reviewed provenance rather than being appended to
     that one.
   - The 470 chip table is recovered (section 1.3), but how the 470 driver
-    maps each `(architecture, implementation)` pair onto its HAL entry
-    point — the nine slots of section 1.1 are indexed by architecture
-    alone — is still to be established.
-- The **per-chip HAL implementation addresses**. The *entry* points are known
-  (section 1.1), but the per-chip HAL **bodies** behind the 42 name strings
-  of section 3 are not: the 470 HAL is name-based, and the implementation
-  pointers have to be recovered from the name dispatch rather than from a
-  symbol table.
-- The **firmware bundle**. Section 6 establishes that the 470 kernel
-  module carries **no** firmware payload and that `gsp.bin` has no Kepler
-  section, so the falcon microcode a Kepler target needs (PMU, FECS, GPCCS)
-  is supplied by the **userspace** driver through `nv_put_firmware`. The
-  container inside `libcuda.so` has not been located yet
-  (`find_firmware_descriptors.py` finds no 580-style descriptors in it
-  either, so its layout differs from the 580's).
+    maps each `(architecture, implementation)` pair onto its per-chip HAL
+    entry point is still to be established: section 1.1 shows the table has
+    142 populated chip slots, and which chip code each slot stands for has
+    not been pinned.
 - The **RM control table** for the 470 line. The project's
   `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
   the 470 module's control names are the source.
+- The **firmware bundle** is no longer an open question, in either direction.
+  Section 6 establishes that the 470 kernel module carries **no** firmware
+  payload, that `gsp.bin` has no Kepler section, and that the 470 stack never
+  reads the per-chip images at all: they are provided by `linux-firmware` at
+  the standard `nvidia/gk20a/` path, so a clean-room target loads them
+  through the ordinary Linux firmware loader with the project's private store
+  as the fallback.  What is *not* established is which of those images the
+  Kepler's falcon HAL actually consumes, and in what order.
 - Whether the **ACR/PMU/FECS boot sequence** for Kepler matches any existing path.
   The 470 module's `flcn` bodies (6, including `flcnBootstrapWithNoLoader`) suggest it
   does not.
@@ -775,3 +832,22 @@ python3 analysis/closed-driver-470/tools/kepler_rea.py \
 
 The Ghidra project and the two `.ko` files are build products and are not committed;
 `projects/README.md` records how to recreate them.
+
+Two facts in this document come from the module's **relocation table** rather
+than from Ghidra, because the module is a relocatable ELF and Ghidra's
+address space is not the file's:
+
+```sh
+python3 analysis/closed-driver-470/tools/find_kepler_hal_bodies.py \
+    analysis/closed-driver-470/nvidia.ko \
+    --out analysis/closed-driver-470/evidence/Kepler470HalBodies.txt
+
+python3 analysis/closed-driver-470/tools/inventory_kepler_firmware_source.py \
+    --kernel-src <the 470 kernel source tree> \
+    --module analysis/closed-driver-470/nvidia.ko \
+    --rm-object <the 470 kernel source's nvidia/nv-kernel.o_binary> \
+    --out analysis/closed-driver-470/evidence/Kepler470FirmwareSource.txt
+```
+
+`verify_kepler_claims.py` re-checks every claim in this document against the
+committed evidence.

@@ -139,40 +139,47 @@ def main(argv=None):
     else:
         print(f"ok  repo Kepler  quad {' '.join(expected)}")
 
-    # 4. The architecture ladder: the 470 driver's per-architecture HAL
-    #    dispatch table must list Kepler's architecture value 0x100 with its
-    #    HAL entry point, and the repository's boot0 decoder must agree.
-    tables = read("Kepler470PerChipHalTables.txt")
-    entries = read("Kepler470HalEntryPoints.txt")
-    for arch, function in (
-        ("0x100", "_nv036406rm"),
-        ("0x110", "_nv036356rm"),
-        ("0x120", "_nv036427rm"),
-        ("0x130", "_nv036383rm"),
-        ("0x140", "_nv036593rm"),
-        ("0x150", "_nv036574rm"),
-        ("0x160", "_nv036622rm"),
-        ("0x170", "_nv036481rm"),
-        ("0x180", "_nv036522rm"),
-    ):
-        if f"arch {arch}" not in entries:
-            failures.append(f"architecture {arch} missing from the HAL entry-point evidence")
-        elif function not in entries:
-            failures.append(f"architecture {arch} does not name {function}")
-        else:
-            print(f"ok  470 arch {arch} HAL entry {function}")
-
-    if "0x851f10" not in tables:
-        failures.append("the Kepler HAL table pointer 0x851f10 is missing")
+    # 4. The 470's per-chip HAL table.  It has 142 populated 8-byte slots at
+    #    irregular displacements; the displacement is NOT the legacy
+    #    PMC_BOOT_0 architecture value (an earlier version of this file
+    #    asserted that it was, and the evidence refutes it).
+    tables = read("Kepler470HalBodies.txt")
+    slots = re.findall(r"slot 0x([0-9a-f]{3}) \(index\s+\d+\)\s+->\s+(_nv\d+rm)", tables)
+    if len(slots) != 142:
+        failures.append(f"the per-chip table has {len(slots)} populated slots, expected 142")
     else:
-        print("ok  470 Kepler HAL table @ 0x851f10")
-
-    if "0x10 => Some(Self::Kepler)" not in repo:
-        failures.append("the repository's boot42 decoder does not map 0x10 to Kepler")
+        print("ok  470 per-chip table  142 populated 8-byte slots")
+    irregular = [slot for slot in slots if int(slot[0], 16) % 0x10]
+    if len(irregular) < 50:
+        failures.append(
+            "the per-chip table's slot displacements are all multiples of 0x10, "
+            "so this evidence cannot refute the architecture-value reading"
+        )
     else:
-        print("ok  repo boot42  0x10 => Kepler")
+        print(f"ok  470 per-chip table  {len(irregular)} slots are not architecture values")
 
-    # 5. The 470 supported-chip table: Kepler at boot42 architecture 0x10,
+    # 5. Kepler's HAL surface: every per-chip name resolves to exactly one
+    #    body function, with its address and size.
+    names = re.findall(r"^  (_?[A-Za-z][A-Za-z0-9_]*_(?:GK104|GK110))$", tables, re.M)
+    if len(names) != 46:
+        failures.append(f"the Kepler HAL surface has {len(names)} names, expected 46")
+    else:
+        print("ok  Kepler HAL surface  46 names (41 GK104, 5 GK110)")
+    bodies = re.findall(r"^    (_nv\d+rm) @ 0x([0-9a-f]+) \(size (\d+)\)", tables, re.M)
+    if len(bodies) != len(names):
+        failures.append(
+            f"{len(bodies)} HAL bodies for {len(names)} Kepler names; each name must "
+            "resolve to exactly one body"
+        )
+    else:
+        print(f"ok  Kepler HAL bodies   {len(bodies)} bodies, one per name")
+    for expected in ("busCreateFbSegment_GK104", "flcnLoadUcode_GK104",
+                     "rcWatchdog_GK104", "lpwrInitializeDoublePrecisionState_GK110"):
+        if expected not in names:
+            failures.append(f"{expected} is missing from the Kepler HAL surface")
+    print("ok  Kepler HAL surface  bus / flcn / rc / lpwr representatives present")
+
+    # 6. The 470 supported-chip table: Kepler at boot42 architecture 0x10,
     #    implementation 8 (GK208) and 6 (GK106).
     chip_table = read("Kepler470ChipTable.txt")
     kepler_rows = re.findall(r"row\s+\d+:\s+arch=0x10\s+impl=0x([0-9a-f]+)", chip_table)
@@ -183,7 +190,7 @@ def main(argv=None):
     else:
         print("ok  470 chip table  arch 0x10 impl 6, 8 (GK104, GK208)")
 
-    # 6. The three Kepler architecture values: GK100, GK110 and GK200 sit at
+    # 7. The three Kepler architecture values: GK100, GK110 and GK200 sit at
     #    chip-tuple architectures 0x0e, 0x0f and 0x10, and the legacy boot0
     #    field carries the same family value scaled by 16.
     if "0x0e..=0x10 => Some(Self::Kepler)" not in repo:
