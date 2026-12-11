@@ -3231,6 +3231,12 @@ impl GpuFacts {
         let [architecture, _, _] = self.arch();
         architecture >= 0x160
     }
+    /// Whether this GPU admits display RM objects (`0x0073`, `0xc370`, `0xc372`,
+    /// NvDisplay channels) and display ContextDMA binding: true for GSP-RM GPUs and
+    /// for pre-GSP GPUs whose `DisplayFuse` confirmed display hardware is present.
+    pub fn allows_display_rm_objects(&self) -> bool {
+        self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
+    }
     /// Any Turing–Blackwell GPU driven through GSP-RM (`TU10x`/`TU11x`, `GA100`/`GA10x`,
     /// `AD10x`, `GH100`, `GB10x`/`GB20x`).
     pub fn is_gsp_rm(&self) -> bool {
@@ -8259,7 +8265,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if let Some(refused) = request.refused {
             let allow_niso_display = refused == status::INVALID_STATE
                 && self.gpus.facts_mut(device.gpu_id).is_some_and(|f| {
-                    !f.is_gv100() && f.display_fuse.is_none_or(|fuse| fuse.display_present())
+                    (!f.is_gv100() && f.display_fuse.is_none_or(|fuse| fuse.display_present()))
+                        || (f.is_gv100()
+                            && f.display_fuse.is_some_and(|fuse| fuse.display_present()))
                 });
             if !allow_niso_display {
                 self.os.free_pages(
@@ -9639,6 +9647,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         st
     }
+
+    fn ancestor_allows_display(&mut self, object: &ObjectRef) -> bool {
+        self.classes
+            .ancestor_device(object.client, object.parent)
+            .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+            .is_some_and(|f| f.allows_display_rm_objects())
+    }
 }
 
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
@@ -9652,8 +9667,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // On a Turing–Rubin GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs / gsp_bringup.rs
         // makes them there, or fails the allocation); nvdriver keeps a plain child for the handle: channel groups,
         // context shares, channels, compute/3D/2D/I2M/copy/media objects, display objects, sync/export objects,
-        // and events below them.
-        if matches!(
+        // and events below them. Display-enabled pre-GSP GPUs (Volta Quadro GV100 / TITAN V) also allocate
+        // display RM objects (`0x0073`, `0xc370`, `0xc372`, NvDisplay channels) here.
+        let is_gsp_only_class = matches!(
             object.class,
             0xa06c
                 | 0x9067
@@ -9721,60 +9737,65 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xd1fa
                 | 0x00e0
                 | 0x00fe
-        ) || (crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
-            && !matches!(
-                object.class,
-                0xc371
-                    | 0xc671
-                    | 0xc771
-                    | 0xc971
-                    | 0xca71
-                    | 0xcb71
-                    | 0xc373
-                    | 0xc573
-                    | 0xc673
-                    | 0xc773
-                    | 0xc973
-                    | 0xca73
-                    | 0xcb73
-                    | 0xc37d
-                    | 0xc57d
-                    | 0xc67d
-                    | 0xc77d
-                    | 0xc97d
-                    | 0xca7d
-                    | 0xcb7d
-                    | 0xc37e
-                    | 0xc57e
-                    | 0xc67e
-                    | 0xc97e
-                    | 0xca7e
-                    | 0xcb7e
-                    | 0xc37b
-                    | 0xc57b
-                    | 0xc67b
-                    | 0xc97b
-                    | 0xca7b
-                    | 0xcb7b
-                    | 0xc37a
-                    | 0xc57a
-                    | 0xc67a
-                    | 0xc97a
-                    | 0xca7a
-                    | 0xcb7a
-            ))
-        {
+        );
+        let is_disp_obj_class =
+            crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
+                && !matches!(
+                    object.class,
+                    0xc371
+                        | 0xc671
+                        | 0xc771
+                        | 0xc971
+                        | 0xca71
+                        | 0xcb71
+                        | 0xc373
+                        | 0xc573
+                        | 0xc673
+                        | 0xc773
+                        | 0xc973
+                        | 0xca73
+                        | 0xcb73
+                        | 0xc37d
+                        | 0xc57d
+                        | 0xc67d
+                        | 0xc77d
+                        | 0xc97d
+                        | 0xca7d
+                        | 0xcb7d
+                        | 0xc37e
+                        | 0xc57e
+                        | 0xc67e
+                        | 0xc97e
+                        | 0xca7e
+                        | 0xcb7e
+                        | 0xc37b
+                        | 0xc57b
+                        | 0xc67b
+                        | 0xc97b
+                        | 0xca7b
+                        | 0xcb7b
+                        | 0xc37a
+                        | 0xc57a
+                        | 0xc67a
+                        | 0xc97a
+                        | 0xca7a
+                        | 0xcb7a
+                );
+        if is_gsp_only_class || is_disp_obj_class {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
-                if self
-                    .gpus
-                    .facts_mut(d.gpu_id)
-                    .is_some_and(|f| f.uses_gsp_rm())
-                {
+                let allowed = self.gpus.facts_mut(d.gpu_id).is_some_and(|f| {
+                    if is_disp_obj_class {
+                        f.allows_display_rm_objects()
+                    } else {
+                        f.uses_gsp_rm()
+                    }
+                });
+                if allowed {
                     return self.child(object, Kind::BinaryApi);
                 }
             }
         }
-        // Userspace OS events under a GSP-RM BinaryApi parent (e.g. display or GSP channel):
+        // Userspace OS events under a GSP-RM or display BinaryApi parent (e.g. display or GSP channel):
         // register in `events.events` via `self.event()` when a valid source and OS event FD
         // are provided so GSP posted events and display notifications can be delivered; only
         // fall back to a `BinaryApi` placeholder when no host OS event registration applies.
@@ -9783,11 +9804,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .classes
                 .find(object.client, object.parent)
                 .is_some_and(|p| matches!(p.kind, Kind::BinaryApi))
-            && self
-                .classes
-                .ancestor_device(object.client, object.parent)
-                .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-                .is_some_and(|f| f.uses_gsp_rm())
+            && self.ancestor_allows_display(object)
         {
             let st = self.event(object, object.class, scope.caller.is_kernel(), params);
             if st == status::OK {
@@ -9977,9 +9994,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
             // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
             0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
+                if !self.ancestor_allows_display(object) {
+                    return status::NOT_SUPPORTED;
+                }
                 self.register_window(object, 0x6f_0000, 0x1000, false, false, false)
             }
             0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
+                if !self.ancestor_allows_display(object) {
+                    return status::NOT_SUPPORTED;
+                }
                 self.register_window(object, 0x64_0000, 0x1000, false, false, false)
             }
             // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
@@ -9987,6 +10010,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xc37e | 0xc57e
             | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b
             | 0xcb7b | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a => {
+                if !self.ancestor_allows_display(object) {
+                    return status::NOT_SUPPORTED;
+                }
                 use crate::gpu::display::display_channels::{
                     nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass,
                 };

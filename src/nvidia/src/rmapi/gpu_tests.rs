@@ -21519,6 +21519,241 @@ mod pr10_tests {
         node.gpus.facts_mut(gpu_id).unwrap().live_pstate_low_power = true;
         assert_eq!(read_pstate(&mut node, &mut os, &mut eng), 0x100);
     }
+
+    #[test]
+    fn gv100_display_rm_objects_and_ctxdma_bind_gated_by_display_fuse() {
+        let mut node = Box::new(Node::new());
+
+        // GPU 0 (minor 0): Quadro GV100 (10de:1dba) with display present (`fuse == 0`).
+        let g0 = v100(0);
+        let id0 = g0.card.gpu_id;
+        node.gpus.add(g0).unwrap();
+        node.gpu_open(0).unwrap();
+        {
+            let f = node.gpus.facts_mut(id0).unwrap();
+            f.pci_device_id = 0x1dba_10de;
+            f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+            f.video = Some(crate::rmapi::memory::VideoRegion {
+                base: 0,
+                last: 0x0fff_ffff,
+            });
+            assert!(!f.uses_gsp_rm());
+            assert!(f.allows_display_rm_objects());
+        }
+
+        // GPU 1 (minor 1): Headless Tesla V100 (10de:1db5) with display fused off (`fuse == 1`).
+        let mut g1 = v100(1);
+        g1.card.pci_info.bus = 0x20;
+        g1.card.gpu_id = 0x2000;
+        let id1 = g1.card.gpu_id;
+        node.gpus.add(g1).unwrap();
+        node.gpu_open(1).unwrap();
+        {
+            let f = node.gpus.facts_mut(id1).unwrap();
+            f.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+            assert!(!f.uses_gsp_rm());
+            assert!(!f.allows_display_rm_objects());
+        }
+
+        // GPU 2 (minor 2): GV100 with `display_fuse == None` (must stay fail-closed).
+        let mut g2 = v100(2);
+        g2.card.pci_info.bus = 0x30;
+        g2.card.gpu_id = 0x3000;
+        let id2 = g2.card.gpu_id;
+        node.gpus.add(g2).unwrap();
+        node.gpu_open(2).unwrap();
+        {
+            let f = node.gpus.facts_mut(id2).unwrap();
+            f.display_fuse = None;
+            assert!(!f.allows_display_rm_objects());
+        }
+
+        let who = caller(1, true, 0b111);
+        let cl = root(&mut node, &who);
+
+        // 1. Quadro GV100 (device instance 0): all NvDisplay v03_00 classes + 0x59 bind succeed.
+        let mut dev0_p = device_block(cl);
+        dev0_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, dev0) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev0_p);
+        assert_eq!(st, status::OK.0);
+        let (st, sub0) = alloc(&mut node, &who, dev0, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+
+        let (st, h_common) = alloc(&mut node, &who, dev0, 0x0073, &[]);
+        assert_eq!(st, status::OK.0);
+        assert_ne!(h_common, 0);
+        let (st, h_disp) = alloc(&mut node, &who, dev0, 0xc370, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, _h_sw) = alloc(&mut node, &who, dev0, 0xc372, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, _h_sf) = alloc(&mut node, &who, sub0, 0xc371, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, _h_caps) = alloc(&mut node, &who, h_disp, 0xc373, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_core) = alloc(&mut node, &who, h_disp, 0xc37d, &[0u8; 16]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_win0) = alloc(&mut node, &who, h_disp, 0xc37e, &[0u8; 16]);
+        assert_eq!(st, status::OK.0);
+        let (st, _h_winim0) = alloc(&mut node, &who, h_disp, 0xc37b, &[0u8; 16]);
+        assert_eq!(st, status::OK.0);
+        let (st, _h_curs0) = alloc(&mut node, &who, h_disp, 0xc37a, &[0u8; 16]);
+        assert_eq!(st, status::OK.0);
+
+        // Allocate VRAM memory + NV01_CONTEXT_DMA (0x0002), then bind via RM_BIND_CONTEXT_DMA (0x59).
+        let mut os = TestOs::default();
+        let mut eng = NoEngine;
+        let mem_h = 0x5500_0001u32;
+        let mut heap = [0u8; 0xb8];
+        heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        heap[0x04..0x08].copy_from_slice(&dev0.to_le_bytes());
+        heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+        heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+        heap[0x2c..0x30].copy_from_slice(&mem_h.to_le_bytes()); // hMemory
+        heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes()); // FLAG_HANDLE_PROVIDED
+        heap[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes()); // size = 64 KiB
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut heap,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let ctx_h = 0x5500_0002u32;
+        let mut ctx_req = [0u8; 0x38];
+        ctx_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        ctx_req[0x04..0x08].copy_from_slice(&dev0.to_le_bytes());
+        ctx_req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+        ctx_req[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+        ctx_req[0x18..0x1c].copy_from_slice(&mem_h.to_le_bytes());
+        ctx_req[0x28..0x30].copy_from_slice(&0xffffu64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC_CONTEXT_DMA2,
+                &mut ctx_req,
+                &mut [],
+            ),
+            status::OK.0
+        );
+
+        let mut bind = |target: u32| -> u32 {
+            let mut req = [0u8; 0x10];
+            req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+            req[0x04..0x08].copy_from_slice(&target.to_le_bytes());
+            req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_BIND_CONTEXT_DMA,
+                &mut req,
+                &mut [],
+            )
+        };
+        assert_eq!(bind(h_core), status::OK.0);
+        assert_eq!(bind(h_win0), status::OK.0);
+        assert_eq!(bind(h_disp), status::OK.0);
+        assert_eq!(bind(dev0), status::INVALID_OBJECT_HANDLE.0);
+
+        // 2. Headless Tesla V100 (device instance 1) and unknown-fuse GV100 (device instance 2):
+        //    0x0073, 0xc370, 0xc372, and 0xc371 MUST remain NOT_SUPPORTED.
+        //    Also verify cross-GPU ContextDMA bind (GPU 1 ContextDMA -> GPU 0 h_core) fails.
+        for dev_inst in [1u32, 2u32] {
+            let mut dev_p = device_block(cl);
+            dev_p[0..4].copy_from_slice(&dev_inst.to_le_bytes());
+            let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+            assert_eq!(st, status::OK.0);
+            let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+            assert_eq!(st, status::OK.0);
+            for disp_cls in [0x0073u32, 0xc370, 0xc372] {
+                let (st, _) = alloc(&mut node, &who, dev, disp_cls, &[]);
+                assert_eq!(
+                    st,
+                    status::NOT_SUPPORTED.0,
+                    "headless GV100 inst {dev_inst} must refuse display class 0x{disp_cls:x}"
+                );
+            }
+            let (st, _) = alloc(&mut node, &who, sub, 0xc371, &[]);
+            assert_eq!(
+                st,
+                status::NOT_SUPPORTED.0,
+                "headless GV100 inst {dev_inst} must refuse DispSfUser 0xc371"
+            );
+            if dev_inst == 1 {
+                let f = node.gpus.facts_mut(id1).unwrap();
+                f.video = Some(crate::rmapi::memory::VideoRegion {
+                    base: 0,
+                    last: 0x0fff_ffff,
+                });
+                let mem_h1 = 0x5501_0001u32;
+                let mut heap1 = [0u8; 0xb8];
+                heap1[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+                heap1[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+                heap1[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes());
+                heap1[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+                heap1[0x2c..0x30].copy_from_slice(&mem_h1.to_le_bytes());
+                heap1[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+                heap1[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+                assert_eq!(
+                    run_escape(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        escape::RM_VID_HEAP_CONTROL,
+                        &mut heap1,
+                        &mut [],
+                    ),
+                    status::OK.0
+                );
+                let ctx_h1 = 0x5501_0002u32;
+                let mut ctx_req1 = [0u8; 0x38];
+                ctx_req1[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+                ctx_req1[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+                ctx_req1[0x08..0x0c].copy_from_slice(&ctx_h1.to_le_bytes());
+                ctx_req1[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+                ctx_req1[0x18..0x1c].copy_from_slice(&mem_h1.to_le_bytes());
+                ctx_req1[0x28..0x30].copy_from_slice(&0xffffu64.to_le_bytes());
+                assert_eq!(
+                    run_escape(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        escape::RM_ALLOC_CONTEXT_DMA2,
+                        &mut ctx_req1,
+                        &mut [],
+                    ),
+                    status::OK.0
+                );
+                let mut xgpu_req = [0u8; 0x10];
+                xgpu_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+                xgpu_req[0x04..0x08].copy_from_slice(&h_core.to_le_bytes());
+                xgpu_req[0x08..0x0c].copy_from_slice(&ctx_h1.to_le_bytes());
+                assert_eq!(
+                    run_escape(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        escape::RM_BIND_CONTEXT_DMA,
+                        &mut xgpu_req,
+                        &mut [],
+                    ),
+                    status::INVALID_OBJECT_HANDLE.0
+                );
+            }
+        }
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with

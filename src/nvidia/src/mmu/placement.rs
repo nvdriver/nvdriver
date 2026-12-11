@@ -963,6 +963,16 @@ impl Placement {
     pub const fn bar2_instance_block(&self) -> u64 {
         self.reserved_base + self.layout.bar2_instance
     }
+    /// 64 KiB-aligned VRAM physical address of `DisplayInstanceMemory` when
+    /// `first_open_with_display` reserved it ahead of `bar1_instance_block()`,
+    /// or `None` on headless SKUs (`layout.bar1_instance == 0`).
+    pub const fn display_instance_memory(&self) -> Option<u64> {
+        if self.layout.bar1_instance >= BIG_PAGE && (self.reserved_base & (BIG_PAGE - 1)) == 0 {
+            Some(self.reserved_base)
+        } else {
+            None
+        }
+    }
 }
 
 /// Display-engine reservations of `_nv044065rm` and `_nv043815rm` when
@@ -1527,6 +1537,13 @@ pub struct VerifiedDisplayClass {
 }
 
 impl VerifiedDisplayClass {
+    /// Returns `true` when this board is a display-equipped VGA SKU whose
+    /// `NV_FUSE_STATUS_OPT_DISPLAY` fuse is unfused (`vga_display_present == Some(true)`).
+    #[inline]
+    pub const fn display_present(self) -> bool {
+        matches!(self.vga_display_present, Some(true))
+    }
+
     /// Value for `mc_reset` / `mc_load`'s `gpu_1f70_190a` input: `Some(false)`
     /// keeps `PMC_ENABLE` bit 30 (`PDISP`) enabled when VGA display is unfused;
     /// `None` otherwise.
