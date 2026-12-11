@@ -23,6 +23,40 @@ def lines(gmc=0):
         "ga10x: provenance v1 limits (attempt, pma bytes, max user va, split vas) a 0 ffffffff 1"]
     return [PREFIX + x for x in records]
 
+def lines_v2(fmc=False):
+    records = [x.replace("provenance v1", "provenance v2") for x in lines(1)]
+    roles = [0] if fmc else list(range(4))
+    aux = [PREFIX + f"provenance v2 auxiliary attempt=10 role={r} source={2 if r == 3 else 0} size=128 sha256={D}" for r in roles]
+    return [records[0], *aux, *records[1:3],
+            PREFIX + f"ga10x: provenance v2 auxiliary set (attempt, required roles, reserved, reserved) a {1 if fmc else 15:x} 0 0", *records[3:]]
+
+def lines_v3():
+    records = [x.replace("provenance v2", "provenance v3") for x in lines_v2()]
+    i = next(i for i, x in enumerate(records) if "identity (attempt" in x)
+    records.insert(i, PREFIX + f"provenance v3 catalog attempt=10 sha256={D}")
+    records.append(PREFIX + "ga10x: provenance v3 power limit (attempt, policy, mw, reserved) a 8 34750 0")
+    for first in range(0, 64, 8):
+        records.append(PREFIX + f"ga10x: provenance v3 runlists (attempt, first engine, valid mask, values) a {first:x} 1 2")
+    records += [PREFIX + "ga10x: provenance v3 policy (attempt, stubbed ce, class db, display fused off) a 0 1 0",
+                PREFIX + "ga10x: provenance v3 telemetry (attempt, channels, slowdown c, shutdown c) a 3 55 64"]
+    return records
+
+def lines_v4(tu=False):
+    records = [x.replace("provenance v3", "provenance v4") for x in lines_v3()]
+    i = next(i for i,x in enumerate(records) if "auxiliary set" in x)
+    roles = [4,5,6] if tu else [4,5]
+    records[i:i] = [PREFIX + f"provenance v4 auxiliary attempt=10 role={r} source={0 if r == 6 else 2} size=128 sha256={D}" for r in roles]
+    records[i+len(roles)] = records[i+len(roles)].replace("a f 0 0", "a 7f 0 0" if tu else "a 3f 0 0")
+    i = next(i for i,x in enumerate(records) if "power limit" in x)
+    records[i:i] = [
+        PREFIX + f"ga10x: provenance v4 security (attempt, descriptor version, rom offset, generic loader) a {2 if tu else 3} 100 {int(tu)}",
+        PREFIX + "ga10x: provenance v4 carveout fb (attempt, fb size, vga addr, vga size) a 400000000 3fff00000 100000",
+        PREFIX + "ga10x: provenance v4 carveout frts (attempt, frts addr, frts size, reserved) a 3ffe00000 100000 0",
+        PREFIX + "ga10x: provenance v4 carveout wpr (attempt, wpr addr, wpr size, reserved) a 3f0000000 e00000 0",
+        PREFIX + "ga10x: provenance v4 carveout heap (attempt, heap addr, heap size, reserved) a 3f0100000 800000 0",
+    ]
+    return records
+
 class ProvenanceTests(unittest.TestCase):
     def test_legacy_and_gmc_roles(self):
         for gmc in [0, 1]:
@@ -73,6 +107,78 @@ class ProvenanceTests(unittest.TestCase):
         for tail in (PREFIX + "provenance v1 ", PREFIX + "provenance v1", "nvidia_rs broken: provenance v1 begin"):
             with self.assertRaisesRegex(ValueError, "malformed provenance"):
                 parse("\n".join(lines() + [tail]))
+
+    def test_auxiliary_sets_and_missing_hashes(self):
+        for fmc in (False, True):
+            row, = parse("\n".join(lines_v2(fmc)))
+            self.assertTrue(row["capture_complete"])
+            self.assertEqual(row["format"], 2)
+            self.assertEqual(len(row["auxiliary"]), 1 if fmc else 4)
+        records = lines_v2()
+        for altered in (records[:1] + records[2:],
+                        [x for x in records if "auxiliary set" not in x],
+                        [x.replace("sha256="+D, "digest_error=-12") if "auxiliary attempt" in x else x for x in records]):
+            row, = parse("\n".join(altered))
+            self.assertFalse(row["capture_complete"])
+
+    def test_auxiliary_rejects_wrong_source_and_mixed_versions(self):
+        records = lines_v2()
+        for altered in ([x.replace("role=3 source=2", "role=3 source=0") for x in records],
+                        records + [records[1]], [records[0].replace("v2", "v1"), *records[1:]]):
+            with self.assertRaises(ValueError):
+                parse("\n".join(altered))
+
+    def test_catalog_and_topology_capture(self):
+        records = lines_v3()
+        row, = parse("\n".join(records))
+        self.assertTrue(row["capture_complete"])
+        self.assertEqual(row["catalog"]["sha256"], D)
+        self.assertEqual(len(row["extended"]["runlists"]), 8)
+        self.assertEqual(row["extended"]["power_limit"], [8, 0x34750, 0])
+        # Missing power is an unknown observation, not proof of zero watts.
+        row, = parse("\n".join(x for x in records if "power limit" not in x))
+        self.assertTrue(row["capture_complete"])
+        self.assertNotIn("power_limit", row["extended"])
+        with self.assertRaisesRegex(ValueError, "extended facts precede initial observation"):
+            parse("\n".join(x for x in records if "catalog attempt" not in x))
+        row, = parse("\n".join(x.replace("sha256=" + D, "digest_error=-12") if "catalog attempt" in x else x for x in records))
+        self.assertFalse(row["capture_complete"])
+        for field in ("first engine, valid mask, values) a 38", "stubbed ce", "slowdown c"):
+            with self.subTest(field=field):
+                row, = parse("\n".join(x for x in records if field not in x))
+                self.assertFalse(row["capture_complete"])
+
+    def test_catalog_and_topology_reject_malformed(self):
+        records = lines_v3()
+        for altered in (records + [records[-1]],
+                        records + [PREFIX + "provenance v5 begin attempt=1 generation=1"],
+                        [x.replace("values) a 38 1 2", "values) a 38 0 2") for x in records],
+                        [x.replace("display fused off) a 0 1 0", "display fused off) a 0 2 0") for x in records]):
+            with self.assertRaises(ValueError):
+                parse("\n".join(altered))
+
+    def test_v4_security_regions_and_geometry_required(self):
+        for tu in (False, True):
+            records = lines_v4(tu)
+            row, = parse("\n".join(records))
+            self.assertTrue(row["capture_complete"], row["missing_or_inconsistent"])
+            self.assertEqual(len(row["auxiliary"]), 7 if tu else 6)
+            for label in ("role=4 ", "role=5 ", "security (", "carveout wpr"):
+                row, = parse("\n".join(x for x in records if label not in x))
+                self.assertFalse(row["capture_complete"])
+        row, = parse("\n".join(x for x in lines_v4(True) if "role=6 " not in x))
+        self.assertFalse(row["capture_complete"])
+        with self.assertRaisesRegex(ValueError, "invalid auxiliary source"):
+            parse("\n".join(x.replace("role=6 source=0","role=6 source=2") for x in lines_v4(True)))
+
+    def test_v4_fmc_keeps_only_applicable_auxiliary_inputs(self):
+        records = [x.replace("provenance v3", "provenance v4") for x in lines_v3()]
+        records = [x for x in records if not any(f"auxiliary attempt=10 role={r} " in x for r in (1,2,3))]
+        records = [x.replace("a f 0 0", "a 1 0 0") if "auxiliary set" in x else x for x in records]
+        row, = parse("\n".join(records))
+        self.assertTrue(row["capture_complete"], row["missing_or_inconsistent"])
+        self.assertEqual(set(row["auxiliary"]), {"0"})
+        self.assertNotIn("security", row["extended"])
 
     def test_inconsistent_release(self):
         records = lines(1)

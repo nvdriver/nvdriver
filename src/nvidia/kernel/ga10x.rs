@@ -1765,7 +1765,34 @@ impl Ga10xGpu {
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
+        self.observe_initialized_topology();
         Ok(())
+    }
+
+    /// Capture the owner's observed table and policy, not a complete
+    /// physical topology or authoritative board safety envelope.
+    fn observe_initialized_topology(&self) {
+        let id = unsafe { (*self.gsp).provenance_attempt() };
+        if id == 0 { return; }
+        for group in 0..8 {
+            let mut valid = 0u64;
+            let mut packed = 0u64;
+            for i in 0..8 {
+                let t = group * 8 + i;
+                if self.runlist_valid[t] {
+                    valid |= 1 << i;
+                    packed |= u64::from(self.runlist[t]) << (i * 8);
+                }
+            }
+            ga10x_gsp::note(self.pci, b"provenance v4 runlists (attempt, first engine, valid mask, values)\0",
+                            id, (group * 8) as u64, valid, packed);
+        }
+        ga10x_gsp::note(self.pci, b"provenance v4 policy (attempt, stubbed ce, class db, display fused off)\0",
+                        id, u64::from(self.mem.ce_stubbed), u64::from(self.mem.ce_class_db),
+                        u64::from(self.display_fused_off()));
+        ga10x_gsp::note(self.pci, b"provenance v4 telemetry (attempt, channels, slowdown c, shutdown c)\0",
+                        id, u64::from(self.pwr_channel_mask), u64::from(self.hwmon_temp_max_c),
+                        u64::from(self.hwmon_temp_crit_c));
     }
 
     /// Best-effort discovery of PMGR channel mask, TGP policy index, and thermal slowdown/shutdown
@@ -1785,10 +1812,17 @@ impl Ga10xGpu {
             fw::zero(b);
             b[0] = idx;
             match self.rm_control(c, s, 0x2080_a61f, b) {
-                Ok(0) if nvml_ctrl::parse_pmgr_pwr_limit_mw(b).is_some() => {
-                    self.pwr_tgp_policy_idx = idx;
-                    self.pwr_tgp_valid = true;
-                    break;
+                Ok(0) => {
+                    if let Some(mw) = nvml_ctrl::parse_pmgr_pwr_limit_mw(b) {
+                        self.pwr_tgp_policy_idx = idx;
+                        self.pwr_tgp_valid = true;
+                        let id = unsafe { (*self.gsp).provenance_attempt() };
+                        if id != 0 {
+                            ga10x_gsp::note(self.pci, b"provenance v4 power limit (attempt, policy, mw, reserved)\0",
+                                            id, u64::from(idx), u64::from(mw), 0);
+                        }
+                        break;
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => return,
