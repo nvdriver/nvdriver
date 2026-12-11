@@ -402,18 +402,55 @@ comparison in the project directly applicable.
   of section 3 are not: the 470 HAL is name-based, and the implementation
   pointers have to be recovered from the name dispatch rather than from a
   symbol table.
-- The **firmware bundle**. The 470 module loads `nvidia/470.256.02/gsp.bin` (the GSP-RP0
-  image, which Kepler uses in place of the per-chip `.fw` packs the 580 line uses for
-  Maxwell/Pascal). The project's `extract_gv100_firmware.py` recovers `gm20x.fw` and
-  friends from the 580 `nv-kernel.o_binary`; Kepler would need the equivalent recovery
-  from the 470 module, and it is not yet clear whether a separate bundle is required or
-  whether the GSP-RP0 image covers it.
+- The **firmware bundle**. Section 5.1 establishes that the 470 kernel
+  module carries **no** firmware payload and that `gsp.bin` has no Kepler
+  section, so the falcon microcode a Kepler target needs (PMU, FECS, GPCCS)
+  is supplied by the **userspace** driver through `nv_put_firmware`. The
+  container inside `libcuda.so` has not been located yet
+  (`find_firmware_descriptors.py` finds no 580-style descriptors in it
+  either, so its layout differs from the 580's).
 - The **RM control table** for the 470 line. The project's
   `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
   the 470 module's control names are the source.
 - Whether the **ACR/PMU/FECS boot sequence** for Kepler matches any existing path.
   The 470 module's `flcn` bodies (6, including `flcnBootstrapWithNoLoader`) suggest it
   does not.
+
+## 5.1 Where the 470 driver's firmware comes from
+
+This was measured, and it came out differently from what the 580 driver
+does. Four independent checks:
+
+| Check | Result |
+|---|---|
+| The 470 module's `.modinfo` | declares exactly **one** firmware: `nvidia/470.256.02/gsp.bin`. There are **no** per-chip `.fw` entries, unlike the 580 line's `gm20x.fw` / `gv100.fw` packs. |
+| The firmware directory on the target (`/lib/firmware/nvidia/470.256.02/`) | contains **only** `gsp.bin` (36,790,208 bytes, SHA-256 `ac926a8fdbf94ffcc28e034eab1b70240ff1d4e26beb581d597bd3340c1cd0aa`). |
+| What `gsp.bin` is | an **ELF64 RISC-V** image (the GSP-RP0 firmware). Its per-chip sections are `.gnext_*` and `.tu10x_*` (Turing) and `.ga10x_*` and `.ga100_*` (Ampere) — **there is no Kepler section at all** (`readelf -SW gsp.bin`, 44 sections, zero matching `gk`/`kepler`). |
+| The 470 kernel module's own data | carries **no** firmware payload: no zlib stream decodes anywhere in its initialized data (`tools/find_embedded_firmware.py`), and there is no 580-style firmware descriptor table (`tools/find_firmware_descriptors.py`). |
+
+So `gsp.bin` is **irrelevant to Kepler**: Kepler has no GSP-RP0, and the
+bundle contains only Turing and Ampere images. The 470 kernel module
+imports the Linux `request_firmware` / `release_firmware` API, but only to
+fetch `gsp.bin`.
+
+What the module *does* export is the userspace firmware interface:
+
+```
+nv_put_firmware        nv_get_firmware        nv_firmware_path
+nv_is_rm_firmware_active     rm_firmware_active (module parameter)
+```
+
+**Consequence for a Kepler target.** In the 580 line the falcon microcode
+travels inside the kernel object, and this repository recovers it with
+`tools/extract_gv100_firmware.py` and loads it with `request_firmware`.
+**That route does not exist in the 470 line.** A Kepler target needs the
+falcon microcode from the *userspace* driver package, which is a different
+dependency and, for a clean-room driver, a proprietary blob that has to be
+either shipped alongside or re-derived.
+
+This is the same "the driver needs the blob once to prime itself" dependency
+that #1125's GTX 750 Ti result shows on Maxwell, but it arrives through a
+different channel.
 
 ## 7. How this was produced
 

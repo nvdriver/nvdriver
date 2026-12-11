@@ -205,6 +205,26 @@ generic RM code matches the names at runtime. That is a structural difference
 from the 580 driver, where a chip's HAL is a vtable, and it changes how a
 Kepler HAL has to be built.
 
+**The 580 firmware route does not exist in the 470 line.** In the 580 driver
+the falcon microcode travels inside the kernel object, and this repository
+recovers it with `tools/extract_gv100_firmware.py` and loads it with
+`request_firmware`. Measured on the 470 line:
+
+- the 470 module's `.modinfo` declares exactly one firmware,
+  `nvidia/470.256.02/gsp.bin`, and **no** per-chip `.fw` entries;
+- the firmware directory on the target holds **only** `gsp.bin`;
+- `gsp.bin` is an ELF64 RISC-V GSP-RP0 image whose per-chip sections cover
+  Turing and Ampere only — **there is no Kepler section**;
+- the 470 kernel module carries **no** firmware payload at all (no zlib
+  stream decodes in its data, and there is no 580-style descriptor table);
+- instead it exports the userspace interface `nv_put_firmware` /
+  `nv_get_firmware` / `nv_firmware_path`.
+
+So a Kepler target's falcon microcode has to come from the **userspace**
+driver package, not from the kernel object. That is the same "the driver
+needs NVIDIA's blob to prime itself" dependency that #1125's GTX 750 Ti
+result shows on Maxwell, arriving through a different channel.
+
 The full derivation, with the Ghidra scripts and the raw evidence, is in
 `analysis/closed-driver-470/KEPLER_FACTS.md`.
 

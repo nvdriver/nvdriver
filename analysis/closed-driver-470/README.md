@@ -90,6 +90,23 @@ carries upstream NVIDIA source names**, so its tables are directly readable:
 The kernel module remains the source for the compute and 3D classes, which the
 UVM tables do not carry.
 
+### Where the firmware comes from
+
+The 470 kernel module declares exactly one firmware in its `.modinfo` —
+`nvidia/470.256.02/gsp.bin` — and carries **no** firmware payload itself.
+`gsp.bin` is an ELF64 RISC-V GSP-RP0 image whose per-chip sections cover
+Turing and Ampere only, so it is irrelevant to Kepler. The module instead
+exports `nv_put_firmware` / `nv_get_firmware` / `nv_firmware_path`: the
+userspace driver pushes the per-chip falcon microcode in.
+
+`tools/find_embedded_firmware.py` and `tools/find_firmware_descriptors.py`
+check a module for embedded payloads; both report none for the 470 modules.
+
+The firmware file itself is not committed (it is a proprietary NVIDIA
+artifact). On the target it is at
+`/lib/firmware/nvidia/470.256.02/gsp.bin` (36,790,208 bytes, SHA-256
+`ac926a8fdbf94ffcc28e034eab1b70240ff1d4e26beb581d597bd3340c1cd0aa`).
+
 ## Why the oracle is 470 and not 580
 
 The 580 branch this repository targets has no Kepler support whatsoever: GK104 is below
