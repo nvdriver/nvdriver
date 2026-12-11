@@ -3553,7 +3553,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
-	bool needs_modeset, cursor_changed, will_flip;
+	bool needs_modeset, cursor_changed, will_flip, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -3637,9 +3637,22 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
+	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
+		       commit->fb_width > 0 && commit->fb_height > 0;
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
-		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
-		    commit->fb_width > 0 && commit->fb_height > 0;
+		    have_surface;
+	/* A commit that carries a scanout surface has to go through the head's
+	 * Window channel.  When that channel is not there nothing below submits
+	 * the surface, and a zero return would have kms_commit_head() report the
+	 * frame as flipped and advance flip_seq for content the hardware never
+	 * received.  The core channel is checked the same way above. */
+	if (have_surface && !will_flip) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: %s\n",
+				    head, dev->win_ready[head] ?
+				    "window channel push buffer missing" :
+				    "window channel not allocated");
+		return -EIO;
+	}
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window flip that times out with -EBUSY. */

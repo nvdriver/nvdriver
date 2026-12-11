@@ -3586,10 +3586,12 @@ pub(crate) fn post(
                     && object == root
                     && find_root_by_client(root).is_some_and(|m| m.owner == owner)
                 {
-                    let st = free_client(&mut node.gpu_nice, root, owner);
-                    if st != 0 {
-                        wr(top, 12, st);
-                    }
+                    // A zero now means the firmware client really was released, while a
+                    // non-zero keeps the failure reported. The retry may succeed over the
+                    // earlier native failure, and a stale non-zero would make the caller
+                    // park the DMA buffers of a client whose mirror this free just dropped,
+                    // with nothing left that could free them later.
+                    wr(top, 12, free_client(&mut node.gpu_nice, root, owner));
                 }
                 clear_pre_unmapped_dma();
                 return;
