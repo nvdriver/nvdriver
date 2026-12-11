@@ -944,10 +944,11 @@ pub struct Placement {
     /// released its page. The WPR image has this size and alignment; that
     /// no other request precedes it is not established here.
     pub later_wpr_sized_request: Result<u64, Error>,
-    /// 64 KiB-aligned VRAM physical address of `DisplayInstanceMemory` when
-    /// `first_open_with_display` reserved it (after any `Inputs::workaround` prefix),
-    /// or `None` on headless SKUs.
-    display_instance_memory: Option<u64>,
+    /// Offset of `DisplayInstanceMemory` from `reserved_base` (`0` or `BIG_PAGE`) when
+    /// `first_open_with_display` reserved it, or `u32::MAX` on headless SKUs.
+    /// Stored as `u32` (packing into `Placement`'s alignment padding) to keep `bar2_bringup`
+    /// within the 1,024 B kernel-module stack frame limit.
+    display_instance_offset: u32,
 }
 impl Placement {
     /// The heap once the test released its page: the state the requests of
@@ -971,7 +972,11 @@ impl Placement {
     /// `first_open_with_display` reserved it (including when `Inputs::workaround`
     /// precedes the display reservation), or `None` on headless SKUs.
     pub const fn display_instance_memory(&self) -> Option<u64> {
-        self.display_instance_memory
+        if self.display_instance_offset == u32::MAX {
+            None
+        } else {
+            Some(self.reserved_base + self.display_instance_offset as u64)
+        }
     }
 }
 
@@ -1080,9 +1085,9 @@ pub fn first_open_with_display(
         Some(disp) if disp.instance_bytes != 0 => {
             let disp_off = up(prefix, BIG_PAGE);
             prefix = disp_off + u64::from(disp.instance_bytes);
-            Some(disp_off)
+            disp_off as u32
         }
-        _ => None,
+        _ => u32::MAX,
     };
     let layout = pre_init_reserved_from_offset(prefix, &levels);
     let extra_bytes = match (display, vga_workspace) {
@@ -1151,7 +1156,6 @@ pub fn first_open_with_display(
             .allocate(WPR_REQUEST_GV100)
             .map(|allocation| allocation.address)
     });
-    let display_instance_memory = display_instance_offset.map(|off| base.base + off);
     Ok(Placement {
         usable,
         megabytes,
@@ -1171,7 +1175,7 @@ pub fn first_open_with_display(
         flush_page,
         test_page: test.address,
         later_wpr_sized_request,
-        display_instance_memory,
+        display_instance_offset,
     })
 }
 
