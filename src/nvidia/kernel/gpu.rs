@@ -1892,6 +1892,7 @@ fn ce_unconfirmed_slot_matches(
     slot: &CeUnconfirmedSlot,
     dbd: Option<u64>,
     uuid: Option<[u8; 16]>,
+    conservative_query: bool,
 ) -> bool {
     if !slot.occupied {
         return false;
@@ -1900,7 +1901,12 @@ fn ce_unconfirmed_slot_matches(
         // When both stored and live silicon UUIDs are readable, match strictly by die UUID so
         // a different card at a reused BDF can never merge into or clear another die's record.
         (Some(a), Some(b)) => nv_rs_core::le::idx::eq(&a, &b),
-        // Fall back to PCI BDF only when either side lacks a readable silicon UUID.
+        // A UUID-keyed record conservatively forces verification on query when a caller at the
+        // same BDF lacks a readable UUID, but an unidentified caller must never merge into or
+        // discharge a UUID-keyed record.
+        (Some(_), None) if !conservative_query => false,
+        // Fall back to PCI BDF when the stored record has no UUID, or on conservative queries
+        // when the caller lacks a readable UUID.
         _ => match (slot.domain_bus_device, dbd) {
             (Some(a), Some(b)) => a == b,
             _ => false,
@@ -1919,7 +1925,7 @@ fn durable_gv100_ce_map_unconfirmed(dbd: Option<u64>, uuid: Option<[u8; 16]>) ->
     let slots = unsafe { &*RETAINED_GV100_CE_UNCONFIRMED.0.get() };
     slots
         .iter()
-        .any(|slot| ce_unconfirmed_slot_matches(slot, dbd, uuid))
+        .any(|slot| ce_unconfirmed_slot_matches(slot, dbd, uuid, true))
 }
 
 fn set_durable_gv100_ce_map_unconfirmed(
@@ -1934,7 +1940,7 @@ fn set_durable_gv100_ce_map_unconfirmed(
     let slots = unsafe { &mut *RETAINED_GV100_CE_UNCONFIRMED.0.get() };
     if unconfirmed {
         for slot in slots.iter_mut() {
-            if ce_unconfirmed_slot_matches(slot, dbd, uuid) {
+            if ce_unconfirmed_slot_matches(slot, dbd, uuid, false) {
                 if slot.domain_bus_device.is_none() {
                     slot.domain_bus_device = dbd;
                 }
@@ -1958,7 +1964,7 @@ fn set_durable_gv100_ce_map_unconfirmed(
         RETAINED_GV100_CE_UNCONFIRMED_OVERFLOW.store(true, Ordering::Release);
     } else {
         for slot in slots.iter_mut() {
-            if ce_unconfirmed_slot_matches(slot, dbd, uuid) {
+            if ce_unconfirmed_slot_matches(slot, dbd, uuid, false) {
                 *slot = EMPTY_CE_UNCONFIRMED;
                 RETAINED_GV100_CE_UNCONFIRMED_COUNT.fetch_sub(1, Ordering::AcqRel);
             }
@@ -3807,6 +3813,12 @@ mod pm_tests {
         assert!(durable_gv100_ce_map_unconfirmed(dbd_a, None));
         assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
         assert!(!durable_gv100_ce_map_unconfirmed(dbd_b, uuid_b));
+
+        // An unidentified caller (`uuid == None`) at the same BDF conservatively triggers
+        // verification on query above, but must NOT discharge die A's UUID-keyed record on clear.
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, None, false);
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_a, None));
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
 
         // A different die (uuid_b) appearing at the SAME BDF (dbd_a) must NOT match, clear, or
         // merge into die A's record when both silicon UUIDs are readable.

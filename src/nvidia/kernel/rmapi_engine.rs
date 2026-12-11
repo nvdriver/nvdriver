@@ -80,6 +80,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_request_hshub_update(
         pci: *mut c_void,
         cfg0: u32,
@@ -5336,6 +5337,9 @@ impl LiveEngine {
             self.pci = core::ptr::null_mut();
             return Err(-16);
         }
+        if self.gpu_id != 0 && self.gpu_id != gpu_id {
+            self.hshub_clear_pending_mask = 0;
+        }
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.ptop_copy = None;
@@ -5392,7 +5396,6 @@ impl LiveEngine {
         self.nvlink_stopping = false;
         self.nvlink_train_in_flight = 0;
         self.nvlink_epoch = 0;
-        self.hshub_clear_pending_mask = 0;
         // VRAM window is reset below; previously allocated scrubber backing and pending
         // scheduling masks belong to the prior activation and must not be reused.
         self.scrub_ce = ScrubCeState::empty();
@@ -7144,7 +7147,10 @@ impl LiveEngine {
     }
 
     fn available(&self) -> bool {
-        !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
+        !self.active
+            && !self.runtime_bar1_reserved
+            && !self.has_retirement_work()
+            && self.hshub_clear_pending_mask == 0
     }
 
     fn has_retirement_work(&self) -> bool {
@@ -7267,6 +7273,11 @@ impl LiveEngine {
                 return false;
             }
             self.saved_ce_enable_bits = None;
+        }
+        if self.hshub_clear_pending_mask != 0 {
+            self.pci = pci;
+            LiveEnginePool::retry_pending_hshub_clears(self);
+            self.pci = core::ptr::null_mut();
         }
         true
     }
@@ -7490,26 +7501,27 @@ impl LiveEngine {
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
         // `self.bound_irq_handle == raw`).
-        if !self.pci.is_null() {
-            for peer_id in 0..8usize {
-                let slot = self.p2p_peers[peer_id];
-                let clear_pending = (self.hshub_clear_pending_mask & (1u8 << peer_id)) != 0;
-                if slot.remote_gpu_id != 0 {
-                    if slot.is_nvlink || slot.invalidated || clear_pending {
-                        nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
+        for peer_id in 0..8usize {
+            let slot = self.p2p_peers[peer_id];
+            let clear_pending = (self.hshub_clear_pending_mask & (1u8 << peer_id)) != 0;
+            if slot.remote_gpu_id != 0 {
+                if slot.is_nvlink || slot.invalidated || clear_pending {
+                    if !self.pci.is_null() {
+                        let _ = LiveEnginePool::clear_hshub_peer_checked(self, peer_id as u8);
+                    } else {
+                        self.hshub_clear_pending_mask |= 1u8 << peer_id;
                     }
-                    if !slot.is_nvlink || slot.invalidated {
-                        self.destroy_p2p_mailbox_slot(peer_id as u8);
-                    }
-                } else if clear_pending {
-                    nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
                 }
+                if !self.pci.is_null() && (!slot.is_nvlink || slot.invalidated) {
+                    self.destroy_p2p_mailbox_slot(peer_id as u8);
+                }
+            } else if clear_pending && !self.pci.is_null() {
+                let _ = LiveEnginePool::clear_hshub_peer_checked(self, peer_id as u8);
             }
         }
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
-        self.hshub_clear_pending_mask = 0;
         self.nvlink_ready = false;
         self.nvlink_phy_init_done = false;
         self.nvlink_discovered_mask = 0;
@@ -7662,7 +7674,10 @@ impl LiveEngine {
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        if !self.runtime_bar1_reserved && !self.has_retirement_work() {
+        if !self.runtime_bar1_reserved
+            && !self.has_retirement_work()
+            && self.hshub_clear_pending_mask == 0
+        {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
@@ -10940,7 +10955,10 @@ impl LiveEnginePool {
         let slot = self
             .engines
             .iter()
-            .position(|e| (e.active || e.runtime_bar1_reserved) && e.gpu_id == gpu_id)
+            .position(|e| {
+                (e.active || e.runtime_bar1_reserved || e.hshub_clear_pending_mask != 0)
+                    && e.gpu_id == gpu_id
+            })
             .or_else(|| self.engines.iter().position(LiveEngine::available))
             .ok_or(-28)?;
         let res = self.engines[slot].activate(
@@ -11219,13 +11237,17 @@ impl LiveEnginePool {
                     engine.gpu_id = gpu_id;
                     engine.deferred_bar1 = Some(bar1);
                     clean = false;
-                } else {
+                } else if engine.hshub_clear_pending_mask == 0 {
                     engine.gpu_id = 0;
                 }
             } else {
                 let retired = engine.retry_retirement(pci);
                 clean &= retired;
-                if retired && !engine.active && !engine.has_retirement_work() {
+                if retired
+                    && !engine.active
+                    && !engine.has_retirement_work()
+                    && engine.hshub_clear_pending_mask == 0
+                {
                     engine.gpu_id = 0;
                 }
             }
@@ -11281,6 +11303,7 @@ impl LiveEnginePool {
             engine.ce_default_restore_pending = false;
             engine.saved_ce_enable_bits = None;
             engine.saved_pmc_full = None;
+            engine.hshub_clear_pending_mask = 0;
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
@@ -12324,7 +12347,10 @@ impl LiveEnginePool {
             let shift = u32::from(peer_id - 4) * 8;
             c2 = (c2 & !(0xffu32 << shift)) | (mask << shift);
         }
+        #[cfg(not(nv_rs_edu_guest))]
         let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
+        #[cfg(nv_rs_edu_guest)]
+        let rc = -1i32;
         if rc != 0 {
             // Fallback direct write when PMU is not booted/enforcing priv level.
             let _ = nvl::program_hshub_peer(eng, peer_id, link_mask);
@@ -12333,6 +12359,7 @@ impl LiveEnginePool {
         Self::verify_hshub_peer(eng, peer_id, link_mask, true)
     }
 
+    #[inline(never)]
     fn clear_hshub_peer_checked(eng: &mut LiveEngine, peer_id: u8) -> bool {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if peer_id >= 8 {
@@ -12353,7 +12380,10 @@ impl LiveEnginePool {
         } else {
             c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
         }
+        #[cfg(not(nv_rs_edu_guest))]
         let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
+        #[cfg(nv_rs_edu_guest)]
+        let rc = -1i32;
         if rc != 0 {
             // PMU unavailable: checked direct fallback (never writes fault words).
             nvl::clear_hshub_peer(eng, peer_id);
@@ -12372,7 +12402,7 @@ impl LiveEnginePool {
     /// Retries any zero-reference peer IDs whose HSHUB clear failed to verify, returning each
     /// ID to the free pool only after a confirmed PCIe readback.
     fn retry_pending_hshub_clears(eng: &mut LiveEngine) {
-        if !eng.active || eng.pci.is_null() {
+        if eng.pci.is_null() {
             return;
         }
         let pending = eng.hshub_clear_pending_mask;
@@ -24482,20 +24512,20 @@ mod tests {
         clean_eng.clear_and_free();
     }
 
+    struct NvlinkTestRunlists;
+    impl RunlistOwner for NvlinkTestRunlists {
+        fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+            status::OK
+        }
+    }
+
     #[test]
     fn nvlink_training_upgrades_cached_pcie_p2p_and_handles_refclk_fault() {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
 
-        struct DummyRunlists;
-        impl RunlistOwner for DummyRunlists {
-            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
-                status::OK
-            }
-        }
-
         let mock = MockPraminGuard::install();
         let peer_b_mock = ExtraMockGuard::install(0x3100 as *mut c_void);
-        let runlists = DummyRunlists;
+        let runlists = NvlinkTestRunlists;
         let mut pool = LiveEnginePool::new();
         for (idx, (gid, pci)) in [(93, mock.pci()), (94, peer_b_mock.pci())]
             .into_iter()
@@ -24841,6 +24871,56 @@ mod tests {
         });
         pool.teardown_p2p_mailbox(97, 99);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
+
+        // Case 5: `deactivate()` and subsequent `activate()` must preserve unconfirmed
+        // `hshub_clear_pending_mask` bits until a checked clear confirms PCIe routing.
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), u32::MAX);
+        });
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 98, 0xb000_0000, 0xc000_0000),
+            None
+        );
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        let _ = pool.engines[0].deactivate();
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        assert_eq!(pool.engines[0].gpu_id, 97);
+        assert!(!pool.engines[0].available());
+
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let bar2_plan = test_gv100_bar2_plan();
+        let runlists = NvlinkTestRunlists;
+        assert_eq!(
+            pool.activate(
+                97,
+                mock.pci(),
+                0x1000,
+                0,
+                0,
+                false,
+                0x4_0000_0000,
+                &golden,
+                &bar2_plan,
+                &runlists,
+            ),
+            Ok(())
+        );
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 99, 0xd000_0000, 0xe000_0000),
+            Some((1, 0))
+        );
+        pool.teardown_p2p_mailbox(97, 99);
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        // Once `HSHUB_CONFIG6` recovers, `deactivate()` confirms PCIe routing and releases the slot.
+        mock.with(|m| {
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), 0);
+        });
+        let _ = pool.engines[0].deactivate();
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
+        assert_eq!(pool.engines[0].gpu_id, 0);
+        assert!(pool.engines[0].available());
 
         pool.engines[0].clear_and_free();
         pool.engines[1].clear_and_free();
