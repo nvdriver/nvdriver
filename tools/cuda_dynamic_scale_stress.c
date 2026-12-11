@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -40,7 +41,7 @@ typedef uint64_t CUdeviceptr;
 #define STREAMS_PER_CTX 2
 #define EVENTS_PER_CTX 8
 
-static const char PTX_SCALE_KERNEL[] =
+static char PTX_SCALE_KERNEL[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -175,6 +176,8 @@ int main(int argc, char **argv) {
     CUfunction base_fns[8];
     for (int g = 0; g < gpu_count; g++) {
         CHECK_CU(cuDeviceGet(&devs[g], g), "cuDeviceGet");
+        /* One module image: GPUs of mixed pre-Volta archs get the first one's target. */
+        ptx_retarget_for_device(PTX_SCALE_KERNEL, devs[g]);
         CHECK_CU(cuCtxCreate_v2(&base_ctxs[g], 0, devs[g]), "cuCtxCreate_base");
         CHECK_CU(cuModuleLoadData(&base_mods[g], PTX_SCALE_KERNEL), "cuModuleLoadData_base");
         CHECK_CU(cuModuleGetFunction(&base_fns[g], base_mods[g], "scale_xform"), "cuModuleGetFunction_base");
