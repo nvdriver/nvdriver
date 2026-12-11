@@ -162,11 +162,35 @@ pub struct Gv100NvlinkBootMasks {
 pub struct MinionBootReport {
     pub minion_booted: bool,
     pub minion_status: u32,
-    pub discovered_mask: u8,
+    /// `Some(mask)` when PTOP/IOCTRL discovery succeeded (including confirmed `Some(0)`),
+    /// or `None` when the discovery scan faulted.
+    pub discovered_mask: Option<u8>,
     pub dlcmd_ok_mask: u8,
     pub safe_mask: u8,
     pub diag_cmd0_pll: u32,
     pub diag_cmd0_phy: u32,
+}
+
+/// Resolves final physical `discovered_mask` and verified `enabled_mask` after
+/// [`boot_minion_and_init_links`], trusting any verified scan (`Some(mask)`, including `Some(0)`)
+/// and falling back to `initial_discovered` only when `rep.discovered_mask` is `None`.
+pub const fn resolve_nvlink_boot_masks(
+    initial_discovered: u8,
+    rep: &MinionBootReport,
+) -> Gv100NvlinkBootMasks {
+    let phys = match rep.discovered_mask {
+        Some(mask) => mask & GV100_LINK_MASK,
+        None => initial_discovered & GV100_LINK_MASK,
+    };
+    let enabled = if rep.minion_booted {
+        rep.dlcmd_ok_mask & phys
+    } else {
+        0
+    };
+    Gv100NvlinkBootMasks {
+        discovered_mask: phys,
+        enabled_mask: enabled,
+    }
 }
 
 #[inline]
@@ -633,6 +657,9 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
         let Some(cur2) = try_rd_valid(regs, IOCTRL_DEBUG_RESET) else {
             return false;
         };
+        if (cur2 & bit) != 0 {
+            return false;
+        }
         wr(regs, IOCTRL_DEBUG_RESET, cur2 | bit);
         delay_us(20);
     }
@@ -686,10 +713,11 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
     header: &[u8],
     ucode: &[u8],
     mut delay_us: D,
-) -> (bool, u32, u8, bool) {
+) -> (bool, u32, Option<u8>, bool) {
     let link_mask = match gv100_try_discovered_nvlink_mask_with_retry(regs) {
-        Some(mask) if mask != 0 => mask,
-        _ => return (false, 0, 0, false),
+        Some(mask) if mask != 0 => mask & GV100_LINK_MASK,
+        Some(_) => return (false, 0, Some(0), false),
+        None => return (false, 0, None, false),
     };
 
     // Exact `_nv047698rm` order: IOCTRL clock-gating (`_nv038149rm`) and MIF (`_nv038156rm`)
@@ -699,10 +727,10 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
     let st = rd(regs, MINION_STATUS);
     if (st & 0xff) == MINION_STATUS_BOOT {
         let post_ok = init_ioctrl_and_links_post_boot(regs, link_mask, &mut delay_us);
-        return (true, st, link_mask, post_ok);
+        return (true, st, Some(link_mask), post_ok);
     }
     if header.len() < 44 {
-        return (false, st, link_mask, false);
+        return (false, st, Some(link_mask), false);
     }
     // Header layout (11 u32 words, verified on GV100 0x114f3f8):
     // [0] non-sec IMEM offset (0x0), [1] non-sec IMEM size (0x1800)
@@ -719,7 +747,7 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
         || imem_sec_off.saturating_add(imem_sec_size) > ucode.len()
         || dmem_off.saturating_add(dmem_size) > ucode.len()
     {
-        return (false, st, link_mask, false);
+        return (false, st, Some(link_mask), false);
     }
 
     // 1. Load non-secure IMEM starting at offset 0 (AINCW = bit 24).
@@ -798,9 +826,9 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
     .is_ok()
     {
         let post_ok = init_ioctrl_and_links_post_boot(regs, link_mask, &mut delay_us);
-        return (true, last_st, link_mask, post_ok);
+        return (true, last_st, Some(link_mask), post_ok);
     }
-    (false, last_st, link_mask, false)
+    (false, last_st, Some(link_mask), false)
 }
 
 /// PIO-loads MINION IMEM (non-secure + secure) and DMEM from the unpacked 11-word header
@@ -898,7 +926,7 @@ pub fn boot_minion_and_init_links<R: RegisterIo, D: FnMut(u32)>(
 ) -> MinionBootReport {
     let (booted, minion_status, link_mask, post_ok) =
         boot_minion_with_discovered_mask(regs, header, ucode, &mut delay_us);
-    let discovered_mask = link_mask & GV100_LINK_MASK;
+    let discovered_mask = link_mask.map(|m| m & GV100_LINK_MASK);
     if !booted {
         return MinionBootReport {
             minion_booted: false,
@@ -912,7 +940,7 @@ pub fn boot_minion_and_init_links<R: RegisterIo, D: FnMut(u32)>(
     }
 
     let ready_mask = if post_ok {
-        verify_initialized_links(regs, discovered_mask)
+        verify_initialized_links(regs, discovered_mask.unwrap_or(0))
     } else {
         0
     };
@@ -1592,12 +1620,12 @@ pub fn initial_gv100_pce2lce_topology(discovered_mask: u8) -> &'static Gv100PceL
 /// Selects the matching `DAT_00f8f4a0` PCE2LCE entry for the GPU's `discovered_mask` and
 /// active peer topology:
 /// - `0` discovered links or no peers/sysmem links: entry `[0]` (`expose = 0x0f`, PCIe-only).
-/// - `1..=2` discovered links with at most 1 peer (healthy 2-link or degraded 1-link): entry `[5]`
-///   (`expose = 0x1f`, dedicated GRCE0/1 + 2-PCE LCE4; two-peer topologies fall through to the
-///   table lookup/fallback instead of taking the 1-peer NV2 shortcut).
-/// - `3..=6` discovered links (Quadro GV100 / Tesla V100-SXM2) or multi-peer topologies: matches
-///   exact `DAT_00f8f4a0` entries `[0..=13]`, with partial 4-GPU NV2 fallback (`[11]`) and 8-GPU
-///   cube fallback (`[13]`).
+/// - `1..=2` discovered links with `sysmem_links == 0 && num_peers == 1` (healthy 2-link or
+///   degraded 1-link NV2): entry `[5]` (`expose = 0x1f`, dedicated GRCE0/1 + 2-PCE LCE4;
+///   sysmem-link and multi-peer topologies fall through to the exact table lookup/fallback).
+/// - `3..=6` discovered links (Quadro GV100 / Tesla V100-SXM2) or multi-peer/sysmem topologies:
+///   matches exact `DAT_00f8f4a0` entries `[0..=13]`, with partial 4-GPU NV2 fallback (`[11]`)
+///   and 8-GPU cube fallback (`[13]`).
 pub fn select_gv100_pce2lce_topology_for_links(
     discovered_mask: u8,
     sysmem_links: u32,
@@ -1608,7 +1636,7 @@ pub fn select_gv100_pce2lce_topology_for_links(
     if discovered_links == 0 || (sysmem_links == 0 && num_peers == 0) {
         return &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX];
     }
-    if discovered_links <= 2 && num_peers <= 1 {
+    if discovered_links <= 2 && sysmem_links == 0 && num_peers == 1 {
         return &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DUAL_NV2_IDX];
     }
     for entry in &GV100_PCE2LCE_TOPOLOGY_TABLE {
@@ -3129,33 +3157,74 @@ mod tests {
         persistent.0.set(PTOP_DEVICE_INFO_BASE, 0xbadf_5000);
         let rep_fail = boot_minion_and_init_links(&mut persistent, &hdr, &ucode, |_| {});
         assert!(!rep_fail.minion_booted);
+        assert_eq!(rep_fail.discovered_mask, None);
         assert_eq!(rep_fail.dlcmd_ok_mask, 0);
         assert!(persistent.0.writes.is_empty());
 
+        // Confirmed zero-link board returns `Some(0)` (distinct from unreadable `None`) and
+        // `resolve_nvlink_boot_masks` must NOT reinstate a stale prior mask over `Some(0)`.
+        let mut zero_links = MinionBar0::new(0x00);
+        let rep_zero = boot_minion_and_init_links(&mut zero_links, &hdr, &ucode, |_| {});
+        assert!(!rep_zero.minion_booted);
+        assert_eq!(rep_zero.discovered_mask, Some(0));
+        assert_eq!(
+            resolve_nvlink_boot_masks(0x03, &rep_zero),
+            Gv100NvlinkBootMasks {
+                discovered_mask: 0,
+                enabled_mask: 0,
+            }
+        );
+        // Transient re-scan fault (`None`) preserves the verified initial discovered mask with
+        // `enabled_mask == 0`.
+        assert_eq!(
+            resolve_nvlink_boot_masks(0x03, &rep_fail),
+            Gv100NvlinkBootMasks {
+                discovered_mask: 0x03,
+                enabled_mask: 0,
+            }
+        );
+
         // 3. Dropped DLPL_LINK_CONFIG write on link 1 excludes link 1 from dlcmd_ok_mask while
-        //    preserving the true physical discovered_mask (0x03).
+        //    preserving the true physical discovered_mask (Some(0x03)).
         let mut dlpl_drop = MinionBar0::new(0x03);
         dlpl_drop.0.set_read_only(dlpl_base(1) + DLPL_LINK_CONFIG);
         let rep_partial = boot_minion_and_init_links(&mut dlpl_drop, &hdr, &ucode, |_| {});
         assert!(rep_partial.minion_booted);
-        assert_eq!(rep_partial.discovered_mask, 0x03);
+        assert_eq!(rep_partial.discovered_mask, Some(0x03));
         assert_eq!(rep_partial.dlcmd_ok_mask, 0x01);
 
         // 4. Dropped IOCTRL_RESET deassert excludes all links from dlcmd_ok_mask while preserving
-        //    the true physical discovered_mask (0x03).
+        //    the true physical discovered_mask (Some(0x03)).
         let mut rst_drop = MinionBar0::new(0x03);
         rst_drop.0.set_read_only(IOCTRL_RESET);
         let rep_rst = boot_minion_and_init_links(&mut rst_drop, &hdr, &ucode, |_| {});
         assert!(rep_rst.minion_booted);
-        assert_eq!(rep_rst.discovered_mask, 0x03);
+        assert_eq!(rep_rst.discovered_mask, Some(0x03));
         assert_eq!(rep_rst.dlcmd_ok_mask, 0);
+
+        // 5. Dropped IOCTRL_DEBUG_RESET clear (bit stays 1 after writing `cur & !bit`) fails
+        //    pulse verification and excludes all links from dlcmd_ok_mask without releasing reset.
+        let mut dbg_sticky = MinionBar0::new(0x03);
+        dbg_sticky.0.set(IOCTRL_DEBUG_RESET, 0x8000_0003);
+        dbg_sticky.0.set_read_only(IOCTRL_DEBUG_RESET);
+        let rep_dbg = boot_minion_and_init_links(&mut dbg_sticky, &hdr, &ucode, |_| {});
+        assert!(rep_dbg.minion_booted);
+        assert_eq!(rep_dbg.discovered_mask, Some(0x03));
+        assert_eq!(rep_dbg.dlcmd_ok_mask, 0);
+        assert!(dbg_sticky.0.writes_to(IOCTRL_RESET).is_empty());
     }
 
     #[test]
     fn two_link_two_peer_topology_skips_single_peer_nv2_shortcut() {
-        // 2-link board with 1 peer still takes the dedicated 1-peer NV2 entry [5] (expose = 0x1f).
+        // 2-link board with 1 peer and 0 sysmem links still takes the dedicated 1-peer NV2 entry
+        // [5] (expose = 0x1f), preserving degraded 1-link NV2 as well as 2-link NV2.
         let one_peer = select_gv100_pce2lce_topology_for_links(0x03, 0, 1, 1);
         assert_eq!(one_peer.expose_ce_mask, 0x1f);
+
+        // 2-link board with 2 sysmem links and 0 peers must hit exact table row [4] instead of
+        // the 1-peer NV2 shortcut [5].
+        let two_sysmem = select_gv100_pce2lce_topology_for_links(0x03, 2, 0, 0);
+        assert_eq!(two_sysmem, &GV100_PCE2LCE_TOPOLOGY_TABLE[4]);
 
         // 2-link board with 2 distinct peers (e.g. 1 link each) must NOT take the 1-peer NV2
         // shortcut; it falls through to table lookup / multi-peer fallback (expose = 0xff).
@@ -3260,7 +3329,7 @@ mod tests {
         rst_fail.0.fail_reads(IOCTRL_RESET, NvStatus(0x25));
         let rep = boot_minion_and_init_links(&mut rst_fail, &hdr, &ucode, |_| {});
         assert!(rep.minion_booted);
-        assert_eq!(rep.discovered_mask, 0x03);
+        assert_eq!(rep.discovered_mask, Some(0x03));
         assert_eq!(rep.dlcmd_ok_mask, 0);
         assert!(rst_fail.0.writes_to(IOCTRL_RESET).is_empty());
 

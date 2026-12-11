@@ -2463,6 +2463,35 @@ mod retirement_tests {
         assert!(unconfirmed5);
         assert_eq!(warm_bonded.pmc & PMC_ENABLE_ALL_CE, 0);
         assert!(matches!(rt5, Err(RuntimeHoldError::Startup(-5))));
+        // On PCIe fallback failure (`!ready`), requesting checked cleanup (`cleanup_needed = true`)
+        // recovers the 1:1 default map once BAR0 writes succeed, keeps CEs disabled in reset, and
+        // preserves `Startup(-5)`.
+        warm_bonded.drop_pce8 = false;
+        let mut deferred_fb = None;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            true,
+            &mut rt5,
+            &mut unconfirmed5,
+            |slot| deferred_fb = Some(slot),
+            |_| {},
+        );
+        assert_eq!(deferred_fb, None);
+        assert!(!unconfirmed5);
+        assert_eq!(warm_bonded.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert_eq!(warm_bonded.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(matches!(rt5, Err(RuntimeHoldError::Startup(-5))));
+        // When fallback succeeded (`cleanup_needed = false`), cleanup performs zero writes.
+        let before_writes = warm_bonded.write_count;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            false,
+            &mut rt4,
+            &mut unconfirmed4,
+            |_| panic!("must not defer when cleanup_needed == false"),
+            |_| {},
+        );
+        assert_eq!(warm_bonded.write_count, before_writes);
 
         // 5. Teardown cleanup defers CE reset/restore when runtime retirement did not confirm
         //    quiescence (zero register writes, invokes defer callback), and restores immediately
@@ -2834,29 +2863,33 @@ fn runtime_nvlink_boot(
     if !unsafe { nv_rs_nvlink_enabled() } {
         return None;
     }
-    let discovered = nvlink_gv100::gv100_try_discovered_nvlink_mask_with_retry(regs).unwrap_or(0);
-    if discovered == 0 {
-        return None;
+    let discovered = nvlink_gv100::gv100_try_discovered_nvlink_mask_with_retry(regs)?;
+    let discovered_only = nvlink_gv100::Gv100NvlinkBootMasks {
+        discovered_mask: discovered & nvlink_gv100::GV100_LINK_MASK,
+        enabled_mask: 0,
+    };
+    if discovered_only.discovered_mask == 0 {
+        return Some(discovered_only);
     }
     let Ok(pack) = firmware.pack() else {
-        return None;
+        return Some(discovered_only);
     };
     let (Some(hdr_rec), Some(img_rec)) = (
         pack.descriptor(nvlink_gv100::MINION_HEADER_DESC),
         pack.descriptor(nvlink_gv100::MINION_UCODE_DESC),
     ) else {
-        return None;
+        return Some(discovered_only);
     };
     let Some(ws_store) =
         Storage::zeroed(core::mem::size_of::<Workspace>()).filter(|s| s.aligned_for::<Workspace>())
     else {
-        return None;
+        return Some(discovered_only);
     };
     let workspace = unsafe { &mut *ws_store.pointer.cast::<Workspace>().as_ptr() };
     let hdr_len = hdr_rec.header.decoded_size as usize;
     let img_len = img_rec.header.decoded_size as usize;
     let Some(hdr_store) = Storage::zeroed(hdr_len.max(64)) else {
-        return None;
+        return Some(discovered_only);
     };
     let hdr_buf = unsafe {
         core::slice::from_raw_parts_mut(hdr_store.pointer.cast::<u8>().as_ptr(), hdr_len)
@@ -2875,10 +2908,10 @@ fn runtime_nvlink_boot(
     .is_err()
         || hdr_len < 44
     {
-        return None;
+        return Some(discovered_only);
     }
     let Some(img_store) = Storage::zeroed(img_len.max(4096)) else {
-        return None;
+        return Some(discovered_only);
     };
     let img_buf = unsafe {
         core::slice::from_raw_parts_mut(img_store.pointer.cast::<u8>().as_ptr(), img_len)
@@ -2896,7 +2929,7 @@ fn runtime_nvlink_boot(
     )
     .is_err()
     {
-        return None;
+        return Some(discovered_only);
     }
     let rep = nvlink_gv100::boot_minion_and_init_links(regs, hdr_buf, img_buf, |us| unsafe {
         nv_rs_os_busy_us(us);
@@ -2913,20 +2946,10 @@ fn runtime_nvlink_boot(
             rep.diag_cmd0_phy,
         );
     }
-    let phys = if rep.discovered_mask != 0 {
-        rep.discovered_mask
-    } else {
-        discovered
-    } & nvlink_gv100::GV100_LINK_MASK;
-    let enabled = if rep.minion_booted {
-        rep.dlcmd_ok_mask & phys
-    } else {
-        0
-    };
-    (phys != 0).then_some(nvlink_gv100::Gv100NvlinkBootMasks {
-        discovered_mask: phys,
-        enabled_mask: enabled,
-    })
+    Some(nvlink_gv100::resolve_nvlink_boot_masks(
+        discovered_only.discovered_mask,
+        &rep,
+    ))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4934,7 +4957,10 @@ fn run_runtime_engines(
                                             ce_map_unconfirmed,
                                             |us| unsafe { nv_rs_os_busy_us(us) },
                                         );
-                                        (ready, false)
+                                        // Request checked cleanup when fallback failed so a
+                                        // partial default-map restore is recovered while CEs stay
+                                        // in reset; skip cleanup when fallback already succeeded.
+                                        (ready, !ready)
                                     };
                                 if ce_ready {
                                     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)

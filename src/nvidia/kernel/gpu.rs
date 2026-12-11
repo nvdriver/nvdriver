@@ -454,19 +454,50 @@ pub struct GpuLease {
     pinned_module: bool,
 }
 impl GpuLease {
-    /// Returns `true` if a prior open left this device's GV100 CE PCE2LCE map unconfirmed.
+    /// Returns `true` if a prior open (on this or an earlier probe owner for the same PCI
+    /// device / GV100 silicon UUID) left this device's GV100 CE PCE2LCE map unconfirmed.
     #[inline]
     pub(crate) fn gv100_ce_map_unconfirmed(&self) -> bool {
-        unsafe { (*self.raw.as_ptr()).gv100_ce_map_unconfirmed.load(Ordering::Acquire) }
+        unsafe {
+            let gpu = self.raw.as_ptr();
+            if (*gpu).gv100_ce_map_unconfirmed.load(Ordering::Acquire) {
+                return true;
+            }
+            if RETAINED_GV100_CE_UNCONFIRMED_OVERFLOW.load(Ordering::Acquire) {
+                return true;
+            }
+            if RETAINED_GV100_CE_UNCONFIRMED_COUNT.load(Ordering::Acquire) == 0 {
+                return false;
+            }
+            let dbd = (*gpu).pci_identity.map(PciIdentity::domain_bus_device);
+            let uuid = if (*gpu).boot.boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
+                read_or_cached_gv100_silicon_uuid(gpu)
+            } else {
+                None
+            };
+            durable_gv100_ce_map_unconfirmed(dbd, uuid)
+        }
     }
 
-    /// Updates this device's persistent GV100 CE PCE2LCE unconfirmed-map flag across opens.
+    /// Updates this device's persistent GV100 CE PCE2LCE unconfirmed-map barrier across opens
+    /// and remove/reprobe owner recreation.
     #[inline]
     pub(crate) fn set_gv100_ce_map_unconfirmed(&self, unconfirmed: bool) {
         unsafe {
-            (*self.raw.as_ptr())
+            let gpu = self.raw.as_ptr();
+            (*gpu)
                 .gv100_ce_map_unconfirmed
                 .store(unconfirmed, Ordering::Release);
+            if !unconfirmed && RETAINED_GV100_CE_UNCONFIRMED_COUNT.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let dbd = (*gpu).pci_identity.map(PciIdentity::domain_bus_device);
+            let uuid = if (*gpu).boot.boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
+                read_or_cached_gv100_silicon_uuid(gpu)
+            } else {
+                None
+            };
+            set_durable_gv100_ce_map_unconfirmed(dbd, uuid, unconfirmed);
         }
     }
 
@@ -1835,6 +1866,104 @@ static NEXT_GV100_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
 static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
+
+#[derive(Clone, Copy)]
+struct CeUnconfirmedSlot {
+    occupied: bool,
+    domain_bus_device: Option<u64>,
+    silicon_uuid: Option<[u8; 16]>,
+}
+
+const EMPTY_CE_UNCONFIRMED: CeUnconfirmedSlot = CeUnconfirmedSlot {
+    occupied: false,
+    domain_bus_device: None,
+    silicon_uuid: None,
+};
+
+struct RetainedCeUnconfirmedTable(UnsafeCell<[CeUnconfirmedSlot; 32]>);
+unsafe impl Sync for RetainedCeUnconfirmedTable {}
+
+static RETAINED_GV100_CE_UNCONFIRMED: RetainedCeUnconfirmedTable =
+    RetainedCeUnconfirmedTable(UnsafeCell::new([EMPTY_CE_UNCONFIRMED; 32]));
+static RETAINED_GV100_CE_UNCONFIRMED_COUNT: AtomicU32 = AtomicU32::new(0);
+static RETAINED_GV100_CE_UNCONFIRMED_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+fn ce_unconfirmed_slot_matches(
+    slot: &CeUnconfirmedSlot,
+    dbd: Option<u64>,
+    uuid: Option<[u8; 16]>,
+) -> bool {
+    if !slot.occupied {
+        return false;
+    }
+    let uuid_match = match (slot.silicon_uuid, uuid) {
+        (Some(a), Some(b)) => nv_rs_core::le::idx::eq(&a, &b),
+        _ => false,
+    };
+    let dbd_match = match (slot.domain_bus_device, dbd) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    uuid_match || dbd_match
+}
+
+fn durable_gv100_ce_map_unconfirmed(dbd: Option<u64>, uuid: Option<[u8; 16]>) -> bool {
+    if RETAINED_GV100_CE_UNCONFIRMED_OVERFLOW.load(Ordering::Acquire) {
+        return true;
+    }
+    if dbd.is_none() && uuid.is_none() {
+        return false;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &*RETAINED_GV100_CE_UNCONFIRMED.0.get() };
+    slots
+        .iter()
+        .any(|slot| ce_unconfirmed_slot_matches(slot, dbd, uuid))
+}
+
+fn set_durable_gv100_ce_map_unconfirmed(
+    dbd: Option<u64>,
+    uuid: Option<[u8; 16]>,
+    unconfirmed: bool,
+) {
+    if dbd.is_none() && uuid.is_none() {
+        return;
+    }
+    let _guard = Gv100RetentionGuard::lock();
+    let slots = unsafe { &mut *RETAINED_GV100_CE_UNCONFIRMED.0.get() };
+    if unconfirmed {
+        for slot in slots.iter_mut() {
+            if ce_unconfirmed_slot_matches(slot, dbd, uuid) {
+                if slot.domain_bus_device.is_none() {
+                    slot.domain_bus_device = dbd;
+                }
+                if slot.silicon_uuid.is_none() {
+                    slot.silicon_uuid = uuid;
+                }
+                return;
+            }
+        }
+        for slot in slots.iter_mut() {
+            if !slot.occupied {
+                *slot = CeUnconfirmedSlot {
+                    occupied: true,
+                    domain_bus_device: dbd,
+                    silicon_uuid: uuid,
+                };
+                RETAINED_GV100_CE_UNCONFIRMED_COUNT.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+        }
+        RETAINED_GV100_CE_UNCONFIRMED_OVERFLOW.store(true, Ordering::Release);
+    } else {
+        for slot in slots.iter_mut() {
+            if ce_unconfirmed_slot_matches(slot, dbd, uuid) {
+                *slot = EMPTY_CE_UNCONFIRMED;
+                RETAINED_GV100_CE_UNCONFIRMED_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
 
 fn real_gv100_module_get() -> bool {
     // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
@@ -3638,5 +3767,49 @@ mod pm_tests {
         }
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gv100_recovery());
+    }
+
+    #[test]
+    fn gv100_ce_map_unconfirmed_barrier_survives_owner_recreation() {
+        let dbd_a = Some(
+            PciIdentity {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                is_virtfn: false,
+            }
+            .domain_bus_device(),
+        );
+        let dbd_b = Some(
+            PciIdentity {
+                domain: 0,
+                bus: 0x3b,
+                slot: 0,
+                function: 0,
+                is_virtfn: false,
+            }
+            .domain_bus_device(),
+        );
+        let uuid_a = Some([0x11u8; 16]);
+        let uuid_b = Some([0x22u8; 16]);
+
+        // Clean initial state.
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_a, false);
+        set_durable_gv100_ce_map_unconfirmed(dbd_b, uuid_b, false);
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_a, uuid_a));
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_b, uuid_b));
+
+        // Recording unconfirmed map on owner A persists for a recreated owner matching either
+        // PCI BDF or silicon UUID, without affecting unrelated GPU B.
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_a, true);
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_a, None));
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_b, uuid_b));
+
+        // Clearing once verified clears the barrier for subsequent opens/reprobes.
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_a, false);
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_a, None));
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
     }
 }

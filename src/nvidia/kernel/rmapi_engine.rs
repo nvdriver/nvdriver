@@ -685,6 +685,9 @@ pub struct P2pPeerSlot {
     pub remote_peer_id: u8,
     pub refcount: u32,
     pub is_nvlink: bool,
+    /// Set when an in-place NVLink upgrade failed and PCIe rollback could not be verified,
+    /// preventing reuse of a potentially half-switched peer pair until teardown drains refcounts.
+    pub invalidated: bool,
 }
 
 impl P2pPeerSlot {
@@ -694,6 +697,7 @@ impl P2pPeerSlot {
             remote_peer_id: 0,
             refcount: 0,
             is_nvlink: false,
+            invalidated: false,
         }
     }
 }
@@ -1337,6 +1341,19 @@ impl LiveEngine {
         !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null()
     }
 
+    fn free_fault_ring_backing(&mut self) {
+        if self.has_retained_fault_ring() {
+            let dev = self.fault_ring_dev;
+            let cpu = self.fault_ring_cpu;
+            let phys = self.fault_ring_phys;
+            self.fault_ring_dev = core::ptr::null_mut();
+            self.fault_ring_cpu = core::ptr::null_mut();
+            self.fault_ring_phys = 0;
+            self.fault_ring_entries = 0;
+            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+        }
+    }
+
     fn disable_fault_ring_confirmed(&mut self, ring: &mut ReplayableFaultRing) -> bool {
         if ring.disable(self).is_err() {
             return false;
@@ -1396,11 +1413,12 @@ impl LiveEngine {
         }
     }
 
-    /// Disables replayable MMU fault buffer queue 1 and frees the ring backing memory once
-    /// hardware confirms the queue is stopped. Returns `true` when no ring backing remains active.
+    /// Disables replayable MMU fault buffer queue 1 on this engine and frees the ring backing
+    /// memory once hardware confirms the queue is stopped. Returns `true` when no ring backing
+    /// remains active. Global fault-poller shutdown is owned by `LiveEnginePool` so retiring one
+    /// GPU never stops polling for another active GPU.
     #[inline(never)]
     pub fn disable_replayable_fault_buffer(&mut self) -> bool {
-        unsafe { nv_rs_uvm_fault_poll_stop() };
         let has_backing = self.has_retained_fault_ring();
         let stopped = if self.arch_mode.is_pascal() {
             if !self.pci.is_null() {
@@ -1425,14 +1443,7 @@ impl LiveEngine {
             ok
         };
         if stopped && has_backing {
-            let dev = self.fault_ring_dev;
-            let cpu = self.fault_ring_cpu;
-            let phys = self.fault_ring_phys;
-            self.fault_ring_dev = core::ptr::null_mut();
-            self.fault_ring_cpu = core::ptr::null_mut();
-            self.fault_ring_phys = 0;
-            self.fault_ring_entries = 0;
-            unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+            self.free_fault_ring_backing();
         }
         stopped
     }
@@ -7478,9 +7489,10 @@ impl LiveEngine {
             for peer_id in 0..8usize {
                 let slot = self.p2p_peers[peer_id];
                 if slot.remote_gpu_id != 0 {
-                    if slot.is_nvlink {
+                    if slot.is_nvlink || slot.invalidated {
                         nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
-                    } else {
+                    }
+                    if !slot.is_nvlink || slot.invalidated {
                         self.destroy_p2p_mailbox_slot(peer_id as u8);
                     }
                 }
@@ -11083,7 +11095,14 @@ impl LiveEnginePool {
                 }
             }
         }
+        self.stop_fault_poller_if_unused();
         all_clean && !self.has_retained_recovery(gpu_id)
+    }
+
+    fn stop_fault_poller_if_unused(&self) {
+        if !self.any_fault_buffer_enabled() {
+            unsafe { nv_rs_uvm_fault_poll_stop() };
+        }
     }
 
     #[allow(dead_code)]
@@ -11202,6 +11221,7 @@ impl LiveEnginePool {
                 }
             }
         }
+        self.stop_fault_poller_if_unused();
         clean
     }
 
@@ -11240,6 +11260,8 @@ impl LiveEnginePool {
             if let Some(mut bar1) = engine.deferred_bar1.take() {
                 bar1.retire_removed();
             }
+            engine.free_fault_ring_backing();
+            engine.fault_ring.enabled = false;
             engine.clear_and_free();
             engine.bar1_ext_pdb = 0;
             engine.bar1_ext_pde1 = 0;
@@ -11254,6 +11276,7 @@ impl LiveEnginePool {
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
         }
+        self.stop_fault_poller_if_unused();
         drained
     }
 
@@ -12225,17 +12248,65 @@ impl LiveEnginePool {
         let eng = self.by_gpu(local_gpu)?;
         eng.p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0)
+            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0 && !s.invalidated)
             .map(|idx| idx as u8)
     }
 
-    fn apply_hshub_peer(eng: &mut LiveEngine, peer_id: u8, link_mask: u8) -> (u32, u32, u32) {
+    fn verify_hshub_peer(
+        eng: &LiveEngine,
+        peer_id: u8,
+        expected_mask: u8,
+        expect_nvlink: bool,
+    ) -> Option<(u32, u32, u32)> {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
+        if peer_id >= 8 {
+            return None;
+        }
+        let c0 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG0))?;
+        let c1 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG1))?;
+        let c2 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG2))?;
+        let fbhub = Self::read_bar0_valid(eng, u64::from(nvl::FBHUB_NUM_ACTIVE_LTCS))?;
+        let hshub_ltcs = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS))?;
+        let peer_bit = 1u32 << (16 + u32::from(peer_id));
+        let shift = u32::from(peer_id & 3) * 8;
+        let cfg_mask = if peer_id < 4 { c1 } else { c2 };
+        let observed_mask = (cfg_mask >> shift) & 0xff;
+        if expect_nvlink {
+            let want_mask = u32::from(expected_mask & nvl::GV100_LINK_MASK);
+            if (c0 & peer_bit) != 0
+                || observed_mask != want_mask
+                || (fbhub & peer_bit) == 0
+                || (hshub_ltcs & peer_bit) == 0
+            {
+                return None;
+            }
+        } else if (c0 & peer_bit) == 0
+            || observed_mask != 0
+            || (fbhub & peer_bit) != 0
+            || (hshub_ltcs & peer_bit) != 0
+        {
+            return None;
+        }
+        Some((c0, c1, hshub_ltcs))
+    }
+
+    fn apply_hshub_peer_checked(
+        eng: &mut LiveEngine,
+        peer_id: u8,
+        link_mask: u8,
+    ) -> Option<(u32, u32, u32)> {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
+        if peer_id >= 8 {
+            return None;
+        }
         let mask = u32::from(link_mask & nvl::GV100_LINK_MASK);
-        let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-        let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-        let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-        let c6 = eng.rd32(0x001f_bc18);
+        if mask == 0 {
+            return None;
+        }
+        let mut c0 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG0))?;
+        let mut c1 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG1))?;
+        let mut c2 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG2))?;
+        let c6 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG6)).unwrap_or(0);
         c0 &= !(1u32 << (16 + u32::from(peer_id)));
         if peer_id < 4 {
             let shift = u32::from(peer_id) * 8;
@@ -12250,15 +12321,43 @@ impl LiveEnginePool {
             let _ = nvl::program_hshub_peer(eng, peer_id, link_mask);
         }
         let _ = nvl::set_use_nvlink_peer(eng, peer_id, true);
-        (
-            eng.rd32(u64::from(nvl::HSHUB_CONFIG0)),
-            eng.rd32(u64::from(nvl::HSHUB_CONFIG1)),
-            eng.rd32(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS)),
-        )
+        Self::verify_hshub_peer(eng, peer_id, link_mask, true)
+    }
+
+    fn clear_hshub_peer_checked(eng: &mut LiveEngine, peer_id: u8) -> bool {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
+        if peer_id >= 8 {
+            return false;
+        }
+        if let (Some(mut c0), Some(mut c1), Some(mut c2)) = (
+            Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG0)),
+            Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG1)),
+            Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG2)),
+        ) {
+            let c6 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG6)).unwrap_or(0);
+            c0 |= 1u32 << (16 + u32::from(peer_id));
+            if peer_id < 4 {
+                c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
+            } else {
+                c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
+            }
+            let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
+            if rc != 0 {
+                nvl::clear_hshub_peer(eng, peer_id);
+            } else {
+                let _ = nvl::set_use_nvlink_peer(eng, peer_id, false);
+            }
+        } else {
+            nvl::clear_hshub_peer(eng, peer_id);
+        }
+        Self::verify_hshub_peer(eng, peer_id, 0, false).is_some()
     }
 
     /// Upgrades an existing cached PCIe P2P mailbox pair `(peer_a, peer_b)` to NVLink HSHUB
     /// in place once bidirectional NVLink links are active between `idx_a` and `idx_b`.
+    /// Verifies both endpoints before destroying either PCIe mailbox or setting `is_nvlink`;
+    /// on partial failure, restores and verifies PCIe routing or invalidates the pair so a
+    /// half-switched route is never reused.
     fn upgrade_p2p_pair_to_nvlink(
         &mut self,
         idx_a: usize,
@@ -12288,6 +12387,8 @@ impl LiveEnginePool {
             || slot_b.refcount == 0
             || slot_a.is_nvlink
             || slot_b.is_nvlink
+            || slot_a.invalidated
+            || slot_b.invalidated
         {
             return false;
         }
@@ -12296,10 +12397,26 @@ impl LiveEnginePool {
         if mask_a == 0 || mask_b == 0 {
             return false;
         }
-        let (c0a, c1a, c2a) =
-            Self::apply_hshub_peer(&mut self.engines[idx_a], peer_a as u8, mask_a);
-        let (c0b, c1b, c2b) =
-            Self::apply_hshub_peer(&mut self.engines[idx_b], peer_b as u8, mask_b);
+        let Some((c0a, c1a, c2a)) =
+            Self::apply_hshub_peer_checked(&mut self.engines[idx_a], peer_a as u8, mask_a)
+        else {
+            if !Self::clear_hshub_peer_checked(&mut self.engines[idx_a], peer_a as u8) {
+                self.engines[idx_a].p2p_peers[peer_a].invalidated = true;
+                self.engines[idx_b].p2p_peers[peer_b].invalidated = true;
+            }
+            return false;
+        };
+        let Some((c0b, c1b, c2b)) =
+            Self::apply_hshub_peer_checked(&mut self.engines[idx_b], peer_b as u8, mask_b)
+        else {
+            let rb_a = Self::clear_hshub_peer_checked(&mut self.engines[idx_a], peer_a as u8);
+            let rb_b = Self::clear_hshub_peer_checked(&mut self.engines[idx_b], peer_b as u8);
+            if !(rb_a && rb_b) {
+                self.engines[idx_a].p2p_peers[peer_a].invalidated = true;
+                self.engines[idx_b].p2p_peers[peer_b].invalidated = true;
+            }
+            return false;
+        };
         self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
         self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
         self.engines[idx_a].p2p_peers[peer_a].is_nvlink = true;
@@ -12320,7 +12437,11 @@ impl LiveEnginePool {
             }
             for peer_a in 0..8usize {
                 let slot_a = self.engines[idx_a].p2p_peers[peer_a];
-                if slot_a.remote_gpu_id == 0 || slot_a.refcount == 0 || slot_a.is_nvlink {
+                if slot_a.remote_gpu_id == 0
+                    || slot_a.refcount == 0
+                    || slot_a.is_nvlink
+                    || slot_a.invalidated
+                {
                     continue;
                 }
                 let gpu_b = slot_a.remote_gpu_id;
@@ -12370,7 +12491,17 @@ impl LiveEnginePool {
         {
             let peer_b = self.engines[idx_a].p2p_peers[peer_a].remote_peer_id as usize;
             if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
+                if self.engines[idx_a].p2p_peers[peer_a].invalidated
+                    || self.engines[idx_b].p2p_peers[peer_b].invalidated
+                {
+                    return None;
+                }
                 let _ = self.upgrade_p2p_pair_to_nvlink(idx_a, peer_a, idx_b, peer_b);
+                if self.engines[idx_a].p2p_peers[peer_a].invalidated
+                    || self.engines[idx_b].p2p_peers[peer_b].invalidated
+                {
+                    return None;
+                }
                 self.engines[idx_a].p2p_peers[peer_a].refcount = self.engines[idx_a].p2p_peers
                     [peer_a]
                     .refcount
@@ -12396,8 +12527,19 @@ impl LiveEnginePool {
         let use_nvlink = mask_a != 0 && mask_b != 0;
 
         if use_nvlink {
-            let (c0a, c1a, c2a) = Self::apply_hshub_peer(&mut self.engines[idx_a], peer_a, mask_a);
-            let (c0b, c1b, c2b) = Self::apply_hshub_peer(&mut self.engines[idx_b], peer_b, mask_b);
+            let Some((c0a, c1a, c2a)) =
+                Self::apply_hshub_peer_checked(&mut self.engines[idx_a], peer_a, mask_a)
+            else {
+                let _ = Self::clear_hshub_peer_checked(&mut self.engines[idx_a], peer_a);
+                return None;
+            };
+            let Some((c0b, c1b, c2b)) =
+                Self::apply_hshub_peer_checked(&mut self.engines[idx_b], peer_b, mask_b)
+            else {
+                let _ = Self::clear_hshub_peer_checked(&mut self.engines[idx_a], peer_a);
+                let _ = Self::clear_hshub_peer_checked(&mut self.engines[idx_b], peer_b);
+                return None;
+            };
             unsafe {
                 nv_rs_nvlink_hshub_log(gpu_a, u32::from(peer_a), u32::from(mask_a), c0a, c1a, c2a);
                 nv_rs_nvlink_hshub_log(gpu_b, u32::from(peer_b), u32::from(mask_b), c0b, c1b, c2b);
@@ -12428,12 +12570,14 @@ impl LiveEnginePool {
             remote_peer_id: peer_b,
             refcount: 1,
             is_nvlink: use_nvlink,
+            invalidated: false,
         };
         self.engines[idx_b].p2p_peers[peer_b as usize] = P2pPeerSlot {
             remote_gpu_id: gpu_a,
             remote_peer_id: peer_a,
             refcount: 1,
             is_nvlink: use_nvlink,
+            invalidated: false,
         };
         Some((peer_a, peer_b))
     }
@@ -12473,36 +12617,21 @@ impl LiveEnginePool {
                 self.engines[idx_b].p2p_peers[peer_b].refcount = new_rc;
             }
             if new_rc == 0 {
-                let clear_hshub = |eng: &mut LiveEngine, peer_id: u8| {
-                    use nv_rs_core::gpu::nvlink_gv100 as nvl;
-                    if peer_id >= 8 {
-                        return;
-                    }
-                    let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-                    let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-                    let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-                    let c6 = eng.rd32(u64::from(nvl::HSHUB_CONFIG6));
-                    c0 |= 1u32 << (16 + u32::from(peer_id));
-                    if peer_id < 4 {
-                        c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
-                    } else {
-                        c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
-                    }
-                    let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-                    if rc != 0 {
-                        nvl::clear_hshub_peer(eng, peer_id);
-                    }
-                };
-                if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
-                    clear_hshub(&mut self.engines[idx_a], peer_a as u8);
-                } else {
+                let slot_a = self.engines[idx_a].p2p_peers[peer_a];
+                if slot_a.is_nvlink || slot_a.invalidated {
+                    let _ = Self::clear_hshub_peer_checked(&mut self.engines[idx_a], peer_a as u8);
+                }
+                if !slot_a.is_nvlink || slot_a.invalidated {
                     self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
                 }
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
                 if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
-                    if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
-                        clear_hshub(&mut self.engines[idx_b], peer_b as u8);
-                    } else {
+                    let slot_b = self.engines[idx_b].p2p_peers[peer_b];
+                    if slot_b.is_nvlink || slot_b.invalidated {
+                        let _ =
+                            Self::clear_hshub_peer_checked(&mut self.engines[idx_b], peer_b as u8);
+                    }
+                    if !slot_b.is_nvlink || slot_b.invalidated {
                         self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
                     }
                     self.engines[idx_b].p2p_peers[peer_b] = P2pPeerSlot::empty();
@@ -12524,6 +12653,7 @@ impl LiveEnginePool {
                 eng.clear_and_free();
             }
         }
+        self.stop_fault_poller_if_unused();
         retired
     }
 
@@ -13375,7 +13505,13 @@ mod tests {
     extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+    extern "C" fn nv_rs_uvm_fault_poll_stop() {
+        MOCK_PRAMIN.with(|m| {
+            if let Some(p) = m.borrow_mut().as_mut() {
+                p.fault_poll_stops += 1;
+            }
+        });
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
@@ -13546,6 +13682,7 @@ mod tests {
         scrub_sem_vram: Option<u64>,
         fault_ring_alloc: Option<(u64, u32)>,
         fault_ring_frees: usize,
+        fault_poll_stops: usize,
         fail_fault_size_read_skip: usize,
         fail_fault_size_read_remaining: usize,
         pmc_writes: Vec<u32>,
@@ -13622,6 +13759,7 @@ mod tests {
                 scrub_sem_vram: None,
                 fault_ring_alloc: None,
                 fault_ring_frees: 0,
+                fault_poll_stops: 0,
                 fail_fault_size_read_skip: 0,
                 fail_fault_size_read_remaining: 0,
                 pmc_writes: Vec::new(),
@@ -24325,12 +24463,13 @@ mod tests {
             pool.engines[idx].nvlink_ready = true;
             pool.engines[idx].nvlink_phy_init_done = true;
         }
-        // Seed HSHUB registers on both mocks so `apply_hshub_peer` writes/reads back cleanly.
+        // Seed HSHUB registers on both mocks so `apply_hshub_peer_checked` writes/reads back cleanly.
         mock.with(|m| {
             m.extra_regs
                 .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG1), 0);
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG2), 0);
+            m.extra_regs.insert(u64::from(nvl::FBHUB_NUM_ACTIVE_LTCS), 0);
             m.extra_regs.insert(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS), 0);
             m.extra_regs.insert(0x13_9064, 0);
         });
@@ -24339,6 +24478,7 @@ mod tests {
                 .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG1), 0);
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG2), 0);
+            m.extra_regs.insert(u64::from(nvl::FBHUB_NUM_ACTIVE_LTCS), 0);
             m.extra_regs.insert(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS), 0);
             m.extra_regs.insert(0x13_9064, 0);
         });
@@ -24420,6 +24560,186 @@ mod tests {
         assert!(!pool.is_gpu_nvlink_training(94));
         assert!(!pool.engines[0].nvlink_phy_init_done);
         assert!(!pool.engines[1].nvlink_phy_init_done);
+        pool.engines[0].clear_and_free();
+        pool.engines[1].clear_and_free();
+    }
+
+    #[test]
+    fn multi_gpu_fault_poller_and_retire_removed_pci_fault_ring() {
+        let mock = MockPraminGuard::install();
+        let peer_b_mock = ExtraMockGuard::install(0x3200 as *mut c_void);
+        let fault_size_reg = u64::from(nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_SIZE);
+        mock.with(|m| {
+            m.fault_ring_alloc = Some((0x2000_0000, 512));
+            m.extra_regs.insert(fault_size_reg, 0);
+        });
+        peer_b_mock.with(|m| {
+            m.extra_regs.insert(fault_size_reg, 0);
+        });
+
+        let mut pool = LiveEnginePool::new();
+        for (idx, (gid, pci)) in [(95, mock.pci()), (96, peer_b_mock.pci())]
+            .into_iter()
+            .enumerate()
+        {
+            pool.engines[idx].active = true;
+            pool.engines[idx].gpu_id = gid;
+            pool.engines[idx].pci = pci;
+            pool.engines[idx].pci_generation = 10 + idx as u64;
+            pool.engines[idx].arch_mode = EngineArchMode::VoltaGv100;
+            pool.engines[idx].enable_replayable_fault_buffer();
+            assert!(pool.engines[idx].fault_ring.enabled);
+        }
+
+        // 1. Deactivating GPU 95 while GPU 96 still has an active fault ring must NOT stop the
+        //    global fault poller (`fault_poll_stops == 0`).
+        assert!(pool.deactivate_gpu(95));
+        assert_eq!(mock.with(|m| m.fault_poll_stops), 0);
+        assert_eq!(mock.with(|m| m.fault_ring_frees), 1);
+        assert!(pool.any_fault_buffer_enabled());
+
+        // 2. Re-enable GPU 95 with a retained fault ring (failed disable on deactivate) and verify
+        //    `retire_removed_pci` keeps both backing and `gpu_id` if DMA drain fails, and frees
+        //    the ring + clears `gpu_id` once DMA drain succeeds — still without stopping the
+        //    global poller while GPU 96 remains active.
+        mock.with(|m| {
+            m.fail_fault_size_read_skip = 1;
+            m.fail_fault_size_read_remaining = 10;
+        });
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = 95;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].pci_generation = 10;
+        pool.engines[0].enable_replayable_fault_buffer();
+        assert!(pool.engines[0].has_retained_fault_ring());
+        assert!(!pool.deactivate_gpu(95));
+        assert_eq!(mock.with(|m| m.fault_poll_stops), 0);
+        assert_eq!(mock.with(|m| m.fault_ring_frees), 1);
+        assert!(pool.defer_pci_removal(95, 10, mock.pci()));
+
+        // DMA drain fails -> keep both retained ring and GPU identity.
+        assert!(!pool.retire_removed_pci(95, |_| false));
+        assert!(pool.engines[0].has_retained_fault_ring());
+        assert_eq!(pool.engines[0].gpu_id, 95);
+        assert_eq!(mock.with(|m| m.fault_ring_frees), 1);
+        assert_eq!(mock.with(|m| m.fault_poll_stops), 0);
+
+        // DMA drain succeeds -> free retained fault ring and clear identity before returning.
+        assert!(pool.retire_removed_pci(95, |_| true));
+        assert!(!pool.engines[0].has_retained_fault_ring());
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert_eq!(pool.engines[0].gpu_id, 0);
+        assert_eq!(mock.with(|m| m.fault_ring_frees), 2);
+        assert_eq!(mock.with(|m| m.fault_poll_stops), 0);
+
+        // 3. Deactivating GPU 96 (last active fault ring) stops the global poller once.
+        assert!(pool.deactivate_gpu(96));
+        assert!(!pool.any_fault_buffer_enabled());
+        assert_eq!(mock.with(|m| m.fault_poll_stops), 1);
+        assert_eq!(mock.with(|m| m.fault_ring_frees), 3);
+    }
+
+    #[test]
+    fn partial_hshub_upgrade_rolls_back_to_pcie_or_invalidates_pair() {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
+
+        let mock = MockPraminGuard::install();
+        let peer_b_mock = ExtraMockGuard::install(0x3300 as *mut c_void);
+        let mut pool = LiveEnginePool::new();
+        for (idx, (gid, pci)) in [(97, mock.pci()), (98, peer_b_mock.pci())]
+            .into_iter()
+            .enumerate()
+        {
+            pool.engines[idx].active = true;
+            pool.engines[idx].gpu_id = gid;
+            pool.engines[idx].pci = pci;
+            pool.engines[idx].arch_mode = EngineArchMode::VoltaGv100;
+            pool.engines[idx].nvlink_discovered_mask = 0x03;
+            pool.engines[idx].nvlink_enabled_mask = 0x03;
+            pool.engines[idx].nvlink_ready = true;
+            pool.engines[idx].nvlink_phy_init_done = true;
+        }
+
+        // Seed endpoint A cleanly, but leave endpoint B's `HSHUB_CONFIG1` absent from `extra_regs`
+        // (reads 0, ignores writes -> NVLink verification fails on B while PCIe verification passes).
+        mock.with(|m| {
+            m.extra_regs
+                .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG1), 0);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG2), 0);
+            m.extra_regs.insert(u64::from(nvl::FBHUB_NUM_ACTIVE_LTCS), 0);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS), 0);
+            m.extra_regs.insert(0x13_9064, 0x1234);
+        });
+        peer_b_mock.with(|m| {
+            m.extra_regs
+                .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
+            m.extra_regs.insert(0x13_9064, 0x5678);
+        });
+
+        // Cache PCIe mailbox while NVLink links are not yet active.
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 98, 0xb000_0000, 0xc000_0000),
+            Some((0, 0))
+        );
+        // Activate NVLink links on both endpoints and attempt upgrade.
+        pool.engines[0].nvlink_links[0] = nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 98,
+            remote_link: 0,
+        };
+        pool.engines[1].nvlink_links[0] = nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 97,
+            remote_link: 0,
+        };
+
+        // Case 1: A switches to NVLink, B fails verification, rollback verifies PCIe on both ->
+        // PCIe mailboxes stay programmed (NOT overwritten with destroy sentinel `0x7_ffff`),
+        // `is_nvlink` stays false, A is rolled back to PCIe, and pair remains reusable.
+        assert!(!pool.upgrade_p2p_pair_to_nvlink(0, 0, 1, 0));
+        assert!(!pool.engines[0].p2p_peers[0].is_nvlink);
+        assert!(!pool.engines[1].p2p_peers[0].is_nvlink);
+        assert!(!pool.engines[0].p2p_peers[0].invalidated);
+        assert!(!pool.engines[1].p2p_peers[0].invalidated);
+        assert_ne!(mock.with(|m| m.extra_regs.get(&0x13_9064).copied()), Some(0x7_ffff));
+        assert_ne!(
+            peer_b_mock.with(|m| m.extra_regs.get(&0x13_9064).copied()),
+            Some(0x7_ffff)
+        );
+        assert_eq!(
+            mock.with(|m| m.extra_regs.get(&u64::from(nvl::HSHUB_CONFIG0)).copied()),
+            Some(nvl::HSHUB_CONFIG0_ALL_PCIE)
+        );
+        assert_eq!(
+            mock.with(|m| m.extra_regs.get(&u64::from(nvl::HSHUB_CONFIG1)).copied()),
+            Some(0)
+        );
+        assert_eq!(
+            mock.with(|m| m.extra_regs.get(&u64::from(nvl::FBHUB_NUM_ACTIVE_LTCS)).copied()),
+            Some(0)
+        );
+        assert_eq!(pool.peer_id_for(97, 98), Some(0));
+
+        // Case 2: B fails verification AND B's PCIe rollback also fails to verify (HSHUB_CONFIG0
+        // reads PRI fault) -> both slots are invalidated and reuse is refused until teardown.
+        peer_b_mock.with(|m| {
+            m.extra_regs
+                .insert(u64::from(nvl::HSHUB_CONFIG0), u32::MAX);
+        });
+        assert!(!pool.upgrade_p2p_pair_to_nvlink(0, 0, 1, 0));
+        assert!(pool.engines[0].p2p_peers[0].invalidated);
+        assert!(pool.engines[1].p2p_peers[0].invalidated);
+        assert_eq!(pool.peer_id_for(97, 98), None);
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 98, 0xb000_0000, 0xc000_0000),
+            None
+        );
+
+        // Teardown still drains the refcount and clears both slots cleanly.
+        pool.teardown_p2p_mailbox(97, 98);
+        assert_eq!(pool.engines[0].p2p_peers[0].remote_gpu_id, 0);
+        assert_eq!(pool.engines[1].p2p_peers[0].remote_gpu_id, 0);
         pool.engines[0].clear_and_free();
         pool.engines[1].clear_and_free();
     }

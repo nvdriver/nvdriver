@@ -2744,9 +2744,8 @@ pub(crate) unsafe fn activate_runtime(
                     );
                     f.enabled_nvlink_mask = Some(masks.enabled_mask);
                 } else {
-                    let probe = if let Some(discovered) = nvlink_boot_masks
-                        .map(|m| m.discovered_mask & nvl::GV100_LINK_MASK)
-                        .filter(|&m| m != 0)
+                    let probe = if let Some(discovered) =
+                        nvlink_boot_masks.map(|m| m.discovered_mask & nvl::GV100_LINK_MASK)
                     {
                         nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Verified(discovered)
                     } else {
