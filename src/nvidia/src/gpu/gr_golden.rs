@@ -151,6 +151,51 @@ pub(crate) const fn is_pri_error(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
+pub const fn checked_pri_status(value: u32) -> Option<u32> {
+    if is_pri_error(value) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Outcome of polling `FECS_MAILBOX0` for a FECS context method (`done` / `failed` masks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMethodReply {
+    Pending,
+    Done,
+    Failed,
+}
+
+/// Classify a `FECS_MAILBOX0` reply word against `done` and `failed` masks,
+/// rejecting PRI errors (`u32::MAX` / `0xbad0_xxxx`) before testing status bits.
+pub const fn classify_context_method_reply(
+    reply: u32,
+    done: u32,
+    failed: u32,
+) -> ContextMethodReply {
+    let Some(value) = checked_pri_status(reply) else {
+        return ContextMethodReply::Failed;
+    };
+    if value & failed != 0 {
+        ContextMethodReply::Failed
+    } else if value & done != 0 {
+        ContextMethodReply::Done
+    } else {
+        ContextMethodReply::Pending
+    }
+}
+
+/// `true` when a `0x400100` or `0x259c` sample is a bitmap rather than a failed PRI read.
+///
+/// `log_gr_interrupt_state` returns without sampling when `0x400100` fails this, and
+/// skips the per-unit fault loop when `0x259c` fails it. All-ones would otherwise
+/// select every unit and read four words at `0x2800 + unit * 16` (128 reads).
+#[inline]
+pub const fn gr_diag_bitmap(word: u32) -> bool {
+    !is_pri_error(word)
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
@@ -746,6 +791,67 @@ mod tests {
     extern crate std;
     use std::vec::Vec;
 
+    #[test]
+    fn checked_pri_status_rejects_failed_pending_reads() {
+        for value in [u32::MAX, 0xbad0_0000, 0xbad0_ffff] {
+            assert_eq!(checked_pri_status(value), None);
+        }
+    }
+
+    #[test]
+    fn checked_pri_status_preserves_pending_masks() {
+        for value in [0, 1, 0x0008_0000] {
+            assert_eq!(checked_pri_status(value), Some(value));
+        }
+    }
+
+    #[test]
+    fn context_method_reply_rejects_pri_errors_even_with_done_bit_set() {
+        for value in [0xbad0_0010, 0xbad0_0110, 0xbad0_ffdf, 0xbad0_0000, u32::MAX] {
+            assert_eq!(
+                classify_context_method_reply(value, 0x10, 0x20),
+                ContextMethodReply::Failed,
+                "PRI error {value:#010x} must fail bind wait"
+            );
+        }
+        assert_eq!(
+            classify_context_method_reply(0xbad0_0001, 1, 2),
+            ContextMethodReply::Failed
+        );
+        assert_eq!(
+            classify_context_method_reply(u32::MAX, 0x10, 0),
+            ContextMethodReply::Failed
+        );
+    }
+
+    #[test]
+    fn context_method_reply_accepts_done_and_reports_pending_or_failed() {
+        assert_eq!(
+            classify_context_method_reply(0x10, 0x10, 0x20),
+            ContextMethodReply::Done
+        );
+        assert_eq!(
+            classify_context_method_reply(0x1, 0x1, 0x2),
+            ContextMethodReply::Done
+        );
+        assert_eq!(
+            classify_context_method_reply(0x0, 0x10, 0x20),
+            ContextMethodReply::Pending
+        );
+        assert_eq!(
+            classify_context_method_reply(0x40, 0x10, 0x20),
+            ContextMethodReply::Pending
+        );
+        assert_eq!(
+            classify_context_method_reply(0x20, 0x10, 0x20),
+            ContextMethodReply::Failed
+        );
+        assert_eq!(
+            classify_context_method_reply(0x30, 0x10, 0x20),
+            ContextMethodReply::Failed
+        );
+    }
+
     struct FakeGr {
         writes: Vec<(u32, u32)>,
         last_fecs_method: u32,
@@ -1209,5 +1315,35 @@ mod tests {
             halt_err.writes.as_slice(),
             &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
         );
+    }
+
+    /// Fault-record reads the per-unit loop issues for `faults`: four words per set bit,
+    /// or none when the word is not a bitmap.
+    fn fault_record_reads(faults: u32) -> usize {
+        if !gr_diag_bitmap(faults) {
+            return 0;
+        }
+        let mut reads = 0;
+        for unit in 0..32 {
+            if faults & (1 << unit) != 0 {
+                reads += 4;
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn gr_diag_bitmap_rejects_pri_error_pending_and_faults() {
+        assert!(gr_diag_bitmap(0));
+        assert!(gr_diag_bitmap(0x10));
+        assert!(gr_diag_bitmap(0x11));
+        assert!(!gr_diag_bitmap(u32::MAX));
+        assert!(!gr_diag_bitmap(0xbad0_0000));
+        assert!(!gr_diag_bitmap(0xbad0_ffff));
+        // All-ones selects 32 units. A PRI word must select none.
+        assert_eq!(fault_record_reads(u32::MAX), 0);
+        assert_eq!(fault_record_reads(0xbad0_ffff), 0);
+        assert_eq!(fault_record_reads(0x11), 8);
+        assert_eq!(fault_record_reads(0), 0);
     }
 }

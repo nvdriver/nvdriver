@@ -620,6 +620,39 @@ static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
     CHECK(slot->gpu_id == 0 && !slot->in_use, "slot released cleanly after unregister drain");
 }
 
+/* A publisher can pass in_use / !removing / gpu_id and take sample_lock
+ * before unregister runs. Unregister then clears gpu_id and in_use under
+ * the global mutex only, and the next register must not spin_lock_init
+ * the lock that publisher still holds. */
+static void test_reregister_does_not_reinit_held_sample_lock(void)
+{
+    struct device dev_a;
+    struct device dev_b;
+    struct nv_rs_hwmon_slot *slot;
+    int rc;
+
+    reset_slot();
+    memset(&dev_a, 0, sizeof(dev_a));
+    memset(&dev_b, 0, sizeof(dev_b));
+    CHECK(nv_rs_hwmon_register_dev(&dev_a, 40) == 0, "register");
+    slot = dev_get_drvdata(&dev_a);
+    CHECK(slot != NULL, "registered slot");
+    if (!slot)
+        return;
+    slot->sample_lock.locked = 1;
+    nv_rs_hwmon_unregister_dev(&dev_a);
+    CHECK(slot->sample_lock.locked == 1,
+          "unregister leaves a held sample_lock held");
+    rc = nv_rs_hwmon_register_dev(&dev_b, 41);
+    CHECK(rc == 0, "re-register");
+    CHECK(dev_get_drvdata(&dev_b) == slot, "re-registration reuses the released slot");
+    CHECK(slot->sample_lock.locked == 1,
+          "re-registration does not reinitialize a held sample_lock");
+    slot->sample_lock.locked = 0;
+    if (rc == 0)
+        nv_rs_hwmon_unregister_dev(&dev_b);
+}
+
 static void mark_removing_during_poll(void)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
@@ -779,6 +812,225 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
+static void test_fan_curve_summary(void)
+{
+    long v = 0;
+
+    (void)v;
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 23) == 0, "register fan curve slot");
+    /* Fan curve sysfs exposure: -ENODATA before publish, formatted after, -ENODATA after clear. */
+    {
+        char buf[512];
+        struct nv_rs_fan_curve_info info;
+        ssize_t n;
+
+        CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+              "fan_curve returns -ENODATA before publication");
+        memset(&info, 0, sizeof(info));
+        info.is_custom = 1;
+        info.pwm_min_pct = 30;
+        info.pwm_max_pct = 100;
+        info.pwm_mid_pct = 66;
+        info.rpm_min = 1110;
+        info.rpm_max = 3700;
+        info.rpm_mid = 2442;
+        info.tj_mid_c10 = 730;
+        info.pwm_slope0_c100 = 158;
+        info.pwm_slope1_c100 = 378;
+        info.sample_temps[0] = 50;
+        info.sample_pwms[0] = 30;
+        info.sample_temps[1] = 82;
+        info.sample_pwms[1] = 100;
+        info.sample_count = 2;
+        nv_rs_hwmon_set_fan_curve(23, &info);
+        n = fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf);
+        CHECK(n > 0 && strstr(buf, "mode=custom") != NULL
+                  && strstr(buf, "pivot=73.0C:66%(2442rpm)") != NULL
+                  && strstr(buf, "points=50:30,82:100") != NULL,
+              "fan_curve formats published custom curve summary");
+        nv_rs_hwmon_set_fan_curve(23, NULL);
+        CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+              "fan_curve returns -ENODATA after clear");
+    }
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static long read_pwm(void)
+{
+    long v = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v);
+
+    return rc ? rc : v;
+}
+
+static void test_pwm_expires_and_refreshes(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 24) == 0, "register pwm slot");
+    mock_poll_calls = 0;
+    CHECK(read_pwm() == -ENODATA, "pwm1 returns -ENODATA before publication");
+    CHECK(mock_poll_calls == 1, "a pwm1 read asks for the on-demand refresh");
+    nv_rs_hwmon_update_pwm(24, 128);
+    CHECK(read_pwm() == 128, "pwm1 serves a fresh duty");
+    nv_rs_hwmon_update_pwm(24, 0);
+    mock_jiffies += 1000;
+    CHECK(read_pwm() == 0, "a fresh duty of 0 is a valid reading");
+    /* The publisher stops (runtime stopped or device suspended). */
+    mock_jiffies += 6000;
+    CHECK(read_pwm() == -ENODATA, "pwm1 expires past the maximum age");
+    mock_jiffies -= 6000;
+    CHECK(read_pwm() == -ENODATA, "an expired duty stays invalid until republished");
+    nv_rs_hwmon_update_pwm(24, 255);
+    CHECK(read_pwm() == 255, "pwm1 recovers on the next publication");
+    nv_rs_hwmon_update_pwm(24, -1);
+    CHECK(read_pwm() == -ENODATA, "an unreadable duty is published as -ENODATA");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+/* The Boost 3.0 publisher is the only writer of these channels between
+ * mirror passes: what it publishes must be servable on its own. */
+static void test_gp10x_telemetry_publication_is_fresh_by_itself(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    u64 power_seq;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 27) == 0, "register gp10x telemetry slot");
+    slot = dev_get_drvdata(&mock_dev);
+    /* No mirror pass for longer than the maximum age (node mutex busy). */
+    mock_jiffies += 60000;
+    nv_rs_hwmon_update_gp10x_telemetry(27, 61000, 843750, U32_MAX);
+    CHECK(read_power() == 61000000, "a direct power publication is served without a mirror pass");
+    mock_jiffies += 6000;
+    CHECK(read_power() == -ENODATA, "a direct power publication expires past the maximum age");
+    nv_rs_hwmon_update_gp10x_telemetry(27, 62000, 843750, U32_MAX);
+    CHECK(read_power() == 62000000, "the next direct publication is fresh again");
+    power_seq = slot->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    nv_rs_hwmon_update_gp10x_telemetry(27, 0, 0, 0);
+    CHECK(read_power() == -ENODATA, "a zero publication invalidates the reading");
+    CHECK(slot->pub_seq[NV_RS_HWMON_LIVE_POWER] == power_seq + 1,
+          "an invalidation counts as a publication");
+
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_update_gp10x_telemetry(27, 63000, 843750, U32_MAX);
+    WRITE_ONCE(slot->removing, false);
+    CHECK(read_power() == -ENODATA, "a publication during removal stores nothing");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+/* Which valid bits a Boost 3.0 publication sets and clears, and that it
+ * touches only the slot of its own GPU. */
+static void test_gp10x_telemetry_validity_transitions(void)
+{
+    const u32 unrelated = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_MEM_CLK |
+                          NV_RS_HWMON_VALID_POWER_CAP;
+    const u32 telemetry = NV_RS_HWMON_VALID_POWER | NV_RS_HWMON_VALID_VOLT |
+                          NV_RS_HWMON_VALID_GPC_CLK;
+    struct nv_rs_hwmon_slot *target;
+    struct nv_rs_hwmon_slot *other = NULL;
+    u64 seq;
+    int i;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 28) == 0, "register validity slot");
+    target = dev_get_drvdata(&mock_dev);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++)
+        if (&nv_rs_hwmon_slots[i] != target)
+            other = &nv_rs_hwmon_slots[i];
+    /* A second published GPU, and its id must not be confused with 28. */
+    spin_lock_init(&other->sample_lock);
+    WRITE_ONCE(other->gpu_id, 29);
+    WRITE_ONCE(other->removing, false);
+    atomic_set(&other->valid_mask, (int)(unrelated | telemetry));
+    other->mirror_seq = 0;
+    WRITE_ONCE(other->in_use, true);
+    atomic_set(&target->valid_mask, (int)unrelated);
+    seq = target->mirror_seq;
+
+    nv_rs_hwmon_update_gp10x_telemetry(28, 250000, 1062500, 1961);
+    CHECK((u32)atomic_read(&target->valid_mask) == (unrelated | telemetry),
+          "a full publication validates power, voltage and clock only");
+    CHECK(atomic64_read(&target->power_uw) == 250000000 &&
+          atomic_read(&target->volt_mv) == 1062 && atomic_read(&target->gpc_mhz) == 1961,
+          "a full publication stores its values");
+    nv_rs_hwmon_update_gp10x_telemetry(28, 0, 0, 0);
+    CHECK((u32)atomic_read(&target->valid_mask) == unrelated,
+          "a zero publication clears exactly its three channels");
+    nv_rs_hwmon_update_gp10x_telemetry(28, 125000, 900000, 1582);
+    CHECK((u32)atomic_read(&target->valid_mask) == (unrelated | telemetry),
+          "recovery revalidates the channels");
+    nv_rs_hwmon_update_gp10x_telemetry(28, 0, 0, U32_MAX);
+    CHECK((u32)atomic_read(&target->valid_mask) == (unrelated | NV_RS_HWMON_VALID_GPC_CLK) &&
+          atomic_read(&target->gpc_mhz) == 1582,
+          "a publication without a clock leaves the clock channel alone");
+    nv_rs_hwmon_update_gp10x_telemetry(99, 1, 1, 1);
+    CHECK(target->mirror_seq == seq + 4, "each publication for the GPU counts once");
+    CHECK(other->mirror_seq == 0 &&
+          (u32)atomic_read(&other->valid_mask) == (unrelated | telemetry),
+          "another GPU's slot is not touched");
+    WRITE_ONCE(other->in_use, false);
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+/* The slot is unregistered and registered again for GPU 26 while a
+ * publisher for GPU 25 waits for its lock. */
+static void reuse_slot_for_another_gpu(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+
+    WRITE_ONCE(slot->gpu_id, 26);
+}
+
+static void test_fan_publishers_recheck_the_slot_under_the_lock(void)
+{
+    char buf[512];
+    struct nv_rs_fan_curve_info info;
+    struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    memset(&info, 0, sizeof(info));
+    info.sample_count = 2;
+    info.sample_temps[1] = 82;
+    info.sample_pwms[1] = 100;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 25) == 0, "register fan publisher slot");
+    slot = dev_get_drvdata(&mock_dev);
+
+    mock_before_spin_lock = reuse_slot_for_another_gpu;
+    nv_rs_hwmon_update_pwm(25, 200);
+    CHECK(read_pwm() == -ENODATA, "a pwm publication that lost its slot stores nothing");
+    WRITE_ONCE(slot->gpu_id, 25);
+    mock_before_spin_lock = reuse_slot_for_another_gpu;
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+          "a fan curve publication that lost its slot stores nothing");
+    WRITE_ONCE(slot->gpu_id, 25);
+
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_update_pwm(25, 200);
+    WRITE_ONCE(slot->removing, false);
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    /* Removal already visible before the lock: update_pwm did not test it. */
+    nv_rs_hwmon_update_pwm(25, 200);
+    WRITE_ONCE(slot->removing, false);
+    CHECK(read_pwm() == -ENODATA, "a pwm publication during removal stores nothing");
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+          "a fan curve publication during removal stores nothing");
+
+    nv_rs_hwmon_update_pwm(25, 200);
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    CHECK(read_pwm() == 200, "an undisturbed pwm publication is stored");
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) > 0,
+          "an undisturbed fan curve publication is stored");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -804,8 +1056,11 @@ static void test_disabled_hwmon_stubs(void)
           "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
+    nv_rs_hwmon_update_pwm(77, 128);
+    nv_rs_hwmon_update_gp10x_telemetry(77, 61000, 843750, 1582);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_set_fan_curve(77, NULL);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -840,9 +1095,15 @@ int main(void)
     test_cold_start_acquires_immediately();
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
+    test_reregister_does_not_reinit_held_sample_lock();
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_fan_curve_summary();
+    test_pwm_expires_and_refreshes();
+    test_fan_publishers_recheck_the_slot_under_the_lock();
+    test_gp10x_telemetry_publication_is_fresh_by_itself();
+    test_gp10x_telemetry_validity_transitions();
 #else
     test_disabled_hwmon_stubs();
 #endif
