@@ -92,7 +92,7 @@ jobs:
             --component rustfmt --component clippy --target x86_64-unknown-none
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
       - name: Install python dependencies of the offline checks
-        run: python3 -m pip install --disable-pip-version-check pyyaml
+        run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       - name: unittest discover tests/offline
         # test_mmio_accesses already fails on master: its fixture still splices
         # the pre-split impl blocks of rmapi_engine.rs. Tracked in #1293; every
@@ -191,7 +191,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install the pinned linters
-        run: python3 -m pip install --disable-pip-version-check ruff==0.17.7 actionlint-py==1.7.12.25
+        run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       # actionlint also runs the runner shellcheck on run: blocks. The
       # kernel-modules job has an existing ls call on a glob (SC2012,
       # info) that is deliberate and fine there, so that one rule is disabled
