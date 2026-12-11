@@ -324,7 +324,7 @@ fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u3
 pub struct VbiosP0Clocks {
     pub base_gpc_khz: u32,
     /// Clock for virtual P-state 0x400: from table 2.0 the TURBO_BOOST entry (header byte 7), as
-    /// stock does; from table 1.0 the rated-TDP entry (header byte 17).
+    /// stock does; from table 1.0 the entry header byte 16 names.
     /// Stock returns NOT_SUPPORTED when that index is not valid. The BOOST and CUDA_MAX
     /// fallbacks are not from stock.
     pub boost_gpc_khz: u32,
@@ -411,8 +411,9 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 /// Clock (kHz) of virtual P-state `0x400` from the VBIOS Virtual P-state Table **1.0**
 /// (`0x10`), which Maxwell ships instead of the 2.0 table. Table 1.0 has its own header
 /// and entries, so it cannot share the 2.0 decoder in the caller. Layout: NVIDIA open-gpu-doc
-/// "Virtual P-state Table Specification"; header byte 17 indexes the rated-TDP (base clock)
-/// entry. Stock `0x2080a026` returns that entry's MHz as GPC2CLK for vP-state `0x400`
+/// "Virtual P-state Table Specification"; header byte 16 (reserved there) indexes the entry
+/// stock uses for vP-state `0x400`: Nouveau's `boost_id` (`bios/vpstate.c`), stock's 1.0 parser
+/// `_nv000272rm`, and a GTX 750 Ti whose bytes 16 and 17 differ (#1279). Stock `0x2080a026` returns that entry's MHz as GPC2CLK for vP-state `0x400`
 /// (1803000 kHz on a GTX 850M) and CUDA scales it 50 %, so this returns half.
 ///
 /// Returns `None` for any other version, on a header that is not exactly the 1.0 layout,
@@ -426,8 +427,8 @@ fn prom_vpstate_v10_boost_khz(
     expansion_delta: u32,
 ) -> Option<u32> {
     const HEADER_BYTES: u32 = 0x17;
-    /// Header byte holding the entry index of the rated-TDP (base clock) vP-state.
-    const RATED_TDP_INDEX_BYTE: u32 = 17;
+    /// Header byte holding the entry index of virtual P-state `0x400`.
+    const BOOST_INDEX_BYTE: u32 = 16;
     const ENTRY_STRIDE: u32 = 7;
 
     let vptr = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta)?;
@@ -437,7 +438,7 @@ fn prom_vpstate_v10_boost_khz(
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
-    let boost_idx = u32::from(prom_u8(rd32, vptr + RATED_TDP_INDEX_BYTE));
+    let boost_idx = u32::from(prom_u8(rd32, vptr + BOOST_INDEX_BYTE));
     if u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
         || u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
@@ -3315,7 +3316,7 @@ mod tests {
         prom
     }
 
-    /// Virtual P-state Table 1.0 (Maxwell) header listing 41 entries, rated-TDP entry 0.
+    /// Virtual P-state Table 1.0 (Maxwell) header listing 41 entries, `0x400` entry 0.
     const VPSTATE_V10_HEADER: [u8; 0x17] = [
         0x10, 0x17, 0x05, 0x02, 0x01, 0x29, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
         0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0xff, 0x01,
@@ -3360,8 +3361,10 @@ mod tests {
             Some(901_500)
         );
 
-        // Byte 17 selects the entry, not its reserved neighbours.
+        // Byte 16 selects the entry: a GTX 750 Ti header (bytes 15/16/17 = 02 00 01) reads
+        // entry 0 (stock CLOCK_RATE 1084500), not the byte-17 base entry.
         let mut second = VPSTATE_V10_HEADER;
+        second[15] = 2;
         second[17] = 1;
         let prom = prom_with_vpstate_v10(
             &second,
@@ -3372,7 +3375,7 @@ mod tests {
         );
         assert_eq!(
             read_prom_vbios_p0_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
-            Some(1_019_500)
+            Some(1_084_500)
         );
     }
 
@@ -3380,16 +3383,16 @@ mod tests {
     /// all leave the table unusable instead of reporting another entry's clock.
     #[test]
     fn read_prom_vbios_p0_clocks_rejects_unusable_maxwell_vpstate_v10() {
-        // Byte 17 = 0xff (no rated-TDP entry).
+        // Byte 16 = 0xff (no entry for 0x400).
         let mut no_index = VPSTATE_V10_HEADER;
-        no_index[17] = 0xff;
+        no_index[16] = 0xff;
         let prom = prom_with_vpstate_v10(&no_index, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
 
         // Index 5 with only one entry.
         let mut out_of_range = VPSTATE_V10_HEADER;
         out_of_range[5] = 1;
-        out_of_range[17] = 5;
+        out_of_range[16] = 5;
         let prom =
             prom_with_vpstate_v10(&out_of_range, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
