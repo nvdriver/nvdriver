@@ -2257,6 +2257,93 @@ mod retirement_tests {
             None
         );
 
+        // 4b) Phase 3 startup gate:
+        //     - If recovery-slot reservation imports an unresolved Phase 3 record without pending
+        //       VOLT rollback, Phase 3 recovery runs BEFORE any voltage raise.
+        //     - Once Phase 3 recovery succeeds (`Resolved`), a valid `v100_p0_volt_uv` override
+        //       (or eligible automatic target) is selected and applied on the recovered session.
+        //     - While Phase 3 recovery remains incomplete (`Blocked`), both automatic and explicit
+        //       voltage raises stay blocked.
+        let imported_phase3 = Some(crate::gpu::RetainedGv100P0 {
+            saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
+                orig_ndiv: [160; 4],
+                vid_pwm0: 0x00a0,
+                vid_pwm1: 0x0047,
+                ldiv0: 0,
+                ldiv1: 0,
+                max_gpc_ndiv: 172,
+                cur_gpc_ndiv: 74,
+                cur_vid_duty: 0x0047,
+                tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
+            },
+            phase3: Some(nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3 {
+                rail_uv: 718_750,
+                expected_pwm: Some((0x00a0, 0x0047)),
+            }),
+        });
+        let mut phase3_ran = false;
+        let resolved_gate = super::gate_volt_raise_on_phase3(imported_phase3, None, || {
+            phase3_ran = true;
+            true
+        });
+        assert!(phase3_ran);
+        assert_eq!(resolved_gate, super::Phase3StartupGate::Resolved);
+        assert_eq!(
+            super::select_startup_volt_target_uv(
+                950_000,
+                true,
+                false,
+                190,
+                172,
+                true,
+                Some(bounds),
+                resolved_gate == super::Phase3StartupGate::Blocked,
+            ),
+            Some(950_000)
+        );
+        assert_eq!(
+            super::select_startup_volt_target_uv(
+                0,
+                true,
+                false,
+                190,
+                172,
+                true,
+                Some(bounds),
+                resolved_gate == super::Phase3StartupGate::Blocked,
+            ),
+            Some(837_500)
+        );
+
+        let blocked_gate = super::gate_volt_raise_on_phase3(imported_phase3, None, || false);
+        assert_eq!(blocked_gate, super::Phase3StartupGate::Blocked);
+        assert_eq!(
+            super::select_startup_volt_target_uv(
+                950_000,
+                true,
+                false,
+                190,
+                172,
+                true,
+                Some(bounds),
+                blocked_gate == super::Phase3StartupGate::Blocked,
+            ),
+            None
+        );
+        assert_eq!(
+            super::select_startup_volt_target_uv(
+                0,
+                true,
+                false,
+                190,
+                172,
+                true,
+                Some(bounds),
+                blocked_gate == super::Phase3StartupGate::Blocked,
+            ),
+            None
+        );
+
         // 5) Restore stepping permits a safe downward step (`950_000 -> 925_000`) when the live
         //    rail ceiling (`937_500`) sits below `cur_uv` but allows the encoded step, while
         //    still rejecting steps above the ceiling (`900_000`).
@@ -4931,6 +5018,10 @@ fn prepare_gv100_p0_session_baseline(
         return false;
     }
     if let Some(phase3) = rec.phase3 {
+        if startup.p0_phase3_blocked {
+            *p0_baseline = Some(rec.saved);
+            return true;
+        }
         if teardown_gv100_p0_pending_phase3(io, rec.saved, phase3, startup, false)
             == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored
         {
@@ -5151,32 +5242,33 @@ fn teardown_gv100_p0_phase3(
 /// - Fails closed, retaining `(saved_p0, phase3)`, if live rail verification or Phase 3 fails.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn teardown_gv100_p0_pending_phase3(
+fn teardown_gv100_p0_pending_phase3_inner(
     io: &mut PmuIo<'_, '_>,
     saved_p0: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
     phase3: nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3,
-    startup: &mut Gv100PmuStartup,
+    spec: &VoltApplySpec<'_>,
+    pmu_volt_loaded_rail: &mut Option<u8>,
     log_incomplete: bool,
 ) -> nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome {
     let mut verified_rail_uv = None;
     let mut pmu_queried = false;
     if !field!(io, transport).has_failed() {
-        let rail_opt = if let Some(rail_idx) = startup.pmu_volt_loaded_rail {
+        let rail_opt = if let Some(rail_idx) = *pmu_volt_loaded_rail {
             Some(rail_idx)
         } else if phase3.expected_pwm.is_none() {
             let saved_budget = *field!(io, budget);
             *field!(io, budget) = None;
             let (load_st, _, _, rail_idx) = runtime_pmu_volt_load(
                 io,
-                None,
-                startup.volt_cfg,
-                startup.volt_bounds,
+                spec.vb,
+                spec.volt_cfg,
+                spec.volt_bounds,
                 Some(phase3.rail_uv),
                 false,
             );
             *field!(io, budget) = saved_budget;
             if load_st == 0 {
-                startup.pmu_volt_loaded_rail = Some(rail_idx);
+                *pmu_volt_loaded_rail = Some(rail_idx);
                 Some(rail_idx)
             } else {
                 None
@@ -5209,6 +5301,30 @@ fn teardown_gv100_p0_pending_phase3(
         }
         nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Incomplete
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn teardown_gv100_p0_pending_phase3(
+    io: &mut PmuIo<'_, '_>,
+    saved_p0: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
+    phase3: nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3,
+    startup: &mut Gv100PmuStartup,
+    log_incomplete: bool,
+) -> nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome {
+    let spec = VoltApplySpec {
+        vb: None,
+        volt_cfg: startup.volt_cfg,
+        volt_bounds: startup.volt_bounds,
+    };
+    teardown_gv100_p0_pending_phase3_inner(
+        io,
+        saved_p0,
+        phase3,
+        &spec,
+        &mut startup.pmu_volt_loaded_rail,
+        log_incomplete,
+    )
 }
 
 /// Completes a pending GV100 PMU VOLT rollback once P0 clocks are confirmed at or below
@@ -5975,6 +6091,39 @@ fn select_startup_volt_target_uv(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase3StartupGate {
+    Proceed,
+    Resolved,
+    Blocked,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn has_unresolved_phase3(
+    retained_p0: Option<crate::gpu::RetainedGv100P0>,
+    pending_volt: Option<&crate::gpu::PendingPmuVoltRestore>,
+) -> bool {
+    retained_p0.and_then(|rec| rec.phase3).is_some() && pending_volt.is_none()
+}
+
+/// Evaluates whether an unresolved Phase 3 recovery record gates a startup voltage raise,
+/// running `resolve_phase3` before allowing any voltage change when one is pending.
+#[cfg(not(nv_rs_edu_guest))]
+fn gate_volt_raise_on_phase3<F: FnOnce() -> bool>(
+    retained_p0: Option<crate::gpu::RetainedGv100P0>,
+    pending_volt: Option<&crate::gpu::PendingPmuVoltRestore>,
+    resolve_phase3: F,
+) -> Phase3StartupGate {
+    if !has_unresolved_phase3(retained_p0, pending_volt) {
+        Phase3StartupGate::Proceed
+    } else if resolve_phase3() {
+        Phase3StartupGate::Resolved
+    } else {
+        Phase3StartupGate::Blocked
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 const fn next_permitted_restore_step(
     bounds: pmu_volt::VoltBounds,
     rail_max_limit_uv: u32,
@@ -6651,6 +6800,7 @@ struct Gv100PmuStartup {
     volt_bounds: Option<pmu_volt::VoltBounds>,
     volt_raised: bool,
     volt_changed_this_session: bool,
+    p0_phase3_blocked: bool,
     live_volt_uv: Option<u32>,
     pmu_volt_loaded_rail: Option<u8>,
     pending_pmu_volt: Option<crate::gpu::PendingPmuVoltRestore>,
@@ -6672,6 +6822,7 @@ impl Gv100PmuStartup {
             volt_bounds: None,
             volt_raised: false,
             volt_changed_this_session: false,
+            p0_phase3_blocked: false,
             live_volt_uv: None,
             pmu_volt_loaded_rail: None,
             pending_pmu_volt: None,
@@ -6693,14 +6844,57 @@ impl Gv100PmuStartup {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct VoltApplySpec<'a> {
+    vb: Option<&'a gv100_pmu_tables::Vbios<'a>>,
+    volt_cfg: Option<gv100_pmu_tables::VbiosVoltConfig>,
+    volt_bounds: Option<pmu_volt::VoltBounds>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn resolve_startup_phase3_on_io(
+    io: &mut PmuIo<'_, '_>,
+    spec: &VoltApplySpec<'_>,
+    pmu_volt_loaded_rail: &mut Option<u8>,
+    pre_volt_p0_baseline: &mut Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    release_if_clean: bool,
+) -> bool {
+    let Some(rec) = io.registers.retained_gv100_p0() else {
+        return true;
+    };
+    let Some(phase3) = rec.phase3 else {
+        return true;
+    };
+    if teardown_gv100_p0_pending_phase3_inner(
+        io,
+        rec.saved,
+        phase3,
+        spec,
+        pmu_volt_loaded_rail,
+        false,
+    ) == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored
+    {
+        if release_if_clean {
+            io.registers.release_clean_gv100_recovery_slot();
+        }
+        *pre_volt_p0_baseline =
+            nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(io.registers);
+        true
+    } else {
+        *pre_volt_p0_baseline = Some(rec.saved);
+        false
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_apply_and_retain(
     io: &mut PmuIo<'_, '_>,
-    vb: Option<&gv100_pmu_tables::Vbios<'_>>,
-    volt_cfg: Option<gv100_pmu_tables::VbiosVoltConfig>,
-    volt_bounds: Option<pmu_volt::VoltBounds>,
+    spec: &VoltApplySpec<'_>,
     req_volt_uv: u32,
     pending_pmu_volt: &mut Option<crate::gpu::PendingPmuVoltRestore>,
+    pmu_volt_loaded_rail: &mut Option<u8>,
+    pre_volt_p0_baseline: &mut Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
 ) -> Option<(pmu_volt::PmuVoltInitResult, Option<u8>)> {
     if !io.registers.reserve_gv100_recovery_slot() {
         return None;
@@ -6708,8 +6902,33 @@ fn runtime_pmu_volt_apply_and_retain(
     if pending_pmu_volt.is_none() {
         *pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
     }
-    let (outcome, loaded_rail) =
-        runtime_pmu_volt_init_and_scale(io, vb, volt_cfg, volt_bounds, req_volt_uv);
+    // `reserve_gv100_recovery_slot` can import a waiting Phase 3 recovery record when an earlier
+    // BAR0 silicon-UUID read failed transiently. Resolve Phase 3 BEFORE raising voltage so we
+    // never overwrite an unresolved Phase 3 record with a post-raise PWM snapshot.
+    if gate_volt_raise_on_phase3(
+        io.registers.retained_gv100_p0(),
+        pending_pmu_volt.as_ref(),
+        || {
+            resolve_startup_phase3_on_io(
+                io,
+                spec,
+                pmu_volt_loaded_rail,
+                pre_volt_p0_baseline,
+                false,
+            )
+        },
+    ) == Phase3StartupGate::Blocked
+    {
+        return None;
+    }
+    let (outcome, loaded_rail) = runtime_pmu_volt_init_and_scale(
+        io,
+        spec.vb,
+        spec.volt_cfg,
+        spec.volt_bounds,
+        *pmu_volt_loaded_rail,
+        req_volt_uv,
+    );
     if outcome.volt_ambig_or_changed {
         let target_uv = pending_pmu_volt.map_or(outcome.orig_uv, |prev| prev.target_uv);
         let next_cur_uv = pending_pmu_volt.map_or(outcome.rollback_uv, |prev| {
@@ -6772,11 +6991,11 @@ fn runtime_gv100_vbios_and_pmu_setup(
     let sku_max_gpc =
         nv_rs_core::gpu::gv100_p0_boost::max_gpc_ndiv_for_vbios_boost_khz(vbios_boost_gpc_khz);
 
-    let pwm0 = io
+    let mut pwm0 = io
         .registers
         .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0)
         .unwrap_or(u32::MAX);
-    let pwm1 = io
+    let mut pwm1 = io
         .registers
         .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
         .unwrap_or(u32::MAX);
@@ -6786,7 +7005,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
     let pwm_base_uv = volt_cfg.map_or(pmu_volt::DEFAULT_PWM_BASE_UV, |c| c.volt_base_uv);
     let pwm_scale_uv = volt_cfg.map_or(pmu_volt::DEFAULT_PWM_SCALE_UV, |c| c.volt_offset_scale_uv);
     let volt_bounds = resolve_volt_bounds(volt_cfg, vbios_vf);
-    let boot_volt_cap =
+    let mut boot_volt_cap =
         nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm_with_params(
             pwm0,
             pwm1,
@@ -6798,6 +7017,56 @@ fn runtime_gv100_vbios_and_pmu_setup(
     let auto_volt_enabled = unsafe { nv_rs_v100_pmu_volt() };
     let raw_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
     let capped_raw_req_gpc = raw_req_gpc.min(sku_max_gpc);
+    // Snapshot hardware P0 baseline (clocks + untouched boot `VID0_PWM_0/1`) BEFORE PMU VOLT
+    // modifies `VID0_PWM_1` so teardown restores the true boot rail cleanly.
+    io.registers.try_claim_retained_gv100_recovery();
+    *pre_volt_p0_baseline = io.registers.retained_gv100_p0().map_or_else(
+        || nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(io.registers),
+        |rec| Some(rec.saved),
+    );
+
+    let mut pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
+    let mut pmu_volt_loaded_rail: Option<u8> = None;
+    // Resolve any unfinished Phase 3 clock-recovery record BEFORE selecting or applying a
+    // startup voltage raise: once Phase 3 succeeds, refresh the baseline and resume normal
+    // target selection (including explicit `v100_p0_volt_uv` overrides); if Phase 3 remains
+    // incomplete, keep both automatic and explicit voltage raises blocked.
+    let single_rail_spec = VoltApplySpec {
+        vb: None,
+        volt_cfg,
+        volt_bounds,
+    };
+    let phase3_gate = gate_volt_raise_on_phase3(
+        io.registers.retained_gv100_p0(),
+        pending_pmu_volt.as_ref(),
+        || {
+            resolve_startup_phase3_on_io(
+                io,
+                &single_rail_spec,
+                &mut pmu_volt_loaded_rail,
+                pre_volt_p0_baseline,
+                true,
+            )
+        },
+    );
+    if phase3_gate == Phase3StartupGate::Resolved {
+        pwm0 = io
+            .registers
+            .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0)
+            .unwrap_or(pwm0);
+        pwm1 = io
+            .registers
+            .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
+            .unwrap_or(pwm1);
+        boot_volt_cap =
+            nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm_with_params(
+                pwm0,
+                pwm1,
+                pwm_base_uv,
+                pwm_scale_uv,
+            );
+    }
+    let mut p0_phase3_blocked = phase3_gate == Phase3StartupGate::Blocked;
     // Reduce target NDIV when automatic VOLT V/F scaling is active and a validated card-specific
     // VBIOS voltage ceiling is below its calibrated voltage requirement rather than undervolting (#1216).
     let req_gpc = if override_uv == 0 && auto_volt_enabled && !want_pmu_power {
@@ -6818,24 +7087,12 @@ fn runtime_gv100_vbios_and_pmu_setup(
     } else {
         raw_req_gpc
     };
-    // Snapshot hardware P0 baseline (clocks + untouched boot `VID0_PWM_0/1`) BEFORE PMU VOLT
-    // modifies `VID0_PWM_1` so teardown restores the true boot rail cleanly.
-    *pre_volt_p0_baseline = io.registers.retained_gv100_p0().map_or_else(
-        || nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(io.registers),
-        |rec| Some(rec.saved),
-    );
-
-    let mut pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
-    let retained_phase3 = io.registers.retained_gv100_p0().and_then(|rec| rec.phase3);
     let capped_req_gpc = req_gpc.min(sku_max_gpc);
     // Automatic PMU VOLT V/F scaling is gated by `!want_pmu_power` (boards with hardware BAR0
     // I2C INA3221 whose live board power is independent of PMU FBQ), `v100_pmu_volt` (default 1,
     // #1216), and a validated VBIOS voltage profile (`volt_cfg` or `vbios_vf`). Explicit
     // `v100_p0_volt_uv` overrides always run on the self-contained single-rail VOLT path before
-    // optional PMGR group upload. Both are deferred if an unfinished Phase 3 clock-recovery
-    // record from a prior session is pending without a pending PMU VOLT rollback, so
-    // `prepare_gv100_p0_session_baseline` verifies/finishes Phase 3 first without replacing the
-    // Phase 3 record with a post-raise PWM snapshot.
+    // optional PMGR group upload. Both stay deferred while Phase 3 recovery remains blocked.
     let target_volt_uv = select_startup_volt_target_uv(
         override_uv,
         auto_volt_enabled,
@@ -6844,16 +7101,14 @@ fn runtime_gv100_vbios_and_pmu_setup(
         boot_volt_cap,
         volt_cfg.is_some() || vbios_vf.is_some(),
         volt_bounds,
-        retained_phase3.is_some() && pending_pmu_volt.is_none(),
+        p0_phase3_blocked,
     );
-    let need_phase3_volt_load =
-        retained_phase3.is_some_and(|p3| p3.expected_pwm.is_none());
     let need_volt_load_only = target_volt_uv.is_none()
-        && (pending_pmu_volt.is_some() || need_phase3_volt_load)
+        && pending_pmu_volt.is_some()
+        && pmu_volt_loaded_rail.is_none()
         && volt_bounds.is_some();
     let want_volt = target_volt_uv.is_some() || need_volt_load_only;
 
-    let mut pmu_volt_loaded_rail: Option<u8> = None;
     let mut volt_raised = false;
     let mut volt_changed_this_session = false;
     let mut verified_volt_uv = None;
@@ -6864,8 +7119,11 @@ fn runtime_gv100_vbios_and_pmu_setup(
     // teardown conservatively leaves voltage recovery pending and keeps the module pinned
     // rather than falsely claiming restoration or adding unbounded recovery branches.
     // Multi-fault chains past a latched transport failure are intentionally fail-closed.
-    let independent_volt =
-        want_volt && (override_uv != 0 || need_volt_load_only || volt_cfg.is_none());
+    let independent_volt = want_volt
+        && (override_uv != 0
+            || need_volt_load_only
+            || volt_cfg.is_none()
+            || pmu_volt_loaded_rail.is_some());
     let saved_budget = *field!(io, budget);
     if want_pmu_power || want_volt {
         *field!(io, budget) = None;
@@ -6878,11 +7136,11 @@ fn runtime_gv100_vbios_and_pmu_setup(
             if let Some(req_volt_uv) = target_volt_uv {
                 if let Some((outcome, loaded_rail)) = runtime_pmu_volt_apply_and_retain(
                     io,
-                    None,
-                    volt_cfg,
-                    volt_bounds,
+                    &single_rail_spec,
                     req_volt_uv,
                     &mut pending_pmu_volt,
+                    &mut pmu_volt_loaded_rail,
+                    pre_volt_p0_baseline,
                 ) {
                     pmu_volt_loaded_rail = loaded_rail;
                     volt_raised = outcome.raised;
@@ -6890,9 +7148,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
                     verified_volt_uv = outcome.verified_uv;
                 }
             } else if need_volt_load_only {
-                let floor = pending_pmu_volt
-                    .map(|p| p.target_uv)
-                    .or_else(|| retained_phase3.map(|p3| p3.rail_uv));
+                let floor = pending_pmu_volt.map(|p| p.target_uv);
                 let (load_st, _, _, active_rail) =
                     runtime_pmu_volt_load(io, None, volt_cfg, volt_bounds, floor, false);
                 pmu_volt_loaded_rail = (load_st == 0).then_some(active_rail);
@@ -6940,14 +7196,19 @@ fn runtime_gv100_vbios_and_pmu_setup(
                         };
                         if let Some(vb_for_volt) = volt_vb {
                             if let Some(req_volt_uv) = target_volt_uv {
+                                let vbios_spec = VoltApplySpec {
+                                    vb: vb_for_volt,
+                                    volt_cfg,
+                                    volt_bounds,
+                                };
                                 if let Some((outcome, loaded_rail)) =
                                     runtime_pmu_volt_apply_and_retain(
                                         io,
-                                        vb_for_volt,
-                                        volt_cfg,
-                                        volt_bounds,
+                                        &vbios_spec,
                                         req_volt_uv,
                                         &mut pending_pmu_volt,
+                                        &mut pmu_volt_loaded_rail,
+                                        pre_volt_p0_baseline,
                                     )
                                 {
                                     pmu_volt_loaded_rail = loaded_rail;
@@ -7027,6 +7288,10 @@ fn runtime_gv100_vbios_and_pmu_setup(
             effective_rail_max
         },
     };
+    p0_phase3_blocked |= has_unresolved_phase3(
+        io.registers.retained_gv100_p0(),
+        pending_pmu_volt.as_ref(),
+    );
     let live_volt_uv =
         pmu_volt::startup_hwmon_volt_uv(verified_volt_uv, pending_pmu_volt.is_some());
     drop(captured);
@@ -7039,6 +7304,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
         volt_bounds,
         volt_raised,
         volt_changed_this_session,
+        p0_phase3_blocked,
         live_volt_uv,
         pmu_volt_loaded_rail,
         pending_pmu_volt,
@@ -7692,6 +7958,15 @@ fn runtime_pmu_volt_load(
     if !query_status {
         return (0, 0, None, active_rail_idx);
     }
+    pmu_volt_query_rail_max_limit(io, gpu_id, active_rail_idx)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_volt_query_rail_max_limit(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    active_rail_idx: u8,
+) -> (u32, u32, Option<u32>, u8) {
     let (status_st, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id, active_rail_idx);
     match rail_status {
         Some(s) if s.max_limit_uv >= pmu_volt::MIN_SAFE_VOLT_UV => {
@@ -7709,6 +7984,7 @@ fn runtime_pmu_volt_init_and_scale(
     vb: Option<&gv100_pmu_tables::Vbios<'_>>,
     volt_cfg: Option<gv100_pmu_tables::VbiosVoltConfig>,
     volt_bounds: Option<pmu_volt::VoltBounds>,
+    existing_loaded_rail: Option<u8>,
     target_uv: u32,
 ) -> (pmu_volt::PmuVoltInitResult, Option<u8>) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
@@ -7735,9 +8011,14 @@ fn runtime_pmu_volt_init_and_scale(
 
     // 1) Upload VOLT_DEVICE, VOLT_RAIL (x2 for `voltMaxLimituV`), and VOLT_POLICY BOARDOBJGRP
     //    super-surface regions (from VBIOS BIT 'P' +0x68/+0x6c/+0x70 when present), issue
-    //    `VOLT_LOAD`, and confirm live `voltMaxLimituV` via `VOLT_RAIL` `GET_STATUS`.
+    //    `VOLT_LOAD` (reusing `existing_loaded_rail` if Phase 3 already loaded VOLT), and
+    //    confirm live `voltMaxLimituV` via `VOLT_RAIL` `GET_STATUS`.
     let (load_st, diag_load_st, rail_max_limit_uv, active_rail_idx) =
-        runtime_pmu_volt_load(io, vb, volt_cfg, Some(bounds), None, true);
+        if let Some(rail_idx) = existing_loaded_rail {
+            pmu_volt_query_rail_max_limit(io, gpu_id, rail_idx)
+        } else {
+            runtime_pmu_volt_load(io, vb, volt_cfg, Some(bounds), None, true)
+        };
     let volt_loaded = load_st == 0 && diag_load_st == 0;
     let rail_max_limit_uv = rail_max_limit_uv.unwrap_or(0);
 

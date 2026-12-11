@@ -1294,20 +1294,27 @@ pub fn thermal_tick_gv100_p0_calibrated<R: RegisterIo, D: FnMut(u32)>(
             return None;
         }
     } else if next_ndiv < state.cur_gpc_ndiv {
-        // Lowering clock: ramp clock DOWN first and verify live NAFLL readback before
-        // updating `state.cur_gpc_ndiv` or lowering voltage, so a silently dropped NAFLL
-        // store cannot undervolt a high clock or suppress a hot-tick retry.
-        let (_reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
-        let live_gpc = read_gv100_gpc_nafll_ndiv(regs);
-        if !ok || live_gpc != Some(next_ndiv) {
-            if let Some(live) = live_gpc {
-                if live > next_ndiv && live <= MAX_WORKSTATION_GPC_NDIV {
-                    state.cur_gpc_ndiv = live;
+        // Lowering clock: read live GPC NDIV first so a retry after an unreadable post-ramp
+        // check never starts from a higher stale `state.cur_gpc_ndiv` (which could step UP
+        // above the live clock). If live readback fails, defer without clock writes or PWM drops.
+        let live_before = read_gv100_gpc_nafll_ndiv(regs)?;
+        if live_before > next_ndiv {
+            let (_reached, ok) = ramp_single_gpc(regs, live_before, next_ndiv, &mut delay_us);
+            let live_after = read_gv100_gpc_nafll_ndiv(regs);
+            if !ok || live_after != Some(next_ndiv) {
+                if let Some(live) = live_after {
+                    if live > next_ndiv && live <= MAX_WORKSTATION_GPC_NDIV {
+                        state.cur_gpc_ndiv = live;
+                    }
                 }
+                return None;
             }
-            return None;
+            state.cur_gpc_ndiv = next_ndiv;
+        } else {
+            // Hardware is already at or below `next_ndiv`: skip clock writes, sync cache to
+            // the confirmed live NDIV, and continue through the PWM update path.
+            state.cur_gpc_ndiv = live_before;
         }
-        state.cur_gpc_ndiv = next_ndiv;
         if let Some((next_period, next_duty)) = candidate_vid {
             if !volt_synced {
                 match write_vid_pwm(regs, next_period, next_duty, &mut delay_us) {
@@ -1349,7 +1356,7 @@ pub fn thermal_tick_gv100_p0_calibrated<R: RegisterIo, D: FnMut(u32)>(
         }
     }
     state.tier = next_tier;
-    Some((temp_c, ndiv_to_khz(next_ndiv)))
+    Some((temp_c, ndiv_to_khz(state.cur_gpc_ndiv)))
 }
 
 /// 1 Hz dynamic thermal guard using Tesla V100 default calibration.
@@ -4106,5 +4113,108 @@ mod tests {
         assert_eq!(state.tier, ThermalTier::Hot);
         assert_eq!(state.cur_vid_duty, duty_hot);
         assert_eq!(rd(&mut writable_hw, VID0_PWM_1), duty_hot);
+    }
+
+    #[test]
+    fn thermal_tick_downclock_reads_live_ndiv_first_never_steps_above_live_and_defers_on_fault() {
+        let neg_cal = P0RailCalibration {
+            pwm_base_uv: 1_400_000,
+            pwm_scale_uv: -1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+        };
+        let (period, duty_217) = calibrated_vid_period_duty(217, P0_VID_PERIOD, neg_cal).unwrap();
+        let (_, duty_hot) =
+            calibrated_vid_period_duty(HOT_GPC_NDIV, P0_VID_PERIOD, neg_cal).unwrap();
+
+        let make_state = || SavedP0State {
+            orig_ndiv: [160; 4],
+            vid_pwm0: period,
+            vid_pwm1: duty_217,
+            ldiv0: P0_LDIV_VAL,
+            ldiv1: P0_LDIV_VAL,
+            max_gpc_ndiv: 217,
+            cur_gpc_ndiv: 217, // stale higher cache after an earlier unreadable post-ramp readback
+            cur_vid_duty: duty_217,
+            tier: ThermalTier::Full,
+        };
+
+        // 1) Unreadable live NAFLL NDIV (bus error): fail closed & defer — zero clock writes,
+        //    zero PWM writes, `cur_gpc_ndiv` and `tier` unchanged so the next hot tick retries.
+        let mut fault_hw = mock_gv100_bar0(BOOT0_GV100);
+        fault_hw
+            .set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, u32::MAX);
+        fault_hw.writes.clear();
+        let mut st_fault = make_state();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut fault_hw, &mut st_fault, neg_cal, |_| {}),
+            None
+        );
+        assert!(fault_hw.writes.is_empty());
+        assert_eq!(st_fault.cur_gpc_ndiv, 217);
+        assert_eq!(st_fault.tier, ThermalTier::Full);
+        assert_eq!(st_fault.cur_vid_duty, duty_217);
+
+        // 2) Live hardware is partially downclocked at 180 (`> HOT_GPC_NDIV`, `< stale 217`):
+        //    retry ramps strictly downward from 180 (never writing an NDIV above 180) and then
+        //    updates PWM once `HOT_GPC_NDIV` is confirmed.
+        let mut mid_hw = mock_gv100_bar0(BOOT0_GV100);
+        mid_hw
+            .set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (180u32 << 4) | 0xc);
+        mid_hw.writes.clear();
+        let mut st_mid = make_state();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut mid_hw, &mut st_mid, neg_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        let gpc_writes: std::vec::Vec<u16> = mid_hw
+            .writes
+            .iter()
+            .filter(|&&(off, _)| off == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)
+            .map(|&(_, v)| ((v >> 4) & 0x1ff) as u16)
+            .collect();
+        assert!(!gpc_writes.is_empty());
+        assert!(
+            gpc_writes.iter().all(|&ndiv| ndiv < 180),
+            "retry downclock must never step above live NDIV 180: {gpc_writes:?}"
+        );
+        assert_eq!(*gpc_writes.last().unwrap(), HOT_GPC_NDIV);
+        assert_eq!(st_mid.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(st_mid.tier, ThermalTier::Hot);
+        assert_eq!(st_mid.cur_vid_duty, duty_hot);
+
+        // 3) Live hardware is already at `HOT_GPC_NDIV` (`<= next_ndiv`): skip clock writes,
+        //    sync `cur_gpc_ndiv`, and complete the PWM update cleanly.
+        let mut done_hw = mock_gv100_bar0(BOOT0_GV100);
+        done_hw
+            .set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(
+                NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+                (u32::from(HOT_GPC_NDIV) << 4) | 0xc,
+            );
+        done_hw.writes.clear();
+        let mut st_done = make_state();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut done_hw, &mut st_done, neg_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert!(
+            !done_hw
+                .writes
+                .iter()
+                .any(|&(off, _)| off == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ),
+            "already-lowered hardware must skip NAFLL clock writes"
+        );
+        assert_eq!(st_done.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(st_done.tier, ThermalTier::Hot);
+        assert_eq!(st_done.cur_vid_duty, duty_hot);
+        assert_eq!(rd(&mut done_hw, VID0_PWM_1), duty_hot);
     }
 }

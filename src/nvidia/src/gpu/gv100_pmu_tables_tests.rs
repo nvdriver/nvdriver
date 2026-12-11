@@ -1860,7 +1860,12 @@ fn pwr_violation_rejects_zero_stride_and_short_propgain_while_accepting_complete
     let vb_unsup = Vbios::new(&unsup[..viol_base + 4], 0, (viol_base + 4) as u32, 0).unwrap();
     out.fill(0);
     assert!(emit(&vb_unsup, 8, &mut |at, b| out[at as usize] = b).is_some());
-    let sub2 = 0x10 + 32 * 0x200 + 0x10 + 32 * 0x30;
+    let sub2 = 0x42b0usize;
+    assert_eq!(
+        u32::from_le_bytes(out[sub2..sub2 + 4].try_into().unwrap()),
+        0x00ff_ff01
+    );
+    assert_eq!(u16::from_le_bytes([out[sub2 + 4], out[sub2 + 5]]), 0);
     assert_eq!(
         u32::from_le_bytes(out[sub2 + 8..sub2 + 12].try_into().unwrap()),
         0
