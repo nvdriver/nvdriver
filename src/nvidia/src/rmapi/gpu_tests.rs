@@ -11576,6 +11576,28 @@ fn gv100_nvlink_discovered_mask_controls_caps_status_and_ce_all_caps() {
     let q_caps = rm_ctrl(&mut q_node, q_who, q_client, q_sub, CMD_NVLINK_CAPS, 48);
     assert_eq!(word(&q_caps, 0x08), 0x03);
     assert_eq!(word(&q_caps, 0x0c), 0x00);
+    // Subsequent non-runtime attach with `nvlink_enabled=true` recomputes enablement from verified
+    // discovery (0x03) instead of keeping stale `Some(0)` from the earlier disabled attach.
+    let mut reenable_vals = [BAD; super::node::ATTACH_REGISTERS.len()];
+    reenable_vals[1] = 0;
+    reenable_vals[23..29].fill(3);
+    q_node
+        .gpu_attach_registers_with_nvlink(
+            0,
+            &reenable_vals,
+            true,
+            super::gpu::AttachNvlinkProbe::Verified(0x03),
+        )
+        .unwrap();
+    {
+        let f = q_node.gpus.facts(q_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert_eq!(f.nvlink_enabled_mask(), 0x03);
+        assert_eq!(f.active_nvlink_mask, 0x03);
+    }
+    let q_caps_en = rm_ctrl(&mut q_node, q_who, q_client, q_sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&q_caps_en, 0x08), 0x03);
+    assert_eq!(word(&q_caps_en, 0x0c), 0x03);
 
     // 5c. Failed live PTOP probe on non-runtime open (`nvlink=1`): reports 0 links (never 0x3f),
     //     ignores active-looking DLPL words, refuses link power queries, and retries discovery on

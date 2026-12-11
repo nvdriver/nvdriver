@@ -6519,6 +6519,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.apply_gv100_nvlink_probe(probe);
         if !nvlink_enabled {
             facts.apply_nvlink_disabled();
+        } else {
+            facts.enabled_nvlink_mask = None;
         }
         if matches!(probe, super::gpu::AttachNvlinkProbe::Verified(_)) {
             if let Some(instance) = self.gpus.instance_of(gpu_id) {
@@ -6590,7 +6592,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 facts.discovered_nvlink_mask
             };
             let effective_enabled = if facts.is_gv100() {
-                facts.enabled_nvlink_mask
+                if !nvlink_enabled {
+                    Some(0)
+                } else {
+                    // Recompute non-runtime enablement from the current enabled attach and
+                    // verified discovery rather than reusing a stale `Some(0)` from an earlier
+                    // `nvlink_enabled=false` attach.
+                    facts.enabled_nvlink_mask = None;
+                    Some(facts.nvlink_reported_mask())
+                }
             } else {
                 None
             };

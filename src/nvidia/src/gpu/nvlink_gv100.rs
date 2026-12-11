@@ -567,6 +567,19 @@ pub fn enable_nvlink_refclk_masked<R: RegisterIo, D: FnMut(u32)>(
     {
         return false;
     }
+    let Some(ctrl_after) = try_rd_valid(regs, PTRIM_SYS_NVLINK_PLL_CTRL) else {
+        return false;
+    };
+    if (ctrl_after & 0x0000_1000) == 0 {
+        return false;
+    }
+    let Some(refclk_after) = try_rd_valid(regs, PTOP_NVLINK_REFCLK_CFG) else {
+        return false;
+    };
+    let req_refclk_bits = pll_bits | (pll_bits << 10) | 0x0000_0010;
+    if (refclk_after & req_refclk_bits) != req_refclk_bits || (refclk_after & (1 << 13)) != 0 {
+        return false;
+    }
 
     for link in 0..(GV100_MAX_LINKS as u32) {
         if (mask & (1u8 << link)) == 0 {
@@ -579,16 +592,24 @@ pub fn enable_nvlink_refclk_masked<R: RegisterIo, D: FnMut(u32)>(
         if regs.write32(reg, cur & !1u32).is_err() {
             return false;
         }
+        let Some(after) = try_rd_valid(regs, reg) else {
+            return false;
+        };
+        if (after & 1u32) != 0 {
+            return false;
+        }
     }
 
     let mut pending = u32::from(mask);
     for _ in 0..300u32 {
         for link in 0..(GV100_MAX_LINKS as u32) {
             if (pending & (1 << link)) != 0 {
-                let sts_reg =
-                    PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE + 4;
-                if let Some(sts) = try_rd_valid(regs, sts_reg) {
-                    if (sts & 0x20) == 0 {
+                let reg = PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE;
+                let sts_reg = reg + 4;
+                if let (Some(clk), Some(sts)) =
+                    (try_rd_valid(regs, reg), try_rd_valid(regs, sts_reg))
+                {
+                    if (clk & 1u32) == 0 && (sts & 0x20) == 0 {
                         pending &= !(1 << link);
                     }
                 }
@@ -652,6 +673,9 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
         let Some(cur) = try_rd_valid(regs, IOCTRL_DEBUG_RESET) else {
             return false;
         };
+        if (cur & (0x8000_0000 | bit)) != (0x8000_0000 | bit) {
+            return false;
+        }
         wr(regs, IOCTRL_DEBUG_RESET, cur & !bit);
         delay_us(20);
         let Some(cur2) = try_rd_valid(regs, IOCTRL_DEBUG_RESET) else {
@@ -2762,6 +2786,31 @@ mod tests {
         assert!(!enable_nvlink_refclk_masked(&mut bad_ctrl, 0x03, |_| {}));
         assert!(bad_ctrl.writes.is_empty());
 
+        // Zero-mask path remains write-free and succeeds.
+        let mut zero_regs = MockBar0::new();
+        assert!(enable_nvlink_refclk_masked(&mut zero_regs, 0x00, |_| {}));
+        assert!(zero_regs.writes.is_empty());
+
+        // Dropped write on PLL_CTRL, REFCLK_CFG, or per-link clock select must fail closed even
+        // when the status register reads idle (0).
+        let mut ro_pll = MockBar0::new();
+        ro_pll
+            .set(PTRIM_SYS_NVLINK_PLL_CTRL, 0)
+            .set_read_only(PTRIM_SYS_NVLINK_PLL_CTRL);
+        assert!(!enable_nvlink_refclk_masked(&mut ro_pll, 0x03, |_| {}));
+
+        let mut ro_refclk = MockBar0::new();
+        ro_refclk
+            .set(PTOP_NVLINK_REFCLK_CFG, 0)
+            .set_read_only(PTOP_NVLINK_REFCLK_CFG);
+        assert!(!enable_nvlink_refclk_masked(&mut ro_refclk, 0x03, |_| {}));
+
+        let mut ro_clk = MockBar0::new();
+        ro_clk
+            .set(PTRIM_SYS_NVLINK_LINK_CLK_BASE, 1)
+            .set_read_only(PTRIM_SYS_NVLINK_LINK_CLK_BASE);
+        assert!(!enable_nvlink_refclk_masked(&mut ro_clk, 0x03, |_| {}));
+
         // Valid reads succeed and write only the selected PLL pair (pair 0 for links 0..=1).
         let mut ok_regs = MockBar0::new();
         assert!(enable_nvlink_refclk_masked(&mut ok_regs, 0x03, |_| {}));
@@ -3354,6 +3403,19 @@ mod tests {
         assert_eq!(rep.discovered_mask, Some(0x03));
         assert_eq!(rep.dlcmd_ok_mask, 0);
         assert!(rst_fail.0.writes_to(IOCTRL_RESET).is_empty());
+
+        // 3b. Dropped initial IOCTRL_DEBUG_RESET release (missing common enable 0x8000_0000 or
+        //     selected link bit before pulse) must fail closed before writing IOCTRL_RESET.
+        let mut dbg_stuck = MinionBar0::new(0x03);
+        dbg_stuck
+            .0
+            .set(IOCTRL_DEBUG_RESET, 0x0000_0003)
+            .set_read_only(IOCTRL_DEBUG_RESET);
+        let rep_stuck = boot_minion_and_init_links(&mut dbg_stuck, &hdr, &ucode, |_| {});
+        assert!(rep_stuck.minion_booted);
+        assert_eq!(rep_stuck.discovered_mask, Some(0x03));
+        assert_eq!(rep_stuck.dlcmd_ok_mask, 0);
+        assert!(dbg_stuck.0.writes_to(IOCTRL_RESET).is_empty());
 
         // 4. Successful reads preserve normal RMW targeting only selected links (0x03).
         let mut ok_bar = MockBar0::new();

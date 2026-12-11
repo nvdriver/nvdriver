@@ -2328,7 +2328,7 @@ pub(crate) fn check_runtime_recovery(
 mod recovery_tests {
     use super::{
         LiveEnginePool, check_runtime_recovery, clear_deactivated_gpu_facts,
-        deactivate_runtime_gpu,
+        deactivate_runtime_gpu, live_gv100_uvm_fault_ring,
     };
 
     #[test]
@@ -2428,6 +2428,21 @@ mod recovery_tests {
         assert!(!f.gv100_gr_static_info_loaded);
         assert_eq!(f.discovered_nvlink_mask, Some(0x03));
         assert_eq!(f.enabled_nvlink_mask, Some(0));
+
+        // Live GV100 UVM fault-ring handoff refuses a disabled/quarantined ring (never passing
+        // `(0, 0)` to synthesize a NULL 64 KiB buffer) while preserving an enabled ring's address
+        // and byte size.
+        let mut eng = crate::rmapi_engine::LiveEngine::new();
+        eng.fault_ring_cpu = 0xdead_beefusize as *mut core::ffi::c_void;
+        eng.fault_ring_entries = 512;
+        eng.fault_ring.enabled = false;
+        assert_eq!(live_gv100_uvm_fault_ring(Some(&eng)), None);
+        eng.fault_ring.enabled = true;
+        assert_eq!(
+            live_gv100_uvm_fault_ring(Some(&eng)),
+            Some((0xdead_beefusize, 512 * 32))
+        );
+        assert_eq!(live_gv100_uvm_fault_ring(None), None);
         assert_eq!(f.nvlink_enabled_mask(), 0);
 
         // Even a subsequent clean stop preserves Invalidated and disabled NVLink mask.
@@ -2530,6 +2545,24 @@ mod recovery_tests {
         assert_eq!(u64::from_le_bytes(caps[0x18..0x20].try_into().unwrap()), 0x03);
         assert_eq!(u64::from_le_bytes(caps[0x28..0x30].try_into().unwrap()), 0x01);
     }
+}
+
+/// Returns the live GV100 UVM replayable fault ring `(cpu_addr, size_bytes)` only when the
+/// hardware ring is enabled and backed by valid storage; returns `None` when the ring failed or
+/// DMA backing is quarantined so live GV100 UVM registration never passes `(0, 0)` (which UVM
+/// would convert into a 64 KiB `NULL` fault buffer).
+#[cfg(not(nv_rs_edu_guest))]
+fn live_gv100_uvm_fault_ring(
+    engine: Option<&crate::rmapi_engine::LiveEngine>,
+) -> Option<(usize, u32)> {
+    engine.and_then(|e| {
+        let bytes = e.fault_ring_entries.checked_mul(32)?;
+        if e.fault_ring.enabled && !e.fault_ring_cpu.is_null() && bytes != 0 {
+            Some((e.fault_ring_cpu as usize, bytes))
+        } else {
+            None
+        }
+    })
 }
 
 /// Runs GV100 NVLink training for `gpu_id` using its physical `discovered_mask` and
@@ -2690,7 +2723,7 @@ pub(crate) unsafe fn activate_runtime(
             // live CE register snapshot immediately now that its engine is active again.
             refresh_invalidated_ce_states(node);
         }
-        let mut live_reg: Option<([u8; 16], u32, usize, u32)> = None;
+        let mut live_reg: Option<([u8; 16], u32, Option<(usize, u32)>)> = None;
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -2770,16 +2803,9 @@ pub(crate) unsafe fn activate_runtime(
             }
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             populate_live_inforom(pci, &mut f.props);
-            let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
-                .by_gpu(gpu_id)
-                .map_or((0usize, 0u32), |e| {
-                    if e.fault_ring.enabled {
-                        (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
-                    } else {
-                        (0usize, 0u32)
-                    }
-                });
-            live_reg = Some((uuid, f.pci_device_id, fault_ring_cpu, fault_ring_size));
+            let fault_ring =
+                live_gv100_uvm_fault_ring((*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id));
+            live_reg = Some((uuid, f.pci_device_id, fault_ring));
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
@@ -2794,21 +2820,23 @@ pub(crate) unsafe fn activate_runtime(
             }
         }
 
-        if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)) = live_reg {
-            let mut bar0_mapped = 0u64;
-            let mut bar0_phys = 0u64;
-            let mut bar0_bytes = 0u64;
-            let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
-            crate::uvm_interface_ffi::register_live_gv100(
-                gpu_id,
-                uuid,
-                pci_device_id,
-                clamped_vram,
-                nv_rs_pci_pdev(pci) as usize,
-                bar0_mapped as usize,
-                fault_ring_cpu,
-                fault_ring_size,
-            );
+        if let Some((uuid, pci_device_id, fault_ring)) = live_reg {
+            if let Some((fault_ring_cpu, fault_ring_size)) = fault_ring {
+                let mut bar0_mapped = 0u64;
+                let mut bar0_phys = 0u64;
+                let mut bar0_bytes = 0u64;
+                let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
+                crate::uvm_interface_ffi::register_live_gv100(
+                    gpu_id,
+                    uuid,
+                    pci_device_id,
+                    clamped_vram,
+                    nv_rs_pci_pdev(pci) as usize,
+                    bar0_mapped as usize,
+                    fault_ring_cpu,
+                    fault_ring_size,
+                );
+            }
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
     }
