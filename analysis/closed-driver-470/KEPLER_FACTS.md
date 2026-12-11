@@ -330,8 +330,37 @@ the maximum GMMU VA size right by 20.
 `match` is exhaustive, so a Kepler arm has to be added. The evidence says Kepler needs
 its own variant, not a reuse of Ver1.
 
-### 4.1 The 470 UVM's per-architecture HAL init
+### 4.1 The Kepler page-table entry format
 
+`make_pde_kepler` and `make_pte_kepler` in the 470 UVM build the entries
+(`Kepler470UvmKeplerPageTables.java`).
+
+**PDE** — `make_pde_kepler(out, a, b)` takes two source descriptors, each a
+64-bit address and a 32-bit page-size field, and folds them into one 8-byte
+entry:
+
+| Page-size field | Entry |
+|---|---|
+| `9` (64 KiB) | `((addr_a >> 12) << 4) \| 0x800000002 \| (((addr_b >> 12) << 0x24) & 0x1ffffff000000000) \| 0x600000000` |
+| `0xa` (128 KiB) | `(((addr_a >> 12) << 4) & 0x1ffffff0) \| 0x800000001 \| (((addr_b >> 12) << 0x24) & 0x1ffffff000000000) \| 0x500000000` |
+| anything else (sparse) | `0x800000000`, plus bit `0x22` when the second descriptor is present |
+
+So a Kepler PDE holds **two** physical frame numbers — one at bit 4, one at
+bit `0x24` — which is how a 64 or 128 KiB page is backed by more than one
+4 KiB frame.
+
+**PTE** — `make_pte_kepler(size, addr, read_only, device)`:
+
+| Page-size field | Entry |
+|---|---|
+| `9` (64 KiB) | `(addr >> 12) << 4`, bit `0x22`, bit 32 (`0x500000000`), and bit 0 (writable) or bit 2 (read-only) |
+| `0xa` (128 KiB) | `(addr >> 12) << 4`, bit 32 (`BTS 0x20`), and bit 0 / bit 2 |
+| otherwise (small page) | `(addr >> 12) << 4` masked to `0x1ffffff0`, the frame's upper bits shifted left by `0x1d`, the size kind (`size & 7`) in the same shift, and bit 33 |
+
+with bit 63 set for a read-only mapping, and the "device" variant dropping
+the flag bits (`CMOVZ` back to the plain address).
+
+### 4.2 The 470 UVM's per-architecture HAL init
 `nvidia-uvm.ko` exports one `uvm_hal_<arch>_arch_init_properties` per
 architecture, and the 470 module's are present for Kepler, Maxwell, Pascal,
 Volta, Turing and Ampere:
