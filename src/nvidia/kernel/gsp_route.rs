@@ -3355,6 +3355,7 @@ fn map_dma_ga10x(
             pages,
             gpu_cacheable,
             shared,
+            pte_kind,
             ..
         } => {
             let Ok((kind, read_only, volatile)) =
@@ -3364,7 +3365,7 @@ fn map_dma_ga10x(
                     kind_override,
                     true,
                     gpu_cacheable,
-                    0,
+                    pte_kind,
                     dma_pte_kind,
                 )
             else {
@@ -8347,7 +8348,7 @@ mod tests {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
                         assert!(add(Mirror { gpu, owner, client, parent: client, object, class, ..EMPTY }));
-                        let result = pre(&mut node, &mut NoEngine, owner, 0x2a, &mut top, &mut params, &mut []);
+                        let result = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
                         drop_client(gpu, client);
                         result
                     })
