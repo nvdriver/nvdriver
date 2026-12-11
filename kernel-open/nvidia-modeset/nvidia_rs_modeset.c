@@ -687,6 +687,7 @@ struct nv_rs_kms_head_state {
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
+	bool hw_output_10bpc;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head NVDisplay CRC32 DMA notifier (clc37dcrcnotif.h / nvkms-dma.c). */
 	struct nv_rs_modeset_dma_buf crc_notifier_buf;
@@ -3058,7 +3059,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
-	bool needs_modeset, cursor_changed, will_flip;
+	bool want_10bpc, needs_modeset, cursor_changed, will_flip;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -3102,16 +3103,21 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_handle_id = 0;
 		hs->hw_cursor_w = 0;
 		hs->hw_fb_format = 0;
+		hs->hw_output_10bpc = false;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 		return idle_ok ? 0 : -EBUSY;
 	}
 
+	/* Keep HDMI at 24bpp (BPP_24_444) because kms_enable_hdmi_gsp() does not
+	 * configure HDMI Deep Color / GCP yet; sending BPP_30_444 over an 8bpc
+	 * HDMI link scrambles 10bpc FBs like AB30. */
+	want_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format) &&
+		     (commit->connector_type != NV_RS_KMS_CONN_HDMI);
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
 	needs_modeset = !hs->hw_active ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
-			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
+			(want_10bpc != hs->hw_output_10bpc);
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
@@ -3130,7 +3136,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
 		bool is_c67d_plus = dev->caps.core_channel_class >= 0xc67dU;
-		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
+		bool is_10bpc = want_10bpc;
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
 		u32 pclk_hi = (u32)((pclk_hz >> 31) & 0xfULL);
@@ -3303,6 +3309,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_sor_proto = sor_proto;
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
+		hs->hw_output_10bpc = is_10bpc;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 	} else if (cursor_changed) {

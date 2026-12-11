@@ -138,6 +138,9 @@ endif
 ifeq ($(shell grep -q 'dma_buf_attach_revocable' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE
 endif
+ifeq ($(shell grep -q 'dma_buf_vmap_unlocked' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED
+endif
 ifeq ($(shell grep -q 'enum dma_resv_usage' $(srctree)/include/linux/dma-resv.h 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMA_RESV_USAGE
 endif

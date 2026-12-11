@@ -15,8 +15,16 @@ MOCK = r'''
 #include <stdlib.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define __iomem
+#define __force
+#define GFP_KERNEL 0
+#define U64_MAX UINT64_MAX
+#define ALIGN(x, a) (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
+#define PAGE_SIZE 4096ULL
+#define PAGE_ALIGN(addr) ALIGN((addr), PAGE_SIZE)
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
+#define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
@@ -30,12 +38,37 @@ typedef uint64_t u64;
 #define NV_RS_GEM_DMABUF 2
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
-struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { struct drm_gem_object *obj[4]; };
+struct dma_buf_ops { int (*vmap)(void); };
+struct dma_buf { size_t size; const struct dma_buf_ops *ops; };
+struct dma_buf_attachment { struct dma_buf *dmabuf; };
+struct drm_gem_object { u64 size; int refs; struct dma_buf_attachment *import_attach; };
+struct drm_device;
+struct drm_framebuffer { struct drm_device *dev; struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt; };
-struct nv_rs_drm_device { u64 modifiers[8]; };
+struct nv_rs_kms_device {
+    int fail_alloc;
+    int no_vidmem;
+    int no_ctxdma;
+    int fail_ioremap;
+    int active_allocs;
+    int total_allocs;
+    int total_frees;
+};
+struct nv_rs_kms_memory {
+    u64 size;
+    u64 bar1_phys;
+    u32 rm_ctxdma_handle;
+    void *kmap_addr;
+    unsigned char is_vidmem;
+    unsigned char no_scanout;
+};
+struct nv_rs_drm_device {
+    struct nv_rs_kms_device *kms_dev;
+    struct { u32 window_channel_class; } caps;
+    u64 modifiers[8];
+};
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
 struct drm_plane { int type; };
@@ -46,12 +79,47 @@ typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
+#define for_each_sg(sgl, sg, nents, i) for ((i) = 0, (sg) = (sgl); (i) < (nents); (i)++, (sg)++)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
-#define drm_framebuffer_init(dev, fb, funcs) 0
-#define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
-#define drm_atomic_get_new_crtc_state(s, c) (&(s)->crtc)
-#define drm_atomic_helper_check_plane_state(...) 0
+#define drm_framebuffer_init(dev_, fb_, funcs_) (((fb_)->dev = (dev_)), 0)
+#define drm_framebuffer_cleanup(fb_) ((void)(fb_))
+static int mock_iomap_token = 1;
+static void *ioremap_wc(u64 phys, u64 size) {
+    (void)size;
+    return phys == 0xdeadULL ? NULL : &mock_iomap_token;
+}
+static struct nv_rs_kms_memory *mock_alloc_memory(struct nv_rs_kms_device *dev, u64 size,
+                                                  unsigned char bl, unsigned char comp, u32 flags) {
+    (void)bl; (void)comp; (void)flags;
+    if (!dev || dev->fail_alloc)
+        return NULL;
+    struct nv_rs_kms_memory *mem = calloc(1, sizeof(*mem));
+    assert(mem != NULL);
+    mem->size = size;
+    mem->is_vidmem = dev->no_vidmem ? 0 : 1;
+    mem->no_scanout = 0;
+    mem->bar1_phys = dev->fail_ioremap ? 0xdeadULL : 0x100000ULL;
+    mem->rm_ctxdma_handle = dev->no_ctxdma ? 0 : 0xcafeU;
+    dev->active_allocs++;
+    dev->total_allocs++;
+    return mem;
+}
+static void mock_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
+    assert(dev != NULL);
+    assert(mem != NULL);
+    assert(dev->active_allocs > 0);
+    dev->active_allocs--;
+    dev->total_frees++;
+    free(mem);
+}
+static const struct {
+    struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *, u64, unsigned char, unsigned char, u32);
+    void (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+} nv_kms = {
+    .alloc_memory = mock_alloc_memory,
+    .free_memory = mock_free_memory,
+};
 static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, u32 id) {
     if (!id || id > ARRAY_SIZE(file->objects) || !file->objects[id - 1]) return NULL;
     struct drm_gem_object *obj = &file->objects[id - 1]->base;
@@ -59,24 +127,50 @@ static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, u32 i
     return obj;
 }
 static void drm_gem_object_put(struct drm_gem_object *obj) { assert(obj->refs > 0); obj->refs--; }
+#define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
+#define drm_atomic_get_new_crtc_state(s, c) (&(s)->crtc)
+#define drm_atomic_helper_check_plane_state(...) 0
 '''
 CASES = r'''
-static void check(unsigned int planes, unsigned int segments, u64 first_len, u64 size,
-                  bool imported, int register_error, int scanout_error) {
-    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
+static int mock_dummy_vmap(void) { return 0; }
+static const struct dma_buf_ops mock_vmap_ops = {.vmap = mock_dummy_vmap};
+static const struct dma_buf_ops mock_no_vmap_ops = {.vmap = NULL};
+
+static void check_ex(u32 win_cls, struct nv_rs_kms_device *kms_dev,
+                     unsigned int planes, unsigned int segments,
+                     u64 first_len, u64 second_len, u64 size,
+                     bool imported, u64 modifier, u32 pitch,
+                     int register_error, int scanout_error, bool expect_staging) {
+    struct drm_device dev = {
+        .nv = {
+            .kms_dev = kms_dev,
+            .caps = { .window_channel_class = win_cls },
+            .modifiers = {0, 0x0300000000000010ULL, DRM_FORMAT_MOD_INVALID},
+        },
+    };
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
-    struct scatterlist sg = {.len = first_len};
-    struct sg_table sgt = {.nents = segments, .sgl = &sg};
+    struct scatterlist sgs[2] = {{.len = first_len}, {.len = second_len}};
+    struct sg_table sgt = {.nents = segments, .sgl = sgs};
+    struct dma_buf dmabuf = {.size = size, .ops = (pitch == 268) ? &mock_no_vmap_ops : &mock_vmap_ops};
+    struct dma_buf_attachment attach = {.dmabuf = &dmabuf};
     struct nv_rs_gem_object native = {.base.size = 8192};
-    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt};
+    struct nv_rs_gem_object buf = {
+        .base = {.size = size, .import_attach = imported ? &attach : NULL},
+        .kind = imported ? NV_RS_GEM_DMABUF : 0,
+        .import_sgt = &sgt,
+    };
     struct drm_file file = { .objects = {&native, &buf} };
-    struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
-                                   .handles = {planes == 1 ? 2 : 1, 2}, .pitches = {256, 256}};
+    struct drm_mode_fb_cmd2 cmd = {
+        .width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+        .handles = {planes == 1 ? 2 : 1, 2}, .pitches = {pitch, pitch},
+        .modifier = {modifier, modifier},
+    };
     struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     if (register_error) {
         assert(fb == ERR_PTR(register_error));
     } else {
         assert((intptr_t)fb > 0);
+        assert((to_nv_fb(fb)->prime_staging_mem != NULL) == expect_staging);
         nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
         struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
@@ -84,12 +178,22 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
         state.plane.fb = NULL;
         assert(nv_rs_plane_atomic_check(&plane, &state) == 0);
-        for (unsigned int i = 0; i < planes; i++) drm_gem_object_put(fb->obj[i]);
-        free(fb);
+        nv_rs_fb_destroy(fb);
     }
+    if (kms_dev)
+        assert(kms_dev->active_allocs == 0);
     assert(!native.base.refs && !buf.base.refs);
 }
+static void check(unsigned int planes, unsigned int segments, u64 first_len, u64 size,
+                  bool imported, int register_error, int scanout_error) {
+    check_ex(0xc97eU, NULL, planes, segments, first_len, segments > 1 ? size : 0,
+             size, imported, DRM_FORMAT_MOD_LINEAR, 256,
+             register_error, scanout_error, false);
+}
 int main(void) {
+    struct nv_rs_kms_device kms = {0};
+
+    /* Baseline checks without staging kms_dev */
     check(1, 2, 4096, 8192, true, 0, -EINVAL);
     check(2, 2, 4096, 8192, true, 0, -EINVAL);
     check(1, 1, 4096, 8192, true, -EINVAL, 0);
@@ -97,6 +201,505 @@ int main(void) {
     check(1, 1, 8192, 8192, true, 0, 0);
     check(1, 0, 0, 8192, false, 0, 0);
     check(2, 1, 4096, 4096, true, -EINVAL, 0);
+
+    /* Multi-SG total DMA size check: 4096 + 2048 < 8192 must fail registration. */
+    check_ex(0xc97eU, &kms, 1, 2, 4096, 2048, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, -EINVAL, 0, false);
+
+    /* Ada (0xc77e) without staging rejects nents=1 sysmem DMA-BUF scanout; with staging accepts both nents=1 and nents=2. */
+    check_ex(0xc77eU, NULL, 1, 1, 8192, 0, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    check_ex(0xc77eU, &kms, 1, 1, 8192, 0, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, 0, true);
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, 0, true);
+
+    /* Blackwell (0xc97e) keeps nents=1 zero-copy and stages nents=2 linear (including non-64B source pitch). */
+    check_ex(0xc97eU, &kms, 1, 1, 8192, 0, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, 0, false);
+    check_ex(0xc97eU, &kms, 1, 2, 4096, 4220, 8316, true, DRM_FORMAT_MOD_LINEAR, 260, 0, 0, true);
+
+    /* Non-linear modifier, multi-plane, or missing dma_buf_ops.vmap cannot use linear staging. */
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, 0x0300000000000010ULL, 256, 0, -EINVAL, false);
+    check_ex(0xc77eU, &kms, 2, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4504, 8600, true, DRM_FORMAT_MOD_LINEAR, 268, 0, -EINVAL, false);
+
+    /* Staging failure paths fall back cleanly without leaking kms_mem. */
+    kms.fail_alloc = 1;
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    kms.fail_alloc = 0;
+
+    kms.no_vidmem = 1;
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    kms.no_vidmem = 0;
+
+    kms.no_ctxdma = 1;
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    /* Blackwell (0xc97e) does not need rm_ctxdma_handle for staging vidmem. */
+    check_ex(0xc97eU, &kms, 1, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, 0, true);
+    kms.no_ctxdma = 0;
+
+    kms.fail_ioremap = 1;
+    check_ex(0xc77eU, &kms, 1, 2, 4096, 4096, 8192, true, DRM_FORMAT_MOD_LINEAR, 256, 0, -EINVAL, false);
+    kms.fail_ioremap = 0;
+
+    assert(kms.total_allocs == kms.total_frees && kms.total_allocs > 0);
+}
+'''
+
+
+STAGING_MOCK = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __iomem
+#define __force
+#define NV_RS_HAVE_LINUX_IOSYS_MAP_H 1
+#define NV_RS_HAVE_DMA_BUF_VMAP_UNLOCKED 1
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define DMA_FROM_DEVICE 2
+#define ERESTARTSYS 512
+#define NV_RS_GEM_DMABUF 1
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define check_mul_overflow __builtin_mul_overflow
+#define check_add_overflow __builtin_add_overflow
+#define min_t(type, x, y) ((type)(x) < (type)(y) ? (type)(x) : (type)(y))
+#define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, v) (*(volatile typeof(x) *)&(x) = (v))
+#define wmb() __sync_synchronize()
+#define pr_warn_ratelimited(...) ((void)0)
+#define usleep_range(a, b) ((void)(a), (void)(b))
+#define memcpy_toio(dst, src, len) memcpy((dst), (src), (len))
+#define memcpy_fromio(dst, src, len) memcpy((dst), (src), (len))
+
+struct mutex { int unused; };
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+
+struct iosys_map {
+    union {
+        void *vaddr_iomem;
+        void *vaddr;
+    };
+    bool is_iomem;
+};
+#define IOSYS_MAP_INIT_VADDR(v) ((struct iosys_map){ .vaddr = (v), .is_iomem = false })
+
+struct dma_fence {
+    int error;
+};
+static void dma_fence_set_error(struct dma_fence *f, int err) { f->error = err; }
+
+struct drm_pending_event {
+    struct dma_fence *fence;
+};
+struct drm_pending_vblank_event {
+    struct drm_pending_event base;
+    int canceled;
+    int armed;
+    int sent;
+};
+
+struct dma_buf {
+    size_t size;
+    void *backing;
+    int fail_vmap;
+    int null_vmap;
+    int vmap_calls;
+    int vunmap_calls;
+    int begin_cpu_calls;
+    int end_cpu_calls;
+    int begin_cpu_fail_count;
+    int begin_cpu_err;
+};
+struct dma_buf_attachment { struct dma_buf *dmabuf; };
+struct scatterlist { u64 dma_addr; };
+struct sg_table { unsigned int nents; struct scatterlist *sgl; };
+#define sg_dma_address(sg) ((sg)->dma_addr)
+
+struct drm_gem_object {
+    u64 size;
+    struct dma_buf_attachment *import_attach;
+};
+struct nv_rs_kms_memory {
+    u64 size;
+    void *kmap_addr;
+};
+struct nv_rs_gem_object {
+    struct drm_gem_object base;
+    int kind;
+    struct nv_rs_kms_memory *kms_mem;
+    struct sg_table *import_sgt;
+};
+struct drm_format_info { u32 format; };
+struct drm_device;
+struct drm_framebuffer {
+    struct drm_device *dev;
+    u32 width, height;
+    u32 pitches[4], offsets[4];
+    u64 modifier;
+    const struct drm_format_info *format;
+    int refs;
+};
+static void drm_framebuffer_get(struct drm_framebuffer *fb) { fb->refs++; }
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refs > 0); fb->refs--; }
+
+struct drm_plane_state {
+    struct drm_framebuffer *fb;
+    struct dma_fence *fence;
+    int crtc_x, crtc_y;
+    unsigned int crtc_w, crtc_h;
+    bool visible;
+};
+struct drm_plane {
+    struct drm_plane_state *state;
+};
+struct drm_display_mode {
+    u32 clock, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+};
+struct drm_crtc_state {
+    bool active;
+    bool async_flip;
+    bool needs_modeset;
+    struct drm_display_mode adjusted_mode;
+    struct drm_pending_vblank_event *event;
+};
+struct drm_crtc {
+    struct drm_device *dev;
+    struct drm_plane *primary;
+    struct drm_plane *cursor;
+};
+struct drm_connector_state { struct drm_crtc *crtc; };
+struct drm_connector { struct drm_connector_state *state; };
+struct nv_rs_kms_connector_info { u32 dpy_id, type, sor_index; };
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    struct nv_rs_kms_connector_info info;
+};
+struct nv_rs_kms_mode_timings {
+    u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+};
+struct nv_rs_kms_head_commit {
+    u32 head, enable, tearing, dpy_id, connector_type, sor_index;
+    struct nv_rs_kms_mode_timings mode;
+    u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u64 fb_modifier, primary_dma_addr;
+    struct nv_rs_kms_memory *primary_mem;
+    struct nv_rs_kms_memory *cursor_mem;
+    int cursor_x, cursor_y;
+    unsigned int cursor_w, cursor_h;
+};
+struct nv_rs_kms_device {
+    int commit_calls;
+    int commit_rc;
+    struct nv_rs_kms_head_commit last_commit;
+};
+static bool nv_rs_drm_exiting;
+struct nv_rs_drm_device {
+    struct nv_rs_kms_device *kms_dev;
+    u32 num_connectors;
+    bool removing;
+    struct nv_rs_drm_connector connectors[1];
+};
+struct drm_device {
+    struct nv_rs_drm_device nv;
+    int event_lock;
+    int vblank_on_calls;
+    int vblank_off_calls;
+    int vblank_avail;
+    int unplugged;
+};
+static bool drm_dev_is_unplugged(const struct drm_device *dev) {
+    return dev->unplugged != 0;
+}
+typedef struct {
+    struct drm_crtc_state *crtc_state;
+    struct drm_plane_state *new_primary;
+    struct drm_plane_state *new_cursor;
+} nv_rs_drm_atomic_state_t;
+
+#define to_nv_drm_dev(dev) (&(dev)->nv)
+#define to_nv_crtc(crtc) container_of(crtc, struct nv_rs_drm_crtc, base)
+#define to_nv_fb(fb) container_of(fb, struct nv_rs_drm_fb, base)
+
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s,
+                                                            struct drm_crtc *c) {
+    (void)c;
+    return s->crtc_state;
+}
+static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_state_t *s,
+                                                              struct drm_plane *p) {
+    if (s->new_primary && p && p->state == s->new_primary)
+        return s->new_primary;
+    if (s->new_cursor && p && p->state == s->new_cursor)
+        return s->new_cursor;
+    return NULL;
+}
+static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *cs) {
+    return cs->needs_modeset;
+}
+static int drm_gem_plane_helper_prepare_fb(struct drm_plane *p, struct drm_plane_state *st) {
+    (void)p; (void)st;
+    return 0;
+}
+static int dma_buf_vmap_unlocked(struct dma_buf *db, struct iosys_map *map) {
+    db->vmap_calls++;
+    if (db->fail_vmap)
+        return db->fail_vmap;
+    map->is_iomem = false;
+    map->vaddr = db->null_vmap ? NULL : db->backing;
+    return 0;
+}
+static void dma_buf_vunmap_unlocked(struct dma_buf *db, struct iosys_map *map) {
+    db->vunmap_calls++;
+    map->vaddr = NULL;
+}
+static int dma_buf_begin_cpu_access(struct dma_buf *db, int dir) {
+    (void)dir;
+    db->begin_cpu_calls++;
+    if (db->begin_cpu_fail_count > 0) {
+        db->begin_cpu_fail_count--;
+        return db->begin_cpu_err;
+    }
+    return 0;
+}
+static int dma_buf_end_cpu_access(struct dma_buf *db, int dir) {
+    (void)dir;
+    db->end_cpu_calls++;
+    return 0;
+}
+static void drm_crtc_vblank_on(struct drm_crtc *crtc) {
+    crtc->dev->vblank_on_calls++;
+    crtc->dev->vblank_avail = 1;
+}
+static void drm_crtc_vblank_off(struct drm_crtc *crtc) {
+    crtc->dev->vblank_off_calls++;
+    crtc->dev->vblank_avail = 0;
+}
+static int drm_crtc_vblank_get(struct drm_crtc *crtc) {
+    return crtc->dev->vblank_avail ? 0 : -EINVAL;
+}
+static void drm_crtc_arm_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e) {
+    (void)crtc;
+    e->armed++;
+}
+static void drm_crtc_send_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e) {
+    (void)crtc;
+    e->sent++;
+}
+static int mock_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *c) {
+    dev->commit_calls++;
+    dev->last_commit = *c;
+    return dev->commit_rc;
+}
+static const struct {
+    int (*commit_head)(struct nv_rs_kms_device *, const struct nv_rs_kms_head_commit *);
+} nv_kms = {
+    .commit_head = mock_commit_head,
+};
+'''
+
+STAGING_CASES = r'''
+struct test_fb_bundle {
+    u8 src_pixels[256 * 4];
+    u8 dst_pixels[256 * 4];
+    struct dma_buf dmabuf;
+    struct dma_buf_attachment attach;
+    struct nv_rs_kms_memory staging_mem;
+    struct nv_rs_gem_object gem;
+    struct drm_format_info fmt;
+    struct nv_rs_drm_fb fb;
+};
+
+static void init_bundle(struct test_fb_bundle *b, struct drm_device *dev, u8 fill) {
+    memset(b, 0, sizeof(*b));
+    memset(b->src_pixels, fill, sizeof(b->src_pixels));
+    b->dmabuf.size = sizeof(b->src_pixels);
+    b->dmabuf.backing = b->src_pixels;
+    b->attach.dmabuf = &b->dmabuf;
+    b->staging_mem.size = sizeof(b->dst_pixels);
+    b->staging_mem.kmap_addr = b->dst_pixels;
+    b->gem.base.size = sizeof(b->src_pixels);
+    b->gem.base.import_attach = &b->attach;
+    b->gem.kind = NV_RS_GEM_DMABUF;
+    b->fmt.format = 0x34325258U;
+    b->fb.base.dev = dev;
+    b->fb.base.width = 64;
+    b->fb.base.height = 4;
+    b->fb.base.pitches[0] = 256;
+    b->fb.base.format = &b->fmt;
+    b->fb.base.refs = 1;
+    b->fb.nv_gem = &b->gem;
+    b->fb.prime_staging_mem = &b->staging_mem;
+    b->fb.prime_staging_pitch = 256;
+    b->fb.prime_staging_row_bytes = 256;
+}
+
+int main(void) {
+    struct nv_rs_kms_device kms = {0};
+    struct drm_device dev = { .nv = { .kms_dev = &kms, .num_connectors = 0 } };
+    struct drm_plane primary = {0}, cursor = {0};
+    struct nv_rs_drm_crtc nv_crtc = {
+        .base = { .dev = &dev, .primary = &primary, .cursor = &cursor },
+        .head = 0,
+    };
+    struct test_fb_bundle fb1, fb2, cur1, cur2;
+    init_bundle(&fb1, &dev, 0x11);
+    init_bundle(&fb2, &dev, 0x22);
+    init_bundle(&cur1, &dev, 0x33);
+    init_bundle(&cur2, &dev, 0x44);
+
+    /* 1. prepare_fb validates & retains vmap without touching rendering fence. */
+    struct dma_fence in_fence = {0};
+    struct nv_rs_plane_state ps_fail = { .base = { .fb = &fb1.fb.base, .fence = &in_fence } };
+    fb1.dmabuf.fail_vmap = -ENOMEM;
+    assert(nv_rs_plane_prepare_fb(&primary, &ps_fail.base) == -ENOMEM);
+    assert(!ps_fail.prime_mapped && ps_fail.base.fence == &in_fence);
+    fb1.dmabuf.fail_vmap = 0;
+
+    fb1.dmabuf.null_vmap = 1;
+    assert(nv_rs_plane_prepare_fb(&primary, &ps_fail.base) == -EINVAL);
+    assert(!ps_fail.prime_mapped && fb1.dmabuf.vmap_calls == fb1.dmabuf.vunmap_calls + 1);
+    fb1.dmabuf.null_vmap = 0;
+
+    struct nv_rs_plane_state ps1 = { .base = { .fb = &fb1.fb.base, .fence = &in_fence } };
+    struct nv_rs_plane_state cs1 = { .base = { .fb = &cur1.fb.base, .visible = true, .crtc_w = 64, .crtc_h = 4 } };
+    assert(nv_rs_plane_prepare_fb(&primary, &ps1.base) == 0);
+    assert(ps1.prime_mapped && ps1.base.fence == &in_fence);
+    assert(nv_rs_plane_prepare_fb(&cursor, &cs1.base) == 0);
+    assert(cs1.prime_mapped);
+    int fb1_vmaps_after_prepare = fb1.dmabuf.vmap_calls;
+
+    /* 2. Initial flip retries transient -EAGAIN, copies without remapping, pins hw FBs. */
+    fb1.dmabuf.begin_cpu_fail_count = 1;
+    fb1.dmabuf.begin_cpu_err = -EAGAIN;
+    primary.state = &ps1.base;
+    cursor.state = &cs1.base;
+    struct drm_pending_vblank_event ev1 = {0};
+    struct nv_rs_crtc_state crtc_st1 = { .base = { .active = true, .needs_modeset = true, .event = &ev1 } };
+    nv_rs_drm_atomic_state_t st1 = { .crtc_state = &crtc_st1.base, .new_primary = &ps1.base, .new_cursor = &cs1.base };
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st1);
+    nv_rs_crtc_atomic_enable(&nv_crtc.base, &st1);
+    assert(kms.commit_calls == 1);
+    assert(fb1.dmabuf.vmap_calls == fb1_vmaps_after_prepare);
+    assert(fb1.dmabuf.begin_cpu_calls == 2 && fb1.dmabuf.end_cpu_calls == 1);
+    assert(memcmp(fb1.dst_pixels, fb1.src_pixels, sizeof(fb1.dst_pixels)) == 0);
+    assert(memcmp(cur1.dst_pixels, cur1.src_pixels, sizeof(cur1.dst_pixels)) == 0);
+    assert(nv_crtc.hw_primary_fb == &fb1.fb.base && fb1.fb.base.refs == 2);
+    assert(nv_crtc.hw_cursor_fb == &cur1.fb.base && cur1.fb.base.refs == 2);
+    assert(ev1.sent == 1 && ev1.canceled == 0 && !crtc_st1.staging_failed && nv_crtc.vblank_on);
+
+    /* 3. Primary staging failure preserves active surface, skips commit_head, delivers event + out-fence error. */
+    struct nv_rs_plane_state ps2 = { .base = { .fb = &fb2.fb.base } };
+    assert(nv_rs_plane_prepare_fb(&primary, &ps2.base) == 0);
+    fb2.dmabuf.begin_cpu_fail_count = 10;
+    fb2.dmabuf.begin_cpu_err = -EIO;
+    primary.state = &ps2.base;
+    struct dma_fence out_f2 = {0};
+    struct drm_pending_vblank_event ev2 = {
+        .base = { .fence = &out_f2 },
+    };
+    struct nv_rs_crtc_state crtc_st2 = { .base = { .active = true, .event = &ev2 } };
+    nv_rs_drm_atomic_state_t st2 = { .crtc_state = &crtc_st2.base, .new_primary = &ps2.base };
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st2);
+    assert(kms.commit_calls == 1);
+    assert(nv_crtc.hw_primary_fb == &fb1.fb.base && fb1.fb.base.refs == 2);
+    assert(nv_crtc.hw_cursor_fb == &cur1.fb.base && cur1.fb.base.refs == 2);
+    assert(crtc_st2.retired_primary_fb == NULL && crtc_st2.staging_failed);
+    assert(ev2.armed == 1 && ev2.sent == 0 && ev2.canceled == 0);
+    assert(out_f2.error == -EIO);
+
+    /* 4. Cursor staging failure does NOT overwrite active primary staging or disable cursor. */
+    struct nv_rs_plane_state cs2 = { .base = { .fb = &cur2.fb.base, .visible = true, .crtc_w = 64, .crtc_h = 4 } };
+    assert(nv_rs_plane_prepare_fb(&cursor, &cs2.base) == 0);
+    memset(fb1.src_pixels, 0x99, sizeof(fb1.src_pixels));
+    primary.state = &ps1.base;
+    cur2.dmabuf.begin_cpu_fail_count = 10;
+    cur2.dmabuf.begin_cpu_err = -ENOMEM;
+    cursor.state = &cs2.base;
+    struct dma_fence out_f3 = {0};
+    struct drm_pending_vblank_event ev3 = {
+        .base = { .fence = &out_f3 },
+    };
+    struct nv_rs_crtc_state crtc_st3 = { .base = { .active = true, .event = &ev3 } };
+    nv_rs_drm_atomic_state_t st3 = {
+        .crtc_state = &crtc_st3.base, .new_primary = &ps1.base, .new_cursor = &cs2.base,
+    };
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st3);
+    assert(kms.commit_calls == 1);
+    assert(fb1.dst_pixels[0] == 0x11 && fb1.dst_pixels[sizeof(fb1.dst_pixels) - 1] == 0x11);
+    assert(fb1.dmabuf.begin_cpu_calls == 3 && fb1.dmabuf.end_cpu_calls == 2);
+    assert(!fb1.fb.prime_staging_valid);
+    assert(nv_crtc.hw_primary_fb == &fb1.fb.base && nv_crtc.hw_cursor_fb == &cur1.fb.base);
+    assert(ev3.armed == 1 && ev3.sent == 0 && ev3.canceled == 0);
+    assert(out_f3.error == -ENOMEM && crtc_st3.staging_failed);
+
+    /* 5. Recovery commit with fb1 retained refreshes invalidated staging + flips cursor. */
+    cur2.dmabuf.begin_cpu_fail_count = 0;
+    struct drm_pending_vblank_event ev4a = {0};
+    struct nv_rs_crtc_state crtc_st4a = { .base = { .active = true, .event = &ev4a } };
+    nv_rs_drm_atomic_state_t st4a = { .crtc_state = &crtc_st4a.base };
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st4a);
+    assert(kms.commit_calls == 2);
+    assert(memcmp(fb1.dst_pixels, fb1.src_pixels, sizeof(fb1.dst_pixels)) == 0);
+    assert(memcmp(cur2.dst_pixels, cur2.src_pixels, sizeof(cur2.dst_pixels)) == 0);
+    assert(fb1.fb.prime_staging_valid && cur2.fb.prime_staging_valid);
+    assert(nv_crtc.hw_primary_fb == &fb1.fb.base && fb1.fb.base.refs == 2);
+    assert(nv_crtc.hw_cursor_fb == &cur2.fb.base && cur2.fb.base.refs == 2);
+    assert(crtc_st4a.retired_primary_fb == NULL);
+    assert(crtc_st4a.retired_cursor_fb == &cur1.fb.base);
+    assert(ev4a.armed == 1 && ev4a.canceled == 0 && !crtc_st4a.staging_failed);
+    drm_framebuffer_put(crtc_st4a.retired_cursor_fb);
+    assert(cur1.fb.base.refs == 1);
+
+    /* 6. Subsequent primary flip to fb2 retires fb1 cleanly. */
+    fb2.dmabuf.begin_cpu_fail_count = 0;
+    primary.state = &ps2.base;
+    struct drm_pending_vblank_event ev4 = {0};
+    struct nv_rs_crtc_state crtc_st4 = { .base = { .active = true, .event = &ev4 } };
+    nv_rs_drm_atomic_state_t st4 = { .crtc_state = &crtc_st4.base, .new_primary = &ps2.base };
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st4);
+    assert(kms.commit_calls == 3);
+    assert(kms.last_commit.primary_mem == &fb2.staging_mem);
+    assert(kms.last_commit.cursor_mem == &cur2.staging_mem);
+    assert(memcmp(fb2.dst_pixels, fb2.src_pixels, sizeof(fb2.dst_pixels)) == 0);
+    assert(nv_crtc.hw_primary_fb == &fb2.fb.base && fb2.fb.base.refs == 2);
+    assert(nv_crtc.hw_cursor_fb == &cur2.fb.base && cur2.fb.base.refs == 2);
+    assert(crtc_st4.retired_primary_fb == &fb1.fb.base);
+    assert(crtc_st4.retired_cursor_fb == NULL);
+    assert(ev4.armed == 1 && ev4.canceled == 0 && !crtc_st4.staging_failed);
+    drm_framebuffer_put(crtc_st4.retired_primary_fb);
+    assert(fb1.fb.base.refs == 1);
+
+    /* 7. Failed disable during normal runtime keeps active hw FBs pinned; unplug breaks the cycle. */
+    kms.commit_rc = -EBUSY;
+    nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
+    assert(nv_crtc.hw_primary_fb == &fb2.fb.base && nv_crtc.hw_cursor_fb == &cur2.fb.base);
+    dev.unplugged = 1;
+    nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
+    assert(nv_crtc.hw_primary_fb == NULL && nv_crtc.hw_cursor_fb == NULL);
+    assert(fb2.fb.base.refs == 1 && cur2.fb.base.refs == 1);
+    /* Failed detach: staging VRAM is orphaned to kms_close_device(), never freed here. */
+    assert(fb2.fb.prime_staging_mem == NULL && cur2.fb.prime_staging_mem == NULL);
+    assert(fb2.staging_mem.size != 0 && cur2.staging_mem.size != 0);
+    kms.commit_rc = 0;
+    dev.unplugged = 0;
+
+    nv_rs_plane_cleanup_fb(&primary, &ps1.base);
+    nv_rs_plane_cleanup_fb(&primary, &ps2.base);
+    nv_rs_plane_cleanup_fb(&cursor, &cs1.base);
+    nv_rs_plane_cleanup_fb(&cursor, &cs2.base);
+    assert(!ps1.prime_mapped && !ps2.prime_mapped && !cs1.prime_mapped && !cs2.prime_mapped);
+    assert(fb1.dmabuf.vunmap_calls == 2 && fb2.dmabuf.vunmap_calls == 1);
+    assert(cur1.dmabuf.vunmap_calls == 1 && cur2.dmabuf.vunmap_calls == 1);
+    return 0;
 }
 '''
 
@@ -110,6 +713,9 @@ class ImportedFramebufferTest(unittest.TestCase):
     def test_registration_and_plane_eligibility(self):
         source = DRIVER.read_text()
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
+                     definition(source, "static void nv_rs_fb_release_staging(", "\n}"),
+                     definition(source, "static bool nv_rs_fb_setup_prime_staging(", "\n}"),
+                     definition(source, "static void nv_rs_fb_destroy(", "\n}"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
@@ -117,3 +723,28 @@ class ImportedFramebufferTest(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+    def test_prime_staging_prepare_sync_and_failure_handling(self):
+        source = DRIVER.read_text()
+        callbacks = [definition(source, "struct nv_rs_drm_crtc {", "\n};"),
+                     definition(source, "struct nv_rs_drm_fb {", "\n};"),
+                     definition(source, "#ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H\ntypedef struct iosys_map", "\nstatic void nv_rs_plane_reset(")
+                     .rsplit("\nstatic void nv_rs_plane_reset(", 1)[0],
+                     definition(source, "struct nv_rs_crtc_state {", "\nstatic void nv_rs_crtc_reset(")
+                     .rsplit("\nstatic void nv_rs_crtc_reset(", 1)[0],
+                     definition(source, "static void nv_rs_fb_orphan_staging(", "\n}"),
+                     definition(source, "static void nv_rs_crtc_release_hw_fbs(", "\n}"),
+                     definition(source, "static void nv_rs_crtc_atomic_enable(", "\n}"),
+                     definition(source, "static void nv_rs_crtc_atomic_disable(", "\n}"),
+                     definition(source, "static void nv_rs_crtc_atomic_flush(", "\n}")]
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe_staging"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                           input="\n".join([STAGING_MOCK, *callbacks, STAGING_CASES]), text=True, check=True)
+            subprocess.run([probe], cwd=directory, check=True)
+
+        commit_tail = definition(source, "static void nv_rs_atomic_commit_tail(", "\n}")
+        self.assertLess(commit_tail.index("for_each_new_crtc_in_state"),
+                        commit_tail.index("drm_atomic_helper_commit_hw_done"))
+        self.assertLess(commit_tail.index("drm_atomic_helper_wait_for_vblanks"),
+                        commit_tail.index("drm_framebuffer_put"))
