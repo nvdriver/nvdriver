@@ -3974,6 +3974,28 @@ impl FanRuntimeSlot {
         }
     }
 
+    fn pwm_source_overridden(&self, idx: usize) -> bool {
+        let override_mask = self.hw_override_applied_mask | self.hw_override_pending_mask;
+        if override_mask == 0 {
+            return false;
+        }
+        let mut sources = [
+            (
+                false,
+                false,
+                nv_rs_core::gpu::fan_cooler::PwmSource::ThermPwm,
+            );
+            nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS
+        ];
+        let mut k = 0;
+        while k < nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS {
+            let c = self.poll_cfg[k];
+            sources[k] = (c.active, c.pwm_source_resolved, c.pwm_source);
+            k += 1;
+        }
+        nv_rs_core::gpu::fan_cooler::pwm_source_has_override(&sources, override_mask, idx)
+    }
+
     fn primary_hwmon(&self) -> Option<(u32, u32, u32, bool, bool)> {
         let mut i = 0;
         while i < nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS {
@@ -4273,7 +4295,7 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
             if (active_mask & bit) != 0 {
                 slot.samples[i] = samples[i];
                 if slot.saved_boot_duty[i].is_none()
-                    && ((slot.hw_override_applied_mask | slot.hw_override_pending_mask) & bit) == 0
+                    && !slot.pwm_source_overridden(i)
                     && samples[i].pwm_valid
                 {
                     slot.saved_boot_duty[i] = Some(samples[i].level_current);

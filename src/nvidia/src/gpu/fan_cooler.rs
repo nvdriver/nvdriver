@@ -352,6 +352,31 @@ fn poll_pwm1_pending_clear(
     )
 }
 
+/// Waits for `NV_PGC6_SCI_FAN_CFG1` bit 31 (`UPDATE_TRIGGER` / pending) to clear after a
+/// matching duty readback, verifying the masked duty still equals `hi` once latched.
+fn wait_sci_fan_latched(
+    io: &mut impl RegisterIo,
+    readback: u32,
+    mask: u32,
+    hi: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), PwmWriteError> {
+    if (readback & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
+        delay_us(PWM_PENDING_POLL_DELAY_US);
+        let latched = poll_pwm1_pending_clear(
+            io,
+            NV_PGC6_SCI_FAN_CFG1,
+            PWM_PENDING_POLL_LIMIT - 1,
+            delay_us,
+        )
+        .map_err(PwmWriteError::post_write)?;
+        if (latched & mask) != (hi & mask) {
+            return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
+        }
+    }
+    Ok(())
+}
+
 /// Like [`write_pwm_duty_fxp16_16`], returning [`PwmWriteError`] so callers can distinguish
 /// pre-write failures from post-trigger failures that require rollback/recovery tracking.
 pub fn write_pwm_duty_fxp16_16_checked(
@@ -415,17 +440,19 @@ pub fn write_pwm_duty_fxp16_16_checked(
             };
             // Always restore `raw1` and verify readback after the probe write so neither a read
             // failure nor a dropped restore leaves the probe value in the shadow register.
-            let restore_ok = io.write32(NV_PGC6_SCI_FAN_CFG1, raw1).is_ok()
-                && match io.read32(NV_PGC6_SCI_FAN_CFG1) {
-                    Ok(rb) => !is_bad_reg_read(rb) && (rb & mask) == (raw1 & mask),
-                    Err(_) => false,
-                };
-            if !restore_ok {
+            let restore_rb = io
+                .write32(NV_PGC6_SCI_FAN_CFG1, raw1)
+                .ok()
+                .and_then(|()| io.read32(NV_PGC6_SCI_FAN_CFG1).ok())
+                .filter(|&rb| !is_bad_reg_read(rb) && (rb & mask) == (raw1 & mask));
+            let Some(restore_rb) = restore_rb else {
                 return Err(PwmWriteError::post_write(
                     probe_res.err().unwrap_or(NvStatus(0x0f)),
                 ));
-            }
-            return probe_res.map_err(PwmWriteError::pre_write);
+            };
+            let applied = probe_res.map_err(PwmWriteError::pre_write)?;
+            wait_sci_fan_latched(io, restore_rb, mask, hi, &mut delay_us)?;
+            return Ok(applied);
         }
         let mut cleared_trigger = false;
         if (raw1 & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
@@ -463,19 +490,7 @@ pub fn write_pwm_duty_fxp16_16_checked(
         }
         // Wait for bit 31 (`UPDATE_TRIGGER` / pending) to clear using the same bounded poll
         // budget as the non-SCI path before reporting the override as latched.
-        if (readback & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
-            delay_us(PWM_PENDING_POLL_DELAY_US);
-            let latched = poll_pwm1_pending_clear(
-                io,
-                NV_PGC6_SCI_FAN_CFG1,
-                PWM_PENDING_POLL_LIMIT - 1,
-                &mut delay_us,
-            )
-            .map_err(PwmWriteError::post_write)?;
-            if (latched & mask) != (hi & mask) {
-                return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
-            }
-        }
+        wait_sci_fan_latched(io, readback, mask, hi, &mut delay_us)?;
         return Ok(clamped);
     }
 
@@ -2163,6 +2178,42 @@ impl FanCoolerState {
     }
 }
 
+/// Returns `true` if cooler `idx`, or any other active cooler sharing the same resolved
+/// [`PwmSource`], currently has its bit set in `override_mask` (`applied | pending`).
+///
+/// Prevents telemetry baseline capture from recording an overridden PWM generator's duty
+/// as another cooler's boot duty while preserving independent capture for distinct sources.
+pub fn pwm_source_has_override(
+    sources: &[(bool, bool, PwmSource); MAX_FAN_SLOTS],
+    override_mask: u32,
+    idx: usize,
+) -> bool {
+    if idx >= MAX_FAN_SLOTS {
+        return false;
+    }
+    if (override_mask & (1u32 << idx)) != 0 {
+        return true;
+    }
+    let (active_i, resolved_i, src_i) = sources[idx];
+    if !active_i || !resolved_i {
+        return false;
+    }
+    let mut j = 0;
+    while j < MAX_FAN_SLOTS {
+        let (active_j, resolved_j, src_j) = sources[j];
+        if j != idx
+            && active_j
+            && resolved_j
+            && src_j == src_i
+            && (override_mask & (1u32 << j)) != 0
+        {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Stock `580.178.04` mask fallback for `8530`/`c531`/`8534`/`c535`:
 /// uses `super.objMask` (`+0x04`) when non-zero, otherwise falls back to legacy mask (`+0x08`).
 #[inline]
@@ -2801,6 +2852,21 @@ mod tests {
         assert!(dual.has_shared_pwm_source_conflict(0b11, 0b11, 0));
         assert!(dual.has_shared_pwm_source_conflict(0b10, 0b10, 0b01));
         assert!(!dual.has_shared_pwm_source_conflict(0b00, 0b01, 0b01));
+        // Baseline-capture guard: override on cooler 0 blocks baseline capture on cooler 1 when
+        // both share ThermPwm, clears once override clears, and never blocks distinct PmgrFan.
+        let shared_sources = [
+            (true, true, PwmSource::ThermPwm),
+            (true, true, PwmSource::ThermPwm),
+        ];
+        assert!(pwm_source_has_override(&shared_sources, 0b01, 0));
+        assert!(pwm_source_has_override(&shared_sources, 0b01, 1));
+        assert!(!pwm_source_has_override(&shared_sources, 0b00, 1));
+        let distinct_sources = [
+            (true, true, PwmSource::ThermPwm),
+            (true, true, PwmSource::PmgrFan),
+        ];
+        assert!(pwm_source_has_override(&distinct_sources, 0b01, 0));
+        assert!(!pwm_source_has_override(&distinct_sources, 0b01, 1));
         dual.coolers[1].pwm_source = PwmSource::PmgrFan;
         assert!(!dual.has_shared_pwm_source_conflict(0b11, 0b11, 0));
         assert!(!dual.has_shared_pwm_source_conflict(0b10, 0b10, 0b01));
@@ -2933,7 +2999,7 @@ mod tests {
         );
 
         // Writable SCI_FAN at same duty (50% -> hi == 540): probes shadowed write with bit 31
-        // clear, restores exact `raw1`, and returns `Ok`.
+        // clear, restores exact `raw1`, and returns `Ok` with 0 delays when no update is pending.
         io.set(NV_PGC6_SCI_FAN_CFG1, 540);
         io.clear_logs();
         let same_ok = write_pwm_duty_fxp16_16(
@@ -2943,7 +3009,7 @@ mod tests {
             0,
             FXP16_16_ONE,
             true,
-            |_| {},
+            |_| panic!("no delay expected when bit 31 is already clear"),
         )
         .unwrap();
         assert_eq!(same_ok, pct_to_fxp16_16(50));
@@ -2952,6 +3018,58 @@ mod tests {
             &[(NV_PGC6_SCI_FAN_CFG1, 541), (NV_PGC6_SCI_FAN_CFG1, 540)]
         );
         assert_eq!(io.get(NV_PGC6_SCI_FAN_CFG1), 540);
+
+        // Same-duty probe when CFG1 = UPDATE_TRIGGER | 540: waits for bit 31 to clear before
+        // returning Ok, and returns post-write TIMEOUT if bit 31 stays pending.
+        let mut same_clear = MockBar0::new();
+        same_clear
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540)
+            .push_reads(
+                NV_PGC6_SCI_FAN_CFG1,
+                &[
+                    SCI_FAN_CFG1_UPDATE_TRIGGER | 540, // initial raw1
+                    541,                               // probe readback
+                    SCI_FAN_CFG1_UPDATE_TRIGGER | 540, // restore readback (still pending)
+                    540,                               // completion poll clears bit 31
+                ],
+            );
+        let mut same_clear_delays = 0u32;
+        assert_eq!(
+            write_pwm_duty_fxp16_16(
+                &mut same_clear,
+                PwmSource::SciFan,
+                pct_to_fxp16_16(50),
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| same_clear_delays += 1,
+            ),
+            Ok(pct_to_fxp16_16(50))
+        );
+        assert_eq!(same_clear_delays, 1);
+
+        let mut same_stuck = MockBar0::new();
+        same_stuck
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540);
+        let mut same_stuck_delays = 0u32;
+        assert_eq!(
+            write_pwm_duty_fxp16_16_checked(
+                &mut same_stuck,
+                PwmSource::SciFan,
+                pct_to_fxp16_16(50),
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| same_stuck_delays += 1,
+            ),
+            Err(PwmWriteError {
+                status: NvStatus(0x65),
+                hw_may_have_changed: true,
+            })
+        );
+        assert_eq!(same_stuck_delays, PWM_PENDING_POLL_LIMIT - 1);
 
         // Priv-locked SCI_FAN (writes silently dropped by Level-2 mask, as on Quadro GV100):
         // must fail closed with pre-write INSUFFICIENT_PERMISSIONS (even when bit 31 is set)
@@ -2980,21 +3098,24 @@ mod tests {
                 hw_may_have_changed: false,
             })
         );
-        // Same-duty write on priv-locked SCI_FAN (hi == 0x2ea == 746 -> eff_duty = 0x4100 -> duty ~ 25.4%):
+        // Same-duty write on priv-locked SCI_FAN with bit 31 set must fail immediately (0 delays):
         let same_duty = read_pwm_duty_fxp16_16(&mut locked, PwmSource::SciFan, true)
             .unwrap()
             .unwrap();
         assert_eq!(
-            write_pwm_duty_fxp16_16(
+            write_pwm_duty_fxp16_16_checked(
                 &mut locked,
                 PwmSource::SciFan,
                 same_duty,
                 0,
                 FXP16_16_ONE,
                 true,
-                |_| {},
+                |_| panic!("priv-locked same-duty probe must fail immediately without polling"),
             ),
-            Err(status::INSUFFICIENT_PERMISSIONS)
+            Err(PwmWriteError {
+                status: status::INSUFFICIENT_PERMISSIONS,
+                hw_may_have_changed: false,
+            })
         );
     }
 }
