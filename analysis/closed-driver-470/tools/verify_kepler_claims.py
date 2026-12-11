@@ -11,6 +11,8 @@ Usage:
     verify_kepler_claims.py [evidence-dir]
 """
 
+import hashlib
+import json
 import pathlib
 import re
 import sys
@@ -179,6 +181,34 @@ def main(argv=None):
             failures.append(f"{expected} is missing from the Kepler HAL surface")
     print("ok  Kepler HAL surface  bus / flcn / rc / lpwr representatives present")
 
+    # 5b. The chip HAL structure's slot map: the module writes 880 slots, the
+    #     common table fills 142 of them, and Kepler overrides 32.
+    structure = re.search(
+        r"slots the module writes into the chip HAL structure: (\d+)", tables)
+    common = re.search(r"slots the common table fills: (\d+)", tables)
+    unwritten = re.search(r"common-table slots no code writes: (\d+)", tables)
+    overrides = re.search(r"slots Kepler overrides with its own body: (\d+)", tables)
+    if structure is None or common is None or unwritten is None or overrides is None:
+        failures.append("the HAL structure slot map is missing from the evidence")
+    else:
+        if int(structure.group(1)) != 880:
+            failures.append(
+                f"the HAL structure has {structure.group(1)} slots, expected 880")
+        if int(common.group(1)) != 142:
+            failures.append(
+                f"the common table fills {common.group(1)} slots, expected 142")
+        if int(unwritten.group(1)) != 0:
+            failures.append(
+                f"{unwritten.group(1)} common-table slots are never written by code")
+        if int(overrides.group(1)) != 32:
+            failures.append(
+                f"Kepler overrides {overrides.group(1)} slots, expected 32")
+        if not (structure and common and unwritten and overrides):
+            pass
+        elif (int(structure.group(1)) == 880 and int(common.group(1)) == 142
+                and int(unwritten.group(1)) == 0 and int(overrides.group(1)) == 32):
+            print("ok  HAL structure       880 slots, 142 common, 32 Kepler overrides")
+
     # 6. The 470 supported-chip table: Kepler at boot42 architecture 0x10,
     #    implementation 8 (GK208) and 6 (GK106).
     chip_table = read("Kepler470ChipTable.txt")
@@ -204,6 +234,37 @@ def main(argv=None):
         failures.append("the repository's boot0 decoder does not map 0x0e0..=0x10f to Kepler")
     else:
         print("ok  repo boot0   0x0e0..=0x10f => Kepler")
+
+    # 8. The 470's own chip-tuple fixture, with its own provenance.  It is a
+    #    separate table from a separate driver vintage, so it does not go into
+    #    the 580's `abi/hardware/chip-tuples.json`.
+    fixture = ROOT / "chip-tuples.json"
+    provenance_path = ROOT / "provenance.json"
+    if not fixture.is_file() or not provenance_path.is_file():
+        failures.append("the 470 chip-tuple fixture or its provenance is missing")
+    else:
+        data = json.loads(fixture.read_text())
+        rows = data["tuples"]
+        if len(rows) != 82 or data["size"] != 82 * 12:
+            failures.append(
+                f"the 470 chip-tuple fixture has {len(rows)} rows and size "
+                f"{data['size']}, expected 82 rows and 984 bytes")
+        kepler_rows = [(row["index"], row["architecture"], row["implementation"])
+                       for row in rows if row["architecture"] == 0x10]
+        if kepler_rows != [(24, 0x10, 8), (25, 0x10, 6)]:
+            failures.append(
+                f"the fixture's Kepler rows are {kepler_rows}, expected "
+                "[(24, 0x10, 8), (25, 0x10, 6)]")
+        provenance = json.loads(provenance_path.read_text())
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        if provenance["fixtures"].get("chip-tuples.json") != digest:
+            failures.append("the provenance's chip-tuples.json digest does not match")
+        if provenance["table"]["count"] != 82 or provenance["table"]["stride"] != 12:
+            failures.append("the provenance's table geometry is wrong")
+        if not re.fullmatch(r"[0-9a-f]{64}", provenance["original_elf_sha256"]):
+            failures.append("the provenance's original ELF digest is malformed")
+        if not failures:
+            print("ok  470 fixture  chip-tuples.json (82 rows) with matching provenance")
 
     print()
     if failures:

@@ -64,6 +64,7 @@ compile-clean.
 | `rm_syms.txt` | 38,565 unique `_nv*rm` symbol names from the module |
 | `repo_rm.txt` | 4,542 `_nv*rm` names referenced by this repo (580 vintage) |
 | `overlap.txt` | The 2,180 class names common to both |
+| `chip-tuples.json` | The 470's own chip-tuple table (82 rows), with `provenance.json` |
 | `scripts/` | Ghidra scripts that produce every value in `KEPLER_FACTS.md` |
 | `tools/` | Host-side scripts (class-table scanning, evidence extraction) |
 | `evidence/` | The raw output of each script, committed |

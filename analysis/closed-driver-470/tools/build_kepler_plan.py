@@ -113,13 +113,19 @@ DOMAIN_EVIDENCE = {
         "operations (channel alloc/destroy mem, HW state alloc, commit engine "
         "context, release channel, set channel in use, set engine context mem "
         "desc, unpark from engine, channel group enable/disable/timeslice, "
-        "set interleave level), each with its per-chip body function, its "
-        "installer and its slot in the chip's HAL structure. The 470's HAL is "
-        "name-based rather than a vtable, and the name strings resolve to "
-        "the bodies through the module's relocation table. The decision "
-        "stays unknown: the recovered surface is Kepler's, but equivalence "
-        "with the Maxwell1 reference is not established, and the group and "
-        "timeslice operations are shared with GK110 rather than GK104.",
+        "set interleave level), each with its per-chip body function and its "
+        "route into the chip HAL structure. The 470's HAL is name-based "
+        "rather than a vtable, and the name strings resolve to the bodies "
+        "through the module's relocation table. The structure is recovered "
+        "too: the chip HAL object has 880 function-pointer slots, 142 of "
+        "them filled with the implementation common to every chip, and "
+        "Kepler overrides 32 of those slots with its own bodies. Nine of "
+        "Kepler's fifo overrides are on slots with no common implementation, "
+        "which is where Kepler differs most from the generations above it. "
+        "The decision stays unknown: the recovered surface is Kepler's, but "
+        "equivalence with the Maxwell1 reference is not established, and the "
+        "group and timeslice operations are shared with GK110 rather than "
+        "GK104.",
         ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
     ),
     "power_thermal": (

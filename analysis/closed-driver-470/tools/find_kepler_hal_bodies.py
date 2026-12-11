@@ -167,6 +167,7 @@ def main(argv=None):
     starts = [f[0] for f in funcs]
     relocations = elf.relocations()
     all_strings = elf.strings()
+    strings = all_strings
 
     chip_names = {addr: text for addr, text in all_strings.items()
                   if CHIP_NAME.match(text)}
@@ -195,6 +196,11 @@ def main(argv=None):
     body_refs = collections.defaultdict(list)
     # (installer, relocation site) -> the HAL structure slot it writes.
     install_slots = {}
+    # Every `mov qword ptr [reg+slot], imm32` in the module: the slot, the
+    # function it stores, and the function that stores it.
+    writes = []
+    # The per-chip HAL name each function carries.
+    body_names = collections.defaultdict(set)
     func_by_address = collections.defaultdict(list)
     for name, stype, _shndx, value, _size in elf.symbols:
         if stype == 2 and name.startswith('_nv'):
@@ -209,6 +215,20 @@ def main(argv=None):
             if 0 <= sshndx < len(elf.sections):
                 candidates.append(elf.sections[sshndx][1][3] + addend)
             site = enclosing(funcs, starts, offset)
+            for candidate in candidates:
+                if candidate in chip_names:
+                    hits[chip_names[candidate]].append(
+                        (elf.sections[target][0], offset, rtype, site))
+                    if site:
+                        body_names[site[0]].add(chip_names[candidate])
+                    break
+                if candidate in strings and CHIP_NAME.match(strings[candidate]):
+                    break
+                for referenced in func_by_address.get(candidate, ()):
+                    if site:
+                        body_refs[referenced].append(
+                            (elf.sections[target][0], offset, site[0]))
+                    break
             if stype == 2 and sname:
                 # A call or an address-taken of a function: the target is the
                 # symbol itself (the relocation's addend is the PC bias).
@@ -216,24 +236,23 @@ def main(argv=None):
                     body_refs[sname].append((elf.sections[target][0], offset, site[0]))
                     # An installer stores the body: `mov qword ptr [reg+slot],
                     # imm32` -- the immediate's relocation is the one here.
-                    if elf.sections[target][0] == '.text':
+                    # Only an absolute 32-bit relocation is such a store; a
+                    # call's PC-relative relocation is not.
+                    if (elf.sections[target][0] == '.text'
+                            and rtype in (R_X86_64_32, R_X86_64_32S)):
                         window = elf.data[text_offset + offset - 7:text_offset + offset]
                         if len(window) == 7 and window[0] == 0x48 and window[1] == 0xc7 \
                                 and (window[2] & 0xc0) == 0x80 \
                                 and (window[2] & 0x07) != 0x04:
                             slot = struct.unpack_from('<i', window, 3)[0]
                             install_slots[(site[0], offset)] = slot
-                continue
-            for candidate in candidates:
-                if candidate in chip_names:
-                    hits[chip_names[candidate]].append(
-                        (elf.sections[target][0], offset, rtype, site))
-                    break
-                for referenced in func_by_address.get(candidate, ()):
-                    if site:
-                        body_refs[referenced].append(
-                            (elf.sections[target][0], offset, site[0]))
-                    break
+                            writes.append((slot, sname, site[0]))
+
+    # The Kepler bodies: the ones that carry a Kepler name.
+    kepler_bodies = {fn for fn, names in body_names.items()
+                     if any(CHIP_NAME.match(n).group(1).startswith(KEPLER) for n in names)}
+    kepler_writes = [(slot, body, installer) for slot, body, installer in writes
+                     if body in kepler_bodies]
 
     out.append("=== 2. Kepler HAL names, their bodies, their installers and slots ===")
     out.append("    body      = the function that carries the name string, and so")
@@ -249,22 +268,27 @@ def main(argv=None):
         detail = []
         for body in bodies:
             value, size = next((v, s) for v, s, n in funcs if n == body)
-            installs = sorted({(r[2], r[1]) for r in body_refs.get(body, ())})
-            slots = []
-            for installer, offset in installs:
-                slot = install_slots.get((installer, offset))
-                slots.append(f"{installer}" + (f" @ slot {slot:#x}" if slot is not None else ""))
-            detail.append(f"{body} @ 0x{value:x} (size {size}), installed by "
-                          f"{', '.join(slots) if slots else '(not installed; called)'}")
+            installs = sorted({(installer, slot) for slot, stored, installer in writes
+                               if stored == body})
+            install_text = ", ".join(
+                f"{installer}" + (f" @ slot {slot:#x}" if slot is not None else "")
+                for installer, slot in installs)
+            callers = sorted({r[2] for r in body_refs.get(body, ())}
+                             - {installer for installer, _ in installs})
+            detail.append(
+                f"{body} @ 0x{value:x} (size {size}), installed by "
+                f"{install_text if install_text else '(not installed)'}"
+                + (f", called by {', '.join(callers)}" if callers else ""))
         out.append(f"  {text}")
         out.append(f"    string @ 0x{addr:x}, references: {len(entries)}")
         out.append(f"    {detail[0] if detail else '(no body found)'}")
     out.append("")
 
-    out.append(f"=== 3. the per-chip table ({args.table_builder}) ===")
+    out.append(f"=== 3. the common HAL table ({args.table_builder}) ===")
     builder = next((s for s in elf.symbols if s[0] == args.table_builder), None)
     if builder is None:
         out.append(f"  {args.table_builder} not found")
+        table = {}
     else:
         value, size, shndx = builder[3], builder[4], builder[2]
         header = elf.sections[shndx][1]
@@ -288,7 +312,7 @@ def main(argv=None):
             target = sname if sname else f'{elf.sections[sshndx][0]}+{addend:#x}'
             rows[disp] = (target, svalue)
         out.append(f"  {args.table_builder} @ 0x{value:x}, size {size}")
-        out.append("  one 8-byte slot per populated chip entry")
+        out.append("  one 8-byte slot per entry of the chip HAL structure")
         for disp in sorted(rows):
             target, tvalue = rows[disp]
             out.append(f"    slot 0x{disp:03x} (index {disp // 8:3d})  ->  "
@@ -297,6 +321,27 @@ def main(argv=None):
         out.append("  the slot displacement is NOT the legacy PMC_BOOT_0 architecture")
         out.append("  value: the architecture values are multiples of 0x10, and this")
         out.append("  table's displacements are not")
+        table = {disp: target for disp, (target, _) in rows.items()}
+    out.append("")
+
+    # 4. The structure's slot map, and what Kepler overrides in it.
+    out.append("=== 4. the chip HAL structure's slot map, and Kepler's overrides ===")
+    all_slots = sorted({entry[0] for entry in writes})
+    out.append(f"  slots the module writes into the chip HAL structure: {len(all_slots)}")
+    out.append(f"  slots the common table fills: {len(table)}")
+    missing = [slot for slot in table if slot not in set(all_slots)]
+    out.append(f"  common-table slots no code writes: {len(missing)}")
+    overrides = collections.defaultdict(dict)
+    for slot, body, installer in kepler_writes:
+        overrides[slot][body] = installer
+    out.append(f"  slots Kepler overrides with its own body: {len(overrides)}")
+    out.append("")
+    out.append("  slot      common implementation   Kepler body            installer")
+    for slot in sorted(overrides):
+        common = table.get(slot, "(no common implementation)")
+        for body, installer in sorted(overrides[slot].items()):
+            names = ",".join(sorted(body_names.get(body, ())))
+            out.append(f"  0x{slot:03x}    {common:22s} {body:20s} {installer:18s} {names}")
     out.append("")
 
     destination = pathlib.Path(args.out)
