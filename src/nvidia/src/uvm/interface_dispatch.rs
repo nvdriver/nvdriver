@@ -1957,6 +1957,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         // no NVLink, so none of them is an NVLink P2P engine.
         let integrated_volta = g.gpu_arch == ARCH_VOLTA2;
         let num_ces = match g.family {
+            // A Kepler GK104 has one DMA copy engine.
+            ArchFamily::Kepler => 1,
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => 3,
             ArchFamily::Pascal => 6,
             ArchFamily::Volta if integrated_volta => 4,
@@ -3847,7 +3849,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 ///   `(0x00bb_0080, 0x00bb_0084)` (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0xb8_0000) + 0x30080/0x30084`).
 pub const fn usermode_time_bar0_offsets(family: ArchFamily) -> (u64, u64) {
     match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => (0x9400, 0x9410),
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            (0x9400, 0x9410)
+        }
         ArchFamily::Volta => (0x0081_0080, 0x0081_0084),
         ArchFamily::Turing
         | ArchFamily::Ampere

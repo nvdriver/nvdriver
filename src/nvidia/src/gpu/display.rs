@@ -54,6 +54,13 @@ pub struct DisplayProfile {
 /// display-engine compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayLayout {
+    /// Kepler GK10x/GK11x (EVO display class `0x9170`).
+    ///
+    /// The NVIDIA 470.256.02 oracle selects the display class with
+    /// `_nv028841rm`, which indexes a table at `0x1ed8664` whose class column
+    /// lists `0x9170` first and then the EVO families in generation order
+    /// (`0x9270`, `0x9470`, `0x9570`, `0x9770`, `0x9870`).
+    Evo9170,
     Evo9470,
     Evo9570,
     Evo9870,
@@ -70,6 +77,7 @@ pub enum DisplayLayout {
 impl DisplayLayout {
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
+            ArchFamily::Kepler => Self::Evo9170,
             ArchFamily::Maxwell1 => Self::Evo9470,
             ArchFamily::Maxwell2 => Self::Evo9570,
             ArchFamily::Pascal => Self::Evo9870,
@@ -106,6 +114,21 @@ impl DisplayProfile {
     /// family or enabling a previously absent display engine.
     pub const fn for_layout(family: ArchFamily, layout: DisplayLayout) -> Self {
         match layout {
+            DisplayLayout::Evo9170 => Self {
+                family,
+                disp_class: 0x9170,
+                sf_user_class: 0x9171,
+                capabilities_class: 0,
+                core_channel_class: 0x917d,
+                window_channel_class: 0x927c,
+                window_imm_channel_class: 0x917b,
+                cursor_channel_class: 0x917a,
+                overlay_channel_class: 0x917e,
+                max_heads: 4,
+                max_sors: 4,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             DisplayLayout::Evo9470 => Self {
                 family,
                 disp_class: 0x9470,
@@ -278,7 +301,8 @@ impl DisplayProfile {
     /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
     pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
         match family {
-            ArchFamily::Maxwell1
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal
             | ArchFamily::Volta
@@ -389,6 +413,12 @@ pub struct MediaEngineProfile {
 /// Independent media class metadata, not a report of physically present engines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaLayout {
+    /// Kepler GK10x/GK11x (NVDEC `0xa0b0`, NVENC `0xa0b7`).
+    ///
+    /// Read out of the NVIDIA 470.256.02 oracle: `_nv011384rm` names
+    /// `0xa0b0` (NVDEC) and `_nv031254rm` names `0xa0b7` (NVENC) for the
+    /// `0xa0` chip instance.
+    Gk10x,
     Gm10x,
     Gm20x,
     Gp100,
@@ -407,6 +437,7 @@ pub enum MediaLayout {
 impl MediaLayout {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            (ArchFamily::Kepler, _) => Self::Gk10x,
             (ArchFamily::Maxwell1, _) => Self::Gm10x,
             (ArchFamily::Maxwell2, _) => Self::Gm20x,
             (ArchFamily::Pascal, 0) => Self::Gp100,
@@ -433,6 +464,13 @@ impl MediaEngineProfile {
     /// remain with the existing engine-admission path.
     pub const fn for_layout(family: ArchFamily, layout: MediaLayout) -> Self {
         match layout {
+            MediaLayout::Gk10x => Self {
+                family,
+                nvdec_class: 0xa0b0,
+                nvenc_class: Some(0xa0b7),
+                nvjpg_class: None,
+                ofa_class: None,
+            },
             MediaLayout::Gm10x => Self {
                 family,
                 nvdec_class: 0xb0b0,

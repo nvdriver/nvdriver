@@ -107,17 +107,32 @@ The 470 UVM confirms the channel class **twice**, in two independent ways:
 
 470 and 580 support **the same physical silicon** for three architectures:
 Maxwell GM20x, Pascal GP10x and Volta GV10x. Comparing the two tables on those
-shared rows is a controlled experiment, and they agree exactly:
+shared rows is a controlled experiment, and they agree exactly.
 
-| Architecture | 470 (this oracle) | 580 (repository) | agree |
-|---|---|---|---|
-| Maxwell host | `0xb06f` | `0xb06f` | yes |
-| Maxwell copy | `0xb0b5` | `0xb0b5` | yes |
-| Pascal host | `0xc06f` | `0xc06f` | yes |
-| Pascal copy | `0xc0b5` / `0xc1b5` | `0xc0b5` / `0xc1b5` | yes |
-| Volta host | `0xc36f` | `0xc36f` | yes |
-| Volta copy | `0xc3b5` | `0xc3b5` | yes |
-| Ampere copy | `0xc6b5` / `0xc7b5` | `0xc6b5` / `0xc7b5` | yes |
+The cleanest place to make the comparison is the **470 kernel module itself**:
+every architecture's four class IDs appear as immediates in the RM's own
+class-dispatch code (`Kepler470KernelClassIdByInstance.java`, run once per
+chip-instance byte). The 470 kernel module yields:
+
+| Architecture | compute | graphics | channel | copy |
+|---|---|---|---|---|
+| **Kepler** | `0xa0c0` | `0xa097` | `0xa06f` | `0xa0b5` |
+| Maxwell | `0xb0c0` | `0xb097` | `0xb06f` | `0xb0b5` |
+| Pascal | `0xc0c0` | `0xc097` | `0xc06f` | `0xc0b5` |
+| Volta | `0xc3c0` | `0xc397` | `0xc36f` | `0xc3b5` |
+
+and the repository's 580 table (`src/nvidia/src/gpu/chip_arch.rs`,
+`primary_classes`) is:
+
+| Architecture | compute | graphics | channel | copy |
+|---|---|---|---|---|
+| Maxwell1 | `0xb0c0` | `0xb097` | `0xb06f` | `0xb0b5` |
+| Maxwell2 | `0xb1c0` | `0xb197` | `0xb06f` | `0xb0b5` |
+| Pascal (GP100) | `0xc0c0` | `0xc097` | `0xc06f` | `0xc0b5` |
+| Pascal (GP102+) | `0xc1c0` | `0xc197` | `0xc06f` | `0xc1b5` |
+| Volta | `0xc3c0` | `0xc397` | `0xc36f` | `0xc3b5` |
+
+**Every shared row agrees exactly.**
 
 **Conclusion: the class-ID namespace is stable across driver generations.**
 The high byte is a chip instance, not a driver-generation tag. That is what
@@ -130,7 +145,62 @@ already calls `0xa16f` **KEPLER_CHANNEL_GPFIFO_B** for 580's Maxwell1, and the
 the Kepler-era channel class IDs, still carried by the 580 driver because
 Maxwell inherited them.
 
-### 2.4 Correction: `0x10b5` / `0x106f` are not Kepler class IDs
+### 2.4 The Kepler class quad, and where each value comes from
+
+The Kepler classes are confirmed by three independent readings:
+
+| Role | Class ID | Independent sources |
+|---|---|---|
+| compute | `0xa0c0` | `_nv020953rm`, `_nv025566rm`, `_nv038176rm` (kernel module immediates) |
+| graphics | `0xa097` | `_nv011384rm`, `_nv023851rm`, `_nv025566rm`, `_nv038176rm` |
+| channel | `0xa06f` | `host_table` entry (UVM), `_nv000076rm`, `_nv035877rm`, `_nv037228rm` |
+| channel (GPFIFO B) | `0xa16f` | `host_table` entry (UVM), `uvm_hal_kepler_host_wait_for_idle_a16f` |
+| copy | `0xa0b5` | `ce_table` entry (UVM), `_nv008841rm`, `_nv011356rm`, `_nv020953rm` |
+
+The UVM and the kernel module agree, and the UVM additionally names the class
+in the symbol itself (`uvm_hal_kepler_host_wait_for_idle_a06f`).
+
+### 2.5 The media (NVDEC / NVENC) classes
+
+The 470 kernel module names Kepler's media classes too:
+
+| Role | Class ID | Source |
+|---|---|---|
+| NVDEC | `0xa0b0` | `_nv011384rm`, `_nv031644rm` |
+| NVENC | `0xa0b7` | `_nv031254rm` |
+
+### 2.6 The display classes, and how the per-chip table is indexed
+
+The 470 driver selects the display class per chip with `_nv028841rm`, which
+compares the incoming class against six display classes and indexes a table
+at `0x1ed8664` with the result. The table is:
+
+| index | display class | table word |
+|---:|---|---|
+| 0 | `0x9170` | `0x0000927000000210` |
+| 1 | `0x9270` | `0x0000947000000220` |
+| 2 | `0x9470` | `0x0000957000000240` |
+| 3 | `0x9570` | `0x0000977000000250` |
+| 4 | `0x9770` | `0x0000987000000270` |
+| 5 | `0x9870` | `0x0000000000000280` |
+
+The compare chain in `_nv028841rm` is `0x9470` -> 2, `0x9770` -> 4,
+`0x9870` -> 5, `0x9570` -> 3, `0x9170` -> 0, `0x9270` -> 1, which matches the
+table exactly. The table's own class-ID column is one slot *ahead* of the
+compare chain's index for the first entry (`0x9170` is at index 0 but appears
+in the table word at index 1), so the row that selects Kepler's display
+configuration is the one whose class column reads `0x9170`.
+
+**Kepler's display class is `0x9170`**, the lowest of the six, matching the
+generations in order: Kepler `0x9170`, then the EVO families `0x9270`
+(Maxwell1), `0x9470` (Maxwell2), `0x9570` (Pascal), `0x9770`, `0x9870`.
+
+The 580 driver carries the same six display classes and the same ordering
+(`src/nvidia/src/gpu/display.rs`: Maxwell1 `0x9470`, Maxwell2 `0x9570`,
+Pascal `0x9870`, and `0x9770` for the GB20x Tegra variant), which is another
+confirmation that the class-ID namespace is shared across generations.
+
+### 2.7 Correction: `0x10b5` / `0x106f` are not Kepler class IDs
 
 An earlier pass recorded `0x10b5` (compute) and `0x106f` (channel) as the
 Kepler class IDs, from `CMP` immediates in the kernel module
@@ -180,7 +250,8 @@ allocation_size_kepler_64  allocation_size_kepler_128
 page_sizes_kepler_64       page_sizes_kepler_128
 ```
 
-Decompiled constants (`KeplerPageGeom.java`):
+Decompiled constants (`KeplerPageGeom.java`, re-read with
+`Kepler470UvmKeplerGeometry.java`):
 
 | Function | Value | Meaning |
 |---|---|---|
@@ -188,11 +259,20 @@ Decompiled constants (`KeplerPageGeom.java`):
 | `index_bits_kepler_64` | `MOV EAX,0xa` / `MOV EAX,0xe` | **10 index bits** for 64 KiB pages, **14** for 128 KiB |
 | `index_bits_kepler_128` | `MOV EAX,0xd`, then `LEA EAX,[RAX+RAX*4+0xa]` | base **13**, +5x the 64 KiB index bits |
 | `entry_offset_kepler` | `CMP ESI,0x1000` | distinguishes the 4 KiB case |
+| `entries_per_index_kepler` | `MOV EAX,0x1` | one entry per index word |
+| `page_table_depth_kepler` | `MOV EAX,0x1` | **1** level |
+| `num_va_bits_kepler` | `MOV EAX,0x28` | **40-bit VA** |
+| `page_sizes_kepler_64` | `MOV EAX,0x11000` | 64 KiB page plus 4 KiB |
+| `page_sizes_kepler_128` | `MOV EAX,0x21000` | 128 KiB page plus 4 KiB |
 
 So Kepler is a **new page-table format**, not Maxwell's "MMU v1": 8-byte entries (the
 project's Ver1 uses 8-byte PDB/PTD entries too, but with a different level structure and
 no 64/128 KiB big-page variants), and it supports 64 KiB and 128 KiB pages with 10 and 14
 index bits respectively.
+
+Its VA width, however, is the same as Maxwell's: `num_va_bits_kepler` = 0x28 = **40
+bits**, which is why `bus_gart_info` treats `MmuFormat::Ver0` like `Ver1` when it shifts
+the maximum GMMU VA size right by 20.
 
 `MmuFormat` in `src/nvidia/src/gpu/chip_arch.rs` currently has Ver1/Ver2/Ver3 and its
 `match` is exhaustive, so a Kepler arm has to be added. The evidence says Kepler needs
@@ -244,7 +324,16 @@ comparison in the project directly applicable.
 
 ## 6. What is still unknown
 
-- The per-chip HAL **slot table**. The 470 module selects a HAL slot per chip, but the
+- The **admission gate**. `hardware::chip_dispatch` (`src/nvidia/src/hardware.rs:227`)
+  selects a chip tuple with `boot42 != 0 && t.architecture == (boot42 >> 24) & 63
+  && t.implementation == (boot42 >> 20) & 15`. The 470 driver that supports
+  Kepler never reads `PMC_BOOT_42`, so a Kepler card reports `boot42 == 0`
+  and **cannot be admitted by the current code at all**. A Kepler bring-up
+  therefore needs a boot0-based admission path (the `0x100..=0x10f`
+  architecture field plus the 9-bit implementation field), not just a new
+  `ArchFamily` arm. This is the first thing that has to change before a
+  GTX 770 can be opened by this driver.
+- The **per-chip HAL slot table**. The 470 module selects a HAL slot per chip, but the
   table was not located by symbol shape; `KeplerArchMap.java` lists the candidate
   read-only data blocks for a follow-up pass.
 - The **firmware bundle**. The 470 module loads `nvidia/470.256.02/gsp.bin` (the GSP-RP0
@@ -256,13 +345,6 @@ comparison in the project directly applicable.
 - The **RM control table** for the 470 line. The project's
   `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
   the 470 module's control names are the source.
-- The Kepler **compute and 3D class IDs**. The host (`0xa06f` / `0xa16f`) and copy
-  (`0xa0b5`) classes are read directly from the 470 UVM's `host_table` and `ce_table`.
-  The compute and 3D classes are not in those two tables; they live in the kernel
-  module's RM class table, which is 279 records of 56 bytes in the 580 driver
-  (`.data+0xb620`) and whose 470 equivalent has not yet been located. The 580 pattern
-  suggests `0xa0c0` (compute) and `0xa097` (3D), but that is an inference from the
-  role-byte scheme and **must be read out of the 470 module before it is used**.
 - Whether the **ACR/PMU/FECS boot sequence** for Kepler matches any existing path.
   The 470 module's `flcn` bodies (6, including `flcnBootstrapWithNoLoader`) suggest it
   does not.

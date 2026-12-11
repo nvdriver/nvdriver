@@ -70,9 +70,15 @@ impl BootId {
     }
 }
 
-/// GPU architecture families supported by `nvdriver` (Maxwell–Blackwell + 620.70.06 Rubin).
+/// GPU architecture families supported by `nvdriver` (Kepler–Blackwell + 620.70.06 Rubin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchFamily {
+    /// Kepler GK10x/GK11x (GTX 770, GTX 680, GTX 780 Ti).
+    ///
+    /// Decoded from the legacy `PMC_BOOT_0` architecture field (`0x100..=0x10f`):
+    /// the 470.256.02 driver has **no `PMC_BOOT_42`** reference at all, so the
+    /// boot42 path cannot identify a Kepler chip.
+    Kepler,
     Maxwell1,
     Maxwell2,
     Pascal,
@@ -89,6 +95,10 @@ pub enum ArchFamily {
 
 impl ArchFamily {
     /// Maps the 6-bit `PMC_BOOT_42` architecture field (`0x11..=0x1c`) to its family.
+    ///
+    /// Kepler is absent by construction: the 470 driver that supports it never
+    /// reads `PMC_BOOT_42`. Use [`Self::from_boot0_arch`] for a pre-`PMC_BOOT_42`
+    /// chip.
     pub const fn from_boot42_arch(arch: u32) -> Option<Self> {
         match arch {
             0x11 => Some(Self::Maxwell1),
@@ -106,20 +116,46 @@ impl ArchFamily {
         }
     }
 
+    /// Maps the 9-bit legacy `PMC_BOOT_0` architecture field to its family.
+    ///
+    /// The 470.256.02 driver compares the architecture against `0x100` in 23
+    /// distinct sites to select the Kepler implementation, which is one nibble
+    /// below Maxwell1's `0x110`. Every later family keeps the same encoding,
+    /// so the whole ladder is decoded here.
+    pub const fn from_boot0_arch(arch: u32) -> Option<Self> {
+        match arch {
+            0x100..=0x10f => Some(Self::Kepler),
+            0x110..=0x11f => Some(Self::Maxwell1),
+            0x120..=0x12f => Some(Self::Maxwell2),
+            0x130..=0x13f => Some(Self::Pascal),
+            // GV100 (0x140) and the Tegra194 integrated GV11B (0x150).
+            0x140..=0x15f => Some(Self::Volta),
+            0x160..=0x16f => Some(Self::Turing),
+            0x170..=0x17f => Some(Self::Ampere),
+            0x180..=0x18f => Some(Self::Hopper),
+            0x190..=0x19f => Some(Self::Ada),
+            0x1a0..=0x1af => Some(Self::Blackwell1),
+            0x1b0..=0x1bf => Some(Self::Blackwell2),
+            0x1c0..=0x1cf => Some(Self::Rubin),
+            _ => None,
+        }
+    }
+
     /// GMMU page-table format version for this architecture family.
     pub const fn mmu_format(self) -> MmuFormat {
         match self {
+            Self::Kepler => MmuFormat::Ver0,
             Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
             Self::Pascal | Self::Volta | Self::Turing | Self::Ampere | Self::Ada => MmuFormat::Ver2,
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin => MmuFormat::Ver3,
         }
     }
 
-    /// Returns `true` for pre-GSP architectures (Maxwell, Pascal, Volta).
+    /// Returns `true` for pre-GSP architectures (Kepler, Maxwell, Pascal, Volta).
     pub const fn is_pre_gsp(self) -> bool {
         matches!(
             self,
-            Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
+            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
         )
     }
 
@@ -239,6 +275,13 @@ impl GspSingleMsiPolicy {
 /// GPU MMU page-table format version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmuFormat {
+    /// Kepler (8-byte entries, 64 KiB / 128 KiB big pages).
+    ///
+    /// The 470.256.02 UVM module carries a dedicated Kepler page-table
+    /// implementation (`entry_size_kepler` = 8 bytes, `index_bits_kepler_64`
+    /// = 10, `index_bits_kepler_128` = 13 + 5 x the 64 KiB index bits), so
+    /// this is a distinct format and not a reuse of Maxwell's `Ver1`.
+    Ver0,
     /// Maxwell (2-level PDE/PTE).
     Ver1,
     /// Pascal / Volta / Turing / Ampere / Ada (5-level 49-bit VA).
@@ -272,6 +315,10 @@ pub struct ChipProfile {
 }
 
 /// Exact `_nv000100rm` GPFIFO channel class recognition for NVIDIA 580.178.04.
+///
+/// `0xa06f` and `0xa16f` are the Kepler-era channel classes (`GPFIFO A` and
+/// `GPFIFO B`); Maxwell inherited them, and the 470.256.02 Kepler target
+/// uses them directly.
 pub const fn is_gpfifo_class(class_id: u16) -> bool {
     matches!(
         class_id,
@@ -290,10 +337,22 @@ pub const fn is_gpfifo_class(class_id: u16) -> bool {
 }
 
 /// Exact `_nv039713rm` DMA Copy Engine class recognition for NVIDIA 580.178.04.
+///
+/// `0xa0b5` is the Kepler copy class, read out of the 470.256.02 oracle.
 pub const fn is_copy_engine_class(class_id: u16) -> bool {
     matches!(
         class_id,
-        0xb0b5 | 0xc0b5 | 0xc1b5 | 0xc3b5 | 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5
+        0xa0b5
+            | 0xb0b5
+            | 0xc0b5
+            | 0xc1b5
+            | 0xc3b5
+            | 0xc5b5
+            | 0xc6b5
+            | 0xc7b5
+            | 0xc8b5
+            | 0xc9b5
+            | 0xcab5
     )
 }
 
@@ -320,8 +379,16 @@ impl PrimaryClasses {
 
 /// Select only the existing primary class metadata. The chip-admission,
 /// firmware and physical qualification policies remain unchanged.
+///
+/// The Kepler row is read out of the NVIDIA 470.256.02 oracle, whose kernel
+/// module and UVM module agree on it (see
+/// `analysis/closed-driver-470/KEPLER_FACTS.md` section 2.4). The class-ID
+/// namespace is stable across driver generations: the low byte is the engine
+/// role and the high byte is the chip instance, so the 470 Kepler IDs are the
+/// same values the 580 driver carries for the architectures they share.
 pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
     match (family, boot42_impl) {
+        (ArchFamily::Kepler, _) => PrimaryClasses::new(0xa0c0, 0xa097, 0xa06f, 0xa0b5),
         (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),
         (ArchFamily::Pascal, 0) => PrimaryClasses::new(0xc0c0, 0xc097, 0xc06f, 0xc0b5),
@@ -355,7 +422,9 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
     let classes = primary_classes(family, boot42_impl);
     let usermode_class = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -623,6 +692,110 @@ mod tests {
 
         let gb20b = profile_for(0x1b, 0xb).unwrap();
         assert!(gb20b.gsp_supported && !gb20b.gsp_default);
+    }
+
+    #[test]
+    fn kepler_class_ids_match_the_470_oracle() {
+        // The NVIDIA 470.256.02 oracle names Kepler's classes in its kernel
+        // module (`nvidia.ko`) and its UVM module (`nvidia-uvm.ko`); both
+        // agree, and the UVM additionally spells the channel class into the
+        // symbol name (`uvm_hal_kepler_host_wait_for_idle_a06f`).  See
+        // `analysis/closed-driver-470/KEPLER_FACTS.md` section 2.4.
+        let classes = primary_classes(ArchFamily::Kepler, 0);
+        assert_eq!(classes.compute, 0xa0c0);
+        assert_eq!(classes.graphics, 0xa097);
+        assert_eq!(classes.channel, 0xa06f);
+        assert_eq!(classes.copy, 0xa0b5);
+
+        // The predicates must accept Kepler's classes.
+        assert!(is_gpfifo_class(0xa06f));
+        assert!(is_gpfifo_class(0xa16f));
+        assert!(is_copy_engine_class(0xa0b5));
+
+        // The class-ID namespace is shared across driver generations: the
+        // 470 and 580 tables agree exactly on the architectures both
+        // support, so Kepler's IDs are usable as-is.
+        assert_eq!(
+            primary_classes(ArchFamily::Maxwell1, 0),
+            PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5)
+        );
+        assert_eq!(
+            primary_classes(ArchFamily::Pascal, 0),
+            PrimaryClasses::new(0xc0c0, 0xc097, 0xc06f, 0xc0b5)
+        );
+        assert_eq!(
+            primary_classes(ArchFamily::Volta, 0),
+            PrimaryClasses::new(0xc3c0, 0xc397, 0xc36f, 0xc3b5)
+        );
+    }
+
+    #[test]
+    fn kepler_uvm_classes_come_from_the_470_uvm_tables() {
+        // The 470 UVM's `host_table` entry is `0xa06f` and its `ce_table`
+        // entry is `0xa0b5`; the compute class `0xa0c0` comes from the
+        // kernel module's class dispatch.  Kepler has no access-counter
+        // buffers, like Maxwell and Pascal.
+        assert_eq!(
+            crate::uvm::interface_abi::arch_uvm_classes(ArchFamily::Kepler),
+            (0xa06f, 0xa0b5, 0xa0c0, 0)
+        );
+    }
+
+    #[test]
+    fn kepler_mmu_geometry_matches_the_470_uvm() {
+        // `num_va_bits_kepler` = 0x28 (40), `entry_size_kepler` = 8 bytes,
+        // `page_table_depth_kepler` = 1, `index_bits_kepler_64` = 0xa (64 KiB
+        // pages) / 0xe (128 KiB pages), `index_bits_kepler_128` = 0xd + 5 x
+        // the 64 KiB index bits.  Read from the 470.256.02 UVM module.
+        use crate::gpu::cpu_rm_info::{
+            bus_gart_info, BUS_INFO_INDEX_GPU_GART_SIZE, BUS_INFO_INDEX_GPU_GART_SIZE_HI,
+        };
+        assert_eq!(ArchFamily::Kepler.mmu_format(), MmuFormat::Ver0);
+        // A 40-bit VA is 1 MiB << 20, so the GART size is 1 TiB: the low word
+        // carries the MiB count (1 << 20) and the high word is 0.
+        assert_eq!(
+            bus_gart_info(BUS_INFO_INDEX_GPU_GART_SIZE, Some(ArchFamily::Kepler)),
+            Some(1 << 20)
+        );
+        assert_eq!(
+            bus_gart_info(BUS_INFO_INDEX_GPU_GART_SIZE_HI, Some(ArchFamily::Kepler)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn kepler_boot0_arch_decodes_without_pmc_boot_42() {
+        // The 470 driver that supports Kepler never reads `PMC_BOOT_42`, so
+        // the boot0 architecture field (`0x100..=0x10f`) is the only way to
+        // identify the chip.
+        assert_eq!(ArchFamily::from_boot0_arch(0x100), Some(ArchFamily::Kepler));
+        assert_eq!(ArchFamily::from_boot0_arch(0x10f), Some(ArchFamily::Kepler));
+        assert_eq!(
+            ArchFamily::from_boot0_arch(0x110),
+            Some(ArchFamily::Maxwell1)
+        );
+        assert_eq!(ArchFamily::from_boot0_arch(0x0ff), None);
+
+        // `PMC_BOOT_42` cannot name a Kepler chip: the 470 driver has no
+        // reference to that register at all.
+        assert_eq!(ArchFamily::from_boot42_arch(0x10), None);
+
+        // Kepler is pre-GSP: the 470 module carries no GMCAPI / GSP-RM.
+        assert!(ArchFamily::Kepler.is_pre_gsp());
+        assert!(!ArchFamily::Kepler.uses_gsp_rm());
+
+        // Kepler has its own page-table format: 8-byte entries with 64 KiB
+        // and 128 KiB big pages, which is neither Maxwell's `Ver1` nor
+        // Pascal's `Ver2`.
+        assert_eq!(ArchFamily::Kepler.mmu_format(), MmuFormat::Ver0);
+        assert_ne!(
+            ArchFamily::Kepler.mmu_format(),
+            ArchFamily::Maxwell1.mmu_format()
+        );
+        assert_ne!(
+            ArchFamily::Kepler.mmu_format(),
+            ArchFamily::Pascal.mmu_format()
+        );
     }
 
     #[test]

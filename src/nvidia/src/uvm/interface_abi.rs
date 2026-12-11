@@ -387,7 +387,7 @@ pub const fn uvm_class_profile(family: ArchFamily, implementation: u32) -> UvmCl
         implementation,
     );
     let access = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 0,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => 0,
         ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => 2,
         _ => 1,
     };
@@ -416,19 +416,10 @@ pub const fn arch_uvm_classes_for_chip(
 /// Exact per-chip UVM class lookup from raw `NV_PMC_BOOT_0` (`boot0`).
 pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
     let arch = (boot0 >> 20) & 0x1ff;
-    let family = match arch {
-        0x110..=0x11f => ArchFamily::Maxwell1,
-        0x120..=0x12f => ArchFamily::Maxwell2,
-        0x130..=0x13f => ArchFamily::Pascal,
-        // GV100 (0x140) and the Tegra194 integrated GV11B (0x150, `boot42_arch` 0x15).
-        0x140..=0x15f => ArchFamily::Volta,
-        0x160..=0x16f => ArchFamily::Turing,
-        0x170..=0x17f => ArchFamily::Ampere,
-        0x180..=0x18f => ArchFamily::Hopper,
-        0x190..=0x19f => ArchFamily::Ada,
-        0x1a0..=0x1af => ArchFamily::Blackwell1,
-        0x1b0..=0x1bf => ArchFamily::Blackwell2,
-        _ => ArchFamily::Volta,
+    // The arch ladder lives in one place: `ArchFamily::from_boot0_arch`.
+    let family = match ArchFamily::from_boot0_arch(arch) {
+        Some(family) => family,
+        None => ArchFamily::Volta,
     };
     arch_uvm_classes_for_chip(family, arch & 0x1f0, arch & 0x0f)
 }
