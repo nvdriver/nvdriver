@@ -167,11 +167,6 @@ def main(argv=None):
     else:
         print("ok  470 Kepler HAL table @ 0x851f10")
 
-    if "0x100..=0x10f => Some(Self::Kepler)" not in repo:
-        failures.append("the repository's boot0 decoder does not map 0x100..=0x10f to Kepler")
-    else:
-        print("ok  repo boot0   0x100..=0x10f => Kepler")
-
     if "0x10 => Some(Self::Kepler)" not in repo:
         failures.append("the repository's boot42 decoder does not map 0x10 to Kepler")
     else:
@@ -186,7 +181,22 @@ def main(argv=None):
             f"the 470 chip table's Kepler rows are {kepler_rows}, expected ['6', '8']"
         )
     else:
-        print("ok  470 chip table  arch 0x10 impl 6, 8 (GK106, GK208)")
+        print("ok  470 chip table  arch 0x10 impl 6, 8 (GK104, GK208)")
+
+    # 6. The three Kepler architecture values: GK100, GK110 and GK200 sit at
+    #    chip-tuple architectures 0x0e, 0x0f and 0x10, and the legacy boot0
+    #    field carries the same family value scaled by 16.
+    if "0x0e..=0x10 => Some(Self::Kepler)" not in repo:
+        failures.append(
+            "the repository's boot42 decoder does not map 0x0e..=0x10 to Kepler"
+        )
+    else:
+        print("ok  repo boot42  0x0e..=0x10 => Kepler (GK100/GK110/GK200)")
+
+    if "0x0e0..=0x10f => Some(Self::Kepler)" not in repo:
+        failures.append("the repository's boot0 decoder does not map 0x0e0..=0x10f to Kepler")
+    else:
+        print("ok  repo boot0   0x0e0..=0x10f => Kepler")
 
     print()
     if failures:

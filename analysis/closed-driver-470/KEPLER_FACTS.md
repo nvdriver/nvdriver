@@ -100,9 +100,9 @@ rows are:
 
 | architecture | implementation | chip |
 |---|---|---|
-| `0x0e` | 4, 6, 7 | Fermi GF10x |
-| `0x0f` | 0, 1, 2 | Fermi GF11x |
-| **`0x10`** | **8, 6** | **GK208, GK106 (Kepler)** |
+| `0x0e` | 4, 6, 7 | GK100 (Kepler) |
+| `0x0f` | 0, 1, 2 | GK110 (Kepler) |
+| **`0x10`** | **8, 6** | **GK208 / GK104 (Kepler)** |
 | `0x11` | 7, 8 | GM107, GM108 (Maxwell1) |
 | `0x12` | 0, 4, 6 | GM20x (Maxwell2) |
 | `0x13` | 0, 2, 4, 6, 7, 8 | GP10x (Pascal) |
@@ -110,21 +110,60 @@ rows are:
 | `0x16` | 2, 4, 6, 7, 8 | TU10x (Turing) |
 | `0x17` | 0, 2, 3, 4, 6, 7, f | GA10x (Ampere) |
 
-**This is the important consequence: the `PMC_BOOT_42` architecture numbering
-of the 470 line is identical to the 580's for every family both support**, with
-Kepler at `0x10`, one step below Maxwell1's `0x11`.  So:
+### 1.4 The architecture table, from NVIDIA's own constants
 
-- the admission path is **not** a new mechanism.  It is the existing
+The 470 UVM source names the RM's architecture enumeration
+(`kernel/nvidia-uvm/ctrl2080mc.h`) and chains it in `uvm_hal.c`:
+
+```
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GK100  0xE0   (no parent -- the root)
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GK110  0xF0   .parent_id = GK100
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GK200  0x100  .parent_id = GK110
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GM000  0x110  .parent_id = GK200  (Maxwell)
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GM200  0x120  .parent_id = GM000  (Maxwell2)
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GP100  0x130  .parent_id = GM200  (Pascal)
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GV100  0x140  .parent_id = GP100  (Volta)
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_TU100  0x160  .parent_id = GV100  (Turing)
+NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GA100  0x170  .parent_id = TU100  (Ampere)
+```
+
+The RM constants are the chip-tuple architecture values **scaled by 16**, which
+ties the two encodings together exactly:
+
+| family | `PMC_BOOT_42` arch | legacy `PMC_BOOT_0` arch | RM constant |
+|---|---|---|---|
+| GK100 (Kepler) | `0x0e` | `0x0e0` | `0xE0` |
+| GK110 (Kepler) | `0x0f` | `0x0f0` | `0xF0` |
+| GK200 (Kepler) | `0x10` | `0x100` | `0x100` |
+| GM000 (Maxwell1) | `0x11` | `0x110` | `0x110` |
+| GM200 (Maxwell2) | `0x12` | `0x120` | `0x120` |
+| GP100 (Pascal) | `0x13` | `0x130` | `0x130` |
+| GV100 (Volta) | `0x14` | `0x140` | `0x140` |
+| TU100 (Turing) | `0x16` | `0x160` | `0x160` |
+| GA100 (Ampere) | `0x17` | `0x170` | `0x170` |
+
+**Correction to an earlier reading of this document.** The `0x0e` and `0x0f`
+rows of the chip table were first read as "Fermi GF10x / GF11x".  They are in
+fact **GK100 and GK110**: the two other Kepler architectures.  Kepler
+therefore occupies **three** architecture values (`0x0e`, `0x0f`, `0x10`), all
+below Maxwell1, and the 470's numbering for every family the 580 also
+supports is identical to the 580's.
+
+**Consequences.**
+
+- The admission path is **not** a new mechanism.  It is the existing
   `(architecture, implementation, soc)` gate with the 470's 82-row table, the
-  same shape as this repository's 580 `CHIPS` table;
-- the legacy `PMC_BOOT_0` architecture field carries the same value scaled by
-  16, so boot0 `0x100..=0x10f` and boot42 `0x10` name the same family.  Both
-  decoders are in `ArchFamily` (`from_boot42_arch`, `from_boot0_arch`).
+  same shape as this repository's 580 `CHIPS` table.
+- The legacy `PMC_BOOT_0` architecture field carries the same family value
+  scaled by 16, so boot0 `0x0e0..=0x10f` and boot42 `0x0e..=0x10` name the
+  same family.  Both decoders are in `ArchFamily` (`from_boot42_arch`,
+  `from_boot0_arch`).
 
-This correction came from another contributor's independent REA of the same
-470 driver (`s-b-repo/nvdriver`,
+The first half of this correction came from another contributor's independent
+REA of the same 470 driver (`s-b-repo/nvdriver`,
 `reports/kepler-gk208-470-class-and-arch-REA.md`), which also confirms every
-class ID derived here; see `FORK_SURVEY.md`.
+class ID derived here; see `FORK_SURVEY.md`.  The second half came from
+NVIDIA's own architecture constants in the 470 UVM source.
 
 ## 2. RM class IDs
 
@@ -246,6 +285,37 @@ So the channel and copy class IDs derived from the binary are the ones NVIDIA
 itself calls `KEPLER_*`, which settles the family assignment independently of
 the role-byte argument.  (The compute, 3D, NVDEC and NVENC classes are not
 among the UVM's headers, because the UVM does not use them.)
+
+### 2.4a The class-ID inheritance chains, from NVIDIA's own source
+
+The 470 UVM source's `uvm_hal.c` links every class to its parent, which
+gives the whole hierarchy in NVIDIA's own words.  **Kepler is the root of both
+chains**, and every later generation inherits from it:
+
+```
+Channel (GPFIFO)                     DMA copy
+KEPLER_CHANNEL_GPFIFO_A  0x0000A06F   (root)   KEPLER_DMA_COPY_A        0x0000A0B5   (root)
+  .parent_id = KEPLER_CHANNEL_GPFIFO_A              .parent_id = KEPLER_DMA_COPY_A
+  0x0000A16F                                 0x0000B0B5
+MAXWELL_CHANNEL_GPFIFO_A 0x0000B06F               .parent_id = MAXWELL_DMA_COPY_A
+  .parent_id = KEPLER_CHANNEL_GPFIFO_B             0x0000C0B5
+PASCAL_CHANNEL_GPFIFO_A  0x0000C06F                 .parent_id = MAXWELL_DMA_COPY_A
+  .parent_id = MAXWELL_CHANNEL_GPFIFO_A             0x0000C1B5
+VOLTA_CHANNEL_GPFIFO_A   0x0000C36F                 .parent_id = PASCAL_DMA_COPY_A
+  .parent_id = PASCAL_CHANNEL_GPFIFO_A              0x0000C3B5
+TURING_CHANNEL_GPFIFO_A  0x0000C46F                 .parent_id = VOLTA_DMA_COPY_A
+  .parent_id = VOLTA_CHANNEL_GPFIFO_A               0x0000C5B5
+AMPERE_CHANNEL_GPFIFO_A  0x0000C56F                 .parent_id = TURING_DMA_COPY_A
+  .parent_id = TURING_CHANNEL_GPFIFO_A              0x0000C6B5
+                                                    .parent_id = AMPERE_DMA_COPY_A
+                                                     0x0000C7B5
+```
+
+Every value in this repository's 580 `primary_classes` table appears in these
+two chains, and the class-ID derivation in section 2.3 is confirmed end to
+end: **Kepler is not a special case, it is the base of the entire class
+hierarchy**, and Maxwell1's copy class (`0xb0b5`) literally declares
+`KEPLER_DMA_COPY_A` as its parent.
 
 ### 2.5 The media (NVDEC / NVENC) classes
 
@@ -532,17 +602,48 @@ nv_put_firmware        nv_get_firmware        nv_firmware_path
 nv_is_rm_firmware_active     rm_firmware_active (module parameter)
 ```
 
-**Consequence for a Kepler target.** In the 580 line the falcon microcode
-travels inside the kernel object, and this repository recovers it with
-`tools/extract_gv100_firmware.py` and loads it with `request_firmware`.
-**That route does not exist in the 470 line.** A Kepler target needs the
-falcon microcode from the *userspace* driver package, which is a different
-dependency and, for a clean-room driver, a proprietary blob that has to be
-either shipped alongside or re-derived.
+**Correction: the per-chip firmware is *not* in the kernel object and *not*
+in `gsp.bin` -- it is in the standard per-chip firmware directory.** The 470
+driver installs it at **`/lib/firmware/nvidia/gk20a/`** (`GK20A` is NVIDIA's
+name for the GK104 / GTX 770 family), as zstd-compressed per-chip files:
 
-This is the same "the driver needs the blob once to prime itself" dependency
-that #1125's GTX 750 Ti result shows on Maxwell, but it arrives through a
-different channel.
+| File | Compressed | Decompressed | What it is |
+|---|---:|---:|---|
+| `fecs_inst.bin.zst` | 8,064 | 15,356 | FECS falcon instructions |
+| `fecs_data.bin.zst` | 411 | 1,920 | FECS falcon data |
+| `gpccs_inst.bin.zst` | 4,267 | 8,171 | GPCCS falcon instructions |
+| `gpccs_data.bin.zst` | 468 | 1,800 | GPCCS falcon data |
+| `sw_method_init.bin.zst` | 2,232 | 10,304 | PMU software-method init table |
+| `sw_bundle_init.bin.zst` | 1,515 | 6,696 | PMU bundle init |
+| `sw_ctx.bin.zst` | 995 | 4,464 | PMU context image |
+| `sw_nonctx.bin.zst` | 525 | 1,360 | PMU non-context image |
+
+The instruction images begin `d0 00 10 00` (FECS) and `d0 00 08 00`
+(GPCCS), the NVIDIA Falcon ucode signature.
+
+**This is the same mechanism the 580 line uses**, and the same layout: the 580
+driver installs `/lib/firmware/nvidia/<chip>/{acr,gr}/...`, and the 470 driver
+installs `/lib/firmware/nvidia/gk20a/...`.  So the "the driver needs NVIDIA's
+firmware blobs" dependency that #1125's GTX 750 Ti result shows on Maxwell
+applies to Kepler too -- but it is **not a new kind of dependency**, and the
+firmware is not a blocker: the files are present, named, and digestable.
+
+Two corrections to the earlier text of this section:
+
+- The 470 kernel module's `nv_put_firmware` / `nv_get_firmware` are **not** a
+  userspace-push interface.  NVIDIA's own 470 source (`kernel/nvidia/nv.c`)
+  shows they are thin wrappers over the Linux `request_firmware` /
+  `release_firmware` API, and `nv_firmware_path` handles only
+  `NV_FIRMWARE_GSP` and `NV_FIRMWARE_GSP_LOG`; the module declares
+  `MODULE_FIRMWARE("nvidia/470.256.02/gsp.bin")` and nothing else.  So the
+  kernel module never requests the per-chip images.
+- The per-chip images are therefore loaded by the **userspace** driver, and
+  the channel by which they reach the RM's falcon HAL is still to be
+  established.  What matters for a clean-room driver is that the images exist
+  at a known path with known names.
+
+The 470 `.run`'s own `firmware/` directory holds only `gsp.bin`; the per-chip
+directories are installed separately under `/lib/firmware/nvidia/`.
 
 ## 7. What is still unknown
 
