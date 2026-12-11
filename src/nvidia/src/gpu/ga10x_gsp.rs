@@ -591,6 +591,34 @@ pub struct Fwsec {
     pub interface: u32,
 }
 
+/// Exact original VBIOS input regions selected by the validated V3
+/// descriptor. Diagnostic use only; no DMA bytes or signature selection.
+pub fn fwsec_v3_sources<'a>(rom: &'a [u8], f: &Fwsec) -> Result<[&'a [u8]; 2]> {
+    let sig_bytes = f
+        .ucode
+        .sig_count
+        .checked_mul(FWSEC_SIG_BYTES)
+        .ok_or(Error::Truncated)?;
+    if f.rom_image_len == 0 || sig_bytes == 0 {
+        return Err(Error::BadLayout);
+    }
+    Ok([
+        span(rom, f.rom_image as usize, f.rom_image_len as usize)?,
+        span(rom, f.rom_sigs as usize, sig_bytes as usize)?,
+    ])
+}
+
+/// Exact original V2 code and data regions, before DMEM patching or padding.
+pub fn fwsec_v2_sources<'a>(rom: &'a [u8], f: &FwsecV2) -> Result<[&'a [u8]; 2]> {
+    if f.imem_size == 0 || f.dmem_size == 0 {
+        return Err(Error::BadLayout);
+    }
+    Ok([
+        span(rom, f.rom_code as usize, f.imem_size as usize)?,
+        span(rom, f.rom_data as usize, f.dmem_size as usize)?,
+    ])
+}
+
 pub const FWSEC_SIG_BYTES: u32 = 96 * 4;
 pub const FWSEC_CMD_FRTS: u32 = 0x15;
 pub const FWSEC_CMD_SB: u32 = 0x19;
@@ -3224,6 +3252,47 @@ mod tests {
     }
 
     #[test]
+    fn fwsec_provenance_regions_are_exact_and_bounded() {
+        let mut rom = [0u8; 1024];
+        for (i, byte) in rom.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let mut v2 = FwsecV2 {
+            rom_code: 8,
+            rom_data: 33,
+            imem_size: 16,
+            dmem_size: 12,
+            ..Default::default()
+        };
+        assert_eq!(
+            fwsec_v2_sources(&rom, &v2).unwrap(),
+            [&rom[8..24], &rom[33..45]]
+        );
+        v2.rom_data = 1020;
+        assert!(fwsec_v2_sources(&rom, &v2).is_err());
+        v2.dmem_size = 0;
+        assert!(fwsec_v2_sources(&rom, &v2).is_err());
+        let mut v3 = Fwsec {
+            rom_image: 16,
+            rom_image_len: 64,
+            rom_sigs: 128,
+            ucode: HsUcode {
+                sig_count: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            fwsec_v3_sources(&rom, &v3).unwrap(),
+            [&rom[16..80], &rom[128..896]]
+        );
+        v3.ucode.sig_count = u32::MAX;
+        assert!(fwsec_v3_sources(&rom, &v3).is_err());
+        v3.ucode.sig_count = 3;
+        assert!(fwsec_v3_sources(&rom, &v3).is_err());
+    }
+
+    #[test]
     fn fwsec_is_found_and_bounded() {
         let rom = rom_with_fwsec();
         let v = find_fwsec(&rom).unwrap();
@@ -5252,8 +5321,15 @@ mod tests {
         );
         // the kernel sends it at boot on GA100 before the class DB sync, which then decides the exposed engines
         let glue = include_str!("../../kernel/ga10x.rs");
-        assert!(glue.contains("self.ce_pce_lce_update();"));
-        assert!(glue.contains("self.mem.ce_class_db = ga100"));
+        assert!(glue.contains("Stage::CopyPceLce => self.ce_pce_lce_update(),"));
+        assert!(glue.contains("self.mem.ce_class_db = copy != CopySetup::Legacy;"));
+        let plan = include_str!("gsp_runtime_plan.rs");
+        assert!(plan.contains("provider(Stage::CopyPceLce)?;"));
+        assert!(plan.contains("provider(Stage::CopyClassDatabase)?;"));
+        assert!(
+            plan.find("provider(Stage::CopyPceLce)?;").unwrap()
+                < plan.find("provider(Stage::CopyClassDatabase)?;").unwrap()
+        );
     }
 
     #[test]

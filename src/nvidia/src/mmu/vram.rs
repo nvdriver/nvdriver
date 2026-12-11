@@ -1590,9 +1590,9 @@ mod tests {
         let glue = include_str!("../../kernel/ga10x_mem.rs");
         assert!(glue.contains("nv_rs_core::mmu::vram::kernel_side_bytes(heap, ga100)"));
         let gpu = include_str!("../../kernel/ga10x.rs");
-        assert!(gpu.contains("self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], ga100)?;"));
-        assert!(gpu.contains(
-            "p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0"
-        ));
+        assert!(gpu.contains("self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1], copy == CopySetup::Ga100ClassDatabase)?;"));
+        let plan = include_str!("../gpu/gsp_runtime_plan.rs");
+        assert!(plan.contains("p.family == ArchFamily::Ampere && p.boot42_impl == 0"));
+        assert!(plan.contains("_ if ga100 => CopySetup::Ga100ClassDatabase"));
     }
 }
