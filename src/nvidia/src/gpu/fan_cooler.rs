@@ -11,7 +11,7 @@
 //! - `NV_THERM_PWM0/1` (`0x0002_00d8` / `0x0002_00dc`): PWM source `3` (`THERM_PWM`), 13-bit `[12:0]`
 //! - `NV_PGC6_SCI_FAN_CFG0/1` (`0x0011_8f10` / `0x0011_8f14`): PWM source `10` (`SCI_FAN`), 13-bit `[12:0]`
 //!   (used by Quadro GV100 DCB GPIO pin 16 when `outHwEnum == 0` and `SCI_FAN_CFG0[27] == 1`;
-//!   `_nv051592rm` / `_nv051335rm` / `_nv051340rm`)
+//!   `_nv051586rm` / `_nv051329rm` / `_nv051334rm`)
 //! - `PWM1` read bit 31 = `SETTING_NEW_PENDING` (`0` = done); write bit 30 = `SETTING_NEW_TRIGGER`
 //!   (for `SCI_FAN`, bit 31 of `SCI_FAN_CFG1` is both pending and trigger)
 //! - `NV_THERM_FAN_TACH` (`0x0002_0350`): `[18:0]` 19-bit period @ 1 MHz, `[26:25]` window log2 (0..3)
@@ -38,14 +38,14 @@ pub const NV_THERM_PWM0: u32 = 0x0002_00d8;
 pub const NV_THERM_PWM1: u32 = 0x0002_00dc;
 
 /// `NV_PGC6_SCI_FAN_CFG0` / `NV_PGC6_SCI_FAN_CFG1` (PWM source `10` = `RM_PMU_PMGR_PWM_SOURCE_SCI_FAN`,
-/// 13-bit `[12:0]`, `_nv051335rm` / `_nv051340rm` / `_nv051592rm`).
+/// 13-bit `[12:0]`, `_nv051329rm` / `_nv051334rm` / `_nv051586rm`).
 pub const NV_PGC6_SCI_FAN_CFG0: u32 = 0x0011_8f10;
 pub const NV_PGC6_SCI_FAN_CFG1: u32 = 0x0011_8f14;
-/// `NV_PGC6_SCI_FAN_CFG0` bit 27 (`ENABLE`, checked by `_nv051592rm` on GPIO pin 16).
+/// `NV_PGC6_SCI_FAN_CFG0` bit 27 (`ENABLE`, checked by `_nv051586rm` on GPIO pin 16).
 pub const SCI_FAN_CFG0_ENABLE: u32 = 1 << 27;
-/// `NV_PGC6_SCI_FAN_CFG1` bit 31 (`UPDATE_TRIGGER` / pending, `_nv051335rm` / `_nv051340rm`).
+/// `NV_PGC6_SCI_FAN_CFG1` bit 31 (`UPDATE_TRIGGER` / pending, `_nv051329rm` / `_nv051334rm`).
 pub const SCI_FAN_CFG1_UPDATE_TRIGGER: u32 = 1 << 31;
-/// Physical GPIO pin wired to `SCI_FAN` on Volta/GV100 (`_nv051592rm` `cmp $0x10`).
+/// Physical GPIO pin wired to `SCI_FAN` on Volta/GV100 (`_nv051586rm` `cmp $0x10`).
 pub const SCI_FAN_GPIO_PIN: u8 = 16;
 
 /// `NV_THERM_FAN_TACH` (Pascal/Volta tachometer register, `_nv059078rm`).
@@ -124,7 +124,7 @@ pub enum PwmSource {
     /// `RM_PMU_PMGR_PWM_SOURCE_THERM_PWM` (`outHwEnum = 0x5e`, `0x200d8`/`0x200dc`).
     ThermPwm = 3,
     /// `RM_PMU_PMGR_PWM_SOURCE_SCI_FAN` (`pin 16, outHwEnum = 0x00, SCI_FAN_CFG0[27] = 1`,
-    /// `0x118f10`/`0x118f14`, `_nv051592rm`).
+    /// `0x118f10`/`0x118f14`, `_nv051586rm`).
     SciFan = 10,
 }
 
@@ -413,7 +413,7 @@ pub fn write_pwm_duty_fxp16_16_checked(
         (((u64::from(period) * u64::from(eff_duty)) + 0x8000) >> 16).min(u64::from(period)) as u32;
 
     if source == PwmSource::SciFan {
-        // Exact `_nv051340rm` (`934f80..935060`) SCI_FAN sequence: if bit 31 (`UPDATE_TRIGGER`)
+        // Exact `_nv051334rm` (`0x933450..0x933560`) SCI_FAN sequence: if bit 31 (`UPDATE_TRIGGER`)
         // is already set on `SCI_FAN_CFG1`, clear bit 31 first, then write `SCI_FAN_CFG0` and
         // `SCI_FAN_CFG1 | UPDATE_TRIGGER`.
         let raw1 = io
@@ -537,7 +537,7 @@ pub struct VbiosCoolerEntry {
     pub scaling: u16,
     pub offset: u16,
     pub gpio_pin: u8,
-    /// True when the DCB GPIO entry matches `_nv051592rm`'s `SCI_FAN` precondition
+    /// True when the DCB GPIO entry matches `_nv051586rm`'s `SCI_FAN` precondition
     /// (`pin == 16 && off_enable != 0 && on_enable != 0`).
     pub gpio_sci_fan_eligible: bool,
     pub pwm_source: PwmSource,
@@ -852,7 +852,7 @@ impl VbiosFanConfig {
 
     /// Resolves any cooler whose DCB GPIO entry did not directly carry an `outHwEnum`
     /// by inspecting `NV_GPIO_OUTPUT_CNTL(pin)` (`0xd610 + 4 * pin`, `[7:0]`), plus the
-    /// Volta `SCI_FAN` rule (`_nv051592rm`: `outHwEnum == 0 && pin == 16 && off_en && on_en
+    /// Volta `SCI_FAN` rule (`_nv051586rm`: `outHwEnum == 0 && pin == 16 && off_en && on_en
     /// && (SCI_FAN_CFG0 & (1 << 27)) != 0` -> `PwmSource::SciFan`).
     pub fn resolve_pwm_sources_from_gpio(&mut self, io: &mut impl RegisterIo) {
         let mut i = 0;
