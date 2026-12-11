@@ -1478,12 +1478,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 });
                 status::OK
             }
-            Backing::Video { .. } => {
+            Backing::Video { pte_kind, .. } => {
+                let phys_only = is_kernel && (sent & 0x4000) != 0;
+                // A BAR1 window of a compressible surface would expose its raw compressed bytes.
+                if !phys_only && memory::is_turing_compressible_kind(pte_kind) {
+                    return status::NOT_SUPPORTED;
+                }
                 let Some((phys, seg_avail)) = self.classes.memory.video_phys_at(&object, offset)
                 else {
                     return status::INVALID_BASE;
                 };
-                let phys_only = is_kernel && (sent & 0x4000) != 0;
                 let read_only = (flags & 3) == 1;
                 let (address, userd_cookie, bar1_cookie) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
@@ -7906,7 +7910,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -8686,7 +8690,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn map_video(

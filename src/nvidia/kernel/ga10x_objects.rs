@@ -16,6 +16,9 @@ use crate::kernel_vec::KernelVec;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
+#[path = "ga10x_clear.rs"]
+pub(crate) mod clear;
+
 unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(
         gpu_id: u32,
@@ -757,9 +760,10 @@ pub(crate) fn is_vas_space_unretired(g: &Ga10xGpu, root: u64, space_id: u64) -> 
     if g.objs.unretired_vas_oom {
         return true;
     }
-    g.objs.unretired_vas.iter().any(|&(r, sid)| {
-        r != 0 && (root == 0 || r == root) && (space_id == 0 || sid == space_id)
-    })
+    g.objs
+        .unretired_vas
+        .iter()
+        .any(|&(r, sid)| r != 0 && (root == 0 || r == root) && (space_id == 0 || sid == space_id))
 }
 
 /// Returns `true` if `g` has any live implicit device default VA space or quarantined unretired
@@ -1764,6 +1768,27 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     }
 }
 
+struct GrBootstrap {
+    client: u32,
+    device: u32,
+    subdevice: u32,
+    group: u32,
+    vas: u32,
+    channel: u32,
+    object: u32,
+    class: u32,
+    // A private clear channel retains all backing until GSP stops. Golden
+    // attempts retain their existing confirmed-client-free cleanup contract.
+    retained: bool,
+    ring_va: u64,
+    ring_pa: u64,
+    ring_bytes: u64,
+    gpfifo_va: u64,
+    fb_va: u64,
+    // Second identity window of the framebuffer with the scrubber kind, 0 when absent.
+    fb_compr_va: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn golden_run(
@@ -1778,7 +1803,48 @@ fn golden_run(
     mthd_size: u64,
     client: &mut bool,
 ) -> Result<(), i32> {
-    let (chan_class, gr_class) = g.golden_classes();
+    let config = GrBootstrap {
+        client: GOLD_CLIENT,
+        device: GOLD_DEVICE,
+        subdevice: GOLD_SUBDEV,
+        group: GOLD_GROUP,
+        vas: GOLD_VAS,
+        channel: GOLD_CHAN,
+        object: GOLD_GR,
+        class: g.golden_classes().1,
+        retained: false,
+        ring_va: 0,
+        ring_pa: 0,
+        ring_bytes: 0,
+        gpfifo_va: 0,
+        fb_va: 0,
+        fb_compr_va: 0,
+    };
+    gr_bootstrap(
+        g, main, patch, ctx, inst, userd, chid, mthd, mthd_size, client, &config,
+    )?;
+    g.golden_done = true;
+    g.gr_global_init = true;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn gr_bootstrap(
+    g: &mut Ga10xGpu,
+    main: u64,
+    patch: u64,
+    ctx: [u64; 3],
+    inst: u64,
+    userd: u64,
+    chid: u32,
+    mthd: u64,
+    mthd_size: u64,
+    client: &mut bool,
+    config: &GrBootstrap,
+) -> Result<u64, i32> {
+    let chan_class = g.golden_classes().0;
+    let gr_class = config.class;
     // VAs as NVIDIA's kernel side used: main, patch, bundle CB, pagepool, attribute CB, RTV, FECS event, priv access
     // map (not mapped), unrestricted priv access map
     const GID: [u16; 9] = [0, 2, 3, 4, 5, 6, 9, 10, 11];
@@ -1825,31 +1891,65 @@ fn golden_run(
     // client (NV0000_ALLOC_PARAMETERS: hClient, processID), device, subdevice, VA space
     {
         let p = &mut pb.get()[..120];
-        fw::wr32(p, 0, GOLD_CLIENT).map_err(|_| EINVAL)?;
+        fw::wr32(p, 0, config.client).map_err(|_| EINVAL)?;
         fw::wr32(p, 4, u32::MAX).map_err(|_| EINVAL)?;
         // from here GSP-RM may have the client (a transport error leaves that open); a refusal says it has not
         *client = true;
-        let st = g.rm_alloc(GOLD_CLIENT, 0, GOLD_CLIENT, 0, p)?;
+        let st = g.rm_alloc(config.client, 0, config.client, 0, p)?;
         if st != 0 {
             *client = false;
             return fail(g, b"golden: client (status)\0", st);
         }
     }
     for (parent, object, class, len) in [
-        (GOLD_CLIENT, GOLD_DEVICE, 0x80u32, 0x38usize),
-        (GOLD_DEVICE, GOLD_SUBDEV, 0x2080, 4),
-        (GOLD_DEVICE, GOLD_VAS, 0x90f1, 0x38),
+        (config.client, config.device, 0x80u32, 0x38usize),
+        (config.device, config.subdevice, 0x2080, 4),
+        (config.device, config.vas, 0x90f1, 0x38),
     ] {
         let p = &mut pb.get()[..len];
         fw::zero(p);
-        let st = g.rm_alloc(GOLD_CLIENT, parent, object, class, p)?;
+        let st = g.rm_alloc(config.client, parent, object, class, p)?;
         if st != 0 {
             return fail(g, b"golden: device / subdevice / VA space (status)\0", st);
         }
     }
-    let (st, root) = vas_kernel_side(g, GOLD_CLIENT, GOLD_DEVICE, GOLD_VAS, 0)?;
+    let (st, root) = if config.retained {
+        let p = &mut pb.get()[..0xb8];
+        let root = g.mem.vas_server_pdes(p)?;
+        (
+            g.rm_control(config.client, config.vas, 0x90f1_0106, p)?,
+            root,
+        )
+    } else {
+        vas_kernel_side(g, config.client, config.device, config.vas, 0)?
+    };
     if st != 0 {
         return fail(g, b"golden: VA space directories (status)\0", st);
+    }
+    if config.retained {
+        if g.mem.info.fb_length & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        g.mem.map4k_range_vram(
+            root,
+            config.ring_va,
+            config.ring_pa,
+            config.ring_bytes >> 12,
+            0,
+        )?;
+        g.mem
+            .map4k_range_vram(root, config.fb_va, 0, g.mem.info.fb_length >> 12, 0)?;
+        if config.fb_compr_va != 0 {
+            // memmgrMemUtilsMapFbAlias_GM107: the FB aliased with memmgrGetPteKindForScrubber_TU102's
+            // kind, in whole 64 KiB pages.
+            g.mem.map4k_range_vram(
+                root,
+                config.fb_compr_va,
+                0,
+                (g.mem.info.fb_length & !0xffff) >> 12,
+                nv_rs_core::mmu::v2_map::KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC,
+            )?;
+        }
     }
     // the buffers at their VAs, 4 KiB pages in the space's tables
     for i in 0..9 {
@@ -1871,6 +1971,7 @@ fn golden_run(
             off += 0x1000;
         }
     }
+    g.mem.fb_flush()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -1878,6 +1979,7 @@ fn golden_run(
         let p = &mut pb.get()[..l.bytes];
         fw::zero(p);
         let e = |_| EINVAL;
+        fw::wr64(p, 8, config.gpfifo_va).map_err(e)?;
         fw::wr32(p, 0x10, 0x20).map_err(e)?;
         fw::wr32(
             p,
@@ -1885,16 +1987,16 @@ fn golden_run(
             (1 << 21) | (chid / 8) << 12 | (chid % 8) << 8 | (1 << 5),
         )
         .map_err(e)?;
-        fw::wr32(p, 0x1c, GOLD_VAS).map_err(e)?;
+        fw::wr32(p, 0x1c, config.vas).map_err(e)?;
         fw::wr32(p, l.engine_type, 1).map_err(e)?;
         put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
         put_memdesc(p, l.userd_mem, userd, 0x200, 2, 1)?;
         put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
         put_memdesc(p, l.mthdbuf_mem, mthd, mthd_size, 1, 0)?;
-        fw::wr32(p, l.h_phys_channel_group, GOLD_GROUP).map_err(e)?;
+        fw::wr32(p, l.h_phys_channel_group, config.group).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
         fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-        let st = g.rm_alloc(GOLD_CLIENT, GOLD_DEVICE, GOLD_CHAN, chan_class, p)?;
+        let st = g.rm_alloc(config.client, config.device, config.channel, chan_class, p)?;
         ga10x_gsp::note(
             g.pci,
             b"golden: channel (chid, instance, root, status)\0",
@@ -1913,8 +2015,8 @@ fn golden_run(
         fw::zero(p);
         let e = |_| EINVAL;
         fw::wr32(p, 0x00, 1).map_err(e)?;
-        fw::wr32(p, 0x0c, GOLD_CLIENT).map_err(e)?;
-        fw::wr32(p, 0x10, GOLD_CHAN).map_err(e)?;
+        fw::wr32(p, 0x0c, config.client).map_err(e)?;
+        fw::wr32(p, 0x10, config.channel).map_err(e)?;
         let mut n = 0usize;
         for i in 0..9 {
             let id = GID[i];
@@ -1926,8 +2028,15 @@ fn golden_run(
             if pa == 0 {
                 continue;
             }
+            let initialize = matches!(id, 0 | 2) || (!config.retained && matches!(id, 9 | 10 | 11));
+            // Original kgrobjPromoteContext omits entries needing neither initialization
+            // nor promotion. _nv033820rm+0x2b0 rejects !initialize && nonmapped (0x1f).
+            // In a retained channel the already-initialized PRIV_ACCESS_MAP has no VA.
+            if !initialize && gva[i] == 0 {
+                continue;
+            }
             let o = 0x30 + 0x20 * n;
-            if matches!(id, 0 | 2 | 9 | 10 | 11) {
+            if initialize {
                 fw::wr64(p, o, pa).map_err(e)?;
                 fw::wr64(p, o + 0x10, sz).map_err(e)?;
                 fw::wr32(p, o + 0x18, if id == 9 { 5 } else { 4 }).map_err(e)?;
@@ -1939,7 +2048,7 @@ fn golden_run(
             n += 1;
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        let st = g.rm_control(GOLD_CLIENT, GOLD_SUBDEV, 0x2080_012b, p)?;
+        let st = g.rm_control(config.client, config.subdevice, 0x2080_012b, p)?;
         ga10x_gsp::note(
             g.pci,
             b"golden: promote (buffers, status)\0",
@@ -1953,7 +2062,13 @@ fn golden_run(
         }
     }
     // the 3D object: GSP-RM captures the golden context
-    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, gr_class, &mut [])?;
+    let st = g.rm_alloc(
+        config.client,
+        config.channel,
+        config.object,
+        gr_class,
+        &mut [],
+    )?;
     ga10x_gsp::note(
         g.pci,
         b"golden: 3D class (class, status)\0",
@@ -1965,9 +2080,7 @@ fn golden_run(
     if st != 0 {
         return fail(g, b"golden: 3D class (status)\0", st);
     }
-    g.golden_done = true;
-    g.gr_global_init = true;
-    Ok(())
+    Ok(root)
 }
 
 /// Maps `[0..size)` of physical memory at `pa` into `root` at `va` in 4 KiB pages with explicit
@@ -2065,13 +2178,20 @@ pub(crate) fn gr_object_alloc(
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let Some(a) = g.mem.alloc(ctx[k], 0x1000) else {
-                for (a, sz) in pa.into_iter().zip(ctx) {
-                    if a != 0 {
-                        g.mem.free(a, sz);
+            let a = match clear::alloc_context(g, ctx[k]) {
+                Ok(a) => a,
+                Err(err) => {
+                    for (a, sz) in pa.into_iter().zip(ctx) {
+                        if a != 0 {
+                            g.mem.free(a, sz);
+                        }
                     }
+                    return if err == ENOMEM {
+                        Ok(ST_NO_MEMORY)
+                    } else {
+                        Err(err)
+                    };
                 }
-                return Ok(ST_NO_MEMORY);
             };
             pa[k] = a;
         }
@@ -2456,6 +2576,11 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
 }
 
 
+pub(crate) fn channel_submit_token(g: &Ga10xGpu, engine_nv2080: u32, chid: u32) -> Option<u32> {
+    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    g.engine_topology().work_submit_token(policy, engine_nv2080, chid)
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
 /// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
@@ -2479,8 +2604,7 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     } else {
         1
     };
-    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
-    let token = g.engine_topology().work_submit_token(policy, engine_nv2080, ch.chid)?;
+    let token = channel_submit_token(g, engine_nv2080, ch.chid)?;
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
         && notif_off
