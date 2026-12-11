@@ -8,6 +8,14 @@ from the userspace driver through `nv_put_firmware`.  This script looks for
 that container in `libcuda.so`: a table of `(name, data)` pairs, or a packed
 descriptor table in the shape the 580 driver uses.
 
+**The premise above is wrong** (see
+`evidence/Kepler470FirmwareSource.txt`): `nv_put_firmware` is a thin wrapper
+over the Linux `request_firmware` API and serves the GSP image only, no
+userspace library mentions `gk20a` or any of the per-chip file names, and the
+proprietary driver keeps its per-chip data in encrypted netlists inside
+`nv-kernel.o_binary`.  The scan is kept because it is the right shape of
+search, and its result for the 470 userspace libraries is negative.
+
 The name strings are the strongest signal, so the script first reports every
 firmware-like name in the library and then, for each, the offset of the data
 it points at.

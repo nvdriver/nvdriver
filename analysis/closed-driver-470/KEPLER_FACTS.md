@@ -602,10 +602,16 @@ nv_put_firmware        nv_get_firmware        nv_firmware_path
 nv_is_rm_firmware_active     rm_firmware_active (module parameter)
 ```
 
-**Correction: the per-chip firmware is *not* in the kernel object and *not*
-in `gsp.bin` -- it is in the standard per-chip firmware directory.** The 470
-driver installs it at **`/lib/firmware/nvidia/gk20a/`** (`GK20A` is NVIDIA's
-name for the GK104 / GTX 770 family), as zstd-compressed per-chip files:
+**Correction (2026-12-11): two claims in this section were wrong.** The
+per-chip firmware is *not* installed by the 470 driver, and it is *not* loaded
+by the userspace driver.  Both are settled by
+`evidence/Kepler470FirmwareSource.txt`, which is committed evidence.
+
+### Where the images are, and who provides them
+
+Kepler's per-chip falcon and PMU images are at
+**`/lib/firmware/nvidia/gk20a/`** (`GK20A` is NVIDIA's name for the GK104 /
+GTX 770 family), as zstd-compressed per-chip files:
 
 | File | Compressed | Decompressed | What it is |
 |---|---:|---:|---|
@@ -621,29 +627,98 @@ name for the GK104 / GTX 770 family), as zstd-compressed per-chip files:
 The instruction images begin `d0 00 10 00` (FECS) and `d0 00 08 00`
 (GPCCS), the NVIDIA Falcon ucode signature.
 
-**This is the same mechanism the 580 line uses**, and the same layout: the 580
-driver installs `/lib/firmware/nvidia/<chip>/{acr,gr}/...`, and the 470 driver
-installs `/lib/firmware/nvidia/gk20a/...`.  So the "the driver needs NVIDIA's
-firmware blobs" dependency that #1125's GTX 750 Ti result shows on Maxwell
-applies to Kepler too -- but it is **not a new kind of dependency**, and the
-firmware is not a blocker: the files are present, named, and digestable.
+**They are provided by the `linux-firmware` distribution package**, not by any
+NVIDIA 470 package:
 
-Two corrections to the earlier text of this section:
+```
+$ dpkg -S /lib/firmware/nvidia/gk20a/fecs_inst.bin.zst
+linux-firmware: /lib/firmware/nvidia/gk20a/fecs_inst.bin.zst
+```
 
-- The 470 kernel module's `nv_put_firmware` / `nv_get_firmware` are **not** a
-  userspace-push interface.  NVIDIA's own 470 source (`kernel/nvidia/nv.c`)
-  shows they are thin wrappers over the Linux `request_firmware` /
-  `release_firmware` API, and `nv_firmware_path` handles only
-  `NV_FIRMWARE_GSP` and `NV_FIRMWARE_GSP_LOG`; the module declares
-  `MODULE_FIRMWARE("nvidia/470.256.02/gsp.bin")` and nothing else.  So the
-  kernel module never requests the per-chip images.
-- The per-chip images are therefore loaded by the **userspace** driver, and
-  the channel by which they reach the RM's falcon HAL is still to be
-  established.  What matters for a clean-room driver is that the images exist
-  at a known path with known names.
+That matters for the project's purpose.  `linux-firmware` is maintained by
+the distribution and does not depend on NVIDIA's driver packages, so these
+images **already outlive NVIDIA dropping support** -- the same property the
+project's own `nvdriver-firmware` store gives the GSP images.  The 470
+packages are gone from most distributions; `linux-firmware` is not.
 
-The 470 `.run`'s own `firmware/` directory holds only `gsp.bin`; the per-chip
-directories are installed separately under `/lib/firmware/nvidia/`.
+### The 470 driver never reads them
+
+The claim "the 470 driver installs them at `/lib/firmware/nvidia/gk20a/`" is
+false.  The built module carries exactly two firmware path strings:
+
+```
+nvidia/470.256.02/gsp.bin
+nvidia/470.256.02/gsp_log.bin
+```
+
+and NVIDIA's own published 470 kernel source has exactly **one**
+`request_firmware` call site, reached only through `nv_firmware_path()`,
+which serves exactly two firmware types:
+
+```c
+/* kernel/nvidia/nv.c */
+#define NV_FIRMWARE_GSP_FILENAME     "nvidia/" NV_VERSION_STRING "/gsp.bin"
+#define NV_FIRMWARE_GSP_LOG_FILENAME "nvidia/" NV_VERSION_STRING "/gsp_log.bin"
+MODULE_FIRMWARE(NV_FIRMWARE_GSP_FILENAME);
+
+/* kernel/nvidia/nv.c:3686 -- the only request_firmware() in the 470 tree */
+if (request_firmware(&fw, nv_firmware_path(fw_type), nvl->dev) != 0)
+```
+
+The userspace libraries do not reference the images either: neither
+`libcuda.so.470.256.02` nor any other extracted userspace library contains
+the string `gk20a` or any of the eight file names.  So the "the per-chip
+images are loaded by the userspace driver" claim is false as well -- and with
+it goes the idea of a "firmware upload channel" to establish.  There is no
+upload: the proprietary driver has no route to these files at all.
+
+### Where the 470 driver keeps its own per-chip data
+
+Inside the module instead, in the resource-manager blob
+(`kernel/nvidia/nv-kernel.o_binary`, 41,624,296 bytes, an unstripped ELF
+relocatable with 41,397 `_nv*rm` symbols).  Its per-chip entries are
+**encrypted netlists**: a header with a build stamp, a 16-byte digest and a
+high-entropy payload.
+
+```
+Jun 28 2019 12:06:24 ... 16-byte digest ... high-entropy payload
+Apr 28 2023 20:25:25 ... 16-byte digest ... high-entropy payload
+```
+
+None of the eight `gk20a` images occurs verbatim in the module or in the blob,
+and their own build stamp (`Jan 17 2014`, inside `fecs_data.bin`) does not
+occur there either.  The repository's own packed-descriptor scan -- the shape
+the 580 driver uses, run on the 470 blob with the 580 artifact's SHA-256
+check removed -- finds **zero** descriptors of that shape: the 470 netlist
+blob uses a different packing, so the repository's existing 580 tooling does
+not apply to it unchanged.  (The 580 blob itself was not available on this
+host, so that scan has no positive control here; the committed
+`tools/find_firmware_descriptors.py` result over the 470 modules is the
+controlled one.)
+
+### What this means for a clean-room Kepler driver
+
+- **The firmware dependency is already solved, and by the distribution.**
+  The images exist at a known path with known names and digests, in the
+  standard `nvidia/<chip>/` placement -- the same placement the 580 line
+  already loads its per-chip images from (`nvidia/ad102/gsp/bootloader-580.bin`,
+  `nvidia/tu102/gsp/...`).  A Kepler target would load
+  `nvidia/gk20a/fecs_inst.bin` and its seven siblings through the ordinary
+  Linux firmware loader, with the project's private store
+  (`nvdriver/<version>/...`) as the fallback when a distribution drops them.
+  **No new installer work is required**, and the private-store mechanism that
+  already exists covers the fallback.
+- **The consumer of those images is the open-source stack.**  nouveau's
+  in-kernel NVKM carries the names `fecs_inst` and `fecs_data` and the
+  per-chip path `drivers/gpu/drm/nouveau/nvkm/subdev/instmem/gk20a.c`, which
+  is where the `nvidia/gk20a/` directory name comes from.
+- **What remains proprietary is the RM code, not the firmware.**  For Kepler
+  the firmware half of "survive NVIDIA dropping support" is already covered by
+  `linux-firmware`; what a clean-room driver replaces is the resource
+  manager.
+
+The 470 `.run`'s own `firmware/` directory holds only `gsp.bin`; the
+per-chip directories come from `linux-firmware`, not from the installer.
 
 ## 7. What is still unknown
 

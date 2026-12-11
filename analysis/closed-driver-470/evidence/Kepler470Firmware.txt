@@ -1,8 +1,10 @@
-source: /lib/firmware/nvidia/gk20a (NVIDIA 470.256.02, on the target host)
+source: /lib/firmware/nvidia/gk20a (NVIDIA 470.256.02 target host, provided by the linux-firmware package)
 
-The NVIDIA 470.256.02 driver installs Kepler's falcon images here, as
-zstd-compressed per-chip files.  The firmware is proprietary and is not
-committed; this is the inventory only.
+Kepler's per-chip falcon and PMU images, in the standard
+linux-firmware placement.  They are provided by the `linux-firmware`
+distribution package, not by NVIDIA's 470 packages; see
+evidence/Kepler470FirmwareSource.txt.  The firmware is proprietary and
+is not committed; this is the inventory only.
 
 fecs_data.bin.zst
   role:       FECS falcon data

@@ -95,12 +95,26 @@ UVM tables do not carry.
 The 470 kernel module declares exactly one firmware in its `.modinfo` —
 `nvidia/470.256.02/gsp.bin` — and carries **no** firmware payload itself.
 `gsp.bin` is an ELF64 RISC-V GSP-RP0 image whose per-chip sections cover
-Turing and Ampere only, so it is irrelevant to Kepler. The module instead
-exports `nv_put_firmware` / `nv_get_firmware` / `nv_firmware_path`: the
-userspace driver pushes the per-chip falcon microcode in.
+Turing and Ampere only, so it is irrelevant to Kepler. The module exports
+`nv_put_firmware` / `nv_get_firmware` / `nv_firmware_path`, but NVIDIA's own
+470 source shows these are thin wrappers over the Linux `request_firmware`
+API serving the GSP image and the GSP log — **not** a userspace-push
+interface.
+
+Kepler's per-chip falcon and PMU images are at
+`/lib/firmware/nvidia/gk20a/`, and they are provided by the **`linux-firmware`
+distribution package**, not by NVIDIA's 470 packages. The 470 stack never
+reads them: the module has exactly one `request_firmware` call site (GSP
+only), and no userspace library mentions `gk20a` or any of the eight file
+names. The proprietary driver keeps its own per-chip data in **encrypted
+netlists** inside `nv-kernel.o_binary`.
 
 `tools/find_embedded_firmware.py` and `tools/find_firmware_descriptors.py`
 check a module for embedded payloads; both report none for the 470 modules.
+`tools/inventory_kepler_firmware_source.py` records the ownership, the
+firmware path strings, the `request_firmware` call sites, the absence of the
+images from the module and the resource-manager blob, and the blob's netlist
+build stamps.
 
 The firmware file itself is not committed (it is a proprietary NVIDIA
 artifact). On the target it is at

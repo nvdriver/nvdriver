@@ -92,11 +92,21 @@ DOMAIN_EVIDENCE = {
         "firmware directory holds only gsp.bin, gsp.bin is an ELF64 RISC-V "
         "GSP-RP0 image with Turing and Ampere sections and no Kepler "
         "section, and the module carries no firmware payload at all. The "
-        "falcon microcode is supplied by the userspace driver through "
-        "nv_put_firmware, so the firmware interface differs from the 580 "
-        "line's request_firmware route. The decision stays unknown because "
-        "the container inside libcuda has not been located.",
-        ["analysis/closed-driver-470/evidence/Kepler470FirmwareInterface.txt"],
+        "per-chip images themselves are provided by the linux-firmware "
+        "distribution package, at the standard nvidia/gk20a/ path, and the "
+        "470 stack never reads them: the kernel module has exactly one "
+        "request_firmware call site (GSP only) and no userspace library "
+        "names gk20a or any of the eight file names. The proprietary driver "
+        "keeps its own per-chip data in encrypted netlists inside "
+        "nv-kernel.o_binary. For a clean-room target the images are "
+        "therefore available from the same place the 580 line already loads "
+        "per-chip images from, through the same Linux firmware loader, so "
+        "the loading mechanism is reuse. The decision stays unknown because "
+        "the Kepler falcon HAL that consumes them has not been recovered.",
+        [
+            "analysis/closed-driver-470/evidence/Kepler470FirmwareSource.txt",
+            "analysis/closed-driver-470/evidence/Kepler470Firmware.txt",
+        ],
     ),
     "scheduler": (
         "No Kepler scheduler evidence yet: the 470 driver carries 42 "

@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Inventory the NVIDIA 470 per-chip firmware for Kepler (GK20A).
+"""Inventory the per-chip firmware images for Kepler (GK20A).
 
-The 470.256.02 driver installs Kepler's falcon images at
-`/lib/firmware/nvidia/gk20a/` (`GK20A` is NVIDIA's name for the GK104 / GTX
-770 family) as zstd-compressed per-chip files.  This script lists that
-directory, records the SHA-256 and the decompressed size and first bytes of
-each image, and writes the result as committed evidence.
+Kepler's falcon and PMU images live at `/lib/firmware/nvidia/gk20a/`
+(`GK20A` is NVIDIA's name for the GK104 / GTX 770 family) as zstd-compressed
+per-chip files.  **They are provided by the `linux-firmware` distribution
+package, not by NVIDIA's 470 packages** -- `dpkg -S` on the target host says
+`linux-firmware`, and `evidence/Kepler470FirmwareSource.txt` shows that the
+NVIDIA 470 stack never reads them.
+
+This script lists that directory, records the SHA-256 and the decompressed
+size and first bytes of each image, and writes the result as committed
+evidence.
 
 The firmware itself is proprietary and is **not** copied into this
 repository; only the inventory is.
@@ -79,9 +84,11 @@ def main(argv=None):
     lines = [
         f"source: {args.label or args.dir}",
         "",
-        "The NVIDIA 470.256.02 driver installs Kepler's falcon images here, as",
-        "zstd-compressed per-chip files.  The firmware is proprietary and is not",
-        "committed; this is the inventory only.",
+        "Kepler's per-chip falcon and PMU images, in the standard",
+        "linux-firmware placement.  They are provided by the `linux-firmware`",
+        "distribution package, not by NVIDIA's 470 packages; see",
+        "evidence/Kepler470FirmwareSource.txt.  The firmware is proprietary and",
+        "is not committed; this is the inventory only.",
         "",
     ]
 

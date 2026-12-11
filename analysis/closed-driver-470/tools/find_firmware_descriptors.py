@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Find firmware descriptors in an NVIDIA userspace library.
 
-The 470 driver pushes the per-chip GPU firmware (the falcon microcode the
-kernel's `flcnLoadUcode` consumes) from userspace through the
-`nv_put_firmware` interface, so the payloads live in `libcuda` rather than
-in the kernel module.
+An earlier version of this file assumed that the 470 driver pushes the
+per-chip GPU firmware (the falcon microcode the kernel's `flcnLoadUcode`
+consumes) from userspace through the `nv_put_firmware` interface, so the
+payloads would live in `libcuda` rather than in the kernel module.  That is
+wrong: `evidence/Kepler470FirmwareSource.txt` shows the 470 stack never
+requests the per-chip images at all -- the kernel module has one
+`request_firmware` call site (GSP only) and no userspace library mentions
+`gk20a`.  The proprietary driver keeps its per-chip data in encrypted netlists
+inside `nv-kernel.o_binary`.
+
+The scan is kept because it is the right shape for the question it asks, and
+its result for the 470 userspace libraries is negative: there is no such
+descriptor table there.
 
 A firmware descriptor is a 32-byte structure:
 
