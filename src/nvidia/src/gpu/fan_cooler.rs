@@ -973,9 +973,14 @@ pub fn poll_cooler_hardware(
         if let Ok(Some((duty, update_pending))) =
             read_pwm_duty_with_pending(io, pwm_source, pwm_inverted)
         {
-            out.level_current = duty;
-            out.pwm_valid = true;
             out.pwm_update_pending = update_pending;
+            // Do not publish an unlatched shadow duty as valid actual PWM; wait until
+            // bit 31 (`UPDATE_TRIGGER`/`SETTING_NEW_PENDING`) clears while keeping tach
+            // RPM polling completely independent below.
+            if !update_pending {
+                out.level_current = duty;
+                out.pwm_valid = true;
+            }
         }
     }
     if tach_supported && tach_rate > 0 {
@@ -1016,6 +1021,44 @@ impl LiveCoolerSample {
         pwm_update_pending: false,
         max_fan_active: false,
     };
+}
+
+/// Per-cooler live hardware sample + captured RPM history stored in the runtime slot.
+///
+/// Recording `rpm_last` at sample-capture time (rather than ioctl sync time) preserves true
+/// consecutive hardware RPM history both when callers skip multiple 1 Hz polls AND when they
+/// query `GET_STATUS` repeatedly on the same cached sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoolerSampleHistory {
+    pub sample: LiveCoolerSample,
+    /// Latest valid hardware RPM captured in this slot (`0` before any valid tach read).
+    pub rpm_curr: u16,
+    /// Previous valid hardware RPM captured immediately before `rpm_curr`.
+    pub rpm_last: u16,
+    /// Monotonic capture generation (`0` = no sample captured yet).
+    pub sample_gen: u64,
+}
+
+impl CoolerSampleHistory {
+    pub const EMPTY: Self = Self {
+        sample: LiveCoolerSample::EMPTY,
+        rpm_curr: 0,
+        rpm_last: 0,
+        sample_gen: 0,
+    };
+
+    /// Records a newly captured hardware [`LiveCoolerSample`], advancing `rpm_last = rpm_curr`
+    /// whenever the new sample carries a valid tach reading.
+    #[inline]
+    pub fn record(&mut self, sample: LiveCoolerSample) -> u64 {
+        if sample.rpm_valid {
+            self.rpm_last = self.rpm_curr;
+            self.rpm_curr = sample.rpm_curr.min(u32::from(u16::MAX)) as u16;
+        }
+        self.sample = sample;
+        self.sample_gen = self.sample_gen.wrapping_add(1).max(1);
+        self.sample_gen
+    }
 }
 
 /// Compact snapshot of user-mutable `0x2080_c531` cooler fields for atomic rollback when a
@@ -1240,12 +1283,27 @@ impl SavedPwmRecovery {
     }
 }
 
+/// Outcome of [`FanOverrideRecovery::confirm_live_device`] against BAR0/fuse board identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveDeviceConfirm {
+    /// All active/pending recovery records (or idle slot) confirmed against the live board.
+    Confirmed,
+    /// Deferred post-rebind check matched static PCI/PMC identity while `unique_board_id` is
+    /// temporarily unavailable (`None`): recovery records remain preserved, no writes are
+    /// authorized until a matching UUID is observed, and a later fuse read may confirm or clear.
+    DeferredUnavailable,
+    /// Confirmed board-identity mismatch (different static PCI/PMC fields, different `Some(uuid)`,
+    /// or missing prior recovery identity): stale recovery records were cleared via `reset_in_place`.
+    MismatchCleared,
+}
+
 /// Per-GPU fan PWM override recovery state retained across same-device restarts until confirmed
 /// restored, while clearing/refusing on board replacement or unverifiable rebind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FanOverrideRecovery {
     pub device: Option<FanDeviceIdentity>,
     pub binding_gen: u64,
+    pub rebind_unconfirmed: bool,
     pub applied_mask: u32,
     pub pending_mask: u32,
     pub saved: [Option<SavedPwmRecovery>; MAX_FAN_SLOTS],
@@ -1255,6 +1313,7 @@ impl FanOverrideRecovery {
     pub const EMPTY: Self = Self {
         device: None,
         binding_gen: 1,
+        rebind_unconfirmed: false,
         applied_mask: 0,
         pending_mask: 0,
         saved: [None; MAX_FAN_SLOTS],
@@ -1265,6 +1324,7 @@ impl FanOverrideRecovery {
     pub fn reset_in_place(&mut self) {
         self.device = None;
         self.binding_gen = self.binding_gen.wrapping_add(1).max(1);
+        self.rebind_unconfirmed = false;
         self.applied_mask = 0;
         self.pending_mask = 0;
         let mut i = 0;
@@ -1280,6 +1340,7 @@ impl FanOverrideRecovery {
     pub fn copy_from_in_place(&mut self, src: &Self) {
         self.device = src.device.map(FanDeviceIdentity::copy_opaque);
         self.binding_gen = src.binding_gen;
+        self.rebind_unconfirmed = src.rebind_unconfirmed;
         self.applied_mask = src.applied_mask;
         self.pending_mask = src.pending_mask;
         self.copy_saved_from_in_place(&src.saved);
@@ -1300,6 +1361,13 @@ impl FanOverrideRecovery {
         (self.applied_mask | self.pending_mask) != 0
     }
 
+    /// True when a BAR0 fuse identity read is still needed (either no unique board ID has been
+    /// recorded yet, or a deferred PCI rebind is waiting for a matching live UUID).
+    #[inline]
+    pub fn needs_live_device_confirmation(&self) -> bool {
+        self.rebind_unconfirmed || self.device.is_none_or(|d| d.unique_board_id.is_none())
+    }
+
     /// Rebinds this recovery slot to `device` across a PCI remove/re-probe.
     ///
     /// Preserves a pending/applied recovery record ONLY when static PCI/PMC fields match AND
@@ -1311,6 +1379,7 @@ impl FanOverrideRecovery {
             if let Some(prev) = self.device {
                 if prev.static_matches(device) && prev.unique_id_matches(device) {
                     self.binding_gen = self.binding_gen.wrapping_add(1).max(1);
+                    self.rebind_unconfirmed = false;
                     self.device = Some(device);
                     return true;
                 }
@@ -1327,8 +1396,9 @@ impl FanOverrideRecovery {
     /// - If `device.unique_board_id.is_some()`, delegates strictly to [`Self::rebind_device`].
     /// - If the previous board had `unique_board_id == None`, fails closed immediately.
     /// - If static fields match and the previous board had `Some(unique_board_id)`, advances
-    ///   `binding_gen` past `saved[*].binding_gen` so every write/restore refuses until
-    ///   [`Self::confirm_live_device`] confirms matching `Some(unique_board_id)` from BAR0 fuses.
+    ///   `binding_gen` past `saved[*].binding_gen` and sets `rebind_unconfirmed = true` so every
+    ///   write/restore refuses until [`Self::confirm_live_device`] confirms matching
+    ///   `Some(unique_board_id)` from BAR0 fuses.
     pub fn rebind_device_defer_unique_check(&mut self, device: FanDeviceIdentity) -> bool {
         if device.unique_board_id.is_some() {
             return self.rebind_device(device);
@@ -1337,6 +1407,7 @@ impl FanOverrideRecovery {
             if let Some(prev) = self.device {
                 if prev.static_matches(device) && prev.unique_board_id.is_some() {
                     self.binding_gen = self.binding_gen.wrapping_add(1).max(1);
+                    self.rebind_unconfirmed = true;
                     return true;
                 }
             }
@@ -1348,12 +1419,16 @@ impl FanOverrideRecovery {
 
     /// Confirms live BAR0/fuse board identity against this recovery slot.
     ///
-    /// - Returns `true` if any pending/applied recovery records remain valid for `live` (upgrading
-    ///   same-session records' `unique_board_id` from `None` to `Some(...)` once fuses are read).
-    /// - Returns `false` and clears stale recovery records if a post-rebind or live identity check
-    ///   fails (e.g. a same-model replacement board with a different UUID, or unreadable fuses
-    ///   after a PCI rebind).
-    pub fn confirm_live_device(&mut self, live: FanDeviceIdentity) -> bool {
+    /// - Returns [`LiveDeviceConfirm::Confirmed`] when all active/pending records match `live`
+    ///   (upgrading same-session records' `unique_board_id` from `None` to `Some(...)`).
+    /// - Returns [`LiveDeviceConfirm::DeferredUnavailable`] when a deferred post-rebind check
+    ///   matches static PCI/PMC identity but `live.unique_board_id` is temporarily `None`
+    ///   (preserving the recovery record while authorizing zero writes until a matching UUID
+    ///   is read).
+    /// - Returns [`LiveDeviceConfirm::MismatchCleared`] and calls `reset_in_place()` ONLY on a
+    ///   confirmed mismatch (different static PCI/PMC fields, different `Some(uuid)`, or missing
+    ///   prior recovery identity).
+    pub fn confirm_live_device(&mut self, live: FanDeviceIdentity) -> LiveDeviceConfirm {
         if !self.has_pending_or_applied() {
             let board_changed = self.device.is_some_and(|prev| {
                 !prev.static_matches(live)
@@ -1381,17 +1456,27 @@ impl FanOverrideRecovery {
                     i += 1;
                 }
             }
+            self.rebind_unconfirmed = false;
             self.device = Some(live);
-            return true;
+            return LiveDeviceConfirm::Confirmed;
         }
 
         let mut any_mismatch = false;
+        let mut any_deferred = false;
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             let bit = 1u32 << i;
             if ((self.applied_mask | self.pending_mask) & bit) != 0 {
                 match self.saved[i] {
                     Some(rec) if rec.matches_device(Some(live), self.binding_gen) => {}
+                    Some(rec)
+                        if rec.binding_gen != self.binding_gen
+                            && rec.device.static_matches(live)
+                            && rec.device.unique_board_id.is_some()
+                            && live.unique_board_id.is_none() =>
+                    {
+                        any_deferred = true;
+                    }
                     _ => {
                         any_mismatch = true;
                         break;
@@ -1403,7 +1488,11 @@ impl FanOverrideRecovery {
         if any_mismatch {
             self.reset_in_place();
             self.device = Some(live);
-            return false;
+            return LiveDeviceConfirm::MismatchCleared;
+        }
+        if any_deferred {
+            self.rebind_unconfirmed = true;
+            return LiveDeviceConfirm::DeferredUnavailable;
         }
 
         if live.unique_board_id.is_some() {
@@ -1417,8 +1506,9 @@ impl FanOverrideRecovery {
                 k += 1;
             }
         }
+        self.rebind_unconfirmed = false;
         self.device = Some(live);
-        true
+        LiveDeviceConfirm::Confirmed
     }
 
     /// Records `device` only if no owning board identity is set yet.
@@ -2133,16 +2223,27 @@ impl CoolerState {
         self.max_fan_active = sample.max_fan_active;
     }
 
-    /// Updates cached live readings from a cached [`LiveCoolerSample`] only when `sample_gen`
-    /// identifies a newly captured hardware sample (`sample_gen != 0 && sample_gen != self.sample_gen`).
-    /// Keeps `rpm_last` stable across repeated `GET_STATUS` syncs of the same sample while still
-    /// advancing `rpm_last` when a new sample arrives with an equal RPM reading.
-    pub fn apply_live_sample_with_gen(&mut self, sample: LiveCoolerSample, sample_gen: u64) {
-        if sample_gen == 0 || sample_gen == self.sample_gen {
+    /// Synchronizes cached live readings and captured RPM history (`rpm_curr`, `rpm_last`) from
+    /// the runtime slot's [`CoolerSampleHistory`].
+    ///
+    /// Preserves real consecutive hardware RPM history both when callers skip polls (copying the
+    /// slot's captured `rpm_curr` and `rpm_last` directly) and when callers query `GET_STATUS`
+    /// repeatedly on the same cached sample (`hist.sample_gen == self.sample_gen` is a no-op).
+    pub fn apply_sample_history(&mut self, hist: CoolerSampleHistory) {
+        if hist.sample_gen == 0 || hist.sample_gen == self.sample_gen {
             return;
         }
-        self.sample_gen = sample_gen;
-        self.apply_live_sample(sample);
+        self.sample_gen = hist.sample_gen;
+        self.rpm_curr = hist.rpm_curr;
+        self.rpm_last = hist.rpm_last;
+        self.rpm_valid = hist.sample.rpm_valid;
+        if hist.sample.pwm_valid {
+            self.level_current = hist.sample.level_current.min(FXP16_16_ONE);
+            self.pwm_valid = true;
+        } else {
+            self.pwm_valid = false;
+        }
+        self.max_fan_active = hist.sample.max_fan_active;
     }
 }
 
@@ -4012,59 +4113,57 @@ mod tests {
     }
 
     #[test]
-    fn apply_live_sample_with_gen_advances_rpm_last_only_on_new_generation() {
+    fn apply_sample_history_preserves_rpm_last_across_skipped_and_repeated_polls() {
         let mut cooler = CoolerState::EMPTY;
         cooler.active = true;
+        let mut hist = CoolerSampleHistory::EMPTY;
 
-        let s1 = LiveCoolerSample {
-            rpm_curr: 1200,
+        let mk = |rpm: u32, pct: u8| LiveCoolerSample {
+            rpm_curr: rpm,
             rpm_valid: true,
-            level_current: pct_to_fxp16_16(40),
-            pwm_valid: true,
-            pwm_update_pending: false,
-            max_fan_active: false,
-        };
-        let s2 = LiveCoolerSample {
-            rpm_curr: 1800,
-            rpm_valid: true,
-            level_current: pct_to_fxp16_16(60),
+            level_current: pct_to_fxp16_16(pct),
             pwm_valid: true,
             pwm_update_pending: false,
             max_fan_active: false,
         };
 
         // Generation 0 (no captured sample yet) is a no-op.
-        cooler.apply_live_sample_with_gen(s1, 0);
+        cooler.apply_sample_history(hist);
         assert!(!cooler.rpm_valid);
         assert_eq!((cooler.rpm_curr, cooler.rpm_last), (0, 0));
 
-        // First captured sample (gen 1) sets rpm_curr and preserves initial rpm_last = 0.
-        cooler.apply_live_sample_with_gen(s1, 1);
+        // Poll 1 captures 1200 RPM -> (1200, 0).
+        hist.record(mk(1200, 40));
+        cooler.apply_sample_history(hist);
         assert_eq!(
             (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
             (1200, 0, 1)
         );
 
-        // Repeated GET_STATUS sync with same generation must NOT advance rpm_last.
-        cooler.apply_live_sample_with_gen(s1, 1);
+        // Repeated GET_STATUS sync on the same sample must NOT advance rpm_last.
+        cooler.apply_sample_history(hist);
         assert_eq!((cooler.rpm_curr, cooler.rpm_last), (1200, 0));
 
-        // New sample (gen 2) advances rpm_last to previous rpm_curr (1200).
-        cooler.apply_live_sample_with_gen(s2, 2);
+        // Caller skips Poll 2 (1800 RPM); Poll 3 captures 2000 RPM.
+        // Next GET_STATUS sync MUST observe rpm_last == 1800 (previous captured sample), NOT 1200!
+        hist.record(mk(1800, 55));
+        hist.record(mk(2000, 60));
+        cooler.apply_sample_history(hist);
         assert_eq!(
             (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
-            (1800, 1200, 2)
+            (2000, 1800, 3)
         );
 
-        // Repeated sync with gen 2 still preserves rpm_last = 1200 (never collapses to 1800).
-        cooler.apply_live_sample_with_gen(s2, 2);
-        assert_eq!((cooler.rpm_curr, cooler.rpm_last), (1800, 1200));
+        // Repeated sync on gen 3 still preserves rpm_last = 1800.
+        cooler.apply_sample_history(hist);
+        assert_eq!((cooler.rpm_curr, cooler.rpm_last), (2000, 1800));
 
-        // Distinct new sample (gen 3) with EQUAL RPM (1800) must advance rpm_last to 1800.
-        cooler.apply_live_sample_with_gen(s2, 3);
+        // Distinct new sample (gen 4) with EQUAL RPM (2000) advances rpm_last to 2000.
+        hist.record(mk(2000, 60));
+        cooler.apply_sample_history(hist);
         assert_eq!(
             (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
-            (1800, 1800, 3)
+            (2000, 2000, 4)
         );
     }
 
@@ -4264,24 +4363,60 @@ mod tests {
 
         // 7. Two-phase PCI probe rebind (`rebind_device_defer_unique_check` + `confirm_live_device`):
         // - Refuses writes while probe-time UUID is `None`;
-        // - Authorizes restore once BAR0 fuses confirm `dev_a`;
-        // - Clears stale recovery immediately when BAR0 fuses show replacement `dev_same_model_other_board`
-        //   or unreadable fuses (`dev_same_model_no_uuid`).
+        // - Transiently unavailable UUID (`None`) PRESERVES the recovery record (DeferredUnavailable)
+        //   while authorizing 0 writes, so a subsequent fuse read returning `dev_a` can still
+        //   confirm and restore!
+        // - Confirmed mismatch (`dev_same_model_other_board`) clears stale recovery immediately.
         let mut two_phase = rec;
         assert!(two_phase.rebind_device_defer_unique_check(dev_same_model_no_uuid));
+        assert!(two_phase.needs_live_device_confirmation());
         assert_eq!(
             two_phase.restore_cooler(0, &mut mismatch_io, Some(dev_same_model_no_uuid), |_| {}),
             Err(PwmWriteError::pre_write(status::INVALID_STATE))
         );
         let mut tp_same = two_phase;
-        assert!(tp_same.confirm_live_device(dev_a));
+        assert_eq!(
+            tp_same.confirm_live_device(dev_a),
+            LiveDeviceConfirm::Confirmed
+        );
+        assert!(!tp_same.needs_live_device_confirmation());
         assert_eq!(tp_same.applied_mask, 1);
+
         let mut tp_other = two_phase;
-        assert!(!tp_other.confirm_live_device(dev_same_model_other_board));
+        assert_eq!(
+            tp_other.confirm_live_device(dev_same_model_other_board),
+            LiveDeviceConfirm::MismatchCleared
+        );
         assert_eq!(tp_other.applied_mask, 0);
         assert_eq!(tp_other.saved[0], None);
+
         let mut tp_unreadable = two_phase;
-        assert!(!tp_unreadable.confirm_live_device(dev_same_model_no_uuid));
+        assert_eq!(
+            tp_unreadable.confirm_live_device(dev_same_model_no_uuid),
+            LiveDeviceConfirm::DeferredUnavailable
+        );
+        assert!(tp_unreadable.needs_live_device_confirmation());
+        assert_eq!(tp_unreadable.applied_mask, 1);
+        assert!(tp_unreadable.saved[0].is_some());
+        assert_eq!(
+            tp_unreadable.restore_cooler(0, &mut mismatch_io, Some(dev_same_model_no_uuid), |_| {}),
+            Err(PwmWriteError::pre_write(status::INVALID_STATE))
+        );
+        assert!(mismatch_io.writes.is_empty());
+        // Once the next fuse read succeeds with `dev_a`, the preserved record confirms and restores!
+        assert_eq!(
+            tp_unreadable.confirm_live_device(dev_a),
+            LiveDeviceConfirm::Confirmed
+        );
+        assert!(!tp_unreadable.needs_live_device_confirmation());
+        let mut late_restore_io = MockBar0::new();
+        late_restore_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .push_reads(NV_PGC6_SCI_FAN_CFG1, &[300, 700]);
+        assert_eq!(
+            tp_unreadable.restore_cooler(0, &mut late_restore_io, Some(dev_a), |_| {}),
+            Ok(boot_duty)
+        );
         assert_eq!(tp_unreadable.applied_mask, 0);
         assert_eq!(tp_unreadable.saved[0], None);
 
@@ -4350,7 +4485,8 @@ mod tests {
         };
         let mut io = MockBar0::new();
         io.set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
-            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 400); // 60% inverted, pending
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 400) // 60% inverted, pending
+            .set(NV_THERM_FAN_TACH, 15_000); // 2000 RPM @ 2 pulses/rev
 
         let raw = read_pwm_raw(&mut io, PwmSource::SciFan).unwrap();
         assert_eq!(
@@ -4366,10 +4502,14 @@ mod tests {
             Ok(None)
         );
 
+        // Pending shadow duty MUST NOT be published as valid PWM, while valid tach RPM stays
+        // independent and readable.
         let pending_sample =
-            poll_cooler_hardware(&mut io, PwmSource::SciFan, true, true, false, 0, 0);
-        assert!(pending_sample.pwm_valid);
+            poll_cooler_hardware(&mut io, PwmSource::SciFan, true, true, true, 2, 0);
+        assert!(!pending_sample.pwm_valid);
         assert!(pending_sample.pwm_update_pending);
+        assert!(pending_sample.rpm_valid);
+        assert_eq!(pending_sample.rpm_curr, 2000);
 
         let mut rec = FanOverrideRecovery::EMPTY;
         rec.device = Some(dev);

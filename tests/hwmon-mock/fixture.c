@@ -954,29 +954,87 @@ static void test_active_fan_visibility_and_freshness(void)
     CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
           "newer confirmed AUTO mode restores pwm1_enable=2");
 
+    /* Mode-only invalidation (pwm_enable == 0, rpm_valid=false, pwm_valid=false) must invalidate
+     * pwm1_enable without refreshing RPM/PWM timestamps so they expire on their original schedule. */
+    {
+        unsigned long rpm_pwm_tick = mock_jiffies;
+        nv_rs_hwmon_update_fan(active_gpu_id, 2450, 160, 2, true, true, true, 16);
+        mock_jiffies += 1500;
+        nv_rs_hwmon_update_fan(active_gpu_id, 0, 0, 0, false, false, true, 17);
+        CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA,
+              "mode-only invalidation clears pwm1_enable to -ENODATA");
+        CHECK(read_fan_rpm_dev(&active_pci.dev) == 2450 && read_pwm_dev(&active_pci.dev) == 160,
+              "mode-only invalidation keeps unexpired RPM/PWM readable");
+        mock_jiffies = rpm_pwm_tick + 2100;
+        CHECK(read_fan_rpm_dev(&active_pci.dev) == -ENODATA &&
+              read_pwm_dev(&active_pci.dev) == -ENODATA,
+              "mode-only invalidation does not extend RPM/PWM timestamps past original expiry");
+    }
+
     /* Mirror-only fan channels use fixed 2000 ms TTL even when hwmon_poll_ms=50 (no 1100 ms flap). */
     hwmon_poll_ms = 50;
-    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 16);
-    mock_jiffies += 1500;
-    CHECK(read_fan_rpm_dev(&active_pci.dev) == 2400,
-          "fan1_input stays fresh at 1500 ms with hwmon_poll_ms=50");
-    CHECK(read_pwm_dev(&active_pci.dev) == 140,
-          "pwm1 stays fresh at 1500 ms with hwmon_poll_ms=50");
-    CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
-          "pwm1_enable stays fresh at 1500 ms with hwmon_poll_ms=50");
-    hwmon_poll_ms = 500;
+    {
+        unsigned long pub_tick = mock_jiffies;
+        nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 18);
+        mock_jiffies += 1500;
+        CHECK(read_fan_rpm_dev(&active_pci.dev) == 2400,
+              "fan1_input stays fresh at 1500 ms with hwmon_poll_ms=50");
+        CHECK(read_pwm_dev(&active_pci.dev) == 140,
+              "pwm1 stays fresh at 1500 ms with hwmon_poll_ms=50");
+        CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
+              "pwm1_enable stays fresh at 1500 ms with hwmon_poll_ms=50");
+        hwmon_poll_ms = 500;
 
-    /* Stale fan channels expire past 2 s and stay cleared across dormant wraparound. */
-    mock_jiffies += 600;
-    CHECK(read_fan_rpm_dev(&active_pci.dev) == -ENODATA, "stale fan1_input returns -ENODATA");
-    CHECK(read_pwm_dev(&active_pci.dev) == -ENODATA, "stale pwm1 returns -ENODATA");
-    CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA, "stale pwm1_enable returns -ENODATA");
-    mock_jiffies += 9223372036854775808UL;
-    CHECK(read_fan_rpm_dev(&active_pci.dev) == -ENODATA, "cleared fan channel cannot revive");
+        /* Stale fan channels expire past 2 s and stay cleared across a full jiffies wrap. */
+        mock_jiffies += 600;
+        CHECK(read_fan_rpm_dev(&active_pci.dev) == -ENODATA, "stale fan1_input returns -ENODATA");
+        CHECK(read_pwm_dev(&active_pci.dev) == -ENODATA, "stale pwm1 returns -ENODATA");
+        CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA, "stale pwm1_enable returns -ENODATA");
+        mock_jiffies = pub_tick + 50;
+        CHECK(read_fan_rpm_dev(&active_pci.dev) == -ENODATA,
+              "cleared fan1_input stays -ENODATA after full jiffies wrap");
+        CHECK(read_pwm_dev(&active_pci.dev) == -ENODATA,
+              "cleared pwm1 stays -ENODATA after full jiffies wrap");
+        CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA,
+              "cleared pwm1_enable stays -ENODATA after full jiffies wrap");
+    }
 
     nv_rs_hwmon_unregister(&active_pci);
-    CHECK(!slot->has_fan && atomic_read(&slot->fan_valid_mask) == 0,
-          "unregister clears has_fan and fan_valid_mask before slot reuse");
+    CHECK(!slot->has_fan && atomic_read(&slot->fan_valid_mask) == 0 && slot->locks_inited,
+          "unregister clears has_fan and fan_valid_mask while keeping sample_lock initialized");
+
+    /* Reusing the retired slot for a different GPU keeps sample_lock initialized and blocks late
+     * fan updates addressed to the retired GPU id. */
+    {
+        struct pci_bus bus_reused = { .number = 0xc4 };
+        struct pci_dev reused_pci;
+        const struct nv_rs_hwmon_slot *reused_slot;
+        u32 reused_gpu_id;
+
+        memset(&reused_pci, 0, sizeof(reused_pci));
+        reused_pci.bus = &bus_reused;
+        reused_pci.vendor = PCI_VENDOR_ID_NVIDIA;
+        reused_pci.device = 0x1d81; /* TITAN V */
+        reused_pci.dev.is_pci = 1;
+        reused_pci.dev.pci = &reused_pci;
+        reused_gpu_id = nv_rs_hwmon_gpu_id(&reused_pci);
+
+        CHECK(nv_rs_hwmon_register(&reused_pci) == 0, "register TITAN V reusing retired slot");
+        reused_slot = dev_get_drvdata(&reused_pci.dev);
+        CHECK(reused_slot == slot && reused_slot->locks_inited,
+              "reused slot preserves initialized sample_lock");
+        nv_rs_hwmon_update_fan(active_gpu_id, 3000, 200, 1, true, true, true, 99);
+        CHECK(read_fan_rpm_dev(&reused_pci.dev) == -ENODATA &&
+              read_pwm_dev(&reused_pci.dev) == -ENODATA &&
+              read_pwm_enable_dev(&reused_pci.dev) == -ENODATA,
+              "late fan update for retired gpu_id cannot mutate reassigned slot");
+        nv_rs_hwmon_update_fan(reused_gpu_id, 1750, 110, 2, true, true, true, 1);
+        CHECK(read_fan_rpm_dev(&reused_pci.dev) == 1750 &&
+              read_pwm_dev(&reused_pci.dev) == 110 &&
+              read_pwm_enable_dev(&reused_pci.dev) == 2,
+              "reassigned slot accepts fan updates for new gpu_id");
+        nv_rs_hwmon_unregister(&reused_pci);
+    }
 }
 
 #else /* !IS_ENABLED(CONFIG_HWMON) */

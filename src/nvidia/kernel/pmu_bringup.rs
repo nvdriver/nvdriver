@@ -4967,17 +4967,33 @@ fn publish_vbios_fan_tables(io: &mut PmuIo<'_, '_>, pwr_gpu_id: u32) {
     let mut fan_cfg_slot =
         core::mem::MaybeUninit::<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>::uninit();
     let fan_cfg = init_empty_vbios_fan_config(&mut fan_cfg_slot);
-    let parsed = field!(io, pmu_vbios).as_ref().and_then(|cap| {
-        let vb = gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion)?;
-        Some(gv100_pmu_tables::parse_fan_tables_into(&vb, fan_cfg))
-    });
-    if let Some(has_fan) = parsed {
-        if has_fan {
-            fan_cfg.resolve_pwm_sources_from_gpio(io.registers);
-            crate::rmapi_node::set_gpu_vbios_fan_config(pwr_gpu_id, Some(fan_cfg));
-        } else {
-            crate::rmapi_node::set_gpu_vbios_fan_config(pwr_gpu_id, None);
+    let parsed = field!(io, pmu_vbios).as_ref().map(|cap| {
+        match gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion) {
+            Some(vb) => gv100_pmu_tables::parse_fan_tables_into(&vb, fan_cfg),
+            None => gv100_pmu_tables::VbiosFanParseResult::ParseFailed,
         }
+    });
+    match parsed {
+        Some(gv100_pmu_tables::VbiosFanParseResult::Active) => {
+            fan_cfg.resolve_pwm_sources_from_gpio(io.registers);
+            crate::rmapi_node::set_gpu_vbios_fan_config(
+                pwr_gpu_id,
+                crate::rmapi_node::VbiosFanUpdate::Active(fan_cfg),
+            );
+        }
+        Some(gv100_pmu_tables::VbiosFanParseResult::ConfirmedPassive) => {
+            crate::rmapi_node::set_gpu_vbios_fan_config(
+                pwr_gpu_id,
+                crate::rmapi_node::VbiosFanUpdate::ConfirmedPassive,
+            );
+        }
+        Some(gv100_pmu_tables::VbiosFanParseResult::ParseFailed) => {
+            crate::rmapi_node::set_gpu_vbios_fan_config(
+                pwr_gpu_id,
+                crate::rmapi_node::VbiosFanUpdate::ParseFailed,
+            );
+        }
+        None => {}
     }
 }
 

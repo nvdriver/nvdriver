@@ -148,18 +148,22 @@ impl<'a> Vbios<'a> {
         }
         self.remap(self.u32(self.p + slot)?)
     }
-    /// Non-zero BIT 'P' table pointer at `slot`: returns `None` when the pointer is 0
-    /// (absent table, e.g. `FanCoolerTablePtr == 0` on passive Tesla V100) rather than
-    /// mapping offset 0 of the ROM.
-    fn table_nonzero(&self, slot: usize) -> Option<usize> {
-        if slot.checked_add(4)? > self.p_len {
-            return None;
+    /// BIT 'P' table pointer at `slot`:
+    /// - `Ok(None)` when the slot is absent in a valid BIT 'P' token or explicitly zero
+    ///   (e.g. `FanCoolerTablePtr == 0` on passive Tesla V100);
+    /// - `Ok(Some(off))` when a non-zero pointer maps inside `self.rom`;
+    /// - `Err(())` when the BIT 'P' token is truncated or a non-zero pointer points past ROM end.
+    fn table_ptr_status(&self, slot: usize) -> Result<Option<usize>, ()> {
+        if slot.checked_add(4).is_none_or(|end| end > self.p_len) {
+            return Ok(None);
         }
-        let ptr = self.u32(self.p + slot)?;
+        let Some(ptr) = self.u32(self.p + slot) else {
+            return Err(());
+        };
         if ptr == 0 {
-            return None;
+            return Ok(None);
         }
-        self.remap(ptr)
+        self.remap(ptr).map(Some).ok_or(())
     }
     fn dcb_i2c_devices(&self) -> Option<usize> {
         let dcb = usize::from(self.u16(0x36)?);
@@ -1308,16 +1312,31 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     })
 }
 
+/// Outcome of parsing VBIOS BIT `'P'` Fan Cooler (`0x58`) and Fan Policy (`0x5c`) tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VbiosFanParseResult {
+    /// Valid active Fan Cooler and Fan Policy tables were decoded into `cfg`.
+    Active,
+    /// Well-formed VBIOS explicitly declares no active coolers or policies (e.g. passive Tesla
+    /// V100 with zero table pointers or disabled entries).
+    ConfirmedPassive,
+    /// Malformed, truncated, out-of-bounds, or unsupported-version VBIOS fan tables.
+    /// Callers must disable fan controls WITHOUT treating the board as confirmed passive or
+    /// discarding any pending hardware override recovery record.
+    ParseFailed,
+}
+
 /// Parses VBIOS Fan Cooler Table 1.0 (BIT `'P'` slot `0x58`, `_nv013029rm`) and
 /// optional Fan Policy Table 1.0 (BIT `'P'` slot `0x5c`, `_nv013030rm`) into `cfg` in place.
 ///
-/// Returns `false` on passive boards (`FanCoolerTablePtr == 0` or zero active cooler entries)
-/// or malformed/truncated tables, matching stock `580.178.04` `_nv027163rm`.
+/// Distinguishes [`VbiosFanParseResult::ConfirmedPassive`] (well-formed VBIOS with absent/zero
+/// tables or disabled cooler entries) from [`VbiosFanParseResult::ParseFailed`] (malformed or
+/// truncated headers/tables) so a parse failure never clears pending fan-override recovery.
 #[inline(never)]
 pub fn parse_fan_tables_into(
     vb: &Vbios<'_>,
     cfg: &mut crate::gpu::fan_cooler::VbiosFanConfig,
-) -> bool {
+) -> VbiosFanParseResult {
     use crate::gpu::fan_cooler::{
         pct_to_fxp16_16, PwmSource, COOLER_IDX_SLOTS, COOLER_TYPE_ACTIVE_PWM,
         COOLER_TYPE_ACTIVE_PWM_TACH_CORR, FXP4_12_ONE, MAX_FAN_SLOTS,
@@ -1325,8 +1344,10 @@ pub fn parse_fan_tables_into(
     };
 
     cfg.reset_in_place();
-    let Some(t) = vb.table_nonzero(0x58) else {
-        return false;
+    let t = match vb.table_ptr_status(0x58) {
+        Ok(Some(t)) => t,
+        Ok(None) => return VbiosFanParseResult::ConfirmedPassive,
+        Err(()) => return VbiosFanParseResult::ParseFailed,
     };
     let (Some(ver), Some(hs), Some(es), Some(n)) = (
         vb.b(t),
@@ -1334,13 +1355,13 @@ pub fn parse_fan_tables_into(
         vb.b(t + 2).map(usize::from),
         vb.b(t + 3).map(usize::from),
     ) else {
-        return false;
+        return VbiosFanParseResult::ParseFailed;
     };
     if (ver & 0xf0) != 0x10 || hs < 4 || es < 22 || n > 32 {
-        return false;
+        return VbiosFanParseResult::ParseFailed;
     }
     let Some(cooler_tbl) = crate::gpu::rom_bit::table_slice(vb.rom, t, hs, es, n) else {
-        return false;
+        return VbiosFanParseResult::ParseFailed;
     };
 
     if hs >= 8 {
@@ -1351,6 +1372,7 @@ pub fn parse_fan_tables_into(
         }
     }
 
+    let mut any_unrecognized_cooler = false;
     let mut i = 0;
     while i < n {
         let off = hs + i * es;
@@ -1448,6 +1470,8 @@ pub fn parse_fan_tables_into(
             c.max_fan_min_hold_time_ms = max_fan_min_hold_time_ms;
             c.pwm_floor_offset_pct = pwm_floor_offset_pct;
             c.max_fan_pwm_pct = max_fan_pwm_pct;
+        } else if ty != 0 {
+            any_unrecognized_cooler = true;
         }
         i += 1;
     }
@@ -1455,7 +1479,11 @@ pub fn parse_fan_tables_into(
     let cooler_mask = cfg.cooler_mask();
     if cooler_mask == 0 {
         cfg.reset_in_place();
-        return false;
+        return if any_unrecognized_cooler {
+            VbiosFanParseResult::ParseFailed
+        } else {
+            VbiosFanParseResult::ConfirmedPassive
+        };
     }
     if hs < 8 {
         let mut first = 0;
@@ -1483,9 +1511,16 @@ pub fn parse_fan_tables_into(
     // Stock `_nv027163rm` (`0x46ddff..0x46de87`) + `_nv013030rm` (`0x2b46b0..0x2b4989`):
     // Fan Policy Table 1.0 (`0x5c`) is mandatory for OBJFAN activation; missing/empty table
     // disables Fan 2.0/3.0 completely.
-    let Some(pt) = vb.table_nonzero(0x5c) else {
-        cfg.reset_in_place();
-        return false;
+    let pt = match vb.table_ptr_status(0x5c) {
+        Ok(Some(pt)) => pt,
+        Ok(None) => {
+            cfg.reset_in_place();
+            return VbiosFanParseResult::ConfirmedPassive;
+        }
+        Err(()) => {
+            cfg.reset_in_place();
+            return VbiosFanParseResult::ParseFailed;
+        }
     };
     let (Some(pver), Some(phs), Some(pes), Some(pn)) = (
         vb.b(pt),
@@ -1494,15 +1529,15 @@ pub fn parse_fan_tables_into(
         vb.b(pt + 3).map(usize::from),
     ) else {
         cfg.reset_in_place();
-        return false;
+        return VbiosFanParseResult::ParseFailed;
     };
     if (pver & 0xf0) != 0x10 || phs < 4 || pes < 33 || pn > 32 {
         cfg.reset_in_place();
-        return false;
+        return VbiosFanParseResult::ParseFailed;
     }
     let Some(policy_tbl) = crate::gpu::rom_bit::table_slice(vb.rom, pt, phs, pes, pn) else {
         cfg.reset_in_place();
-        return false;
+        return VbiosFanParseResult::ParseFailed;
     };
     if phs >= 5 {
         cfg.acoustic_policy_idx = policy_tbl[4];
@@ -1579,7 +1614,11 @@ pub fn parse_fan_tables_into(
     let policy_mask = cfg.policy_mask();
     if policy_mask == 0 {
         cfg.reset_in_place();
-        return false;
+        return if pn == 0 {
+            VbiosFanParseResult::ConfirmedPassive
+        } else {
+            VbiosFanParseResult::ParseFailed
+        };
     }
     if cfg.acoustic_policy_idx != 0xff
         && (usize::from(cfg.acoustic_policy_idx) >= MAX_FAN_SLOTS
@@ -1594,14 +1633,14 @@ pub fn parse_fan_tables_into(
         cfg.memory_policy_idx = 0xff;
     }
 
-    true
+    VbiosFanParseResult::Active
 }
 
 /// Convenience wrapper around [`parse_fan_tables_into`] returning an owned [`VbiosFanConfig`].
 #[cfg(test)]
 pub fn parse_fan_tables(vb: &Vbios<'_>) -> Option<crate::gpu::fan_cooler::VbiosFanConfig> {
     let mut cfg = crate::gpu::fan_cooler::VbiosFanConfig::EMPTY;
-    parse_fan_tables_into(vb, &mut cfg).then_some(cfg)
+    (parse_fan_tables_into(vb, &mut cfg) == VbiosFanParseResult::Active).then_some(cfg)
 }
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {

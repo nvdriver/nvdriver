@@ -600,8 +600,13 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
     rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
 
-    // Passive board: BIT 'P' slot 0x58 == 0 returns None (never reads ROM offset 0).
+    // Passive board: BIT 'P' slot 0x58 == 0 is ConfirmedPassive (never reads ROM offset 0).
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let mut probe_cfg = crate::gpu::fan_cooler::VbiosFanConfig::EMPTY;
+    assert_eq!(
+        parse_fan_tables_into(&vb, &mut probe_cfg),
+        VbiosFanParseResult::ConfirmedPassive
+    );
     assert_eq!(parse_fan_tables(&vb), None);
 
     // DCB 4.1 header at 0x200 (pointer at ROM 0x36), signature at +6, GPIO table ptr at +0x0a -> 0x240.
@@ -761,15 +766,23 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     assert_eq!(cfg33.policies[0].fan_stop_pwr_topology_idx, 0xff);
     assert_eq!(cfg33.policies[0].therm_ch_idx, 0xff);
 
-    // Policy es < 33 is rejected (`_nv013030rm`).
+    // Policy es < 33 is rejected as ParseFailed (must not be treated as ConfirmedPassive).
     rom[0x382] = 32;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb, &mut probe_cfg),
+        VbiosFanParseResult::ParseFailed
+    );
     assert_eq!(parse_fan_tables(&vb), None);
 
-    // Policy referencing an inactive coolerIdx (1) is skipped -> 0 active policies -> None.
+    // Policy referencing an inactive coolerIdx (1) with non-empty policy table is ParseFailed.
     rom[0x382] = 33;
     rom[pol0 + 2] = 1;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb, &mut probe_cfg),
+        VbiosFanParseResult::ParseFailed
+    );
     assert_eq!(parse_fan_tables(&vb), None);
     rom[pol0 + 2] = 0;
 
@@ -814,6 +827,10 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
 
         let trunc_len = exact_len - 1;
         let vb_trunc = Vbios::new(&rom_t[..trunc_len], 0, trunc_len as u32, 0).unwrap();
+        assert_eq!(
+            parse_fan_tables_into(&vb_trunc, &mut probe_cfg),
+            VbiosFanParseResult::ParseFailed
+        );
         assert_eq!(parse_fan_tables(&vb_trunc), None);
     }
 
@@ -835,8 +852,27 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     assert!(!cfg_nostop.policies[0].ctrl.fan_stop_enable);
     rom[pol0 + 1] = saved_pflags;
 
-    // Disabled cooler entry (type == 0) yields None (passive).
+    // Out-of-bounds non-zero fan table pointer is ParseFailed (not ConfirmedPassive).
+    let saved_cooler_ptr = [
+        rom[0x40 + 0x58],
+        rom[0x40 + 0x59],
+        rom[0x40 + 0x5a],
+        rom[0x40 + 0x5b],
+    ];
+    rom[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&0xffffu32.to_le_bytes());
+    let vb_oob = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb_oob, &mut probe_cfg),
+        VbiosFanParseResult::ParseFailed
+    );
+    rom[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&saved_cooler_ptr);
+
+    // Disabled cooler entry (type == 0) yields ConfirmedPassive.
     rom[c0] = 0;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb, &mut probe_cfg),
+        VbiosFanParseResult::ConfirmedPassive
+    );
     assert_eq!(parse_fan_tables(&vb), None);
 }
