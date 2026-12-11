@@ -72,6 +72,8 @@ void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
+u32 nv_rs_os_tgid(void) { return 1; }
+void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
