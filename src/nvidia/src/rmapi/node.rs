@@ -4823,6 +4823,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         nested: &mut [u8],
         writes: &mut UserWrites,
     ) -> NvStatus {
+        if request.object != request.client
+            && crate::rmapi::server::gsp_host_side_control(request.cmd)
+        {
+            self.ensure_server_host_target(caller, request.client, request.object);
+        }
         let mut neg_buf = [0u8; 64];
         let neg_slice = if request.cmd == client::CMD_BUILD_VERSION
             || request.cmd == client::CMD_BUILD_VERSION_V2
@@ -5415,6 +5420,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         status::OK
+    }
+
+    /// A `gsp_host_side_control` is answered by this server, but on the legacy `ga10x_gsp=0` path the device and
+    /// subdevice it targets were forwarded to GSP-RM and recorded only in `self.classes`: mirror the target (and a
+    /// subdevice's device parent) into `self.server` first, so `control_target` finds it instead of `OBJECT_NOT_FOUND`.
+    ///
+    /// Liveness: a confirmed forwarded free removes the `classes` entry (`on_gsp_object_free`), so the control then
+    /// fails as before. After an AMBIGUOUS free (timeout / 0x65) the entry stays and only `gpu_nice` marks the object
+    /// `free_pending`; the target's lifetime is unknown, so the reply is the chip-constant capability word (stock
+    /// answers it from the live OBJDMA, and would fail for a freed device) rather than a liveness proof. Refusing
+    /// would be as much a guess (firmware may not have freed it) and needs per-object pending state; the same
+    /// retained metadata already serves `ensure_server_device` for `import_resource` parents. Known, legacy path only.
+    fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) {
+        if self.server.resource_meta(client, object).is_some() {
+            return;
+        }
+        match self.classes.find(client, object) {
+            Some(e) if e.kind == Kind::Device => {
+                let _ = self.ensure_server_device(caller, client, object);
+            }
+            Some(e)
+                if e.kind == Kind::Subdevice
+                    && self.ensure_server_device(caller, client, e.parent) == status::OK =>
+            {
+                let mut h = object;
+                let _ = self
+                    .server
+                    .import_resource(caller, client, e.parent, &mut h, 0x2080, 0x4b01b3, false);
+            }
+            _ => {}
+        }
     }
 
     /// Recursively frees `(client, object)` and any locally registered child handles (such as

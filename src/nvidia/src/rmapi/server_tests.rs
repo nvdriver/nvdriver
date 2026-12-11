@@ -843,6 +843,7 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     for cmd in [
         0x0080_1401,
         0x0080_1402,
+        0x0080_180d,
         0x2080_8165,
         0x2080_183c,
         0x2080_0195,
@@ -851,6 +852,8 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     }
     let flags = control_info(0x2080_0195).unwrap().flags;
     assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    // DMA_GET_CAPS is a CPU-RM control too (`_nv022162rm`): stock answers 0x19 on AD106M, GSP-RM 0x18
+    assert_eq!(control_info(0x0080_180d).unwrap().flags & 0x40, 0);
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
 }
