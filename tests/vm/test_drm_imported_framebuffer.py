@@ -686,6 +686,9 @@ int main(void) {
     nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
     assert(nv_crtc.hw_primary_fb == NULL && nv_crtc.hw_cursor_fb == NULL);
     assert(fb2.fb.base.refs == 1 && cur2.fb.base.refs == 1);
+    /* Failed detach: staging VRAM is orphaned to kms_close_device(), never freed here. */
+    assert(fb2.fb.prime_staging_mem == NULL && cur2.fb.prime_staging_mem == NULL);
+    assert(fb2.staging_mem.size != 0 && cur2.staging_mem.size != 0);
     kms.commit_rc = 0;
     dev.unplugged = 0;
 
@@ -729,6 +732,7 @@ class ImportedFramebufferTest(unittest.TestCase):
                      .rsplit("\nstatic void nv_rs_plane_reset(", 1)[0],
                      definition(source, "struct nv_rs_crtc_state {", "\nstatic void nv_rs_crtc_reset(")
                      .rsplit("\nstatic void nv_rs_crtc_reset(", 1)[0],
+                     definition(source, "static void nv_rs_fb_orphan_staging(", "\n}"),
                      definition(source, "static void nv_rs_crtc_release_hw_fbs(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_enable(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_disable(", "\n}"),

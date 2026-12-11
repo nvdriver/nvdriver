@@ -3153,7 +3153,20 @@ static void nv_rs_crtc_destroy_state(struct drm_crtc *crtc,
 	kfree(nv_cs);
 }
 
-static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc)
+static void nv_rs_fb_orphan_staging(struct drm_framebuffer *fb)
+{
+	/*
+	 * Detach was not confirmed: leave the private staging allocation in the
+	 * KMS device's mem_list (freed by kms_close_device() at final close)
+	 * instead of freeing it with the framebuffer while scanout may still
+	 * read it.
+	 */
+	if (fb)
+		to_nv_fb(fb)->prime_staging_mem = NULL;
+}
+
+static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc,
+				      bool orphan_staging)
 {
 	struct drm_framebuffer *old_pri;
 	struct drm_framebuffer *old_cur;
@@ -3165,6 +3178,10 @@ static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc)
 	nv_crtc->hw_cursor_fb = NULL;
 	mutex_unlock(&nv_crtc->hw_fb_lock);
 
+	if (orphan_staging) {
+		nv_rs_fb_orphan_staging(old_pri);
+		nv_rs_fb_orphan_staging(old_cur);
+	}
 	if (old_pri)
 		drm_framebuffer_put(old_pri);
 	if (old_cur)
@@ -3177,8 +3194,12 @@ static void nv_rs_drm_release_all_hw_fbs(struct nv_rs_drm_device *nv_dev)
 
 	if (!nv_dev || !nv_dev->mode_config_inited)
 		return;
+	/*
+	 * Any framebuffer still retained here belongs to a head whose detach
+	 * did not succeed, so hand its staging VRAM to kms_close_device().
+	 */
 	for (i = 0; i < nv_dev->num_heads; i++)
-		nv_rs_crtc_release_hw_fbs(&nv_dev->crtcs[i]);
+		nv_rs_crtc_release_hw_fbs(&nv_dev->crtcs[i], true);
 }
 
 static int nv_rs_crtc_enable_vblank(struct drm_crtc *crtc)
@@ -3257,15 +3278,20 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 		/*
-		 * Release retained scanout framebuffers once detach is confirmed,
-		 * or during device unplug/exit so retained FBs cannot hold a
-		 * GEM -> drm_device reference cycle that blocks nv_rs_drm_release().
+		 * Confirmed detach: release the retained scanout framebuffers
+		 * normally. Failed detach: keep them pinned while the device is
+		 * live; during unplug/exit release them (breaking the GEM ->
+		 * drm_device reference cycle) but orphan the private staging VRAM
+		 * to kms_close_device() rather than freeing it while the display
+		 * may still scan it out.
 		 */
-		if (rc == 0 || drm_dev_is_unplugged(crtc->dev) ||
-		    nv_dev->removing || nv_rs_drm_exiting)
-			nv_rs_crtc_release_hw_fbs(nv_crtc);
+		if (rc == 0)
+			nv_rs_crtc_release_hw_fbs(nv_crtc, false);
+		else if (drm_dev_is_unplugged(crtc->dev) ||
+			 nv_dev->removing || nv_rs_drm_exiting)
+			nv_rs_crtc_release_hw_fbs(nv_crtc, true);
 	} else {
-		nv_rs_crtc_release_hw_fbs(nv_crtc);
+		nv_rs_crtc_release_hw_fbs(nv_crtc, false);
 	}
 	drm_crtc_vblank_off(crtc);
 	nv_crtc->vblank_on = false;
