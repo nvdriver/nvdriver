@@ -172,16 +172,24 @@ impl PromWordCache {
         reject_pri_faults: bool,
     ) -> Result<Option<u8>, ()> {
         let word_off = off & !3;
-        if self.word_off != word_off {
+        let w = if self.word_off == word_off {
+            self.word
+        } else {
             let w = crate::gpu::rom_bit::prom_read32_checked(
                 &mut |rel| rd32(PROM_BASE + u64::from(rel)),
                 word_off,
             )
             .ok_or(())?;
-            self.word_off = word_off;
-            self.word = w;
-        }
-        let w = self.word;
+            // Never cache PRI/bus-loss fault words so a transient fault at an aligned word
+            // (e.g. `0x180`) does not poison a BIT header starting at an unaligned offset in
+            // the same dword (e.g. `0x181`); trusted ROM scans still preserve literal
+            // fault-shaped bytes (`!reject_pri_faults`) and reuse `PromDiscoveryWordRing`.
+            if !crate::gpu::bar0_poll::is_pri_fault_word(w) {
+                self.word_off = word_off;
+                self.word = w;
+            }
+            w
+        };
         if reject_pri_faults && crate::gpu::bar0_poll::is_pri_fault_word(w) {
             return Ok(None);
         }
@@ -195,11 +203,12 @@ fn prom_bit_signature_at_try<E>(
     cache: &mut PromWordCache,
     rd32: &mut impl FnMut(u64) -> Result<u32, E>,
     off: u32,
+    reject_pri_faults: bool,
 ) -> Result<bool, ()> {
     const SIG: [u8; 6] = [0xff, 0xb8, b'B', b'I', b'T', 0x00];
     let mut k = 0u32;
     while k < 6 {
-        let Some(b) = cache.read_u8(rd32, off + k, false)? else {
+        let Some(b) = cache.read_u8(rd32, off + k, reject_pri_faults)? else {
             return Ok(false);
         };
         if b != SIG[k as usize] {
@@ -284,7 +293,7 @@ fn prom_bit_scan_try<E>(
     let mut cache = PromWordCache::new();
     let mut off = 0u32;
     while off + 12 <= max_scan {
-        if prom_bit_signature_at_try(&mut cache, rd32, off).ok()? {
+        if prom_bit_signature_at_try(&mut cache, rd32, off, reject_pri_faults).ok()? {
             let fields =
                 prom_bit_header_fields_at_try(&mut cache, rd32, off, verify, reject_pri_faults)
                     .ok()?;
@@ -645,7 +654,7 @@ pub fn read_prom_vbios_ecc_capable_at_checked<E>(
 ) -> Option<bool> {
     let mut cache = PromWordCache::new();
     if !crate::gpu::rom_bit::table_extent_fits(PROM_BYTES as usize, bit_off as usize, 12, 0, 0)
-        || !prom_bit_signature_at_try(&mut cache, &mut rd32, bit_off).ok()?
+        || !prom_bit_signature_at_try(&mut cache, &mut rd32, bit_off, true).ok()?
     {
         return None;
     }
@@ -4138,6 +4147,75 @@ mod tests {
         });
         assert!(fault_injected);
         assert_eq!(got, Some(false));
+    }
+
+    #[test]
+    fn prom_word_cache_does_not_poison_unaligned_bit_header_after_transient_pri_fault() {
+        // Only BIT header starts at unaligned offset `0x181` (inside dword `0x180`).
+        // The first BAR0 read at `0x180` transiently returns a PRI fault (`0xbadf_5040`).
+        // Neither `PromWordCache` nor `PromDiscoveryWordRing` may retain that fault word, so
+        // advancing from `0x180` to `0x181` rereads `0x180` and finds both BIOS version and
+        // ECC capability cleanly.
+        let mut prom = [0u8; 0x600];
+        bit_header_at(&mut prom, 0x181, 12, 6, 2, true);
+        let t0 = 0x181 + 12;
+        prom[t0] = 0x42; // 'B' BIOSDATA token
+        prom[t0 + 1] = 2;
+        prom[t0 + 2..t0 + 4].copy_from_slice(&0x10u16.to_le_bytes());
+        prom[t0 + 4..t0 + 6].copy_from_slice(&0x280u16.to_le_bytes());
+        prom[0x280..0x284].copy_from_slice(&0x8800_4300u32.to_le_bytes());
+        prom[0x284] = 0x05;
+
+        let t1 = t0 + 6;
+        prom[t1] = b'i';
+        prom[t1 + 1] = 2;
+        prom[t1 + 2..t1 + 4].copy_from_slice(&0x200u16.to_le_bytes());
+        prom[t1 + 4..t1 + 6].copy_from_slice(&0x300u16.to_le_bytes());
+        prom[0x300 + 0x43] = 0xfe; // bit 0 == 0 -> ECC disabled
+
+        // 1. Legacy BIOS version scan (`read_prom_bios_version` -> `PromWordCache`).
+        let mut fault_injected_bver = false;
+        let mut rd_bver = prom_reader(&prom);
+        let bver = read_prom_bios_version(|addr| {
+            if addr == PROM_BASE + 0x180 && !fault_injected_bver {
+                fault_injected_bver = true;
+                return 0xbadf_5040;
+            }
+            rd_bver(addr)
+        });
+        assert!(fault_injected_bver);
+        assert_eq!(bver, Some((0x8800_4300, 0x05)));
+
+        // 2. Live BAR0 checked ECC scan (`read_prom_vbios_ecc_capable_checked`).
+        let mut fault_injected_ecc = false;
+        let mut rd_ecc = prom_reader(&prom);
+        let ecc = read_prom_vbios_ecc_capable_checked(|addr| -> Result<u32, ()> {
+            if addr == PROM_BASE + 0x180 && !fault_injected_ecc {
+                fault_injected_ecc = true;
+                return Ok(0xbadf_5040);
+            }
+            Ok(rd_ecc(addr))
+        });
+        assert!(fault_injected_ecc);
+        assert_eq!(ecc, Some(false));
+
+        // 3. Trusted ROM source (`read_vbios_rom_ecc_capable_checked`) with erased-flash
+        //    `0xff 0xff 0xff` padding before a BIT header at `0x183` (making word `0x180`
+        //    literally `0xffff_ffff`) still preserves literal bytes and succeeds.
+        let mut trusted = [0u8; 0x600];
+        trusted[0x180..0x183].fill(0xff);
+        bit_header_at(&mut trusted, 0x183, 12, 6, 1, true);
+        let tp = 0x183 + 12;
+        trusted[tp] = b'i';
+        trusted[tp + 1] = 2;
+        trusted[tp + 2..tp + 4].copy_from_slice(&0x200u16.to_le_bytes());
+        trusted[tp + 4..tp + 6].copy_from_slice(&0x300u16.to_le_bytes());
+        trusted[0x300 + 0x43] = 0x01;
+        let mut rd_trusted = prom_reader(&trusted);
+        assert_eq!(
+            read_vbios_rom_ecc_capable_checked(|addr| Ok::<u32, ()>(rd_trusted(addr))),
+            Some(true)
+        );
     }
 
     #[test]

@@ -6503,10 +6503,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let display_fuse_confirmed = facts
             .display_fuse
             .is_some_and(|fuse| !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse));
-        // On an ECC-only retry (display fuse and GR floorsweeping are already confirmed),
-        // update only `ECC_CONTROL` without re-running full attach discovery over display,
-        // GR, CE, NVLink, thermal, or framebuffer geometry.
-        if display_fuse_confirmed && facts.gr_fs.is_some() {
+        let ce_complete = matches!(facts.ce, CeState::Loaded(_)) && facts.ce_partial_mask.is_none();
+        // On a pure ECC-only retry (display fuse, GR floorsweeping, and CE topology are
+        // already confirmed complete), update only `ECC_CONTROL` without re-running full
+        // attach discovery over display, GR, CE, NVLink, thermal, or framebuffer geometry.
+        if display_fuse_confirmed && facts.gr_fs.is_some() && ce_complete {
             if let Some(ecc) = crate::gpu::hbm_clock::fbpa_ecc_enabled_from_control(values[22]) {
                 facts.set_confirmed_ecc_enabled(ecc);
             }

@@ -24331,3 +24331,85 @@ fn pascal_attach_retry_merges_partial_ce_mappings_and_locks_when_complete() {
         CeState::Loaded(merged)
     );
 }
+
+#[test]
+fn pascal_attach_retry_with_mixed_pce_and_ecc_faults_merges_ce_for_ce_2a02() {
+    use crate::rmapi::gpu::CeState;
+    let mut node = Node::new();
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x15f8;
+    g.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+
+    // Attach 1: display fuse and GR floorsweeping succeed, while BOTH PCE1 and ECC_CONTROL
+    // hit PRI faults. Partial CE mapping (PCE0->LCE0 only) is stored with `ce_partial_mask`
+    // set, and retry stays pending via the ECC discovery predicate.
+    let mut vals = [0u32; crate::rmapi::node::ATTACH_REGISTERS.len()];
+    vals[0] = 0;
+    vals[1] = 1; // valid display fuse
+    vals[2] = 0; // PCE0 -> LCE0
+    vals[3] = 0xbadf_5040; // PCE1 fault
+    vals[4] = 0xf;
+    vals[5] = 0xf;
+    vals[6] = 0xf;
+    vals[7] = 0xf;
+    vals[8] = 0xbadf_1000;
+    vals[9] = 0xbadf_1000;
+    vals[10] = 0xbadf_1000;
+    vals[11] = 0;
+    vals[12] = 0;
+    vals[13] = 6; // valid GR floorsweeping
+    vals[14] = 7;
+    vals[22] = 0xbadf_5040; // ECC_CONTROL fault
+    node.gpu_attach_registers(0, &vals).unwrap();
+    let f1 = node.gpus.facts(0x0000_b300).unwrap();
+    assert!(f1.display_fuse.is_some());
+    assert!(f1.gr_fs.is_some());
+    assert!(f1.ce_partial_mask.is_some());
+    assert_eq!(f1.confirmed_ecc_state(), None);
+    assert!(node.gpu_needs_attach_registers(0));
+
+    // Attach 2: both PCE1 and ECC_CONTROL recover. Even though display_fuse and gr_fs are
+    // already confirmed, the partial CE mapping must bypass the pure ECC-only early return,
+    // merge PCE1->LCE1, graduate `ce_partial_mask` to `None`, and serve `CMD_CE_2A02` for LCE1.
+    vals[3] = 1; // PCE1 -> LCE1 recovered
+    vals[22] = 1; // ECC enabled recovered
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(!node.gpu_needs_attach_registers(0));
+    let f2 = node.gpus.facts(0x0000_b300).unwrap();
+    assert_eq!(f2.confirmed_ecc_state(), Some(true));
+    assert_eq!(f2.ce_partial_mask, None);
+    match f2.ce {
+        CeState::Loaded(m) => {
+            assert_eq!(m.pce_mask_for_lce(0), 1 << 0);
+            assert_eq!(m.pce_mask_for_lce(1), 1 << 1);
+        }
+        other => panic!("expected complete CeState::Loaded, got {other:?}"),
+    }
+
+    // Verify RM control `CMD_CE_2A02` reports LCE1's recovered PCE1 mask (not NOT_SUPPORTED).
+    let who = caller(1, true, 0b11111);
+    let cl = root(&mut node, &who);
+    let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+    assert_eq!(st, status::OK.0);
+    let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+    assert_eq!(st, status::OK.0);
+    let mut pce_mask = std::vec![0u8; 8];
+    pce_mask[0..4].copy_from_slice(&10u32.to_le_bytes()); // LCE1 = 9 + 1
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&cl.to_le_bytes());
+    req[4..8].copy_from_slice(&sub.to_le_bytes());
+    req[8..12].copy_from_slice(&crate::rmapi::ctrl_ext3::CMD_CE_2A02.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(pce_mask.len() as u32).to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut pce_mask);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&top, 28), status::OK.0);
+    assert_eq!(word(&pce_mask, 4), 1 << 1);
+}

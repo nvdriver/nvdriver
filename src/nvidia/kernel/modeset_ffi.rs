@@ -6,7 +6,7 @@
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
 use crate::rmapi_node::RmapiNodeLockGuard;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::{ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::display::display_channels::{
@@ -104,72 +104,129 @@ static mut NVOS61_VBLANK_CBS: [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] = [Nvos61V
     p_parm2: 0,
 }; MAX_NVOS61_VBLANK_CBS];
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
-/// Lock-free per-GPU pending live display config slots: low 32 bits = `gpu_id`,
-/// high 32 bits = `boot0`, `u64::MAX` = empty. Allows `nv_rs_modeset_unregister_gpu(gpu_id)`
-/// to discard only a removed GPU's pending profile while preserving surviving GPUs.
-const PENDING_DISPLAY_EMPTY: u64 = u64::MAX;
-static PENDING_LIVE_DISPLAY: [AtomicU64; NV_MAX_GPUS] =
-    [const { AtomicU64::new(PENDING_DISPLAY_EMPTY) }; NV_MAX_GPUS];
+/// Ordered queue of pending live display configurations protected by a leaf spinlock.
+///
+/// Entries are kept in attach order (`slots[0..len]`), with `queue_live_display_config`
+/// appending/moving `gpu_id` to the tail and `discard_pending_live_display` removing only
+/// `gpu_id` while preserving the relative order of surviving GPUs. Draining applies the
+/// latest surviving attach so slot reuse after GPU removal never reverses the synchronous
+/// last-attach ordering.
+#[derive(Clone, Copy)]
+struct PendingLiveDisplaySlot {
+    gpu_id: u32,
+    boot0: u32,
+}
+
+struct PendingLiveDisplayQueue {
+    len: usize,
+    slots: [PendingLiveDisplaySlot; NV_MAX_GPUS],
+}
+
+impl PendingLiveDisplayQueue {
+    const fn new() -> Self {
+        Self {
+            len: 0,
+            slots: [PendingLiveDisplaySlot {
+                gpu_id: u32::MAX,
+                boot0: 0,
+            }; NV_MAX_GPUS],
+        }
+    }
+
+    fn remove_gpu(&mut self, gpu_id: u32) {
+        let mut i = 0usize;
+        while i < self.len {
+            if self.slots[i].gpu_id == gpu_id {
+                let mut j = i;
+                while j + 1 < self.len {
+                    self.slots[j].gpu_id = self.slots[j + 1].gpu_id;
+                    self.slots[j].boot0 = self.slots[j + 1].boot0;
+                    j += 1;
+                }
+                self.len -= 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn push(&mut self, gpu_id: u32, boot0: u32) {
+        self.remove_gpu(gpu_id);
+        if self.len >= NV_MAX_GPUS {
+            let mut j = 0usize;
+            while j + 1 < self.len {
+                self.slots[j].gpu_id = self.slots[j + 1].gpu_id;
+                self.slots[j].boot0 = self.slots[j + 1].boot0;
+                j += 1;
+            }
+            self.len -= 1;
+        }
+        self.slots[self.len].gpu_id = gpu_id;
+        self.slots[self.len].boot0 = boot0;
+        self.len += 1;
+    }
+
+    fn drain_latest_boot0(&mut self) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let boot0 = self.slots[self.len - 1].boot0;
+        self.len = 0;
+        Some(boot0)
+    }
+}
+
+static PENDING_LIVE_DISPLAY_LOCK: AtomicBool = AtomicBool::new(false);
+static mut PENDING_LIVE_DISPLAY: PendingLiveDisplayQueue = PendingLiveDisplayQueue::new();
 static PENDING_LIVE_DISPLAY_ANY: AtomicBool = AtomicBool::new(false);
 static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 
-/// Queues initial live `DisplayEngineState` configuration lock-free when a GPU's first
-/// confirmed `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04`, REA `_nv030372rm`) reports display
-/// hardware is NOT fused off (`bit 0 == 0`).
+#[inline]
+fn with_pending_live_display<R>(f: impl FnOnce(&mut PendingLiveDisplayQueue) -> R) -> R {
+    while PENDING_LIVE_DISPLAY_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let out = unsafe { f(&mut *ptr::addr_of_mut!(PENDING_LIVE_DISPLAY)) };
+    PENDING_LIVE_DISPLAY_LOCK.store(false, Ordering::Release);
+    out
+}
+
+/// Queues initial live `DisplayEngineState` configuration without acquiring `nv_rs_rm_api_lock`
+/// when a GPU's first confirmed `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04`, REA `_nv030372rm`)
+/// reports display hardware is NOT fused off (`bit 0 == 0`).
 ///
-/// Safe to call under `nv_rs_rmapi_lock` (device-open attach) without acquiring
-/// `nv_rs_rm_api_lock`; drained and applied to `DISP_ENGINE` strictly under
-/// `nv_rs_rm_api_lock` by [`disp_mut`], and discarded on GPU removal if still pending.
-#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+/// Safe to call under `nv_rs_rmapi_lock` (device-open attach); drained and applied to
+/// `DISP_ENGINE` strictly under `nv_rs_rm_api_lock` by [`disp_mut`], and discarded on GPU
+/// removal if still pending.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn queue_live_display_config(gpu_id: u32, boot0: u32, opt_display_fuse: u32) {
-    if gpu_id == u32::MAX || boot0 == u32::MAX || (opt_display_fuse & 1) != 0 {
+    if gpu_id == u32::MAX
+        || boot0 == u32::MAX
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(opt_display_fuse)
+        || (opt_display_fuse & 1) != 0
+    {
         return;
     }
-    let want = (gpu_id as u64) | ((boot0 as u64) << 32);
-    for slot in &PENDING_LIVE_DISPLAY {
-        let cur = slot.load(Ordering::Acquire);
-        if cur != PENDING_DISPLAY_EMPTY
-            && (cur as u32) == gpu_id
-            && slot
-                .compare_exchange(cur, want, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            PENDING_LIVE_DISPLAY_ANY.store(true, Ordering::Release);
-            return;
-        }
-    }
-    for slot in &PENDING_LIVE_DISPLAY {
-        if slot
-            .compare_exchange(
-                PENDING_DISPLAY_EMPTY,
-                want,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            PENDING_LIVE_DISPLAY_ANY.store(true, Ordering::Release);
-            return;
-        }
-    }
+    with_pending_live_display(|q| {
+        q.push(gpu_id, boot0);
+        PENDING_LIVE_DISPLAY_ANY.store(true, Ordering::Release);
+    });
 }
 
 fn discard_pending_live_display(gpu_id: u32) {
     if gpu_id == u32::MAX {
         return;
     }
-    for slot in &PENDING_LIVE_DISPLAY {
-        let cur = slot.load(Ordering::Acquire);
-        if cur != PENDING_DISPLAY_EMPTY && (cur as u32) == gpu_id {
-            let _ = slot.compare_exchange(
-                cur,
-                PENDING_DISPLAY_EMPTY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+    with_pending_live_display(|q| {
+        q.remove_gpu(gpu_id);
+        if q.len == 0 {
+            PENDING_LIVE_DISPLAY_ANY.store(false, Ordering::Release);
         }
-    }
+    });
 }
 
 struct LockGuard;
@@ -322,15 +379,14 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
 
 #[inline(never)]
 unsafe fn drain_pending_live_display(disp: &mut DisplayEngineState) {
-    if PENDING_LIVE_DISPLAY_ANY.swap(false, Ordering::AcqRel) {
-        for slot in &PENDING_LIVE_DISPLAY {
-            let raw = slot.swap(PENDING_DISPLAY_EMPTY, Ordering::AcqRel);
-            if raw != PENDING_DISPLAY_EMPTY {
-                let family = arch_family_from_boot0((raw >> 32) as u32);
-                // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
-                disp.configure_display(family, 4, 0xff, 0x0f, &[]);
-            }
-        }
+    let latest_boot0 = with_pending_live_display(|q| {
+        PENDING_LIVE_DISPLAY_ANY.store(false, Ordering::Release);
+        q.drain_latest_boot0()
+    });
+    if let Some(boot0) = latest_boot0 {
+        let family = arch_family_from_boot0(boot0);
+        // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
+        disp.configure_display(family, 4, 0xff, 0x0f, &[]);
     }
 }
 
@@ -3790,5 +3846,46 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod pending_display_tests {
+    use super::*;
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+
+    #[test]
+    fn drain_preserves_last_attach_order_after_slot_removal() {
+        // Clear any leftover queue state before starting.
+        let mut disp = DisplayEngineState::new_headless();
+        unsafe { drain_pending_live_display(&mut disp) };
+
+        // GPU X (Turing) and GPU A (Volta) attach; X is removed; GPU B (Ada) attaches.
+        // Even though B would have reused X's earlier slot in an unordered table, draining
+        // must apply B last so Ada wins (matching synchronous attach order).
+        queue_live_display_config(0x1000, 0x1620_00a1, 0); // X: Turing
+        queue_live_display_config(0x2000, 0x1400_00a1, 0); // A: Volta
+        discard_pending_live_display(0x1000); // remove X
+        queue_live_display_config(0x3000, 0x1920_00a1, 0); // B: Ada
+
+        unsafe { drain_pending_live_display(&mut disp) };
+        assert_eq!(disp.family, ArchFamily::Ada);
+        assert_eq!(disp.num_heads, 4);
+
+        // Removing the newest pending GPU leaves the surviving earlier GPU active on drain.
+        let mut disp2 = DisplayEngineState::new_headless();
+        queue_live_display_config(0x2000, 0x1400_00a1, 0); // A: Volta
+        queue_live_display_config(0x3000, 0x1920_00a1, 0); // B: Ada
+        discard_pending_live_display(0x3000); // remove B
+        unsafe { drain_pending_live_display(&mut disp2) };
+        assert_eq!(disp2.family, ArchFamily::Volta);
+        assert_eq!(disp2.num_heads, 4);
+
+        // Removing all pending GPUs leaves DisplayEngineState untouched (headless).
+        let mut disp3 = DisplayEngineState::new_headless();
+        queue_live_display_config(0x4000, 0x1920_00a1, 0);
+        discard_pending_live_display(0x4000);
+        unsafe { drain_pending_live_display(&mut disp3) };
+        assert_eq!(disp3.num_heads, 0);
     }
 }
