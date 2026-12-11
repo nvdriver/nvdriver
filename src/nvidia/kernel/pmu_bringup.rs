@@ -293,6 +293,11 @@ const NOTE_PMU_VOLT_RESTORE_INCOMPLETE: u32 = 0x504d_007b;
 /// while initializing GV100 DRAM ECC polling; polling retries on later ticks.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_ECC_POLL_READ_FAIL: u32 = 0x504d_007c;
+/// GV100 PMU `RM_PMU_UNIT_FAN` teardown could not confirm `FAN_LOAD(0)` acknowledgement
+/// before PMU detach (transport already failed, `FAN_LOAD(1)` never confirmed, or `FAN_LOAD(0)`
+/// rejected/errored); value carries the Stage 11 status/reason word.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_PMU_FAN_UNLOAD_INCOMPLETE: u32 = 0x504d_007d;
 /// An assertion or status report of a core routine: its line.
 const NOTE_DIAGNOSTIC: u32 = 0x504d_00d0;
 /// Plus the word index 0 to 14: the INIT message as the PMU wrote it.
@@ -2025,6 +2030,13 @@ fn apply_gv100_ce_pce2lce_setup<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn record_fan_release_outcome(released: bool, runtime_result: &mut Result<(), RuntimeHoldError>) {
+    if !released && runtime_result.is_ok() {
+        *runtime_result = Err(RuntimeHoldError::Startup(-5));
+    }
+}
+
 fn level_status(
     steps: u32,
     runtime_hold: Result<(), RuntimeHoldError>,
@@ -2391,6 +2403,35 @@ mod retirement_tests {
             super::next_permitted_restore_step(VoltBounds::DEFAULT, 900_000, 950_000, 718_750),
             None
         );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn unconfirmed_fan_release_fails_pmu_level_outcome_without_masking_retirement() {
+        let mut runtime_result = Ok(());
+        super::record_fan_release_outcome(true, &mut runtime_result);
+        assert!(matches!(
+            level_status(STEPS_ALL, runtime_result),
+            (Ok(()), None)
+        ));
+
+        super::record_fan_release_outcome(false, &mut runtime_result);
+        assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
+        assert!(matches!(
+            level_status(STEPS_ALL, runtime_result),
+            (Err(-5), None)
+        ));
+
+        let mut retired = Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+            startup: Ok(()),
+            error: -16,
+            slot: 0,
+        }));
+        super::record_fan_release_outcome(false, &mut retired);
+        assert!(matches!(
+            level_status(STEPS_ALL, retired),
+            (Err(-16), Some(RuntimeRetirement { error: -16, .. }))
+        ));
     }
 }
 
@@ -4727,6 +4768,11 @@ fn run_runtime_engines(
                                     p0_baseline.as_ref(),
                                     p0_touched,
                                 );
+                                if startup.pmu_fan_state != PmuFanState::NotLoaded {
+                                    let fan_released =
+                                        teardown_gv100_pmu_fan(io, startup.pmu_fan_state);
+                                    record_fan_release_outcome(fan_released, runtime_result);
+                                }
                                 runtime_video_unload(io.registers, io.parts.records);
 }
 
@@ -6494,14 +6540,21 @@ fn combine_live_power_samples(
 // and power copy-outs (so a VOLT-latched FBQ failure causes startup to skip the power
 // copy-outs); automatic VBIOS VOLT scaling only runs on boards with hardware BAR0 I2C
 // INA3221 (`!want_pmu_power`), where live board power is independent of PMU FBQ.
+// On active-fan boards (`has_fan`), offline DCB GPIO and fan VBIOS preflight runs
+// before any PERF/PMGR uploads so an invalid fan-only config sends zero PMU RPCs, and
+// `RM_PMU_UNIT_FAN` (`FAN_LOAD(1)`) runs before optional automatic VOLT scaling and
+// `pmu_run_power_copy_outs` so neither an automatic VOLT timeout nor a 3 s copy-out
+// timeout can prevent active blower thermal control; `pmu_power_read` falls back
+// safely to the no-sensor / BAR0 thermal governor if the shared FBQ transport fails.
 //
 // Log stages (`nv_rs_pmu_power_log`): 1 VBIOS capture error; 2 (0xffff = VBIOS not
 // understood | mask, top-group count); 3 (command, error) group write failed;
 // 4 (command, status, CPUCTL) per command; 5 (copy-out, mW, mA); 6 (PC, SP, r14) PMU
 // halted (ICD); 7 (commands completed, mW) summary; 8 (status, CPUCTL) a live power read
 // failed and polling stopped for this session; 9 (status, max_limit_uv, cur_uv) VOLT_RAIL
-// GET_STATUS gate; 10 (PC, EXCI, DBG) transport halt; 12 (step, status, CPUCTL) VOLT
-// prerequisite (`PMGR_LOAD`/`PMGR_GPIO_INIT_CFG`/`THERM`) failure.
+// GET_STATUS gate; 10 (PC, EXCI, DBG) transport halt; 11 (step, status, CPUCTL) active-fan
+// `RM_PMU_UNIT_FAN` lifecycle; 12 (step, status, CPUCTL) VOLT/FAN prerequisite
+// (`PMGR_LOAD`/`PMGR_GPIO_INIT_CFG`/`THERM`) failure.
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -6840,10 +6893,46 @@ fn pmu_upload_perf_pmgr_groups(
     PmgrGroupUpload::Uploaded(mask, count)
 }
 
+/// Outcome of [`pmu_run_volt_prereqs`]: tracks whether `PMGR_GPIO_INIT_CFG` succeeded
+/// (required before `RM_PMU_UNIT_FAN` activation) and the exact mask of uploaded `THERM_CHANNEL`
+/// slots so `FAN_POLICY` validation checks against the live PMU channel set.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct PmuPrereqOutcome {
+    ok: bool,
+    gpio_ready: bool,
+    therm_channel_mask: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PmuPrereqOutcome {
+    const FAILED: Self = Self {
+        ok: false,
+        gpio_ready: false,
+        therm_channel_mask: 0,
+    };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const THERM_CHANNEL_MASK: u32 = (1u32 << pmu_volt::THERM_CHANNEL_SLOTS) - 1;
+
+/// Builds `PMGR_GPIO_INIT_CFG` into `Persist::pmgr_rpc_buf` without issuing any PMU RPC.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn build_pmgr_gpio_into_scratch(io: &mut PmuIo<'_, '_>, vb: &gv100_pmu_tables::Vbios<'_>) -> bool {
+    let scratch = field!(io, pmgr_rpc_buf);
+    let gpio_buf: &mut [u8; pmu_pmgr::RPC_SIZE_PMGR_GPIO_INIT_CFG] = (&mut scratch
+        [..pmu_pmgr::RPC_SIZE_PMGR_GPIO_INIT_CFG])
+        .try_into()
+        .expect("pmgr_rpc_buf >= 0xd4");
+    gv100_pmu_tables::build_pmgr_gpio_init_cfg(vb, gpio_buf)
+}
+
 /// Executes the R580 GV100 PMU prerequisites after `GROUPS[0..9]` (`#1..#9`) and before
-/// `OBJVOLT` (`#17..#21`), matching stock `pmu-implementation-notes.md` §8.4:
+/// `OBJVOLT` (`#17..#21`) / `OBJFAN`, matching stock `pmu-implementation-notes.md` §8.4:
 /// 1. `PMGR_LOAD` (`#15`, `unit=0x18, func=0x03, 0x10` B bare)
-/// 2. `PMGR_GPIO_INIT_CFG` (`#16`, `unit=0x18, func=0x04, 0xd4` B, when DCB GPIO is present)
+/// 2. `PMGR_GPIO_INIT_CFG` (`#16`, `unit=0x18, func=0x04, 0xd4` B, when DCB GPIO is present;
+///    required before active fan loading)
 /// 3. `THERM_DEVICE[0]` (`GPU`) + `THERM_CHANNEL[0..16]` (`DEVICE -> dev 0, prov`) so
 ///    `PWR_DEVICE_BA14HW`'s `PMGR_EVENT_VOLT_CHANGE` handler (`0x19603` -> `0x19b72` ->
 ///    `Therm.pChannelGrp[thermChannelIdx]`) evaluates live GPU temperature on `VOLT_SET_VOLTAGE`
@@ -6857,7 +6946,8 @@ fn pmu_run_volt_prereqs(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
     vb: &gv100_pmu_tables::Vbios<'_>,
-) -> bool {
+    require_gpio: bool,
+) -> PmuPrereqOutcome {
     let run_step = |io: &mut PmuIo<'_, '_>, step: u32, rpc: &mut [u8]| -> bool {
         let st = match {
             let transport = field!(io, transport);
@@ -6877,27 +6967,41 @@ fn pmu_run_volt_prereqs(
         true
     };
 
+    // Validate DCB GPIO offline before sending `PMGR_LOAD` so a fan-only prereq check with an
+    // absent or malformed GPIO table sends zero PMU RPCs.
+    let has_gpio = build_pmgr_gpio_into_scratch(io, vb);
+    if !has_gpio && require_gpio {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 12, 3, 0x8000_0056, 0) };
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, 1, 0x8000_0058, 0) };
+        return PmuPrereqOutcome::FAILED;
+    }
+
     let mut pmgr_rpc = pmu_pmgr::build_pmgr_load_bare_rpc();
     if !run_step(io, 2, &mut pmgr_rpc) {
-        return false;
+        return PmuPrereqOutcome::FAILED;
     }
-    let has_gpio = {
-        let scratch = field!(io, pmgr_rpc_buf);
-        let gpio_buf: &mut [u8; pmu_pmgr::RPC_SIZE_PMGR_GPIO_INIT_CFG] =
-            (&mut scratch[..pmu_pmgr::RPC_SIZE_PMGR_GPIO_INIT_CFG])
-                .try_into()
-                .expect("pmgr_rpc_buf >= 0xd4");
-        gv100_pmu_tables::build_pmgr_gpio_init_cfg(vb, gpio_buf)
-    };
-    if has_gpio {
+    let gpio_ready = if has_gpio {
         let gpio_slice = &mut field!(io, pmgr_rpc_buf)[..pmu_pmgr::RPC_SIZE_PMGR_GPIO_INIT_CFG];
         if !run_step(io, 3, gpio_slice) {
-            return false;
+            return PmuPrereqOutcome::FAILED;
         }
+        true
     } else {
         unsafe { nv_rs_pmu_power_log(gpu_id, 12, 3, 0x8000_0056, 0) };
+        false
+    };
+    let Some(therm_channel_mask) = pmu_upload_therm_gpu_channel(
+        io,
+        gpu_id,
+        gv100_pmu_tables::therm_channel0_gpu_provider(vb),
+    ) else {
+        return PmuPrereqOutcome::FAILED;
+    };
+    PmuPrereqOutcome {
+        ok: true,
+        gpio_ready,
+        therm_channel_mask,
     }
-    pmu_upload_therm_gpu_channel(io, gpu_id, gv100_pmu_tables::therm_channel0_gpu_provider(vb))
 }
 
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
@@ -6905,11 +7009,12 @@ fn pmu_run_volt_prereqs(
 /// `maxTemp = 127 C`) via `RM_PMU_UNIT_THERM` (`0x14`, PMU `0x08d80` / `0x08e5a` `[A]`).
 ///
 /// Populates all 16 channel slots so any VBIOS `PWR_EQUATION_LEAKAGE` `thermChannelIdx`
-/// resolves on `VOLT_SET_VOLTAGE` without halting PMU at `PC = 0x19b82`, while slot 0
-/// provides exact GPU temperature to `THERM`/`FAN` policies.
+/// resolves on `VOLT_SET_VOLTAGE` without halting PMU at `PC = 0x19b82`, while returning
+/// the uploaded channel mask (`0xffff`) so `FAN_POLICY` validates against the live PMU
+/// channel slots.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u8) -> bool {
+fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u8) -> Option<u32> {
     let mut td_hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
     pmu_volt::write_therm_device_grp_hdr(&mut td_hdr, 0x01);
     let mut td_ent = [0u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES];
@@ -6922,7 +7027,7 @@ fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u
         &td_ent,
     ) {
         unsafe { nv_rs_pmu_power_log(gpu_id, 12, 4, 0x8000_00c0, 0) };
-        return false;
+        return None;
     }
     let td_st = pmu_exec_unit_grp_rpc(
         io,
@@ -6935,10 +7040,10 @@ fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u
     if td_st != 0 {
         let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
         unsafe { nv_rs_pmu_power_log(gpu_id, 12, 4, td_st, cpuctl) };
-        return false;
+        return None;
     }
 
-    let mask = (1u32 << pmu_volt::THERM_CHANNEL_SLOTS) - 1;
+    let mask = THERM_CHANNEL_MASK;
     let mut tc_hdr = [0u8; pmu_volt::THERM_CHANNEL_HDR_BYTES];
     pmu_volt::write_therm_channel_grp_hdr(&mut tc_hdr, mask);
     if !pmu_stage_volt_group(
@@ -6949,7 +7054,7 @@ fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u
         &[],
     ) {
         unsafe { nv_rs_pmu_power_log(gpu_id, 12, 5, 0x8000_00c0, 0) };
-        return false;
+        return None;
     }
     let mut tc_ent = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
     pmu_volt::write_therm_channel_device_entry(&mut tc_ent, 0, gpu_prov);
@@ -6964,7 +7069,7 @@ fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u
             .is_ok();
         if !ok {
             unsafe { nv_rs_pmu_power_log(gpu_id, 12, 5, 0x8000_00c0, 0) };
-            return false;
+            return None;
         }
         slot += 1;
     }
@@ -6979,9 +7084,273 @@ fn pmu_upload_therm_gpu_channel(io: &mut PmuIo<'_, '_>, gpu_id: u32, gpu_prov: u
     if tc_st != 0 {
         let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
         unsafe { nv_rs_pmu_power_log(gpu_id, 12, 5, tc_st, cpuctl) };
+        return None;
+    }
+    Some(mask)
+}
+
+/// Teardown ownership state for `RM_PMU_UNIT_FAN` (`0x12`).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PmuFanState {
+    /// `FAN_LOAD(1)` was never sent, or PMU explicitly rejected it with a non-OK status.
+    NotLoaded = 0,
+    /// `FAN_LOAD(1)` was acknowledged with `NvStatus::OK`; teardown must confirm `FAN_LOAD(0)`.
+    Loaded = 1,
+    /// `FAN_LOAD(1)` was submitted without a confirmed reply (transport timeout/error); PMU may
+    /// have taken ownership of the fan, so teardown must still enforce a fan-release outcome.
+    LoadUncertain = 2,
+}
+
+/// Executes `RM_PMU_RPC_ID_FAN_LOAD` (`bLoad = load`, `unit = 0x12, func = 0x01`, scratch = 0)
+/// and logs Stage 11 `(step, status, cpuctl)`, capturing ICD registers only when a valid
+/// `CPUCTL` read confirms a PMU halt. The RPC acknowledgement is tracked independently of the
+/// diagnostic `CPUCTL` read so a transient BAR0 read error never erases a confirmed load, and
+/// a missed reply after a published request (`Ok(TIMEOUT)` with latched transport failure)
+/// maps to `Uncertain` rather than an explicit PMU rejection.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_fan_load(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    load: bool,
+    step: u32,
+) -> nv_rs_core::gpu::fan_cooler::PmuFanLoadReply {
+    use nv_rs_core::gpu::fan_cooler;
+
+    let mut rpc = fan_cooler::build_pmu_fan_load_rpc(load);
+    let (exec_res, published, transport_failed) = {
+        let transport = field!(io, transport);
+        let res = transport.execute(io, &mut rpc);
+        (
+            res,
+            transport.last_execute_published(),
+            transport.has_failed(),
+        )
+    };
+    let reply = fan_cooler::classify_pmu_fan_load_reply(exec_res, published, transport_failed);
+    let st = match reply {
+        fan_cooler::PmuFanLoadReply::AckOk => 0,
+        fan_cooler::PmuFanLoadReply::Rejected(code)
+        | fan_cooler::PmuFanLoadReply::Uncertain(code) => code,
+    };
+    let cpuctl_raw = io.registers.read32(0x0010_a100);
+    let cpuctl = cpuctl_raw.unwrap_or(0xffff_ffff);
+    unsafe { nv_rs_pmu_power_log(gpu_id, 11, step, st, cpuctl) };
+    let halted = matches!(
+        cpuctl_raw,
+        Ok(val) if !fan_cooler::is_bad_reg_read(val) && (val & 0x10) != 0
+    );
+    if halted {
+        pmu_log_halt_icd(io, gpu_id);
+    }
+    reply
+}
+
+/// Parses and dry-run validates VBIOS `FAN_COOLER` and `FAN_POLICY` tables into `dst` without
+/// touching BAR2 or sending any PMU RPCs. Returns `Some((fan_cfg, cooler_mask, max_fan_evt_mask))`
+/// only when both groups serialize cleanly against `therm_channel_mask` and `pwr_channel_mask`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn prepare_pmu_fan_config<'a>(
+    regs: &mut LockedGpuRegisters,
+    gpu_id: u32,
+    vb: &gv100_pmu_tables::Vbios<'_>,
+    therm_channel_mask: u32,
+    pwr_channel_mask: u32,
+    dst: &'a mut core::mem::MaybeUninit<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>,
+) -> Option<(&'a nv_rs_core::gpu::fan_cooler::VbiosFanConfig, u32, u32)> {
+    use nv_rs_core::gpu::fan_cooler;
+
+    let fan_cfg = init_empty_vbios_fan_config(dst);
+    if gv100_pmu_tables::parse_fan_tables_into(vb, fan_cfg)
+        != gv100_pmu_tables::VbiosFanParseResult::Active
+        || !fan_cfg.reject_zero_sampling_period_policies()
+    {
+        return None;
+    }
+    fan_cfg.resolve_pwm_sources_from_gpio(regs);
+    let max_fan_evt_mask = regs.read32(fan_cooler::NV_THERM_MAXFAN_STATUS).unwrap_or(0);
+    let Some(cooler_mask) =
+        fan_cooler::emit_pmu_fan_cooler_group(fan_cfg, max_fan_evt_mask, &mut |_, _| {})
+    else {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, 1, 0x8000_0056, max_fan_evt_mask) };
+        return None;
+    };
+    if fan_cooler::emit_pmu_fan_policy_group(
+        fan_cfg,
+        cooler_mask,
+        therm_channel_mask,
+        pwr_channel_mask,
+        &mut |_, _| {},
+    )
+    .is_none()
+    {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, 1, 0x8000_0057, cooler_mask) };
+        return None;
+    }
+    Some((fan_cfg, cooler_mask, max_fan_evt_mask))
+}
+
+/// Offline preflight before running PMU prerequisites solely for active fan loading: checks DCB
+/// GPIO and dry-run validates `FAN_COOLER`/`FAN_POLICY` so malformed fan or GPIO tables send
+/// zero extra PMU RPCs and never perturb `pmu_run_power_copy_outs`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_fan_preflight_ready(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    vb: &gv100_pmu_tables::Vbios<'_>,
+    pwr_channel_mask: u32,
+) -> bool {
+    if !build_pmgr_gpio_into_scratch(io, vb) {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, 1, 0x8000_0058, 0) };
         return false;
     }
-    true
+    let mut fan_cfg_slot =
+        core::mem::MaybeUninit::<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>::uninit();
+    prepare_pmu_fan_config(
+        io.registers,
+        gpu_id,
+        vb,
+        THERM_CHANNEL_MASK,
+        pwr_channel_mask,
+        &mut fan_cfg_slot,
+    )
+    .is_some()
+}
+
+/// Uploads `FAN_COOLER` (`0x16`), `FAN_POLICY` (`0x17`), and `FAN_LOAD(1)` (`RM_PMU_UNIT_FAN = 0x12`)
+/// after `PMGR`/`GPIO`/`THERM` prerequisites so active-fan GV100 boards (Quadro GV100 / TITAN V)
+/// run their VBIOS closed-loop blower curve inside the PMU (`_nv027073rm` `[D]`).
+///
+/// Stage 11 log steps (`nv_rs_pmu_power_log`): 1 dry-run validate / GPIO prereq failed,
+/// 2 `FAN_COOLER` SET, 3 `FAN_POLICY` SET, 4 `FAN_LOAD(1)`, 5 `FAN_LOAD(0)` teardown.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_upload_and_load_fan(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    vb: &gv100_pmu_tables::Vbios<'_>,
+    therm_channel_mask: u32,
+    pwr_channel_mask: u32,
+) -> PmuFanState {
+    use nv_rs_core::gpu::fan_cooler;
+
+    let mut fan_cfg_slot = core::mem::MaybeUninit::<fan_cooler::VbiosFanConfig>::uninit();
+    let Some((fan_cfg, cooler_mask, max_fan_evt_mask)) = prepare_pmu_fan_config(
+        io.registers,
+        gpu_id,
+        vb,
+        therm_channel_mask,
+        pwr_channel_mask,
+        &mut fan_cfg_slot,
+    ) else {
+        return PmuFanState::NotLoaded;
+    };
+
+    fn upload_fan_group(
+        io: &mut PmuIo<'_, '_>,
+        gpu_id: u32,
+        step: u32,
+        surface_off: u32,
+        surface_size: u32,
+        class_id: u8,
+        scratch_bytes: usize,
+        emit: impl FnOnce(&mut dyn FnMut(u32, u8)) -> Option<u32>,
+    ) -> bool {
+        if let Err(e) = pmu_stage_surface_sink(io, surface_off, surface_size, emit) {
+            unsafe { nv_rs_pmu_power_log(gpu_id, 11, step, 0x8000_0000 | e, 0) };
+            return false;
+        }
+        let mut rpc = nv_rs_core::gpu::fan_cooler::build_pmu_fan_boardobjgrp_set_rpc(class_id);
+        let st = pmu_send_boardobjgrp_rpc(io, &mut rpc, scratch_bytes);
+        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
+        if st != 0 || cpuctl & 0x10 != 0 {
+            unsafe { nv_rs_pmu_power_log(gpu_id, 11, step, st, cpuctl) };
+            if cpuctl & 0x10 != 0 {
+                pmu_log_halt_icd(io, gpu_id);
+            }
+            return false;
+        }
+        true
+    }
+
+    // 1) FAN_COOLER CMD_SET (`0x010650`, classId = 0x16, scratch = 0x50).
+    if !upload_fan_group(
+        io,
+        gpu_id,
+        2,
+        fan_cooler::SS_OFF_FAN_COOLER_SET,
+        fan_cooler::SS_SIZE_FAN_COOLER_SET,
+        fan_cooler::PMU_CLASS_FAN_COOLER,
+        fan_cooler::PMU_FAN_COOLER_ENTRY_BYTES,
+        |s| fan_cooler::emit_pmu_fan_cooler_group(fan_cfg, max_fan_evt_mask, &mut |o, b| s(o, b)),
+    ) {
+        return PmuFanState::NotLoaded;
+    }
+
+    // 2) FAN_POLICY CMD_SET (`0x011060`, classId = 0x17, scratch = 0x70).
+    if !upload_fan_group(
+        io,
+        gpu_id,
+        3,
+        fan_cooler::SS_OFF_FAN_POLICY_SET,
+        fan_cooler::SS_SIZE_FAN_POLICY_SET,
+        fan_cooler::PMU_CLASS_FAN_POLICY,
+        fan_cooler::PMU_FAN_POLICY_ENTRY_BYTES,
+        |s| {
+            fan_cooler::emit_pmu_fan_policy_group(
+                fan_cfg,
+                cooler_mask,
+                therm_channel_mask,
+                pwr_channel_mask,
+                &mut |o, b| s(o, b),
+            )
+        },
+    ) {
+        return PmuFanState::NotLoaded;
+    }
+
+    // 3) FAN_LOAD(bLoad = 1) (`unit = 0x12, func = 0x01`, scratch = 0).
+    match pmu_exec_fan_load(io, gpu_id, true, 4) {
+        fan_cooler::PmuFanLoadReply::AckOk => PmuFanState::Loaded,
+        fan_cooler::PmuFanLoadReply::Rejected(_) => PmuFanState::NotLoaded,
+        fan_cooler::PmuFanLoadReply::Uncertain(_) => PmuFanState::LoadUncertain,
+    }
+}
+
+/// Sends `FAN_LOAD(bLoad = 0)` before `PMU DETACH` on teardown (`_nv027074rm` `[D]`).
+///
+/// Returns `true` only when no PMU fan load was active or `FAN_LOAD(0)` was acknowledged with
+/// `NvStatus::OK`. If the PMU transport has already failed or `FAN_LOAD(0)` is rejected/errored,
+/// logs Stage 11 step 5, records `NOTE_PMU_FAN_UNLOAD_INCOMPLETE`, and returns `false` so PMU
+/// teardown surfaces the unconfirmed fan release rather than treating `DETACH` as fan restoration.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>, state: PmuFanState) -> bool {
+    if state == PmuFanState::NotLoaded {
+        return true;
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if field!(io, transport).has_failed() {
+        let reason = 0x8000_0059 | ((state as u32) << 16);
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, 5, reason, state as u32) };
+        Notes(io.registers.pci_token()).note(NOTE_PMU_FAN_UNLOAD_INCOMPLETE, reason);
+        return false;
+    }
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let reply = pmu_exec_fan_load(io, gpu_id, false, 5);
+    *field!(io, budget) = saved_budget;
+    match reply {
+        nv_rs_core::gpu::fan_cooler::PmuFanLoadReply::AckOk => true,
+        nv_rs_core::gpu::fan_cooler::PmuFanLoadReply::Rejected(st)
+        | nv_rs_core::gpu::fan_cooler::PmuFanLoadReply::Uncertain(st) => {
+            Notes(io.registers.pci_token()).note(NOTE_PMU_FAN_UNLOAD_INCOMPLETE, st);
+            false
+        }
+    }
 }
 
 /// Runs stock's three `PWR_DEVICE` copy-outs 1 s apart and arms `status_shape` for live reads.
@@ -7055,6 +7424,7 @@ struct Gv100PmuStartup {
     p0_phase3_blocked: bool,
     live_volt_uv: Option<u32>,
     pmu_volt_loaded_rail: Option<u8>,
+    pmu_fan_state: PmuFanState,
     pending_pmu_volt: Option<crate::gpu::PendingPmuVoltRestore>,
     post_boot_cap: u16,
     effective_rail_max: u16,
@@ -7077,6 +7447,7 @@ impl Gv100PmuStartup {
             p0_phase3_blocked: false,
             live_volt_uv: None,
             pmu_volt_loaded_rail: None,
+            pmu_fan_state: PmuFanState::NotLoaded,
             pending_pmu_volt: None,
             post_boot_cap: nv_rs_core::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV,
             effective_rail_max: nv_rs_core::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV,
@@ -7249,7 +7620,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
     // Publish VBIOS PWR_POLICY TGP limits, Fan Cooler/Policy tables, and parse VBIOS V/F
     // profile before `captured` is dropped.
     publish_vbios_power_tables(io, gpu_id, vb.as_ref());
-    let _has_fan = publish_vbios_fan_tables(io, gpu_id, captured.is_some(), vb.as_ref());
+    let has_fan = publish_vbios_fan_tables(io, gpu_id, captured.is_some(), vb.as_ref());
     let vbios_vf = vb
         .as_ref()
         .and_then(gv100_pmu_tables::extract_vbios_vf_profile);
@@ -7391,6 +7762,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
         && volt_bounds.is_some();
     let want_volt = target_volt_uv.is_some() || need_volt_load_only;
 
+    let mut pmu_fan_state = PmuFanState::NotLoaded;
     let mut volt_raised = false;
     let mut volt_changed_this_session = false;
     let mut verified_volt_uv = None;
@@ -7406,7 +7778,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
     let independent_volt =
         startup_uses_independent_volt(want_volt, override_uv, need_volt_load_only, volt_cfg.is_some());
     let saved_budget = *field!(io, budget);
-    if want_pmu_power || want_volt {
+    if want_pmu_power || want_volt || has_fan {
         *field!(io, budget) = None;
         // Run explicit `v100_p0_volt_uv` overrides, mandatory pending-rollback loads, and
         // `vbios_vf`-only automatic V/F on the self-contained single-rail VOLT path BEFORE
@@ -7436,80 +7808,122 @@ fn runtime_gv100_vbios_and_pmu_setup(
             }
         }
         let need_vbios_volt = want_volt && !independent_volt;
-        if want_pmu_power || need_vbios_volt {
+        if want_pmu_power || need_vbios_volt || has_fan {
             if let Some(ref vb_ref) = vb {
                 if !field!(io, transport).has_failed() {
-                    let pmgr_upload = pmu_upload_perf_pmgr_groups(io, gpu_id, vb_ref);
-                    // Run automatic VBIOS-driven PMU VOLT BEFORE the 3-second
-                    // `pmu_run_power_copy_outs` polling so a copy-out timeout cannot latch the
-                    // shared FBQ transport failed during voltage initialization.
-                    if need_vbios_volt {
-                        let volt_vb = match pmgr_upload {
-                            PmgrGroupUpload::Uploaded(_, _)
-                                if !field!(io, transport).has_failed() =>
-                            {
-                                pmu_run_volt_prereqs(io, gpu_id, vb_ref).then_some(Some(vb_ref))
-                            }
-                            PmgrGroupUpload::ValidationRejected
-                                if !field!(io, transport).has_failed() =>
-                            {
-                                // Clean pre-upload dry-run rejection (no BAR2 writes or PMU RPCs
-                                // sent): fall back to self-contained single-rail VOLT cleanly.
-                                Some(None)
-                            }
-                            _ => {
-                                // Either the transport latched failed or live PERF/PMGR upload
-                                // failed after partial PMGR installation; skip fallback VOLT.
-                                unsafe {
-                                    nv_rs_volt_scale_log(
-                                        gpu_id,
-                                        0x84,
-                                        0xffff,
-                                        0xffff,
-                                        0,
-                                        target_volt_uv.unwrap_or(0),
-                                        pwm1,
-                                        pwm1,
-                                    );
-                                }
-                                None
-                            }
+                    // Preflight DCB GPIO and fan VBIOS tables offline BEFORE uploading any
+                    // PERF/PMGR groups so a fan-only board (`!want_pmu_power && !need_vbios_volt`)
+                    // with an invalid GPIO or fan table skips all nine group uploads cleanly and
+                    // cannot risk latching the shared FBQ transport failed. Validate FanStop
+                    // `fan_stop_pwr_topology_idx` against the emitted `PWR_CHANNEL` mask (BIT 'P'
+                    // slot `0x3c`, Power Topology Table 2.0), never the `PWR_DEVICE` mask.
+                    let pwr_ch_mask = gv100_pmu_tables::pwr_channel_mask(vb_ref);
+                    let want_fan = has_fan
+                        && pwr_ch_mask.is_some()
+                        && pmu_fan_preflight_ready(io, gpu_id, vb_ref, pwr_ch_mask.unwrap_or(0));
+                    if want_pmu_power || need_vbios_volt || want_fan {
+                        let pmgr_upload = pmu_upload_perf_pmgr_groups(io, gpu_id, vb_ref);
+                        let transport_failed_pre = field!(io, transport).has_failed();
+                        let pmgr_uploaded = matches!(pmgr_upload, PmgrGroupUpload::Uploaded(_, _));
+                        // Active closed-loop blower control (`RM_PMU_UNIT_FAN`) is
+                        // thermal-safety-critical on Level-2 PMU-locked `SCI_FAN` boards (Quadro
+                        // GV100 / TITAN V): run `PMGR`/`GPIO`/`THERM` prereqs and `FAN_LOAD(1)`
+                        // BEFORE optional automatic VOLT scaling and the 3-second
+                        // `pmu_run_power_copy_outs` poll so neither an automatic VOLT timeout nor
+                        // a copy-out timeout can prevent active blower setup.
+                        let prereqs = if (need_vbios_volt || want_fan)
+                            && pmgr_uploaded
+                            && !transport_failed_pre
+                        {
+                            pmu_run_volt_prereqs(io, gpu_id, vb_ref, want_fan && !need_vbios_volt)
+                        } else {
+                            PmuPrereqOutcome::FAILED
                         };
-                        if let Some(vb_for_volt) = volt_vb {
-                            if let Some(req_volt_uv) = target_volt_uv {
-                                let vbios_spec = VoltApplySpec {
-                                    vb: vb_for_volt,
-                                    volt_cfg,
-                                    volt_bounds,
-                                };
-                                if let Some((outcome, loaded_rail)) =
-                                    runtime_pmu_volt_apply_and_retain(
-                                        io,
-                                        &vbios_spec,
-                                        req_volt_uv,
-                                        &mut pending_pmu_volt,
-                                        &mut pmu_volt_loaded,
-                                        pre_volt_p0_baseline,
-                                    )
+                        if want_fan && prereqs.ok && !field!(io, transport).has_failed() {
+                            if !prereqs.gpio_ready {
+                                unsafe { nv_rs_pmu_power_log(gpu_id, 11, 1, 0x8000_0058, 0) };
+                            } else {
+                                pmu_fan_state = pmu_upload_and_load_fan(
+                                    io,
+                                    gpu_id,
+                                    vb_ref,
+                                    prereqs.therm_channel_mask,
+                                    pwr_ch_mask.unwrap_or(0),
+                                );
+                            }
+                        }
+                        // Fail-safe fallback boundary: if `FAN_LOAD(1)` is rejected or a prior
+                        // transport failure prevents fan load, keep GPU open alive on VBIOS boot
+                        // blower PWM + BAR0 silicon thermal throttling + host `SCI_FAN` control
+                        // rather than bricking open.
+                        if need_vbios_volt {
+                            let volt_vb = match pmgr_upload {
+                                PmgrGroupUpload::Uploaded(_, _)
+                                    if !field!(io, transport).has_failed() =>
                                 {
-                                    pmu_volt_loaded = loaded_rail;
-                                    volt_raised = outcome.raised;
-                                    volt_changed_this_session = outcome.volt_ambig_or_changed;
-                                    verified_volt_uv = outcome.verified_uv;
+                                    prereqs.ok.then_some(Some(vb_ref))
+                                }
+                                PmgrGroupUpload::ValidationRejected
+                                    if !field!(io, transport).has_failed() =>
+                                {
+                                    // Clean pre-upload dry-run rejection (no BAR2 writes or PMU RPCs
+                                    // sent): fall back to self-contained single-rail VOLT cleanly.
+                                    Some(None)
+                                }
+                                _ => {
+                                    // Either the transport latched failed or live PERF/PMGR upload
+                                    // failed after partial PMGR installation; skip fallback VOLT.
+                                    unsafe {
+                                        nv_rs_volt_scale_log(
+                                            gpu_id,
+                                            0x84,
+                                            0xffff,
+                                            0xffff,
+                                            0,
+                                            target_volt_uv.unwrap_or(0),
+                                            pwm1,
+                                            pwm1,
+                                        );
+                                    }
+                                    None
+                                }
+                            };
+                            if let Some(vb_for_volt) = volt_vb {
+                                if let Some(req_volt_uv) = target_volt_uv {
+                                    let vbios_spec = VoltApplySpec {
+                                        vb: vb_for_volt,
+                                        volt_cfg,
+                                        volt_bounds,
+                                    };
+                                    if let Some((outcome, loaded_rail)) =
+                                        runtime_pmu_volt_apply_and_retain(
+                                            io,
+                                            &vbios_spec,
+                                            req_volt_uv,
+                                            &mut pending_pmu_volt,
+                                            &mut pmu_volt_loaded,
+                                            pre_volt_p0_baseline,
+                                        )
+                                    {
+                                        pmu_volt_loaded = loaded_rail;
+                                        volt_raised = outcome.raised;
+                                        volt_changed_this_session = outcome.volt_ambig_or_changed;
+                                        verified_volt_uv = outcome.verified_uv;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if want_pmu_power {
-                        let (done, mw) = match pmgr_upload {
-                            PmgrGroupUpload::Uploaded(mask, count)
-                                if !field!(io, transport).has_failed() =>
-                            {
-                                pmu_run_power_copy_outs(io, gpu_id, mask, count)
-                            }
-                            _ => (0, 0),
-                        };
-                        unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
+                        if want_pmu_power {
+                            let (done, mw) = match pmgr_upload {
+                                PmgrGroupUpload::Uploaded(mask, count)
+                                    if !field!(io, transport).has_failed() =>
+                                {
+                                    pmu_run_power_copy_outs(io, gpu_id, mask, count)
+                                }
+                                _ => (0, 0),
+                            };
+                            unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
+                        }
                     }
                 } else if want_pmu_power {
                     unsafe { nv_rs_pmu_power_log(gpu_id, 7, 0, 0, 0) };
@@ -7589,6 +8003,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
         p0_phase3_blocked,
         live_volt_uv,
         pmu_volt_loaded_rail,
+        pmu_fan_state,
         pending_pmu_volt,
         post_boot_cap,
         effective_rail_max,
@@ -8046,7 +8461,7 @@ fn runtime_pmu_volt_load(
     // before `VOLT_LOAD` so `PWR_DEVICE_BA14HW` / leakage evaluation never halts at `0x19b82`.
     if vb.is_none()
         && !field!(io, transport).has_failed()
-        && !pmu_upload_therm_gpu_channel(io, gpu_id, 0)
+        && pmu_upload_therm_gpu_channel(io, gpu_id, 0).is_none()
     {
         return (
             0x87,

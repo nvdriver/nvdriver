@@ -18,6 +18,9 @@
 //! - `NV_THERM_MAXFAN_STATUS` (`0x0002_04b0`): thermal max-fan event status mask
 
 use crate::gpu::bar0_poll::poll_until_checked;
+use crate::gpu::pmu_pmgr::{
+    build_unit_boardobjgrp_cmd_rpc, write_boardobjgrp_e32_header, RPC_SIZE_BOARDOBJGRP_CMD,
+};
 use crate::gpu::registers::RegisterIo;
 use crate::le::idx::{put_u16, put_u32, u32 as get_u32, zero};
 use crate::rmapi::status;
@@ -106,6 +109,26 @@ pub const SIZE_580_POLICY_INFO: usize = 336;
 pub const SIZE_580_POLICY_STATUS: usize = 584;
 pub const SIZE_580_POLICY_CONTROL: usize = 1_488;
 
+/// `RM_PMU_UNIT_FAN` (`0x12`, GV100 PMU `TASK_THERM` `0x07d24 -> 0x07692` `[A]`).
+pub const PMU_UNIT_FAN: u8 = 0x12;
+/// `RM_PMU_RPC_ID_FAN_LOAD` (`func = 0x01`, `_nv013281rm` / PMU `0x075dc -> 0x06811` `[A]`).
+pub const PMU_FUNC_FAN_LOAD: u8 = 0x01;
+/// Size of `RM_PMU_RPC_STRUCT_FAN_LOAD` (`0x14` bytes, `scratch = 0`).
+pub const PMU_RPC_SIZE_FAN_LOAD: usize = 0x14;
+/// `RM_PMU_BOARDOBJGRP_CLASS_ID_FAN_COOLER` (`0x16`) and `_FAN_POLICY` (`0x17`).
+pub const PMU_CLASS_FAN_COOLER: u8 = 0x16;
+pub const PMU_CLASS_FAN_POLICY: u8 = 0x17;
+/// GV100 super-surface regions for `FAN_COOLER` (`_nv027043rm`) and `FAN_POLICY` (`_nv027079rm`)
+/// `CMD_SET` (`580.178.04` `[D]`, verified in `reports/gv100-pmu-fan-curve-rea/`).
+pub const SS_OFF_FAN_COOLER_SET: u32 = 0x0001_0650;
+pub const SS_SIZE_FAN_COOLER_SET: u32 = 0x0000_0a10;
+pub const PMU_FAN_COOLER_HDR_BYTES: usize = 0x10;
+pub const PMU_FAN_COOLER_ENTRY_BYTES: usize = 0x50;
+pub const SS_OFF_FAN_POLICY_SET: u32 = 0x0001_1060;
+pub const SS_SIZE_FAN_POLICY_SET: u32 = 0x0000_0e10;
+pub const PMU_FAN_POLICY_HDR_BYTES: usize = 0x10;
+pub const PMU_FAN_POLICY_ENTRY_BYTES: usize = 0x70;
+
 /// Poll budget for `PWM1[31]` (`SETTING_NEW_PENDING`): 50 × 100 µs = 5 ms (> 5 cycles at 1 kHz).
 const PWM_PENDING_POLL_LIMIT: u32 = 50;
 const PWM_PENDING_POLL_DELAY_US: u32 = 100;
@@ -163,6 +186,41 @@ impl PwmSource {
             Self::ThermPwm | Self::SciFan => THERM_PWM_VALUE_MASK,
         }
     }
+
+    /// PWM source input clock in Hz (`_nv051343rm` / `_nv051644rm` / `_nv051645rm` `[D]`):
+    /// `SCI_FAN` runs on 27 MHz XTAL; `THERM_PWM` / `PMGR_*` run on 108 MHz.
+    pub const fn pmu_pwm_clk_hz(self) -> u32 {
+        match self {
+            Self::SciFan => 27_000_000,
+            Self::ThermPwm | Self::PmgrFan | Self::PmgrPwm => 108_000_000,
+        }
+    }
+
+    /// True when stock `580.178.04` `_nv027031rm` (`0x4653b1: mov $0x3c08,%edx; bt %rax,%rdx` `[D]`)
+    /// permits `maxFan` override on this PWM source (`THERM_PWM (3)` or `SCI_FAN_0..3 (10..13)`).
+    pub const fn supports_max_fan(self) -> bool {
+        matches!(self, Self::ThermPwm | Self::SciFan)
+    }
+
+    /// Computes PMU `rawPeriod = clk_hz / freq_hz` validated against hardware width (`value_mask`).
+    pub const fn pmu_raw_period(self, freq_hz: u32) -> Option<u32> {
+        if freq_hz == 0 {
+            return None;
+        }
+        let raw = self.pmu_pwm_clk_hz() / freq_hz;
+        if raw == 0 || raw > self.value_mask() {
+            None
+        } else {
+            Some(raw)
+        }
+    }
+}
+
+/// Converts a millisecond hold duration into PMU `(ns >> 10)` units (`maxFanMinHoldTimens`,
+/// `fanStopPowerMinHoldTimens`).
+#[inline]
+pub const fn ms_to_pmu_hold_ns_shr10(ms: u16) -> u32 {
+    ((ms as u64 * 1_000_000) >> 10) as u32
 }
 
 /// Converts a percentage (`0..=100`) to rounded UFXP16.16 (`0..=0x1_0000`).
@@ -920,6 +978,28 @@ impl VbiosFanConfig {
             i += 1;
         }
         mask
+    }
+
+    /// Enforces stock `580.178.04` `_nv027115rm` (`fanPolicySanityCheck_SUPER`: `samplingPeriodms != 0`)
+    /// before either RM or PMU consumes the parsed VBIOS fan tables. Drops any policy with
+    /// `sampling_period_ms == 0`, sanitizes policy indices, and resets `self` returning `false`
+    /// if no valid active cooler/policy pair remains.
+    pub fn reject_zero_sampling_period_policies(&mut self) -> bool {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            if self.policies[i].active && self.policies[i].sampling_period_ms == 0 {
+                self.policies[i].active = false;
+            }
+            i += 1;
+        }
+        let policy_mask = self.policy_mask();
+        if self.cooler_mask() == 0 || policy_mask == 0 {
+            self.reset_in_place();
+            return false;
+        }
+        self.acoustic_policy_idx = sanitize_policy_idx(self.acoustic_policy_idx, policy_mask);
+        self.memory_policy_idx = sanitize_policy_idx(self.memory_policy_idx, policy_mask);
+        true
     }
 
     /// Resolves any cooler whose DCB GPIO entry did not directly carry an `outHwEnum`
@@ -2443,22 +2523,32 @@ impl PolicyState {
     }
 
     pub fn load_vbios_in_place(&mut self, v: &VbiosPolicyEntry) {
-        let period = if v.sampling_period_ms == 0 {
-            100
-        } else {
-            v.sampling_period_ms
-        };
-        self.active = v.active;
+        // Stock `580.178.04` `_nv027115rm` (`fanPolicySanityCheck_SUPER`) rejects
+        // `samplingPeriodms == 0` (`NV_ERR_INVALID_STATE`) rather than substituting a 100 ms default.
+        if !v.active || v.sampling_period_ms == 0 {
+            self.reset_in_place();
+            return;
+        }
+        self.active = true;
         self.policy_type = v.policy_type;
         self.cooler_idx = v.cooler_idx;
         self.use_pwm = v.use_pwm;
         self.fan_stop_supported = v.fan_stop_supported;
         self.therm_ch_idx = v.therm_ch_idx;
         self.fan_stop_pwr_topology_idx = v.fan_stop_pwr_topology_idx;
-        self.sampling_period_ms = period;
+        self.sampling_period_ms = v.sampling_period_ms;
         self.fan_stop_power_min_hold_time_ms = v.fan_stop_power_min_hold_time_ms;
         self.default_ctrl.copy_from_in_place(&v.ctrl);
         self.ctrl.copy_from_in_place(&v.ctrl);
+    }
+}
+
+#[inline]
+const fn sanitize_policy_idx(idx: u8, policy_mask: u32) -> u8 {
+    if idx != 0xff && ((idx as usize) >= MAX_FAN_SLOTS || (policy_mask & (1u32 << idx)) == 0) {
+        0xff
+    } else {
+        idx
     }
 }
 
@@ -2609,13 +2699,18 @@ impl FanCoolerState {
             if cfg.coolers[i].active {
                 self.coolers[i].load_vbios_in_place(&cfg.coolers[i]);
             }
-            if cfg.policies[i].active {
+            if cfg.policies[i].active && cfg.policies[i].sampling_period_ms != 0 {
                 self.policies[i].load_vbios_in_place(&cfg.policies[i]);
             }
             i += 1;
         }
-        self.acoustic_policy_idx = cfg.acoustic_policy_idx;
-        self.memory_policy_idx = cfg.memory_policy_idx;
+        let policy_mask = self.policy_mask();
+        if self.cooler_mask() == 0 || policy_mask == 0 {
+            self.clear();
+            return;
+        }
+        self.acoustic_policy_idx = sanitize_policy_idx(cfg.acoustic_policy_idx, policy_mask);
+        self.memory_policy_idx = sanitize_policy_idx(cfg.memory_policy_idx, policy_mask);
     }
 
     /// Marks the board passive (no active coolers or policies) in place.
@@ -3423,6 +3518,369 @@ pub fn select_control_mask(params: &[u8]) -> u32 {
     }
 }
 
+/// Builds a `RM_PMU_UNIT_FAN` (`0x12`) `BOARDOBJ_GRP_CMD` `CMD_SET` RPC (`0x14` bytes,
+/// `_nv027043rm` / `_nv027079rm` / `_nv017931rm` `[D]`).
+pub fn build_pmu_fan_boardobjgrp_set_rpc(class_id: u8) -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
+    build_unit_boardobjgrp_cmd_rpc(PMU_UNIT_FAN, class_id, false)
+}
+
+/// Builds `RM_PMU_RPC_ID_FAN_LOAD` (`unit = 0x12, func = 0x01`, `0x14` bytes, `scratch = 0`,
+/// `_nv013281rm` `0x45d7c0` `[D]`).
+pub fn build_pmu_fan_load_rpc(load: bool) -> [u8; PMU_RPC_SIZE_FAN_LOAD] {
+    let mut rpc = [0u8; PMU_RPC_SIZE_FAN_LOAD];
+    rpc[1] = PMU_UNIT_FAN;
+    rpc[2] = PMU_FUNC_FAN_LOAD;
+    rpc[0x10] = u8::from(load);
+    rpc
+}
+
+/// Outcome of an `RM_PMU_RPC_ID_FAN_LOAD` FBQ execution (`_nv027073rm` / `_nv027074rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmuFanLoadReply {
+    /// PMU acknowledged the RPC with `NvStatus::OK`.
+    AckOk,
+    /// Request was never published or PMU returned an explicit non-OK firmware status while the
+    /// FBQ transport remained healthy.
+    Rejected(u32),
+    /// Transport errored or missed the reply after publishing the request (`TIMEOUT` / latched
+    /// transport failure); PMU fan ownership is uncertain.
+    Uncertain(u32),
+}
+
+/// Classifies an FBQ `Transport::execute` return value for `RM_PMU_RPC_ID_FAN_LOAD`.
+///
+/// A missed reply after the doorbell was published (`Ok(non_OK)` with
+/// `published && transport_failed`, e.g. `TIMEOUT`) leaves PMU ownership ambiguous and maps to
+/// [`PmuFanLoadReply::Uncertain`], whereas an explicit firmware rejection (`Ok(non_OK)` with
+/// `!transport_failed`) or pre-doorbell refusal (`!published`) maps to
+/// [`PmuFanLoadReply::Rejected`].
+pub const fn classify_pmu_fan_load_reply(
+    exec_res: Result<NvStatus, NvStatus>,
+    published: bool,
+    transport_failed: bool,
+) -> PmuFanLoadReply {
+    match exec_res {
+        Ok(st) if st.0 == NvStatus::OK.0 => PmuFanLoadReply::AckOk,
+        Ok(st) if published && transport_failed => PmuFanLoadReply::Uncertain(0x8000_0000 | st.0),
+        Ok(st) => PmuFanLoadReply::Rejected(st.0),
+        Err(st) => PmuFanLoadReply::Uncertain(0x8000_0000 | st.0),
+    }
+}
+
+#[inline]
+fn flush_nonzero_to_sink(base: u32, buf: &[u8], sink: &mut impl FnMut(u32, u8)) {
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] != 0 {
+            sink(base + i as u32, buf[i]);
+        }
+        i += 1;
+    }
+}
+
+/// Serializes GV100 `RM_PMU_FAN_FAN_COOLER_BOARDOBJGRP_SET_HEADER` (`0x10` B) and active
+/// `RM_PMU_FAN_FAN_COOLER_BOARDOBJ_SET` entries (`0x50` B each) into `sink`, returning the
+/// emitted `obj_mask` (`None` if no active cooler or any PMU construct invariant fails).
+///
+/// Matches stock `580.178.04` `_nv013262rm` / `_nv027017rm` / `_nv027018rm` / `_nv013266rm` /
+/// `_nv027030rm` / `_nv027031rm` / `_nv013272rm` (`[D]`).
+#[inline(never)]
+pub fn emit_pmu_fan_cooler_group(
+    cfg: &VbiosFanConfig,
+    max_fan_evt_mask: u32,
+    sink: &mut impl FnMut(u32, u8),
+) -> Option<u32> {
+    let mask = cfg.cooler_mask();
+    if mask == 0 {
+        return None;
+    }
+    let mut i = 0;
+    while i < MAX_FAN_SLOTS {
+        if cfg.coolers[i].active {
+            let c = &cfg.coolers[i];
+            if c.cooler_type != COOLER_TYPE_ACTIVE_PWM
+                && c.cooler_type != COOLER_TYPE_ACTIVE_PWM_TACH_CORR
+            {
+                return None;
+            }
+            if !c.pwm_source_resolved {
+                return None;
+            }
+            c.pwm_source.pmu_raw_period(c.freq_hz)?;
+            if c.rpm_min > c.rpm_max {
+                return None;
+            }
+            // Stock `_nv013272rm` (`0x46649e..0x4664b8`): `ACTIVE_PWM_TACH_CORR` requires
+            // tachometer support and non-zero `propGain`.
+            if c.cooler_type == COOLER_TYPE_ACTIVE_PWM_TACH_CORR
+                && (!c.tach_supported || c.prop_gain == 0)
+            {
+                return None;
+            }
+            if c.tach_supported {
+                if c.rpm_max == 0 || c.tach_rate == 0 || c.tach_gpio_pin >= 64 {
+                    return None;
+                }
+            } else if c.rpm_max != 0 {
+                return None;
+            }
+            if c.pwm_min_pct > c.pwm_max_pct || c.pwm_max_pct > 100 {
+                return None;
+            }
+        }
+        i += 1;
+    }
+
+    let obj_slots = (32 - mask.leading_zeros()) as u8;
+    let mut hdr = [0u8; PMU_FAN_COOLER_HDR_BYTES];
+    write_boardobjgrp_e32_header(&mut hdr, PMU_CLASS_FAN_COOLER, obj_slots, mask);
+    hdr[0x0c] = 0x01; // VBIOS Fan Cooler Table v1.0
+    flush_nonzero_to_sink(0, &hdr, sink);
+
+    let valid_max_fan_mask = if is_bad_reg_read(max_fan_evt_mask) {
+        0
+    } else {
+        max_fan_evt_mask
+    };
+    let mut idx = 0;
+    while idx < MAX_FAN_SLOTS {
+        if cfg.coolers[idx].active {
+            let c = &cfg.coolers[idx];
+            let pwm_min = pct_to_fxp16_16(c.pwm_min_pct);
+            let pwm_max = pct_to_fxp16_16(c.pwm_max_pct);
+            let raw_period = c.pwm_source.pmu_raw_period(c.freq_hz)?;
+            let hold_ns = ms_to_pmu_hold_ns_shr10(c.max_fan_min_hold_time_ms);
+            let raw_max_fan_pwm = pct_to_fxp16_16(c.max_fan_pwm_pct).min(pwm_max);
+            // PMU `0x05f7f`: if `maxFanMinHoldTimens != 0`, requires `maxFanEvtMask != 0`,
+            // `maxFanPwm != 0`, `maxFanPwm <= pwmMax`, and `pwmSource` in {THERM_PWM, SCI_FAN};
+            // if `maxFanMinHoldTimens == 0`, requires `maxFanPwm == 0`.
+            let (evt_mask, mf_pwm, mf_hold) = if hold_ns != 0
+                && valid_max_fan_mask != 0
+                && raw_max_fan_pwm != 0
+                && c.pwm_source.supports_max_fan()
+            {
+                (valid_max_fan_mask, raw_max_fan_pwm, hold_ns)
+            } else {
+                (0, 0, 0)
+            };
+
+            let mut e = [0u8; PMU_FAN_COOLER_ENTRY_BYTES];
+            e[0x00] = c.cooler_type;
+            e[0x06] = u8::from(c.tach_supported);
+            e[0x07] = c.tach_rate;
+            e[0x08] = c.tach_gpio_pin;
+            put_u32(&mut e, 0x0c, u32::from(c.rpm_min));
+            put_u32(&mut e, 0x10, u32::from(c.rpm_max));
+            put_u32(&mut e, 0x14, pwm_min);
+            put_u32(&mut e, 0x18, pwm_max);
+            put_u32(&mut e, 0x1c, raw_period);
+            put_u32(&mut e, 0x20, evt_mask);
+            put_u32(&mut e, 0x24, mf_pwm);
+            put_u32(&mut e, 0x28, mf_hold);
+            // +0x2c pwmSim = 0 (auto)
+            put_u32(&mut e, 0x30, u32::from(c.pwm_source as u8));
+            e[0x34] = u8::from(c.pwm_inverted);
+            // +0x35 bPwmSimActive = 0 (auto)
+            if c.cooler_type == COOLER_TYPE_ACTIVE_PWM_TACH_CORR {
+                put_u32(&mut e, 0x38, u32::from(c.prop_gain));
+                put_u32(&mut e, 0x3c, pct_to_fxp16_16(c.pwm_floor_offset_pct));
+                // +0x40 bRpmSimActive = 0, +0x44 rpmSim = 0
+            }
+            let off = (PMU_FAN_COOLER_HDR_BYTES + idx * PMU_FAN_COOLER_ENTRY_BYTES) as u32;
+            flush_nonzero_to_sink(off, &e, sink);
+        }
+        idx += 1;
+    }
+    Some(mask)
+}
+
+/// Computes exact stock `_nv027098rm` (`0x469f70..0x469fcb`) dual-slope PWM (`SFXP8.24`)
+/// and RPM (`SFXP24.8`) curve slopes between two consecutive `(tj, pwm, rpm)` points.
+/// Rejects non-increasing `tj` or decreasing `pwm`/`rpm` (`_nv027098rm`/`_nv027113rm`).
+fn compute_policy_segment_slopes(
+    tj_lo: u32,
+    tj_hi: u32,
+    pwm_lo: u32,
+    pwm_hi: u32,
+    rpm_lo: u32,
+    rpm_hi: u32,
+) -> Option<(i32, i32)> {
+    let d_tj = i64::from(tj_hi as i32) - i64::from(tj_lo as i32);
+    if d_tj <= 0 || pwm_lo > pwm_hi || rpm_lo > rpm_hi {
+        return None;
+    }
+    let half = d_tj >> 1;
+    let d_pwm = i64::from(pwm_hi) - i64::from(pwm_lo);
+    let pwm_q = ((d_pwm << 8) + half) / d_tj;
+    let slope_pwm = i32::try_from(pwm_q << 8).ok()?;
+
+    let d_rpm = i64::from(rpm_hi) - i64::from(rpm_lo);
+    let rpm_q = ((d_rpm << 16) + half) / d_tj;
+    let slope_rpm = i32::try_from(rpm_q).ok()?;
+    Some((slope_pwm, slope_rpm))
+}
+
+/// Serializes GV100 `RM_PMU_FAN_FAN_POLICY_BOARDOBJGRP_SET_HEADER` (`0x10` B) and active
+/// `RM_PMU_FAN_FAN_POLICY_BOARDOBJ_SET` entries (`0x70` B each) into `sink`, returning the
+/// emitted `obj_mask` (`None` if no active policy or any PMU invariant fails).
+///
+/// Matches stock `580.178.04` `_nv013292rm` / `_nv027092rm` / `_nv027093rm` / `_nv013296rm` /
+/// `_nv027098rm` / `_nv027115rm` / `_nv027113rm` / `_nv013306rm` (`[D]`).
+#[inline(never)]
+pub fn emit_pmu_fan_policy_group(
+    cfg: &VbiosFanConfig,
+    cooler_mask: u32,
+    therm_channel_mask: u32,
+    pwr_channel_mask: u32,
+    sink: &mut impl FnMut(u32, u8),
+) -> Option<u32> {
+    let mask = cfg.policy_mask();
+    if mask == 0 {
+        return None;
+    }
+    let mut i = 0;
+    while i < MAX_FAN_SLOTS {
+        if cfg.policies[i].active {
+            let p = &cfg.policies[i];
+            if p.policy_type != POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM {
+                return None;
+            }
+            if usize::from(p.cooler_idx) >= MAX_FAN_SLOTS
+                || (cooler_mask & (1u32 << p.cooler_idx)) == 0
+            {
+                return None;
+            }
+            let cooler = &cfg.coolers[usize::from(p.cooler_idx)];
+            if !p.use_pwm
+                && (cooler.cooler_type != COOLER_TYPE_ACTIVE_PWM_TACH_CORR
+                    || !cooler.tach_supported)
+            {
+                return None;
+            }
+            if p.therm_ch_idx >= 32 || (therm_channel_mask & (1u32 << p.therm_ch_idx)) == 0 {
+                return None;
+            }
+            if p.sampling_period_ms == 0
+                || p.ctrl.iir_filter_power == 0
+                || p.ctrl.iir_long_term_sampling_ratio == 0
+                || p.ctrl.iir_gain_max == 0
+                || p.ctrl.iir_gain_short_term == 0
+                || (p.ctrl.iir_gain_min as i32) > (p.ctrl.iir_gain_max as i32)
+                || p.ctrl.iir_filter_lower_hysteresis == 0
+                || p.ctrl.iir_filter_upper_hysteresis == 0
+            {
+                return None;
+            }
+            if !p.fan_stop_supported && p.ctrl.fan_stop_enable {
+                return None;
+            }
+            if p.fan_stop_supported {
+                if (p.ctrl.fan_stop_lower_limit as i32) > (p.ctrl.fan_stop_upper_limit as i32)
+                    || p.fan_stop_power_min_hold_time_ms == 0
+                {
+                    return None;
+                }
+                if p.fan_stop_pwr_topology_idx != 0xff
+                    && (p.fan_stop_pwr_topology_idx >= 32
+                        || (pwr_channel_mask & (1u32 << p.fan_stop_pwr_topology_idx)) == 0
+                        || p.ctrl.fan_stop_lower_hysteresis > p.ctrl.fan_stop_upper_hysteresis
+                        || p.ctrl.fan_stop_iir_gain_power == 0)
+                {
+                    return None;
+                }
+            }
+            compute_policy_segment_slopes(
+                p.ctrl.curve_tj[0],
+                p.ctrl.curve_tj[1],
+                p.ctrl.curve_pwm[0],
+                p.ctrl.curve_pwm[1],
+                p.ctrl.curve_rpm[0],
+                p.ctrl.curve_rpm[1],
+            )?;
+            compute_policy_segment_slopes(
+                p.ctrl.curve_tj[1],
+                p.ctrl.curve_tj[2],
+                p.ctrl.curve_pwm[1],
+                p.ctrl.curve_pwm[2],
+                p.ctrl.curve_rpm[1],
+                p.ctrl.curve_rpm[2],
+            )?;
+        }
+        i += 1;
+    }
+
+    let obj_slots = (32 - mask.leading_zeros()) as u8;
+    let mut hdr = [0u8; PMU_FAN_POLICY_HDR_BYTES];
+    write_boardobjgrp_e32_header(&mut hdr, PMU_CLASS_FAN_POLICY, obj_slots, mask);
+    // Mandatory VBIOS Fan Policy Table v1.0 tag (PMU `0x060d8` / `0x06dc9`; 0 halts on FAN_LOAD).
+    hdr[0x0c] = 0x01;
+    flush_nonzero_to_sink(0, &hdr, sink);
+
+    let mut idx = 0;
+    while idx < MAX_FAN_SLOTS {
+        if cfg.policies[idx].active {
+            let p = &cfg.policies[idx];
+            let (s0_pwm, s0_rpm) = compute_policy_segment_slopes(
+                p.ctrl.curve_tj[0],
+                p.ctrl.curve_tj[1],
+                p.ctrl.curve_pwm[0],
+                p.ctrl.curve_pwm[1],
+                p.ctrl.curve_rpm[0],
+                p.ctrl.curve_rpm[1],
+            )?;
+            let (s1_pwm, s1_rpm) = compute_policy_segment_slopes(
+                p.ctrl.curve_tj[1],
+                p.ctrl.curve_tj[2],
+                p.ctrl.curve_pwm[1],
+                p.ctrl.curve_pwm[2],
+                p.ctrl.curve_rpm[1],
+                p.ctrl.curve_rpm[2],
+            )?;
+            let mut e = [0u8; PMU_FAN_POLICY_ENTRY_BYTES];
+            e[0x00] = p.policy_type;
+            e[0x05] = p.therm_ch_idx;
+            e[0x06] = p.cooler_idx;
+            put_u16(&mut e, 0x08, p.sampling_period_ms);
+            e[0x0d] = u8::from(p.use_pwm);
+            put_u32(&mut e, 0x10, p.ctrl.iir_gain_min);
+            put_u32(&mut e, 0x14, p.ctrl.iir_gain_max);
+            put_u32(&mut e, 0x18, p.ctrl.iir_gain_short_term);
+            e[0x1c] = p.ctrl.iir_filter_power;
+            e[0x1d] = p.ctrl.iir_long_term_sampling_ratio;
+            // Stock `_nv013030rm` (`0x2b47d6..0x2b47ef`) -> `_nv027098rm` (`0x469f39..0x469f46`):
+            // RM `iir_obj + 0x1c` (`iir_filter_lower_hysteresis`, 4.0 C on Quadro GV100) maps to
+            // PMU `+0x20` (`iirFilterWidthUpper`), and `iir_obj + 0x20` (`iir_filter_upper_hysteresis`,
+            // 16.0 C) maps to PMU `+0x24` (`iirFilterWidthLower`).
+            put_u32(&mut e, 0x20, p.ctrl.iir_filter_lower_hysteresis);
+            put_u32(&mut e, 0x24, p.ctrl.iir_filter_upper_hysteresis);
+            put_u32(&mut e, 0x28, p.ctrl.curve_tj[1]);
+            put_u32(&mut e, 0x2c, p.ctrl.curve_pwm[1]);
+            put_u32(&mut e, 0x30, p.ctrl.curve_rpm[1]);
+            put_u32(&mut e, 0x34, s0_pwm as u32);
+            put_u32(&mut e, 0x38, s0_rpm as u32);
+            put_u32(&mut e, 0x3c, s1_pwm as u32);
+            put_u32(&mut e, 0x40, s1_rpm as u32);
+            e[0x44] = u8::from(p.fan_stop_supported);
+            e[0x45] = u8::from(p.ctrl.fan_stop_enable);
+            put_u32(&mut e, 0x48, p.ctrl.fan_stop_lower_limit);
+            put_u32(&mut e, 0x4c, p.ctrl.fan_stop_upper_limit);
+            put_u32(&mut e, 0x50, p.ctrl.fan_stop_lower_hysteresis);
+            put_u32(&mut e, 0x54, p.ctrl.fan_stop_upper_hysteresis);
+            put_u32(&mut e, 0x58, p.ctrl.fan_stop_iir_gain_power);
+            put_u32(
+                &mut e,
+                0x5c,
+                ms_to_pmu_hold_ns_shr10(p.fan_stop_power_min_hold_time_ms),
+            );
+            e[0x60] = p.fan_stop_pwr_topology_idx;
+            let off = (PMU_FAN_POLICY_HDR_BYTES + idx * PMU_FAN_POLICY_ENTRY_BYTES) as u32;
+            flush_nonzero_to_sink(off, &e, sink);
+        }
+        idx += 1;
+    }
+    Some(mask)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -3733,6 +4191,7 @@ mod tests {
         // Unresolved PWM source also refuses manual PWM/level writes until VBIOS/GPIO resolves it.
         let mut unresolved_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
         put_u32(&mut unresolved_ctrl, 0x08, 0x1);
+        assert_eq!(fan.encode_cooler_control(&mut unresolved_ctrl), status::OK);
         unresolved_ctrl[0x10 + 0x0c] = 1;
         put_u32(&mut unresolved_ctrl, 0x10 + 0x10, pct_to_fxp16_16(70));
         assert_eq!(
@@ -3821,8 +4280,9 @@ mod tests {
         assert_eq!(get_u32(&st_pwm, 0x08 + 0x10), pct_to_fxp16_16(35));
         fan.coolers[0].control_unit = CONTROL_UNIT_RPM;
 
-        // 0x2080_8530 + 0x2080_c531: verify stock `_nv013270rm`/`_nv013271rm` offsets:
-        // `+0x28` = `propGain` (`SFXP16.16`), `+0x2c` = `pwmFloorLimitOffset` (accepts 0x10000 and negative values!).
+        // 0x2080_8530 + 0x2080_c531: verify stock `_nv013270rm`/`_nv013271rm` offsets
+        // (`+0x28` = `propGain`, `+0x2c` = `pwmFloorLimitOffset`) and reject unpushed PMU limit
+        // changes in AUTO/manual while accepting standard NVML manual-duty & default-AUTO RMW.
         let mut ctrl = [0u8; SIZE_580_COOLER_CONTROL];
         put_u32(&mut ctrl, 0x08, 0x1);
         assert_eq!(fan.encode_cooler_control(&mut ctrl), status::OK);
@@ -3830,9 +4290,25 @@ mod tests {
         assert_eq!(get_u32(&ctrl, 0x10 + 0x28), 100); // propGain at +0x28
         assert_eq!(get_u32(&ctrl, 0x10 + 0x2c), 0); // pwmFloorLimitOffset at +0x2c
 
+        // Changing PMU-owned `pwm_max` (100% -> 60%) in AUTO must return NOT_SUPPORTED without
+        // mutating host state (PMU never receives runtime FAN_COOLER_SET updates).
+        let mut bad_limit = ctrl;
+        put_u32(&mut bad_limit, 0x10 + 0x18, pct_to_fxp16_16(60));
+        assert_eq!(fan.apply_cooler_control(&bad_limit), status::NOT_SUPPORTED);
+        assert_eq!(fan.coolers[0].pwm_max, FXP16_16_ONE);
+
+        // Changing PMU-owned `prop_gain` or `pwm_floor_offset` also returns NOT_SUPPORTED.
+        let mut bad_gain = ctrl;
+        put_u32(&mut bad_gain, 0x10 + 0x28, 150);
+        assert_eq!(fan.apply_cooler_control(&bad_gain), status::NOT_SUPPORTED);
+        assert_eq!(fan.coolers[0].prop_gain, 100);
+        let mut bad_floor = ctrl;
+        put_u32(&mut bad_floor, 0x10 + 0x2c, (-0x0800i32) as u32);
+        assert_eq!(fan.apply_cooler_control(&bad_floor), status::NOT_SUPPORTED);
+        assert_eq!(fan.coolers[0].pwm_floor_offset, 0);
+
         // RPM-only simulation (`bRpmSimActive`) is rejected with NOT_SUPPORTED.
-        let mut rpm_only = [0u8; SIZE_580_COOLER_CONTROL];
-        put_u32(&mut rpm_only, 0x08, 0x1);
+        let mut rpm_only = ctrl;
         rpm_only[0x10 + 0x30] = 1;
         put_u32(&mut rpm_only, 0x10 + 0x34, 3000);
         assert_eq!(fan.apply_cooler_control(&rpm_only), status::NOT_SUPPORTED);
@@ -4018,7 +4494,8 @@ mod tests {
         assert!(!fan.coolers[0].pwm_sim_active);
 
         // Disjoint manual PWM bounds (0..20% vs VBIOS 30..100%) are rejected before committing,
-        // while overlapping bounds (10..80% -> intersection 30..80%) succeed.
+        // overlapping bounds compute the intersected hardware envelope (30..80%) while runtime
+        // `apply_cooler_control` rejects unpushed PMU limit mutations with NOT_SUPPORTED.
         let mut bounds_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
         put_u32(&mut bounds_ctrl, 0x08, 0x1);
         assert_eq!(fan.encode_cooler_control(&mut bounds_ctrl), status::OK);
@@ -4031,13 +4508,21 @@ mod tests {
             status::INVALID_ARGUMENT
         );
         assert!(!fan.coolers[0].is_manual());
-        put_u32(&mut bounds_ctrl, 0x10 + 0x14, pct_to_fxp16_16(10));
-        put_u32(&mut bounds_ctrl, 0x10 + 0x18, pct_to_fxp16_16(80));
-        assert_eq!(fan.apply_cooler_control(&bounds_ctrl), status::OK);
         assert_eq!(
-            fan.coolers[0].safe_hw_pwm_bounds(),
+            fan.coolers[0].checked_hw_pwm_bounds_for(pct_to_fxp16_16(10), pct_to_fxp16_16(80)),
+            Some((pct_to_fxp16_16(30), pct_to_fxp16_16(80)))
+        );
+        assert_eq!(
+            fan.coolers[0].safe_hw_pwm_bounds_for(pct_to_fxp16_16(10), pct_to_fxp16_16(80)),
             (pct_to_fxp16_16(30), pct_to_fxp16_16(80))
         );
+        put_u32(&mut bounds_ctrl, 0x10 + 0x14, pct_to_fxp16_16(10));
+        put_u32(&mut bounds_ctrl, 0x10 + 0x18, pct_to_fxp16_16(80));
+        assert_eq!(
+            fan.apply_cooler_control(&bounds_ctrl),
+            status::NOT_SUPPORTED
+        );
+        assert!(!fan.coolers[0].is_manual());
         fan.coolers[0].reset_controls_to_defaults();
 
         // GET_POLICY_STATUS `stopped` requires BOTH valid duty and valid RPM == 0.
@@ -5398,5 +5883,301 @@ mod tests {
             .writes
             .iter()
             .any(|(r, _)| *r == NV_PGC6_SCI_FAN_CFG1));
+    }
+
+    #[test]
+    fn pmu_fan_cooler_and_policy_match_quadro_gv100_r580_bytes_and_invariants() {
+        // Construct exact Quadro GV100 VBIOS parsed FanCooler + FanPolicy config (`gv100_0f_prom.bin`).
+        let mut cfg = VbiosFanConfig::EMPTY;
+        cfg.cooler_idx[0] = 0;
+        let c = &mut cfg.coolers[0];
+        c.active = true;
+        c.cooler_type = COOLER_TYPE_ACTIVE_PWM_TACH_CORR;
+        c.pwm_min_pct = 20;
+        c.pwm_max_pct = 100;
+        c.tach_supported = true;
+        c.tach_gpio_pin = 13;
+        c.tach_rate = 2;
+        c.scaling = FXP4_12_ONE;
+        c.gpio_pin = SCI_FAN_GPIO_PIN;
+        c.gpio_sci_fan_eligible = true;
+        c.pwm_source = PwmSource::SciFan;
+        c.pwm_source_resolved = true;
+        c.pwm_inverted = true;
+        c.freq_hz = 27_000;
+        c.rpm_min = 1100;
+        c.rpm_max = 3770;
+        c.prop_gain = 0x0b85;
+        c.max_fan_min_hold_time_ms = 5000;
+        c.pwm_floor_offset_pct = 0;
+        c.max_fan_pwm_pct = 100;
+
+        cfg.acoustic_policy_idx = 0;
+        let p = &mut cfg.policies[0];
+        p.active = true;
+        p.policy_type = POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM;
+        p.cooler_idx = 0;
+        p.sampling_period_ms = 200;
+        p.use_pwm = false;
+        p.fan_stop_supported = false;
+        p.fan_stop_power_min_hold_time_ms = 0;
+        p.fan_stop_pwr_topology_idx = 0xff;
+        p.therm_ch_idx = 0;
+        p.ctrl.iir_gain_min = 0x0042;
+        p.ctrl.iir_gain_max = 0xffbe;
+        p.ctrl.iir_gain_short_term = 0x2b23;
+        p.ctrl.iir_filter_power = 10;
+        p.ctrl.iir_long_term_sampling_ratio = 1;
+        p.ctrl.iir_filter_upper_hysteresis = 0x0200 << 3;
+        p.ctrl.iir_filter_lower_hysteresis = 0x0080 << 3;
+        p.ctrl.curve_tj = [0x0540 << 3, 0x0a66 << 3, 0x0ac0 << 3];
+        p.ctrl.curve_pwm = [
+            pct_to_fxp16_16(28),
+            pct_to_fxp16_16(62),
+            pct_to_fxp16_16(81),
+        ];
+        p.ctrl.curve_rpm = [1100, 2480, 3770];
+
+        // 1) Byte-for-byte FAN_COOLER CMD_SET super-surface match (`0x010650`, 0x10 + 0x50 B).
+        let mut cooler_ss = [0u8; PMU_FAN_COOLER_HDR_BYTES + PMU_FAN_COOLER_ENTRY_BYTES];
+        let cmask = emit_pmu_fan_cooler_group(&cfg, 0x6000_0000, &mut |off, b| {
+            cooler_ss[off as usize] = b;
+        })
+        .expect("Quadro GV100 cooler group must emit");
+        assert_eq!(cmask, 0x01);
+        let expected_cooler: [u8; 0x60] = [
+            // Header (+0x00..0x10)
+            0x01, 0xff, 0x16, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, // Entry 0 (+0x00..0x50)
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x0d, 0x00, 0x00, 0x00, 0x4c, 0x04,
+            0x00, 0x00, 0xba, 0x0e, 0x00, 0x00, 0x33, 0x33, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x01, 0x00, 0x7c, 0x81,
+            0x4a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x85, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(cooler_ss, expected_cooler);
+
+        // 2) Byte-for-byte FAN_POLICY CMD_SET super-surface match (`0x011060`, 0x10 + 0x70 B).
+        let mut policy_ss = [0u8; PMU_FAN_POLICY_HDR_BYTES + PMU_FAN_POLICY_ENTRY_BYTES];
+        let pmask = emit_pmu_fan_policy_group(&cfg, cmask, 0x01, 0x01, &mut |off, b| {
+            policy_ss[off as usize] = b;
+        })
+        .expect("Quadro GV100 policy group must emit");
+        assert_eq!(pmask, 0x01);
+        let expected_policy: [u8; 0x80] = [
+            // Header (+0x00..0x10)
+            0x01, 0xff, 0x17, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, // Entry 0 (+0x00..0x70)
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0xbe, 0xff, 0x00, 0x00, 0x23, 0x2b, 0x00, 0x00,
+            0x0a, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x30, 0x53,
+            0x00, 0x00, 0xb8, 0x9e, 0x00, 0x00, 0xb0, 0x09, 0x00, 0x00, 0x00, 0x1d, 0x02, 0x00,
+            0x81, 0x21, 0x00, 0x00, 0x00, 0x4b, 0x11, 0x00, 0xab, 0xca, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(policy_ss, expected_policy);
+
+        // 3) RPC packets match `RM_PMU_UNIT_FAN` (`0x12`) wire format.
+        let rpc_c = build_pmu_fan_boardobjgrp_set_rpc(PMU_CLASS_FAN_COOLER);
+        assert_eq!(rpc_c[1], PMU_UNIT_FAN);
+        assert_eq!(rpc_c[2], 0x00);
+        assert_eq!(rpc_c[0x10], PMU_CLASS_FAN_COOLER);
+        assert_eq!(rpc_c[0x11], 0x00);
+        let rpc_p = build_pmu_fan_boardobjgrp_set_rpc(PMU_CLASS_FAN_POLICY);
+        assert_eq!(rpc_p[1], PMU_UNIT_FAN);
+        assert_eq!(rpc_p[0x10], PMU_CLASS_FAN_POLICY);
+        let rpc_load1 = build_pmu_fan_load_rpc(true);
+        assert_eq!(rpc_load1[1], PMU_UNIT_FAN);
+        assert_eq!(rpc_load1[2], PMU_FUNC_FAN_LOAD);
+        assert_eq!(rpc_load1[0x10], 1);
+        let rpc_load0 = build_pmu_fan_load_rpc(false);
+        assert_eq!(rpc_load0[1], PMU_UNIT_FAN);
+        assert_eq!(rpc_load0[2], PMU_FUNC_FAN_LOAD);
+        assert_eq!(rpc_load0[0x10], 0);
+
+        // 4) PMU `0x05f7f` invariant: when `maxFanEvtMask == 0` (or lost-GPU `0xffffffff`),
+        //    all three maxFan fields (+0x20, +0x24, +0x28) must be zeroed.
+        let mut zero_mf = [0u8; PMU_FAN_COOLER_HDR_BYTES + PMU_FAN_COOLER_ENTRY_BYTES];
+        assert_eq!(
+            emit_pmu_fan_cooler_group(&cfg, 0, &mut |off, b| zero_mf[off as usize] = b),
+            Some(0x01)
+        );
+        assert_eq!(get_u32(&zero_mf, 0x10 + 0x20), 0);
+        assert_eq!(get_u32(&zero_mf, 0x10 + 0x24), 0);
+        assert_eq!(get_u32(&zero_mf, 0x10 + 0x28), 0);
+
+        // 5) Refuse invalid invariants before emitting (`_nv013272rm`/`_nv027113rm`/`_nv013306rm`).
+        let mut bad = cfg;
+        bad.coolers[0].pwm_source_resolved = false;
+        assert_eq!(
+            emit_pmu_fan_cooler_group(&bad, 0x6000_0000, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_tach = cfg;
+        bad_tach.coolers[0].tach_supported = false;
+        bad_tach.coolers[0].rpm_max = 0;
+        bad_tach.coolers[0].rpm_min = 0;
+        assert_eq!(
+            emit_pmu_fan_cooler_group(&bad_tach, 0x6000_0000, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_prop = cfg;
+        bad_prop.coolers[0].prop_gain = 0;
+        assert_eq!(
+            emit_pmu_fan_cooler_group(&bad_prop, 0x6000_0000, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_pwm = cfg;
+        bad_pwm.coolers[0].pwm_min_pct = 120;
+        bad_pwm.coolers[0].pwm_max_pct = 105;
+        assert_eq!(
+            emit_pmu_fan_cooler_group(&bad_pwm, 0x6000_0000, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_ch = cfg;
+        bad_ch.policies[0].therm_ch_idx = 1;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_ch, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_tj = cfg;
+        bad_tj.policies[0].ctrl.curve_tj[1] = bad_tj.policies[0].ctrl.curve_tj[0];
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_tj, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_pwm_slope = cfg;
+        bad_pwm_slope.policies[0].ctrl.curve_pwm[1] =
+            bad_pwm_slope.policies[0].ctrl.curve_pwm[0] - 1;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_pwm_slope, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_iir = cfg;
+        bad_iir.policies[0].ctrl.iir_long_term_sampling_ratio = 0;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_iir, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_rpm_ctrl = cfg;
+        bad_rpm_ctrl.coolers[0].cooler_type = COOLER_TYPE_ACTIVE_PWM;
+        bad_rpm_ctrl.policies[0].use_pwm = false;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_rpm_ctrl, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_stop = cfg;
+        bad_stop.policies[0].fan_stop_supported = false;
+        bad_stop.policies[0].ctrl.fan_stop_enable = true;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_stop, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        let mut bad_stop_pwr = cfg;
+        bad_stop_pwr.policies[0].fan_stop_supported = true;
+        bad_stop_pwr.policies[0].fan_stop_power_min_hold_time_ms = 500;
+        bad_stop_pwr.policies[0].fan_stop_pwr_topology_idx = 3;
+        bad_stop_pwr.policies[0].ctrl.fan_stop_iir_gain_power = 0x100;
+        // Channel 3 not present in pwr_channel_mask (0x01) -> rejected; present (0x09) -> accepted.
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_stop_pwr, 0x01, 0x01, 0x01, &mut |_, _| {}),
+            None
+        );
+        assert_eq!(
+            emit_pmu_fan_policy_group(&bad_stop_pwr, 0x01, 0x01, 0x09, &mut |_, _| {}),
+            Some(0x01)
+        );
+
+        // 6) Non-zero THERM channel slot (e.g. slot 2 when slots 0..15 were uploaded: mask 0xffff)
+        //    is accepted while slots outside the uploaded mask (e.g. slot 16) remain rejected.
+        let mut ch2 = cfg;
+        ch2.policies[0].therm_ch_idx = 2;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&ch2, 0x01, 0xffff, 0x01, &mut |_, _| {}),
+            Some(0x01)
+        );
+        let mut ch16 = cfg;
+        ch16.policies[0].therm_ch_idx = 16;
+        assert_eq!(
+            emit_pmu_fan_policy_group(&ch16, 0x01, 0xffff, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        // 7) Stock `580.178.04` `_nv027115rm` zero-period consistency: both RM (`apply_vbios_config`) and
+        //    PMU (`reject_zero_sampling_period_policies` + `emit_pmu_fan_policy_group`) reject
+        //    `sampling_period_ms == 0` instead of silently substituting 100 ms in RM.
+        let mut zero_period = cfg;
+        zero_period.policies[0].sampling_period_ms = 0;
+        let mut rm_state = FanCoolerState::new();
+        rm_state.apply_vbios_config(&zero_period);
+        assert!(!rm_state.is_active());
+        assert_eq!(rm_state.policy_mask(), 0);
+        let mut pmu_cfg = zero_period;
+        assert!(!pmu_cfg.reject_zero_sampling_period_policies());
+        assert_eq!(
+            emit_pmu_fan_policy_group(&zero_period, 0x01, 0xffff, 0x01, &mut |_, _| {}),
+            None
+        );
+
+        // When slot 0 is valid and slot 1 has `sampling_period_ms == 0`, both RM and PMU keep
+        // slot 0 and drop slot 1 (sanitizing `memory_policy_idx` pointing at slot 1).
+        let mut mixed_period = cfg;
+        mixed_period.policies[1] = mixed_period.policies[0];
+        mixed_period.policies[1].sampling_period_ms = 0;
+        mixed_period.memory_policy_idx = 1;
+        rm_state.apply_vbios_config(&mixed_period);
+        assert_eq!(rm_state.policy_mask(), 0x01);
+        assert_eq!(rm_state.memory_policy_idx, 0xff);
+        let mut mixed_pmu = mixed_period;
+        assert!(mixed_pmu.reject_zero_sampling_period_policies());
+        assert_eq!(mixed_pmu.policy_mask(), 0x01);
+        assert_eq!(mixed_pmu.memory_policy_idx, 0xff);
+        assert_eq!(
+            emit_pmu_fan_policy_group(&mixed_pmu, 0x01, 0xffff, 0x01, &mut |_, _| {}),
+            Some(0x01)
+        );
+    }
+
+    #[test]
+    fn pmu_fan_load_reply_classification_treats_missed_reply_as_uncertain() {
+        // Confirmed PMU OK acknowledgement.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::OK), true, false),
+            PmuFanLoadReply::AckOk
+        );
+        // Missed reply after doorbell publish (`Transport::execute` returns `Ok(TIMEOUT)` and
+        // latches `transport.has_failed() == true`): must be Uncertain, not Rejected.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus(0x65)), true, true),
+            PmuFanLoadReply::Uncertain(0x8000_0065)
+        );
+        // Explicit non-OK firmware rejection with healthy transport remains Rejected.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus::NOT_SUPPORTED), true, false),
+            PmuFanLoadReply::Rejected(NvStatus::NOT_SUPPORTED.0)
+        );
+        // Pre-doorbell refusal (`!published`) remains Rejected.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Ok(NvStatus(0x21)), false, false),
+            PmuFanLoadReply::Rejected(0x21)
+        );
+        // Transport `Err` maps to Uncertain.
+        assert_eq!(
+            classify_pmu_fan_load_reply(Err(NvStatus(0x40)), true, true),
+            PmuFanLoadReply::Uncertain(0x8000_0040)
+        );
     }
 }

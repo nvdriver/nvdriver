@@ -2230,3 +2230,117 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     );
     assert_eq!(parse_fan_tables(&vb), None);
 }
+
+#[test]
+fn fan_stop_pwr_topology_validates_against_pwr_channel_mask_not_pwr_device_mask() {
+    use crate::gpu::fan_cooler::{
+        emit_pmu_fan_policy_group, pct_to_fxp16_16, PwmSource, VbiosFanConfig,
+        COOLER_TYPE_ACTIVE_PWM, POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM,
+    };
+
+    // Build a synthetic ROM where `PWR_DEVICE` (GROUPS[6], BIT 'P' slot 0x28) and `PWR_CHANNEL`
+    // (GROUPS[7], BIT 'P' slot 0x3c Power Topology Table 2.0) have distinct active bitmasks:
+    // - PWR_DEVICE slots 0 and 6 active (mask 0x41; bit 5 CLEAR, bit 6 SET).
+    // - PWR_CHANNEL slots 0, 1 (SENSOR) and 5 (SUMMATION) active (mask 0x23; bit 5 SET, bit 6 CLEAR).
+    let mut rom = vec![0u8; 0x800];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    // DCB header at 0x0c0 with I2C device table at 0x100 (1 INA3221 entry, type 0x4e).
+    rom[0x36..0x38].copy_from_slice(&0x00c0u16.to_le_bytes());
+    rom[0x0c0 + 0x12..0x0c0 + 0x14].copy_from_slice(&0x0100u16.to_le_bytes());
+    rom[0x100..0x104].copy_from_slice(&[0x40, 4, 1, 4]);
+    rom[0x104] = 0x4e; // INA3221
+
+    // BIT 'P' slot 0x28 -> Power Sensors / PWR_DEVICE table at 0x140 (hs=4, es=13, n=7).
+    let pdev = 0x140usize;
+    rom[0x40 + 0x28..0x40 + 0x2c].copy_from_slice(&(pdev as u32).to_le_bytes());
+    rom[pdev..pdev + 4].copy_from_slice(&[0x20, 4, 13, 7]);
+    rom[pdev + 4] = 0x01; // slot 0: I2C INA3221 (dev 0)
+    rom[pdev + 4 + 6 * 13] = 0x01; // slot 6: I2C INA3221 (dev 0); slot 5 left 0
+
+    // BIT 'P' slot 0x3c -> Power Topology / PWR_CHANNEL table at 0x240 (hs=6, es=22, n=7, rel_es=6, rel_n=2).
+    let pch = 0x240usize;
+    rom[0x40 + 0x3c..0x40 + 0x40].copy_from_slice(&(pch as u32).to_le_bytes());
+    rom[pch..pch + 6].copy_from_slice(&[0x20, 6, 22, 7, 6, 2]);
+    rom[pch + 6] = 0x01; // ch 0: SENSOR
+    rom[pch + 6 + 22] = 0x01; // ch 1: SENSOR
+    let ch5 = pch + 6 + 5 * 22;
+    rom[ch5] = 0x02; // ch 5: SUMMATION over rels [0..=1]
+    rom[ch5 + 14] = 0;
+    rom[ch5 + 15] = 1;
+    let rels = pch + 6 + 7 * 22;
+    rom[rels..rels + 6].copy_from_slice(&[0x01, 0, 0x00, 0x10, 0, 0]);
+    rom[rels + 6..rels + 12].copy_from_slice(&[0x01, 1, 0x00, 0x10, 0, 0]);
+
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    // Confirm GROUPS[6] (`PWR_DEVICE`, 0x27) emits mask 0x41 and GROUPS[7] (`PWR_CHANNEL`, 0x28)
+    // emits mask 0x23, and `pwr_channel_mask(&vb)` returns the `PWR_CHANNEL` mask (0x23).
+    let mut g6_hdr = [0u8; 16];
+    emit(&vb, 6, &mut |at, b| {
+        if (at as usize) < g6_hdr.len() {
+            g6_hdr[at as usize] = b;
+        }
+    })
+    .expect("GROUPS[6] PWR_DEVICE emits");
+    assert_eq!(u32::from_le_bytes(g6_hdr[8..12].try_into().unwrap()), 0x41);
+    let mut g7_hdr = [0u8; 16];
+    emit(&vb, 7, &mut |at, b| {
+        if (at as usize) < g7_hdr.len() {
+            g7_hdr[at as usize] = b;
+        }
+    })
+    .expect("GROUPS[7] PWR_CHANNEL emits");
+    assert_eq!(u32::from_le_bytes(g7_hdr[8..12].try_into().unwrap()), 0x23);
+    let ch_mask = pwr_channel_mask(&vb).expect("PWR_CHANNEL mask parsed");
+    assert_eq!(ch_mask, 0x23);
+
+    // Construct an active FanStop policy targeting channel 5 (present in PWR_CHANNEL 0x23,
+    // absent in PWR_DEVICE 0x41) -> accepted; channel 6 (present in PWR_DEVICE 0x41, absent
+    // in PWR_CHANNEL 0x23) -> rejected.
+    let mut cfg = VbiosFanConfig::EMPTY;
+    cfg.coolers[0].active = true;
+    cfg.coolers[0].cooler_type = COOLER_TYPE_ACTIVE_PWM;
+    cfg.coolers[0].pwm_source = PwmSource::SciFan;
+    cfg.coolers[0].pwm_source_resolved = true;
+    cfg.coolers[0].freq_hz = 25_000;
+    cfg.coolers[0].pwm_min_pct = 28;
+    cfg.coolers[0].pwm_max_pct = 100;
+    let p = &mut cfg.policies[0];
+    p.active = true;
+    p.policy_type = POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM;
+    p.cooler_idx = 0;
+    p.sampling_period_ms = 100;
+    p.use_pwm = true;
+    p.therm_ch_idx = 0;
+    p.fan_stop_supported = true;
+    p.fan_stop_power_min_hold_time_ms = 5_000;
+    p.ctrl.iir_gain_min = 0x0100;
+    p.ctrl.iir_gain_max = 0x0800;
+    p.ctrl.iir_gain_short_term = 0x0400;
+    p.ctrl.iir_filter_power = 2;
+    p.ctrl.iir_long_term_sampling_ratio = 4;
+    p.ctrl.iir_filter_lower_hysteresis = 4 << 8;
+    p.ctrl.iir_filter_upper_hysteresis = 16 << 8;
+    p.ctrl.fan_stop_enable = true;
+    p.ctrl.fan_stop_lower_limit = 40 << 8;
+    p.ctrl.fan_stop_upper_limit = 55 << 8;
+    p.ctrl.fan_stop_lower_hysteresis = 20_000;
+    p.ctrl.fan_stop_upper_hysteresis = 45_000;
+    p.ctrl.fan_stop_iir_gain_power = 0x0200;
+    p.ctrl.curve_tj = [50 << 8, 60 << 8, 80 << 8];
+    p.ctrl.curve_pwm = [
+        pct_to_fxp16_16(28),
+        pct_to_fxp16_16(45),
+        pct_to_fxp16_16(100),
+    ];
+    p.fan_stop_pwr_topology_idx = 5;
+    assert_eq!(
+        emit_pmu_fan_policy_group(&cfg, 0x01, 0xffff, ch_mask, &mut |_, _| {}),
+        Some(0x01)
+    );
+    cfg.policies[0].fan_stop_pwr_topology_idx = 6;
+    assert_eq!(
+        emit_pmu_fan_policy_group(&cfg, 0x01, 0xffff, ch_mask, &mut |_, _| {}),
+        None
+    );
+}

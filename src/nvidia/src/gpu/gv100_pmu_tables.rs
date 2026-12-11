@@ -2209,12 +2209,22 @@ pub fn pwr_device_slots(mask: u32) -> u16 {
     (32 - mask.leading_zeros()) as u16
 }
 
-/// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type
-/// 1 or 2) and the sub-group count (highest input index of a type-2 device + 1), the same
-/// values the SET group (command 8) carries. `None` if the table is not understood.
+/// What the copy-out region needs from the VBIOS: the emitted `PWR_CHANNEL` mask from the
+/// Power Topology Table 2.0 (BIT `'P'` slot `0x3c`, `GROUPS[7]` class `0x28` `PWR_MONITOR`,
+/// channels of type 1 SENSOR or 2 SUMMATION) and its `PWR_CHRELATIONSHIP` sub-group count.
+/// `None` if the table is not understood.
 pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
     let d = pwr_devices(vb)?;
     Some((d.mask, d.top))
+}
+
+/// Returns the emitted `PWR_CHANNEL` slot bitmask uploaded by `GROUPS[7]` (`class 0x28`,
+/// BIT `'P'` slot `0x3c` Power Topology Table 2.0), or `None` if absent/malformed.
+///
+/// Separate from `GROUPS[6]` (`class 0x27`, BIT `'P'` slot `0x28` Power Sensors / `PWR_DEVICE`
+/// table): `FAN_POLICY`'s `fanStopPwrTopologyIdx` indexes this `PWR_CHANNEL` topology set.
+pub fn pwr_channel_mask(vb: &Vbios<'_>) -> Option<u32> {
+    Some(pwr_devices(vb)?.mask)
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
