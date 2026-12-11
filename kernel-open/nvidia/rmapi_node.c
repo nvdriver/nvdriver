@@ -168,6 +168,7 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
+extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                         u32 *ch_out, u32 *tsg_out, u32 *diag_out);
@@ -8750,7 +8751,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             break;
         }
     }
-    if (nested_len && copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
+    if (nested_len && nv_rs_rmapi_nested_copy_out(top, request.size) &&
+        copy_to_user(u64_to_user_ptr(nested_out), nested, nested_len)) {
         reply_copied = false;
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }

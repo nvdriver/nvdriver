@@ -12525,6 +12525,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}: stock CPU-RM
+            // (`nvencsessionCtrlCmdNvencSwSessionUpdateInfo{,V2}_IMPL`) rejects a
+            // timestampBufferSize (+0x10) above NVA0BC_CTRL_CMD_NVENC_MAX_BUFFER_ENTRIES and
+            // otherwise only updates session statistics, which nvdriver does not keep.
+            ctrl_ext10::CMD_CLS_A0BC_0101 | ctrl_ext10::CMD_CLS_A0BC_0102
+                if object.class == CLASS_NVENC_SW_SESSION =>
+            {
+                const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
+                if params.len() < 32 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
+                    return status::INVALID_ARGUMENT;
+                }
+                status::OK
+            }
             _ => super::dispatch_extended(method.id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }

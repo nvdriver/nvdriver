@@ -15,6 +15,7 @@ use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_table::ControlMethod;
+use crate::rmapi::ctrl_ext10;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
 use nv_rs_abi::NvStatus;
@@ -1999,6 +2000,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 version_store,
                 negotiated_version,
             );
+        }
+        // `embeddedParamCopyIn` precedes the handle lookup: NVENC UPDATE_INFO's timestampBuffer (+24)
+        // is null exactly when its count (+16) is 0 and holds at most 1 MiB (`rmapiParamsAcquire`).
+        let count = crate::le::u32(params, 16);
+        if request.cmd == ctrl_ext10::CMD_CLS_A0BC_0101
+            && ((count == 0) != (crate::le::u64(params, 24) == 0) || count > 0x1_0000)
+        {
+            return status::INVALID_ARGUMENT;
         }
         let object = match self.control_target(request.client, request.object) {
             Ok(object) => object,

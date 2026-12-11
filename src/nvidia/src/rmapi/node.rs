@@ -889,6 +889,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         0
     }
 
+    /// Whether the adapter copies the nested buffer back out: only after an OK status,
+    /// as `serverControlApiCopyOut` skips the embedded copy-out of a failed control.
+    pub fn nested_copy_out(top: &[u8]) -> bool {
+        status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
+    }
+
     /// The nested buffers of a control request, when the command has some: 0x80170d
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
@@ -1038,6 +1044,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: ptr,
                 output: ptr,
                 len: len as usize,
+            });
+        }
+        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: { .., u32 timestampBufferSize @ 16, NvP64
+        // timestampBuffer @ 24 } of 16 B entries, copied whole up to 580's 1 MiB embedded-copy cap.
+        if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101 && params.len() == 32 {
+            let count = word(params, 16);
+            let ptr = quad(params, 24);
+            return (count != 0 && count <= 0x1_0000 && ptr != 0).then(|| Nested {
+                input: ptr,
+                output: ptr,
+                len: 16 * count as usize,
             });
         }
         None
