@@ -6774,6 +6774,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
     let sub = 0x2080_0041u32;
     node.classes
         .insert_entry(Entry {
+            resource_locks: [0; 3],
             client: cl,
             handle: dev,
             parent: cl,
@@ -6797,6 +6798,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
         .unwrap();
     node.classes
         .insert_entry(Entry {
+            resource_locks: [0; 3],
             client: cl,
             handle: sub,
             parent: dev,
@@ -6857,6 +6859,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
     let orphan_sub = 0x2080_0042u32;
     node.classes
         .insert_entry(Entry {
+            resource_locks: [0; 3],
             client: cl2,
             handle: orphan_sub,
             parent: 0x80_0042,
