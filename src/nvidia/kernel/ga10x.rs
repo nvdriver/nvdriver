@@ -1536,25 +1536,41 @@ impl Ga10xGpu {
         };
         let mut p = crate::ga10x_mem::params(len)?;
         let mut base = 0u32;
-        for _ in 0..4 {
+        let diagnostic = unsafe { (*self.gsp).provenance_enabled() };
+        for page_index in 0..4 {
             let b = p.get();
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
             self.internal_control(0x2080_1112, &mut b[..len])?;
-            let n = fw::rd32(b, 4).unwrap_or(0).min(32);
-            for i in 0..n as usize {
-                let e = 0xc + stride * i;
-                let t = fw::rd32(b, e + 8).unwrap_or(u32::MAX) as usize;
-                let rl = fw::rd32(b, e + 12).unwrap_or(0);
-                if t < self.runlist.len() {
-                    self.runlist[t] = rl as u8;
-                    self.runlist_valid[t] = true;
+            let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
+                b, stride, &mut self.runlist, &mut self.runlist_valid,
+            );
+            if diagnostic {
+                if page.reported != page.consumed || page.missing_header_fields != 0
+                    || page.incomplete_entries != 0 || page.wide_ids != 0
+                {
+                    ga10x_gsp::note(self.pci,
+                        b"runlist decode (base, reported, incomplete entries, wide ids)\0",
+                        u64::from(base), u64::from(page.reported),
+                        u64::from(page.incomplete_entries), u64::from(page.wide_ids));
+                }
+                if page.outside_model != 0 || page.overwritten != 0 || page.missing_header_fields != 0 {
+                    ga10x_gsp::note(self.pci,
+                        b"runlist projection (base, outside model, overwritten, missing header fields)\0",
+                        u64::from(base), u64::from(page.outside_model),
+                        u64::from(page.overwritten), u64::from(page.missing_header_fields));
                 }
             }
-            if fw::rd8(b, 8).unwrap_or(0) == 0 {
+            if diagnostic && page.more && (page.consumed == 0 || page_index == 3) {
+                ga10x_gsp::note(self.pci,
+                    b"runlist pagination (base, consumed, page, limit reached)\0",
+                    u64::from(base), u64::from(page.consumed), page_index as u64,
+                    u64::from(page_index == 3));
+            }
+            if !page.more {
                 break;
             }
-            base += n;
+            base += page.consumed;
         }
         ga10x_gsp::note(
             self.pci,

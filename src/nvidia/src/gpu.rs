@@ -102,6 +102,7 @@ pub mod gr_unload;
 pub mod gr_zbc;
 pub mod gsp_boot;
 pub mod gsp_clk_offset;
+pub mod gsp_device_info;
 pub mod gsp_gmc;
 pub mod gsp_image;
 pub mod gsp_pointer_controls;
