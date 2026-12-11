@@ -3552,10 +3552,13 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 /// Tesla M60 (`10de:13f2`, GM204GL): "GM204GL-A", as stock 580.178.04 answers [O].
 /// Tesla P100 PCIe 16 GB (`10de:15f8`): "GP100GL-A", as stock 580.178.04 answers [O]. Other
 /// GP100 boards keep "GP100" (not observed).
+/// GTX 850M (`10de:1391`, GM107): "GM107-A", as stock 580.196.11 answers [O]. Other GM107
+/// boards keep "GM10x" (not observed).
 pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     clear(params);
     let arch = (gpu.boot0 >> 20) & 0x1ff;
     let short: &[u8] = match arch {
+        0x117 if gpu.pci_device_id >> 16 == 0x1391 => b"GM107-A",
         0x110..=0x11f => b"GM10x",
         0x124 if gpu.pci_device_id >> 16 == 0x13f2 => b"GM204GL-A",
         0x120..=0x12f => b"GM20x",
@@ -4447,9 +4450,16 @@ const GV100_GR_CAPS: [u8; 23] = [
     0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
 ];
 
+// [O] The 23-byte table is from one GTX 850M (10de:1391) running stock 580.196.11,
+// captured through 0x20801227. It is not a parity claim for other GM107 boards or driver versions.
+const GM107_GR_CAPS: [u8; 23] = [
+    0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x08, 0x00, 0x10,
+    0x10, 0x00, 0x00, 0x00, 0x1c, 0x80, 0x00,
+];
+
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
-pub fn gr_caps_v2(params: &mut [u8]) -> NvStatus {
-    crate::le::idx::copy(params, &GV100_GR_CAPS);
+pub fn gr_caps_v2(table: &[u8; 23], params: &mut [u8]) -> NvStatus {
+    crate::le::idx::copy(params, table);
     params[0x28] = 1;
     status::OK
 }
@@ -11704,11 +11714,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(params)
+                    gr_caps_v2(&GV100_GR_CAPS, params)
                 }
             }
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(params),
+                Some(_) => gr_caps_v2(
+                    match gpu.arch() {
+                        [0x110, 7, _] => &GM107_GR_CAPS,
+                        _ => &GV100_GR_CAPS,
+                    },
+                    params,
+                ),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {

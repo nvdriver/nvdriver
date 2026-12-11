@@ -10252,6 +10252,21 @@ fn gp100_pcie_16gb_short_name_matches_stock() {
     assert_eq!(short(0x1400_00a1, 0x1db5_10de), "GV100GL-A");
 }
 
+/// `0x20800111` on the GTX 850M (10de:1391): stock 580.196.11 answers "GM107-A" [O]. Another
+/// GM107 device id keeps "GM10x".
+#[test]
+fn gtx_850m_short_name_matches_stock() {
+    let short = |pci: u32| {
+        let mut params = [0xaau8; 64];
+        let facts = GpuFacts::new(0x1170_00a2, pci, 0x178d_1043, 0xa2);
+        assert_eq!(gpu_short_name_string(&facts, &mut params), status::OK);
+        let end = params.iter().position(|&b| b == 0).unwrap();
+        String::from_utf8(params[..end].to_vec()).unwrap()
+    };
+    assert_eq!(short(0x1391_10de), "GM107-A");
+    assert_eq!(short(0x1380_10de), "GM10x");
+}
+
 /// Product-table name resolution covers Ada (RTX 4070 Ti SUPER 0x2705, #533),
 /// CMP unlock SKUs (CMP 100-210 0x1df4, #399), subsystem-specific SKUs,
 /// UTF-16LE output (`flags == 1`), and architecture fallback for unlisted IDs.
@@ -19294,4 +19309,47 @@ fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
     };
     let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
     assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+}
+
+/// `0x20801227` on a GM107 returns the table stock 580.196.11 answers on a GTX 850M [O], not the
+/// GV100 one.
+#[test]
+fn gm107_graphics_caps_match_stock() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1391;
+    let mut facts = GpuFacts::new(0x1170_00a2, 0x1391_10de, 0x178d_1043, 0xa2);
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b1,
+        tpc_masks: [0b11111, 0, 0, 0, 0, 0, 0, 0],
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&owner.to_le_bytes());
+    req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GR_CAPS_V2.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&48u32.to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = std::vec![0u8; 48];
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!((rc, word(&top, 28)), (0, 0));
+    assert_eq!(
+        &params[..23],
+        &hex("b0620000000000010000001000080010100000001c8000")[..]
+    );
+    assert_eq!(params[0x28], 1);
 }
