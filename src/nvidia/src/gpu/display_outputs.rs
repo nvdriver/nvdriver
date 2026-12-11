@@ -216,6 +216,9 @@ pub struct HpdGpioPin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardDisplayInfo {
     pub outputs: BoardOutputs,
+    /// True when an enabled (`ver != 0`) DCB I2C/CCB table was present in VBIOS, even if
+    /// all of its entries were unused (`0x3ff` in CCB 4.1 or `access_type == 0xff`).
+    pub ccb_present: bool,
     pub i2c_ports: [Option<DcbI2cEntry>; MAX_BOARD_OUTPUTS],
     /// Indexed by connector hotplug bit `0..7` (`HOTPLUG_A..G`).
     pub hpd_gpios: [HpdGpioPin; 7],
@@ -225,6 +228,7 @@ impl BoardDisplayInfo {
     pub const fn empty() -> Self {
         Self {
             outputs: BoardOutputs::headless(),
+            ccb_present: false,
             i2c_ports: [None; MAX_BOARD_OUTPUTS],
             hpd_gpios: [HpdGpioPin {
                 valid: false,
@@ -239,6 +243,7 @@ impl BoardDisplayInfo {
     pub fn reset_empty(&mut self) {
         self.outputs.count = 0;
         self.outputs.distinct_connectors = 0;
+        self.ccb_present = false;
         let mut i = 0usize;
         while i < MAX_BOARD_OUTPUTS {
             self.outputs.outputs[i] = None;
@@ -294,7 +299,7 @@ impl BoardDisplayInfo {
     }
 
     fn has_ccb_table(&self) -> bool {
-        self.i2c_ports.iter().any(Option::is_some)
+        self.ccb_present || self.i2c_ports.iter().any(Option::is_some)
     }
 
     /// Returns the physical DP AUX port index for output `idx` (preserving ports > 3 such as
@@ -570,6 +575,7 @@ where
             {
                 return None;
             }
+            info.ccb_present = true;
             let limit = icnt.min(MAX_BOARD_OUTPUTS);
             let mut i = 0usize;
             while i < limit {
@@ -595,7 +601,7 @@ where
             let gcnt = usize::from(prom_u8_checked(read_word, gpio_ptr + 2)?);
             let gsz = usize::from(prom_u8_checked(read_word, gpio_ptr + 3)?);
             if ghdr < 4
-                || !matches!(gsz, 4..=6)
+                || !matches!((ver, gsz), (0x40, 4) | (0x41, 5..=6))
                 || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, gpio_ptr, ghdr, gsz, gcnt)
             {
                 return None;
@@ -1154,5 +1160,126 @@ mod tests {
         });
         assert!(!ok);
         assert_eq!(info, BoardDisplayInfo::empty());
+    }
+
+    #[test]
+    fn ccb_present_distinguishes_all_unused_ccb_from_absent_and_validates_gpio_ver_size() {
+        // Helper to build a minimal DCB 4.1 ROM image with 1 DP output referencing CCB slot 0
+        // and configurable I2C/CCB + GPIO subtables.
+        let build_rom = |i2c_tbl: Option<(u16, &[u8])>, gpio_tbl: Option<(u16, &[u8])>| {
+            let mut img = [0u8; 512];
+            img[0] = 0x55;
+            img[1] = 0xaa;
+            img[0x36..0x38].copy_from_slice(&64u16.to_le_bytes());
+            // DCB 4.1 header at offset 64 (len = 25 bytes, 2 entries of 8 bytes).
+            let d = 64usize;
+            img[d] = 0x41;
+            img[d + 1] = 25;
+            img[d + 2] = 2;
+            img[d + 3] = 8;
+            if let Some((ptr, bytes)) = i2c_tbl {
+                img[d + 4..d + 6].copy_from_slice(&ptr.to_le_bytes());
+                let off = usize::from(ptr);
+                img[off..off + bytes.len()].copy_from_slice(bytes);
+            }
+            img[d + 6..d + 10].copy_from_slice(&DCB_SIGNATURE.to_le_bytes());
+            if let Some((ptr, bytes)) = gpio_tbl {
+                img[d + 10..d + 12].copy_from_slice(&ptr.to_le_bytes());
+                let off = usize::from(ptr);
+                img[off..off + bytes.len()].copy_from_slice(bytes);
+            }
+            // Output 0: DP (type 6), i2c_port = 0, head_mask = 1, conn = 0, or_mask = 1.
+            let e0 = d + 25;
+            img[e0..e0 + 4].copy_from_slice(&dcb_path(6, 0, 1, 0, 1).to_le_bytes());
+            img[e0 + 4..e0 + 8].copy_from_slice(&0x10u32.to_le_bytes());
+            // Entry 1: EOL.
+            img[e0 + 8..e0 + 12].copy_from_slice(&0x0000_000eu32.to_le_bytes());
+            img
+        };
+        fn rd(img: &[u8]) -> impl FnMut(u32) -> Result<u32, ()> + '_ {
+            move |off: u32| -> Result<u32, ()> {
+                let o = off as usize;
+                if o + 4 <= img.len() {
+                    Ok(u32::from_le_bytes([
+                        img[o],
+                        img[o + 1],
+                        img[o + 2],
+                        img[o + 3],
+                    ]))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        // 1. Present CCB 4.1 table whose only entry is `0x0000_03ff` (unused I2C=0x1f, AUX=0x1f):
+        //    `ccb_present` must be true so both routing accessors return None and `ddc_display_mask()` is 0.
+        let ccb_all_unused: [u8; 10] = [
+            0x41, 6, 1, 4, 0, 0, // ver 4.1, hdr 6, cnt 1, sz 4
+            0xff, 0x03, 0x00, 0x00, // slot 0: 0x0000_03ff (unused)
+        ];
+        let img_ccb = build_rom(Some((160, &ccb_all_unused)), None);
+        let mut info = BoardDisplayInfo::empty();
+        assert!(read_prom_dcb_board_info_checked_into(
+            &mut info,
+            rd(&img_ccb)
+        ));
+        assert!(info.ccb_present);
+        assert_eq!(info.aux_port_for_output(0), None);
+        assert_eq!(info.pmgr_i2c_port_for_output(0), None);
+        assert_eq!(info.ddc_display_mask(), 0);
+        info.reset_empty();
+        assert!(!info.ccb_present);
+
+        // 2. Absent CCB (`i2c_ptr == 0`) or disabled CCB (`ver == 0`): fallback routing preserved.
+        let img_no_ccb = build_rom(None, None);
+        assert!(read_prom_dcb_board_info_checked_into(
+            &mut info,
+            rd(&img_no_ccb)
+        ));
+        assert!(!info.ccb_present);
+        assert_eq!(info.aux_port_for_output(0), Some(0));
+        assert_eq!(info.pmgr_i2c_port_for_output(0), Some(0));
+        assert_eq!(info.ddc_display_mask(), 1);
+
+        let ccb_disabled: [u8; 4] = [0x00, 4, 0, 4];
+        let img_dis_ccb = build_rom(Some((160, &ccb_disabled)), None);
+        assert!(read_prom_dcb_board_info_checked_into(
+            &mut info,
+            rd(&img_dis_ccb)
+        ));
+        assert!(!info.ccb_present);
+        assert_eq!(info.aux_port_for_output(0), Some(0));
+        assert_eq!(info.pmgr_i2c_port_for_output(0), Some(0));
+        assert_eq!(info.ddc_display_mask(), 1);
+
+        // 3. GPIO table header guard: reject unsupported `(ver, gsz)` pairs (`0x41/4`, `0x40/5`,
+        //    `0x40/6`, `0x42/6`) and accept valid `(0x40, 4)` and `(0x41, 5..=6)`.
+        for (ver, gsz) in [(0x41u8, 4u8), (0x40, 5), (0x40, 6), (0x42, 6)] {
+            let mut gpio = [0u8; 16];
+            gpio[0] = ver;
+            gpio[1] = 4;
+            gpio[2] = 1;
+            gpio[3] = gsz;
+            let img_bad_gpio = build_rom(None, Some((200, &gpio)));
+            assert!(
+                !read_prom_dcb_board_info_checked_into(&mut info, rd(&img_bad_gpio)),
+                "GPIO ver=0x{ver:02x} sz={gsz} must be rejected"
+            );
+            assert_eq!(info, BoardDisplayInfo::empty());
+        }
+        for (ver, gsz) in [(0x40u8, 4u8), (0x41, 5), (0x41, 6)] {
+            let mut gpio = [0u8; 16];
+            gpio[0] = ver;
+            gpio[1] = 4;
+            gpio[2] = 1;
+            gpio[3] = gsz;
+            let img_ok_gpio = build_rom(None, Some((200, &gpio)));
+            assert!(
+                read_prom_dcb_board_info_checked_into(&mut info, rd(&img_ok_gpio)),
+                "GPIO ver=0x{ver:02x} sz={gsz} must be accepted"
+            );
+            assert_eq!(info.outputs.output_count(), 1);
+        }
     }
 }

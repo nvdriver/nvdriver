@@ -21635,6 +21635,20 @@ mod pr10_tests {
         let (st, h_common) = alloc(&mut node, &who, dev0, 0x0073, &[]);
         assert_eq!(st, status::OK.0);
         assert_ne!(h_common, 0);
+        // Pre-GSP display-class gate rejects display classes that do not belong to GV100's
+        // DisplayProfile (Maxwell 0x9470, Pascal 0x9870, Turing 0xc570, Ampere 0xc671) BEFORE
+        // allocating 0xc370 (so single-instance Disp checks don't mask the class gate).
+        for wrong_cls in [0x9470u32, 0x9870, 0xc570] {
+            let (st, _) = alloc(&mut node, &who, dev0, wrong_cls, &[]);
+            assert_eq!(
+                st,
+                status::NOT_SUPPORTED.0,
+                "GV100 must reject unsupported display class 0x{wrong_cls:x}"
+            );
+        }
+        let (st, _) = alloc(&mut node, &who, sub0, 0xc671, &[]);
+        assert_eq!(st, status::NOT_SUPPORTED.0);
+
         let (st, h_disp) = alloc(&mut node, &who, dev0, 0xc370, &[]);
         assert_eq!(st, status::OK.0);
         let (st, _h_sw) = alloc(&mut node, &who, dev0, 0xc372, &[]);
@@ -21652,6 +21666,64 @@ mod pr10_tests {
         let (st, _h_curs0) = alloc(&mut node, &who, h_disp, 0xc37a, &[0u8; 16]);
         assert_eq!(st, status::OK.0);
 
+        // Pre-GSP NvDisplay channel invalid instances propagate INVALID_ARGUMENT instead of
+        // silently creating an unmappable BinaryApi handle.
+        let mut bad_win = [0u8; 16];
+        bad_win[0..4].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37e, &bad_win).0,
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37b, &bad_win).0,
+            status::INVALID_ARGUMENT.0
+        );
+        let mut bad_curs = [0u8; 16];
+        bad_curs[0..4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37a, &bad_curs).0,
+            status::INVALID_ARGUMENT.0
+        );
+
+        // Display-present GV100 permits NISO-only sysmem (0x3e), still refuses SMMU_ON_GPU=ENABLE
+        // alone with NOT_SUPPORTED, and MUST keep refusing NISO + SMMU_ON_GPU=ENABLE with
+        // NOT_SUPPORTED instead of letting the NISO exception clear the SMMU refusal.
+        let mut os = TestOs::default();
+        let mut no_eng = NoEngine;
+        let alloc_sysmem = |node: &mut Node, os: &mut TestOs, eng: &mut NoEngine, attr2: u32| {
+            let mut req = [0u8; 0x30];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&dev0.to_le_bytes());
+            req[12..16].copy_from_slice(&crate::rmapi::memory::CLASS_SYSTEM.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let mut p = [0u8; crate::rmapi::memory::PARAMS];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes()); // owner
+            p[24..28].copy_from_slice(&0x2a00_0000u32.to_le_bytes()); // attr (sysmem)
+            p[28..32].copy_from_slice(&attr2.to_le_bytes()); // attr2
+            p[64..72].copy_from_slice(&0x4000u64.to_le_bytes()); // size = 16 KiB
+            run_escape(node, os, eng, who, escape::RM_ALLOC, &mut req, &mut p)
+        };
+        assert_eq!(
+            alloc_sysmem(&mut node, &mut os, &mut no_eng, 0x1_0000),
+            status::OK.0
+        );
+        assert_eq!(
+            alloc_sysmem(&mut node, &mut os, &mut no_eng, 2u32 << 8),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            alloc_sysmem(&mut node, &mut os, &mut no_eng, 0x1_0000 | (2u32 << 8)),
+            status::NOT_SUPPORTED.0
+        );
+
+        // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
+        // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
+        // cached without rereading.
+        assert!(!node.gpu_needs_attach_registers(0));
+        assert!(!node.gpu_needs_attach_registers(1));
+        assert!(node.gpu_needs_attach_registers(2));
+        assert!(node.gpu_needs_attach_registers(4));
+
         // Pre-GSP class 0x79 (and 0x05->0x79) OS event under a BinaryApi display parent with an
         // unregistered FD MUST propagate event::Table::construct's OBJECT_NOT_FOUND instead of
         // falling into a silent BinaryApi placeholder.
@@ -21667,8 +21739,6 @@ mod pr10_tests {
         assert_eq!(ev05_st, status::OBJECT_NOT_FOUND.0);
 
         // Allocate VRAM memory + NV01_CONTEXT_DMA (0x0002), then test RM_BIND_CONTEXT_DMA (0x59).
-        let mut os = TestOs::default();
-        let mut no_eng = NoEngine;
         let mem_h = 0x5500_0001u32;
         let mut heap = [0u8; 0xb8];
         heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());

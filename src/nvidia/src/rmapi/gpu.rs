@@ -3237,6 +3237,24 @@ impl GpuFacts {
     pub fn allows_display_rm_objects(&self) -> bool {
         self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
     }
+    /// Whether this GPU admits a specific display RM class `rm_class`: GSP-RM GPUs preserve
+    /// existing GSP routing, while pre-GSP GPUs require both a confirmed unfused `DisplayFuse`
+    /// and that `rm_class` is supported by this GPU's architecture `DisplayProfile`.
+    pub fn allows_display_rm_class(&self, rm_class: u32) -> bool {
+        if self.uses_gsp_rm() {
+            return true;
+        }
+        if !self.display_fuse.is_some_and(|fuse| fuse.display_present()) {
+            return false;
+        }
+        let [architecture, implementation, _] = self.arch();
+        let Some(family) = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)
+        else {
+            return false;
+        };
+        crate::gpu::display::DisplayProfile::for_chip(family, implementation)
+            .supports_rm_class(rm_class)
+    }
     /// Any Turing–Blackwell GPU driven through GSP-RM (`TU10x`/`TU11x`, `GA100`/`GA10x`,
     /// `AD10x`, `GH100`, `GB10x`/`GB20x`).
     pub fn is_gsp_rm(&self) -> bool {
@@ -8269,7 +8287,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         || (f.is_gv100()
                             && f.display_fuse.is_some_and(|fuse| fuse.display_present()))
                 });
-            if !allow_niso_display {
+            let final_refusal = if !allow_niso_display {
+                Some(refused)
+            } else if request.smmu_refused {
+                Some(status::NOT_SUPPORTED)
+            } else {
+                None
+            };
+            if let Some(err) = final_refusal {
                 self.os.free_pages(
                     device.gpu_id,
                     pages,
@@ -8277,7 +8302,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     request.contiguous,
                     request.cache,
                 );
-                return refused;
+                return err;
             }
         }
         if request.kernel_mapping {
@@ -9648,11 +9673,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         st
     }
 
-    fn ancestor_allows_display(&mut self, object: &ObjectRef) -> bool {
+    fn ancestor_allows_display_class(&mut self, object: &ObjectRef) -> bool {
         self.classes
             .ancestor_device(object.client, object.parent)
             .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-            .is_some_and(|f| f.allows_display_rm_objects())
+            .is_some_and(|f| f.allows_display_rm_class(object.class))
     }
 }
 
@@ -9785,7 +9810,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 let allowed = self.gpus.facts_mut(d.gpu_id).is_some_and(|f| {
                     if is_disp_obj_class {
-                        f.allows_display_rm_objects()
+                        f.allows_display_rm_class(object.class)
                     } else {
                         f.uses_gsp_rm()
                     }
@@ -10001,13 +10026,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // NvDisplay `DispSfUser` (`*71`, `kdispGetDisplaySfUserBaseAndSize_v03_00`: BAR0 0x6f0000, 4 KiB)
             // and `DispCapabilities` (`*73`, `kdispGetDisplayCapsBaseAndSize_v03_00`: BAR0 0x640000, 4 KiB).
             0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71 => {
-                if !self.ancestor_allows_display(object) {
+                if !self.ancestor_allows_display_class(object) {
                     return status::NOT_SUPPORTED;
                 }
                 self.register_window(object, 0x6f_0000, 0x1000, false, false, false)
             }
             0xc373 | 0xc573 | 0xc673 | 0xc773 | 0xc973 | 0xca73 | 0xcb73 => {
-                if !self.ancestor_allows_display(object) {
+                if !self.ancestor_allows_display_class(object) {
                     return status::NOT_SUPPORTED;
                 }
                 self.register_window(object, 0x64_0000, 0x1000, false, false, false)
@@ -10017,22 +10042,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xc37e | 0xc57e
             | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b
             | 0xcb7b | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a => {
-                if !self.ancestor_allows_display(object) {
+                let Some(d) = self.classes.ancestor_device(object.client, object.parent) else {
+                    return status::NOT_SUPPORTED;
+                };
+                let (allowed, is_gsp) = self.gpus.facts_mut(d.gpu_id).map_or((false, false), |f| {
+                    (f.allows_display_rm_class(object.class), f.uses_gsp_rm())
+                });
+                if !allowed {
                     return status::NOT_SUPPORTED;
                 }
                 use crate::gpu::display::display_channels::{
                     nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass,
                 };
                 let inst = if params.len() >= 4 { get(params, 0) } else { 0 };
-                let area = DispChannelClass::from_rm_class(object.class)
-                    .ok()
-                    .and_then(|cls| {
-                        nvdisp_v0300_channel_num(cls, inst, 0xff, 0xffff_ffff)
-                            .ok()
-                            .map(|ch| nvdisp_user_area(cls, ch))
-                    });
+                let area = DispChannelClass::from_rm_class(object.class).and_then(|cls| {
+                    nvdisp_v0300_channel_num(cls, inst, 0xff, 0xffff_ffff)
+                        .map(|ch| nvdisp_user_area(cls, ch))
+                });
                 let st = match area {
-                    Some(a) if a.size != 0 => self.register_window(
+                    Ok(a) if a.size != 0 => self.register_window(
                         object,
                         u64::from(a.offset),
                         u64::from(a.size),
@@ -10040,7 +10068,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         false,
                         false,
                     ),
-                    _ => self.child(object, Kind::BinaryApi),
+                    Ok(_) | Err(_) if is_gsp => self.child(object, Kind::BinaryApi),
+                    Ok(_) => return status::INVALID_ARGUMENT,
+                    Err(code) => return NvStatus(code),
                 };
                 if st == status::OK {
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {

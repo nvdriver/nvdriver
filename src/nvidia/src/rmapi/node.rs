@@ -6457,12 +6457,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet.
+    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
+    /// or cached a PCIe bus-loss / PRI fault word.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .is_some_and(|facts| facts.is_pre_gsp() && facts.display_fuse.is_none())
+            .is_some_and(|facts| {
+                facts.is_pre_gsp()
+                    && facts
+                        .display_fuse
+                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+            })
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
