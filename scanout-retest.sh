@@ -98,6 +98,9 @@ STOP_LACT=0
 STOP_GREETER=0
 LEAKED=0
 DM_NAME=""
+BOOT_ID=""
+KERNEL=""
+POLICY_STAMP="none"
 LOG_DIR=""
 RECOVERY_FILE=$WORK_DIR/recovery
 
@@ -164,13 +167,22 @@ publish() {
 }
 
 publish_all() {
-    local f
+    local f failed=0
 
     [[ -n $REPORT_DIR && -d $REPORT_DIR && -d $LOG_DIR ]] || return 0
     for f in "$LOG_DIR"/*; do
         [[ -e $f ]] || continue
-        publish "${f##*/}" || warn "could not publish ${f##*/} into $REPORT_DIR"
+        publish "${f##*/}" || failed=$((failed + 1))
     done
+    if (( failed )); then
+        # stderr is already closed by the time this runs, so the reason has to
+        # land in the work directory; the caller turns the count into an exit code.
+        printf '%s report file(s) could not be published into %s
+' \
+            "$failed" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 # A killed run leaves nothing in memory to finish the hand-back with, so the
@@ -180,6 +192,9 @@ write_recovery() {
     local tmp=$RECOVERY_FILE.tmp
 
     [[ -n $WORK_DIR ]] || return 0
+    BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || BOOT_ID=""
+    KERNEL=$(uname -r)
+    POLICY_STAMP=$(policy_stamp)
     {
         printf 'TOOK_OVER=%d\n' "$TOOK_OVER"
         printf 'STOCK_UNLOADED=%d\n' "$STOCK_UNLOADED"
@@ -187,8 +202,32 @@ write_recovery() {
         printf 'STOP_LACT=%d\n' "$STOP_LACT"
         printf 'STOP_GREETER=%d\n' "$STOP_GREETER"
         printf 'DM_NAME=%q\n' "${DM_NAME:-}"
+        printf 'BOOT_ID=%q\n' "$BOOT_ID"
+        printf 'KERNEL=%q\n' "$KERNEL"
+        printf 'POLICY_STAMP=%q\n' "$POLICY_STAMP"
     } >"$tmp" 2>/dev/null || return 1
     mv -fT "$tmp" "$RECOVERY_FILE" 2>/dev/null || return 1
+}
+
+# Identity of the installer policy the record saw: a record left by an earlier
+# boot or an earlier install must not license removing a policy file that a
+# later install wrote under the same name.
+policy_stamp() {
+    local f=/etc/modprobe.d/nvdriver.conf
+
+    if [[ -e $f ]]; then
+        stat -c '%i:%Y:%s' -- "$f" 2>/dev/null || printf 'none'
+    else
+        printf 'none'
+    fi
+}
+
+# A checkpoint that fails leaves the steps after it unrecorded, so the run stops
+# instead of touching the machine with no way back: the exit trap then rolls the
+# in-memory state back.
+checkpoint() {
+    write_recovery && return 0
+    die "cannot update $RECOVERY_FILE; stopping before the next step" 1
 }
 
 dm_service() {
@@ -264,14 +303,19 @@ takeover() {
     TOOK_OVER=1
     # Record what this run is about to undo before anything is undone: if the
     # process is killed, only the file on disk can still finish the hand-back.
-    write_recovery
+    # Without that record the run must not start, or a kill would strand the box.
+    write_recovery ||
+        die "cannot store the recovery record in $WORK_DIR; refusing to take the GPU over" 1
 
     # LACT talks to the GPU through the stock driver (NVML/NVAPI, DRM nodes).
     # Stop it unconditionally: a stale `status` must not leave it alive to
     # respawn mid-run (supervise-daemon --respawn-max 0 restarts it forever).
     if [[ -x /etc/init.d/lactd ]]; then
-        rc-service lactd stop >/dev/null 2>&1 || true
+        # Before the stop, not after: a kill between the two would leave the
+        # record saying nothing was stopped, and --recover would not restart it.
         STOP_LACT=1
+        checkpoint
+        rc-service lactd stop >/dev/null 2>&1 || true
     fi
     if pgrep -f 'lact daemon' >/dev/null 2>&1; then
         pkill -TERM -f 'lact daemon' >/dev/null 2>&1 || true
@@ -282,14 +326,14 @@ takeover() {
     if pgrep -f 'supervise-daemon lactd' >/dev/null 2>&1; then
         pkill -TERM -f 'supervise-daemon lactd' >/dev/null 2>&1 || true
     fi
-    (( STOP_LACT )) && write_recovery
+    (( STOP_LACT )) && checkpoint
 
     local dm
     if dm=$(dm_service); then
         DM_NAME=$dm
-        rc-service "$dm" stop >/dev/null 2>&1 || warn "could not stop $dm"
         STOP_GREETER=1
-        write_recovery
+        checkpoint
+        rc-service "$dm" stop >/dev/null 2>&1 || warn "could not stop $dm"
     fi
 
     # The display manager can respawn kwin_wayland/Xwayland while the stock
@@ -352,7 +396,7 @@ takeover() {
     # allowed to drop the installer policy and unbind the aliases: before this
     # point a refused takeover must not touch an installation it never replaced.
     STOCK_UNLOADED=1
-    write_recovery
+    checkpoint
 
     say "  modprobe nvidia_rs $MODPROBE_ARGS"
     # shellcheck disable=SC2086
@@ -365,7 +409,12 @@ takeover() {
     modprobe nvidia_rs_drm || die "modprobe nvidia_rs_drm failed" 3
     modprobe nvidia_rs_uvm_bridge >/dev/null 2>&1 || warn "nvidia_rs_uvm_bridge did not load"
     modprobe nvidia_rs_modeset_bridge >/dev/null 2>&1 || warn "nvidia_rs_modeset_bridge did not load"
-    bind_nodes && { BOUND_NODES=1; write_recovery; }
+    # The tool binds the aliases one at a time and can fail after the first, so
+    # the responsibility is recorded before it runs: a partial bind must still
+    # be undone by the rollback and by --recover.
+    BOUND_NODES=1
+    checkpoint
+    bind_nodes || warn "could not bind every /dev/nvidia* alias; the rollback will unbind them"
 
     for try in 1 2 3 4 5 6 7 8 9 10; do
         CARD=$(find_card) && break
@@ -408,8 +457,13 @@ rollback() {
     # refused to take the GPU over (stock still pinned, stale nvdriver module)
     # must leave it exactly as it found it, or a refused test would still change
     # the next boot.
-    local f
-    if (( STOCK_UNLOADED )); then
+    local f now_stamp
+    now_stamp=$(policy_stamp)
+    if (( STOCK_UNLOADED )) && [[ $now_stamp != none && $now_stamp != "${POLICY_STAMP:-none}" ]]; then
+        # Another install wrote the policy after this run recorded it: removing
+        # it now would change the next boot of a driver this run never touched.
+        say "  - installer policy changed since this run started; leaving it alone"
+    elif (( STOCK_UNLOADED )); then
         for f in /etc/modprobe.d/nvdriver.conf \
                  /etc/modules-load.d/nvdriver.conf \
                  /etc/udev/rules.d/70-nvdriver.rules; do
@@ -482,7 +536,10 @@ rollback() {
     for m in nvidia nvidia_modeset nvidia_drm nvidia_uvm; do
         for try in 1 2 3; do
             lsmod | grep -q "^${m} " && break
-            modprobe "$m" >/dev/null 2>&1 || sleep 2
+            # -i ignores an `install` line in the installer policy: these modules
+            # are being restored by the run that unloaded them, and that policy
+            # belongs to an installation this run never replaced.
+            modprobe -i "$m" >/dev/null 2>&1 || sleep 2
         done
         lsmod | grep -q "^${m} " || { warn "could not load stock $m"; rc=1; }
     done
@@ -557,8 +614,14 @@ cleanup() {
     # it still holds, so the report copy is the whole transcript rather than the
     # part written when the copy was taken.
     exec 1>&- 2>&-
-    sleep 0.2
-    publish_all
+    if [[ -n ${TEE_PID:-} ]]; then
+        wait "$TEE_PID" 2>/dev/null || true
+    else
+        sleep 0.2
+    fi
+    # The copies are the evidence, so a failed publication is a failed run even
+    # when the test itself passed.
+    publish_all || rc=1
     exit "$rc"
 }
 
@@ -571,6 +634,11 @@ recover_run() {
         die "no recovery record at $RECOVERY_FILE; nothing to finish" 1
     # shellcheck disable=SC1090
     . "$RECOVERY_FILE"
+    current_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || current_boot=""
+    if [[ -n ${BOOT_ID:-} && -n $current_boot && $BOOT_ID != "$current_boot" ]]; then
+        say "  record is from an earlier boot: the driver state it describes is gone,"
+        say "  only the installer policy and the /dev aliases can still be left behind"
+    fi
     ROLLED_BACK=0
 
     hdr "recover a run that did not finish"
@@ -673,17 +741,26 @@ case $WORK_DIR/ in
 esac
 [[ $REPORT_DIR != / ]] || die "--report must not be /" 5
 
-mkdir -p "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
-# The report directory holds the evidence, so the invoking user must be able to
-# read it after the run; it never holds anything root executes.
-if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
-    chown "$SUDO_USER" "$REPORT_DIR" || die "cannot chown $REPORT_DIR" 1
+# The directory stays root-owned: its path is chosen by the invoking user, so
+# handing the directory itself to that account would let a later run put entries
+# where root copies evidence. Only the published files change owner, below.
+if [[ -e $REPORT_DIR || -L $REPORT_DIR ]]; then
+    [[ -d $REPORT_DIR && ! -L $REPORT_DIR ]] ||
+        die "$REPORT_DIR exists but is not a plain directory" 5
+    [[ $(stat -c %u -- "$REPORT_DIR") == 0 ]] ||
+        die "$REPORT_DIR is not owned by root; the test account must not own the report directory, use a new path" 5
+else
+    install -d -m 0755 -o root -g root -- "$REPORT_DIR" ||
+        die "cannot create $REPORT_DIR" 1
 fi
-chmod 0700 "$REPORT_DIR" || die "cannot chmod $REPORT_DIR" 1
+chmod 0755 "$REPORT_DIR" || die "cannot chmod $REPORT_DIR" 1
 
 # Root writes into $LOG_DIR only; the copies reach $REPORT_DIR through publish()
 # at the end of the run.
 exec > >(tee -a "$LOG_DIR/report.txt") 2>&1
+# The consumer of the transcript is a child of this shell; waiting for it is what
+# makes the published report the whole run and not the part read so far.
+TEE_PID=$!
 
 trap cleanup EXIT
 trap 'exit 143' INT TERM
@@ -742,7 +819,11 @@ if ! timeout 30 "$HELPER" --card "$CARD" --list >"$LOG_DIR/connectors.txt" 2>&1;
 fi
 say "  connectors: $(grep -c '^CONNECTOR' "$LOG_DIR/connectors.txt" 2>/dev/null || true), connected: $(grep -c '^CONNECTOR .* connected' "$LOG_DIR/connectors.txt" 2>/dev/null || true)"
 
-stage1_cmd=(timeout 60 "$HELPER" --card "$CARD" --frames "$FRAMES" --hold-ms "$HOLD_MS")
+# The hold is part of the budget: a helper asked to hold for ten minutes under
+# a fixed one-minute timeout is killed and reported as a failed stage.
+stage_timeout=$(( 30 + HOLD_MS / 1000 + FRAMES / 20 ))
+(( stage_timeout < 60 )) && stage_timeout=60
+stage1_cmd=(timeout "$stage_timeout" "$HELPER" --card "$CARD" --frames "$FRAMES" --hold-ms "$HOLD_MS")
 [[ -n $CONNECTOR ]] && stage1_cmd+=(--connector "$CONNECTOR")
 
 # The kernel log is the only honest evidence for the commits, so the window it
