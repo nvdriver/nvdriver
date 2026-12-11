@@ -6551,17 +6551,6 @@ fn disp_channel_num(node: &Node, client: u32, h_channel: u32) -> Option<u32> {
     nvdisp_v0300_channel_num(dc, inst, 0xff, 0xffff_ffff).ok()
 }
 
-/// Computes the 10-bit Display Instance Memory hash table index matching 580.178.04
-/// `instmemHashFunc_v03_00` (`0x1a9f80`).
-#[inline]
-fn disp_instmem_hash(client: u32, h_ctxdma: u32, chn_num: u32) -> u32 {
-    let d = ((client << 2) & 0x3fc) | (h_ctxdma >> 30);
-    let c = ((chn_num << 6) & 0x3c0) | ((client >> 8) & 0x3f);
-    let r8_hi = (chn_num >> 4) & 7;
-    let x = ((h_ctxdma >> 20) ^ (h_ctxdma >> 10) ^ h_ctxdma) & 0x3ff;
-    (c ^ d ^ r8_hi ^ x) & 0x3ff
-}
-
 /// Binds an `NV01_CONTEXT_DMA` (`h_ctxdma`) to a display channel (`h_channel`) in the 64 KiB
 /// VRAM display instance memory (`disp_instmem_pa`, registered via `0x2080_0a49`), matching
 /// 580.178.04 `instmemBindContextDma_IMPL` / `instmemCommitContextDma_v03_00` (`0x1aa030`).
@@ -6729,36 +6718,25 @@ fn disp_instmem_bind_raw(
         .iter()
         .find(|b| b.used && b.client == client && b.ctxdma == h_ctxdma)
         .map(|b| b.inst_32b_idx);
+    use nv_rs_core::gpu::nvdisp_instmem;
     let inst_32b_idx = if let Some(idx) = existing_idx {
         idx
     } else {
-        let mut cand = g.disp_next_inst_idx.max(0x100);
-        let mut found = None;
-        for _ in 0..0x700u16 {
-            if cand >= 0x800 {
-                cand = 0x100;
-            }
-            let c = usize::from(cand);
-            if (g.disp_inst_used[c >> 6] & (1u64 << (c & 63))) == 0 {
-                found = Some(cand);
-                break;
-            }
-            cand = cand.wrapping_add(1);
-        }
-        let Some(idx) = found else {
+        let Some(idx) =
+            nvdisp_instmem::alloc_inst_32b_slot(&g.disp_inst_used, &mut g.disp_next_inst_idx)
+        else {
             return ST_NO_MEMORY;
         };
-        g.disp_next_inst_idx = if idx + 1 >= 0x800 { 0x100 } else { idx + 1 };
         // Commit 5-dword descriptor at disp_instmem_pa + (idx << 5) (`instmemCommitContextDma_v03_00`).
-        let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
-        let end = phys_addr.saturating_add(limit);
-        let w0 =
-            target | if !read_only { 0x4 } else { 0 } | if block_linear { 0x10_0000 } else { 0 };
-        let w1 = (phys_addr >> 8) as u32;
-        let w2 = (phys_addr >> 40) as u32;
-        let w3 = (end >> 8) as u32;
-        let w4 = (end >> 40) as u32;
-        g.mem.wr32_words(desc_pa, &[w0, w1, w2, w3, w4]);
+        let desc_pa = g.disp_instmem_pa + nvdisp_instmem::descriptor_offset(idx);
+        let desc = nvdisp_instmem::encode_ctxdma_descriptor(
+            phys_addr,
+            limit,
+            target,
+            block_linear,
+            read_only,
+        );
+        g.mem.wr32_words(desc_pa, &desc);
         idx
     };
     // Find a free tracking slot in g.disp_binds.
@@ -6766,27 +6744,17 @@ fn disp_instmem_bind_raw(
         return ST_NO_MEMORY;
     };
     // O(1) linear probe of the 1024-entry hash table via `disp_hash_used` bitmask.
-    let base_hash = disp_instmem_hash(client, h_ctxdma, chn_num);
-    let mut hash_slot = None;
-    for probe in 0..1024u32 {
-        let s = ((base_hash + probe) & 0x3ff) as usize;
-        if (g.disp_hash_used[s >> 6] & (1u64 << (s & 63))) == 0 {
-            hash_slot = Some(s as u32);
-            break;
-        }
-    }
-    let Some(slot) = hash_slot else {
+    let Some(slot) =
+        nvdisp_instmem::probe_free_hash_slot(&g.disp_hash_used, client, h_ctxdma, chn_num)
+    else {
         return ST_NO_MEMORY;
     };
-    let word1 =
-        (client & 0x3fff) | ((u32::from(inst_32b_idx) << 14) & 0x01ff_c000) | (chn_num << 25);
-    let ht_pa = g.disp_instmem_pa + u64::from(slot) * 8;
-    g.mem.wr32_words(ht_pa, &[h_ctxdma, word1]);
+    let entry = nvdisp_instmem::encode_hash_entry(client, h_ctxdma, chn_num, inst_32b_idx);
+    let ht_pa = g.disp_instmem_pa + nvdisp_instmem::hash_slot_offset(slot);
+    g.mem.wr32_words(ht_pa, &entry);
     let _ = g.mem.fb_flush();
-    let iu = usize::from(inst_32b_idx);
-    g.disp_inst_used[iu >> 6] |= 1u64 << (iu & 63);
-    let hs = slot as usize;
-    g.disp_hash_used[hs >> 6] |= 1u64 << (hs & 63);
+    nvdisp_instmem::mark_inst_used(&mut g.disp_inst_used, inst_32b_idx);
+    nvdisp_instmem::mark_hash_used(&mut g.disp_hash_used, slot);
     g.disp_binds[bind_slot] = crate::ga10x::DispInstBind {
         used: true,
         client,
@@ -6809,14 +6777,14 @@ fn disp_instmem_bind_raw(
 }
 
 fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) {
+    use nv_rs_core::gpu::nvdisp_instmem;
     let b = g.disp_binds[i];
     if !b.used {
         return;
     }
-    let ht_pa = g.disp_instmem_pa + u64::from(b.hash_slot) * 8;
+    let ht_pa = g.disp_instmem_pa + nvdisp_instmem::hash_slot_offset(u32::from(b.hash_slot));
     g.mem.wr32_words(ht_pa, &[0, 0]);
-    let hs = usize::from(b.hash_slot);
-    g.disp_hash_used[hs >> 6] &= !(1u64 << (hs & 63));
+    nvdisp_instmem::clear_hash_used(&mut g.disp_hash_used, u32::from(b.hash_slot));
     g.disp_binds[i].used = false;
     let mut hi = usize::from(g.disp_binds_hi);
     while hi > 0 && !g.disp_binds[hi - 1].used {
@@ -6827,8 +6795,7 @@ fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) {
         .iter()
         .any(|o| o.used && o.inst_32b_idx == b.inst_32b_idx)
     {
-        let iu = usize::from(b.inst_32b_idx);
-        g.disp_inst_used[iu >> 6] &= !(1u64 << (iu & 63));
+        nvdisp_instmem::clear_inst_used(&mut g.disp_inst_used, b.inst_32b_idx);
     }
 }
 
@@ -6920,12 +6887,15 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
     else {
         return 0;
     };
+    use nv_rs_core::gpu::nvdisp_instmem;
     let flags = rd(params, 0x20);
-    let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
-    let old_base =
-        (u64::from(g.mem.rd32(desc_pa + 4)) << 8) | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
-    let old_end =
-        (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
+    let desc_pa = g.disp_instmem_pa + nvdisp_instmem::descriptor_offset(idx);
+    let (old_base, old_end) = nvdisp_instmem::decode_ctxdma_addr_range([
+        g.mem.rd32(desc_pa + 4),
+        g.mem.rd32(desc_pa + 8),
+        g.mem.rd32(desc_pa + 12),
+        g.mem.rd32(desc_pa + 16),
+    ]);
     let mut base = old_base;
     let mut end = old_end;
     if flags & 1 != 0 {
@@ -6939,15 +6909,8 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
         let lim = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
         end = base.saturating_add(lim);
     }
-    g.mem.wr32_words(
-        desc_pa + 4,
-        &[
-            (base >> 8) as u32,
-            (base >> 40) as u32,
-            (end >> 8) as u32,
-            (end >> 40) as u32,
-        ],
-    );
+    let words = nvdisp_instmem::encode_ctxdma_addr_range(base, end);
+    g.mem.wr32_words(desc_pa + 4, &words);
     let _ = g.mem.fb_flush();
     0
 }
