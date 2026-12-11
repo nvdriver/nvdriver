@@ -18,6 +18,12 @@
 # stage1=... and probe=... lines, and the kernel log window decides whether
 # scanout was really programmed.
 #
+# The probe is fully read-only: it asks the driver for the display mask and
+# changes nothing. The flip stage is not: it takes scanout over on the chosen
+# card and drives frames, so the screen can go blank and stay blank after the
+# run until whatever owned it repaints. Modules and services are still untouched
+# in both.
+#
 # Two directories are used:
 #   work directory    compiled helpers, the per-run logs and the publish staging
 #                     area; the helpers are executed from it, so it has to live
@@ -39,6 +45,8 @@ HOLD_MS=5000
 PROBE_ONLY=0
 REPORT_DIR=""
 LOG_DIR=""
+# Per-run staging for the published copies; only ever set by init_work_dir().
+STAGE_DIR=""
 CARD=""
 # Empty means "pick a default in init_work_dir": the helpers are executed from
 # here, so the choice has to be exec-capable, and a root run must not depend on
@@ -48,17 +56,23 @@ WORK_DIR=${NV_RS_SCANOUT_WORK:-}
 # Published copies of the text evidence: nothing executable and nothing that
 # stays writable after the run.
 ARTIFACTS=(report.txt verdict.txt stage1.log connectors.txt probe-mask.txt
+           build.log probe-build.log
            dmesg.txt dmesg-before.txt dmesg-after.txt drm-state.txt)
 
 usage() {
     cat <<EOF
 Usage: $PROG [options]
 
-Read-only scanout gate: proves KMS modeset and page flips through
-tools/kms-scanout.c on the DRM card that the already-loaded nvidia_rs driver
-owns. Nothing on the host is changed - no module is loaded or unloaded, no
-service is started or stopped, no process is killed, no configuration is
-written - so the result describes the driver that is loaded right now.
+Scanout gate for the already-loaded nvidia_rs driver: proves KMS modeset and
+page flips through tools/kms-scanout.c on the DRM card that driver owns. No
+module is loaded or unloaded, no service is started or stopped, no process is
+killed and no configuration is written, so the result describes the driver that
+is loaded right now.
+
+  --probe-only       ask for the raw NV0073 display mask and change nothing
+  (default)          drive a modeset and page flips: this DOES take scanout over,
+                     so the screen can blank and stay blank until its owner
+                     repaints; nothing outside the display is touched
 
   --probe-only       dump the raw NV0073 display mask instead of the flip stage
   --connector NAME   drive this connector (default: first connected with modes)
@@ -76,8 +90,8 @@ The helpers are compiled into \$WORK_DIR and executed from there
 copies of the logs at the end.
 
 Report: \$REPORT_DIR/report.txt, verdict.txt, stage1.log, connectors.txt,
-        probe-mask.txt, dmesg.txt, dmesg-before.txt, dmesg-after.txt,
-        drm-state.txt
+        probe-mask.txt, build.log, probe-build.log, dmesg.txt, dmesg-before.txt,
+        dmesg-after.txt, drm-state.txt
 EOF
 }
 
@@ -144,27 +158,84 @@ cards_desc() {
     fi
 }
 
-# The helpers run from this directory, so it has to be on a filesystem that
-# allows execution: /run and /tmp are mounted noexec on this host, which turned
-# the helper into "Permission denied" mid-run. The directory is created with
-# mkdir -p only - an existing one is used as it is, because the caller may have
-# pointed the override at a directory it controls.
+# A directory is usable only if a script stored there can be executed: a tmpfs
+# mounted noexec turns the helper into "Permission denied" mid-run, which is what
+# /run did on this host. The probe is a throwaway shell script, so nothing is
+# inferred from the mount options or from the filesystem type.
+can_exec_in() {
+    local probe=$1/.exec-probe-$$
+
+    printf '#!/bin/sh\nexit 0\n' >"$probe" 2>/dev/null || return 1
+    chmod 0700 "$probe" 2>/dev/null || { rm -f -- "$probe"; return 1; }
+    if "$probe" >/dev/null 2>&1; then
+        rm -f -- "$probe"
+        return 0
+    fi
+    rm -f -- "$probe"
+    return 1
+}
+
+# Root executes the helpers it compiles, so a directory it uses may not be
+# writable by anyone else: a world-writable leaf, or a world-writable ancestor,
+# lets another account swap the binary between the build and the exec. The whole
+# chain is checked, because ownership of the leaf says nothing about /tmp above
+# it. Returns 0 only when every existing component is owned by root and is not
+# writable by group or other.
+dir_is_trusted() {
+    local path=$1 entry mode owner
+
+    while :; do
+        entry=$(realpath -m -- "$path") || return 1
+        [[ -e $entry ]] || return 1
+        read -r owner mode < <(stat -c '%u %a' -- "$entry" 2>/dev/null) || return 1
+        [[ $owner == 0 ]] || return 1
+        (( (8#$mode & 022) == 0 )) || return 1
+        [[ $entry == / ]] && return 0
+        path=$(dirname -- "$entry")
+    done
+}
+
+# The helpers run from this directory. Candidates follow the standards: an
+# explicit override, then the conventional location for root, then $TMPDIR and
+# /var/tmp, and only as a last resort the per-user cache. The first candidate
+# that passes can_exec_in() wins; under root a candidate must also be
+# dir_is_trusted(), which by construction rules out /tmp. The directory is
+# created with mkdir -p only - an existing one is used as it is.
 init_work_dir() {
+    local candidate
+    local -a candidates=()
+
     if [[ -z $WORK_DIR ]]; then
-        if (( EUID == 0 )); then
-            WORK_DIR=/var/lib/nvdriver-scanout
-        else
-            WORK_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/nvdriver-scanout
-        fi
+        (( EUID == 0 )) && candidates+=(/var/lib/nvdriver-scanout)
+        candidates+=("${TMPDIR:-/tmp}/nvdriver-scanout" /var/tmp/nvdriver-scanout \
+                     "$HOME/.cache/nvdriver-scanout")
+        for candidate in "${candidates[@]}"; do
+            mkdir -p -- "$candidate" 2>/dev/null || continue
+            (( EUID == 0 )) && ! dir_is_trusted "$candidate" && continue
+            if can_exec_in "$candidate"; then
+                WORK_DIR=$candidate
+                break
+            fi
+        done
+        [[ -n $WORK_DIR ]] ||
+            die "no directory under $TMPDIR, /var/tmp or $HOME allows execution; set NV_RS_SCANOUT_WORK" 1
     fi
     WORK_DIR=$(realpath -m -- "$WORK_DIR") || die "cannot resolve $WORK_DIR" 1
     mkdir -p "$WORK_DIR" || die "cannot create $WORK_DIR" 1
+    # An explicit override is used as given, but root may not execute from a tree
+    # another account can write to, so it is refused rather than silently changed.
+    if (( EUID == 0 )) && ! dir_is_trusted "$WORK_DIR"; then
+        die "$WORK_DIR is writable by a non-root account or not owned by root; root cannot execute helpers from it" 5
+    fi
     # One log directory per run: a shared one let a later run publish the previous
     # run's stage1.log and verdict.txt, so a run that failed before stage 1 could
     # report an earlier pass.
     RUN_ID=$(date +%Y%m%d-%H%M%S)
     LOG_DIR=$WORK_DIR/runs/$RUN_ID
-    mkdir -p "$LOG_DIR" "$WORK_DIR/publish" ||
+    # The staging area lives in the run's own log directory: a shared one let a
+    # second run publish, or delete, the copy the first one had just staged.
+    STAGE_DIR=$LOG_DIR/publish
+    mkdir -p "$STAGE_DIR" ||
         die "cannot create $LOG_DIR" 1
 }
 
@@ -198,19 +269,25 @@ init_report_dir() {
         # replaced by the published copy instead of receiving it.
         [[ -d $REPORT_DIR ]] ||
             die "$REPORT_DIR exists but is not a plain directory" 5
+        # Artifacts of an earlier run are refused instead of being overwritten
+        # one file at a time: a run that fails before it writes anything would
+        # otherwise leave the previous verdict in place, and the directory would
+        # read as a pass this run never produced.
+        [[ ! -e $REPORT_DIR/verdict.txt ]] ||
+            die "$REPORT_DIR already holds a verdict.txt from an earlier run; use a fresh --report directory" 5
     else
         mkdir -p -- "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
     fi
 }
 
 # Copy a log into the user-visible report directory without ever writing through
-# what lives there: the copy is made inside the work directory and moved into
-# place, and rename(2) replaces a symlink instead of following it.
+# what lives there: the copy is made inside this run's staging directory and
+# moved into place, and rename(2) replaces a symlink instead of following it.
 publish() {
     # $1 is spelled out in every assignment on purpose: a name declared earlier in
     # the same `local` statement is still unset when the later ones are expanded,
     # and `set -u` turns that into a fatal error.
-    local src=$LOG_DIR/$1 dst=$REPORT_DIR/$1 staged=$WORK_DIR/publish/$1
+    local src=$LOG_DIR/$1 dst=$REPORT_DIR/$1 staged=$STAGE_DIR/$1
 
     [[ -e $src ]] || return 0
     cp -f -- "$src" "$staged" || return 1
@@ -223,7 +300,14 @@ publish() {
 publish_all() {
     local f failed=0
 
-    [[ -n $REPORT_DIR && -d $REPORT_DIR && -d $LOG_DIR ]] || return 0
+    [[ -n $REPORT_DIR && -d $LOG_DIR ]] || return 0
+    # A report directory that disappeared, or whose mount went away, must not
+    # turn into a successful run with no evidence behind it.
+    if [[ ! -d $REPORT_DIR ]]; then
+        printf '%s could not be published: %s is not a directory any more\n' \
+            "every report file" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        return 1
+    fi
     for f in "${ARTIFACTS[@]}"; do
         publish "$f" || failed=$((failed + 1))
     done
@@ -313,6 +397,23 @@ fi
 CARD=$(find_card) ||
     die "no DRM card is owned by nvidia_rs (cards: $(cards_desc)); the driver must already be loaded and bound - build and install it first (make modules_install, then load the module, or install.sh), this gate never loads it" 4
 say "  card: $CARD (virtual_display=$(cat /sys/module/nvidia_rs_modeset/parameters/virtual_display 2>/dev/null || printf '?'))"
+
+# The flip stage replaces whatever scanout the card is driving, so a compositor
+# that still holds the node would lose the display to this test and be repainted
+# only when it next commits. Its clients are listed by debugfs; when that node is
+# unreadable the run only warns, because the kernel log still shows whether the
+# commits landed.
+if (( ! PROBE_ONLY )); then
+    drm_clients=/sys/kernel/debug/dri/${CARD##*/card}/clients
+    if [[ -r $drm_clients ]]; then
+        holders=$(grep -c '^' "$drm_clients" 2>/dev/null || true)
+        if [[ ${holders:-0} != 0 ]]; then
+            die "$CARD is held by ${holders} userspace client(s) ($drm_clients); stop the compositor or run with --probe-only" 4
+        fi
+    else
+        say "  note: cannot list the clients of $CARD, assuming the display is free"
+    fi
+fi
 
 # ------------------------------------------------------------------- probe ---
 if (( PROBE_ONLY )); then
