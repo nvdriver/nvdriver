@@ -1090,7 +1090,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         };
         if await_acknowledgment
-            && slot.is_some_and(|retired| matches!(retired.state, SessionState::Retiring { acknowledge: true }))
+            && slot.is_some_and(|retired| {
+                matches!(retired.state, SessionState::Retiring { acknowledge: true })
+            })
             && !self.session_completions.record(session)
         {
             return status::BUSY_RETRY;
@@ -1530,7 +1532,9 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .flatten()
             .filter(|slot| match slot.state {
                 SessionState::Active => false,
-                SessionState::Retiring { acknowledge } => !acknowledge || !self.session_completions.is_full(),
+                SessionState::Retiring { acknowledge } => {
+                    !acknowledge || !self.session_completions.is_full()
+                }
             })
             .map(|slot| UvmDestroyParent::Session(slot.handle))
             .chain(
@@ -1600,12 +1604,33 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         vidmem_aperture: bool,
         pasid: u32,
     ) -> Result<u64, NvStatus> {
+        self.set_page_directory_after(
+            va_space,
+            phys_address,
+            num_entries,
+            vidmem_aperture,
+            pasid,
+            || Ok(()),
+        )
+    }
+
+    /// Publishes the directory only after the hardware owner confirms the change.
+    pub fn set_page_directory_after(
+        &mut self,
+        va_space: u64,
+        phys_address: u64,
+        num_entries: u32,
+        vidmem_aperture: bool,
+        pasid: u32,
+        confirm: impl FnOnce() -> Result<(), NvStatus>,
+    ) -> Result<u64, NvStatus> {
         if num_entries == 0 || (phys_address & 0xfff) != 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.check_address_space_active(va_space)?;
         for slot in self.address_spaces.iter_mut().flatten() {
             if slot.handle == va_space {
+                confirm()?;
                 slot.last_vidmem_pde3 = slot.vidmem_recovery_pde3();
                 slot.page_dir = Some(UvmPageDirectoryRoot {
                     phys: phys_address,
@@ -4059,6 +4084,28 @@ mod tests {
         assert_eq!(
             reg.set_page_directory(vas, 0x10_0000, 512, true, 0),
             Ok(0x10_0000)
+        );
+        let timeout = crate::rmapi::status::TIMEOUT;
+        assert_eq!(
+            reg.set_page_directory_after(vas, 0x20_0000, 256, false, 1, || Err(timeout)),
+            Err(timeout)
+        );
+        let slot = reg
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == vas)
+            .unwrap();
+        assert_eq!(
+            (slot.page_dir, slot.page_dir_entries, slot.page_dir_pasid),
+            (
+                Some(UvmPageDirectoryRoot {
+                    phys: 0x10_0000,
+                    vidmem: true,
+                }),
+                512,
+                0
+            )
         );
         assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
 

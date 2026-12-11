@@ -52,39 +52,57 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 values = {"driver_version": version, "gsp_abi": abi}
                 if route is not None:
                     values["ga10x_gsp"] = route
-                # A 580.178.04 GSP-RM image is installed, so the host's firmware does not matter.
-                with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)), \
-                        mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
-                    self.assertEqual(live.expected_default_versions(), (expected,))
+                with (
+                    mock.patch.object(live, "_read_optional_text",
+                                      side_effect=lambda path, default: values.get(path.name, default)),
+                    mock.patch.object(live, "_gsp_firmware_installed", return_value=False),
+                ):
+                    self.assertEqual(live.expected_default_versions(), {expected})
 
-    def test_live_control_expected_version_follows_installed_gsp_firmware(self):
+    def test_auto_version_uses_one_decoder_configuration_for_both_releases(self):
         live = _load("live_control_test", "tools/live_control_test.py")
-        # (580.178.04 installed, 580.196.07 installed) -> versions driver_version=auto may answer
-        # with ga10x_gsp on; None means only images of unknown loader support are present.
-        for has_178, has_196, expected in (
-            (True, True, (b"580.178.04",)),
-            (True, None, (b"580.178.04",)),
-            (False, True, (b"580.196.07",)),
-            (False, False, (b"580.178.04",)),
-            (False, None, (b"580.196.07", b"580.178.04")),
-            (None, True, (b"580.196.07", b"580.178.04")),
-            (None, False, (b"580.178.04",)),
-            (None, None, (b"580.196.07", b"580.178.04")),
+        old, new = b"580.178.04", b"580.196.07"
+        for old_forms, new_forms, allowed in (
+            (("",), ("",), {old}),
+            (("",), (".zst",), {old}),
+            ((), ("",), {new}),
+            ((), (), {old}),
+            ((), (".zst",), {old, new}),
+            ((".zst",), ("",), {old, new}),
+            ((".zst",), (), {old}),
+            ((".zst",), (".zst",), {old}),
+            ((".xz",), (".zst",), {old, new}),
         ):
-            with self.subTest(has_178=has_178, has_196=has_196):
-                values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "Y"}
-                installed = {"580.178.04": has_178, "580.196.07": has_196}
-                with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)), \
-                        mock.patch.object(live, "_gsp_firmware_installed", side_effect=installed.get):
-                    self.assertEqual(live.expected_default_versions(), expected)
-        # With the GA10x GSP route off, installed firmware is not consulted.
+            with self.subTest(old_forms=old_forms, new_forms=new_forms), (
+                mock.patch.object(live, "_read_optional_text",
+                                  side_effect=lambda p, d: "auto" if p.name == "driver_version" else d)
+            ), mock.patch.object(live, "_firmware_suffixes", return_value=None), (
+                mock.patch.object(live.os.path, "isfile", side_effect=lambda p: any(
+                    p.endswith("gsp_ga10x.bin" + ext)
+                    for ext in (old_forms if "580.178.04" in p else new_forms)
+                ))
+            ):
+                self.assertEqual(live.expected_default_versions(), allowed)
+        for old_forms, new_forms, allowed in (
+            ((), (".zst",), {new}),
+            ((".zst",), (".zst",), {old}),
+            ((), (), {old}),
+        ):
+            with self.subTest(suffixes=("", ".zst"), old_forms=old_forms, new_forms=new_forms), (
+                mock.patch.object(live, "_read_optional_text",
+                                  side_effect=lambda p, d: "auto" if p.name == "driver_version" else d)
+            ), mock.patch.object(live, "_firmware_suffixes", return_value=["", ".zst"]), (
+                mock.patch.object(live.os.path, "isfile", side_effect=lambda p: any(
+                    p.endswith("gsp_ga10x.bin" + ext)
+                    for ext in (old_forms if "580.178.04" in p else new_forms)
+                ))
+            ):
+                self.assertEqual(live.expected_default_versions(), allowed)
         values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "N"}
         with mock.patch.object(live, "_read_optional_text",
                                side_effect=lambda path, default: values.get(path.name, default)), \
                 mock.patch.object(live, "_gsp_firmware_installed", side_effect=AssertionError):
-            self.assertEqual(live.expected_default_versions(), (b"620.73.04",))
+            self.assertEqual(live.expected_default_versions(), {b"620.73.04"})
 
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")

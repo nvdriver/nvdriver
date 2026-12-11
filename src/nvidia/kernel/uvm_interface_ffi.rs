@@ -1398,13 +1398,17 @@ unsafe fn set_duplicated_page_directory(
                 root = PageDirectoryBacking::pin(va_space, rm_space_id, gpu_id, root)?;
             }
         }
+        let p4 = gpu_id != 0 && !gsp && rmapi_node::uses_signed_p4_runtime(gpu_id);
+        if p4 {
+            rmapi_node::flush_gpu_tlb_root_checked(gpu_id, root)?;
+        }
         let previous = rmapi_node::vaspace_page_directory(client, handle);
         let update = rmapi_node::set_vaspace_page_directory_staged(
             client, handle, Some(root.phys), num_entries, !root.vidmem, false,
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {
-                rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys)
+                rmapi_node::flush_gpu_tlb_root_checked(gpu_id, root)
             });
             if let Some(recovery) = recovery {
                 PageDirectoryBacking::defer_gsp_recovery(rm_space_id, root, recovery);
@@ -1413,8 +1417,8 @@ unsafe fn set_duplicated_page_directory(
             st
         } else {
             let st = update.status();
-            if st == NvStatus::OK && gpu_id != 0 {
-                if let Err(st) = rmapi_node::flush_gpu_tlb_checked(gpu_id, root.phys) {
+            if st == NvStatus::OK && gpu_id != 0 && !p4 {
+                if let Err(st) = rmapi_node::flush_gpu_tlb_root_checked(gpu_id, root) {
                     let _ = update_rm_directory(client, handle, previous);
                     return Err(st);
                 }
@@ -2204,10 +2208,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     Err(_) => None,
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -2224,10 +2228,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface

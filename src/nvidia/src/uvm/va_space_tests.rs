@@ -49,6 +49,7 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    retain_channel_unmaps: bool,
 }
 
 struct MockTree {
@@ -158,6 +159,11 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn retire_after_external_unmap_failure(&mut self, token: u64) -> Result<(), Unavailable> {
+        self.log
+            .push(format!("retire_after_external_unmap_failure {token:x}"));
+        self.keep_gpu_va_space(token)
+    }
     fn external_map_table_full(&mut self, gpu: u8) {
         self.log.push(format!("external map table full gpu={gpu}"));
     }
@@ -185,8 +191,13 @@ impl Backend for Mock {
         Ok(result)
     }
     fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
-        self.log
-            .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+        if self.step(
+            "unmap_external",
+            format!("unmap_external {token:x} {base:x} {length:x}"),
+        ) != status::OK
+        {
+            return Err(Unavailable("injected unmap failure"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
@@ -237,10 +248,13 @@ impl Backend for Mock {
         token: u64,
         va: u64,
         size: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<ChannelResourceUnmap, Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
-        Ok(())
+        if self.retain_channel_unmaps {
+            return Ok(ChannelResourceUnmap::Retained);
+        }
+        Ok(ChannelResourceUnmap::Unmapped)
     }
     fn bind_channel(
         &mut self,
@@ -383,8 +397,13 @@ impl Backend for Mock {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        self.log
-            .push(format!("unmap_sked {token:x} {base:x} {length:x}"));
+        if self.step(
+            "unmap_sked",
+            format!("unmap_sked {token:x} {base:x} {length:x}"),
+        ) != status::OK
+        {
+            return Err(Unavailable("injected unmap failure"));
+        }
         Ok(())
     }
 }
@@ -1438,6 +1457,50 @@ fn addressable_range_follows_uvm_gpu_can_address() {
         map(&mut file, &mut mock, 0x7fff_ffff_e000, 0x2000, &default, 1),
         0
     );
+}
+
+#[test]
+fn failed_unmap_during_release_keeps_only_the_affected_gpu_tree() {
+    const BASE: u64 = 0x2_0000_0000;
+    for failure in ["unmap_external", "unmap_sked"] {
+        let (mut file, mut mock) = ready();
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                BASE,
+                0x1000
+            ),
+            0
+        );
+        let attrs = [attributes(&UUID_A, [1, 0, 0, 0, 0])];
+        assert_eq!(map(&mut file, &mut mock, BASE, 0x1000, &attrs, 1), 0);
+        assert_eq!(
+            call(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+                &[
+                    (0, &0x4000u64.to_le_bytes()),
+                    (8, &0x1000u64.to_le_bytes()),
+                    (0x10, &UUID_A)
+                ]
+            )
+            .0,
+            0
+        );
+        mock.taken();
+        mock.fail = Some((failure, status::INVALID_STATE));
+        file.release(&mut mock).unwrap();
+        let log = mock.taken();
+        assert!(log.iter().any(|step| step == "keep_gpu_va_space 101"));
+        assert!(log.iter().any(|step| step == "destroy_gpu_va_space 102"));
+        assert_eq!(mock.trees.len(), 1);
+        assert_eq!(mock.trees[0].hold, TreeHold::Kept);
+    }
 }
 
 #[test]
@@ -5379,5 +5442,133 @@ fn kernel_file_mmap_uses_the_shared_vma_rules() {
             }
         ),
         Ok(-95)
+    );
+}
+
+#[test]
+fn sked_reflected_unmap_failure_retires_va_space_when_channels_stopped() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+            &[
+                (0, &0x4000u64.to_le_bytes()),
+                (8, &0x1000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ]
+        )
+        .0,
+        0
+    );
+    mock.taken();
+    mock.fail = Some(("unmap_sked", status::INVALID_STATE));
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(log
+        .iter()
+        .any(|step| step == "retire_after_external_unmap_failure 101"));
+}
+
+#[test]
+fn retained_channel_unmap_holds_va_until_gpu_va_space_removal() {
+    let (mut file, mut mock) = ready();
+    mock.channels.push((
+        0x60,
+        None,
+        vec![ChannelResource {
+            descriptor: 0x9001,
+            size: 0x2000,
+            alignment: 0x1000,
+            ..Default::default()
+        }],
+    ));
+    mock.retain_channel_unmaps = true;
+    mock.fail = Some(("bind_channel", status::INVALID_STATE));
+    assert_ne!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0x2_0560_0000, 0x1_0000),
+        0
+    );
+    mock.fail = None;
+    let va_space = file.va_space().unwrap();
+    assert!(va_space
+        .ranges()
+        .any(|range| matches!(range.kind, RangeKind::RetainedChannel { gpu: 0 })));
+
+    // External range, semaphore pool, SKED reflected, and free must not reuse or remove the VA.
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0560_0000,
+            0x2000,
+        ),
+        0
+    );
+    assert_ne!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_ALLOC_SEMAPHORE_POOL,
+            0x2_0560_0000,
+            0x2000,
+        ),
+        0
+    );
+    assert_ne!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[
+                (0, &0x2_0560_0000u64.to_le_bytes()),
+                (8, &0x2000u64.to_le_bytes())
+            ],
+        )
+        .0,
+        0
+    );
+    assert_ne!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+            &[
+                (0, &0x2_0560_0000u64.to_le_bytes()),
+                (8, &0x2000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0,
+        0
+    );
+
+    // Once the GPU VA space is unregistered, the retained channel range is cleared and reusable.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)],
+        )
+        .0,
+        0
+    );
+    assert!(file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .all(|range| !matches!(range.kind, RangeKind::RetainedChannel { .. })));
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0560_0000,
+            0x2000,
+        ),
+        0
     );
 }

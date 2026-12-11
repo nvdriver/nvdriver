@@ -737,7 +737,7 @@ fn reconcile_gp104_bus(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 fn capture_gp104_prom(guard: &mut LockedGpuRegisters) -> Result<HeapBuf, i32> {
     let mut prom = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES).ok_or(-12)?;
     for (index, word) in prom.as_mut_slice().chunks_exact_mut(4).enumerate() {
-        let value = guard.read(rom::PROM_BASE + index as u32 * 4)?;
+        let value = guard.read_unless_suspend_revoked(rom::PROM_BASE + index as u32 * 4)?;
         word.copy_from_slice(&value.to_le_bytes());
     }
     Ok(prom)
@@ -836,7 +836,12 @@ pub(crate) fn gp104_runtime_vram(
             return Ok(Some(bytes));
         }
     }
-    let posted = vbios_devinit::gp104_posted(guard).ok_or(-5)?;
+    let posted = if device == TESLA_P4 {
+        vbios_devinit::gp104_posted(&mut crate::gpu::RevocationCheckedLockedIo(guard))
+    } else {
+        vbios_devinit::gp104_posted(guard)
+    }
+    .ok_or(-5)?;
     if !posted || progress == DevinitProgress::LaunchIncomplete {
         let firmware = firmware.as_ref().map_err(|e| match e {
             crate::firmware_pack::Error::Request(status) => *status,
@@ -847,5 +852,48 @@ pub(crate) fn gp104_runtime_vram(
     } else {
         reconcile_gp104_bus(guard)?;
     }
-    vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+    if device == TESLA_P4 {
+        vbios_devinit::gp104_posted_vram_bytes(&mut crate::gpu::RevocationCheckedLockedIo(guard))
+    } else {
+        vbios_devinit::gp104_posted_vram_bytes(guard)
+    }
+    .map(Some)
+    .ok_or(-5)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct P4FramebufferFacts {
+    pub(crate) ram_type: u32,
+    pub(crate) geometry: nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry,
+    pub(crate) vbios_clocks: Option<nv_rs_core::rmapi::nvml_ctrl::VbiosP0Clocks>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp104_framebuffer_facts(
+    guard: &mut LockedGpuRegisters,
+) -> Result<P4FramebufferFacts, i32> {
+    use nv_rs_core::{gpu::gp104_framebuffer::Gp104FramebufferGeometry, rmapi::nvml_ctrl};
+
+    let prom = capture_gp104_prom(guard)?;
+    let bytes = prom.as_slice();
+    let mut io = crate::gpu::RevocationCheckedLockedIo(guard);
+    let ram_type = nv_rs_core::gpu::rom_bit::gp104_ram_type(bytes, &mut io).map_err(|_| -5)?;
+    // MemorySystem uses mode zero with the default RML2MaxWaysSysmem policy.
+    let geometry = Gp104FramebufferGeometry::read(&mut io, ram_type)
+        .map_err(crate::adapter_start::status_errno)?;
+    // Use the same readable PROM as BIT RAM decoding. The later signed-client
+    // startup must not make properties depend on another BAR0 PROM read.
+    let vbios_clocks = nvml_ctrl::read_prom_vbios_p0_clocks(|address| {
+        address
+            .checked_sub(u64::from(rom::PROM_BASE))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| bytes.get(offset..)?.first_chunk::<4>())
+            .map_or(u32::MAX, |word| u32::from_le_bytes(*word))
+    });
+    Ok(P4FramebufferFacts {
+        ram_type,
+        geometry,
+        vbios_clocks,
+    })
 }

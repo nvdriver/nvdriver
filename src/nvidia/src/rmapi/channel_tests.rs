@@ -57,11 +57,14 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    /// Optional second failing call name for rollback paths after an initial failure.
+    pub fail_also: Option<(&'static str, NvStatus)>,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
+    p4_ramfc: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
@@ -87,11 +90,13 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_also: None,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
             dummy: None,
             pascal_pool: None,
+            p4_ramfc: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             pinned_userd_block_owner: None,
@@ -104,7 +109,10 @@ impl RecordingEngine {
     fn result(&self, name: &str) -> NvStatus {
         match self.fail {
             Some((failing, status)) if failing == name => status,
-            _ => status::OK,
+            _ => match self.fail_also {
+                Some((failing, status)) if failing == name => status,
+                _ => status::OK,
+            },
         }
     }
     pub fn word(&self, instance: u64, offset: u32) -> Option<u32> {
@@ -130,6 +138,9 @@ impl Engine for RecordingEngine {
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
     }
+    fn uses_p4_ramfc(&self, _: u32) -> bool {
+        self.p4_ramfc
+    }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
     }
@@ -144,6 +155,11 @@ impl Engine for RecordingEngine {
     fn instance_end(&mut self, _: u32, instance: Instance, phase: Phase) {
         self.log
             .push(format!("end {:x} {phase:?}", instance.address));
+    }
+    fn instance_end_checked(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
+        self.log
+            .push(format!("end {:x} {phase:?}", instance.address));
+        self.result("end")
     }
     fn instance_flush(&mut self, _: u32, _: Instance) {}
     fn instance_write64(
@@ -1339,9 +1355,10 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
-                allow_sysmem_userd: false,
+                architecture: None,
                 owner: channel::IsolationId(1),
                 userd_owner: channel::UserdFileOwner(1),
+                file_owner_of: &|_| Some(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -2187,9 +2204,10 @@ fn work_submit_token_writes_the_notifier() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
-                allow_sysmem_userd: false,
+                architecture: None,
                 owner: channel::IsolationId(1),
                 userd_owner: channel::UserdFileOwner(1),
+                file_owner_of: &|_| Some(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -3775,6 +3793,7 @@ fn provider_failures_leave_no_object() {
     for (name, failure) in [
         ("instance-alloc", status::NO_MEMORY),
         ("write", status::INVALID_STATE),
+        ("end", status::INVALID_STATE),
         ("zero", status::INVALID_STATE),
         ("modify", status::INVALID_STATE),
         ("userd-clear", status::NOT_SUPPORTED),
@@ -4402,6 +4421,53 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
         world.control(client, memory::CMD_ADDR_SPACE_TYPE, &info).0,
         status::NOT_SUPPORTED.0
     );
+}
+
+#[test]
+fn gp104_channel_programs_the_signed_layout_only_for_the_p4_runtime() {
+    for (device, signed_p4) in [
+        (0x1bb3_10de, true),
+        (0x1bb3_10de, false),
+        (0x1b81_10de, false),
+    ] {
+        let mut world = World::bare();
+        world.engine.p4_ramfc = signed_p4;
+        let mut facts = GpuFacts::new(0x1340_00a1, device, 0, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.populate(world.client);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        let word = |offset| world.engine.word(channel.instance.address, offset);
+        assert_eq!(word(0x200), Some(DIRECTORY.address as u32 | 0xc30));
+        assert_eq!(word(0x204), Some((DIRECTORY.address >> 32) as u32));
+        if signed_p4 {
+            assert_eq!(word(0x298), None);
+            assert_eq!(word(0x2a0), None);
+            assert_eq!(word(0x9c), Some(0x100));
+            assert_eq!(word(0xfc), Some(channel.veid & 1));
+            assert_eq!(word(0xf4), Some(0));
+            assert_eq!(word(0xac), Some(0));
+            assert_eq!(word(0x218), None);
+            assert_eq!(word(0x220), None);
+            assert_eq!(word(0x224), None);
+        } else {
+            assert!(word(0x298).is_some(), "generic subcontext validity mask");
+            assert!(word(0x220).is_some(), "generic method buffer");
+        }
+    }
 }
 
 #[test]
@@ -5654,9 +5720,10 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 va_mode: 0,
                 gpu: GPU,
                 admin: false,
-                allow_sysmem_userd: true,
+                architecture: Some([0x150, 0xb, 0]),
                 owner: channel::IsolationId(1),
                 userd_owner: channel::UserdFileOwner(1),
+                file_owner_of: &|_| Some(1),
                 params: &mut params,
                 internal: &generated,
             },
@@ -6138,4 +6205,201 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+#[test]
+fn retired_channel_gpu_tracks_deferred_channel_by_original_client_and_handle() {
+    const COPY_TSG: u32 = 0x5c00_0050;
+    let mut world = World::new();
+    world.engine.p4_ramfc = true;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_info(world.client, CH0)
+        .is_none());
+    assert!(world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
+    const OTHER_TSG: u32 = 0x5c00_0051;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                OTHER_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(OTHER_TSG, CH0, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel_info(world.client, CH0)
+        .is_some());
+    assert!(world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(0, CH0, |_| true));
+    world.engine.fail = None;
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(!world
+        .node
+        .classes
+        .channels
+        .has_retired_channel(world.client, CH0, |gpu| gpu == GPU));
+}
+
+#[test]
+fn signed_p4_schedule_rollback_and_joined_enable_failure_preserve_bound_state() {
+    const COPY_TSG: u32 = 0x5c00_0050;
+    for p4_ramfc in [true, false] {
+        let mut world = World::new();
+        world.engine.p4_ramfc = p4_ramfc;
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    COPY_TSG,
+                    channel::CLASS_GROUP,
+                    &group_params(0, SPACE, 0xb)
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .channel(
+                    COPY_TSG,
+                    CH0,
+                    &ChannelParams {
+                        flags: 1 << 6,
+                        ..ChannelParams::workload(0, 0, 0)
+                    },
+                )
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
+                .0,
+            0
+        );
+        world.engine.fail = Some(("enable", status::INVALID_STATE));
+        world.engine.fail_also = Some(("unbind", status::INVALID_STATE));
+        assert_eq!(
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            status::INVALID_STATE.0
+        );
+        let ch = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .expect("channel still live");
+        assert_eq!(ch.bound, p4_ramfc);
+
+        // `flag_3b0` skips stop-path unbind, so only keeping `bound = true` (+ `unbind_pending`)
+        // defers channel retirement when the client frees `CH0`.
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(
+            world
+                .node
+                .classes
+                .channels
+                .has_retired_channel(world.client, CH0, |gpu| gpu == GPU),
+            p4_ramfc
+        );
+    }
+
+    let mut world3 = World::new();
+    world3.engine.p4_ramfc = true;
+    assert_eq!(
+        world3
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world3
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world3
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world3
+            .control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0])
+            .0,
+        0
+    );
+    world3.engine.take();
+    world3.engine.fail = Some(("enable", status::INVALID_STATE));
+    let res = world3.channel(COPY_TSG, CH1, &ChannelParams::workload(1, 0, 0));
+    assert_eq!(res.0, status::INVALID_STATE.0);
+    assert!(world3
+        .engine
+        .log
+        .iter()
+        .any(|entry| entry.starts_with("unbind ")));
 }

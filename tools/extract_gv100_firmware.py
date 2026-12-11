@@ -91,11 +91,15 @@ MINION_BUNDLES = (0x1143968,)
 #   GP100 (gp100.fw): _nv016828rm (0x1143290 ACR HS), _nv016825rm (0x11431b8 ACR sigs),
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
-#                     _nv052098rm (0x1143768 PMU LS)
+#                     _nv052098rm (0x1143768 PMU LS), _nv052066rm (0x11432e0 GP104 Devinit PMU loader),
+#                     _nv055720rm (0x11404c8 SEC2 LS), _nv052124rm (0x114b120 PMU LS sig)
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0, 0x11404c8),
+}
+LEGACY_FAMILY_DIRECT = {
+    "gp10x": (0x114b120,),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -195,11 +199,73 @@ def parse_args(argv=None):
                         default=ROOT / "reports/gv100-firmware-pack.json")
     parser.add_argument("--check", action="store_true",
                         help="fail if the existing container or manifest would change")
+    parser.add_argument("--verify-pack", type=Path, default=None,
+                        help="verify an existing firmware container against --family without reading --rm-object")
     return parser.parse_args(argv)
+
+
+def _expected_family_spec(family: str):
+    if family == "gv100":
+        return (
+            set(BUNDLES) | set(LATER_BUNDLES) | set(MINION_BUNDLES),
+            set(DIRECT) | set(LATER_DIRECT) | set(UNLOAD_DIRECT) | set(MSENC_DIRECT),
+        )
+    if family in LEGACY_FAMILY_BUNDLES:
+        return (
+            set(LEGACY_FAMILY_BUNDLES[family]),
+            set(LEGACY_FAMILY_DIRECT.get(family, ())),
+        )
+    raise SystemExit(f"--verify-pack requires a single family, got {family!r}")
+
+
+def verify_pack(pack_path: Path, family: str) -> None:
+    expected_bundles, expected_direct = _expected_family_spec(family)
+    if not pack_path.is_file():
+        raise SystemExit(f"firmware pack not found: {pack_path}")
+    blob = pack_path.read_bytes()
+    if len(blob) < 48:
+        raise SystemExit(f"firmware pack truncated header: {pack_path}")
+    if blob[:8] != MAGIC:
+        raise SystemExit(f"firmware pack bad magic: {pack_path}")
+    version, count = struct.unpack_from("<II", blob, 8)
+    if version != 1 or blob[16:48] != bytes.fromhex(DIGEST):
+        raise SystemExit(f"firmware pack version or source digest mismatch: {pack_path}")
+    table_end = 48 + 64 * count
+    if count == 0 or table_end > len(blob):
+        raise SystemExit(f"firmware pack truncated record table: {pack_path}")
+    seen_bundles = set()
+    seen_descriptors = set()
+    for index in range(count):
+        off = 48 + 64 * index
+        descriptor_id, bundle, tag, decoded_size, stored_bytes, flags, pay_off, reserved = (
+            struct.unpack_from("<8I", blob, off)
+        )
+        stored_sha256 = blob[off + 32 : off + 64]
+        if reserved != 0 or pay_off < table_end or (pay_off % 8) != 0:
+            raise SystemExit(f"firmware pack invalid record header at {index}: {pack_path}")
+        if pay_off + stored_bytes > len(blob):
+            raise SystemExit(f"firmware pack payload overflow at {index}: {pack_path}")
+        payload = blob[pay_off : pay_off + stored_bytes]
+        if hashlib.sha256(payload).digest() != stored_sha256:
+            raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
+        if bundle != 0:
+            seen_bundles.add(bundle)
+        else:
+            seen_descriptors.add(descriptor_id)
+    missing_bundles = sorted(expected_bundles - seen_bundles)
+    missing_direct = sorted(expected_direct - seen_descriptors)
+    if missing_bundles or missing_direct:
+        raise SystemExit(
+            f"firmware pack {pack_path} missing required {family} records "
+            f"(bundles={[hex(x) for x in missing_bundles]}, direct={[hex(x) for x in missing_direct]})"
+        )
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    if arguments.verify_pack is not None:
+        verify_pack(arguments.verify_pack, arguments.family)
+        return 0
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
@@ -334,6 +400,12 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr in fam_seen:
+                continue
+            rec = descriptor(desc_addr)
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:

@@ -96,6 +96,7 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 /* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){(void)p;return false;}
+bool nv_rs_pci_is_iommu_detached(void *pci){(void)pci;return false;}
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p){(void)p;return 0;}
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p,u64 generation)
 {
@@ -154,6 +155,13 @@ int nv_rs_pci_write32(struct nv_rs_pci *p,u64 offset,u32 value)
  }
  if(offset!=0x50)return -EINVAL;
  fixture_register_value=value;return 0;
+}
+int nv_rs_pci_read32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 *value)
+{
+ if(!p || !value || (offset & 3))return -EINVAL;
+ if(p->removed)return -ENODEV;
+ if(nv_rs_pci_is_suspend_dma_revoked(p))return -EIO;
+ return nv_rs_pci_read32(p,offset,value);
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p,u64 offset,u32 value)
 {

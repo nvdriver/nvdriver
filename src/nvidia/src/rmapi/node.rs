@@ -5660,6 +5660,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    pub fn release_uvm_backing(
+        &mut self,
+        object: &memory::Object,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
+        self.classes
+            .unpin_and_release_backing(os, engine, object.gpu, object.size, object.backing);
+    }
+
     #[inline(never)]
     fn release_exported_object(
         classes: &mut GpuClasses<R, A>,

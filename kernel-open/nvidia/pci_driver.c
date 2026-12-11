@@ -322,7 +322,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
-    nv_rs_rmapi_node_gpu_remove(pdev);
+    nv_rs_rmapi_node_gpu_remove(pdev, owner);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
     {
@@ -356,7 +356,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
         if (lease) {
-            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
+            if (!nv_rs_rmapi_defer_pci_dma_unmap(lease) &&
+                !nv_rs_pci_has_removal_dma(lease))
                 nv_rs_rmapi_unmap_pci_dma(lease);
             nv_rs_pci_put(lease);
         }
@@ -1036,7 +1037,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    /* Pending scrub can be retried after PCI recovery. The next signed
+     * runtime start must verify retirement before publishing GPU state. */
+    if (state == pci_channel_io_perm_failure ||
+        nv_rs_gpu_owner_p4_quarantine_state(owner) == NV_RS_P4_QUARANTINE_RETAINED_RUNTIME)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
@@ -1216,9 +1220,24 @@ static struct pci_driver nv_rs_driver = {
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };
+static int nv_rs_pci_bus_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+    /* PCI has finished unbinding the endpoint, including on removal after
+     * an earlier standalone unbind. Free DMA before the IOMMU detaches on
+     * BUS_NOTIFY_REMOVED_DEVICE. */
+    if (action == BUS_NOTIFY_DEL_DEVICE)
+        nv_rs_gpu_owner_terminal_delete(data);
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block nv_rs_pci_bus_notifier = {
+    .notifier_call = nv_rs_pci_bus_notify,
+};
+
 int nv_rs_pci_driver_register(void)
 {
     int error;
+    nv_rs_set_module_unloading(false);
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_wq = alloc_ordered_workqueue("nv_rs_sriov", 0);
     if (!nv_rs_sriov_wq)
@@ -1232,32 +1251,38 @@ int nv_rs_pci_driver_register(void)
         return error;
     }
     nv_rs_acpi_power_init();
+    error = bus_register_notifier(&pci_bus_type, &nv_rs_pci_bus_notifier);
+    if (error)
+        goto fail_power;
     error = pci_register_driver(&nv_rs_driver);
-    if (error) {
-        nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
-#endif
-        nv_rs_gpu_owner_queue_destroy();
-        return error;
-    }
+    if (error)
+        goto fail_notifier;
     error = nv_rs_platform_driver_register();
-    if (error) {
-        nv_rs_rmapi_stop_backing_reclaim();
-        pci_unregister_driver(&nv_rs_driver);
-        nv_rs_acpi_power_exit();
+    if (error)
+        goto fail_pci;
+    return 0;
+
+fail_pci:
+    nv_rs_rmapi_stop_backing_reclaim();
+    pci_unregister_driver(&nv_rs_driver);
+fail_notifier:
+    bus_unregister_notifier(&pci_bus_type, &nv_rs_pci_bus_notifier);
+fail_power:
+    nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
+    nv_rs_sriov_drain_and_destroy_wq();
 #endif
-        nv_rs_gpu_owner_queue_destroy();
-    }
+    nv_rs_gpu_owner_queue_destroy();
     return error;
 }
 void nv_rs_pci_driver_unregister(void)
 {
+    nv_rs_set_module_unloading(true);
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    bus_unregister_notifier(&pci_bus_type, &nv_rs_pci_bus_notifier);
+    nv_rs_p4_retire_all_for_unload();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();
