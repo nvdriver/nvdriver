@@ -110,6 +110,13 @@ pub struct KernelGpu {
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
+    // A GM107 boost session of this device ended without a confirmed restore (failed restore
+    // or unreachable device). No saved state is kept: the next bring-up must pass the
+    // read-only entry-state check before any engine stage, and only that check clears this.
+    // Memory only, per probed device: it is lost when this storage is freed (device removal,
+    // module unload), on surprise removal and on host power loss or panic. Losing it does not
+    // restore or verify the hardware.
+    gm107_p0_unconfirmed: Cell<bool>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -602,6 +609,16 @@ impl GpuLease {
                 clear_retained_gp100_baseline(id);
             }
         }
+    }
+    /// Whether a GM107 boost session of this device ended without a confirmed restore and no
+    /// bring-up has verified the entry state since. Only the thread that runs the device's
+    /// bring-up reads or writes this; bring-ups of one owner never overlap (the runtime lock
+    /// and the device-open gate serialize them).
+    pub(crate) fn gm107_p0_unconfirmed(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).gm107_p0_unconfirmed.get() }
+    }
+    pub(crate) fn set_gm107_p0_unconfirmed(&self, unconfirmed: bool) {
+        unsafe { (*self.raw.as_ptr()).gm107_p0_unconfirmed.set(unconfirmed) }
     }
     /// # Safety
     /// storage is pinned until its installed cleanup callback destroys it.
@@ -1164,6 +1181,7 @@ impl KernelGpu {
                 gv100_slot_owned: Cell::new(false),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
+                gm107_p0_unconfirmed: Cell::new(false),
             })
         }
     }
@@ -1305,6 +1323,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_pmu_volt),
                 self.retained_gv100_pmu_volt,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gm107_p0_unconfirmed),
+                self.gm107_p0_unconfirmed,
             );
         }
     }
