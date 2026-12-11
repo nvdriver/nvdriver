@@ -976,6 +976,271 @@ impl CoolerControlBackup {
     };
 }
 
+/// PCI / silicon identity of the physical board that owns a saved PWM override recovery record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanDeviceIdentity {
+    pub boot0: u32,
+    pub pci_device_id: u32,
+    pub pci_subsys_id: u32,
+}
+
+impl FanDeviceIdentity {
+    /// Reads live board identity from standard BAR0 PCI/PMC mirrors (`NV_PMC_BOOT_0`,
+    /// `NV_XVE_ID`, `NV_XVE_SUBSYSTEM`), returning `None` if any read faults.
+    pub fn read_from_bar0(io: &mut impl RegisterIo) -> Option<Self> {
+        let boot0 = io.read32(0x0000_0000).ok()?;
+        let pci_device_id = io.read32(0x0008_8000).ok()?;
+        let pci_subsys_id = io.read32(0x0008_802c).ok()?;
+        if is_bad_reg_read(boot0)
+            || is_bad_reg_read(pci_device_id)
+            || is_bad_reg_read(pci_subsys_id)
+            || boot0 == 0
+            || pci_device_id == 0
+        {
+            return None;
+        }
+        Some(Self {
+            boot0,
+            pci_device_id,
+            pci_subsys_id,
+        })
+    }
+}
+
+/// Verified hardware PWM target + saved boot baseline for a fan override recovery record.
+///
+/// Retained alongside `applied_mask` so AUTO restore and teardown can write back the original
+/// boot duty to the exact verified PWM register even if a subsequent bring-up discovery pass
+/// transiently fails on GPIO or `SCI_FAN` config reads, while refusing restore if a different
+/// board is now installed at the same PCI address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedPwmRecovery {
+    pub duty_fxp: u32,
+    pub pwm_source: PwmSource,
+    pub pwm_inverted: bool,
+    pub device: FanDeviceIdentity,
+}
+
+impl SavedPwmRecovery {
+    /// Returns `true` iff this recovery record belongs to `current_device`.
+    #[inline]
+    pub const fn matches_device(self, current_device: Option<FanDeviceIdentity>) -> bool {
+        match current_device {
+            Some(cur) => {
+                cur.boot0 == self.device.boot0
+                    && cur.pci_device_id == self.device.pci_device_id
+                    && cur.pci_subsys_id == self.device.pci_subsys_id
+            }
+            None => false,
+        }
+    }
+
+    /// Writes `duty_fxp` back to the verified `(pwm_source, pwm_inverted)` target iff
+    /// `current_device` matches the owning board; otherwise fails closed pre-write.
+    pub fn restore_to_hw(
+        self,
+        io: &mut impl RegisterIo,
+        current_device: Option<FanDeviceIdentity>,
+        delay_us: impl FnMut(u32),
+    ) -> Result<u32, PwmWriteError> {
+        if !self.matches_device(current_device) {
+            return Err(PwmWriteError::pre_write(status::INVALID_STATE));
+        }
+        write_pwm_duty_fxp16_16_checked(
+            io,
+            self.pwm_source,
+            self.duty_fxp,
+            0,
+            FXP16_16_ONE,
+            self.pwm_inverted,
+            delay_us,
+        )
+    }
+}
+
+/// Per-GPU fan PWM override recovery state retained across same-device restarts until confirmed
+/// restored, while clearing/refusing on board replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanOverrideRecovery {
+    pub device: Option<FanDeviceIdentity>,
+    pub applied_mask: u32,
+    pub pending_mask: u32,
+    pub saved: [Option<SavedPwmRecovery>; MAX_FAN_SLOTS],
+}
+
+impl FanOverrideRecovery {
+    pub const EMPTY: Self = Self {
+        device: None,
+        applied_mask: 0,
+        pending_mask: 0,
+        saved: [None; MAX_FAN_SLOTS],
+    };
+
+    /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset avoids emitting a
+    /// `memcpy`/`memset` libcall from `*self = Self::EMPTY`.
+    pub fn reset_in_place(&mut self) {
+        self.device = None;
+        self.applied_mask = 0;
+        self.pending_mask = 0;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            self.saved[i] = None;
+            i += 1;
+        }
+    }
+
+    #[inline]
+    pub const fn has_pending_or_applied(&self) -> bool {
+        (self.applied_mask | self.pending_mask) != 0
+    }
+
+    /// Rebinds this recovery slot to `device` during PCI probe/rebind.
+    /// Returns `true` when an existing pending/applied override belonged to the same board and
+    /// was preserved; returns `false` on a new slot, idle slot, or board replacement (clearing
+    /// any prior board's recovery records so a replacement board is never touched).
+    pub fn rebind_device(&mut self, device: FanDeviceIdentity) -> bool {
+        if self.device == Some(device) && self.has_pending_or_applied() {
+            return true;
+        }
+        self.reset_in_place();
+        self.device = Some(device);
+        false
+    }
+
+    /// Records `device` only if no owning board identity is set yet.
+    #[inline]
+    pub fn note_device_if_unset(&mut self, device: Option<FanDeviceIdentity>) {
+        if self.device.is_none() {
+            self.device = device;
+        }
+    }
+
+    /// Returns the verified `(PwmSource, pwm_inverted)` target for cooler `idx`, falling back to
+    /// the stored recovery record when discovery transiently left `idx` unresolved while an
+    /// override is still applied/pending on the matching board.
+    pub fn effective_target(
+        &self,
+        idx: usize,
+        cooler_resolved: bool,
+        cooler_source: PwmSource,
+        cooler_inverted: bool,
+        current_device: Option<FanDeviceIdentity>,
+    ) -> Option<(PwmSource, bool)> {
+        if cooler_resolved {
+            return Some((cooler_source, cooler_inverted));
+        }
+        if idx < MAX_FAN_SLOTS && ((self.applied_mask | self.pending_mask) & (1u32 << idx)) != 0 {
+            if let Some(rec) = self.saved[idx] {
+                if rec.matches_device(current_device) {
+                    return Some((rec.pwm_source, rec.pwm_inverted));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when cooler `idx` or another cooler sharing the same PWM source (resolved
+    /// or retained in a matching-device recovery record) has an applied or pending override.
+    pub fn pwm_source_overridden(
+        &self,
+        sources: &[(bool, bool, PwmSource); MAX_FAN_SLOTS],
+        idx: usize,
+    ) -> bool {
+        let override_mask = self.applied_mask | self.pending_mask;
+        if override_mask == 0 {
+            return false;
+        }
+        let mut eff = [(false, false, PwmSource::ThermPwm); MAX_FAN_SLOTS];
+        let mut k = 0;
+        while k < MAX_FAN_SLOTS {
+            let (active, resolved, src) = sources[k];
+            if let Some((eff_src, _)) = self.effective_target(k, resolved, src, false, self.device)
+            {
+                let overridden = (override_mask & (1u32 << k)) != 0;
+                eff[k] = (active || overridden, true, eff_src);
+            } else {
+                eff[k] = (active, false, src);
+            }
+            k += 1;
+        }
+        pwm_source_has_override(&eff, override_mask, idx)
+    }
+
+    /// Captures a boot baseline + verified PWM target from a 1 Hz poll sample iff no baseline
+    /// is saved yet, no cooler on the same PWM source has an override, and device identity is set.
+    pub fn capture_baseline_from_poll(
+        &mut self,
+        idx: usize,
+        duty_fxp: u32,
+        pwm_source: PwmSource,
+        pwm_inverted: bool,
+        sources: &[(bool, bool, PwmSource); MAX_FAN_SLOTS],
+    ) {
+        if idx >= MAX_FAN_SLOTS || self.saved[idx].is_some() {
+            return;
+        }
+        let Some(device) = self.device else {
+            return;
+        };
+        if self.pwm_source_overridden(sources, idx) {
+            return;
+        }
+        self.saved[idx] = Some(SavedPwmRecovery {
+            duty_fxp,
+            pwm_source,
+            pwm_inverted,
+            device,
+        });
+    }
+
+    /// Restores cooler `idx` directly to its stored verified PWM target (for AUTO restore or
+    /// teardown) iff `current_device` matches the owning board. Clears the applied bit and saved
+    /// record only once hardware restoration is confirmed.
+    pub fn restore_cooler(
+        &mut self,
+        idx: usize,
+        io: &mut impl RegisterIo,
+        current_device: Option<FanDeviceIdentity>,
+        delay_us: impl FnMut(u32),
+    ) -> Result<u32, PwmWriteError> {
+        if idx >= MAX_FAN_SLOTS {
+            return Err(PwmWriteError::pre_write(status::INVALID_ARGUMENT));
+        }
+        let Some(rec) = self.saved[idx] else {
+            return Err(PwmWriteError::pre_write(status::INVALID_STATE));
+        };
+        let duty = rec.restore_to_hw(io, current_device, delay_us)?;
+        self.applied_mask &= !(1u32 << idx);
+        self.saved[idx] = None;
+        Ok(duty)
+    }
+
+    /// Restores every cooler currently set in `applied_mask` using each entry's stored verified
+    /// PWM target (independent of whether a later discovery pass resolved that cooler), returning
+    /// the bitmask of coolers confirmed restored.
+    pub fn restore_all_on_teardown(
+        &mut self,
+        io: &mut impl RegisterIo,
+        current_device: Option<FanDeviceIdentity>,
+        delay_us: &mut impl FnMut(u32),
+    ) -> u32 {
+        let mut restored_mask = 0u32;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let bit = 1u32 << i;
+            if (self.applied_mask & bit) != 0
+                && self
+                    .restore_cooler(i, io, current_device, &mut *delay_us)
+                    .is_ok()
+            {
+                restored_mask |= bit;
+            }
+            i += 1;
+        }
+        restored_mask
+    }
+}
+
 /// Per-cooler runtime + VBIOS default state (stored in heap-allocated `GpuTable::fans`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoolerState {
@@ -1947,25 +2212,59 @@ impl FanCoolerState {
         write_mask: u32,
         prev_hw_applied: u32,
     ) -> bool {
+        self.has_shared_pwm_source_conflict_with_recovery(
+            target_mask,
+            write_mask,
+            prev_hw_applied,
+            &FanOverrideRecovery::EMPTY,
+            None,
+        )
+    }
+
+    /// Like [`has_shared_pwm_source_conflict`], also considering verified PWM sources retained in
+    /// `recovery` for coolers whose live discovery transiently failed while an override is active.
+    pub fn has_shared_pwm_source_conflict_with_recovery(
+        &self,
+        target_mask: u32,
+        write_mask: u32,
+        prev_hw_applied: u32,
+        recovery: &FanOverrideRecovery,
+        current_device: Option<FanDeviceIdentity>,
+    ) -> bool {
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             let bit_i = 1u32 << i;
             let ci = &self.coolers[i];
-            if ci.active && ci.pwm_source_resolved && (write_mask & bit_i) != 0 {
-                let mut j = 0;
-                while j < MAX_FAN_SLOTS {
-                    let bit_j = 1u32 << j;
-                    let cj = &self.coolers[j];
-                    if j != i
-                        && cj.active
-                        && cj.pwm_source_resolved
-                        && ci.pwm_source == cj.pwm_source
-                        && ((write_mask & bit_j) != 0
-                            || ((target_mask & bit_i) != 0 && (prev_hw_applied & bit_j) != 0))
-                    {
-                        return true;
+            if (write_mask & bit_i) != 0 {
+                if let Some((src_i, _)) = recovery.effective_target(
+                    i,
+                    ci.active && ci.pwm_source_resolved,
+                    ci.pwm_source,
+                    ci.pwm_inverted,
+                    current_device,
+                ) {
+                    let mut j = 0;
+                    while j < MAX_FAN_SLOTS {
+                        let bit_j = 1u32 << j;
+                        let cj = &self.coolers[j];
+                        if j != i
+                            && ((write_mask & bit_j) != 0
+                                || ((target_mask & bit_i) != 0 && (prev_hw_applied & bit_j) != 0))
+                        {
+                            if let Some((src_j, _)) = recovery.effective_target(
+                                j,
+                                cj.active && cj.pwm_source_resolved,
+                                cj.pwm_source,
+                                cj.pwm_inverted,
+                                current_device,
+                            ) {
+                                if src_i == src_j {
+                                    return true;
+                                }
+                            }
+                        }
+                        j += 1;
                     }
-                    j += 1;
                 }
             }
             i += 1;
@@ -3189,5 +3488,173 @@ mod tests {
             (cooler.rpm_curr, cooler.rpm_last, cooler.sample_gen),
             (1800, 1800, 3)
         );
+    }
+
+    #[test]
+    fn recovery_record_restores_across_unresolved_restart_and_refuses_board_replacement() {
+        let dev_a = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+        };
+        let dev_b = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1d81_10de,
+            pci_subsys_id: 0x121b_10de,
+        };
+        let boot_duty = pct_to_fxp16_16(30);
+        let manual_duty = pct_to_fxp16_16(70);
+
+        // 1. Initial boot on dev_a: cooler 0 resolves to SCI_FAN (inverted = true).
+        let mut rec = FanOverrideRecovery::EMPTY;
+        assert!(!rec.rebind_device(dev_a));
+        let mut io = MockBar0::new();
+        io.set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 700); // 30% inverted (1000 - 700 = 300)
+
+        let init_sources = [
+            (true, true, PwmSource::SciFan),
+            (false, false, PwmSource::ThermPwm),
+        ];
+        rec.capture_baseline_from_poll(0, boot_duty, PwmSource::SciFan, true, &init_sources);
+        assert_eq!(
+            rec.saved[0],
+            Some(SavedPwmRecovery {
+                duty_fxp: boot_duty,
+                pwm_source: PwmSource::SciFan,
+                pwm_inverted: true,
+                device: dev_a,
+            })
+        );
+
+        // Apply manual override (70% inverted -> raw hi = 300).
+        io.push_reads(NV_PGC6_SCI_FAN_CFG1, &[700, 300]);
+        assert_eq!(
+            write_pwm_duty_fxp16_16_checked(
+                &mut io,
+                PwmSource::SciFan,
+                manual_duty,
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| {},
+            ),
+            Ok(manual_duty)
+        );
+        rec.applied_mask |= 1;
+
+        // 2. Same-device restart: rebind preserves recovery, while transient GPIO/SCI_FAN read
+        // failure leaves the newly discovered VBIOS cooler unresolved (defaulting to ThermPwm).
+        assert!(rec.rebind_device(dev_a));
+        assert_eq!(rec.applied_mask, 1);
+
+        let mut vbios_cfg = VbiosFanConfig::EMPTY;
+        vbios_cfg.coolers[0].active = true;
+        vbios_cfg.coolers[0].gpio_pin = SCI_FAN_GPIO_PIN;
+        vbios_cfg.coolers[0].gpio_sci_fan_eligible = true;
+        vbios_cfg.coolers[0].pwm_source_resolved = false;
+        vbios_cfg.coolers[0].pwm_source = PwmSource::ThermPwm;
+        vbios_cfg.coolers[0].pwm_inverted = false;
+        vbios_cfg.policies[0].active = true;
+        let mut fault_io = MockBar0::new();
+        fault_io
+            .set(
+                NV_GPIO_OUTPUT_CNTL_BASE + u32::from(SCI_FAN_GPIO_PIN) * 4,
+                0xffff_ffff,
+            )
+            .set(NV_PGC6_SCI_FAN_CFG0, 0xffff_ffff);
+        vbios_cfg.resolve_pwm_sources_from_gpio(&mut fault_io);
+        assert!(!vbios_cfg.coolers[0].pwm_source_resolved);
+
+        let mut fan = FanCoolerState::new();
+        fan.apply_vbios_config(&vbios_cfg);
+        assert!(!fan.coolers[0].pwm_source_resolved);
+
+        // Even while cooler 0 is unresolved, a second cooler on SCI_FAN still sees the override
+        // conflict via the retained recovery record.
+        fan.coolers[1].active = true;
+        fan.coolers[1].pwm_source = PwmSource::SciFan;
+        fan.coolers[1].pwm_source_resolved = true;
+        assert!(fan.has_shared_pwm_source_conflict_with_recovery(
+            0b10,
+            0b10,
+            rec.applied_mask,
+            &rec,
+            Some(dev_a),
+        ));
+        let unresolved_sources = [
+            (true, false, PwmSource::ThermPwm),
+            (true, true, PwmSource::SciFan),
+        ];
+        assert!(rec.pwm_source_overridden(&unresolved_sources, 1));
+
+        // 3. Board-replacement identity mismatch (dev_b or None) must fail closed with 0 writes.
+        let mut mismatch_io = MockBar0::new();
+        mismatch_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 300);
+        assert_eq!(
+            rec.restore_cooler(0, &mut mismatch_io, Some(dev_b), |_| {}),
+            Err(PwmWriteError::pre_write(status::INVALID_STATE))
+        );
+        assert_eq!(
+            rec.restore_cooler(0, &mut mismatch_io, None, |_| {}),
+            Err(PwmWriteError::pre_write(status::INVALID_STATE))
+        );
+        assert_eq!(
+            rec.restore_all_on_teardown(&mut mismatch_io, Some(dev_b), &mut |_| {}),
+            0
+        );
+        assert!(mismatch_io.writes.is_empty());
+        assert_eq!(rec.applied_mask, 1);
+
+        // 4. AUTO restore on dev_a while cooler 0 is still unresolved restores 30% to SCI_FAN
+        // (raw hi = 700, inverted = true) and clears the recovery record once confirmed.
+        let mut auto_io = MockBar0::new();
+        auto_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .push_reads(NV_PGC6_SCI_FAN_CFG1, &[300, 700]);
+        let mut auto_rec = rec;
+        assert_eq!(
+            auto_rec.restore_cooler(0, &mut auto_io, Some(dev_a), |_| {}),
+            Ok(boot_duty)
+        );
+        assert_eq!(auto_rec.applied_mask, 0);
+        assert_eq!(auto_rec.saved[0], None);
+        assert_eq!(
+            auto_io.writes.as_slice(),
+            &[
+                (NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000),
+                (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 700),
+            ]
+        );
+
+        // 5. Teardown restore on dev_a while cooler 0 is still unresolved also restores 30% to
+        // SCI_FAN and clears applied_mask + saved[0].
+        let mut td_io = MockBar0::new();
+        td_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .push_reads(NV_PGC6_SCI_FAN_CFG1, &[300, 700]);
+        let mut td_rec = rec;
+        assert_eq!(
+            td_rec.restore_all_on_teardown(&mut td_io, Some(dev_a), &mut |_| {}),
+            1
+        );
+        assert_eq!(td_rec.applied_mask, 0);
+        assert_eq!(td_rec.saved[0], None);
+        assert_eq!(
+            td_io.writes.as_slice(),
+            &[
+                (NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000),
+                (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 700),
+            ]
+        );
+
+        // 6. Rebinding the slot to a replacement board (dev_b) drops dev_a's stale recovery record.
+        let mut replaced_rec = rec;
+        assert!(!replaced_rec.rebind_device(dev_b));
+        assert_eq!(replaced_rec.device, Some(dev_b));
+        assert_eq!(replaced_rec.applied_mask, 0);
+        assert_eq!(replaced_rec.saved[0], None);
     }
 }
