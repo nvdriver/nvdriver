@@ -25,6 +25,9 @@ struct nv_rs_modeset_dma_handle {
 	void *cpu_va;
 	dma_addr_t dma_addr;
 	size_t size;
+	/* GPU the buffer was allocated for, kept so that the release of its retention slot can give
+	 * the slot back to the right per-GPU budget; the free path has no gpu_id of its own. */
+	u32 gpu_id;
 	/* Parked-descriptor reserved along with this handle, so that parking a buffer after a refused
 	 * client free cannot fail for want of an allocation.  Consumed by nv_rs_modeset_dma_park() or
 	 * released by nv_rs_modeset_dma_free(). */
@@ -304,28 +307,90 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
  * read and written under `nv_rs_retained_dma_lock` only. */
 #define NV_RS_MODESET_MAX_RETAINED 128U
 
+/* The aggregate cap alone lets one GPU's parked buffers take every slot, and the next GPU then fails
+ * its very first display allocation with -ENOSPC without owning a single retained buffer.  Each GPU
+ * therefore has its own cap on top: ten is what one failed teardown of that GPU can park (core push
+ * buffer, notifier, a CRC notifier and a window push buffer per head, four heads). */
+#define NV_RS_MODESET_MAX_RETAINED_PER_GPU 10U
+/* One budget entry per GPU id this tree can hold (`NV_RS_KMS_MAX_GPUS`, matching `NV_MAX_GPUS` of
+ * the modeset ABI).  A gpu_id is a PCI domain/bus/device/function word, not an index, so entries are
+ * matched by id; an entry whose count is back to zero is free for the id of a newly opened GPU. */
+#define NV_RS_MODESET_GPU_BUDGETS NV_RS_KMS_MAX_GPUS
+
 static LIST_HEAD(nv_rs_retained_dma_list);
 static DEFINE_MUTEX(nv_rs_retained_dma_lock);
 static unsigned int nv_rs_retained_dma_count;
 
-static bool nv_rs_retained_slot_take(void)
+struct nv_rs_retained_gpu_budget {
+	u32 gpu_id;
+	unsigned int count;
+};
+
+static struct nv_rs_retained_gpu_budget
+	nv_rs_retained_gpu[NV_RS_MODESET_GPU_BUDGETS];
+
+/* Callers hold `nv_rs_retained_dma_lock`.  `create` lets the caller claim a released entry for a
+ * GPU that has none yet; without it the lookup only reports an existing budget. */
+static struct nv_rs_retained_gpu_budget *
+nv_rs_retained_gpu_budget(u32 gpu_id, bool create)
 {
+	struct nv_rs_retained_gpu_budget *released = NULL;
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_MODESET_GPU_BUDGETS; i++) {
+		struct nv_rs_retained_gpu_budget *e = &nv_rs_retained_gpu[i];
+
+		if (e->count == 0) {
+			if (!released)
+				released = e;
+			continue;
+		}
+		if (e->gpu_id == gpu_id)
+			return e;
+	}
+	if (!create || !released)
+		return NULL;
+	released->gpu_id = gpu_id;
+	return released;
+}
+
+static bool nv_rs_retained_slot_take(u32 gpu_id)
+{
+	struct nv_rs_retained_gpu_budget *e;
 	bool taken = false;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
-	if (nv_rs_retained_dma_count < NV_RS_MODESET_MAX_RETAINED) {
+	e = nv_rs_retained_gpu_budget(gpu_id, true);
+	if (!e) {
+		mutex_unlock(&nv_rs_retained_dma_lock);
+		pr_err("nvidia_rs: no per-GPU retention budget left for GPU 0x%x\n", gpu_id);
+		return false;
+	}
+	if (nv_rs_retained_dma_count >= NV_RS_MODESET_MAX_RETAINED) {
+		pr_err("nvidia_rs: retention budget exhausted (%u buffers in total), refusing a buffer of GPU 0x%x\n",
+		       nv_rs_retained_dma_count, gpu_id);
+	} else if (e->count >= NV_RS_MODESET_MAX_RETAINED_PER_GPU) {
+		pr_err("nvidia_rs: retention budget of GPU 0x%x exhausted (%u buffers), refusing another\n",
+		       gpu_id, e->count);
+	} else {
 		nv_rs_retained_dma_count++;
+		e->count++;
 		taken = true;
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 	return taken;
 }
 
-static void nv_rs_retained_slot_drop(void)
+static void nv_rs_retained_slot_drop(u32 gpu_id)
 {
+	struct nv_rs_retained_gpu_budget *e;
+
 	mutex_lock(&nv_rs_retained_dma_lock);
 	if (nv_rs_retained_dma_count)
 		nv_rs_retained_dma_count--;
+	e = nv_rs_retained_gpu_budget(gpu_id, false);
+	if (e && e->count)
+		e->count--;
 	mutex_unlock(&nv_rs_retained_dma_lock);
 }
 
@@ -353,12 +418,12 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	memset(out, 0, sizeof(*out));
 	/* The slot is taken before anything is allocated: a buffer that could not be held back has to
 	 * be refused here, while refusing still costs nothing. */
-	if (!nv_rs_retained_slot_take())
+	if (!nv_rs_retained_slot_take(gpu_id))
 		return -ENOSPC;
 
 	aligned_size = (size_t)PAGE_ALIGN(size);
 	if (aligned_size == 0) {
-		nv_rs_retained_slot_drop();
+		nv_rs_retained_slot_drop(gpu_id);
 		return -EINVAL;
 	}
 
@@ -366,14 +431,14 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 					   (gpu_id >> 8) & 0xffU,
 					   PCI_DEVFN(gpu_id & 0xffU, 0));
 	if (!pdev) {
-		nv_rs_retained_slot_drop();
+		nv_rs_retained_slot_drop(gpu_id);
 		return -ENODEV;
 	}
 
 	h = kzalloc(sizeof(*h), GFP_KERNEL);
 	if (!h) {
 		pci_dev_put(pdev);
-		nv_rs_retained_slot_drop();
+		nv_rs_retained_slot_drop(gpu_id);
 		return -ENOMEM;
 	}
 	/* The parked-list entry is reserved here, while the buffer is still being built, so that
@@ -382,7 +447,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	if (!h->park) {
 		kfree(h);
 		pci_dev_put(pdev);
-		nv_rs_retained_slot_drop();
+		nv_rs_retained_slot_drop(gpu_id);
 		return -ENOMEM;
 	}
 
@@ -392,7 +457,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 		kfree(h->park);
 		kfree(h);
 		pci_dev_put(pdev);
-		nv_rs_retained_slot_drop();
+		nv_rs_retained_slot_drop(gpu_id);
 		return -ENOMEM;
 	}
 
@@ -400,6 +465,7 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	h->cpu_va = cpu_va;
 	h->dma_addr = dma_addr;
 	h->size = aligned_size;
+	h->gpu_id = gpu_id;
 
 	out->cpu_va = cpu_va;
 	out->dma_addr = (u64)dma_addr;
@@ -412,10 +478,12 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 {
 	struct nv_rs_modeset_dma_handle *h;
+	u32 gpu_id;
 
 	if (!buf || !buf->os_handle)
 		return;
 	h = (struct nv_rs_modeset_dma_handle *)buf->os_handle;
+	gpu_id = h->gpu_id;
 	buf->os_handle = NULL;
 	buf->cpu_va = NULL;
 	buf->dma_addr = 0;
@@ -433,7 +501,7 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 	 * through here too, once the firmware confirmed the client free. */
 	if (buf->retained) {
 		buf->retained = false;
-		nv_rs_retained_slot_drop();
+		nv_rs_retained_slot_drop(gpu_id);
 	}
 }
 

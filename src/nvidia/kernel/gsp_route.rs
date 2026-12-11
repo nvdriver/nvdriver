@@ -3571,19 +3571,41 @@ pub(crate) fn post(
             }
         }
         0x29 if top.len() >= 16 => {
-            if rd(top, 12) != 0 {
+            let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
+            let st = rd(top, 12);
+            if st != 0 {
+                // A retained root is the only case where this escape still has work: `free_client`
+                // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
+                // retry that finds the native object already gone gets INVALID_OBJECT_HANDLE from
+                // the RM server. Returning here would leave that mirror, the host-side records it
+                // scopes and the firmware's own root behind for good, so the free is retried.
+                // The retry needs the mirror to record the owner that asked for this free: a
+                // request from another file, or one for a root that is not retained at all, has no
+                // owned mirror and still returns without starting a free.
+                if st == ST_INVALID_OBJECT_HANDLE
+                    && object == root
+                    && find_root_by_client(root).is_some_and(|m| m.owner == owner)
+                {
+                    let st = free_client(&mut node.gpu_nice, root, owner);
+                    if st != 0 {
+                        wr(top, 12, st);
+                    }
+                }
                 clear_pre_unmapped_dma();
                 return;
             }
-            let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
                 // Authorize by the file that owns this root: the mirror is the only thing that says
                 // whose client this handle is.
-                let owner = table()
-                    .iter()
-                    .find(|m| m.used && m.class == CLASS_ROOT && m.client == root)
-                    .map_or(0, |m| m.owner);
-                free_client(&mut node.gpu_nice, root, owner);
+                let owner = find_root_by_client(root).map_or(0, |m| m.owner);
+                let st = free_client(&mut node.gpu_nice, root, owner);
+                // The status word is what the caller reads to decide whether the firmware released
+                // the client: a discarded failure would let the display code free DMA buffers the
+                // firmware may still own, and leaving a zero there would claim a success the free
+                // did not report.
+                if st != 0 {
+                    wr(top, 12, st);
+                }
             } else {
                 rm_free_object(&mut node.gpu_nice, root, parent, object, true);
             }

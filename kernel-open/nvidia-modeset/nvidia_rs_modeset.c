@@ -505,6 +505,16 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 
 #define NVDISP_NOTIFIER_SIZE     0x1000U
 #define NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER 0x0208U
+/* Blackwell C9+ Core channel notifier surface address: the same surface the C3..C7 classes take as
+ * a ctxdma handle is a 64-bit address split over two methods
+ * (EvoSetCoreNotifierSurfaceAddressAndControlC9), the split CoreEncoder::set_notifier() in
+ * src/nvidia/src/gpu/nvdisp_pushbuf.rs emits. */
+#define NVDISP_CORE_SET_NOTIFIER_ADDR_HI 0x0260U
+#define NVDISP_CORE_SET_NOTIFIER_ADDR_LO 0x0264U
+/* Blackwell C9+ surface address LO flags: aperture bits [3:2] plus VALID.  The notifier buffer is
+ * dma-coherent system memory, so it carries the coherent system memory aperture. */
+#define NVDISP_C9_ADDR_APERTURE_SYSMEM_COH 0x0000000cU
+#define NVDISP_C9_ADDR_VALID               0x00000001U
 #define NVDISP_CORE_WIN_ROTATED_FMT_BOUNDS_OFF 0x0008U
 
 /* NV50VAIO_CHANNELDMA_ALLOCATION_PARAMETERS (40 bytes, REA RmAllocEvoChannel). */
@@ -1153,6 +1163,15 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put,
 static void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off);
 static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
 
+/* The Core channel class decides how a surface reaches the hardware: C3..C7 take a ctxdma
+ * handle, C97D+ (Blackwell) take a 64-bit surface address.  The host-side encoder makes the same
+ * cut (CoreEncoder in src/nvidia/src/gpu/nvdisp_pushbuf.rs), so every class-dependent encoding in
+ * this file asks this instead of open-coding the compare. */
+static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
+{
+	return dev->caps.core_channel_class >= 0xc97dU;
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1287,15 +1306,31 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				/* Program the core window bounds the engine needs before
 				 * any window channel runs (nouveau corec57d_init()).
 				 * The batch is one notifier packet plus three packets per
-				 * window for all eight windows: 25 * 8 = 200 bytes. */
+				 * window for all eight windows: 25 * 8 = 200 bytes.
+				 * C9+ splits the notifier address over two methods instead
+				 * of one ctxdma packet; the 200-byte reservation covers the
+				 * extra word. */
 				if (dev->notify_ready && dev->disp_bar0 &&
 				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
 							&dev->core_put, 200U)) {
 					u32 b;
 
-					nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-							NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-							NV_KMS_H_SYNC_PB_CTX);
+					if (!nvdisp_core_is_c9_plus(dev)) {
+						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+								NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+								NV_KMS_H_SYNC_PB_CTX);
+					} else {
+						u64 addr = dev->notify_pb.dma_addr;
+
+						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+								NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
+								(u32)(addr >> 32));
+						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+								NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
+								((u32)addr & ~0xfU) |
+								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
+								NVDISP_C9_ADDR_VALID);
+					}
 					for (b = 0; b < 8U; b++) {
 						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 								NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + b * 0x80U,
@@ -3449,7 +3484,7 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 		/* ENABLE=1 (bit 31) | SIZE (sz_code << 8, bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
 		u32 cur_ctrl_val = 0x800000cfU | ((sz_code & 0x3U) << 8);
 
-		if (dev->caps.core_channel_class >= 0xc97dU) {
+		if (nvdisp_core_is_c9_plus(dev)) {
 			/* Blackwell C9/CA: only enable HW cursor when backed by a real VRAM
 			 * offset (never program VRAM address 0x0 for non-vidmem buffers). */
 			if (commit->cursor_mem->is_vidmem && commit->cursor_mem->vram_offset != 0ULL) {
@@ -3489,7 +3524,7 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 		}
 	}
 	if (!cur_valid) {
-		if (dev->caps.core_channel_class < 0xc97dU) {
+		if (!nvdisp_core_is_c9_plus(dev)) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CTX_CURSOR0, 0U);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -3511,7 +3546,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit)
 {
 	u32 head = commit->head;
-	u32 head_stride = (dev->caps.core_channel_class >= 0xc97dU) ? 0x800U : 0x400U;
+	u32 head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
 	u32 hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
 	u32 win = head;
 	void __iomem *core_ctrl = dev->disp_bar0;
@@ -3716,13 +3751,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NVDISP_HEAD_SET_DISPLAY_ID0, commit->dpy_id);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_PCLK_FREQ, pclk_lo);
-		if (dev->caps.core_channel_class >= 0xc97dU) {
+		if (nvdisp_core_is_c9_plus(dev)) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_PCLK_FREQ_HI, pclk_hi);
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_PCLK_MAX, pclk_lo);
-		if (dev->caps.core_channel_class >= 0xc97dU) {
+		if (nvdisp_core_is_c9_plus(dev)) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_PCLK_MAX_HI, pclk_hi);
 		}
