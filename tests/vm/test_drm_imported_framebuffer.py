@@ -292,20 +292,10 @@ struct iosys_map {
 
 struct dma_fence {
     int error;
-    int signaled;
 };
 static void dma_fence_set_error(struct dma_fence *f, int err) { f->error = err; }
-static void dma_fence_signal(struct dma_fence *f) { f->signaled++; }
-
-struct completion {
-    int completed;
-    int released;
-};
-static void complete_all(struct completion *c) { c->completed++; }
 
 struct drm_pending_event {
-    struct completion *completion;
-    void (*completion_release)(struct completion *completion);
     struct dma_fence *fence;
 };
 struct drm_pending_vblank_event {
@@ -411,9 +401,11 @@ struct nv_rs_kms_device {
     int commit_rc;
     struct nv_rs_kms_head_commit last_commit;
 };
+static bool nv_rs_drm_exiting;
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     u32 num_connectors;
+    bool removing;
     struct nv_rs_drm_connector connectors[1];
 };
 struct drm_device {
@@ -422,8 +414,11 @@ struct drm_device {
     int vblank_on_calls;
     int vblank_off_calls;
     int vblank_avail;
-    int cancel_calls;
+    int unplugged;
 };
+static bool drm_dev_is_unplugged(const struct drm_device *dev) {
+    return dev->unplugged != 0;
+}
 typedef struct {
     struct drm_crtc_state *crtc_state;
     struct drm_plane_state *new_primary;
@@ -480,11 +475,6 @@ static int dma_buf_end_cpu_access(struct dma_buf *db, int dir) {
     db->end_cpu_calls++;
     return 0;
 }
-static void drm_event_cancel_free(struct drm_device *dev, struct drm_pending_event *p) {
-    struct drm_pending_vblank_event *e = container_of(p, struct drm_pending_vblank_event, base);
-    dev->cancel_calls++;
-    e->canceled++;
-}
 static void drm_crtc_vblank_on(struct drm_crtc *crtc) {
     crtc->dev->vblank_on_calls++;
     crtc->dev->vblank_avail = 1;
@@ -517,8 +507,6 @@ static const struct {
 '''
 
 STAGING_CASES = r'''
-static void mock_completion_release(struct completion *c) { c->released++; }
-
 struct test_fb_bundle {
     u8 src_pixels[256 * 4];
     u8 dst_pixels[256 * 4];
@@ -608,16 +596,15 @@ int main(void) {
     assert(nv_crtc.hw_cursor_fb == &cur1.fb.base && cur1.fb.base.refs == 2);
     assert(ev1.sent == 1 && ev1.canceled == 0 && !crtc_st1.staging_failed && nv_crtc.vblank_on);
 
-    /* 3. Primary staging failure preserves active surface, skips commit_head, aborts event. */
+    /* 3. Primary staging failure preserves active surface, skips commit_head, delivers event + out-fence error. */
     struct nv_rs_plane_state ps2 = { .base = { .fb = &fb2.fb.base } };
     assert(nv_rs_plane_prepare_fb(&primary, &ps2.base) == 0);
     fb2.dmabuf.begin_cpu_fail_count = 10;
     fb2.dmabuf.begin_cpu_err = -EIO;
     primary.state = &ps2.base;
     struct dma_fence out_f2 = {0};
-    struct completion comp2 = {0};
     struct drm_pending_vblank_event ev2 = {
-        .base = { .completion = &comp2, .completion_release = mock_completion_release, .fence = &out_f2 },
+        .base = { .fence = &out_f2 },
     };
     struct nv_rs_crtc_state crtc_st2 = { .base = { .active = true, .event = &ev2 } };
     nv_rs_drm_atomic_state_t st2 = { .crtc_state = &crtc_st2.base, .new_primary = &ps2.base };
@@ -626,9 +613,8 @@ int main(void) {
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && fb1.fb.base.refs == 2);
     assert(nv_crtc.hw_cursor_fb == &cur1.fb.base && cur1.fb.base.refs == 2);
     assert(crtc_st2.retired_primary_fb == NULL && crtc_st2.staging_failed);
-    assert(ev2.armed == 0 && ev2.sent == 0 && ev2.canceled == 1);
-    assert(out_f2.error == -EIO && out_f2.signaled == 1);
-    assert(comp2.completed == 1 && comp2.released == 1);
+    assert(ev2.armed == 1 && ev2.sent == 0 && ev2.canceled == 0);
+    assert(out_f2.error == -EIO);
 
     /* 4. Cursor staging failure does NOT overwrite active primary staging or disable cursor. */
     struct nv_rs_plane_state cs2 = { .base = { .fb = &cur2.fb.base, .visible = true, .crtc_w = 64, .crtc_h = 4 } };
@@ -639,9 +625,8 @@ int main(void) {
     cur2.dmabuf.begin_cpu_err = -ENOMEM;
     cursor.state = &cs2.base;
     struct dma_fence out_f3 = {0};
-    struct completion comp3 = {0};
     struct drm_pending_vblank_event ev3 = {
-        .base = { .completion = &comp3, .completion_release = mock_completion_release, .fence = &out_f3 },
+        .base = { .fence = &out_f3 },
     };
     struct nv_rs_crtc_state crtc_st3 = { .base = { .active = true, .event = &ev3 } };
     nv_rs_drm_atomic_state_t st3 = {
@@ -653,9 +638,8 @@ int main(void) {
     assert(fb1.dmabuf.begin_cpu_calls == 3 && fb1.dmabuf.end_cpu_calls == 2);
     assert(!fb1.fb.prime_staging_valid);
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && nv_crtc.hw_cursor_fb == &cur1.fb.base);
-    assert(ev3.armed == 0 && ev3.sent == 0 && ev3.canceled == 1);
-    assert(out_f3.error == -ENOMEM && out_f3.signaled == 1);
-    assert(comp3.completed == 1 && comp3.released == 1 && crtc_st3.staging_failed);
+    assert(ev3.armed == 1 && ev3.sent == 0 && ev3.canceled == 0);
+    assert(out_f3.error == -ENOMEM && crtc_st3.staging_failed);
 
     /* 5. Recovery commit with fb1 retained refreshes invalidated staging + flips cursor. */
     cur2.dmabuf.begin_cpu_fail_count = 0;
@@ -694,11 +678,16 @@ int main(void) {
     drm_framebuffer_put(crtc_st4.retired_primary_fb);
     assert(fb1.fb.base.refs == 1);
 
-    /* 7. Disable releases active hw FBs and cleanup_fb unmaps all prepared vmaps. */
+    /* 7. Failed disable during normal runtime keeps active hw FBs pinned; unplug breaks the cycle. */
+    kms.commit_rc = -EBUSY;
     nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
-    assert(kms.commit_calls == 4 && kms.last_commit.enable == 0);
+    assert(nv_crtc.hw_primary_fb == &fb2.fb.base && nv_crtc.hw_cursor_fb == &cur2.fb.base);
+    dev.unplugged = 1;
+    nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
     assert(nv_crtc.hw_primary_fb == NULL && nv_crtc.hw_cursor_fb == NULL);
     assert(fb2.fb.base.refs == 1 && cur2.fb.base.refs == 1);
+    kms.commit_rc = 0;
+    dev.unplugged = 0;
 
     nv_rs_plane_cleanup_fb(&primary, &ps1.base);
     nv_rs_plane_cleanup_fb(&primary, &ps2.base);
@@ -741,7 +730,6 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "struct nv_rs_crtc_state {", "\nstatic void nv_rs_crtc_reset(")
                      .rsplit("\nstatic void nv_rs_crtc_reset(", 1)[0],
                      definition(source, "static void nv_rs_crtc_release_hw_fbs(", "\n}"),
-                     definition(source, "static void nv_rs_crtc_abort_event(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_enable(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_disable(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_flush(", "\n}")]

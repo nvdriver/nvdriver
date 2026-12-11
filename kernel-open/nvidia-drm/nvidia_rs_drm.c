@@ -14,7 +14,6 @@
  */
 #include <linux/atomic.h>
 #include <linux/capability.h>
-#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
@@ -3172,41 +3171,14 @@ static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc)
 		drm_framebuffer_put(old_cur);
 }
 
-static void nv_rs_crtc_abort_event(struct drm_crtc *crtc,
-				   struct drm_pending_vblank_event *e,
-				   int err)
+static void nv_rs_drm_release_all_hw_fbs(struct nv_rs_drm_device *nv_dev)
 {
-	struct completion *completion;
-	void (*completion_release)(struct completion *completion);
-	unsigned long flags;
+	u32 i;
 
-	if (!e)
+	if (!nv_dev || !nv_dev->mode_config_inited)
 		return;
-
-	if (e->base.fence) {
-		dma_fence_set_error(e->base.fence, err);
-		dma_fence_signal(e->base.fence);
-	}
-
-	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	completion = e->base.completion;
-	completion_release = e->base.completion_release;
-	e->base.completion = NULL;
-	e->base.completion_release = NULL;
-	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-
-	/*
-	 * Cancel userspace DRM_EVENT_FLIP_COMPLETE delivery so userspace is not
-	 * told an uncopied framebuffer was presented, while still completing
-	 * DRM's internal commit->flip_done completion so subsequent commits do
-	 * not stall waiting for a flip that was not submitted.
-	 */
-	drm_event_cancel_free(crtc->dev, &e->base);
-	if (completion) {
-		complete_all(completion);
-		if (completion_release)
-			completion_release(completion);
-	}
+	for (i = 0; i < nv_dev->num_heads; i++)
+		nv_rs_crtc_release_hw_fbs(&nv_dev->crtcs[i]);
 }
 
 static int nv_rs_crtc_enable_vblank(struct drm_crtc *crtc)
@@ -3281,11 +3253,17 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				break;
 			usleep_range(1000, 2000);
 		}
-		if (rc == 0)
-			nv_rs_crtc_release_hw_fbs(nv_crtc);
-		else
+		if (rc != 0)
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
+		/*
+		 * Release retained scanout framebuffers once detach is confirmed,
+		 * or during device unplug/exit so retained FBs cannot hold a
+		 * GEM -> drm_device reference cycle that blocks nv_rs_drm_release().
+		 */
+		if (rc == 0 || drm_dev_is_unplugged(crtc->dev) ||
+		    nv_dev->removing || nv_rs_drm_exiting)
+			nv_rs_crtc_release_hw_fbs(nv_crtc);
 	} else {
 		nv_rs_crtc_release_hw_fbs(nv_crtc);
 	}
@@ -3418,18 +3396,17 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			/*
 			 * Preserve the currently active hardware primary and cursor
 			 * surfaces (and keep their framebuffer references pinned on
-			 * nv_crtc) instead of submitting an incomplete update or
-			 * reporting normal flip completion for an uncopied buffer.
+			 * nv_crtc) instead of submitting an incomplete update. Still
+			 * complete the accepted commit's DRM_EVENT_FLIP_COMPLETE so
+			 * clients without an out-fence never wait indefinitely.
 			 */
 			pr_warn_ratelimited("nvidia_rs_drm: head %u PRIME staging sync failed (%d); preserving active scanout\n",
 					    commit.head, staging_err);
 			if (nv_cs)
 				nv_cs->staging_failed = true;
-			if (crtc_state->event) {
-				nv_rs_crtc_abort_event(crtc, crtc_state->event, staging_err);
-				crtc_state->event = NULL;
-			}
-			return;
+			if (crtc_state->event && crtc_state->event->base.fence)
+				dma_fence_set_error(crtc_state->event->base.fence, staging_err);
+			goto out_event;
 		}
 
 		/* Both planes acquired CPU access; copy into staging VRAM before KMS commit. */
@@ -3493,6 +3470,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 	}
 
+out_event:
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (drm_crtc_vblank_get(crtc) == 0)
@@ -3889,11 +3867,8 @@ static void nv_rs_drm_release(struct drm_device *dev)
 		return;
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
-		u32 i;
-
 		drm_kms_helper_poll_fini(dev);
-		for (i = 0; i < nv_dev->num_heads; i++)
-			nv_rs_crtc_release_hw_fbs(&nv_dev->crtcs[i]);
+		nv_rs_drm_release_all_hw_fbs(nv_dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
@@ -4089,6 +4064,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
+		nv_rs_drm_release_all_hw_fbs(nv_dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
 		drm_dev_put(nv_dev->dev);
@@ -4145,6 +4121,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
+		nv_rs_drm_release_all_hw_fbs(found);
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
