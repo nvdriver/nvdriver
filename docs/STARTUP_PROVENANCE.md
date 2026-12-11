@@ -40,3 +40,9 @@ capture; it does not authenticate it. A complete capture means only that
 this diagnostic's defined observation set was collected. It does not imply
 successful full startup, real hardware qualification, verified ABI/board
 limits or authorization to switch to generated provider selection.
+
+Attempt IDs come from a module-wide atomic counter. The parser rejects reuse
+of an ID even on a different PCI device in the same capture. Interleaved
+observations with distinct IDs remain valid; numeric begin order is not
+required across concurrent devices. Keep separate module lifetimes in
+separate captures.
