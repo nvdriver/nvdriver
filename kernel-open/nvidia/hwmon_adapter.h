@@ -60,6 +60,11 @@ void nv_rs_hwmon_update(u32 gpu_id,
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 
+/* Bitmask of fan channels for nv_rs_hwmon_invalidate_fan(). */
+#define NV_RS_HWMON_FAN_MASK_RPM        (1u << 0)
+#define NV_RS_HWMON_FAN_MASK_PWM        (1u << 1)
+#define NV_RS_HWMON_FAN_MASK_PWM_ENABLE (1u << 2)
+
 /* Called from Rust active-fan telemetry/control (e.g. Quadro GV100 / TITAN V) to publish fan RPM,
  * PWM duty, and control mode (`mode_valid` independent of `pwm_valid`; `pwm_enable == 0` with
  * `mode_valid` invalidates `pwm1_enable` to `-ENODATA` for unconfirmed hardware mode; monotonic
@@ -72,6 +77,10 @@ void nv_rs_hwmon_update_fan(u32 gpu_id,
                             bool pwm_valid,
                             bool mode_valid,
                             u64 seq);
+
+/* Invalidate cached fan channels in `channel_mask` (`NV_RS_HWMON_FAN_MASK_*`) ordered by
+ * monotonic `seq` under `sample_lock` (e.g. when VBIOS fan mapping changes or polling stops). */
+void nv_rs_hwmon_invalidate_fan(u32 gpu_id, u32 channel_mask, u64 seq);
 
 /* Update per-GPU power cap and thermal limits (non-zero arguments replace current values). */
 void nv_rs_hwmon_set_limits(u32 gpu_id,

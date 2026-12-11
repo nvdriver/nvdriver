@@ -5692,6 +5692,11 @@ impl PmuVbios {
 #[inline(never)]
 fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
     let boot0 = io.registers.read32(0).map_err(|_| 1u32)?;
+    // Reject PCIe bus-loss (0xffffffff) and PRI fault words (0xbad0xxxx..0xbadfxxxx) as
+    // capture failure (Err(1)), not as a non-GV100 intentional skip (Err(2)).
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(boot0) {
+        return Err(1);
+    }
     // GV100 only (PMC_BOOT_0 chip id 0x140): the group layouts and super-surface
     // offsets in `gv100_pmu_tables` are GV100's. Other chips are left untouched.
     if (boot0 >> 20) & 0x1ff != 0x140 {

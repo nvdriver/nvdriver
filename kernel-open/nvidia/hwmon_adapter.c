@@ -983,6 +983,88 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     }
 }
 
+static void nv_rs_hwmon_apply_fan(u32 gpu_id,
+                                  u32 rpm,
+                                  u32 pwm_0_255,
+                                  u32 pwm_enable,
+                                  bool rpm_valid,
+                                  bool pwm_valid,
+                                  bool mode_valid,
+                                  u32 invalidate_mask,
+                                  u64 seq)
+{
+    int i;
+    u32 inval = invalidate_mask & (NV_RS_HWMON_FAN_MASK_RPM |
+                                   NV_RS_HWMON_FAN_MASK_PWM |
+                                   NV_RS_HWMON_FAN_MASK_PWM_ENABLE);
+
+    if (!rpm_valid && !pwm_valid && !mode_valid && !inval)
+        return;
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                u32 set_bits = 0;
+                u32 clear_bits = 0;
+                bool matched = false;
+
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                if (READ_ONCE(slot->in_use) && !READ_ONCE(slot->removing) &&
+                    READ_ONCE(slot->gpu_id) == gpu_id && READ_ONCE(slot->has_fan)) {
+                    matched = true;
+                    if ((rpm_valid || (inval & NV_RS_HWMON_FAN_MASK_RPM)) &&
+                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM])) {
+                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM])
+                            slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM] = seq;
+                        if (rpm_valid) {
+                            atomic_set(&slot->fan_rpm, (int)min_t(u32, rpm, (u32)INT_MAX));
+                            slot->fan_stamps[NV_RS_HWMON_FAN_RPM] = jiffies;
+                            set_bits |= 1u << NV_RS_HWMON_FAN_RPM;
+                        } else {
+                            clear_bits |= 1u << NV_RS_HWMON_FAN_RPM;
+                        }
+                    }
+                    if ((pwm_valid || (inval & NV_RS_HWMON_FAN_MASK_PWM)) &&
+                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM])) {
+                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM])
+                            slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM] = seq;
+                        if (pwm_valid) {
+                            atomic_set(&slot->pwm_val, (int)min_t(u32, pwm_0_255, 255u));
+                            slot->fan_stamps[NV_RS_HWMON_FAN_PWM] = jiffies;
+                            set_bits |= 1u << NV_RS_HWMON_FAN_PWM;
+                        } else {
+                            clear_bits |= 1u << NV_RS_HWMON_FAN_PWM;
+                        }
+                    }
+                    if ((mode_valid || (inval & NV_RS_HWMON_FAN_MASK_PWM_ENABLE)) &&
+                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])) {
+                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])
+                            slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE] = seq;
+                        if (mode_valid && pwm_enable != 0u) {
+                            atomic_set(&slot->pwm_enable, (pwm_enable == 1u) ? 1 : 2);
+                            slot->fan_stamps[NV_RS_HWMON_FAN_PWM_ENABLE] = jiffies;
+                            set_bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
+                        } else {
+                            /* Unconfirmed hardware mode or explicit invalidation: clear
+                             * pwm1_enable (-ENODATA) without disturbing unrelated channels. */
+                            clear_bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
+                        }
+                    }
+                    if (clear_bits)
+                        atomic_andnot((int)clear_bits, &slot->fan_valid_mask);
+                    if (set_bits)
+                        atomic_or((int)set_bits, &slot->fan_valid_mask);
+                }
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                if (matched)
+                    return;
+            }
+        }
+    }
+}
+
 void nv_rs_hwmon_update_fan(u32 gpu_id,
                             u32 rpm,
                             u32 pwm_0_255,
@@ -992,63 +1074,13 @@ void nv_rs_hwmon_update_fan(u32 gpu_id,
                             bool mode_valid,
                             u64 seq)
 {
-    int i;
+    nv_rs_hwmon_apply_fan(gpu_id, rpm, pwm_0_255, pwm_enable,
+                          rpm_valid, pwm_valid, mode_valid, 0u, seq);
+}
 
-    if (!rpm_valid && !pwm_valid && !mode_valid)
-        return;
-    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use)) {
-            smp_rmb();
-            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
-                unsigned long flags;
-                u32 bits = 0;
-                bool matched = false;
-
-                spin_lock_irqsave(&slot->sample_lock, flags);
-                if (READ_ONCE(slot->in_use) && !READ_ONCE(slot->removing) &&
-                    READ_ONCE(slot->gpu_id) == gpu_id && READ_ONCE(slot->has_fan)) {
-                    matched = true;
-                    if (rpm_valid &&
-                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM])) {
-                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM])
-                            slot->fan_pub_seq[NV_RS_HWMON_FAN_RPM] = seq;
-                        atomic_set(&slot->fan_rpm, (int)min_t(u32, rpm, (u32)INT_MAX));
-                        slot->fan_stamps[NV_RS_HWMON_FAN_RPM] = jiffies;
-                        bits |= 1u << NV_RS_HWMON_FAN_RPM;
-                    }
-                    if (pwm_valid &&
-                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM])) {
-                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM])
-                            slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM] = seq;
-                        atomic_set(&slot->pwm_val, (int)min_t(u32, pwm_0_255, 255u));
-                        slot->fan_stamps[NV_RS_HWMON_FAN_PWM] = jiffies;
-                        bits |= 1u << NV_RS_HWMON_FAN_PWM;
-                    }
-                    if (mode_valid &&
-                        (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])) {
-                        if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])
-                            slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE] = seq;
-                        if (pwm_enable == 0u) {
-                            /* Unconfirmed hardware mode: invalidate pwm1_enable (-ENODATA)
-                             * while keeping independently valid RPM and PWM channels intact. */
-                            atomic_andnot((int)(1u << NV_RS_HWMON_FAN_PWM_ENABLE),
-                                          &slot->fan_valid_mask);
-                        } else {
-                            atomic_set(&slot->pwm_enable, (pwm_enable == 1u) ? 1 : 2);
-                            slot->fan_stamps[NV_RS_HWMON_FAN_PWM_ENABLE] = jiffies;
-                            bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
-                        }
-                    }
-                    if (bits)
-                        atomic_or((int)bits, &slot->fan_valid_mask);
-                }
-                spin_unlock_irqrestore(&slot->sample_lock, flags);
-                if (matched)
-                    return;
-            }
-        }
-    }
+void nv_rs_hwmon_invalidate_fan(u32 gpu_id, u32 channel_mask, u64 seq)
+{
+    nv_rs_hwmon_apply_fan(gpu_id, 0u, 0u, 0u, false, false, false, channel_mask, seq);
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
@@ -1149,6 +1181,11 @@ void nv_rs_hwmon_update_fan(u32 gpu_id, u32 rpm, u32 pwm_0_255, u32 pwm_enable,
 {
     (void)gpu_id; (void)rpm; (void)pwm_0_255; (void)pwm_enable;
     (void)rpm_valid; (void)pwm_valid; (void)mode_valid; (void)seq;
+}
+
+void nv_rs_hwmon_invalidate_fan(u32 gpu_id, u32 channel_mask, u64 seq)
+{
+    (void)gpu_id; (void)channel_mask; (void)seq;
 }
 
 void nv_rs_hwmon_mark_polled(u32 gpu_id)

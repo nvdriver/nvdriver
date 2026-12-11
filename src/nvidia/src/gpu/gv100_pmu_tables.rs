@@ -1348,10 +1348,16 @@ pub fn parse_fan_tables_into(
     };
 
     cfg.reset_in_place();
-    let t = match vb.table_ptr_status(0x58) {
-        Ok(Some(t)) => t,
-        Ok(None) => return VbiosFanParseResult::ConfirmedPassive,
+    let cooler_ptr = match vb.table_ptr_status(0x58) {
+        Ok(ptr) => ptr,
         Err(()) => return VbiosFanParseResult::ParseFailed,
+    };
+    let policy_ptr = match vb.table_ptr_status(0x5c) {
+        Ok(ptr) => ptr,
+        Err(()) => return VbiosFanParseResult::ParseFailed,
+    };
+    let Some(t) = cooler_ptr else {
+        return VbiosFanParseResult::ConfirmedPassive;
     };
     let (Some(ver), Some(hs), Some(es), Some(n)) = (
         vb.b(t),
@@ -1515,16 +1521,9 @@ pub fn parse_fan_tables_into(
     // Stock `_nv027163rm` (`0x46ddff..0x46de87`) + `_nv013030rm` (`0x2b46b0..0x2b4989`):
     // Fan Policy Table 1.0 (`0x5c`) is mandatory for OBJFAN activation; missing/empty table
     // disables Fan 2.0/3.0 completely.
-    let pt = match vb.table_ptr_status(0x5c) {
-        Ok(Some(pt)) => pt,
-        Ok(None) => {
-            cfg.reset_in_place();
-            return VbiosFanParseResult::ConfirmedPassive;
-        }
-        Err(()) => {
-            cfg.reset_in_place();
-            return VbiosFanParseResult::ParseFailed;
-        }
+    let Some(pt) = policy_ptr else {
+        cfg.reset_in_place();
+        return VbiosFanParseResult::ConfirmedPassive;
     };
     let (Some(pver), Some(phs), Some(pes), Some(pn)) = (
         vb.b(pt),

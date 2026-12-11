@@ -1055,6 +1055,34 @@ static void test_active_fan_visibility_and_freshness(void)
               read_pwm_dev(&zero_pci.dev) == 102 &&
               read_pwm_enable_dev(&zero_pci.dev) == 2,
               "gpu_id 0 publishes fan RPM, PWM, and mode");
+
+        /* Ordered per-channel invalidation: clearing PWM|PWM_ENABLE preserves valid RPM,
+         * rejects stale lower-seq PWM updates, and accepts newer higher-seq updates. */
+        nv_rs_hwmon_invalidate_fan(0,
+                                   NV_RS_HWMON_FAN_MASK_PWM | NV_RS_HWMON_FAN_MASK_PWM_ENABLE,
+                                   5);
+        CHECK(read_fan_rpm_dev(&zero_pci.dev) == 1600 &&
+              read_pwm_dev(&zero_pci.dev) == -ENODATA &&
+              read_pwm_enable_dev(&zero_pci.dev) == -ENODATA,
+              "selective fan invalidation clears PWM and mode while keeping valid RPM");
+        nv_rs_hwmon_update_fan(0, 1700, 120, 2, true, true, true, 4);
+        CHECK(read_fan_rpm_dev(&zero_pci.dev) == 1700 &&
+              read_pwm_dev(&zero_pci.dev) == -ENODATA &&
+              read_pwm_enable_dev(&zero_pci.dev) == -ENODATA,
+              "stale lower-seq PWM/mode update rejected after invalidation while RPM advances");
+        nv_rs_hwmon_invalidate_fan(0,
+                                   NV_RS_HWMON_FAN_MASK_RPM | NV_RS_HWMON_FAN_MASK_PWM |
+                                       NV_RS_HWMON_FAN_MASK_PWM_ENABLE,
+                                   6);
+        CHECK(read_fan_rpm_dev(&zero_pci.dev) == -ENODATA &&
+              read_pwm_dev(&zero_pci.dev) == -ENODATA &&
+              read_pwm_enable_dev(&zero_pci.dev) == -ENODATA,
+              "full fan invalidation clears RPM, PWM, and mode immediately");
+        nv_rs_hwmon_update_fan(0, 1900, 130, 2, true, true, true, 7);
+        CHECK(read_fan_rpm_dev(&zero_pci.dev) == 1900 &&
+              read_pwm_dev(&zero_pci.dev) == 130 &&
+              read_pwm_enable_dev(&zero_pci.dev) == 2,
+              "newer higher-seq fan update restores channels after invalidation");
         nv_rs_hwmon_unregister(&zero_pci);
     }
 }
@@ -1085,6 +1113,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_update_fan(77, 2000, 128, 2, true, true, true, 1);
+    nv_rs_hwmon_invalidate_fan(77, NV_RS_HWMON_FAN_MASK_PWM, 2);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_unregister_dev(&mock_dev);

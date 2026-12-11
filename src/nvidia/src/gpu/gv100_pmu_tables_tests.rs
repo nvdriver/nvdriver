@@ -871,6 +871,8 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     // - p_len == 0x58 (slot 0x58 starts at end) -> absent -> ConfirmedPassive
     // - p_len == 0x5a (slot 0x58 truncated to 2 bytes) -> ParseFailed
     // - p_len == 0x5e (valid cooler at 0x58, slot 0x5c truncated to 2 bytes) -> ParseFailed
+    // - p_len == 0x5c with zero cooler ptr (slot 0x5c absent) -> ConfirmedPassive
+    // - p_len == 0x5e with zero cooler ptr (slot 0x5c truncated to 2 bytes) -> ParseFailed
     let saved_p_len = [rom[14], rom[15]];
     rom[14..16].copy_from_slice(&0x58u16.to_le_bytes());
     let vb_short_absent = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
@@ -890,6 +892,20 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
         parse_fan_tables_into(&vb_trunc_policy_ptr, &mut probe_cfg),
         VbiosFanParseResult::ParseFailed
     );
+    rom[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&0u32.to_le_bytes());
+    rom[14..16].copy_from_slice(&0x5cu16.to_le_bytes());
+    let vb_zero_cooler_absent_policy = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb_zero_cooler_absent_policy, &mut probe_cfg),
+        VbiosFanParseResult::ConfirmedPassive
+    );
+    rom[14..16].copy_from_slice(&0x5eu16.to_le_bytes());
+    let vb_zero_cooler_trunc_policy = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb_zero_cooler_trunc_policy, &mut probe_cfg),
+        VbiosFanParseResult::ParseFailed
+    );
+    rom[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&saved_cooler_ptr);
     rom[14..16].copy_from_slice(&saved_p_len);
 
     // Disabled cooler entry (type == 0) yields ConfirmedPassive.

@@ -1447,6 +1447,18 @@ impl FanOverrideRecovery {
     ///   confirmed mismatch (different static PCI/PMC fields, different `Some(uuid)`, or missing
     ///   prior recovery identity).
     pub fn confirm_live_device(&mut self, live: FanDeviceIdentity) -> LiveDeviceConfirm {
+        // Never downgrade an already-confirmed durable board UUID to `None` when a transient
+        // fuse read fails on the same static PCI/PMC binding; keep `live` untouched on any
+        // board mismatch.
+        let merged_live = match (self.device, live.unique_board_id) {
+            (Some(prev), None) if prev.static_matches(live) && prev.unique_board_id.is_some() => {
+                FanDeviceIdentity {
+                    unique_board_id: prev.unique_board_id,
+                    ..live
+                }
+            }
+            _ => live,
+        };
         if self.applied_mask == 0 {
             let board_changed = self.device.is_some_and(|prev| {
                 !prev.static_matches(live)
@@ -1475,7 +1487,7 @@ impl FanOverrideRecovery {
                 }
             }
             self.rebind_unconfirmed = false;
-            self.device = Some(live);
+            self.device = Some(if board_changed { live } else { merged_live });
             return LiveDeviceConfirm::Confirmed;
         }
 
@@ -1525,7 +1537,7 @@ impl FanOverrideRecovery {
             }
         }
         self.rebind_unconfirmed = false;
-        self.device = Some(live);
+        self.device = Some(merged_live);
         LiveDeviceConfirm::Confirmed
     }
 
@@ -5043,6 +5055,34 @@ mod tests {
             deferred_rec.saved[1].map(|r| r.duty_fxp),
             Some(pct_to_fxp16_16(40))
         );
+
+        // 4. Same-binding transient fuse read failure (unique_board_id == None) on a later manual
+        //    SET MUST reject the new manual write WITHOUT downgrading `recovery.device.unique_board_id`
+        //    to `None`, so a subsequent PCI reprobe still recognizes `dev_b` and preserves recovery.
+        io.writes.clear();
+        fan.coolers[1].pwm_sim = pct_to_fxp16_16(85);
+        let failed_fuse = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b10,
+            Some(dev_no_uuid),
+            &mut deferred_rec,
+            &backup,
+            |_| {},
+            || 4,
+        );
+        assert_eq!(failed_fuse.err, Some(status::INVALID_STATE));
+        assert!(io.writes.is_empty());
+        assert_eq!(deferred_rec.device, Some(dev_b));
+        assert_eq!(deferred_rec.applied_mask, 0b10);
+        // Reprobe with deferred UUID followed by live dev_b confirmation MUST still succeed!
+        assert!(deferred_rec.rebind_device_defer_unique_check(dev_no_uuid));
+        assert_eq!(
+            deferred_rec.confirm_live_device(dev_b),
+            LiveDeviceConfirm::Confirmed
+        );
+        assert_eq!(deferred_rec.applied_mask, 0b10);
+        assert_eq!(deferred_rec.device, Some(dev_b));
     }
 
     #[test]
