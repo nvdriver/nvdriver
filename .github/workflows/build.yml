@@ -23,7 +23,10 @@ permissions:
 concurrency:
   # A newer push to the same PR supersedes its run. Every other run gets its own
   # group (keyed by the commit), so no master run can ever replace another.
-  group: build-gate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # A "labeled" event for some unrelated label gets a throwaway group as well:
+  # the group is evaluated before the job conditions, so sharing it would let an
+  # all-skipped run cancel the real gate of that PR.
+  group: build-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-gate' && github.run_id) || (github.event_name == 'workflow_dispatch' && github.run_id) || (github.event_name == 'pull_request' && github.ref || github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
