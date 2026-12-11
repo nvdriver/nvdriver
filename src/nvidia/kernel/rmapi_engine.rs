@@ -1401,7 +1401,18 @@ impl LiveEngine {
             return;
         }
         let mut ring = self.fault_ring;
-        if ring.enable(self, phys, entries, false).is_ok() {
+        let enabled_ok = ring.enable(self, phys, entries, false).is_ok()
+            && self
+                .pci_read32_checked(u64::from(
+                    nv_rs_core::uvm::replayable_faults::FAULT_BUFFER_SIZE,
+                ))
+                .is_ok_and(|v| {
+                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v)
+                        && (v & nv_rs_core::uvm::replayable_faults::SIZE_ENABLE) != 0
+                        && (v & nv_rs_core::uvm::replayable_faults::PTR_MASK)
+                            == (entries & nv_rs_core::uvm::replayable_faults::PTR_MASK)
+                });
+        if enabled_ok {
             self.fault_ring = ring;
             self.fault_ring_phys = phys;
             self.fault_ring_cpu = cpu;
@@ -12426,11 +12437,10 @@ impl LiveEnginePool {
                 Self::verify_hshub_peer(eng, peer_id, link_mask, true)
                     .ok_or(HshubApplyErr::MayHaveMutated)
             }
-            // Worker completed and PMU rejected the update (`-EIO`): no request remains in flight.
-            -5 => Err(HshubApplyErr::MayHaveMutated),
-            // `-ETIMEDOUT` (`-110`) or any ambiguous status: the parked worker may still execute
-            // the stale write later, so never confirm via direct write/readback until the worker
-            // loop retires in `deactivate()`.
+            // Any other non-zero status (`-EIO = -5`, `-ETIMEDOUT = -110`, etc.): the PMU command
+            // or parked worker may still execute the stale write later (e.g. `pmu_fbq` turns a PMU
+            // reply timeout into `-EIO`), so never confirm via direct write/readback until the
+            // worker loop retires in `deactivate()`.
             _ => {
                 eng.hshub_worker_timed_out = true;
                 eng.hshub_clear_pending_mask |= 1u8 << peer_id;
@@ -12474,10 +12484,9 @@ impl LiveEnginePool {
             -19 | -38 | -1 => {
                 nvl::clear_hshub_peer(eng, peer_id);
             }
-            // Worker completed and PMU rejected the update (`-EIO`): verify readback below.
-            -5 => {}
-            // `-ETIMEDOUT` (`-110`) or ambiguous status: a stale worker write may still land later,
-            // so do not fall back or treat readback as confirming PCIe routing.
+            // Any other non-zero status (`-EIO = -5`, `-ETIMEDOUT = -110`, etc.): a PMU command
+            // timeout or parked worker may still land the stale write later, so do not fall back
+            // or treat readback as confirming PCIe routing.
             _ => {
                 eng.hshub_worker_timed_out = true;
                 eng.hshub_clear_pending_mask |= 1u8 << peer_id;
@@ -24615,6 +24624,21 @@ mod tests {
         assert!(!eng.has_retained_fault_ring());
         assert!(!eng.has_retirement_work());
         assert_eq!(mock.with(|m| m.fault_ring_frees), 1);
+
+        // Case C: `ring.enable()` returns Ok on a dropped `FAULT_BUFFER_SIZE` write (reads back
+        // 0 instead of `SIZE_ENABLE | entries`) -> fails readback confirmation, disables, and frees
+        // backing without marking `fault_ring.enabled`.
+        mock.with(|m| {
+            m.fault_ring_frees = 0;
+            m.extra_regs.remove(&fault_size_reg);
+        });
+        eng.active = true;
+        eng.gpu_id = 90;
+        eng.pci = mock.pci();
+        eng.enable_replayable_fault_buffer();
+        assert!(!eng.fault_ring.enabled);
+        assert!(!eng.has_retained_fault_ring());
+        assert_eq!(mock.with(|m| m.fault_ring_frees), 1);
         eng.clear_and_free();
     }
 
@@ -25016,15 +25040,15 @@ mod tests {
         pool.engines[2].gpu_id = 99;
         pool.engines[2].pci = peer_c_mock.pci();
         pool.engines[2].arch_mode = EngineArchMode::VoltaGv100;
-        // Clear `hshub_worker_timed_out` while leaving B's `HSHUB_CONFIG0` faulting so we also
-        // prove `setup_p2p_mailbox` does NOT call `retry_pending_hshub_clears` when clean peer 1
-        // exists.
+        // Clear `hshub_worker_timed_out` with a readable non-PCIe `HSHUB_CONFIG0` (`0`) and a
+        // counted worker response (`Some(0)`) that leaves `HSHUB_CONFIG0` unchanged so any
+        // unexpected cleanup retry on allocation would increment `hshub_update_calls` while
+        // keeping peer 0 unconfirmed.
         pool.engines[1].hshub_worker_timed_out = false;
         peer_b_mock.with(|m| {
-            m.hshub_update_rc = None;
+            m.hshub_update_rc = Some(0);
             m.hshub_update_calls = 0;
-            m.extra_regs
-                .insert(u64::from(nvl::HSHUB_CONFIG0), u32::MAX);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG0), 0);
         });
         let (pb_c, pc_b) = pool
             .setup_p2p_mailbox(98, 0xb000_0000, 0xc000_0000, 99, 0xd000_0000, 0xe000_0000)
@@ -25033,13 +25057,15 @@ mod tests {
         assert_eq!(pc_b, 0);
         assert_eq!(peer_b_mock.with(|m| m.hshub_update_calls), 0);
         assert_eq!(pool.engines[1].hshub_clear_pending_mask, 1u8 << 0);
-        // Once all remaining slots on B (1..8) are occupied and hardware recovers,
-        // `setup_p2p_mailbox` falls back to retrying pending clears and reclaims peer ID 0.
+        // Teardown invokes pending retry (proving the mock increments calls when retry runs) while
+        // `HSHUB_CONFIG0 == 0` keeps peer 0 reserved.
         pool.teardown_p2p_mailbox(98, 99);
+        assert_eq!(peer_b_mock.with(|m| m.hshub_update_calls), 1);
         assert_eq!(pool.engines[1].hshub_clear_pending_mask, 1u8 << 0);
+        // Once all remaining slots on B (1..8) are occupied and worker falls back to direct clear,
+        // `setup_p2p_mailbox` retries pending clears and reclaims peer ID 0.
         peer_b_mock.with(|m| {
-            m.extra_regs
-                .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
+            m.hshub_update_rc = None;
         });
         for peer_id in 1..8usize {
             pool.engines[1].p2p_peers[peer_id].remote_gpu_id = 200 + peer_id as u32;
@@ -25056,9 +25082,10 @@ mod tests {
             pool.engines[1].p2p_peers[peer_id] = P2pPeerSlot::empty();
         }
 
-        // Case 4: Unpublished apply failure after mutation (`-ETIMEDOUT = -110` on A) reserves A's
-        // peer ID 0 until `deactivate()` retires the worker and confirms PCIe routing; a preflight
-        // `HSHUB_CONFIG6` fault before any write leaves peer IDs unreserved.
+        // Case 4: Unpublished apply failure after mutation (`-EIO = -5`, which `pmu_fbq` also
+        // returns on a PMU reply timeout, or `-ETIMEDOUT = -110`) latches `hshub_worker_timed_out`
+        // and reserves A's peer ID 0 even if BAR0 reads PCIe until `deactivate()` retires the
+        // worker; a preflight `HSHUB_CONFIG6` fault before any write leaves peer IDs unreserved.
         mock.with(|m| {
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), u32::MAX);
             m.hshub_update_calls = 0;
@@ -25071,13 +25098,15 @@ mod tests {
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
         mock.with(|m| {
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), 0);
-            m.hshub_update_rc = Some(-110);
+            m.hshub_update_rc = Some(-5);
         });
         assert_eq!(
             pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 98, 0xb000_0000, 0xc000_0000),
             None
         );
         assert!(pool.engines[0].hshub_worker_timed_out);
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        LiveEnginePool::retry_pending_hshub_clears(&mut pool.engines[0]);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
         // Next PCIe pair (97 <-> 99) skips reserved peer 0 on A and allocates clean peer 1.
         assert_eq!(

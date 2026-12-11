@@ -2821,22 +2821,25 @@ pub(crate) unsafe fn activate_runtime(
         }
 
         if let Some((uuid, pci_device_id, fault_ring)) = live_reg {
-            if let Some((fault_ring_cpu, fault_ring_size)) = fault_ring {
-                let mut bar0_mapped = 0u64;
-                let mut bar0_phys = 0u64;
-                let mut bar0_bytes = 0u64;
-                let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
-                crate::uvm_interface_ffi::register_live_gv100(
-                    gpu_id,
-                    uuid,
-                    pci_device_id,
-                    clamped_vram,
-                    nv_rs_pci_pdev(pci) as usize,
-                    bar0_mapped as usize,
-                    fault_ring_cpu,
-                    fault_ring_size,
-                );
-            }
+            let (fault_ring_cpu, fault_ring_size) = fault_ring.unwrap_or((0, 0));
+            let mut bar0_mapped = 0u64;
+            let mut bar0_phys = 0u64;
+            let mut bar0_bytes = 0u64;
+            let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
+            // Always refresh UVM's descriptor on live GV100 activation so a failed/quarantined
+            // fault ring immediately overwrites any prior session's freed ring pointer with `(0, 0)`
+            // while `fault_ring_required = true` causes `init_fault_info` to fail closed.
+            crate::uvm_interface_ffi::register_live_gv100(
+                gpu_id,
+                uuid,
+                pci_device_id,
+                clamped_vram,
+                nv_rs_pci_pdev(pci) as usize,
+                bar0_mapped as usize,
+                fault_ring_cpu,
+                fault_ring_size,
+                true,
+            );
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
     }
@@ -3209,6 +3212,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             0,
             0,
             0,
+            false,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
