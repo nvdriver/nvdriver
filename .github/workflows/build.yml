@@ -3,7 +3,7 @@ name: Build gate
 # Portable build/test gate for PRs and master. The repository ships no build or
 # test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
 # without a GPU and without the proprietary analysis artefacts.
-# The gate runs `make check` and `make modules`, not tools/validate_all.sh.
+# The gate runs `make check`, `make modules` and the offline python tests, not tools/validate_all.sh.
 #
 # Pull requests only run the gate when a maintainer adds the "ci-gate" label
 # (labeled runs for other labels are filtered out by the job conditions),
@@ -173,7 +173,7 @@ jobs:
           if [ "$ibt" = true ]; then
             echo "::notice title=IBT rule::ibt_gate_enforced=true: the IBT data-relocation rule was checked for this module."
           else
-            echo "::notice title=IBT rule not enforced::ibt_gate_enforced=false: this module check ran WITHOUT the IBT data-relocation rule. make check only tests the checker (IBT fixtures), not this module."
+            echo "::notice title=IBT rule not enforced::ibt_gate_enforced=$ibt: this module check ran WITHOUT the IBT data-relocation rule. make check covers IBT only through checker fixtures, not through this module."
           fi
       - name: module metadata
         run: |
