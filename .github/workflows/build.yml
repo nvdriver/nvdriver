@@ -11,6 +11,8 @@ name: Build gate
 # job-level `if`, so an unlabelled PR reports these jobs as "skipped" — do not
 # mark them as required checks until the condition is removed and the gate runs
 # unconditionally.
+# The "ci-gate" label is only a scheduling hint, not an access control: it does
+# not decide who may trigger a run or whether the PR content is trusted.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -184,3 +186,44 @@ jobs:
           echo "vermagic: $vermagic"
           built=${vermagic%% *}
           test "$built" = "$KERNEL_UNAME" || { echo "module built for $built, headers are $KERNEL_UNAME"; exit 2; }
+
+  lint:
+    name: actionlint + ruff error subset
+    runs-on: ubuntu-24.04
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install the pinned linters
+        run: python3 -m pip install --disable-pip-version-check ruff==0.17.7 actionlint-py==1.7.12.25
+      - name: actionlint
+        run: actionlint
+      # Only syntax errors and undefined names (E9, F63, F7, F82); no style
+      # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
+      # The 14 tools/ files below already fail F821 on master (1946 findings;
+      # per-file counts are in the commit message that added this list). They are
+      # a baseline, not an endorsement: fix a file, then delete its line here.
+      - name: ruff check (error subset)
+        run: |
+          set -euo pipefail
+          ruff check --select E9,F63,F7,F82 \
+            --extend-exclude reports --extend-exclude analysis \
+            --extend-exclude tools/check_gpu_acr_construct_binary.py \
+            --extend-exclude tools/check_gpu_acr_load_binary.py \
+            --extend-exclude tools/check_gpu_acr_unload_binary.py \
+            --extend-exclude tools/check_gpu_bar1_setup_binary.py \
+            --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
+            --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
+            --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
+            --extend-exclude tools/check_gpu_pmu_level_binary.py \
+            --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
+            --extend-exclude tools/check_gpu_pmu_service_binary.py \
+            --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
+            --extend-exclude tools/hbm_gate.py \
+            --extend-exclude tools/perf_bench.py \
+            --extend-exclude tools/pmu_original_environment.py
