@@ -630,10 +630,11 @@ int main(void) {
     assert(out_f2.error == -EIO && out_f2.signaled == 1);
     assert(comp2.completed == 1 && comp2.released == 1);
 
-    /* 4. Cursor staging failure does NOT disable active cursor and aborts event cleanly. */
-    fb2.dmabuf.begin_cpu_fail_count = 0;
+    /* 4. Cursor staging failure does NOT overwrite active primary staging or disable cursor. */
     struct nv_rs_plane_state cs2 = { .base = { .fb = &cur2.fb.base, .visible = true, .crtc_w = 64, .crtc_h = 4 } };
     assert(nv_rs_plane_prepare_fb(&cursor, &cs2.base) == 0);
+    memset(fb1.src_pixels, 0x99, sizeof(fb1.src_pixels));
+    primary.state = &ps1.base;
     cur2.dmabuf.begin_cpu_fail_count = 10;
     cur2.dmabuf.begin_cpu_err = -ENOMEM;
     cursor.state = &cs2.base;
@@ -643,16 +644,23 @@ int main(void) {
         .base = { .completion = &comp3, .completion_release = mock_completion_release, .fence = &out_f3 },
     };
     struct nv_rs_crtc_state crtc_st3 = { .base = { .active = true, .event = &ev3 } };
-    nv_rs_drm_atomic_state_t st3 = { .crtc_state = &crtc_st3.base, .new_cursor = &cs2.base };
+    nv_rs_drm_atomic_state_t st3 = {
+        .crtc_state = &crtc_st3.base, .new_primary = &ps1.base, .new_cursor = &cs2.base,
+    };
     nv_rs_crtc_atomic_flush(&nv_crtc.base, &st3);
     assert(kms.commit_calls == 1);
+    assert(fb1.dst_pixels[0] == 0x11 && fb1.dst_pixels[sizeof(fb1.dst_pixels) - 1] == 0x11);
+    assert(fb1.dmabuf.begin_cpu_calls == 3 && fb1.dmabuf.end_cpu_calls == 2);
+    assert(fb1.fb.prime_staging_valid);
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && nv_crtc.hw_cursor_fb == &cur1.fb.base);
     assert(ev3.armed == 0 && ev3.sent == 0 && ev3.canceled == 1);
     assert(out_f3.error == -ENOMEM && out_f3.signaled == 1);
     assert(comp3.completed == 1 && comp3.released == 1 && crtc_st3.staging_failed);
 
     /* 5. Recovery flip succeeds, retires old FBs to crtc_state, and arms normal event. */
+    fb2.dmabuf.begin_cpu_fail_count = 0;
     cur2.dmabuf.begin_cpu_fail_count = 0;
+    primary.state = &ps2.base;
     struct drm_pending_vblank_event ev4 = {0};
     struct nv_rs_crtc_state crtc_st4 = { .base = { .active = true, .event = &ev4 } };
     nv_rs_drm_atomic_state_t st4 = { .crtc_state = &crtc_st4.base };
@@ -727,3 +735,9 @@ class ImportedFramebufferTest(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([STAGING_MOCK, *callbacks, STAGING_CASES]), text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+        commit_tail = definition(source, "static void nv_rs_atomic_commit_tail(", "\n}")
+        self.assertLess(commit_tail.index("for_each_new_crtc_in_state"),
+                        commit_tail.index("drm_atomic_helper_commit_hw_done"))
+        self.assertLess(commit_tail.index("drm_atomic_helper_wait_for_vblanks"),
+                        commit_tail.index("drm_framebuffer_put"))
