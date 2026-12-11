@@ -1294,13 +1294,20 @@ pub fn thermal_tick_gv100_p0_calibrated<R: RegisterIo, D: FnMut(u32)>(
             return None;
         }
     } else if next_ndiv < state.cur_gpc_ndiv {
-        // Lowering clock: ramp clock DOWN first; only lower voltage once the
-        // clock ramp completed cleanly so GPC is never undervolted.
-        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
-        state.cur_gpc_ndiv = reached;
-        if !ok {
+        // Lowering clock: ramp clock DOWN first and verify live NAFLL readback before
+        // updating `state.cur_gpc_ndiv` or lowering voltage, so a silently dropped NAFLL
+        // store cannot undervolt a high clock or suppress a hot-tick retry.
+        let (_reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        let live_gpc = read_gv100_gpc_nafll_ndiv(regs);
+        if !ok || live_gpc != Some(next_ndiv) {
+            if let Some(live) = live_gpc {
+                if live > next_ndiv && live <= MAX_WORKSTATION_GPC_NDIV {
+                    state.cur_gpc_ndiv = live;
+                }
+            }
             return None;
         }
+        state.cur_gpc_ndiv = next_ndiv;
         if let Some((next_period, next_duty)) = candidate_vid {
             if !volt_synced {
                 match write_vid_pwm(regs, next_period, next_duty, &mut delay_us) {
@@ -4039,5 +4046,65 @@ mod tests {
                 .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
             "VID0_PWM must not be lowered when NAFLL downclock readback stays above target"
         );
+    }
+
+    #[test]
+    fn thermal_tick_downclock_silently_dropped_store_withholds_pwm_and_retries() {
+        let neg_cal = P0RailCalibration {
+            pwm_base_uv: 1_400_000,
+            pwm_scale_uv: -1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+        };
+        let (period, duty_217) = calibrated_vid_period_duty(217, P0_VID_PERIOD, neg_cal).unwrap();
+        let (_, duty_hot) =
+            calibrated_vid_period_duty(HOT_GPC_NDIV, P0_VID_PERIOD, neg_cal).unwrap();
+        assert_ne!(duty_217, duty_hot);
+
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        hw.set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (217u32 << 4) | 0xc)
+            .set_read_only(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+        let mut state = SavedP0State {
+            orig_ndiv: [160, 160, 160, 160],
+            vid_pwm0: period,
+            vid_pwm1: duty_217,
+            ldiv0: P0_LDIV_VAL,
+            ldiv1: P0_LDIV_VAL,
+            max_gpc_ndiv: 217,
+            cur_gpc_ndiv: 217,
+            cur_vid_duty: duty_217,
+            tier: ThermalTier::Full,
+        };
+        hw.writes.clear();
+
+        // Silently dropped NAFLL downclock store must NOT lower VID0_PWM, must keep
+        // `cur_gpc_ndiv` at live 217, and must keep tier at Full so a later hot tick retries.
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut hw, &mut state, neg_cal, |_| {}),
+            None
+        );
+        assert_eq!(state.cur_gpc_ndiv, 217);
+        assert_eq!(state.tier, ThermalTier::Full);
+        assert_eq!(state.cur_vid_duty, duty_217);
+        assert_eq!(rd(&mut hw, VID0_PWM_1), duty_217);
+        assert!(
+            !hw.writes
+                .iter()
+                .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
+            "thermal tick must not lower VID0_PWM when NAFLL downclock readback stays at 217"
+        );
+
+        // Once NAFLL writes take effect, the next hot tick confirms HOT_GPC_NDIV and lowers PWM.
+        let mut writable_hw = mock_gv100_bar0(BOOT0_GV100);
+        writable_hw.regs = hw.regs.clone();
+        let applied =
+            thermal_tick_gv100_p0_calibrated(&mut writable_hw, &mut state, neg_cal, |_| {});
+        assert_eq!(applied, Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV))));
+        assert_eq!(state.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(state.tier, ThermalTier::Hot);
+        assert_eq!(state.cur_vid_duty, duty_hot);
+        assert_eq!(rd(&mut writable_hw, VID0_PWM_1), duty_hot);
     }
 }

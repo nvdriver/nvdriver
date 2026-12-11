@@ -1806,3 +1806,63 @@ fn volt_device_and_policy_reject_truncated_declared_table_extent() {
     let vb_tc_ok = Vbios::new(&th_rom[..tc + 9], 0, (tc + 9) as u32, 0).unwrap();
     assert_eq!(therm_channel0_gpu_provider(&vb_tc_ok), 5);
 }
+
+#[test]
+fn pwr_violation_rejects_zero_stride_and_short_propgain_while_accepting_complete_unsupported() {
+    let mut rom = vec![0u8; 0x800];
+    rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    rom[12..18].copy_from_slice(&[0x50, 2, 0x70, 0, 0x40, 0]);
+    let t = 0x200usize;
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&(t as u32).to_le_bytes());
+    // Minimal valid PWR_POLICY v3x table: hs=39, es=54, n=1, rel_es=4, rel_n=0, viol_es=13, viol_n=1.
+    let mut hdr = [0u8; 39];
+    hdr[0] = 0x30;
+    hdr[1] = 39;
+    hdr[2] = 54;
+    hdr[3] = 1;
+    hdr[8] = 4;
+    hdr[9] = 0;
+    hdr[10..14].copy_from_slice(&[0xff; 4]);
+    hdr[34] = 13; // viol_es
+    hdr[35] = 1; // viol_n
+    rom[t..t + 39].copy_from_slice(&hdr);
+    let p0 = t + 39;
+    rom[p0] = 0x05; // HW_THRESHOLD
+    rom[p0 + 1] = 0;
+    rom[p0 + 6..p0 + 10].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p0 + 10..p0 + 14].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[p0 + 41] = 1;
+    let viol_base = t + 39 + 54;
+
+    let mut out = vec![0u8; GROUPS[8].region as usize];
+
+    // 1) `viol_n > 0 && viol_es == 0` must be rejected.
+    let mut zero_es = rom.clone();
+    zero_es[t + 34] = 0;
+    zero_es[t + 35] = 1;
+    let vb_zero = Vbios::new(&zero_es, 0, zero_es.len() as u32, 0).unwrap();
+    assert!(emit(&vb_zero, 8, &mut |at, b| out[at as usize] = b).is_none());
+
+    // 2) Recognized PROPGAIN record (`b0 & 0x07 == 0x01`) with `viol_es < 13` must be rejected.
+    let mut short_pg = rom.clone();
+    short_pg[t + 34] = 12;
+    short_pg[viol_base] = 0x01; // PROPGAIN
+    short_pg[viol_base + 9] = 0xff;
+    short_pg[viol_base + 10] = 0xff;
+    let vb_short_pg = Vbios::new(&short_pg, 0, short_pg.len() as u32, 0).unwrap();
+    assert!(emit(&vb_short_pg, 8, &mut |at, b| out[at as usize] = b).is_none());
+
+    // 3) Complete unsupported violation record (`b0 & 0x07 == 0x02`, `viol_es = 4`) is accepted
+    //    and skipped cleanly without setting `viol_mask`.
+    let mut unsup = rom.clone();
+    unsup[t + 34] = 4;
+    unsup[viol_base] = 0x02;
+    let vb_unsup = Vbios::new(&unsup[..viol_base + 4], 0, (viol_base + 4) as u32, 0).unwrap();
+    out.fill(0);
+    assert!(emit(&vb_unsup, 8, &mut |at, b| out[at as usize] = b).is_some());
+    let sub2 = 0x10 + 32 * 0x200 + 0x10 + 32 * 0x30;
+    assert_eq!(
+        u32::from_le_bytes(out[sub2 + 8..sub2 + 12].try_into().unwrap()),
+        0
+    );
+}

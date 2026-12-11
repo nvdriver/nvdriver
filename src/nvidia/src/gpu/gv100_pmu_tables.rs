@@ -1767,7 +1767,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if hs >= 0x24 {
         let viol_es = usize::from(vb.b(t + 0x22)?);
         let viol_n = usize::from(vb.b(t + 0x23)?);
-        if viol_n > 32 {
+        if viol_n > 32 || (viol_n > 0 && viol_es == 0) {
             return None;
         }
         let viol_base = rel_base.checked_add(rel_n.checked_mul(rel_es)?)?;
@@ -1778,7 +1778,10 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         while i < viol_n {
             let va = viol_base + i * viol_es;
             let b0 = vb.b(va)?;
-            if (b0 & 0x07) == 0x01 && viol_es >= 13 {
+            if (b0 & 0x07) == 0x01 {
+                if viol_es < 13 {
+                    return None;
+                }
                 // PROPGAIN -> PMU type 0x00. Validate `(policyRelIdxFirst, policyRelIdxLast)`
                 // against the final `emitted_rel_mask`: accept `(0xff, 0xff)` as unused, and
                 // reject half-`0xff`, inverted, or unemitted/dropped relationship ranges.
