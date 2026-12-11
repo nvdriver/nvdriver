@@ -3237,6 +3237,15 @@ impl GpuFacts {
     pub fn allows_display_rm_objects(&self) -> bool {
         self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
     }
+    /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
+    pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
+        let [architecture, implementation, _] = self.arch();
+        let family = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)?;
+        Some(crate::gpu::display::DisplayProfile::for_chip(
+            family,
+            implementation,
+        ))
+    }
     /// Whether this GPU admits a specific display RM class `rm_class`: GSP-RM GPUs preserve
     /// existing GSP routing, while pre-GSP GPUs require both a confirmed unfused `DisplayFuse`
     /// and that `rm_class` is supported by this GPU's architecture `DisplayProfile`.
@@ -3247,13 +3256,8 @@ impl GpuFacts {
         if !self.display_fuse.is_some_and(|fuse| fuse.display_present()) {
             return false;
         }
-        let [architecture, implementation, _] = self.arch();
-        let Some(family) = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)
-        else {
-            return false;
-        };
-        crate::gpu::display::DisplayProfile::for_chip(family, implementation)
-            .supports_rm_class(rm_class)
+        self.display_profile()
+            .is_some_and(|p| p.supports_rm_class(rm_class))
     }
     /// Any Turing–Blackwell GPU driven through GSP-RM (`TU10x`/`TU11x`, `GA100`/`GA10x`,
     /// `AD10x`, `GH100`, `GB10x`/`GB20x`).
@@ -10045,9 +10049,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let Some(d) = self.classes.ancestor_device(object.client, object.parent) else {
                     return status::NOT_SUPPORTED;
                 };
-                let (allowed, is_gsp) = self.gpus.facts_mut(d.gpu_id).map_or((false, false), |f| {
-                    (f.allows_display_rm_class(object.class), f.uses_gsp_rm())
-                });
+                let (allowed, is_gsp, head_mask, window_mask) = self
+                    .gpus
+                    .facts_mut(d.gpu_id)
+                    .map_or((false, false, 0, 0), |f| {
+                        let is_gsp = f.uses_gsp_rm();
+                        let (hmask, wmask) = if is_gsp {
+                            (0xff, 0xffff_ffff)
+                        } else {
+                            f.display_profile()
+                                .map_or((0, 0), |p| (p.head_mask(), p.window_mask()))
+                        };
+                        (
+                            f.allows_display_rm_class(object.class),
+                            is_gsp,
+                            hmask,
+                            wmask,
+                        )
+                    });
                 if !allowed {
                     return status::NOT_SUPPORTED;
                 }
@@ -10056,7 +10075,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 };
                 let inst = if params.len() >= 4 { get(params, 0) } else { 0 };
                 let area = DispChannelClass::from_rm_class(object.class).and_then(|cls| {
-                    nvdisp_v0300_channel_num(cls, inst, 0xff, 0xffff_ffff)
+                    nvdisp_v0300_channel_num(cls, inst, head_mask, window_mask)
                         .map(|ch| nvdisp_user_area(cls, ch))
                 });
                 let st = match area {

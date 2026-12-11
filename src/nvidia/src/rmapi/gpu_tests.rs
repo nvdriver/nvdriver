@@ -21666,8 +21666,50 @@ mod pr10_tests {
         let (st, _h_curs0) = alloc(&mut node, &who, h_disp, 0xc37a, &[0u8; 16]);
         assert_eq!(st, status::OK.0);
 
-        // Pre-GSP NvDisplay channel invalid instances propagate INVALID_ARGUMENT instead of
-        // silently creating an unmappable BinaryApi handle.
+        // Pre-GSP NvDisplay channel admission limits instances to the GPU's DisplayProfile
+        // (GV100 `NvC370`: 8 windows 0..=7, 4 heads 0..=3): boundary valid instances register
+        // BAR0 user-area windows, out-of-profile instances return NOT_SUPPORTED, and
+        // out-of-architecture instances return INVALID_ARGUMENT.
+        let mut win7 = [0u8; 40];
+        win7[0..4].copy_from_slice(&7u32.to_le_bytes());
+        let (st, h_win7) = alloc(&mut node, &who, h_disp, 0xc37e, &win7);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl, h_win7).map(|m| m.backing),
+            Some(Backing::Register { bytes: 0x1000, .. })
+        ));
+        let (st, h_winim7) = alloc(&mut node, &who, h_disp, 0xc37b, &win7);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl, h_winim7).map(|m| m.backing),
+            Some(Backing::Register { bytes: 0x1000, .. })
+        ));
+        let mut win8 = [0u8; 40];
+        win8[0..4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37e, &win8).0,
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37b, &win8).0,
+            status::NOT_SUPPORTED.0
+        );
+
+        let mut curs3 = [0u8; 16];
+        curs3[0..4].copy_from_slice(&3u32.to_le_bytes());
+        let (st, h_curs3) = alloc(&mut node, &who, h_disp, 0xc37a, &curs3);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl, h_curs3).map(|m| m.backing),
+            Some(Backing::Register { bytes: 0x1000, .. })
+        ));
+        let mut curs4 = [0u8; 16];
+        curs4[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37a, &curs4).0,
+            status::NOT_SUPPORTED.0
+        );
+
         let mut bad_win = [0u8; 16];
         bad_win[0..4].copy_from_slice(&32u32.to_le_bytes());
         assert_eq!(

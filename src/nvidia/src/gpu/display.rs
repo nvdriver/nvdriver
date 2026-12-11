@@ -388,6 +388,24 @@ impl DisplayProfile {
             || rm_class == self.cursor_channel_class
             || rm_class == self.overlay_channel_class
     }
+
+    const fn low_bits_mask(count: u8) -> u32 {
+        if count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        }
+    }
+
+    /// Bitmask of valid display head indices (`0..max_heads`).
+    pub const fn head_mask(&self) -> u32 {
+        Self::low_bits_mask(self.max_heads)
+    }
+
+    /// Bitmask of valid NvDisplay window indices (`0..max_windows`).
+    pub const fn window_mask(&self) -> u32 {
+        Self::low_bits_mask(self.max_windows)
+    }
 }
 
 /// Multi-architecture Media Engine (`NVDEC` / `NVENC` / `NVJPG` / `OFA`) class IDs in 580.178.04,
