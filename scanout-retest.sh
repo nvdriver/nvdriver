@@ -14,11 +14,13 @@
 # to keep it in the foreground (e.g. when already running under setsid).
 #
 # Two directories are used on purpose, because the helper binaries run as root:
-#   work directory    root-only (/run/nvdriver-scanout): the compiled helpers
-#                     and the detached-run console log live here, so no account
-#                     but root can replace what root executes
-#   report directory  readable by the invoking user (it holds the evidence);
-#                     only text the script itself writes lands there
+#   work directory    root-only (/run/nvdriver-scanout): the compiled helpers,
+#                     every log the script writes as root, and the recovery
+#                     record live here, so no account but root can replace what
+#                     root executes or redirect what root writes
+#   report directory  readable by the invoking user (it holds the evidence); the
+#                     logs are copied into it at the end, and a copy never
+#                     follows a path the invoking user controls
 
 set -uo pipefail
 
@@ -83,12 +85,18 @@ CONNECTOR=""
 FRAMES=120
 HOLD_MS=5000
 PROBE_ONLY=0
+RECOVER=0
 REPORT_DIR=""
 ROLLED_BACK=0
 TOOK_OVER=0
+STOCK_UNLOADED=0
+BOUND_NODES=0
 STOP_LACT=0
 STOP_GREETER=0
 LEAKED=0
+DM_NAME=""
+LOG_DIR=""
+RECOVERY_FILE=$WORK_DIR/recovery
 
 usage() {
     cat <<EOF
@@ -99,13 +107,14 @@ tools/kms-scanout.c, then always restores the stock driver.
 
   --probe-only       load nvidia_rs, dump the raw NV0073 display mask, roll back
   --connector NAME   drive this connector (default: first connected with modes)
-  --frames N         page flips to run (default $FRAMES)
-  --hold-ms N        keep the last frame on screen for N ms (default $HOLD_MS)
+  --frames N         page flips to run, 1..10000 (default $FRAMES)
+  --hold-ms N        keep the last frame on screen for N ms, 0..600000 (default $HOLD_MS)
   --report DIR       report directory (default $SCRATCH_DIR/run-<timestamp>)
+  --recover          finish the hand-back of a run that was killed mid-flight
   -h, --help         this text
 
-The compiled helpers run as root from $WORK_DIR; the report directory holds
-only the logs and the verdict.
+The compiled helpers run as root from $WORK_DIR, and every log the script writes
+as root lands there too; the report directory receives copies at the end.
 
 When started from a terminal inside a live session the script re-execs itself
 under setsid/nohup, because taking the GPU over kills that session. Set
@@ -120,6 +129,64 @@ say()  { printf '%s\n' "$*"; }
 hdr()  { printf '\n=== %s ===\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
 die()  { printf 'FATAL: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+# Accept only a bounded unsigned decimal. The text is checked before anything
+# does arithmetic on it: `(( ... ))` evaluates its operands, so a value like
+# `a[$(id)]` would run a command under root, and a value the helper cannot hold
+# would still pass the check and start a full GPU takeover.
+check_uint() {
+    local opt=$1 val=$2 min=$3 max=$4
+
+    [[ $val =~ ^(0|[1-9][0-9]{0,6})$ ]] ||
+        die "$opt needs a plain decimal integer, got '$val'" 5
+    (( 10#$val >= min && 10#$val <= max )) ||
+        die "$opt must be between $min and $max, got $val" 5
+}
+
+# Copy a root-written log into the user-visible report directory without ever
+# writing through what lives there: the copy is made inside the root-only work
+# directory and moved into place, and rename(2) replaces a symlink instead of
+# following it.
+publish() {
+    local name=$1 src=$LOG_DIR/$1 dst=$REPORT_DIR/$1 staged=$WORK_DIR/publish/$1
+
+    [[ -e $src ]] || return 0
+    mkdir -p "$WORK_DIR/publish" || return 1
+    cp -f -- "$src" "$staged" || return 1
+    chmod 0644 "$staged" 2>/dev/null || true
+    if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
+        chown "$SUDO_USER" "$staged" 2>/dev/null || true
+    fi
+    mv -fT -- "$staged" "$dst" || return 1
+}
+
+publish_all() {
+    local f
+
+    [[ -n $REPORT_DIR && -d $REPORT_DIR && -d $LOG_DIR ]] || return 0
+    for f in "$LOG_DIR"/*; do
+        [[ -e $f ]] || continue
+        publish "${f##*/}" || warn "could not publish ${f##*/} into $REPORT_DIR"
+    done
+}
+
+# A killed run leaves nothing in memory to finish the hand-back with, so the
+# steps actually taken are recorded on disk while they happen; `--recover` reads
+# this file and runs the same rollback path.
+write_recovery() {
+    local tmp=$RECOVERY_FILE.tmp
+
+    [[ -n $WORK_DIR ]] || return 0
+    {
+        printf 'TOOK_OVER=%d\n' "$TOOK_OVER"
+        printf 'STOCK_UNLOADED=%d\n' "$STOCK_UNLOADED"
+        printf 'BOUND_NODES=%d\n' "$BOUND_NODES"
+        printf 'STOP_LACT=%d\n' "$STOP_LACT"
+        printf 'STOP_GREETER=%d\n' "$STOP_GREETER"
+        printf 'DM_NAME=%q\n' "${DM_NAME:-}"
+    } >"$tmp" 2>/dev/null || return 1
+    mv -fT "$tmp" "$RECOVERY_FILE" 2>/dev/null || return 1
+}
 
 dm_service() {
     local s
@@ -177,22 +244,24 @@ kill_holders() {
 bind_nodes() {
     if [[ -x $TOOLS_DIR/bind_dev_nodes.sh ]]; then
         "$TOOLS_DIR/bind_dev_nodes.sh" --bind ||
-            warn "could not bind the /dev/nvidia* aliases"
+            { warn "could not bind the /dev/nvidia* aliases"; return 1; }
     else
         warn "bind_dev_nodes.sh not found, /dev/nvidia* aliases are not created"
+        return 1
     fi
 }
 
 unbind_nodes() {
-    if [[ -x $TOOLS_DIR/bind_dev_nodes.sh ]]; then
-        "$TOOLS_DIR/bind_dev_nodes.sh" --unbind ||
-            warn "could not unbind the /dev/nvidia* aliases"
-    fi
+    [[ -x $TOOLS_DIR/bind_dev_nodes.sh ]] || return 0
+    "$TOOLS_DIR/bind_dev_nodes.sh" --unbind
 }
 
 takeover() {
     hdr "takeover"
     TOOK_OVER=1
+    # Record what this run is about to undo before anything is undone: if the
+    # process is killed, only the file on disk can still finish the hand-back.
+    write_recovery
 
     # LACT talks to the GPU through the stock driver (NVML/NVAPI, DRM nodes).
     # Stop it unconditionally: a stale `status` must not leave it alive to
@@ -210,11 +279,14 @@ takeover() {
     if pgrep -f 'supervise-daemon lactd' >/dev/null 2>&1; then
         pkill -TERM -f 'supervise-daemon lactd' >/dev/null 2>&1 || true
     fi
+    (( STOP_LACT )) && write_recovery
 
     local dm
     if dm=$(dm_service); then
+        DM_NAME=$dm
         rc-service "$dm" stop >/dev/null 2>&1 || warn "could not stop $dm"
         STOP_GREETER=1
+        write_recovery
     fi
 
     # The display manager can respawn kwin_wayland/Xwayland while the stock
@@ -273,6 +345,11 @@ takeover() {
         say "  holders at failure: $(holders_desc)"
         die "stock nvidia is still loaded; cannot proceed" 2
     fi
+    # From here on the machine has no stock driver, so the rollback path is
+    # allowed to drop the installer policy and unbind the aliases: before this
+    # point a refused takeover must not touch an installation it never replaced.
+    STOCK_UNLOADED=1
+    write_recovery
 
     say "  modprobe nvidia_rs $MODPROBE_ARGS"
     # shellcheck disable=SC2086
@@ -285,7 +362,7 @@ takeover() {
     modprobe nvidia_rs_drm || die "modprobe nvidia_rs_drm failed" 3
     modprobe nvidia_rs_uvm_bridge >/dev/null 2>&1 || warn "nvidia_rs_uvm_bridge did not load"
     modprobe nvidia_rs_modeset_bridge >/dev/null 2>&1 || warn "nvidia_rs_modeset_bridge did not load"
-    bind_nodes
+    bind_nodes && { BOUND_NODES=1; write_recovery; }
 
     for try in 1 2 3 4 5 6 7 8 9 10; do
         CARD=$(find_card) && break
@@ -323,21 +400,29 @@ rollback() {
     # in nv_procfs_init() with "proc_dir_entry 'driver/nvidia' already
     # registered". The modules-load.d entry is what used to reload nvdriver on
     # the next boot and keep the blacklist in /etc after a reboot.
+    #
+    # This is installer policy, not something this script created: a run that
+    # refused to take the GPU over (stock still pinned, stale nvdriver module)
+    # must leave it exactly as it found it, or a refused test would still change
+    # the next boot.
     local f
-    for f in /etc/modprobe.d/nvdriver.conf \
-             /etc/modules-load.d/nvdriver.conf \
-             /etc/udev/rules.d/70-nvdriver.rules; do
-        [[ -e $f ]] || continue
-        say "  - remove $f"
-        rm -f "$f" 2>/dev/null || warn "could not remove $f"
-    done
-    if command -v udevadm >/dev/null 2>&1; then
-        udevadm control --reload-rules >/dev/null 2>&1 || true
+    if (( STOCK_UNLOADED )); then
+        for f in /etc/modprobe.d/nvdriver.conf \
+                 /etc/modules-load.d/nvdriver.conf \
+                 /etc/udev/rules.d/70-nvdriver.rules; do
+            [[ -e $f ]] || continue
+            say "  - remove $f"
+            rm -f "$f" 2>/dev/null || warn "could not remove $f"
+        done
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+        fi
+    else
+        say "  - installer policy left alone: this run never replaced the stock driver"
     fi
 
-    if [[ -x $TOOLS_DIR/bind_dev_nodes.sh ]]; then
-        "$TOOLS_DIR/bind_dev_nodes.sh" --unbind >/dev/null 2>&1 ||
-            { warn "could not unbind the /dev/nvidia* aliases"; rc=1; }
+    if (( BOUND_NODES )); then
+        unbind_nodes || { warn "could not unbind the /dev/nvidia* aliases"; rc=1; }
     fi
 
     local d
@@ -432,13 +517,21 @@ rollback() {
     if (( STOP_LACT )) && [[ -x /etc/init.d/lactd ]]; then
         rc-service lactd start >/dev/null 2>&1 || { warn "could not start lactd"; rc=1; }
     fi
-    local dm
-    if (( STOP_GREETER )) && dm=$(dm_service); then
-        rc-service "$dm" start >/dev/null 2>&1 || { warn "could not start $dm"; rc=1; }
+    local dm=${DM_NAME:-}
+    if (( STOP_GREETER )); then
+        [[ -n $dm ]] || dm=$(dm_service) || true
+        if [[ -n $dm ]]; then
+            rc-service "$dm" start >/dev/null 2>&1 || { warn "could not start $dm"; rc=1; }
+        fi
     fi
 
     hdr "state after rollback"
     lsmod | grep -E '^nvidia' || { warn "no nvidia modules loaded"; rc=1; }
+    if (( rc )); then
+        warn "hand-back incomplete; $RECOVERY_FILE keeps the record for --recover"
+    else
+        rm -f "$RECOVERY_FILE" 2>/dev/null || true
+    fi
     return "$rc"
 }
 
@@ -447,17 +540,57 @@ cleanup() {
     if (( TOOK_OVER )); then
         rollback || rb=1
         (( rb )) && rc=1
-        if [[ -n $REPORT_DIR && -d $REPORT_DIR ]]; then
+        if [[ -n $LOG_DIR && -d $LOG_DIR ]]; then
             if (( LEAKED )); then
-                printf 'rollback=leaked-region\n' >>"$REPORT_DIR/verdict.txt"
+                printf 'rollback=leaked-region\n' >>"$LOG_DIR/verdict.txt"
             elif (( rb )); then
-                printf 'rollback=failed\n' >>"$REPORT_DIR/verdict.txt"
+                printf 'rollback=failed\n' >>"$LOG_DIR/verdict.txt"
             else
-                printf 'rollback=clean\n' >>"$REPORT_DIR/verdict.txt"
+                printf 'rollback=clean\n' >>"$LOG_DIR/verdict.txt"
             fi
         fi
     fi
+    # Nothing is printed after this point: closing the pipe lets tee flush what
+    # it still holds, so the report copy is the whole transcript rather than the
+    # part written when the copy was taken.
+    exec 1>&- 2>&-
+    sleep 0.2
+    publish_all
     exit "$rc"
+}
+
+# Finish the hand-back of a run that was killed. The record on disk says which
+# steps were already taken, so this runs exactly the rollback the killed run
+# could not: it never assumes a step happened and never repeats one it can undo
+# twice (the policy files are removed by name, the aliases by tool).
+recover_run() {
+    [[ -r $RECOVERY_FILE ]] ||
+        die "no recovery record at $RECOVERY_FILE; nothing to finish" 1
+    # shellcheck disable=SC1090
+    . "$RECOVERY_FILE"
+    ROLLED_BACK=0
+
+    hdr "recover a run that did not finish"
+    say "record:      $RECOVERY_FILE"
+    say "taken over:  $TOOK_OVER"
+    say "stock gone:  $STOCK_UNLOADED"
+    say "aliases:     $BOUND_NODES"
+    say "lactd/dm:    $STOP_LACT/$STOP_GREETER ${DM_NAME:-}"
+
+    if (( ! TOOK_OVER )); then
+        say "the recorded run never started the takeover; nothing to undo"
+        rm -f "$RECOVERY_FILE"
+        exit 0
+    fi
+    if rollback; then
+        say "hand-back complete"
+        rm -f "$RECOVERY_FILE" 2>/dev/null || true
+        hdr "recover: done"
+        exit 0
+    fi
+    warn "hand-back still incomplete; the record is kept for another attempt"
+    hdr "recover: failed"
+    exit 1
 }
 
 # ------------------------------------------------------------------ options ---
@@ -468,17 +601,31 @@ while (($#)); do
         --frames)       FRAMES=${2:?--frames needs a number}; shift 2 ;;
         --hold-ms)      HOLD_MS=${2:?--hold-ms needs a number}; shift 2 ;;
         --report)       REPORT_DIR=${2:?--report needs a directory}; shift 2 ;;
+        --recover)      RECOVER=1; shift ;;
         -h|--help)      usage; exit 0 ;;
         *)              usage >&2; exit 5 ;;
     esac
 done
 
 (( EUID == 0 )) || die "run as root: sudo $PROG $*" 1
-(( FRAMES > 0 )) || die "--frames must be greater than zero" 5
-(( HOLD_MS >= 0 )) || die "--hold-ms cannot be negative" 5
 
+# Bounded values are validated as text before any arithmetic touches them.
+check_uint --frames "$FRAMES" 1 10000
+FRAMES=$((10#$FRAMES))
+check_uint --hold-ms "$HOLD_MS" 0 600000
+HOLD_MS=$((10#$HOLD_MS))
+[[ -z $CONNECTOR || $CONNECTOR =~ ^[A-Za-z0-9_-]{1,32}$ ]] ||
+    die "--connector must be a connector name such as HDMI-A-1" 5
+
+WORK_DIR=$(realpath -m -- "$WORK_DIR") || die "cannot resolve $WORK_DIR" 1
+RECOVERY_FILE=$WORK_DIR/recovery
 install -d -m 0700 -o root -g root "$WORK_DIR" ||
     die "cannot create $WORK_DIR" 1
+LOG_DIR=$WORK_DIR/logs
+install -d -m 0700 -o root -g root "$LOG_DIR" ||
+    die "cannot create $LOG_DIR" 1
+
+(( RECOVER )) && recover_run
 
 # --- auto-detach -------------------------------------------------------------
 # Taking over the GPU kills every holder of the DRM nodes, kwin_wayland
@@ -508,6 +655,17 @@ fi
 if [[ -z $REPORT_DIR ]]; then
     REPORT_DIR="$SCRATCH_DIR/run-$(date +%Y%m%d-%H%M%S)"
 fi
+REPORT_DIR=$(realpath -m -- "$REPORT_DIR") || die "cannot resolve $REPORT_DIR" 1
+# The work directory holds what root executes and every root-written log; giving
+# it to the invoking user through --report would hand the test to that account.
+case $REPORT_DIR/ in
+    "$WORK_DIR"/*)  die "--report must not be inside $WORK_DIR" 5 ;;
+esac
+case $WORK_DIR/ in
+    "$REPORT_DIR"/*) die "--report must not contain $WORK_DIR" 5 ;;
+esac
+[[ $REPORT_DIR != / ]] || die "--report must not be /" 5
+
 mkdir -p "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
 # The report directory holds the evidence, so the invoking user must be able to
 # read it after the run; it never holds anything root executes.
@@ -516,7 +674,9 @@ if [[ -n ${SUDO_USER:-} && $SUDO_USER != root ]]; then
 fi
 chmod 0700 "$REPORT_DIR" || die "cannot chmod $REPORT_DIR" 1
 
-exec > >(tee -a "$REPORT_DIR/report.txt") 2>&1
+# Root writes into $LOG_DIR only; the copies reach $REPORT_DIR through publish()
+# at the end of the run.
+exec > >(tee -a "$LOG_DIR/report.txt") 2>&1
 
 trap cleanup EXIT
 trap 'exit 143' INT TERM
@@ -547,15 +707,15 @@ if (( PROBE_ONLY )); then
     PROBE_BIN=$WORK_DIR/nv_conn_probe
     # The probe only needs the UAPI drm headers; it does not link libdrm.
     gcc -O2 -Wall -Wextra -o "$PROBE_BIN" "$TOOLS_DIR/nv_conn_probe.c" \
-        2>"$REPORT_DIR/probe-build.log" ||
-        die "nv_conn_probe build failed, see $REPORT_DIR/probe-build.log" 5
-    timeout 30 "$PROBE_BIN" --card "$CARD" 2>&1 | tee "$REPORT_DIR/probe-mask.txt"
+        2>"$LOG_DIR/probe-build.log" ||
+        die "nv_conn_probe build failed, see probe-build.log in the report" 5
+    timeout 30 "$PROBE_BIN" --card "$CARD" 2>&1 | tee "$LOG_DIR/probe-mask.txt"
     prc=${PIPESTATUS[0]}
     if (( prc != 0 )); then
-        printf 'probe=fail:%d\n' "$prc" >>"$REPORT_DIR/verdict.txt"
-        die "display-mask probe failed (exit $prc), see $REPORT_DIR/probe-mask.txt" 1
+        printf 'probe=fail:%d\n' "$prc" >>"$LOG_DIR/verdict.txt"
+        die "display-mask probe failed (exit $prc), see probe-mask.txt in the report" 1
     fi
-    printf 'probe=pass\n' >>"$REPORT_DIR/verdict.txt"
+    printf 'probe=pass\n' >>"$LOG_DIR/verdict.txt"
     hdr "probe-only: done"
     exit 0
 fi
@@ -565,43 +725,65 @@ hdr "stage 1: KMS modeset and page flips"
 HELPER=$WORK_DIR/kms-scanout
 # shellcheck disable=SC2046
 gcc -O2 -Wall -Wextra -o "$HELPER" "$TOOLS_DIR/kms-scanout.c" \
-    $(pkg-config --cflags --libs libdrm) 2>"$REPORT_DIR/build.log" ||
-    die "kms-scanout build failed, see $REPORT_DIR/build.log" 5
+    $(pkg-config --cflags --libs libdrm) 2>"$LOG_DIR/build.log" ||
+    die "kms-scanout build failed, see build.log in the report" 5
 
 # The connector dump and the flips are bounded separately: a helper that hangs
 # while enumerating must not consume the flip budget, and vice versa.
-if ! timeout 30 "$HELPER" --card "$CARD" --list >"$REPORT_DIR/connectors.txt" 2>&1; then
-    die "connector enumeration failed or timed out, see $REPORT_DIR/connectors.txt" 5
+if ! timeout 30 "$HELPER" --card "$CARD" --list >"$LOG_DIR/connectors.txt" 2>&1; then
+    die "connector enumeration failed or timed out, see connectors.txt in the report" 5
 fi
-say "  connectors: $(grep -c '^CONNECTOR' "$REPORT_DIR/connectors.txt" 2>/dev/null || true), connected: $(grep -c '^CONNECTOR .* connected' "$REPORT_DIR/connectors.txt" 2>/dev/null || true)"
+say "  connectors: $(grep -c '^CONNECTOR' "$LOG_DIR/connectors.txt" 2>/dev/null || true), connected: $(grep -c '^CONNECTOR .* connected' "$LOG_DIR/connectors.txt" 2>/dev/null || true)"
 
 stage1_cmd=(timeout 60 "$HELPER" --card "$CARD" --frames "$FRAMES" --hold-ms "$HOLD_MS")
 [[ -n $CONNECTOR ]] && stage1_cmd+=(--connector "$CONNECTOR")
-dmesg_before=$(dmesg 2>/dev/null | wc -l)
-"${stage1_cmd[@]}" 2>&1 | tee "$REPORT_DIR/stage1.log"
+
+# The kernel log is the only honest evidence for the commits, so the window it
+# is read through is pinned by content, not by a line count: a rotation between
+# the two reads would otherwise make `tail -n +N` start in the middle of older
+# records and report a clean run that was never checked.
+DMESG_BEFORE=$LOG_DIR/dmesg-before.txt
+dmesg >"$DMESG_BEFORE" 2>/dev/null ||
+    die "cannot read the kernel log (dmesg) before the run" 6
+dmesg_before=$(wc -l <"$DMESG_BEFORE")
+dmesg_mark=$(tail -n 1 "$DMESG_BEFORE")
+
+"${stage1_cmd[@]}" 2>&1 | tee "$LOG_DIR/stage1.log"
 s1=${PIPESTATUS[0]}
 
 if [[ -r /sys/kernel/debug/dri/0/state ]]; then
-    cat /sys/kernel/debug/dri/0/state >"$REPORT_DIR/drm-state.txt" 2>/dev/null || true
+    cat /sys/kernel/debug/dri/0/state >"$LOG_DIR/drm-state.txt" 2>/dev/null || true
 fi
-dmesg | tail -n 150 >"$REPORT_DIR/dmesg.txt" 2>/dev/null || true
+
+DMESG_AFTER=$LOG_DIR/dmesg-after.txt
+dmesg >"$DMESG_AFTER" 2>/dev/null ||
+    die "cannot read the kernel log (dmesg) after the run; the flips cannot be attributed" 6
+tail -n 150 "$DMESG_AFTER" >"$LOG_DIR/dmesg.txt" 2>/dev/null || true
+
+if (( $(wc -l <"$DMESG_AFTER") < dmesg_before )) ||
+   [[ $(sed -n "${dmesg_before}p" "$DMESG_AFTER") != "$dmesg_mark" ]]; then
+    printf 'stage1=fail:log-rotated\n' >>"$LOG_DIR/verdict.txt"
+    die "the kernel log rotated or lost records during the run; the flips cannot be attributed" 6
+fi
 
 # The helper reports flips as done even when the display engine rejects the
 # commit (atomic_flush does not propagate commit_head errors), so the kernel log
-# is the only honest evidence that scanout was programmed.
-commit_fail=$(dmesg 2>/dev/null | tail -n +$((dmesg_before + 1)) |
-    grep -c 'flip commit failed' || true)
-say "  flip commit errors in dmesg: $commit_fail"
+# is the only honest evidence that scanout was programmed. A teardown that could
+# not take the test pattern off the CRTC counts as a failed run too: it leaves a
+# scanout behind that the next compositor would inherit.
+commit_fail=$(tail -n +$((dmesg_before + 1)) "$DMESG_AFTER" |
+    grep -cE 'flip commit failed|disable commit failed' || true)
+say "  commit errors in dmesg (flip + disable): $commit_fail"
 
 if (( s1 != 0 )); then
-    printf 'stage1=fail:%d\n' "$s1" >>"$REPORT_DIR/verdict.txt"
-    die "stage 1 failed (exit $s1), see $REPORT_DIR/stage1.log" 1
+    printf 'stage1=fail:%d\n' "$s1" >>"$LOG_DIR/verdict.txt"
+    die "stage 1 failed (exit $s1), see stage1.log in the report" 1
 fi
 if (( commit_fail > 0 )); then
-    printf 'stage1=fail:commit-ebusy\n' >>"$REPORT_DIR/verdict.txt"
-    die "stage 1: display commits were rejected ($commit_fail EBUSY), scanout not programmed" 1
+    printf 'stage1=fail:commit-ebusy\n' >>"$LOG_DIR/verdict.txt"
+    die "stage 1: display commits were rejected ($commit_fail), scanout not programmed" 1
 fi
-printf 'stage1=pass\n' >>"$REPORT_DIR/verdict.txt"
+printf 'stage1=pass\n' >>"$LOG_DIR/verdict.txt"
 
 hdr "done"
 say "verdict:   $REPORT_DIR/verdict.txt"

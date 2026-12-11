@@ -10,6 +10,7 @@
  *   3  atomic commit rejected
  *   4  page-flip event timed out
  *   5  setup error (card, dumb buffer, framebuffer, plane lookup)
+ *   6  the test pattern could not be taken off the CRTC again
  */
 #define _GNU_SOURCE
 
@@ -591,11 +592,25 @@ out:
     if (did_modeset) {
         drmModeAtomicReq *req = drmModeAtomicAlloc();
 
-        if (req) {
+        if (!req) {
+            /* Leaving the test pattern on the CRTC is a failed run, not a
+             * cosmetic detail: a later KWin start would inherit a scanout this
+             * helper owns, and the reported pass would hide it. */
+            fputs("disable commit failed: no atomic request to clear the CRTC\n",
+                  stderr);
+            if (rc == 0)
+                rc = 6;
+        } else {
             drmModeAtomicAddProperty(req, plane_id, plane_fb_prop, 0);
             drmModeAtomicAddProperty(req, crtc_id, crtc_active_prop, 0);
             drmModeAtomicAddProperty(req, conn_id, conn_crtc_prop, 0);
-            drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+            if (drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL)) {
+                int err = errno;
+
+                fprintf(stderr, "disable commit failed: %s\n", strerror(err));
+                if (rc == 0)
+                    rc = 6;
+            }
             drmModeAtomicFree(req);
         }
     }
