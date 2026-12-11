@@ -29,7 +29,8 @@ use crate::gpu::display_kms::{
     NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING_BASE, NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING_BASE,
 };
 use crate::gpu::dp_aux::{
-    dp_aux_read_arch, dp_aux_write_arch, is_cr_done, is_link_trained, DpAuxArch,
+    dp_aux_read_arch, dp_aux_write_arch, dp_aux_write_arch_tracked, is_cr_done, is_link_trained,
+    DpAuxArch,
 };
 use crate::gpu::nvdisp_instmem::{self, read32_checked, InstMemTarget};
 use crate::gpu::registers::RegisterIo;
@@ -164,6 +165,13 @@ pub const FE_SW_HEAD_CLK_CAP_DEFAULT: u32 = 0x0000_0085;
 pub const NV_PDISP_FE_SW_SOR_CLK_CAP_BASE: u32 = 0x0064_0608;
 pub const FE_SW_SOR_CLK_CAP_DEFAULT: u32 = 0x003c_0036;
 pub const NV_PDISP_RG_HEAD_CLK_CAP_BASE: u32 = 0x0061_63c0;
+/// `NV_PDISP_RG_STATUS(head)` (`0x61630C + head * 0x800`, `[BIN-580]` `_nv024334rm`).
+pub const NV_PDISP_RG_STATUS_BASE: u32 = 0x0061_630c;
+/// `NV_PDISP_RG_STATUS_VBLNK` (bit 21, `[BIN-580]` `_nv024334rm+0xc6`).
+pub const RG_STATUS_VBLNK: u32 = 1 << 21;
+/// `NV_PDISP_RG_DPCA(head)` (`0x616340 + head * 0x800`, `[BIN-580]` `_nv024334rm`, `_nv040146rm`):
+/// `[15:0]` current scanline (`LINE_CNT`), `[31:16]` frame counter (`FRM_CNT`).
+pub const NV_PDISP_RG_DPCA_BASE: u32 = 0x0061_6340;
 
 // ============================================================================
 // 3. Channel Control, Status, Pushbuffer & Exception Registers (`[BIN-580]`)
@@ -925,6 +933,39 @@ pub fn is_channel_idle(
     }
 }
 
+/// Writes `EXCEPT_RESTART_SKIP_TRIGGER` (`0x9000_0000`) for `channel_num`
+/// (`0..=MAX_EXCEPT_CHANNEL_INDEX`) and polls `EXCEPT_RESTART_TRIGGER` until cleared,
+/// without modifying `EVT_STAT_EXC_*`.
+///
+/// Any non-`NV_ERR_GPU_IS_LOST` poll/read error *after* the `SKIP` trigger write succeeded is
+/// reported as `Err(NV_ERR_TIMEOUT)` (submitted-but-unconfirmed) so callers never re-issue a
+/// second `EXCEPT_RESTART_SKIP_TRIGGER` to a channel that may already have resumed.
+pub fn retry_channel_exception_restart(
+    io: &mut impl RegisterIo,
+    channel_num: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    if channel_num > MAX_EXCEPT_CHANNEL_INDEX {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let off = channel_num * NV_PDISP_FE_EXCEPT_STRIDE;
+    io.write32(NV_PDISP_FE_EXCEPT_BASE + off, EXCEPT_RESTART_SKIP_TRIGGER)?;
+    if let Err(st) = poll_mask_eq(
+        io,
+        NV_PDISP_FE_EXCEPT_BASE + off,
+        EXCEPT_RESTART_TRIGGER,
+        0,
+        delay_us,
+    ) {
+        return Err(if st == NV_ERR_GPU_IS_LOST {
+            NV_ERR_GPU_IS_LOST
+        } else {
+            NV_ERR_TIMEOUT
+        });
+    }
+    Ok(())
+}
+
 /// Captures exception diagnostics from `NV_PDISP_FE_EXCEPT/ARG/ERR(chn)` (`0x611020 + i*12`),
 /// W1C clears `EVT_STAT_EXC_*`, and restarts the channel with `SKIP` (`0x9000_0000`, `_nv023380rm`).
 pub fn clear_channel_exception(
@@ -952,19 +993,7 @@ pub fn clear_channel_exception(
         }
     }
 
-    let restart_error = io
-        .write32(NV_PDISP_FE_EXCEPT_BASE + off, EXCEPT_RESTART_SKIP_TRIGGER)
-        .and_then(|()| {
-            poll_mask_eq(
-                io,
-                NV_PDISP_FE_EXCEPT_BASE + off,
-                EXCEPT_RESTART_TRIGGER,
-                0,
-                delay_us,
-            )
-            .map(|_| ())
-        })
-        .err();
+    let restart_error = retry_channel_exception_restart(io, chn, delay_us).err();
 
     Ok(ChannelExceptionInfo {
         channel_num: chn,
@@ -1027,6 +1056,9 @@ pub struct PdispIntrStatus {
     pub head_errors: [u32; GV100_MAX_HEADS],
     pub fe_err_addr: u32,
     pub or_mask: u32,
+    /// `true` when at least one hardware interrupt status bit (head timing, exceptions,
+    /// supervisor/control, disp/FP16/head errors, awaken, or OR) was W1C-acknowledged.
+    pub any_acked: bool,
     /// Non-`None` when a register error occurred *after* at least one hardware event had
     /// already been W1C-acknowledged; all acknowledged work is preserved in the fields above.
     pub partial_error: Option<NvStatus>,
@@ -1257,12 +1289,14 @@ pub fn read_and_ack_pdisp_intr(
 
     if let Err(e) = collect_pdisp_intr_events(io, disp, heads, &mut out, &mut any_acked) {
         if any_acked {
+            out.any_acked = true;
             out.partial_error = Some(e);
             return Ok(out);
         }
         return Err(e);
     }
 
+    out.any_acked = any_acked;
     Ok(out)
 }
 
@@ -1554,6 +1588,17 @@ pub enum DpLinkRate {
 }
 
 impl DpLinkRate {
+    #[inline]
+    pub const fn from_dpcd_bw(code: u8) -> Option<Self> {
+        match code {
+            0x06 => Some(Self::Rbr),
+            0x0a => Some(Self::Hbr),
+            0x14 => Some(Self::Hbr2),
+            0x1e => Some(Self::Hbr3),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub const fn code(self) -> u8 {
         self as u8
@@ -2575,14 +2620,24 @@ fn exit_dp_training_patterns(
     }
 }
 
-/// Structured failure outcome for [`train_dp_link_v0300_checked`], distinguishing a clean
-/// abort (training patterns exited and newly enabled source state unwound) from an unconfirmed
-/// cleanup where sink training patterns or newly enabled source link state may remain active.
+/// Structured failure outcome for [`train_dp_link_v0300_checked`], distinguishing:
+/// - [`Self::Clean`]: aborted before modifying sink DPCD link config (`0x00100`/`0x00101`) with
+///   source setup cleanly unwound (a pre-existing active link remains untouched),
+/// - [`Self::SinkLinkModified`]: sink DPCD `0x00100`/`0x00101` was written (or may have been
+///   written on timeout) before CR/EQ failed, while training-pattern exit and source unwind both
+///   succeeded (safe to retry/fall back, but any previous active route is no longer valid and
+///   must be marked untrained unless a subsequent training succeeds),
+/// - [`Self::CleanupFailed`]: exiting training patterns or unwinding source setup failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DpTrainError {
-    /// Parameter validation failed, failure occurred before enabling source link state, or
-    /// failure occurred and pattern exit (when entered) + source unwind were both confirmed.
+    /// Parameter validation failed, or failure occurred before writing sink DPCD `0x00100`/`0x00101`
+    /// and any modified source setup was cleanly unwound.
     Clean(NvStatus),
+    /// Training failed after sink DPCD `0x00100`/`0x00101` was written (or timed out), while
+    /// pattern exit (when entered) and source unwind were both confirmed. Callers may attempt a
+    /// fallback rate, but must NOT treat a previously trained link as still usable if no
+    /// subsequent training succeeds.
+    SinkLinkModified(NvStatus),
     /// Training or bring-up failed with `train_err`, AND exiting training patterns or unwinding
     /// newly enabled source state failed with `cleanup_err`.
     CleanupFailed {
@@ -2598,7 +2653,7 @@ impl DpTrainError {
     #[inline]
     pub const fn into_status(self) -> NvStatus {
         match self {
-            Self::Clean(e) => e,
+            Self::Clean(e) | Self::SinkLinkModified(e) => e,
             Self::CleanupFailed {
                 train_err,
                 cleanup_err,
@@ -2617,13 +2672,38 @@ impl DpTrainError {
 struct DpSourceSetupTrack {
     prev_pad: Option<u32>,
     prev_linkctl: Option<u32>,
+    prev_spare: Option<u32>,
+    prev_clk_sor: Option<u32>,
 }
 
 impl DpSourceSetupTrack {
     #[inline]
     const fn has_changes(&self) -> bool {
-        self.prev_pad.is_some() || self.prev_linkctl.is_some()
+        self.prev_pad.is_some()
+            || self.prev_linkctl.is_some()
+            || self.prev_spare.is_some()
+            || self.prev_clk_sor.is_some()
     }
+}
+
+fn restore_dp_reg(
+    io: &mut impl RegisterIo,
+    reg: u32,
+    prev: Option<u32>,
+    first_err: &mut Option<NvStatus>,
+) -> Result<(), NvStatus> {
+    if let Some(v) = prev {
+        match io.write32(reg, v) {
+            Ok(()) => {}
+            Err(NV_ERR_GPU_IS_LOST) => return Err(NV_ERR_GPU_IS_LOST),
+            Err(e) => {
+                if first_err.is_none() {
+                    *first_err = Some(e);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn unwind_dp_source_setup(
@@ -2635,26 +2715,30 @@ fn unwind_dp_source_setup(
     let j_off = u32::from(params.sublink) * NV_PDISP_SOR_SUBLINK_STRIDE;
     let mut first_err: Option<NvStatus> = None;
 
-    if let Some(prev_linkctl) = track.prev_linkctl {
-        let lc_reg = NV_PDISP_SOR_DP_LINKCTL_BASE + s_off + j_off;
-        match io.write32(lc_reg, prev_linkctl) {
-            Ok(()) => {}
-            Err(NV_ERR_GPU_IS_LOST) => return Err(NV_ERR_GPU_IS_LOST),
-            Err(e) => first_err = Some(e),
-        }
-    }
-    if let Some(prev_pad) = track.prev_pad {
-        let pad_reg = NV_PDISP_SOR_DP_PADCTL_BASE + s_off + j_off;
-        match io.write32(pad_reg, prev_pad) {
-            Ok(()) => {}
-            Err(NV_ERR_GPU_IS_LOST) => return Err(NV_ERR_GPU_IS_LOST),
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-    }
+    restore_dp_reg(
+        io,
+        NV_PDISP_SOR_DP_LINKCTL_BASE + s_off + j_off,
+        track.prev_linkctl,
+        &mut first_err,
+    )?;
+    restore_dp_reg(
+        io,
+        NV_PDISP_FE_CMGR_CLK_SOR_BASE + s_off,
+        track.prev_clk_sor,
+        &mut first_err,
+    )?;
+    restore_dp_reg(
+        io,
+        NV_PDISP_SOR_DP_PADCTL_BASE + s_off + j_off,
+        track.prev_pad,
+        &mut first_err,
+    )?;
+    restore_dp_reg(
+        io,
+        NV_PDISP_SOR_DP_SPARE_BASE + s_off + j_off,
+        track.prev_spare,
+        &mut first_err,
+    )?;
     match first_err {
         None => Ok(()),
         Some(e) => Err(e),
@@ -2666,11 +2750,12 @@ fn finish_dp_train_failure(
     params: &DpTrainParams,
     track: &DpSourceSetupTrack,
     exit_patterns: bool,
+    sink_link_modified: bool,
     train_err: NvStatus,
     delay_us: &mut impl FnMut(u32),
 ) -> DpTrainError {
     if train_err == NV_ERR_GPU_IS_LOST {
-        return if exit_patterns || track.has_changes() {
+        return if exit_patterns || sink_link_modified || track.has_changes() {
             DpTrainError::CleanupFailed {
                 train_err: NV_ERR_GPU_IS_LOST,
                 cleanup_err: NV_ERR_GPU_IS_LOST,
@@ -2692,7 +2777,13 @@ fn finish_dp_train_failure(
     }
     let unwind_res = unwind_dp_source_setup(io, params, track);
     match (exit_res, unwind_res) {
-        (Ok(()), Ok(())) => DpTrainError::Clean(train_err),
+        (Ok(()), Ok(())) => {
+            if sink_link_modified {
+                DpTrainError::SinkLinkModified(train_err)
+            } else {
+                DpTrainError::Clean(train_err)
+            }
+        }
         (_, Err(NV_ERR_GPU_IS_LOST)) => DpTrainError::CleanupFailed {
             train_err,
             cleanup_err: NV_ERR_GPU_IS_LOST,
@@ -2734,50 +2825,50 @@ pub fn train_dp_link_v0300_checked(
         (spare & !SOR_DP_SPARE_PANEL_INTERNAL) | SOR_DP_SPARE_SEQ_ENABLE,
     )
     .map_err(DpTrainError::Clean)?;
+    track.prev_spare = Some(spare);
 
-    let pad_reg = NV_PDISP_SOR_DP_PADCTL_BASE + s_off + j_off;
-    let prev_pad = read32_checked(io, pad_reg).map_err(DpTrainError::Clean)?;
-    io.write32(
-        pad_reg,
-        (prev_pad & !0xf) | lane_mask | SOR_DP_PADCTL_TX_PU_ENABLE,
-    )
-    .map_err(DpTrainError::Clean)?;
-    track.prev_pad = Some(prev_pad);
+    let setup_res: Result<(), NvStatus> = (|| {
+        let pad_reg = NV_PDISP_SOR_DP_PADCTL_BASE + s_off + j_off;
+        let prev_pad = read32_checked(io, pad_reg)?;
+        io.write32(
+            pad_reg,
+            (prev_pad & !0xf) | lane_mask | SOR_DP_PADCTL_TX_PU_ENABLE,
+        )?;
+        track.prev_pad = Some(prev_pad);
 
-    match sor_lane_sequencer_v0300(io, params.sor, true, 0, delay_us)
-        .and_then(|()| {
-            // Program source CMGR SOR link speed (`FE_CMGR_CLK_SOR[22:18]`) to match
-            // `params.link_rate` before locking the SOR PLL and training the sink.
-            let clk_sor_reg = NV_PDISP_FE_CMGR_CLK_SOR_BASE + s_off;
-            let cur_clk_sor = read32_checked(io, clk_sor_reg)?;
-            let next_clk_sor =
-                (cur_clk_sor & !(0x1f << 18)) | (u32::from(params.link_rate.code()) << 18);
-            io.write32(clk_sor_reg, next_clk_sor)
-        })
-        .and_then(|()| sor_init_pll_and_wait_lock_v0300(io, params.sor, params.sublink, delay_us))
-        .and_then(|()| {
-            let linkctl_reg = NV_PDISP_SOR_DP_LINKCTL_BASE + s_off + j_off;
-            let prev_linkctl = read32_checked(io, linkctl_reg)?;
-            let linkctl = SOR_DP_LINKCTL_ENABLE
-                | if params.enhanced_framing {
-                    SOR_DP_LINKCTL_ENHANCEDFRAME
-                } else {
-                    0
-                }
-                | (lane_mask << SOR_DP_LINKCTL_LANECOUNT_SHIFT);
-            io.write32(linkctl_reg, linkctl)?;
-            Ok(prev_linkctl)
-        }) {
-        Ok(prev_linkctl) => track.prev_linkctl = Some(prev_linkctl),
-        Err(e) => {
-            return Err(finish_dp_train_failure(
-                io, params, &track, false, e, delay_us,
-            ));
-        }
+        sor_lane_sequencer_v0300(io, params.sor, true, 0, delay_us)?;
+        // Program source CMGR SOR link speed (`FE_CMGR_CLK_SOR[22:18]`) to match
+        // `params.link_rate` before locking the SOR PLL and training the sink.
+        let clk_sor_reg = NV_PDISP_FE_CMGR_CLK_SOR_BASE + s_off;
+        let cur_clk_sor = read32_checked(io, clk_sor_reg)?;
+        let next_clk_sor =
+            (cur_clk_sor & !(0x1f << 18)) | (u32::from(params.link_rate.code()) << 18);
+        io.write32(clk_sor_reg, next_clk_sor)?;
+        track.prev_clk_sor = Some(cur_clk_sor);
+
+        sor_init_pll_and_wait_lock_v0300(io, params.sor, params.sublink, delay_us)?;
+        let linkctl_reg = NV_PDISP_SOR_DP_LINKCTL_BASE + s_off + j_off;
+        let prev_linkctl = read32_checked(io, linkctl_reg)?;
+        let linkctl = SOR_DP_LINKCTL_ENABLE
+            | if params.enhanced_framing {
+                SOR_DP_LINKCTL_ENHANCEDFRAME
+            } else {
+                0
+            }
+            | (lane_mask << SOR_DP_LINKCTL_LANECOUNT_SHIFT);
+        io.write32(linkctl_reg, linkctl)?;
+        track.prev_linkctl = Some(prev_linkctl);
+        Ok(())
+    })();
+    if let Err(e) = setup_res {
+        return Err(finish_dp_train_failure(
+            io, params, &track, false, false, e, delay_us,
+        ));
     }
 
     // 2. Wake DP sink (D0), read receiver DPCD_REV (`0x00000`) & TRAINING_AUX_RD_INTERVAL
     //    (`0x0000E`), and write LINK_BW_SET + LANE_COUNT_SET.
+    let mut sink_link_modified = false;
     let (cr_wait_us, eq_wait_us) = match dp_aux_write_arch(
         io,
         params.aux_arch,
@@ -2800,14 +2891,24 @@ pub fn train_dp_link_v0300_checked(
             return Err(NV_ERR_INVALID_DATA);
         }
         let lane_cfg = params.lane_count | if params.enhanced_framing { 0x80 } else { 0 };
-        dp_aux_write_arch(
+        match dp_aux_write_arch_tracked(
             io,
             params.aux_arch,
             params.aux_port,
             0x00100,
             &[params.link_rate.code(), lane_cfg],
             delay_us,
-        )?;
+        ) {
+            Ok(_) => {
+                sink_link_modified = true;
+            }
+            Err(e) => {
+                if e.may_have_modified_sink() {
+                    sink_link_modified = true;
+                }
+                return Err(e.status);
+            }
+        }
         Ok((
             dp_cr_wait_us(dpcd_caps[0], dpcd_caps[0x0e]),
             dp_eq_wait_us(dpcd_caps[0x0e]),
@@ -2816,7 +2917,13 @@ pub fn train_dp_link_v0300_checked(
         Ok(waits) => waits,
         Err(e) => {
             return Err(finish_dp_train_failure(
-                io, params, &track, false, e, delay_us,
+                io,
+                params,
+                &track,
+                false,
+                sink_link_modified,
+                e,
+                delay_us,
             ));
         }
     };
@@ -2841,7 +2948,7 @@ pub fn train_dp_link_v0300_checked(
             }
         },
         Err(train_err) => Err(finish_dp_train_failure(
-            io, params, &track, true, train_err, delay_us,
+            io, params, &track, true, true, train_err, delay_us,
         )),
     }
 }
@@ -2973,28 +3080,37 @@ const fn is_tmds_protocol(proto: u32) -> bool {
 }
 
 /// Reads `NV_PDISP_FE_SUPERVISOR_MAIN` (`0x6107A8`), `SUPERVISOR_HEAD(h)` (`0x6107AC+h*4`),
-/// and Core ASSY (`0x680000+M`) / ARMED (`0x688000+M`) pclk, raster, cursor, window, and SOR routing.
-pub fn read_supervisor_state(
+/// and Core ASSY (`0x680000+M`) / ARMED (`0x688000+M`) pclk, raster, cursor, window, and SOR
+/// routing directly into `state` without placing a `SupervisorState` copy on the stack.
+#[inline(never)]
+pub fn read_supervisor_state_into(
     io: &mut impl RegisterIo,
     num_heads: u8,
     num_sors: u8,
     num_windows: u8,
-) -> Result<SupervisorState, NvStatus> {
+    state: &mut SupervisorState,
+) -> Result<(), NvStatus> {
     let nh = usize::from(num_heads).min(GV100_MAX_HEADS);
     let ns = usize::from(num_sors).min(GV100_MAX_SORS);
     let nw = usize::from(num_windows).min(GV100_MAX_WINDOWS);
 
     let main_raw = read32_checked(io, NV_PDISP_FE_SUPERVISOR_MAIN)?;
-    let mut state = SupervisorState {
-        main_raw,
-        mode_switch: (main_raw & SUPERVISOR_MAIN_MODE_SWITCH) != 0,
-        num_heads: nh as u8,
-        num_sors: ns as u8,
-        num_windows: nw as u8,
-        assy_win_owner: [WIN_OWNER_NONE as u8; GV100_MAX_WINDOWS],
-        armed_win_owner: [WIN_OWNER_NONE as u8; GV100_MAX_WINDOWS],
-        ..SupervisorState::default()
-    };
+    state.main_raw = main_raw;
+    state.mode_switch = (main_raw & SUPERVISOR_MAIN_MODE_SWITCH) != 0;
+    state.num_heads = nh as u8;
+    state.num_sors = ns as u8;
+    state.num_windows = nw as u8;
+    for slot in state.heads.iter_mut() {
+        *slot = SupervisorHeadState::default();
+    }
+    for s in 0..GV100_MAX_SORS {
+        state.assy_sor_ctrl[s] = 0;
+        state.armed_sor_ctrl[s] = 0;
+    }
+    for w in 0..GV100_MAX_WINDOWS {
+        state.assy_win_owner[w] = WIN_OWNER_NONE as u8;
+        state.armed_win_owner[w] = WIN_OWNER_NONE as u8;
+    }
 
     for (h, head_slot) in state.heads.iter_mut().enumerate().take(nh) {
         let hb = nvdisp_pushbuf::head_base(false, h as u32);
@@ -3007,20 +3123,18 @@ pub fn read_supervisor_state(
         let armed_raster = read32_checked(io, CORE_ARMED_BASE + hb + HEAD_SET_RASTER_SIZE)?;
         let assy_curs = read32_checked(io, CORE_ASSY_BASE + hb + HEAD_SET_CONTROL_CURSOR)?;
 
-        *head_slot = SupervisorHeadState {
-            sv_head_raw: sv_h,
-            assy_pclk_hz: assy_pclk,
-            armed_pclk_hz: armed_pclk,
-            assy_raster_w: (assy_raster & 0x7fff) as u16,
-            assy_raster_h: ((assy_raster >> 16) & 0x7fff) as u16,
-            armed_raster_w: (armed_raster & 0x7fff) as u16,
-            armed_raster_h: ((armed_raster >> 16) & 0x7fff) as u16,
-            assy_cursor_enabled: (assy_curs & 0x8000_0000) != 0,
-            assy_sor_mask: 0,
-            armed_sor_mask: 0,
-            assy_sor_protocol: 0,
-            armed_sor_protocol: 0,
-        };
+        head_slot.sv_head_raw = sv_h;
+        head_slot.assy_pclk_hz = assy_pclk;
+        head_slot.armed_pclk_hz = armed_pclk;
+        head_slot.assy_raster_w = (assy_raster & 0x7fff) as u16;
+        head_slot.assy_raster_h = ((assy_raster >> 16) & 0x7fff) as u16;
+        head_slot.armed_raster_w = (armed_raster & 0x7fff) as u16;
+        head_slot.armed_raster_h = ((armed_raster >> 16) & 0x7fff) as u16;
+        head_slot.assy_cursor_enabled = (assy_curs & 0x8000_0000) != 0;
+        head_slot.assy_sor_mask = 0;
+        head_slot.armed_sor_mask = 0;
+        head_slot.assy_sor_protocol = 0;
+        head_slot.armed_sor_protocol = 0;
     }
 
     for s in 0..ns {
@@ -3052,6 +3166,19 @@ pub fn read_supervisor_state(
         state.armed_win_owner[w] = (read32_checked(io, CORE_ARMED_BASE + off)? & 0xf) as u8;
     }
 
+    Ok(())
+}
+
+/// Reads `NV_PDISP_FE_SUPERVISOR_MAIN` (`0x6107A8`), `SUPERVISOR_HEAD(h)` (`0x6107AC+h*4`),
+/// and Core ASSY (`0x680000+M`) / ARMED (`0x688000+M`) pclk, raster, cursor, window, and SOR routing.
+pub fn read_supervisor_state(
+    io: &mut impl RegisterIo,
+    num_heads: u8,
+    num_sors: u8,
+    num_windows: u8,
+) -> Result<SupervisorState, NvStatus> {
+    let mut state = SupervisorState::default();
+    read_supervisor_state_into(io, num_heads, num_sors, num_windows, &mut state)?;
     Ok(state)
 }
 
@@ -3130,38 +3257,24 @@ pub fn handle_sv1(
     restart_supervisor(io, delay_us)
 }
 
-/// Handles `SV2` (Heads Blanked): validates all requested SOR protocols, pad-link ownership,
-/// DP head uniqueness, DP SST link capacity, HDMI SCDC state, active DP SOR retarget rules,
-/// and IHUB mempool capacity upfront before touching hardware; programs VPLL (with
-/// `VPLL_CFG2[11]` all-head errata clear), tears down all detaching/replaced SOR routes BEFORE
-/// enabling replacements, configures CMGR crossbar + SOR clocks/engines + IHUB pools/watermarks,
-/// and restarts supervisor so HW latches ASSY -> ARMED and unblanks heads.
-///
-/// **DP SOR ownership & retarget contract**:
-/// - Every active DP SOR owner mask must select exactly one head (`assy_owners.count_ones() == 1`,
-///   unique across DP routes); multi-head DP masks or duplicate DP heads are rejected upfront with
-///   `NvStatus::INVALID_ARGUMENT`.
-/// - An active DP SOR cannot be retargeted in-place to a different DP head or DP sublink
-///   (`armed_owners != assy_owners || armed_proto != assy_proto`) because SV2 does not run DP link
-///   training; callers must detach the SOR (`assy_owners == 0`) before re-attaching and retraining
-///   it. In-place DP retargets are rejected upfront with `NvStatus::STATE_IN_USE`.
-pub fn handle_sv2(
-    io: &mut impl RegisterIo,
+/// Pure upfront validation of an SV2 supervisor state & route context shared between
+/// pre-SCDC kernel callers (`check_hdmi_scdc = false`, before mutating sink SCDC over I2C)
+/// and [`handle_sv2`] (`check_hdmi_scdc = true`, reusing the computed [`IhubPlanV0300`]):
+/// - Rejects invalid detaching-route pad links or out-of-range armed DP heads.
+/// - Rejects unsupported attached protocols (e.g. LVDS code `0x0`).
+/// - Rejects multi-head DP SOR owner masks, out-of-range or colliding active pad links,
+///   duplicate DP head routes, in-place active DP SOR retargets, over-capacity DP SST streams,
+///   unsolvable VPLL pixel clocks, insufficient IHUB mempool capacity, and (when
+///   `check_hdmi_scdc` is true) HDMI SCDC clock mismatches.
+pub fn preflight_sv2_v0300(
     state: &SupervisorState,
     ctx: &SupervisorContext,
-    delay_us: &mut impl FnMut(u32),
-) -> Result<(), NvStatus> {
+    check_hdmi_scdc: bool,
+) -> Result<Option<IhubPlanV0300>, NvStatus> {
     let nh = usize::from(state.num_heads).min(GV100_MAX_HEADS);
     let ns = usize::from(state.num_sors).min(GV100_MAX_SORS);
     let nw = usize::from(state.num_windows).min(GV100_MAX_WINDOWS);
 
-    // 0. Upfront pure validation BEFORE writing any clocks, crossbars, or protocol registers:
-    //    - Reject unsupported attached protocols (e.g. LVDS code 0x0).
-    //    - Reject out-of-range or conflicting active pad-link assignments (while allowing reuse
-    //      of a pad released by a detaching route in the same modeset).
-    //    - Reject multiple DP routes targeting the same head formatter, in-place DP SOR
-    //      retargets without detach, over-capacity DP SST streams, HDMI SCDC mismatches,
-    //      and insufficient IHUB mempool capacity.
     let mut claimed_pads = 0u8;
     let mut claimed_dp_heads = 0u8;
     for s in 0..ns {
@@ -3223,10 +3336,17 @@ pub fn handle_sv2(
             if !dp_sst_fits_link_capacity(pclk_khz, 24, route.dp_link_rate, route.dp_lane_count) {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
-        } else if is_tmds_protocol(assy_proto) {
-            if !route.hdmi_scdc.matches_pixel_clock(pclk_khz) {
-                return Err(NV_ERR_INVALID_STATE);
-            }
+        } else if is_tmds_protocol(assy_proto)
+            && check_hdmi_scdc
+            && !route.hdmi_scdc.matches_pixel_clock(pclk_khz)
+        {
+            return Err(NV_ERR_INVALID_STATE);
+        }
+    }
+
+    for hs in state.heads.iter().take(nh) {
+        if (hs.will_change_vpll() || hs.is_attaching()) && hs.assy_pclk_khz() > 0 {
+            let _ = solve_vpll_v0300(hs.assy_pclk_khz(), VPLL_REF_XTAL_KHZ)?;
         }
     }
 
@@ -3253,6 +3373,36 @@ pub fn handle_sv2(
     } else {
         None
     };
+
+    Ok(ihub_plan)
+}
+
+/// Handles `SV2` (Heads Blanked): validates all requested SOR protocols, pad-link ownership,
+/// DP head uniqueness, DP SST link capacity, HDMI SCDC state, active DP SOR retarget rules,
+/// and IHUB mempool capacity upfront before touching hardware; programs VPLL (with
+/// `VPLL_CFG2[11]` all-head errata clear), tears down all detaching/replaced SOR routes BEFORE
+/// enabling replacements, configures CMGR crossbar + SOR clocks/engines + IHUB pools/watermarks,
+/// and restarts supervisor so HW latches ASSY -> ARMED and unblanks heads.
+///
+/// **DP SOR ownership & retarget contract**:
+/// - Every active DP SOR owner mask must select exactly one head (`assy_owners.count_ones() == 1`,
+///   unique across DP routes); multi-head DP masks or duplicate DP heads are rejected upfront with
+///   `NvStatus::INVALID_ARGUMENT`.
+/// - An active DP SOR cannot be retargeted in-place to a different DP head or DP sublink
+///   (`armed_owners != assy_owners || armed_proto != assy_proto`) because SV2 does not run DP link
+///   training; callers must detach the SOR (`assy_owners == 0`) before re-attaching and retraining
+///   it. In-place DP retargets are rejected upfront with `NvStatus::STATE_IN_USE`.
+pub fn handle_sv2(
+    io: &mut impl RegisterIo,
+    state: &SupervisorState,
+    ctx: &SupervisorContext,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let nh = usize::from(state.num_heads).min(GV100_MAX_HEADS);
+    let ns = usize::from(state.num_sors).min(GV100_MAX_SORS);
+
+    // 0. Upfront pure validation BEFORE writing any clocks, crossbars, or protocol registers.
+    let ihub_plan = preflight_sv2_v0300(state, ctx, true)?;
 
     // 1. Program VPLL for every head with WILL_CHANGE_VPLL or newly attaching.
     for h in 0..nh {
@@ -3451,6 +3601,7 @@ mod tests {
         never_lock_cr: bool,
         fail_src_none: bool,
         fail_sink_none: bool,
+        aux_100_stat_override: Option<u32>,
         dpcd_102_writes: Vec<u8>,
     }
 
@@ -3475,6 +3626,7 @@ mod tests {
                 never_lock_cr: false,
                 fail_src_none: false,
                 fail_sink_none: false,
+                aux_100_stat_override: None,
                 dpcd_102_writes: Vec::new(),
             }
         }
@@ -3513,6 +3665,10 @@ mod tests {
                                     .regs
                                     .get(&NV_PDISP_FE_CMGR_CLK_SOR_BASE)
                                     .map(|&v| (v >> 18) & 0x1f);
+                                if let Some(st) = self.aux_100_stat_override {
+                                    self.aux_stat = st;
+                                    return Ok(());
+                                }
                             }
                             if self.aux_addr == 0x00102 {
                                 let b0 = (self.aux_data_out[0] & 0xff) as u8;
@@ -4901,26 +5057,97 @@ mod tests {
             0
         );
 
-        // Retraining an already-active link preserves pre-existing SOR_DP_LINKCTL & SOR_DP_PADCTL
-        // on AUX failure rather than tearing down the active link.
+        // Retraining an already-active HBR2 link at HBR3 preserves pre-existing SOR_DP_LINKCTL,
+        // SOR_DP_PADCTL, SOR_DP_SPARE, and FE_CMGR_CLK_SOR on AUX failure rather than leaving the
+        // source clocked or configured for the failed rate.
         let active_lc = SOR_DP_LINKCTL_ENABLE
             | SOR_DP_LINKCTL_ENHANCEDFRAME
             | (0xf << SOR_DP_LINKCTL_LANECOUNT_SHIFT);
         let active_pad = SOR_DP_PADCTL_TX_PU_ENABLE | 0xf;
+        let active_spare = SOR_DP_SPARE_PANEL_INTERNAL;
+        let active_clk_sor = (u32::from(DpLinkRate::Hbr2.code()) << 18) | 0x5;
+        let retrain_hbr3 = DpTrainParams {
+            link_rate: DpLinkRate::Hbr3,
+            ..dp_params
+        };
         let mut active_io = MockBar0::new();
         active_io
             .set(NV_PDISP_SOR_DP_PLL_STATUS_BASE, SOR_DP_PLL_STATUS_LOCK)
             .set(NV_PDISP_SOR_DP_LINKCTL_BASE, active_lc)
             .set(NV_PDISP_SOR_DP_PADCTL_BASE, active_pad)
+            .set(NV_PDISP_SOR_DP_SPARE_BASE, active_spare)
+            .set(NV_PDISP_FE_CMGR_CLK_SOR_BASE, active_clk_sor)
             .set_read_only(NV_PDISP_SOR_PWR_BASE)
             .set_read_only(NV_PDISP_SOR_LANE_SEQ_CTL_BASE)
             .set(aux_base + DP_AUX_STAT, 0);
         assert_eq!(
-            train_dp_link_v0300_checked(&mut active_io, &dp_params, &mut |_| {}),
+            train_dp_link_v0300_checked(&mut active_io, &retrain_hbr3, &mut |_| {}),
             Err(DpTrainError::Clean(NV_ERR_INVALID_STATE))
         );
         assert_eq!(active_io.get(NV_PDISP_SOR_DP_LINKCTL_BASE), active_lc);
         assert_eq!(active_io.get(NV_PDISP_SOR_DP_PADCTL_BASE), active_pad);
+        assert_eq!(active_io.get(NV_PDISP_SOR_DP_SPARE_BASE), active_spare);
+        assert_eq!(active_io.get(NV_PDISP_FE_CMGR_CLK_SOR_BASE), active_clk_sor);
+
+        // When retraining an active HBR2 link at HBR3 reaches DPCD 0x100 (sink now configured for
+        // HBR3) and then fails CR/EQ, source registers & training patterns unwind cleanly, AND
+        // the error reports `SinkLinkModified` (NOT `Clean`) so callers know the old HBR2 link
+        // is no longer usable without a successful fallback/retrain.
+        let mut post_dpcd_fail = MockDpTrainIo::new(0);
+        post_dpcd_fail.never_lock_cr = true;
+        post_dpcd_fail
+            .bar0
+            .set(NV_PDISP_SOR_DP_LINKCTL_BASE, active_lc)
+            .set(NV_PDISP_SOR_DP_PADCTL_BASE, active_pad)
+            .set(NV_PDISP_SOR_DP_SPARE_BASE, active_spare)
+            .set(NV_PDISP_FE_CMGR_CLK_SOR_BASE, active_clk_sor);
+        assert_eq!(
+            train_dp_link_v0300_checked(&mut post_dpcd_fail, &retrain_hbr3, &mut |_| {}),
+            Err(DpTrainError::SinkLinkModified(NV_ERR_INVALID_DATA))
+        );
+        // Sink received HBR3 (0x1e) at DPCD 0x100 while training patterns exited cleanly (0x00)
+        // and source registers unwound so a fallback train at HBR2 can proceed cleanly.
+        assert_eq!(
+            post_dpcd_fail.dpcd.get(&0x100),
+            Some(&DpLinkRate::Hbr3.code())
+        );
+        assert_eq!(post_dpcd_fail.dpcd_102_writes.last(), Some(&0x00));
+        assert_eq!(
+            post_dpcd_fail.bar0.get(NV_PDISP_FE_CMGR_CLK_SOR_BASE),
+            active_clk_sor
+        );
+        // Fallback train at HBR2 succeeds cleanly after cleanup and re-syncs DPCD 0x100.
+        post_dpcd_fail.never_lock_cr = false;
+        let fallback = train_dp_link_v0300_checked(&mut post_dpcd_fail, &dp_params, &mut |_| {})
+            .expect("fallback HBR2 train must succeed after SinkLinkModified cleanup");
+        assert_eq!(fallback.link_rate, DpLinkRate::Hbr2);
+        assert_eq!(
+            post_dpcd_fail.dpcd.get(&0x100),
+            Some(&DpLinkRate::Hbr2.code())
+        );
+
+        // Post-submission AUX error bits (RX_ERROR -> NV_ERR_INVALID_DATA after TRANSACTREQ) on
+        // DPCD 0x100 write MUST classify as `SinkLinkModified`, whereas a clean zero-byte NACK
+        // (`REPLY_NACK << 16`, `M == 0`) confirms rejection and stays `Clean`.
+        let mut post_submit_err = MockDpTrainIo::new(0);
+        post_submit_err.aux_100_stat_override = Some(DP_AUX_STAT_HPD_STATUS | 0x200);
+        assert_eq!(
+            train_dp_link_v0300_checked(&mut post_submit_err, &retrain_hbr3, &mut |_| {}),
+            Err(DpTrainError::SinkLinkModified(NV_ERR_INVALID_DATA))
+        );
+        let mut clean_nack = MockDpTrainIo::new(0);
+        clean_nack.aux_100_stat_override = Some(DP_AUX_STAT_HPD_STATUS | (1 << 16));
+        assert_eq!(
+            train_dp_link_v0300_checked(&mut clean_nack, &retrain_hbr3, &mut |_| {}),
+            Err(DpTrainError::Clean(NV_ERR_INVALID_DATA))
+        );
+        // Partial-write NACK (`M == 1` byte written before NACK) still classifies as `SinkLinkModified`.
+        let mut partial_nack = MockDpTrainIo::new(0);
+        partial_nack.aux_100_stat_override = Some(DP_AUX_STAT_HPD_STATUS | (1 << 16) | 1);
+        assert_eq!(
+            train_dp_link_v0300_checked(&mut partial_nack, &retrain_hbr3, &mut |_| {}),
+            Err(DpTrainError::SinkLinkModified(NV_ERR_INVALID_DATA))
+        );
 
         // When CR+EQ succeed, pattern exit times out, and LINKCTL unwind also fails with a
         // distinct recoverable error, train_err holds exit_err and cleanup_err holds unwind_err!
@@ -5060,5 +5287,138 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(io_d.writes.is_empty());
+
+        // (e) Shared `preflight_sv2_v0300` rejects invalid 3-lane DP and invalid detaching pad
+        //     even with `check_hdmi_scdc = false`, while permitting an unconfigured high-rate TMDS
+        //     route before SCDC programming (and rejecting it when `check_hdmi_scdc = true`).
+        let mut bad_lanes_routes = routes;
+        bad_lanes_routes[0].dp_lane_count = 3;
+        let mut dp_one = base_state;
+        dp_one.assy_sor_ctrl[0] = nvdisp_pushbuf::pack_sor_set_control(0x1, SOR_PROTOCOL_DP_A);
+        assert_eq!(
+            preflight_sv2_v0300(
+                &dp_one,
+                &SupervisorContext {
+                    total_ihub_entries: 0,
+                    sor_routes: bad_lanes_routes,
+                },
+                false,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut bad_detach_routes = routes;
+        bad_detach_routes[0].pad_link = GV100_MAX_PAD_LINKS as u8;
+        let mut detach_state = base_state;
+        detach_state.armed_sor_ctrl[0] =
+            nvdisp_pushbuf::pack_sor_set_control(0x1, SOR_PROTOCOL_DP_A);
+        assert_eq!(
+            preflight_sv2_v0300(
+                &detach_state,
+                &SupervisorContext {
+                    total_ihub_entries: 0,
+                    sor_routes: bad_detach_routes,
+                },
+                false,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut hdmi_4k = base_state;
+        hdmi_4k.heads[0].assy_pclk_hz = 594_000_000;
+        hdmi_4k.assy_sor_ctrl[0] =
+            nvdisp_pushbuf::pack_sor_set_control(0x1, SOR_PROTOCOL_SINGLE_TMDS_A);
+        let mut hdmi_routes = routes;
+        hdmi_routes[0].hdmi_scdc = HdmiScdcState::NotConfigured;
+        let hdmi_ctx = SupervisorContext {
+            total_ihub_entries: 0,
+            sor_routes: hdmi_routes,
+        };
+        assert_eq!(preflight_sv2_v0300(&hdmi_4k, &hdmi_ctx, false), Ok(None));
+        assert_eq!(
+            preflight_sv2_v0300(&hdmi_4k, &hdmi_ctx, true),
+            Err(NV_ERR_INVALID_STATE)
+        );
+    }
+
+    #[test]
+    fn pdisp_intr_sets_any_acked_for_head_errors_and_retry_restart_skips_evt_stat() {
+        // Head-error-only CTRL_DISP_ERROR sets `any_acked = true` and leaves `partial_error = None`.
+        let mut io = MockV0300Io::new();
+        io.set(NV_PDISP_FE_RM_INTR_DISPATCH, RM_INTR_DISPATCH_CTRL_DISP);
+        io.set(NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP, CTRL_DISP_ERROR);
+        io.set(NV_PDISP_HEAD_ERR_STAT_BASE + NV_PDISP_HEAD_STRIDE, 0x04);
+        let st = read_and_ack_pdisp_intr(&mut io, 4).unwrap();
+        assert!(st.any_acked);
+        assert_eq!(st.partial_error, None);
+        assert_eq!(st.head_errors[1], 0x04);
+
+        // `retry_channel_exception_restart` writes ONLY `EXCEPT_RESTART_SKIP_TRIGGER` for
+        // cursor channel 73 (`<= MAX_EXCEPT_CHANNEL_INDEX = 80`) and never touches `EVT_STAT`.
+        let mut rio = MockV0300Io::new();
+        let chn = DispChannelId::CursorImm(0).channel_num().unwrap();
+        assert_eq!(chn, 73);
+        retry_channel_exception_restart(&mut rio, chn, &mut |_| {}).unwrap();
+        let exp_reg = NV_PDISP_FE_EXCEPT_BASE + chn * NV_PDISP_FE_EXCEPT_STRIDE;
+        assert_eq!(
+            rio.writes,
+            std::vec![(exp_reg, EXCEPT_RESTART_SKIP_TRIGGER)]
+        );
+        assert_eq!(
+            retry_channel_exception_restart(&mut rio, MAX_EXCEPT_CHANNEL_INDEX + 1, &mut |_| {}),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        // Poll read failure AFTER a successful `SKIP` trigger write MUST report `NV_ERR_TIMEOUT`
+        // (submitted-but-unconfirmed) rather than a generic write error so callers never re-issue
+        // a second `EXCEPT_RESTART_SKIP_TRIGGER`, while `GPU_IS_LOST` and write failures remain
+        // distinct.
+        struct PollFailIo {
+            write_err: Option<NvStatus>,
+            read_err: NvStatus,
+            writes: u32,
+        }
+        impl RegisterIo for PollFailIo {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Err(self.read_err)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                match self.write_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            }
+        }
+        let mut poll_invalid = PollFailIo {
+            write_err: None,
+            read_err: NV_ERR_INVALID_STATE,
+            writes: 0,
+        };
+        assert_eq!(
+            retry_channel_exception_restart(&mut poll_invalid, chn, &mut |_| {}),
+            Err(NV_ERR_TIMEOUT)
+        );
+        assert_eq!(poll_invalid.writes, 1);
+
+        let mut poll_lost = PollFailIo {
+            write_err: None,
+            read_err: NV_ERR_GPU_IS_LOST,
+            writes: 0,
+        };
+        assert_eq!(
+            retry_channel_exception_restart(&mut poll_lost, chn, &mut |_| {}),
+            Err(NV_ERR_GPU_IS_LOST)
+        );
+
+        let mut write_failed = PollFailIo {
+            write_err: Some(NV_ERR_INVALID_STATE),
+            read_err: NV_ERR_TIMEOUT,
+            writes: 0,
+        };
+        assert_eq!(
+            retry_channel_exception_restart(&mut write_failed, chn, &mut |_| {}),
+            Err(NV_ERR_INVALID_STATE)
+        );
     }
 }

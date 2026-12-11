@@ -3233,9 +3233,11 @@ impl GpuFacts {
     }
     /// Whether this GPU admits display RM objects (`0x0073`, `0xc370`, `0xc372`,
     /// NvDisplay channels) and display ContextDMA binding: true for GSP-RM GPUs and
-    /// for pre-GSP GPUs whose `DisplayFuse` confirmed display hardware is present.
+    /// for GV100 (the only pre-GSP GPU with a native display runtime) whose
+    /// `DisplayFuse` confirmed display hardware is present.
     pub fn allows_display_rm_objects(&self) -> bool {
-        self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
+        self.uses_gsp_rm()
+            || (self.is_gv100() && self.display_fuse.is_some_and(|fuse| fuse.display_present()))
     }
     /// Architecture `DisplayProfile` for this GPU, when `boot0` resolves to a known family.
     pub fn display_profile(&self) -> Option<crate::gpu::display::DisplayProfile> {
@@ -3247,13 +3249,15 @@ impl GpuFacts {
         ))
     }
     /// Whether this GPU admits a specific display RM class `rm_class`: GSP-RM GPUs preserve
-    /// existing GSP routing, while pre-GSP GPUs require both a confirmed unfused `DisplayFuse`
-    /// and that `rm_class` is supported by this GPU's architecture `DisplayProfile`.
+    /// existing GSP routing, while pre-GSP GPUs require a native display runtime (`is_gv100()`),
+    /// a confirmed unfused `DisplayFuse`, and that `rm_class` is supported by this GPU's
+    /// architecture `DisplayProfile`.
     pub fn allows_display_rm_class(&self, rm_class: u32) -> bool {
         if self.uses_gsp_rm() {
             return true;
         }
-        if !self.display_fuse.is_some_and(|fuse| fuse.display_present()) {
+        // Only GV100 has a native pre-GSP display runtime.
+        if !self.is_gv100() || !self.display_fuse.is_some_and(|fuse| fuse.display_present()) {
             return false;
         }
         self.display_profile()
@@ -5571,6 +5575,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             backing,
             p2p: 0,
             duped: false,
+            display_pin: (0, 0),
         };
         memory::release(&tmp, os);
     }
@@ -5588,6 +5593,41 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     ) {
         self.memory.unpin_export(gpu, backing);
         self.release_backing_if_unreferenced(os, engine, gpu, size, backing);
+    }
+
+    /// Sweeps display-pinned orphan memory objects whose GPU display runtime no longer
+    /// references `(gpu, orig_client, orig_handle)`, preserving any overlapping compute-channel
+    /// sysmem USERD pin and otherwise scrubbing/releasing the backing once unreferenced.
+    ///
+    /// Skipped for software-only `NoEngine` / `NoOs` rollback providers that cannot confirm
+    /// hardware display retirement or release host backing pages.
+    #[inline(never)]
+    pub fn release_display_orphans(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        if !self.memory.has_display_orphan()
+            || !engine.tracks_display_memory()
+            || !os.can_release_memory()
+        {
+            return;
+        }
+        let mut cursor = 0usize;
+        while let Some(mut obj) = self.memory.take_reclaimable_display_orphan(
+            &mut cursor,
+            |gpu, client, handle, backing| match backing {
+                Backing::Video { offset, bytes, .. } => {
+                    engine.display_vram_busy(gpu, client, handle, offset, bytes)
+                }
+                _ => engine.display_memory_busy(gpu, client, handle),
+            },
+        ) {
+            if let Backing::System { pages, .. } = obj.backing {
+                if self.channels.has_sysmem_userd(pages) && !self.memory.has_system_orphan(pages) {
+                    obj.display_pin = (0, 0);
+                    let _ = self.memory.insert(obj);
+                    continue;
+                }
+            }
+            self.release_backing_if_unreferenced(os, engine, obj.gpu, obj.size, obj.backing);
+        }
     }
 
     pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
@@ -8111,6 +8151,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             },
         )
     }
@@ -8244,6 +8285,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             },
         );
         if rc == status::OK {
@@ -8340,6 +8382,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             },
         );
         // No table entry owns the pages after a failed insert.
@@ -8396,6 +8439,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             },
         );
         if st != status::OK {
@@ -8610,6 +8654,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     },
                     p2p: 0,
                     duped: false,
+                    display_pin: (0, 0),
                 });
                 return status::INSUFFICIENT_RESOURCES;
             }
@@ -8646,6 +8691,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             },
         )
     }
@@ -8699,6 +8745,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             },
         );
         if result != status::OK {
@@ -9683,6 +9730,138 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .and_then(|d| self.gpus.facts_mut(d.gpu_id))
             .is_some_and(|f| f.allows_display_rm_class(object.class))
     }
+
+    /// Tears down any `memory::Object` associated with `object`, keeping `Objects::destruct`'s
+    /// stack frame well under the 1,024-byte kernel module gate.
+    #[inline(never)]
+    fn destruct_memory_object(
+        &mut self,
+        object: &ObjectRef,
+        held_by_channel: bool,
+        keep_sparse_orphan: Option<(u64, u64)>,
+    ) {
+        let Some(memory) = self.classes.memory.find(object.client, object.handle) else {
+            return;
+        };
+        // The object's CPU mappings end with it, in the order they were made.
+        let os = &mut *self.os;
+        self.classes
+            .memory
+            .drop_mappings(object.client, object.handle, |mapping| {
+                match memory.backing {
+                    Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
+                    Backing::Video { .. } => {
+                        memory::release_video_mapping(os, memory.gpu, mapping);
+                    }
+                    Backing::Register { .. } => {
+                        if mapping.kernel {
+                            os.kernel_unmap_io(mapping.address);
+                        } else {
+                            os.unmap_register(memory.gpu, mapping.address);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        let display_pinned =
+            matches!(
+                memory.backing,
+                Backing::System { .. } | Backing::Video { .. } | Backing::UserPages { .. }
+            ) && self
+                .engine
+                .display_memory_busy(memory.gpu, object.client, object.handle);
+        if display_pinned {
+            // Convert the existing occupied memory slot IN PLACE into a tagged display orphan
+            // (`handle = 0`, `display_pin = (client, handle)`): zero allocation, infallible
+            // even when the memory table is completely full, keeps `video_cache` and
+            // `has_backing_ref` accurate across duped handles, stays distinct from USERD
+            // orphans, and is reclaimed by `Classes::release_display_orphans`.
+            self.classes
+                .memory
+                .pin_display_orphan(object.client, object.handle);
+            return;
+        }
+        let Some(memory) = self.classes.memory.remove(object.client, object.handle) else {
+            return;
+        };
+        if let Some((orphan_pdb, orphan_sid)) = keep_sparse_orphan {
+            if let Backing::Virtual {
+                range: Some(ext), ..
+            } = memory.backing
+            {
+                let _ = self.classes.memory.insert(memory::Object {
+                    client: 0,
+                    handle: 0,
+                    gpu: memory.gpu,
+                    size: memory.size,
+                    backing: Backing::QuarantinedVirtual {
+                        space_pdb: orphan_pdb,
+                        space_id: orphan_sid,
+                        range: ext,
+                    },
+                    p2p: 0,
+                    duped: false,
+                    display_pin: (0, 0),
+                });
+            }
+        }
+        if let Backing::System { pages, .. } = memory.backing {
+            let keep_orphan = (held_by_channel
+                || !self
+                    .classes
+                    .memory
+                    .has_backing_ref(memory.gpu, memory.backing))
+                && self.classes.channels.has_sysmem_userd(pages);
+            if keep_orphan && !self.classes.memory.has_system_orphan(pages) {
+                let mut orphan = memory;
+                orphan.client = 0;
+                orphan.handle = 0;
+                orphan.display_pin = (0, 0);
+                let _ = self.classes.memory.insert(orphan);
+            }
+        }
+        self.classes.release_backing_if_unreferenced(
+            self.os,
+            self.engine,
+            memory.gpu,
+            memory.size,
+            memory.backing,
+        );
+    }
+}
+
+/// NvDisplay display channel classes (`0xc37d..0xcb7a`) that have a local BAR0 register-window
+/// constructor arm in `Bound::construct`.
+#[inline]
+const fn is_local_nvdisp_channel_class(rm_class: u32) -> bool {
+    matches!(
+        rm_class,
+        0xc37d
+            | 0xc57d
+            | 0xc67d
+            | 0xc77d
+            | 0xc97d
+            | 0xca7d
+            | 0xcb7d
+            | 0xc37e
+            | 0xc57e
+            | 0xc67e
+            | 0xc97e
+            | 0xca7e
+            | 0xcb7e
+            | 0xc37b
+            | 0xc57b
+            | 0xc67b
+            | 0xc97b
+            | 0xca7b
+            | 0xcb7b
+            | 0xc37a
+            | 0xc57a
+            | 0xc67a
+            | 0xc97a
+            | 0xca7a
+            | 0xcb7a
+    )
 }
 
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
@@ -9767,8 +9946,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0x00e0
                 | 0x00fe
         );
+        // Admit display object classes (`DispCommon`, `DispSw`, `OBJDISP`, etc.) as `BinaryApi`.
+        // Exclude NvDisplay register-window (`*71`, `*73`) and locally constructed channel classes
+        // (`0xc37d..0xcb7a`) so they reach their real BAR0 register-window constructors below.
+        // For remaining display channel classes (e.g. EVO `0x987d` on native GP104 vs. Ada `0xc77f`
+        // / Blackwell `0xcc7a/b/d/e` on GSP-RM), reject on native GPUs (never silently creating a
+        // `BinaryApi` stub) while preserving GSP-RM placeholder admission for RPC forwarding.
+        let is_disp_channel_class =
+            crate::gpu::display::display_channels::DispChannelClass::from_rm_class(object.class)
+                .is_ok();
         let is_disp_obj_class =
             crate::gpu::display::DisplayProfile::is_display_rm_class(object.class)
+                && !is_local_nvdisp_channel_class(object.class)
                 && !matches!(
                     object.class,
                     0xc371
@@ -9784,37 +9973,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         | 0xc973
                         | 0xca73
                         | 0xcb73
-                        | 0xc37d
-                        | 0xc57d
-                        | 0xc67d
-                        | 0xc77d
-                        | 0xc97d
-                        | 0xca7d
-                        | 0xcb7d
-                        | 0xc37e
-                        | 0xc57e
-                        | 0xc67e
-                        | 0xc97e
-                        | 0xca7e
-                        | 0xcb7e
-                        | 0xc37b
-                        | 0xc57b
-                        | 0xc67b
-                        | 0xc97b
-                        | 0xca7b
-                        | 0xcb7b
-                        | 0xc37a
-                        | 0xc57a
-                        | 0xc67a
-                        | 0xc97a
-                        | 0xca7a
-                        | 0xcb7a
                 );
         if is_gsp_only_class || is_disp_obj_class {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 let allowed = self.gpus.facts_mut(d.gpu_id).is_some_and(|f| {
                     if is_disp_obj_class {
-                        f.allows_display_rm_class(object.class)
+                        if is_disp_channel_class && !f.uses_gsp_rm() {
+                            false
+                        } else {
+                            f.allows_display_rm_class(object.class)
+                        }
                     } else {
                         f.uses_gsp_rm()
                     }
@@ -9954,6 +10122,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             },
                             p2p: 0,
                             duped: false,
+                            display_pin: (0, 0),
                         },
                     )
                 } else {
@@ -10043,9 +10212,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // NvDisplay Core / Window / WindowImm / CursorImm channels: register BAR0 user-area
             // window (`_nv040100rm`) so kernel/userspace `NvRmMapMemory` maps PUT/GET registers.
-            0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d | 0xca7d | 0xcb7d | 0xc37e | 0xc57e
-            | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b
-            | 0xcb7b | 0xc37a | 0xc57a | 0xc67a | 0xc97a | 0xca7a | 0xcb7a => {
+            cls if is_local_nvdisp_channel_class(cls) => {
                 let Some(d) = self.classes.ancestor_device(object.client, object.parent) else {
                     return status::NOT_SUPPORTED;
                 };
@@ -10069,6 +10236,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     });
                 if !allowed {
                     return status::NOT_SUPPORTED;
+                }
+                if !is_gsp {
+                    if let Err(st) = self.engine.display_runtime_ready(d.gpu_id) {
+                        return st;
+                    }
                 }
                 use crate::gpu::display::display_channels::{
                     nvdisp_user_area, nvdisp_v0300_channel_num, DispChannelClass,
@@ -10154,6 +10326,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                     backing: shared_backing,
                                     p2p: 0,
                                     duped: false,
+                                    display_pin: (0, 0),
                                 },
                             );
                             if rc != status::OK && !already_held {
@@ -10270,6 +10443,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             from = idx + 1;
             if ev.callback_fn != 0 {
                 self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
+            }
+        }
+        if let Some(entry) = self.classes.find(object.client, object.handle) {
+            if matches!(object.class, 0xc370 | 0xc37d | 0xc37e | 0xc37b | 0xc37a)
+                || entry.kind == Kind::ContextDma
+            {
+                self.engine.destruct_display_object(
+                    entry.gpu_id,
+                    object.client,
+                    object.handle,
+                    object.class,
+                );
+                self.classes.release_display_orphans(self.os, self.engine);
             }
         }
         match self
@@ -10614,69 +10800,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .rusd
                 .remove_object(object.client, object.handle);
         }
-        if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
-            if let Some((orphan_pdb, orphan_sid)) = keep_sparse_orphan {
-                if let Backing::Virtual {
-                    range: Some(ext), ..
-                } = memory.backing
-                {
-                    let _ = self.classes.memory.insert(memory::Object {
-                        client: 0,
-                        handle: 0,
-                        gpu: memory.gpu,
-                        size: memory.size,
-                        backing: Backing::QuarantinedVirtual {
-                            space_pdb: orphan_pdb,
-                            space_id: orphan_sid,
-                            range: ext,
-                        },
-                        p2p: 0,
-                        duped: false,
-                    });
-                }
-            }
-            // The object's CPU mappings end with it, in the order they were made.
-            let os = &mut *self.os;
-            self.classes
-                .memory
-                .drop_mappings(object.client, object.handle, |mapping| {
-                    match memory.backing {
-                        Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
-                        Backing::Video { .. } => {
-                            memory::release_video_mapping(os, memory.gpu, mapping);
-                        }
-                        Backing::Register { .. } => {
-                            if mapping.kernel {
-                                os.kernel_unmap_io(mapping.address);
-                            } else {
-                                os.unmap_register(memory.gpu, mapping.address);
-                            }
-                        }
-                        _ => {}
-                    }
-                });
-            if let Backing::System { pages, .. } = memory.backing {
-                let keep_orphan = (held_by_channel
-                    || !self
-                        .classes
-                        .memory
-                        .has_backing_ref(memory.gpu, memory.backing))
-                    && self.classes.channels.has_sysmem_userd(pages);
-                if keep_orphan && !self.classes.memory.has_system_orphan(pages) {
-                    let mut orphan = memory;
-                    orphan.client = 0;
-                    orphan.handle = 0;
-                    let _ = self.classes.memory.insert(orphan);
-                }
-            }
-            self.classes.release_backing_if_unreferenced(
-                self.os,
-                self.engine,
-                memory.gpu,
-                memory.size,
-                memory.backing,
-            );
-        }
+        self.destruct_memory_object(object, held_by_channel, keep_sparse_orphan);
         if object.client == object.handle {
             self.classes.remove_client(self.os, object.client);
             return;

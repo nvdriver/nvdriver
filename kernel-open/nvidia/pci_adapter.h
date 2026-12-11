@@ -54,6 +54,14 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Disable bus mastering, verify it in PCI config, and drain pending transactions. */
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+struct nv_rs_modeset_dma_owner;
+struct nv_rs_modeset_dma_owner *
+nv_rs_pci_modeset_dma_owner_get(u32 gpu_id, struct pci_dev **out_pdev);
+void nv_rs_pci_modeset_dma_owner_put(struct nv_rs_modeset_dma_owner *owner);
+bool nv_rs_pci_modeset_dma_owner_drained(const struct nv_rs_modeset_dma_owner *owner);
+bool nv_rs_pci_retry_modeset_removed_dma(u32 gpu_id);
+#endif
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);

@@ -117,6 +117,9 @@ extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
 extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_gpu_dispatch_pending_kcbs(void);
+#endif
 struct nv_rs_rmapi_cpu_info {
     u32 cpu_type;
     u32 capabilities;
@@ -8528,6 +8531,9 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_dyn_bar1_release_file(context);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_gpu_dispatch_pending_kcbs();
+#endif
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
     if (context->control)
@@ -9240,10 +9246,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                              nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
         mutex_unlock(&nv_rs_rmapi_lock);
 #ifndef NV_RS_PCI_TEST_EDU
-        {
-            extern void nv_rs_gpu_dispatch_pending_kcbs(void);
-            nv_rs_gpu_dispatch_pending_kcbs();
-        }
+        nv_rs_gpu_dispatch_pending_kcbs();
 #endif
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
     }
@@ -10698,6 +10701,9 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_gpu_dispatch_pending_kcbs();
+#endif
     if (minor >= 0) {
         u32 remove_gpu_id = (((u32)domain & 0xffffU) << 16) |
                             ((u32)bus << 8) | (u32)slot;
@@ -11279,6 +11285,9 @@ void nv_rs_rmapi_node_exit(void)
     status = nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
     nv_rs_rmapi_fast_nonstall_reset();
     synchronize_rcu();
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_gpu_dispatch_pending_kcbs();
+#endif
     if (status) {
         pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
                status);

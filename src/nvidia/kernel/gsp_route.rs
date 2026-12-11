@@ -773,6 +773,11 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
+/// Returns the GPU ID of a mirrored object (not a client root) via O(1) hash lookup.
+pub(crate) fn object_gpu(client: u32, object: u32) -> Option<u32> {
+    find(client, object).map(|m| m.gpu)
+}
+
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
     let t = table();
@@ -7147,6 +7152,7 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     purge_deferred_kcbs(client, handle);
+    crate::ga10x_events::gv100_cancel_kcb(client, handle);
     if let Some(g) = ga10x::get(gpu) {
         g.ev.cancel_kernel_cb(client, handle);
     } else {
@@ -7158,6 +7164,7 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
 #[inline(never)]
 fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     purge_deferred_kcbs(client, 0);
+    crate::ga10x_events::gv100_cancel_kcb(client, 0);
     ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(client, 0);
     });
@@ -7638,11 +7645,13 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
+    crate::ga10x_events::gv100_wait_cancelled_kcbs();
     ga10x::each_active(|g| {
         if g.ev.has_pending_kcb() {
             g.ev.dispatch_kernel_cbs();
         }
     });
+    crate::ga10x_events::gv100_dispatch_all_kcbs();
 }
 
 /// Dispatches snapshotted modeset VBLANK/hotplug work outside `nv_rs_rmapi_lock`.
@@ -7699,6 +7708,7 @@ unsafe fn gpu_events(
         }
         let events = &node.classes.events;
         let mut kcb_ring_full = false;
+        let mut schedule_retry = false;
         if let Some(g) = ga10x::get(gpu) {
             if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {
                 let _ = g.drain_gsp_msgq();
@@ -7889,6 +7899,119 @@ unsafe fn gpu_events(
                     }
                 }
             }
+        } else if (mask & (1 << crate::ga10x_events::SLOT_DISP)) != 0 {
+            let work = crate::ga10x_events::gv100_take_disp_work(gpu);
+            let mut requeue_sv = 0u8;
+            let (mut requeue_exc_win, mut requeue_exc_winim, mut requeue_exc_other) =
+                (0u32, 0u32, 0u32);
+            let mut requeue_exc_restarts = false;
+            if work.sv_mask != 0
+                || (work.exc_win | work.exc_winim | work.exc_other) != 0
+                || work.retry_exc_restarts
+                || (work.aux_plug | work.aux_unplug | work.aux_irq) != 0
+            {
+                let outcome = crate::rmapi_node::with_live_engines_locked(|engines| {
+                    if let Some(eng) = engines.by_gpu_mut(gpu) {
+                        crate::gv100_display::service_deferred_disp_irqs(eng, work, 0)
+                    } else {
+                        crate::gv100_display::DeferredDispOutcome::default()
+                    }
+                });
+                requeue_sv = outcome.requeue_sv;
+                requeue_exc_win = outcome.requeue_exc_win;
+                requeue_exc_winim = outcome.requeue_exc_winim;
+                requeue_exc_other = outcome.requeue_exc_other;
+                requeue_exc_restarts = outcome.requeue_exc_restarts;
+                if outcome.plug_dpy != 0 || outcome.unplug_dpy != 0 || outcome.aux_irq_dpy != 0 {
+                    crate::ga10x_events::gv100_queue_hotplug(
+                        gpu,
+                        outcome.plug_dpy,
+                        outcome.unplug_dpy,
+                        outcome.aux_irq_dpy,
+                    );
+                }
+            }
+            let awaken_core = work.awaken_other & 1;
+            let mut awaken_paused = false;
+            if work.awaken_win != 0 || awaken_core != 0 {
+                for (slot_idx, slot) in events
+                    .events
+                    .iter()
+                    .enumerate()
+                    .skip(work.awaken_resume_idx as usize)
+                {
+                    let Some(e) = slot else {
+                        continue;
+                    };
+                    if e.gpu_id != gpu || (e.notify_index & 0xffff) != 0 {
+                        continue;
+                    }
+                    let Some(src_obj) = node.server.object(e.client, e.source) else {
+                        continue;
+                    };
+                    let Some(src_en) = node.classes.find(e.client, e.source) else {
+                        continue;
+                    };
+                    if src_en.gpu_id != gpu {
+                        continue;
+                    }
+                    let win_hit = src_obj.class == 0xc37e
+                        && src_en.instance < 32
+                        && (work.awaken_win & (1 << src_en.instance)) != 0;
+                    let core_hit = src_obj.class == 0xc37d && awaken_core != 0;
+                    if !(win_hit || core_hit) {
+                        continue;
+                    }
+                    if e.callback_fn != 0 {
+                        let cb = crate::ga10x_events::PendingKernelCb {
+                            client: e.client,
+                            class: e.class,
+                            h_event: e.handle,
+                            data: 0,
+                            status: 0,
+                            callback_fn: e.callback_fn,
+                            callback_arg: e.callback_arg,
+                            ev_data: [0, 0],
+                            ev_data_words: 0,
+                        };
+                        if !crate::ga10x_events::gv100_queue_kcb(gpu, cb) {
+                            // Ring filled mid-pass: record this listener's slab slot so the
+                            // retry resumes here once callbacks drain outside the RM lock,
+                            // instead of restarting the channel's listener sequence from slot 0.
+                            crate::ga10x_events::gv100_save_awaken_resume(
+                                gpu,
+                                slot_idx as u32,
+                                work.awaken_win,
+                                awaken_core,
+                            );
+                            awaken_paused = true;
+                            schedule_retry = true;
+                            break;
+                        }
+                    } else if let Some(os) =
+                        events.os.iter().flatten().find(|o| o.serial == e.record)
+                    {
+                        nv_rs_rmapi_file_post(os.file);
+                    }
+                }
+            }
+            let kick_more_awaken = work.has_more_awaken && !awaken_paused;
+            if requeue_sv != 0
+                || (requeue_exc_win | requeue_exc_winim | requeue_exc_other) != 0
+                || requeue_exc_restarts
+                || kick_more_awaken
+            {
+                crate::ga10x_events::gv100_requeue_disp_work(
+                    gpu,
+                    requeue_sv,
+                    requeue_exc_win,
+                    requeue_exc_winim,
+                    requeue_exc_other,
+                    requeue_exc_restarts,
+                    kick_more_awaken,
+                );
+                schedule_retry = true;
+            }
         }
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
@@ -7924,7 +8047,7 @@ unsafe fn gpu_events(
                 nv_rs_rmapi_file_post(os.file);
             }
         }
-        if kcb_ring_full {
+        if kcb_ring_full || schedule_retry {
             unsafe extern "C" {
                 fn nv_rs_rmapi_engine_events_later();
             }
@@ -9120,6 +9243,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             };
             if op_type <= 2 {
                 node.classes.memory.insert(memory_object(h_virt)).unwrap();

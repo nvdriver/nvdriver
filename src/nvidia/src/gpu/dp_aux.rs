@@ -4,7 +4,7 @@
 //! follow `[BIN-580]` R580 `nv-kernel.o_binary` (`_nv026155rm`, `_nv026194rm`,
 //! `_nv026273rm`, `_nv026290rm`, `_nv029950rm`, `_nv030127rm`).
 
-use crate::gpu::bar0_poll::{is_pri_fault_word, poll_until_checked};
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::nvdisp_instmem::read32_checked;
 use crate::gpu::registers::RegisterIo;
@@ -329,12 +329,14 @@ pub fn gv100_pmgr_gpio_read_func(io: &mut impl RegisterIo, func: u8) -> Result<b
     Ok(level ^ inv)
 }
 
-/// Internal error wrapper for [`dp_aux_exec_txn_tracked`] that distinguishes failures
-/// occurring *before* `TRANSACTREQ` was submitted from errors after sink submission.
+/// Error wrapper for tracked AUX transactions that distinguishes pre-submission errors,
+/// clean zero-byte sink NACKs, and post-submission errors where the sink may have accepted the
+/// write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AuxTxnErr {
-    status: NvStatus,
-    submitted: bool,
+pub struct AuxTxnErr {
+    pub status: NvStatus,
+    pub submitted: bool,
+    pub nacked: bool,
 }
 
 impl AuxTxnErr {
@@ -343,6 +345,7 @@ impl AuxTxnErr {
         Self {
             status,
             submitted: false,
+            nacked: false,
         }
     }
 
@@ -351,7 +354,24 @@ impl AuxTxnErr {
         Self {
             status,
             submitted: true,
+            nacked: false,
         }
+    }
+
+    #[inline]
+    const fn nack(status: NvStatus) -> Self {
+        Self {
+            status,
+            submitted: true,
+            nacked: true,
+        }
+    }
+
+    /// Returns `true` when `TRANSACTREQ` was submitted and the sink did not confirm a zero-byte
+    /// NACK, meaning the sink may have accepted the write before the error occurred.
+    #[inline]
+    pub const fn may_have_modified_sink(&self) -> bool {
+        self.submitted && !self.nacked
     }
 }
 
@@ -359,9 +379,10 @@ impl AuxTxnErr {
 ///
 /// Handles HPD presence verification, stale W1C error cleanup, explicit `DP_AUXCTL.RESET`
 /// assert/deassert pulse, `TRANSACTREQ` (bit 16) trigger & completion poll, `DP_AUXSTAT`
-/// W1C error reporting (`[11:8]`), and `DEFER` / `I2CDEFER` retries (`[19:16]`).
+/// W1C error reporting (`[11:8]`), and `DEFER` / `I2CDEFER` retries (`[19:16]`), enforcing an
+/// optional [`DpAuxBudget`] before each hardware submission, poll wait, and DEFER retry.
 #[allow(clippy::too_many_arguments)]
-fn dp_aux_exec_txn_tracked(
+fn dp_aux_exec_txn_budgeted(
     io: &mut impl RegisterIo,
     arch: DpAuxArch,
     port: u8,
@@ -370,8 +391,12 @@ fn dp_aux_exec_txn_tracked(
     addr_only: bool,
     write_data: Option<&[u8]>,
     mut read_out: Option<&mut [u8]>,
+    mut budget: Option<&mut DpAuxBudget>,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<usize, AuxTxnErr> {
+    if budget.as_deref().is_some_and(DpAuxBudget::is_exhausted) {
+        return Err(AuxTxnErr::pre(NV_ERR_TIMEOUT));
+    }
     let base = arch
         .port_base(port)
         .ok_or(AuxTxnErr::pre(NvStatus::INVALID_ARGUMENT))?;
@@ -428,7 +453,16 @@ fn dp_aux_exec_txn_tracked(
     let mut submitted = false;
 
     for attempt in 0..=DP_AUX_MAX_DEFER_RETRIES {
-        let mk_err = |status| AuxTxnErr { status, submitted };
+        let mk_err = |status| AuxTxnErr {
+            status,
+            submitted,
+            nacked: false,
+        };
+        if let Some(b) = budget.as_deref_mut()
+            && !b.consume_txn()
+        {
+            return Err(mk_err(NV_ERR_TIMEOUT));
+        }
         let old_ctl = read32_checked(io, base + DP_AUX_CTRL).map_err(mk_err)?;
         let ctl = (old_ctl & DP_AUX_CTRL_PRESERVE_MASK)
             | if cur_addr_only {
@@ -448,14 +482,23 @@ fn dp_aux_exec_txn_tracked(
             .map_err(mk_err)?;
         submitted = true;
 
-        poll_until_checked(
-            DP_AUX_POLL_LIMIT,
-            10,
-            || read32_checked(io, base + DP_AUX_CTRL),
-            |cur_ctl| (cur_ctl & DP_AUX_CTRL_TRANSACTREQ) == 0,
-            &mut *delay_us,
-        )
-        .map_err(AuxTxnErr::post)?;
+        let mut polls = 0u32;
+        loop {
+            let cur_ctl = read32_checked(io, base + DP_AUX_CTRL).map_err(AuxTxnErr::post)?;
+            if (cur_ctl & DP_AUX_CTRL_TRANSACTREQ) == 0 {
+                break;
+            }
+            polls += 1;
+            if polls >= DP_AUX_POLL_LIMIT {
+                return Err(AuxTxnErr::post(NV_ERR_TIMEOUT));
+            }
+            if let Some(b) = budget.as_deref_mut()
+                && !b.try_consume_us(10)
+            {
+                return Err(AuxTxnErr::post(NV_ERR_TIMEOUT));
+            }
+            delay_us(10);
+        }
 
         let stat = read32_checked(io, base + DP_AUX_STAT).map_err(AuxTxnErr::post)?;
         let errs = stat & DP_AUX_STAT_ERR_MASK;
@@ -522,6 +565,11 @@ fn dp_aux_exec_txn_tracked(
             DP_AUX_STAT_REPLY_DEFER => {
                 // Native AUX DEFER: sink deferred the request before execution; retry identically.
                 if attempt < DP_AUX_MAX_DEFER_RETRIES {
+                    if let Some(b) = budget.as_deref_mut()
+                        && !b.try_consume_retry_delay_us(DP_AUX_DEFER_DELAY_US)
+                    {
+                        return Err(AuxTxnErr::post(NV_ERR_TIMEOUT));
+                    }
                     delay_us(DP_AUX_DEFER_DELAY_US);
                     continue;
                 }
@@ -532,6 +580,11 @@ fn dp_aux_exec_txn_tracked(
                 // I2C_WRITE_STATUS_UPDATE preserving MOT rather than replaying payload bytes.
                 // I2C reads (§2.7.7.1.6.3) keep retrying the identical read request.
                 if attempt < DP_AUX_MAX_DEFER_RETRIES {
+                    if let Some(b) = budget.as_deref_mut()
+                        && !b.try_consume_retry_delay_us(DP_AUX_DEFER_DELAY_US)
+                    {
+                        return Err(AuxTxnErr::post(NV_ERR_TIMEOUT));
+                    }
                     if !cur_addr_only {
                         if cur_cmd == DP_AUX_CTRL_CMD_MOTWR {
                             cur_cmd = DP_AUX_CTRL_CMD_MOTREQWSTAT;
@@ -549,6 +602,11 @@ fn dp_aux_exec_txn_tracked(
                 return Err(AuxTxnErr::post(NV_ERR_TIMEOUT));
             }
             DP_AUX_STAT_REPLY_NACK | DP_AUX_STAT_REPLY_I2CNACK => {
+                // Only a 0-byte NACK confirms the sink rejected the entire write; a partial-write
+                // NACK (REPLY_M > 0) may have already updated leading DPCD bytes.
+                if dp_aux_stat_reply_m(stat) == 0 {
+                    return Err(AuxTxnErr::nack(NV_ERR_INVALID_DATA));
+                }
                 return Err(AuxTxnErr::post(NV_ERR_INVALID_DATA));
             }
             _ => return Err(AuxTxnErr::post(NV_ERR_INVALID_DATA)),
@@ -556,6 +614,23 @@ fn dp_aux_exec_txn_tracked(
     }
 
     Err(AuxTxnErr::post(NV_ERR_TIMEOUT))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dp_aux_exec_txn_tracked(
+    io: &mut impl RegisterIo,
+    arch: DpAuxArch,
+    port: u8,
+    cmd: u32,
+    addr: u32,
+    addr_only: bool,
+    write_data: Option<&[u8]>,
+    read_out: Option<&mut [u8]>,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<usize, AuxTxnErr> {
+    dp_aux_exec_txn_budgeted(
+        io, arch, port, cmd, addr, addr_only, write_data, read_out, None, delay_us,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,19 +676,21 @@ pub fn dp_aux_read_arch(
     )
 }
 
-/// Executes a bounded 1..=16 byte native DisplayPort AUX write on `arch`/`port` (`0..4`).
-pub fn dp_aux_write_arch(
+/// Executes a bounded 1..=16 byte native DisplayPort AUX write on `arch`/`port` (`0..4`),
+/// returning [`AuxTxnErr`] so callers can distinguish pre-submission errors and clean zero-byte
+/// NACKs from post-submission failures that may have modified sink DPCD state.
+pub fn dp_aux_write_arch_tracked(
     io: &mut impl RegisterIo,
     arch: DpAuxArch,
     port: u8,
     dpcd_addr: u32,
     data: &[u8],
     delay_us: &mut impl FnMut(u32),
-) -> Result<usize, NvStatus> {
+) -> Result<usize, AuxTxnErr> {
     if data.is_empty() || data.len() > 16 {
-        return Err(NvStatus::INVALID_ARGUMENT);
+        return Err(AuxTxnErr::pre(NvStatus::INVALID_ARGUMENT));
     }
-    dp_aux_exec_txn(
+    dp_aux_exec_txn_tracked(
         io,
         arch,
         port,
@@ -624,6 +701,18 @@ pub fn dp_aux_write_arch(
         None,
         delay_us,
     )
+}
+
+/// Executes a bounded 1..=16 byte native DisplayPort AUX write on `arch`/`port` (`0..4`).
+pub fn dp_aux_write_arch(
+    io: &mut impl RegisterIo,
+    arch: DpAuxArch,
+    port: u8,
+    dpcd_addr: u32,
+    data: &[u8],
+    delay_us: &mut impl FnMut(u32),
+) -> Result<usize, NvStatus> {
+    dp_aux_write_arch_tracked(io, arch, port, dpcd_addr, data, delay_us).map_err(|e| e.status)
 }
 
 /// Convenience wrapper for Volta GV100 native DisplayPort AUX read (`0xE4C0 + port * 0x50`).
@@ -662,6 +751,7 @@ fn i2c_over_aux_abort_stop(
     port: u8,
     addr: u32,
     is_read: bool,
+    stop_budget: Option<&mut DpAuxBudget>,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
     let cmd = if is_read {
@@ -669,7 +759,163 @@ fn i2c_over_aux_abort_stop(
     } else {
         DP_AUX_CTRL_CMD_I2CWR
     };
-    dp_aux_exec_txn(io, arch, port, cmd, addr, true, None, None, delay_us).map(|_| ())
+    dp_aux_exec_txn_budgeted(
+        io,
+        arch,
+        port,
+        cmd,
+        addr,
+        true,
+        None,
+        None,
+        stop_budget,
+        delay_us,
+    )
+    .map(|_| ())
+    .map_err(|e| e.status)
+}
+
+/// Default per-AUX-transaction time charge (µs) accounted against [`DpAuxBudget`] in addition
+/// to explicit `delay_us` waits, bounding worst-case lock hold time even when a pathological sink
+/// replies with 1 byte per transaction and zero defer waits.
+pub const DP_AUX_BUDGET_TXN_US: u32 = 500;
+/// Overall time budget (µs) spanning an entire multi-block EDID / E-DDC I2C-over-AUX read
+/// (200 ms, ample for 16 × 128-byte blocks at normal 16-byte chunks while capping pathological
+/// 1-byte-per-reply / deferring sinks under RM locks).
+pub const DP_AUX_EDID_MAX_BUDGET_US: u32 = 200_000;
+/// Overall AUX transaction budget spanning an entire multi-block EDID / E-DDC I2C-over-AUX read.
+pub const DP_AUX_EDID_MAX_TXNS: u32 = 384;
+/// Explicit separate time allowance (µs) reserved for final or abort `STOP` cleanup so exhausting
+/// the main transfer budget never skips `STOP`, while still bounding worst-case cleanup waits.
+pub const DP_AUX_STOP_RESERVE_US: u32 = 8_000;
+/// Explicit separate AUX-transaction allowance reserved for final or abort `STOP` cleanup.
+pub const DP_AUX_STOP_RESERVE_TXNS: u32 = 8;
+
+/// Shared time and AUX-transaction budget spanning a full multi-packet or multi-block
+/// I2C-over-AUX read (e.g. `GET_EDID_V2`) without resetting per packet or reply, plus an explicit
+/// separate reserve for final or abort `STOP` cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DpAuxBudget {
+    remaining_us: u32,
+    remaining_txns: u32,
+    stop_init_us: u32,
+    stop_init_txns: u32,
+    stop_remaining_us: u32,
+    stop_remaining_txns: u32,
+}
+
+impl DpAuxBudget {
+    /// Creates a custom time (µs) and transaction budget with the default reserved `STOP`
+    /// cleanup allowance ([`DP_AUX_STOP_RESERVE_US`], [`DP_AUX_STOP_RESERVE_TXNS`]).
+    #[inline]
+    pub const fn new(max_us: u32, max_txns: u32) -> Self {
+        Self::new_with_stop(
+            max_us,
+            max_txns,
+            DP_AUX_STOP_RESERVE_US,
+            DP_AUX_STOP_RESERVE_TXNS,
+        )
+    }
+
+    /// Creates a custom time (µs) and transaction budget with explicit per-cleanup `STOP` reserve
+    /// bounds.
+    #[inline]
+    pub const fn new_with_stop(max_us: u32, max_txns: u32, stop_us: u32, stop_txns: u32) -> Self {
+        Self {
+            remaining_us: max_us,
+            remaining_txns: max_txns,
+            stop_init_us: stop_us,
+            stop_init_txns: stop_txns,
+            stop_remaining_us: stop_us,
+            stop_remaining_txns: stop_txns,
+        }
+    }
+
+    /// Creates the default budget covering a complete multi-block `GET_EDID_V2` read.
+    #[inline]
+    pub const fn for_edid() -> Self {
+        Self::new(DP_AUX_EDID_MAX_BUDGET_US, DP_AUX_EDID_MAX_TXNS)
+    }
+
+    /// Refills the reserved `STOP` cleanup allowance back to its configured per-cleanup bound
+    /// without altering the cumulative main transfer budget. Call at each independent block or
+    /// cleanup boundary so multi-block reads (>8 blocks) do not exhaust the per-cleanup reserve.
+    #[inline]
+    pub fn refill_stop_reserve(&mut self) {
+        self.stop_remaining_us = self.stop_init_us;
+        self.stop_remaining_txns = self.stop_init_txns;
+    }
+
+    /// Returns `true` when either the time or transaction budget is exhausted.
+    #[inline]
+    pub const fn is_exhausted(&self) -> bool {
+        self.remaining_us == 0 || self.remaining_txns == 0
+    }
+
+    #[inline]
+    fn exhaust(&mut self) {
+        self.remaining_us = 0;
+        self.remaining_txns = 0;
+    }
+
+    #[inline]
+    fn try_consume_us(&mut self, us: u32) -> bool {
+        if self.remaining_us < us {
+            self.remaining_us = 0;
+            return false;
+        }
+        self.remaining_us -= us;
+        true
+    }
+
+    #[inline]
+    fn try_consume_retry_delay_us(&mut self, us: u32) -> bool {
+        if self.remaining_txns == 0 || self.remaining_us <= us {
+            self.exhaust();
+            return false;
+        }
+        self.remaining_us -= us;
+        true
+    }
+
+    #[inline]
+    fn consume_txn(&mut self) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        self.remaining_txns -= 1;
+        self.remaining_us = self.remaining_us.saturating_sub(DP_AUX_BUDGET_TXN_US);
+        true
+    }
+
+    /// Runs a `STOP` cleanup operation strictly against the reserved `STOP` allowance, keeping
+    /// the main budget untouched and updating the remaining `STOP` allowance on return.
+    #[inline]
+    fn with_stop_budget<R>(&mut self, f: impl FnOnce(&mut DpAuxBudget) -> R) -> R {
+        let mut stop_b = DpAuxBudget {
+            remaining_us: self.stop_remaining_us,
+            remaining_txns: self.stop_remaining_txns,
+            stop_init_us: 0,
+            stop_init_txns: 0,
+            stop_remaining_us: 0,
+            stop_remaining_txns: 0,
+        };
+        let res = f(&mut stop_b);
+        self.stop_remaining_us = stop_b.remaining_us;
+        self.stop_remaining_txns = stop_b.remaining_txns;
+        res
+    }
+}
+
+#[inline]
+fn run_with_stop_budget<R>(
+    budget: &mut Option<&mut DpAuxBudget>,
+    f: impl FnOnce(Option<&mut DpAuxBudget>) -> R,
+) -> R {
+    match budget.as_deref_mut() {
+        Some(b) => b.with_stop_budget(|sb| f(Some(sb))),
+        None => f(None),
+    }
 }
 
 /// Tracks MOT (Middle-of-Transaction) session ownership across chained I2C-over-AUX transfers
@@ -720,6 +966,7 @@ impl DpAuxI2cSession {
         &mut self,
         io: &mut impl RegisterIo,
         is_read: bool,
+        mut stop_budget: Option<&mut DpAuxBudget>,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), NvStatus> {
         let Some(prev) = self.open_addr else {
@@ -731,7 +978,7 @@ impl DpAuxI2cSession {
         } else {
             DP_AUX_CTRL_CMD_I2CWR
         };
-        match dp_aux_exec_txn_tracked(
+        match dp_aux_exec_txn_budgeted(
             io,
             self.arch,
             self.port,
@@ -740,6 +987,7 @@ impl DpAuxI2cSession {
             true,
             None,
             None,
+            stop_budget.as_deref_mut(),
             delay_us,
         ) {
             Ok(_) => {
@@ -760,6 +1008,7 @@ impl DpAuxI2cSession {
                         self.port,
                         u32::from(prev),
                         is_read,
+                        stop_budget,
                         delay_us,
                     ) {
                         Ok(()) => {
@@ -794,6 +1043,7 @@ impl DpAuxI2cSession {
         io: &mut impl RegisterIo,
         target_addr: u8,
         is_read: bool,
+        stop_budget: Option<&mut DpAuxBudget>,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), NvStatus> {
         match i2c_over_aux_abort_stop(
@@ -802,6 +1052,7 @@ impl DpAuxI2cSession {
             self.port,
             u32::from(target_addr),
             is_read,
+            stop_budget,
             delay_us,
         ) {
             Ok(()) => {
@@ -822,6 +1073,7 @@ impl DpAuxI2cSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_txn_error(
         &mut self,
         io: &mut impl RegisterIo,
@@ -829,6 +1081,7 @@ impl DpAuxI2cSession {
         i2c_addr: u8,
         is_read: bool,
         close_on_submitted: bool,
+        stop_budget: Option<&mut DpAuxBudget>,
         delay_us: &mut impl FnMut(u32),
     ) -> NvStatus {
         if e.status == NV_ERR_GPU_IS_LOST {
@@ -837,11 +1090,11 @@ impl DpAuxI2cSession {
             return NV_ERR_GPU_IS_LOST;
         }
         let abort_res = if e.submitted && close_on_submitted {
-            self.abort_open_addr(io, i2c_addr, is_read, delay_us)
+            self.abort_open_addr(io, i2c_addr, is_read, stop_budget, delay_us)
         } else if !e.submitted
             && let Some(prev_addr) = self.open_addr
         {
-            self.abort_open_addr(io, prev_addr, is_read, delay_us)
+            self.abort_open_addr(io, prev_addr, is_read, stop_budget, delay_us)
         } else {
             Ok(())
         };
@@ -862,7 +1115,100 @@ impl DpAuxI2cSession {
         io: &mut impl RegisterIo,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), NvStatus> {
-        self.close_with_cmd(io, false, delay_us)
+        self.close_with_cmd(io, false, None, delay_us)
+    }
+
+    /// Budgeted variant of [`Self::stop`] consuming strictly from `budget`'s reserved `STOP`
+    /// cleanup allowance so main budget exhaustion never skips `STOP`.
+    pub fn stop_budgeted(
+        &mut self,
+        io: &mut impl RegisterIo,
+        budget: &mut DpAuxBudget,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
+        budget.with_stop_budget(|sb| self.close_with_cmd(io, false, Some(sb), delay_us))
+    }
+
+    /// Retires an open or STOP-recovery session after a physical sink replacement (unplug epoch
+    /// advance) by pulsing `DP_AUX_CTRL_RESET`, clearing stale W1C `DP_AUX_STAT` errors, and
+    /// confirming the host `NV_PMGR_DP_AUX` controller is idle (`TRANSACTREQ == 0` and
+    /// `AUXCTL_STATE == 0`), WITHOUT issuing an I2C-over-AUX STOP to the previous sink's slave
+    /// address (which a replacement sink may NACK, e.g. E-DDC `0x30`).
+    ///
+    /// Clears session ownership once host idle is confirmed or `NV_ERR_GPU_IS_LOST` is observed;
+    /// otherwise retains ownership so callers fail closed until reset succeeds.
+    fn reset_for_new_sink_inner(
+        &mut self,
+        io: &mut impl RegisterIo,
+        mut stop_budget: Option<&mut DpAuxBudget>,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
+        let Some(base) = self.arch.port_base(self.port) else {
+            self.open_addr = None;
+            self.needs_stop_recovery = false;
+            return Ok(());
+        };
+        let mut handle_err = |st: NvStatus| -> NvStatus {
+            if st == NV_ERR_GPU_IS_LOST {
+                self.open_addr = None;
+                self.needs_stop_recovery = false;
+            }
+            st
+        };
+        let old_ctl = read32_checked(io, base + DP_AUX_CTRL).map_err(&mut handle_err)?;
+        let idle_ctl = old_ctl & DP_AUX_CTRL_PRESERVE_MASK;
+        io.write32(base + DP_AUX_CTRL, idle_ctl | DP_AUX_CTRL_RESET)
+            .map_err(&mut handle_err)?;
+        io.write32(base + DP_AUX_CTRL, idle_ctl & !DP_AUX_CTRL_RESET)
+            .map_err(&mut handle_err)?;
+
+        let mut polls = 0u32;
+        loop {
+            let cur_ctl = read32_checked(io, base + DP_AUX_CTRL).map_err(&mut handle_err)?;
+            let cur_stat = read32_checked(io, base + DP_AUX_STAT).map_err(&mut handle_err)?;
+            if (cur_ctl & DP_AUX_CTRL_TRANSACTREQ) == 0
+                && (cur_stat & DP_AUX_STAT_AUXCTL_STATE_MASK) == 0
+            {
+                let errs = cur_stat & DP_AUX_STAT_ERR_MASK;
+                if errs != 0 {
+                    io.write32(base + DP_AUX_STAT, errs)
+                        .map_err(&mut handle_err)?;
+                }
+                self.open_addr = None;
+                self.needs_stop_recovery = false;
+                return Ok(());
+            }
+            polls += 1;
+            if polls >= DP_AUX_POLL_LIMIT {
+                return Err(NV_ERR_TIMEOUT);
+            }
+            if let Some(b) = stop_budget.as_deref_mut()
+                && !b.try_consume_us(10)
+            {
+                return Err(NV_ERR_TIMEOUT);
+            }
+            delay_us(10);
+        }
+    }
+
+    /// Unbudgeted variant of [`Self::reset_for_new_sink_budgeted`].
+    pub fn reset_for_new_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
+        self.reset_for_new_sink_inner(io, None, delay_us)
+    }
+
+    /// Budgeted host AUX controller reset for retiring a session from a replaced sink, consuming
+    /// strictly from `budget`'s reserved `STOP` cleanup allowance.
+    pub fn reset_for_new_sink_budgeted(
+        &mut self,
+        io: &mut impl RegisterIo,
+        budget: &mut DpAuxBudget,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<(), NvStatus> {
+        budget.with_stop_budget(|sb| self.reset_for_new_sink_inner(io, Some(sb), delay_us))
     }
 
     /// Executes an I2C-over-AUX write within this session, carrying `MOT` ownership across calls.
@@ -880,12 +1226,40 @@ impl DpAuxI2cSession {
         mot: bool,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<usize, NvStatus> {
+        self.write_inner(io, i2c_addr, data, mot, None, delay_us)
+    }
+
+    /// Budgeted variant of [`Self::write`] sharing an overall [`DpAuxBudget`] across a multi-step
+    /// I2C-over-AUX sequence.
+    pub fn write_budgeted(
+        &mut self,
+        io: &mut impl RegisterIo,
+        i2c_addr: u8,
+        data: &[u8],
+        mot: bool,
+        budget: &mut DpAuxBudget,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<usize, NvStatus> {
+        self.write_inner(io, i2c_addr, data, mot, Some(budget), delay_us)
+    }
+
+    fn write_inner(
+        &mut self,
+        io: &mut impl RegisterIo,
+        i2c_addr: u8,
+        data: &[u8],
+        mot: bool,
+        mut budget: Option<&mut DpAuxBudget>,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<usize, NvStatus> {
         if self.needs_stop_recovery {
             return Err(NV_ERR_INVALID_STATE);
         }
         if i2c_addr >= 0x80 {
             if let Some(prev) = self.open_addr
-                && self.abort_open_addr(io, prev, false, delay_us) == Err(NV_ERR_GPU_IS_LOST)
+                && run_with_stop_budget(&mut budget, |sb| {
+                    self.abort_open_addr(io, prev, false, sb, delay_us)
+                }) == Err(NV_ERR_GPU_IS_LOST)
             {
                 return Err(NV_ERR_GPU_IS_LOST);
             }
@@ -898,11 +1272,23 @@ impl DpAuxI2cSession {
             } else {
                 DP_AUX_CTRL_CMD_I2CWR
             };
-            if let Err(e) = dp_aux_exec_txn_tracked(
-                io, self.arch, self.port, cmd, addr, true, None, None, delay_us,
-            ) {
+            let txn_res = dp_aux_exec_txn_budgeted(
+                io,
+                self.arch,
+                self.port,
+                cmd,
+                addr,
+                true,
+                None,
+                None,
+                budget.as_deref_mut(),
+                delay_us,
+            );
+            if let Err(e) = txn_res {
                 let close_on_sub = self.open_addr.is_some() || mot;
-                return Err(self.finish_txn_error(io, e, i2c_addr, false, close_on_sub, delay_us));
+                return Err(run_with_stop_budget(&mut budget, |sb| {
+                    self.finish_txn_error(io, e, i2c_addr, false, close_on_sub, sb, delay_us)
+                }));
             }
             self.open_addr = if mot { Some(i2c_addr) } else { None };
             return Ok(0);
@@ -910,7 +1296,7 @@ impl DpAuxI2cSession {
 
         let mut written = 0usize;
         for chunk in data.chunks(16) {
-            match dp_aux_exec_txn_tracked(
+            let txn_res = dp_aux_exec_txn_budgeted(
                 io,
                 self.arch,
                 self.port,
@@ -919,8 +1305,10 @@ impl DpAuxI2cSession {
                 false,
                 Some(chunk),
                 None,
+                budget.as_deref_mut(),
                 delay_us,
-            ) {
+            );
+            match txn_res {
                 Ok(n) => {
                     self.open_addr = Some(i2c_addr);
                     if n < chunk.len() {
@@ -928,7 +1316,9 @@ impl DpAuxI2cSession {
                         // final accepted byte count and forbids following with MOTRD. Close with
                         // STOP and report an error (preserving needs_stop_recovery if STOP fails).
                         self.needs_stop_recovery = true;
-                        if let Err(NV_ERR_GPU_IS_LOST) = self.stop(io, delay_us) {
+                        if let Err(NV_ERR_GPU_IS_LOST) = run_with_stop_budget(&mut budget, |sb| {
+                            self.close_with_cmd(io, false, sb, delay_us)
+                        }) {
                             return Err(NV_ERR_GPU_IS_LOST);
                         }
                         return Err(NV_ERR_INVALID_DATA);
@@ -939,12 +1329,16 @@ impl DpAuxI2cSession {
                     // Close any owned open MOT session or submitted MOT request (including
                     // first-chunk I2CNACK per DP 1.2 §2.7.7.1.5.5), while standalone
                     // pre-submission failures never emit an unsolicited STOP.
-                    return Err(self.finish_txn_error(io, e, i2c_addr, false, true, delay_us));
+                    return Err(run_with_stop_budget(&mut budget, |sb| {
+                        self.finish_txn_error(io, e, i2c_addr, false, true, sb, delay_us)
+                    }));
                 }
             }
         }
         if !mot {
-            self.stop(io, delay_us)?;
+            run_with_stop_budget(&mut budget, |sb| {
+                self.close_with_cmd(io, false, sb, delay_us)
+            })?;
         }
         Ok(written)
     }
@@ -958,12 +1352,40 @@ impl DpAuxI2cSession {
         mot: bool,
         delay_us: &mut impl FnMut(u32),
     ) -> Result<usize, NvStatus> {
+        self.read_inner(io, i2c_addr, out, mot, None, delay_us)
+    }
+
+    /// Budgeted variant of [`Self::read`] sharing an overall [`DpAuxBudget`] across a full
+    /// multi-packet or multi-block I2C-over-AUX read without resetting per reply.
+    pub fn read_budgeted(
+        &mut self,
+        io: &mut impl RegisterIo,
+        i2c_addr: u8,
+        out: &mut [u8],
+        mot: bool,
+        budget: &mut DpAuxBudget,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<usize, NvStatus> {
+        self.read_inner(io, i2c_addr, out, mot, Some(budget), delay_us)
+    }
+
+    fn read_inner(
+        &mut self,
+        io: &mut impl RegisterIo,
+        i2c_addr: u8,
+        out: &mut [u8],
+        mot: bool,
+        mut budget: Option<&mut DpAuxBudget>,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<usize, NvStatus> {
         if self.needs_stop_recovery {
             return Err(NV_ERR_INVALID_STATE);
         }
         if i2c_addr >= 0x80 {
             if let Some(prev) = self.open_addr
-                && self.abort_open_addr(io, prev, true, delay_us) == Err(NV_ERR_GPU_IS_LOST)
+                && run_with_stop_budget(&mut budget, |sb| {
+                    self.abort_open_addr(io, prev, true, sb, delay_us)
+                }) == Err(NV_ERR_GPU_IS_LOST)
             {
                 return Err(NV_ERR_GPU_IS_LOST);
             }
@@ -976,11 +1398,23 @@ impl DpAuxI2cSession {
             } else {
                 DP_AUX_CTRL_CMD_I2CRD
             };
-            if let Err(e) = dp_aux_exec_txn_tracked(
-                io, self.arch, self.port, cmd, addr, true, None, None, delay_us,
-            ) {
+            let txn_res = dp_aux_exec_txn_budgeted(
+                io,
+                self.arch,
+                self.port,
+                cmd,
+                addr,
+                true,
+                None,
+                None,
+                budget.as_deref_mut(),
+                delay_us,
+            );
+            if let Err(e) = txn_res {
                 let close_on_sub = self.open_addr.is_some() || mot;
-                return Err(self.finish_txn_error(io, e, i2c_addr, true, close_on_sub, delay_us));
+                return Err(run_with_stop_budget(&mut budget, |sb| {
+                    self.finish_txn_error(io, e, i2c_addr, true, close_on_sub, sb, delay_us)
+                }));
             }
             self.open_addr = if mot { Some(i2c_addr) } else { None };
             return Ok(0);
@@ -994,7 +1428,7 @@ impl DpAuxI2cSession {
                 packet_remaining = (out.len() - offset).min(16);
             }
             let req = packet_remaining;
-            let got = match dp_aux_exec_txn_tracked(
+            let txn_res = dp_aux_exec_txn_budgeted(
                 io,
                 self.arch,
                 self.port,
@@ -1003,20 +1437,37 @@ impl DpAuxI2cSession {
                 false,
                 None,
                 Some(&mut out[offset..offset + req]),
+                budget.as_deref_mut(),
                 delay_us,
-            ) {
+            );
+            let got = match txn_res {
                 Ok(n) => {
                     self.open_addr = Some(i2c_addr);
                     n
                 }
                 Err(e) => {
-                    return Err(self.finish_txn_error(io, e, i2c_addr, true, true, delay_us));
+                    return Err(run_with_stop_budget(&mut budget, |sb| {
+                        self.finish_txn_error(io, e, i2c_addr, true, true, sb, delay_us)
+                    }));
                 }
             };
             if got == 0 {
                 empty_reads += 1;
                 if empty_reads > DP_AUX_MAX_DEFER_RETRIES {
-                    if self.abort_open_addr(io, i2c_addr, true, delay_us) == Err(NV_ERR_GPU_IS_LOST)
+                    if run_with_stop_budget(&mut budget, |sb| {
+                        self.abort_open_addr(io, i2c_addr, true, sb, delay_us)
+                    }) == Err(NV_ERR_GPU_IS_LOST)
+                    {
+                        return Err(NV_ERR_GPU_IS_LOST);
+                    }
+                    return Err(NV_ERR_TIMEOUT);
+                }
+                if let Some(b) = budget.as_deref_mut()
+                    && !b.try_consume_retry_delay_us(DP_AUX_DEFER_DELAY_US)
+                {
+                    if run_with_stop_budget(&mut budget, |sb| {
+                        self.abort_open_addr(io, i2c_addr, true, sb, delay_us)
+                    }) == Err(NV_ERR_GPU_IS_LOST)
                     {
                         return Err(NV_ERR_GPU_IS_LOST);
                     }
@@ -1031,9 +1482,56 @@ impl DpAuxI2cSession {
         }
 
         if !mot {
-            self.close_with_cmd(io, true, delay_us)?;
+            run_with_stop_budget(&mut budget, |sb| {
+                self.close_with_cmd(io, true, sb, delay_us)
+            })?;
         }
         Ok(offset)
+    }
+
+    /// Executes one raw `DP_AUXCH_CTRL` I2C-over-AUX step (`read_out` or `write_data`, with `mot`)
+    /// on a persistent per-port session:
+    /// - If a prior error left `needs_stop_recovery` set, retries `stop()` first; if closure still
+    ///   cannot be confirmed, retains recovery state and returns `Err(NvStatus::STATE_IN_USE)` (or
+    ///   `Err(NV_ERR_GPU_IS_LOST)`). Once recovery `stop()` succeeds, dispatches the requested
+    ///   transaction (including non-MOT address-only probes) to `i2c_addr` and returns that
+    ///   slave's result.
+    /// - Preserves `open_addr` across `mot = true` calls so a failed continuation issues `STOP`
+    ///   with the saved address (returning `Err(NvStatus::STATE_IN_USE)` if STOP cannot be
+    ///   confirmed), while keeping repeated START behavior unchanged when both requests succeed.
+    pub fn exec_raw_step(
+        &mut self,
+        io: &mut impl RegisterIo,
+        i2c_addr: u8,
+        read_out: Option<&mut [u8]>,
+        write_data: Option<&[u8]>,
+        mot: bool,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<usize, NvStatus> {
+        if self.needs_stop_recovery {
+            match self.stop(io, delay_us) {
+                Ok(()) => {}
+                Err(NV_ERR_GPU_IS_LOST) => return Err(NV_ERR_GPU_IS_LOST),
+                Err(_) if !self.is_open() && !self.needs_stop_recovery => {}
+                Err(_) => return Err(NvStatus::STATE_IN_USE),
+            }
+        }
+        let res = match (read_out, write_data) {
+            (Some(out), None) => self.read(io, i2c_addr, out, mot, delay_us),
+            (None, Some(data)) => self.write(io, i2c_addr, data, mot, delay_us),
+            _ => return Err(NvStatus::INVALID_ARGUMENT),
+        };
+        match res {
+            Ok(n) => Ok(n),
+            Err(NV_ERR_GPU_IS_LOST) => Err(NV_ERR_GPU_IS_LOST),
+            Err(e) => {
+                if self.needs_stop_recovery || self.is_open() {
+                    Err(NvStatus::STATE_IN_USE)
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 }
 
@@ -1135,6 +1633,82 @@ pub fn i2c_over_aux_write_then_read(
     finish_oneshot_session(&session, res)
 }
 
+/// Reads one 128-byte EDID / E-DDC block (`block_index = 0..=255`) over I2C-over-AUX using
+/// a caller-owned [`DpAuxI2cSession`] and shared [`DpAuxBudget`].
+///
+/// Refills `budget`'s per-cleanup STOP reserve at the start of each independent block while
+/// keeping the cumulative main budget shared across blocks, and leaves `session` open/needing
+/// recovery whenever STOP closure could not be confirmed so the caller can retain it on the port.
+pub fn dp_aux_read_edid_block_budgeted_with_session(
+    io: &mut impl RegisterIo,
+    session: &mut DpAuxI2cSession,
+    block_index: u8,
+    out: &mut [u8; EDID_BLOCK_LEN],
+    budget: &mut DpAuxBudget,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    if budget.is_exhausted() {
+        return Err(NV_ERR_TIMEOUT);
+    }
+    budget.refill_stop_reserve();
+    let segment = block_index / 2;
+    let offset = (block_index % 2) * (EDID_BLOCK_LEN as u8);
+    let res = (|| {
+        if segment > 0 {
+            let wrote = session.write_budgeted(
+                io,
+                DDC_SEGMENT_I2C_ADDR,
+                &[segment],
+                true,
+                budget,
+                delay_us,
+            )?;
+            if wrote != 1 {
+                if let Err(NV_ERR_GPU_IS_LOST) = session.stop_budgeted(io, budget, delay_us) {
+                    return Err(NV_ERR_GPU_IS_LOST);
+                }
+                return Err(NV_ERR_INVALID_DATA);
+            }
+        }
+        let wrote =
+            session.write_budgeted(io, DDC_EDID_I2C_ADDR, &[offset], true, budget, delay_us)?;
+        if wrote != 1 {
+            if let Err(NV_ERR_GPU_IS_LOST) = session.stop_budgeted(io, budget, delay_us) {
+                return Err(NV_ERR_GPU_IS_LOST);
+            }
+            return Err(NV_ERR_INVALID_DATA);
+        }
+        let read = session.read_budgeted(io, DDC_EDID_I2C_ADDR, out, false, budget, delay_us)?;
+        if read != EDID_BLOCK_LEN {
+            return Err(NV_ERR_INVALID_DATA);
+        }
+        Ok(())
+    })();
+    finish_oneshot_session(session, res)
+}
+
+/// Reads one 128-byte EDID / E-DDC block (`block_index = 0..=255`) over I2C-over-AUX under a
+/// caller-owned [`DpAuxBudget`] spanning an entire multi-block EDID read.
+pub fn dp_aux_read_edid_block_budgeted(
+    io: &mut impl RegisterIo,
+    arch: DpAuxArch,
+    port: u8,
+    block_index: u8,
+    out: &mut [u8; EDID_BLOCK_LEN],
+    budget: &mut DpAuxBudget,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    let mut session = DpAuxI2cSession::new(arch, port);
+    dp_aux_read_edid_block_budgeted_with_session(
+        io,
+        &mut session,
+        block_index,
+        out,
+        budget,
+        delay_us,
+    )
+}
+
 /// Stateless one-shot helper that reads one 128-byte EDID / E-DDC block (`block_index = 0..=255`)
 /// over I2C-over-AUX.
 ///
@@ -1154,41 +1728,17 @@ pub fn dp_aux_read_edid_block(
     out: &mut [u8; EDID_BLOCK_LEN],
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), NvStatus> {
-    let segment = block_index / 2;
-    let offset = (block_index % 2) * (EDID_BLOCK_LEN as u8);
-    let mut session = DpAuxI2cSession::new(arch, port);
-    let res = (|| {
-        if segment > 0 {
-            let wrote = session.write(io, DDC_SEGMENT_I2C_ADDR, &[segment], true, delay_us)?;
-            if wrote != 1 {
-                if let Err(NV_ERR_GPU_IS_LOST) = session.stop(io, delay_us) {
-                    return Err(NV_ERR_GPU_IS_LOST);
-                }
-                return Err(NV_ERR_INVALID_DATA);
-            }
-        }
-        let wrote = session.write(io, DDC_EDID_I2C_ADDR, &[offset], true, delay_us)?;
-        if wrote != 1 {
-            if let Err(NV_ERR_GPU_IS_LOST) = session.stop(io, delay_us) {
-                return Err(NV_ERR_GPU_IS_LOST);
-            }
-            return Err(NV_ERR_INVALID_DATA);
-        }
-        let read = session.read(io, DDC_EDID_I2C_ADDR, out, false, delay_us)?;
-        if read != EDID_BLOCK_LEN {
-            return Err(NV_ERR_INVALID_DATA);
-        }
-        Ok(())
-    })();
-    finish_oneshot_session(&session, res)
+    let mut budget = DpAuxBudget::for_edid();
+    dp_aux_read_edid_block_budgeted(io, arch, port, block_index, out, &mut budget, delay_us)
 }
 
 /// Stateless one-shot helper that reads EDID block 0 and any advertised extension blocks (up to
 /// `out_blocks.len()`), returning the number of 128-byte blocks read.
 ///
-/// Propagates `Err(NvStatus::STATE_IN_USE)` if an internal STOP fails recoverably (or
-/// `Err(NV_ERR_GPU_IS_LOST)` on GPU loss); callers requiring retryable STOP recovery should use
-/// [`DpAuxI2cSession`] directly.
+/// Shares a single [`DpAuxBudget`] across all blocks so a pathological sink cannot extend the
+/// read indefinitely. Propagates `Err(NvStatus::STATE_IN_USE)` if an internal STOP fails
+/// recoverably (or `Err(NV_ERR_GPU_IS_LOST)` on GPU loss); callers requiring retryable STOP
+/// recovery should use [`DpAuxI2cSession`] directly.
 pub fn dp_aux_read_edid(
     io: &mut impl RegisterIo,
     arch: DpAuxArch,
@@ -1199,11 +1749,20 @@ pub fn dp_aux_read_edid(
     if out_blocks.is_empty() {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    dp_aux_read_edid_block(io, arch, port, 0, &mut out_blocks[0], delay_us)?;
+    let mut budget = DpAuxBudget::for_edid();
+    dp_aux_read_edid_block_budgeted(io, arch, port, 0, &mut out_blocks[0], &mut budget, delay_us)?;
     let ext_count = usize::from(out_blocks[0][126]);
     let total = (1 + ext_count).min(out_blocks.len()).min(256);
     for (idx, block) in out_blocks[1..total].iter_mut().enumerate() {
-        dp_aux_read_edid_block(io, arch, port, (idx + 1) as u8, block, delay_us)?;
+        dp_aux_read_edid_block_budgeted(
+            io,
+            arch,
+            port,
+            (idx + 1) as u8,
+            block,
+            &mut budget,
+            delay_us,
+        )?;
     }
     Ok(total)
 }
@@ -2368,5 +2927,639 @@ mod tests {
             ),
             Err(NvStatus::STATE_IN_USE)
         );
+    }
+
+    #[test]
+    fn raw_aux_mot_session_recovers_failed_continuation_and_edid_budget_bounds_slow_sink() {
+        let base = DpAuxArch::Volta.port_base(0).unwrap();
+
+        // 1) Persistent raw MOT session: MOT=1 write to 0x50 succeeds, then continuation read
+        //    fails BEFORE submission (CTRL busy / read error). `exec_raw_step` MUST issue STOP
+        //    to the saved address 0x50; if STOP also fails recoverably, it MUST return
+        //    STATE_IN_USE and retain `needs_stop_recovery` until a later step confirms STOP.
+        let mut io = MockBar0::new();
+        io.set(base + DP_AUX_STAT, DP_AUX_STAT_HPD_STATUS | 1)
+            .set_w1c(base + DP_AUX_STAT, u32::MAX)
+            .set_read_only(base + DP_AUX_CTRL)
+            // Step 1 (MOT=1 write): pre-check OK, completion OK (1 byte written).
+            .push_reads(
+                base + DP_AUX_STAT,
+                &[DP_AUX_STAT_HPD_STATUS, DP_AUX_STAT_HPD_STATUS | 1],
+            )
+            // Step 2 (MOT=0 read): pre-submission read fails -> abort STOP fails recoverably!
+            .push_read(base + DP_AUX_STAT, Err(NvStatus(0x5e)))
+            .push_read(base + DP_AUX_STAT, Err(NvStatus(0x5f)))
+            // Step 3 (retry): STOP succeeds cleanly!
+            .push_reads(
+                base + DP_AUX_STAT,
+                &[DP_AUX_STAT_HPD_STATUS, DP_AUX_STAT_HPD_STATUS | 1],
+            );
+
+        let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+        assert_eq!(
+            sess.exec_raw_step(&mut io, 0x50, None, Some(&[0x00]), true, &mut |_| {}),
+            Ok(1)
+        );
+        assert!(sess.is_open());
+        assert!(!sess.needs_stop_recovery());
+
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            sess.exec_raw_step(&mut io, 0x50, Some(&mut buf), None, false, &mut |_| {}),
+            Err(NvStatus::STATE_IN_USE)
+        );
+        assert!(sess.is_open());
+        assert!(sess.needs_stop_recovery());
+
+        // Next call confirms STOP closure on saved address 0x50 and clears recovery state.
+        assert_eq!(
+            sess.exec_raw_step(&mut io, 0x50, None, Some(&[]), false, &mut |_| {}),
+            Ok(0)
+        );
+        assert!(!sess.is_open());
+        assert!(!sess.needs_stop_recovery());
+
+        // 2) Pathological 1-byte-per-reply + empty-reply EDID sink MUST be capped by the shared
+        //    `DpAuxBudget` across `dp_aux_read_edid` (emitting bounded STOP and returning
+        //    `NV_ERR_TIMEOUT` well within `DP_AUX_EDID_MAX_BUDGET_US`), rather than looping for
+        //    thousands of AUX transactions / multiple seconds.
+        struct SlowEdidIo {
+            base: u32,
+            last_ctrl: u32,
+            last_addr: u32,
+            txn_count: u32,
+            stop_seen: bool,
+            reply_phase: u8,
+        }
+        impl RegisterIo for SlowEdidIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == self.base + DP_AUX_STAT {
+                    let cmd = self.last_ctrl & DP_AUX_CTRL_CMD_MASK;
+                    if cmd == DP_AUX_CTRL_CMD_MOTWR {
+                        return Ok(DP_AUX_STAT_HPD_STATUS | 1);
+                    }
+                    if cmd == DP_AUX_CTRL_CMD_I2CRD || cmd == DP_AUX_CTRL_CMD_I2CWR {
+                        return Ok(DP_AUX_STAT_HPD_STATUS);
+                    }
+                    if cmd == DP_AUX_CTRL_CMD_MOTRD {
+                        // Alternate 4 empty replies then a 1-byte reply so per-packet
+                        // `empty_reads` alone would keep resetting forever.
+                        let p = self.reply_phase;
+                        self.reply_phase = (self.reply_phase + 1) % 5;
+                        return if p == 4 {
+                            Ok(DP_AUX_STAT_HPD_STATUS | 1)
+                        } else {
+                            Ok(DP_AUX_STAT_HPD_STATUS)
+                        };
+                    }
+                    return Ok(DP_AUX_STAT_HPD_STATUS);
+                }
+                if offset == self.base + DP_AUX_CTRL {
+                    return Ok(0);
+                }
+                Ok(0xaa55_aa55)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == self.base + DP_AUX_ADDR {
+                    self.last_addr = value;
+                } else if offset == self.base + DP_AUX_CTRL
+                    && (value & DP_AUX_CTRL_TRANSACTREQ) != 0
+                {
+                    self.last_ctrl = value;
+                    self.txn_count += 1;
+                    let cmd = value & DP_AUX_CTRL_CMD_MASK;
+                    if (cmd == DP_AUX_CTRL_CMD_I2CRD || cmd == DP_AUX_CTRL_CMD_I2CWR)
+                        && (value & DP_AUX_CTRL_ADDRESS_ONLY) != 0
+                        && self.last_addr == u32::from(DDC_EDID_I2C_ADDR)
+                    {
+                        self.stop_seen = true;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut slow_io = SlowEdidIo {
+            base,
+            last_ctrl: 0,
+            last_addr: 0,
+            txn_count: 0,
+            stop_seen: false,
+            reply_phase: 0,
+        };
+        let mut total_delay_us = 0u32;
+        let mut blocks = [[0u8; EDID_BLOCK_LEN]; 4];
+        let err = dp_aux_read_edid(&mut slow_io, DpAuxArch::Volta, 0, &mut blocks, &mut |us| {
+            total_delay_us = total_delay_us.saturating_add(us)
+        });
+        assert_eq!(err, Err(NV_ERR_TIMEOUT));
+        assert!(
+            slow_io.stop_seen,
+            "budget expiry must emit bounded I2C STOP"
+        );
+        assert!(
+            slow_io.txn_count <= DP_AUX_EDID_MAX_TXNS + 2,
+            "txn_count={} exceeded budget",
+            slow_io.txn_count
+        );
+        assert!(
+            total_delay_us <= DP_AUX_EDID_MAX_BUDGET_US + DP_AUX_DEFER_DELAY_US,
+            "total_delay_us={} exceeded budget",
+            total_delay_us
+        );
+    }
+
+    #[test]
+    fn round9_budget_enforced_in_retry_and_poll_loops_and_recovery_dispatches_target_slave() {
+        let base = DpAuxArch::Volta.port_base(0).unwrap();
+
+        // 1) Item #6: `DpAuxBudget::new(500, 1)` allows an immediate ACK (with final STOP still
+        //    running from the separate reserved STOP allowance), stops immediately on DEFER
+        //    without sleeping or retrying, and stops immediately on poll wait without sleeping!
+        {
+            let mut io = MockBar0::new();
+            io.set(base + DP_AUX_STAT, DP_AUX_STAT_HPD_STATUS | 1)
+                .set_w1c(base + DP_AUX_STAT, u32::MAX)
+                .set_read_only(base + DP_AUX_CTRL);
+            let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+            let mut budget = DpAuxBudget::new(500, 1);
+            let mut delays = 0u32;
+            let mut out = [0u8; 1];
+            assert_eq!(
+                sess.read_budgeted(&mut io, 0x50, &mut out, false, &mut budget, &mut |us| {
+                    delays += us;
+                }),
+                Ok(1)
+            );
+            assert_eq!(delays, 0, "immediate ACK must succeed with 0 delay");
+            assert!(!sess.is_open(), "final STOP must run from STOP reserve");
+            assert!(budget.is_exhausted(), "main budget consumed by 1 txn");
+        }
+
+        // 1b) DEFER on read/write with `DpAuxBudget::new(500, 1)`: 0 DEFER sleeps, 0 retry
+        //     submissions, and abort STOP still runs from STOP reserve cleanly closing the session.
+        {
+            struct DeferOnceIo {
+                base: u32,
+                last_ctrl: u32,
+                data_submits: u32,
+                stop_submits: u32,
+            }
+            impl RegisterIo for DeferOnceIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL {
+                        return Ok(0);
+                    }
+                    if offset == self.base + DP_AUX_STAT {
+                        if (self.last_ctrl & DP_AUX_CTRL_ADDRESS_ONLY) != 0 {
+                            return Ok(DP_AUX_STAT_HPD_STATUS);
+                        }
+                        return Ok(DP_AUX_STAT_HPD_STATUS
+                            | (DP_AUX_STAT_REPLY_I2CDEFER << DP_AUX_STAT_REPLY_SHIFT));
+                    }
+                    Ok(0)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL && (value & DP_AUX_CTRL_TRANSACTREQ) != 0 {
+                        self.last_ctrl = value;
+                        if (value & DP_AUX_CTRL_ADDRESS_ONLY) != 0 {
+                            self.stop_submits += 1;
+                        } else {
+                            self.data_submits += 1;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            for is_write in [false, true] {
+                let mut io = DeferOnceIo {
+                    base,
+                    last_ctrl: 0,
+                    data_submits: 0,
+                    stop_submits: 0,
+                };
+                let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+                let mut budget = DpAuxBudget::new(500, 1);
+                let mut delays = 0u32;
+                let res = if is_write {
+                    sess.write_budgeted(&mut io, 0x50, &[0x00], false, &mut budget, &mut |us| {
+                        delays += us;
+                    })
+                } else {
+                    let mut buf = [0u8; 4];
+                    sess.read_budgeted(&mut io, 0x50, &mut buf, false, &mut budget, &mut |us| {
+                        delays += us;
+                    })
+                };
+                assert_eq!(res, Err(NV_ERR_TIMEOUT));
+                assert_eq!(
+                    io.data_submits, 1,
+                    "DEFER retry must not submit when exhausted"
+                );
+                assert_eq!(delays, 0, "DEFER sleep must not execute when exhausted");
+                assert_eq!(io.stop_submits, 1, "abort STOP must run from STOP reserve");
+                assert!(!sess.is_open());
+                assert!(!sess.needs_stop_recovery());
+            }
+        }
+
+        // 1c) Poll wait with `DpAuxBudget::new(500, 1)`: TRANSACTREQ stays set -> stops before
+        //     first 10 us poll delay (0 delays), then abort STOP still runs from STOP reserve!
+        {
+            struct BusyPollIo {
+                base: u32,
+                in_stop: bool,
+                stop_submits: u32,
+            }
+            impl RegisterIo for BusyPollIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL {
+                        return Ok(if self.in_stop {
+                            0
+                        } else {
+                            DP_AUX_CTRL_TRANSACTREQ
+                        });
+                    }
+                    if offset == self.base + DP_AUX_STAT {
+                        return Ok(DP_AUX_STAT_HPD_STATUS);
+                    }
+                    Ok(0)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL
+                        && (value & DP_AUX_CTRL_TRANSACTREQ) != 0
+                        && (value & DP_AUX_CTRL_ADDRESS_ONLY) != 0
+                    {
+                        self.in_stop = true;
+                        self.stop_submits += 1;
+                    }
+                    Ok(())
+                }
+            }
+            let mut io = BusyPollIo {
+                base,
+                in_stop: false,
+                stop_submits: 0,
+            };
+            let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+            let mut budget = DpAuxBudget::new(500, 1);
+            let mut delays = 0u32;
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                sess.read_budgeted(&mut io, 0x50, &mut buf, false, &mut budget, &mut |us| {
+                    delays += us;
+                }),
+                Err(NV_ERR_TIMEOUT)
+            );
+            assert_eq!(
+                delays, 0,
+                "poll wait must stop before delay_us when exhausted"
+            );
+            assert_eq!(
+                io.stop_submits, 1,
+                "abort STOP must still run from STOP reserve"
+            );
+            assert!(!sess.is_open());
+        }
+
+        // 1d) STOP itself is also bounded by its separate reserve (`stop_txns = 1`, `stop_us = 500`):
+        //     if the sink DEFERs STOP forever, STOP stops after 1 attempt with 0 DEFER sleeps and
+        //     leaves `needs_stop_recovery = true`.
+        {
+            struct AlwaysDeferIo {
+                base: u32,
+                stop_submits: u32,
+            }
+            impl RegisterIo for AlwaysDeferIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL {
+                        return Ok(0);
+                    }
+                    if offset == self.base + DP_AUX_STAT {
+                        return Ok(DP_AUX_STAT_HPD_STATUS
+                            | (DP_AUX_STAT_REPLY_I2CDEFER << DP_AUX_STAT_REPLY_SHIFT));
+                    }
+                    Ok(0)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL
+                        && (value & DP_AUX_CTRL_TRANSACTREQ) != 0
+                        && (value & DP_AUX_CTRL_ADDRESS_ONLY) != 0
+                    {
+                        self.stop_submits += 1;
+                    }
+                    Ok(())
+                }
+            }
+            let mut io = AlwaysDeferIo {
+                base,
+                stop_submits: 0,
+            };
+            let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+            let mut budget = DpAuxBudget::new_with_stop(500, 1, 500, 1);
+            let mut delays = 0u32;
+            let mut buf = [0u8; 4];
+            assert_eq!(
+                sess.read_budgeted(&mut io, 0x50, &mut buf, false, &mut budget, &mut |us| {
+                    delays += us;
+                }),
+                Err(NV_ERR_TIMEOUT)
+            );
+            assert_eq!(io.stop_submits, 1, "STOP must stop after its own reserve");
+            assert_eq!(
+                delays, 0,
+                "STOP DEFER sleep must stop when STOP reserve exhausted"
+            );
+            assert!(sess.needs_stop_recovery());
+        }
+
+        // 2) Item #7: After failed MOT to slave 0x50 leaves `needs_stop_recovery = true`, a
+        //    non-MOT address-only probe to a DIFFERENT slave 0x52 MUST first send STOP to 0x50,
+        //    then dispatch the requested address-only probe to 0x52 and return 0x52's NACK
+        //    (`NV_ERR_INVALID_DATA`) rather than returning `Ok(0)` from 0x50's recovery STOP!
+        {
+            struct RecoveryProbeIo {
+                base: u32,
+                last_addr: u32,
+                addrs_submitted: std::vec::Vec<u32>,
+                fail_next_stat: u8,
+            }
+            impl RegisterIo for RecoveryProbeIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL {
+                        return Ok(0);
+                    }
+                    if offset == self.base + DP_AUX_STAT {
+                        if self.fail_next_stat > 0 {
+                            self.fail_next_stat -= 1;
+                            return Err(NvStatus(0x5e));
+                        }
+                        if self.last_addr == 0x52 {
+                            return Ok(DP_AUX_STAT_HPD_STATUS
+                                | (DP_AUX_STAT_REPLY_I2CNACK << DP_AUX_STAT_REPLY_SHIFT));
+                        }
+                        return Ok(DP_AUX_STAT_HPD_STATUS | 1);
+                    }
+                    Ok(0)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == self.base + DP_AUX_ADDR {
+                        self.last_addr = value;
+                    } else if offset == self.base + DP_AUX_CTRL
+                        && (value & DP_AUX_CTRL_TRANSACTREQ) != 0
+                    {
+                        self.addrs_submitted.push(self.last_addr);
+                    }
+                    Ok(())
+                }
+            }
+            let mut io = RecoveryProbeIo {
+                base,
+                last_addr: 0,
+                addrs_submitted: std::vec::Vec::new(),
+                fail_next_stat: 0,
+            };
+            let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+            // Open MOT session on 0x50.
+            assert_eq!(
+                sess.exec_raw_step(&mut io, 0x50, None, Some(&[0x00]), true, &mut |_| {}),
+                Ok(1)
+            );
+            // Fail continuation + abort STOP so `needs_stop_recovery = true` on 0x50.
+            io.fail_next_stat = 2;
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                sess.exec_raw_step(&mut io, 0x50, Some(&mut buf), None, false, &mut |_| {}),
+                Err(NvStatus::STATE_IN_USE)
+            );
+            assert!(sess.needs_stop_recovery());
+            io.addrs_submitted.clear();
+
+            // Non-MOT address-only probe to absent slave 0x52: must STOP 0x50 then probe 0x52
+            // and return 0x52's NACK (`NV_ERR_INVALID_DATA`), NOT `Ok(0)`.
+            assert_eq!(
+                sess.exec_raw_step(&mut io, 0x52, None, Some(&[]), false, &mut |_| {}),
+                Err(NV_ERR_INVALID_DATA)
+            );
+            assert_eq!(io.addrs_submitted.as_slice(), &[0x50, 0x52]);
+            assert!(!sess.is_open());
+            assert!(!sess.needs_stop_recovery());
+        }
+
+        // 3) Round 10 Item #7: Multi-block budgeted EDID read spanning >8 blocks (12 blocks)
+        //    MUST refill the per-cleanup STOP reserve on each independent block so all 12 blocks
+        //    succeed under one shared `DpAuxBudget::for_edid()`.
+        {
+            struct MultiBlockEdidIo {
+                base: u32,
+                last_ctrl: u32,
+                last_addr: u32,
+                last_data_out0: u8,
+                cur_seg: u8,
+                cur_off: u8,
+                stop_count: u32,
+            }
+            impl RegisterIo for MultiBlockEdidIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL {
+                        return Ok(0);
+                    }
+                    if offset == self.base + DP_AUX_STAT {
+                        let cmd = self.last_ctrl & DP_AUX_CTRL_CMD_MASK;
+                        if (self.last_ctrl & DP_AUX_CTRL_ADDRESS_ONLY) != 0 {
+                            return Ok(DP_AUX_STAT_HPD_STATUS);
+                        }
+                        if cmd == DP_AUX_CTRL_CMD_MOTWR {
+                            return Ok(DP_AUX_STAT_HPD_STATUS | 1);
+                        }
+                        if cmd == DP_AUX_CTRL_CMD_MOTRD {
+                            return Ok(DP_AUX_STAT_HPD_STATUS | 16);
+                        }
+                        return Ok(DP_AUX_STAT_HPD_STATUS);
+                    }
+                    if offset >= self.base + DP_AUX_DATA_IN_0
+                        && offset <= self.base + DP_AUX_DATA_IN_0 + 12
+                    {
+                        let blk_id = self.cur_seg * 2 + (self.cur_off / 128);
+                        return Ok(u32::from_le_bytes([blk_id; 4]));
+                    }
+                    Ok(0)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == self.base + DP_AUX_ADDR {
+                        self.last_addr = value;
+                    } else if offset == self.base + DP_AUX_DATA_OUT_0 {
+                        self.last_data_out0 = (value & 0xff) as u8;
+                    } else if offset == self.base + DP_AUX_CTRL
+                        && (value & DP_AUX_CTRL_TRANSACTREQ) != 0
+                    {
+                        self.last_ctrl = value;
+                        let cmd = value & DP_AUX_CTRL_CMD_MASK;
+                        if (value & DP_AUX_CTRL_ADDRESS_ONLY) != 0 {
+                            self.stop_count += 1;
+                            self.cur_seg = 0;
+                        } else if cmd == DP_AUX_CTRL_CMD_MOTWR {
+                            if self.last_addr == u32::from(DDC_SEGMENT_I2C_ADDR) {
+                                self.cur_seg = self.last_data_out0;
+                            } else if self.last_addr == u32::from(DDC_EDID_I2C_ADDR) {
+                                self.cur_off = self.last_data_out0;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            let mut io = MultiBlockEdidIo {
+                base,
+                last_ctrl: 0,
+                last_addr: 0,
+                last_data_out0: 0,
+                cur_seg: 0,
+                cur_off: 0,
+                stop_count: 0,
+            };
+            let mut sess = DpAuxI2cSession::new(DpAuxArch::Volta, 0);
+            let mut budget = DpAuxBudget::for_edid();
+            let mut blk = [0u8; EDID_BLOCK_LEN];
+            for bidx in 0u8..12 {
+                assert_eq!(
+                    dp_aux_read_edid_block_budgeted_with_session(
+                        &mut io,
+                        &mut sess,
+                        bidx,
+                        &mut blk,
+                        &mut budget,
+                        &mut |_| {}
+                    ),
+                    Ok(()),
+                    "EDID block {bidx} failed unexpectedly"
+                );
+                assert_eq!(blk[0], bidx);
+                assert!(!sess.is_open());
+                assert!(!sess.needs_stop_recovery());
+            }
+            assert_eq!(io.stop_count, 12);
+        }
+
+        // 4) Round 11: `reset_for_new_sink_budgeted` pulses `DP_AUX_CTRL_RESET`, clears stale
+        //    `DP_AUX_STAT` errors, and retires a stuck session WITHOUT issuing an I2C-over-AUX
+        //    transaction to the old sink's address; fails closed when the host AUX engine stays
+        //    busy past its STOP budget, and clears on `NV_ERR_GPU_IS_LOST`.
+        {
+            struct ResetTestIo {
+                base: u32,
+                busy_polls_left: u32,
+                lost: bool,
+                reset_asserted: bool,
+                reset_deasserted: bool,
+                transact_submitted: bool,
+                err_cleared: bool,
+            }
+            impl RegisterIo for ResetTestIo {
+                fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                    if self.lost {
+                        return Ok(u32::MAX);
+                    }
+                    if offset == self.base + DP_AUX_CTRL {
+                        if self.busy_polls_left > 0 {
+                            self.busy_polls_left -= 1;
+                            return Ok(DP_AUX_CTRL_TRANSACTREQ);
+                        }
+                        return Ok(0);
+                    }
+                    if offset == self.base + DP_AUX_STAT {
+                        let errs = if self.err_cleared {
+                            0
+                        } else {
+                            DP_AUX_STAT_TIMEOUT
+                        };
+                        return Ok(DP_AUX_STAT_HPD_STATUS | errs);
+                    }
+                    Ok(0)
+                }
+                fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                    if offset == self.base + DP_AUX_CTRL {
+                        if (value & DP_AUX_CTRL_RESET) != 0 {
+                            self.reset_asserted = true;
+                        } else if self.reset_asserted {
+                            self.reset_deasserted = true;
+                        }
+                        if (value & DP_AUX_CTRL_TRANSACTREQ) != 0 {
+                            self.transact_submitted = true;
+                        }
+                    } else if offset == self.base + DP_AUX_STAT
+                        && (value & DP_AUX_STAT_TIMEOUT) != 0
+                    {
+                        self.err_cleared = true;
+                    }
+                    Ok(())
+                }
+            }
+
+            let mut sess = DpAuxI2cSession {
+                arch: DpAuxArch::Volta,
+                port: 0,
+                open_addr: Some(DDC_SEGMENT_I2C_ADDR),
+                needs_stop_recovery: true,
+            };
+            // Busy past STOP reserve -> fails closed (`NV_ERR_TIMEOUT`) and keeps session retained.
+            let mut busy_io = ResetTestIo {
+                base,
+                busy_polls_left: 100,
+                lost: false,
+                reset_asserted: false,
+                reset_deasserted: false,
+                transact_submitted: false,
+                err_cleared: false,
+            };
+            let mut small_budget = DpAuxBudget::new_with_stop(1000, 4, 20, 1);
+            assert_eq!(
+                sess.reset_for_new_sink_budgeted(&mut busy_io, &mut small_budget, &mut |_| {}),
+                Err(NV_ERR_TIMEOUT)
+            );
+            assert!(sess.is_open() && sess.needs_stop_recovery());
+            assert!(!busy_io.transact_submitted);
+
+            // Clean idle reset -> clears session without issuing any TRANSACTREQ to 0x30.
+            let mut idle_io = ResetTestIo {
+                base,
+                busy_polls_left: 0,
+                lost: false,
+                reset_asserted: false,
+                reset_deasserted: false,
+                transact_submitted: false,
+                err_cleared: false,
+            };
+            let mut budget = DpAuxBudget::for_edid();
+            assert_eq!(
+                sess.reset_for_new_sink_budgeted(&mut idle_io, &mut budget, &mut |_| {}),
+                Ok(())
+            );
+            assert!(idle_io.reset_asserted && idle_io.reset_deasserted);
+            assert!(idle_io.err_cleared);
+            assert!(!idle_io.transact_submitted);
+            assert!(!sess.is_open() && !sess.needs_stop_recovery());
+
+            // GPU loss clears session and propagates `NV_ERR_GPU_IS_LOST`.
+            let mut lost_sess = DpAuxI2cSession {
+                arch: DpAuxArch::Volta,
+                port: 0,
+                open_addr: Some(DDC_SEGMENT_I2C_ADDR),
+                needs_stop_recovery: true,
+            };
+            let mut lost_io = ResetTestIo {
+                base,
+                busy_polls_left: 0,
+                lost: true,
+                reset_asserted: false,
+                reset_deasserted: false,
+                transact_submitted: false,
+                err_cleared: false,
+            };
+            assert_eq!(
+                lost_sess.reset_for_new_sink_budgeted(&mut lost_io, &mut budget, &mut |_| {}),
+                Err(NV_ERR_GPU_IS_LOST)
+            );
+            assert!(!lost_sess.is_open() && !lost_sess.needs_stop_recovery());
+        }
     }
 }

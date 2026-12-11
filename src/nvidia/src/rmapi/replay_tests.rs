@@ -342,6 +342,7 @@ fn replay(path: &str, tally: &mut Tally) {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
     }

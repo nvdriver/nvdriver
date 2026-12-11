@@ -1341,6 +1341,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     },
                     p2p: 0,
                     duped: false,
+                    display_pin: (0, 0),
                 }
             }
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
@@ -2087,6 +2088,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             },
             p2p: 0,
             duped: true,
+            display_pin: (0, 0),
         })
     }
 
@@ -5687,6 +5689,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 backing,
                 p2p: 0,
                 duped,
+                display_pin: (0, 0),
             })
             .is_err()
         {
@@ -5724,6 +5727,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         }
         status::OK
+    }
+
+    /// Sweeps any display-pinned orphan memory objects whose GPU display runtime has now
+    /// confirmed retirement, releasing their unreferenced backings.
+    pub fn release_display_orphans(
+        &mut self,
+        os: &mut dyn memory::OsMemory,
+        engine: &mut dyn channel::Engine,
+    ) {
+        self.classes.release_display_orphans(os, engine);
     }
 
     /// Initializes an `ExportFd` record on `fd_owner` (`_nv013833rm`).
@@ -5923,6 +5936,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 backing: mem_ref.backing,
                 p2p: mem_ref.p2p,
                 duped: true,
+                display_pin: (0, 0),
             };
             if self.classes.memory.insert(mem).is_err() {
                 let mut no_os = NoOs;

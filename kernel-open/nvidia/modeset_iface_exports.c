@@ -14,9 +14,11 @@
 #include <linux/types.h>
 
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include "pci_adapter.h"
 
 struct nv_rs_modeset_dma_handle {
 	struct pci_dev *pdev;
+	struct nv_rs_modeset_dma_owner *owner;
 	void *cpu_va;
 	dma_addr_t dma_addr;
 	size_t size;
@@ -72,6 +74,11 @@ extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_cap
                                                u32 hactive, u32 htotal, u32 bpc,
                                                u32 *out_tu_size, u32 *out_watermark,
                                                u32 *out_hblank_sym, u32 *out_vblank_sym);
+extern u64 nv_rs_modeset_display_client_gen(u32 gpu_id, u32 h_client);
+extern int nv_rs_modeset_confirm_pb_retired(u32 gpu_id, u64 client_gen,
+                                            u32 h_client, u32 h_ctxdma,
+                                            u32 h_mem, u32 ch_class,
+                                            u32 ch_inst, bool *out_hash_busy);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
@@ -290,11 +297,13 @@ extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
 void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
+bool nv_rs_modeset_dma_pci_drained(const struct nv_rs_modeset_dma_buf *buf);
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out)
 {
-	struct pci_dev *pdev;
+	struct pci_dev *pdev = NULL;
+	struct nv_rs_modeset_dma_owner *owner;
 	struct nv_rs_modeset_dma_handle *h;
 	dma_addr_t dma_addr = 0;
 	void *cpu_va;
@@ -308,14 +317,17 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 	if (aligned_size == 0)
 		return -EINVAL;
 
-	pdev = pci_get_domain_bus_and_slot((int)((gpu_id >> 16) & 0xffffU),
-					   (gpu_id >> 8) & 0xffU,
-					   PCI_DEVFN(gpu_id & 0xffU, 0));
-	if (!pdev)
+	owner = nv_rs_pci_modeset_dma_owner_get(gpu_id, &pdev);
+	if (!owner || !pdev) {
+		nv_rs_pci_modeset_dma_owner_put(owner);
+		if (pdev)
+			pci_dev_put(pdev);
 		return -ENODEV;
+	}
 
 	h = kzalloc(sizeof(*h), GFP_KERNEL);
 	if (!h) {
+		nv_rs_pci_modeset_dma_owner_put(owner);
 		pci_dev_put(pdev);
 		return -ENOMEM;
 	}
@@ -324,11 +336,13 @@ int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 				    GFP_KERNEL | __GFP_ZERO);
 	if (!cpu_va) {
 		kfree(h);
+		nv_rs_pci_modeset_dma_owner_put(owner);
 		pci_dev_put(pdev);
 		return -ENOMEM;
 	}
 
 	h->pdev = pdev;
+	h->owner = owner;
 	h->cpu_va = cpu_va;
 	h->dma_addr = dma_addr;
 	h->size = aligned_size;
@@ -354,9 +368,35 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 	if (h->pdev && h->cpu_va && h->size)
 		dma_free_coherent(&h->pdev->dev, h->size, h->cpu_va,
 				  h->dma_addr);
+	if (h->owner)
+		nv_rs_pci_modeset_dma_owner_put(h->owner);
 	if (h->pdev)
 		pci_dev_put(h->pdev);
 	kfree(h);
+}
+
+/* Read-only PCI DMA drain check bound to the original nv_rs_pci binding that
+ * allocated buf->os_handle: returns true ONLY when that original binding
+ * confirmed DMA quiescence while it owned PCI config access (or the original
+ * pci_dev is disconnected). Never performs detached PCI config writes or
+ * device_trylock, so it cannot touch a replacement device at the same BDF. */
+bool nv_rs_modeset_dma_pci_drained(const struct nv_rs_modeset_dma_buf *buf)
+{
+#ifdef CONFIG_PCI
+	const struct nv_rs_modeset_dma_handle *h;
+
+	if (!buf || !buf->os_handle)
+		return false;
+	h = (const struct nv_rs_modeset_dma_handle *)buf->os_handle;
+	if (!h->pdev)
+		return false;
+	if (h->owner && nv_rs_pci_modeset_dma_owner_drained(h->owner))
+		return true;
+	return pci_dev_is_disconnected(h->pdev);
+#else
+	(void)buf;
+	return false;
+#endif
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
@@ -380,11 +420,14 @@ EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
+EXPORT_SYMBOL(nv_rs_modeset_dma_pci_drained);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
+EXPORT_SYMBOL(nv_rs_modeset_display_client_gen);
+EXPORT_SYMBOL(nv_rs_modeset_confirm_pb_retired);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
