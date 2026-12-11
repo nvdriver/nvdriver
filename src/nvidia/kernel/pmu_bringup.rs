@@ -2344,6 +2344,37 @@ mod retirement_tests {
             None
         );
 
+        // 4c) Recovery-only `vb: None` VOLT load during Phase 3 verification must NOT suppress
+        //     `need_vbios_volt` / VBIOS group upload when startup resumes a VBIOS-driven target,
+        //     and must NOT be reused as a full VBIOS-loaded rail for a `vb.is_some()` target;
+        //     it may still be reused for read-only / single-rail (`vb: None`) targets, while a
+        //     full VBIOS load (`from_vbios: true`) may be reused for VBIOS-driven targets.
+        let recovery_only = Some(super::LoadedPmuVolt {
+            rail_idx: 0,
+            from_vbios: false,
+        });
+        let vbios_loaded = Some(super::LoadedPmuVolt {
+            rail_idx: 1,
+            from_vbios: true,
+        });
+        assert!(!super::startup_uses_independent_volt(true, 0, false, true));
+        assert!(super::startup_uses_independent_volt(true, 950_000, false, true));
+        assert!(super::startup_uses_independent_volt(true, 0, true, true));
+        assert!(super::startup_uses_independent_volt(true, 0, false, false));
+        assert_eq!(super::reusable_loaded_rail_for_target(recovery_only, true), None);
+        assert_eq!(
+            super::reusable_loaded_rail_for_target(recovery_only, false),
+            recovery_only
+        );
+        assert_eq!(
+            super::reusable_loaded_rail_for_target(vbios_loaded, true),
+            vbios_loaded
+        );
+        assert_eq!(
+            super::reusable_loaded_rail_for_target(vbios_loaded, false),
+            vbios_loaded
+        );
+
         // 5) Restore stepping permits a safe downward step (`950_000 -> 925_000`) when the live
         //    rail ceiling (`937_500`) sits below `cur_uv` but allows the encoded step, while
         //    still rejecting steps above the ceiling (`900_000`).
@@ -5247,18 +5278,18 @@ fn teardown_gv100_p0_pending_phase3_inner(
     saved_p0: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
     phase3: nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3,
     spec: &VoltApplySpec<'_>,
-    pmu_volt_loaded_rail: &mut Option<u8>,
+    pmu_volt_loaded: &mut Option<LoadedPmuVolt>,
     log_incomplete: bool,
 ) -> nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome {
     let mut verified_rail_uv = None;
     let mut pmu_queried = false;
     if !field!(io, transport).has_failed() {
-        let rail_opt = if let Some(rail_idx) = *pmu_volt_loaded_rail {
-            Some(rail_idx)
+        let rail_opt = if let Some(loaded) = *pmu_volt_loaded {
+            Some(loaded.rail_idx)
         } else if phase3.expected_pwm.is_none() {
             let saved_budget = *field!(io, budget);
             *field!(io, budget) = None;
-            let (load_st, _, _, rail_idx) = runtime_pmu_volt_load(
+            let (load_st, _, _, loaded) = runtime_pmu_volt_load(
                 io,
                 spec.vb,
                 spec.volt_cfg,
@@ -5268,8 +5299,8 @@ fn teardown_gv100_p0_pending_phase3_inner(
             );
             *field!(io, budget) = saved_budget;
             if load_st == 0 {
-                *pmu_volt_loaded_rail = Some(rail_idx);
-                Some(rail_idx)
+                *pmu_volt_loaded = Some(loaded);
+                Some(loaded.rail_idx)
             } else {
                 None
             }
@@ -5317,14 +5348,22 @@ fn teardown_gv100_p0_pending_phase3(
         volt_cfg: startup.volt_cfg,
         volt_bounds: startup.volt_bounds,
     };
-    teardown_gv100_p0_pending_phase3_inner(
+    let mut loaded = startup
+        .pmu_volt_loaded_rail
+        .map(|rail_idx| LoadedPmuVolt {
+            rail_idx,
+            from_vbios: false,
+        });
+    let outcome = teardown_gv100_p0_pending_phase3_inner(
         io,
         saved_p0,
         phase3,
         &spec,
-        &mut startup.pmu_volt_loaded_rail,
+        &mut loaded,
         log_incomplete,
-    )
+    );
+    startup.pmu_volt_loaded_rail = loaded.map(|l| l.rail_idx);
+    outcome
 }
 
 /// Completes a pending GV100 PMU VOLT rollback once P0 clocks are confirmed at or below
@@ -6844,6 +6883,34 @@ impl Gv100PmuStartup {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadedPmuVolt {
+    rail_idx: u8,
+    from_vbios: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn startup_uses_independent_volt(
+    want_volt: bool,
+    override_uv: u32,
+    need_volt_load_only: bool,
+    has_volt_cfg: bool,
+) -> bool {
+    want_volt && (override_uv != 0 || need_volt_load_only || !has_volt_cfg)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn reusable_loaded_rail_for_target(
+    loaded: Option<LoadedPmuVolt>,
+    wants_vbios_groups: bool,
+) -> Option<LoadedPmuVolt> {
+    match loaded {
+        Some(l) if !wants_vbios_groups || l.from_vbios => Some(l),
+        _ => None,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 struct VoltApplySpec<'a> {
     vb: Option<&'a gv100_pmu_tables::Vbios<'a>>,
     volt_cfg: Option<gv100_pmu_tables::VbiosVoltConfig>,
@@ -6855,7 +6922,7 @@ struct VoltApplySpec<'a> {
 fn resolve_startup_phase3_on_io(
     io: &mut PmuIo<'_, '_>,
     spec: &VoltApplySpec<'_>,
-    pmu_volt_loaded_rail: &mut Option<u8>,
+    pmu_volt_loaded: &mut Option<LoadedPmuVolt>,
     pre_volt_p0_baseline: &mut Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     release_if_clean: bool,
 ) -> bool {
@@ -6870,7 +6937,7 @@ fn resolve_startup_phase3_on_io(
         rec.saved,
         phase3,
         spec,
-        pmu_volt_loaded_rail,
+        pmu_volt_loaded,
         false,
     ) == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored
     {
@@ -6893,9 +6960,9 @@ fn runtime_pmu_volt_apply_and_retain(
     spec: &VoltApplySpec<'_>,
     req_volt_uv: u32,
     pending_pmu_volt: &mut Option<crate::gpu::PendingPmuVoltRestore>,
-    pmu_volt_loaded_rail: &mut Option<u8>,
+    pmu_volt_loaded: &mut Option<LoadedPmuVolt>,
     pre_volt_p0_baseline: &mut Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
-) -> Option<(pmu_volt::PmuVoltInitResult, Option<u8>)> {
+) -> Option<(pmu_volt::PmuVoltInitResult, Option<LoadedPmuVolt>)> {
     if !io.registers.reserve_gv100_recovery_slot() {
         return None;
     }
@@ -6912,7 +6979,7 @@ fn runtime_pmu_volt_apply_and_retain(
             resolve_startup_phase3_on_io(
                 io,
                 spec,
-                pmu_volt_loaded_rail,
+                pmu_volt_loaded,
                 pre_volt_p0_baseline,
                 false,
             )
@@ -6926,7 +6993,7 @@ fn runtime_pmu_volt_apply_and_retain(
         spec.vb,
         spec.volt_cfg,
         spec.volt_bounds,
-        *pmu_volt_loaded_rail,
+        *pmu_volt_loaded,
         req_volt_uv,
     );
     if outcome.volt_ambig_or_changed {
@@ -7026,7 +7093,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
     );
 
     let mut pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
-    let mut pmu_volt_loaded_rail: Option<u8> = None;
+    let mut pmu_volt_loaded: Option<LoadedPmuVolt> = None;
     // Resolve any unfinished Phase 3 clock-recovery record BEFORE selecting or applying a
     // startup voltage raise: once Phase 3 succeeds, refresh the baseline and resume normal
     // target selection (including explicit `v100_p0_volt_uv` overrides); if Phase 3 remains
@@ -7043,7 +7110,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
             resolve_startup_phase3_on_io(
                 io,
                 &single_rail_spec,
-                &mut pmu_volt_loaded_rail,
+                &mut pmu_volt_loaded,
                 pre_volt_p0_baseline,
                 true,
             )
@@ -7105,7 +7172,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
     );
     let need_volt_load_only = target_volt_uv.is_none()
         && pending_pmu_volt.is_some()
-        && pmu_volt_loaded_rail.is_none()
+        && pmu_volt_loaded.is_none()
         && volt_bounds.is_some();
     let want_volt = target_volt_uv.is_some() || need_volt_load_only;
 
@@ -7119,11 +7186,10 @@ fn runtime_gv100_vbios_and_pmu_setup(
     // teardown conservatively leaves voltage recovery pending and keeps the module pinned
     // rather than falsely claiming restoration or adding unbounded recovery branches.
     // Multi-fault chains past a latched transport failure are intentionally fail-closed.
-    let independent_volt = want_volt
-        && (override_uv != 0
-            || need_volt_load_only
-            || volt_cfg.is_none()
-            || pmu_volt_loaded_rail.is_some());
+    // A recovery-only `vb: None` load during Phase 3 verification never counts as full VBIOS
+    // setup and never suppresses `need_vbios_volt` for a VBIOS-driven target.
+    let independent_volt =
+        startup_uses_independent_volt(want_volt, override_uv, need_volt_load_only, volt_cfg.is_some());
     let saved_budget = *field!(io, budget);
     if want_pmu_power || want_volt {
         *field!(io, budget) = None;
@@ -7139,10 +7205,10 @@ fn runtime_gv100_vbios_and_pmu_setup(
                     &single_rail_spec,
                     req_volt_uv,
                     &mut pending_pmu_volt,
-                    &mut pmu_volt_loaded_rail,
+                    &mut pmu_volt_loaded,
                     pre_volt_p0_baseline,
                 ) {
-                    pmu_volt_loaded_rail = loaded_rail;
+                    pmu_volt_loaded = loaded_rail;
                     volt_raised = outcome.raised;
                     volt_changed_this_session = outcome.volt_ambig_or_changed;
                     verified_volt_uv = outcome.verified_uv;
@@ -7151,7 +7217,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
                 let floor = pending_pmu_volt.map(|p| p.target_uv);
                 let (load_st, _, _, active_rail) =
                     runtime_pmu_volt_load(io, None, volt_cfg, volt_bounds, floor, false);
-                pmu_volt_loaded_rail = (load_st == 0).then_some(active_rail);
+                pmu_volt_loaded = (load_st == 0).then_some(active_rail);
             }
         }
         let need_vbios_volt = want_volt && !independent_volt;
@@ -7207,11 +7273,11 @@ fn runtime_gv100_vbios_and_pmu_setup(
                                         &vbios_spec,
                                         req_volt_uv,
                                         &mut pending_pmu_volt,
-                                        &mut pmu_volt_loaded_rail,
+                                        &mut pmu_volt_loaded,
                                         pre_volt_p0_baseline,
                                     )
                                 {
-                                    pmu_volt_loaded_rail = loaded_rail;
+                                    pmu_volt_loaded = loaded_rail;
                                     volt_raised = outcome.raised;
                                     volt_changed_this_session = outcome.volt_ambig_or_changed;
                                     verified_volt_uv = outcome.verified_uv;
@@ -7279,6 +7345,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
     // Allow `boost_gv100_p0_calibrated` up to `sku_max_gpc` when PMU VOLT is live so runtime
     // voltage-first recovery (5 Hz power-cap / sysfs retunes) can step up to SKU peak once the
     // rail rises; `boost_gv100_p0_calibrated` still enforces live `VID0_PWM` rail backing.
+    let pmu_volt_loaded_rail = pmu_volt_loaded.map(|l| l.rail_idx);
     let rail_cal = nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration {
         pwm_base_uv,
         pwm_scale_uv,
@@ -7751,7 +7818,7 @@ fn runtime_pmu_volt_load(
     volt_bounds: Option<pmu_volt::VoltBounds>,
     floor_boot_uv: Option<u32>,
     query_status: bool,
-) -> (u32, u32, Option<u32>, u8) {
+) -> (u32, u32, Option<u32>, LoadedPmuVolt) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let rail_idx = volt_cfg.map_or(0u8, |c| c.logic_rail_idx);
     let pwm0 = io.registers.read32(0x0002_0340).unwrap_or(u32::MAX);
@@ -7766,7 +7833,15 @@ fn runtime_pmu_volt_load(
         && !field!(io, transport).has_failed()
         && !pmu_upload_therm_gpu_channel(io, gpu_id, 0)
     {
-        return (0x87, 0x0800_0087, None, 0);
+        return (
+            0x87,
+            0x0800_0087,
+            None,
+            LoadedPmuVolt {
+                rail_idx: 0,
+                from_vbios: false,
+            },
+        );
     }
 
     // Dry-run validate VBIOS VOLT tables before touching BAR2 so a malformed table falls back
@@ -7777,12 +7852,12 @@ fn runtime_pmu_volt_load(
         gv100_pmu_tables::emit_volt_policy(v, rail_mask, &mut |_, _| {})?;
         Some((v, dev_mask, rail_mask))
     });
-    // Fallback single-rail uploads always populate rail slot 0 (`obj_mask = 0x01`), so query and
-    // return `active_rail_idx = 0` whenever VBIOS VOLT tables were not uploaded.
-    let active_rail_idx = if vbios_volt_valid.is_some() {
-        rail_idx
-    } else {
-        0u8
+    // Fallback single-rail uploads always populate rail slot 0 (`obj_mask = 0x01`) with
+    // `from_vbios = false`; full VBIOS uploads carry `from_vbios = true`.
+    let from_vbios = vbios_volt_valid.is_some();
+    let active_rail_idx = LoadedPmuVolt {
+        rail_idx: if from_vbios { rail_idx } else { 0u8 },
+        from_vbios,
     };
 
     if let Some((v, dev_mask, rail_mask)) = vbios_volt_valid {
@@ -7965,15 +8040,15 @@ fn runtime_pmu_volt_load(
 fn pmu_volt_query_rail_max_limit(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
-    active_rail_idx: u8,
-) -> (u32, u32, Option<u32>, u8) {
-    let (status_st, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id, active_rail_idx);
+    active_rail: LoadedPmuVolt,
+) -> (u32, u32, Option<u32>, LoadedPmuVolt) {
+    let (status_st, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id, active_rail.rail_idx);
     match rail_status {
         Some(s) if s.max_limit_uv >= pmu_volt::MIN_SAFE_VOLT_UV => {
-            (0, 0, Some(s.max_limit_uv), active_rail_idx)
+            (0, 0, Some(s.max_limit_uv), active_rail)
         }
-        Some(_) => (0, 0x86 << 24, None, active_rail_idx),
-        None => (0, ((status_st & 0xff) << 24) | 0x85, None, active_rail_idx),
+        Some(_) => (0, 0x86 << 24, None, active_rail),
+        None => (0, ((status_st & 0xff) << 24) | 0x85, None, active_rail),
     }
 }
 
@@ -7984,9 +8059,9 @@ fn runtime_pmu_volt_init_and_scale(
     vb: Option<&gv100_pmu_tables::Vbios<'_>>,
     volt_cfg: Option<gv100_pmu_tables::VbiosVoltConfig>,
     volt_bounds: Option<pmu_volt::VoltBounds>,
-    existing_loaded_rail: Option<u8>,
+    existing_loaded: Option<LoadedPmuVolt>,
     target_uv: u32,
-) -> (pmu_volt::PmuVoltInitResult, Option<u8>) {
+) -> (pmu_volt::PmuVoltInitResult, Option<LoadedPmuVolt>) {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let Some(bounds) = volt_bounds else {
         let res = pmu_volt::build_pmu_volt_init_result(false, None, None, 0, false, 0x88, false);
@@ -8011,14 +8086,16 @@ fn runtime_pmu_volt_init_and_scale(
 
     // 1) Upload VOLT_DEVICE, VOLT_RAIL (x2 for `voltMaxLimituV`), and VOLT_POLICY BOARDOBJGRP
     //    super-surface regions (from VBIOS BIT 'P' +0x68/+0x6c/+0x70 when present), issue
-    //    `VOLT_LOAD` (reusing `existing_loaded_rail` if Phase 3 already loaded VOLT), and
-    //    confirm live `voltMaxLimituV` via `VOLT_RAIL` `GET_STATUS`.
-    let (load_st, diag_load_st, rail_max_limit_uv, active_rail_idx) =
-        if let Some(rail_idx) = existing_loaded_rail {
-            pmu_volt_query_rail_max_limit(io, gpu_id, rail_idx)
+    //    `VOLT_LOAD` (reusing `existing_loaded` only when it satisfies `vb.is_some()` — a
+    //    recovery-only `vb: None` load is NOT reused for a VBIOS-driven target), and confirm
+    //    live `voltMaxLimituV` via `VOLT_RAIL` `GET_STATUS`.
+    let (load_st, diag_load_st, rail_max_limit_uv, active_rail) =
+        if let Some(reusable) = reusable_loaded_rail_for_target(existing_loaded, vb.is_some()) {
+            pmu_volt_query_rail_max_limit(io, gpu_id, reusable)
         } else {
             runtime_pmu_volt_load(io, vb, volt_cfg, Some(bounds), None, true)
         };
+    let active_rail_idx = active_rail.rail_idx;
     let volt_loaded = load_st == 0 && diag_load_st == 0;
     let rail_max_limit_uv = rail_max_limit_uv.unwrap_or(0);
 
@@ -8160,7 +8237,7 @@ fn runtime_pmu_volt_init_and_scale(
         set_st,
         volt_increased,
     );
-    (result, (load_st == 0).then_some(active_rail_idx))
+    (result, (load_st == 0).then_some(active_rail))
 }
 
 /// Restores the PMU LOGIC rail toward `saved_target_uv` on teardown (fail-closed per the
@@ -8207,7 +8284,7 @@ fn runtime_pmu_volt_restore_to(
             *field!(io, budget) = saved_budget;
             return Err(pending_cur_uv);
         }
-        (max_uv, loaded_rail)
+        (max_uv, loaded_rail.rail_idx)
     };
     // Always start the downward ramp from a verified live PMU rail reading rather than a
     // stale retained estimate; if unavailable, keep rollback pending and issue no SETs.
