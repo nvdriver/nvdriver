@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Check that every class ID claimed for Kepler is present in the evidence.
+
+The Kepler class IDs are the load-bearing numbers of the whole Kepler effort:
+they decide what the driver constructs.  This script re-reads the committed
+evidence files and confirms that each claimed ID really occurs there, and
+that the controlled comparison against the 580 table holds for the
+architectures both drivers support.
+
+Usage:
+    verify_kepler_claims.py [evidence-dir]
+"""
+
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+EVIDENCE = ROOT / "evidence"
+
+# The Kepler primary class quad, and where each value must appear.
+KEPLER = {
+    "compute": ("0xa0c0", "Kepler470KernelClassIdA0.txt"),
+    "graphics": ("0xa097", "Kepler470KernelClassIdA0.txt"),
+    "channel": ("0xa06f", "Kepler470KernelClassIdA0.txt"),
+    "copy": ("0xa0b5", "Kepler470KernelClassIdA0.txt"),
+}
+
+# The controlled comparison: the architectures 470 and 580 share, with the
+# class quad the 470 kernel module yields and the quad the 580 repository
+# already records.
+SHARED = {
+    "b0": ("0xb0c0", "0xb097", "0xb06f", "0xb0b5"),
+    "c0": ("0xc0c0", "0xc097", "0xc06f", "0xc0b5"),
+    "c3": ("0xc3c0", "0xc397", "0xc36f", "0xc3b5"),
+}
+
+# The 580 table in src/nvidia/src/gpu/chip_arch.rs.  Pascal has two rows
+# (GP100 on implementation 0, GP102+ otherwise), so the check names the
+# match-arm discriminator as well.
+REPO_580 = {
+    "Maxwell1": ("0xb0c0", "0xb097", "0xb06f", "0xb0b5"),
+    "Pascal:0": ("0xc0c0", "0xc097", "0xc06f", "0xc0b5"),
+    "Pascal:!0": ("0xc1c0", "0xc197", "0xc06f", "0xc1b5"),
+    "Volta": ("0xc3c0", "0xc397", "0xc36f", "0xc3b5"),
+}
+
+
+def read(name):
+    path = EVIDENCE / name
+    if not path.is_file():
+        return ""
+    return path.read_text(errors="replace")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    evidence_dir = pathlib.Path(argv[0]) if argv else EVIDENCE
+
+    failures = []
+
+    # 1. Every Kepler class ID must occur in the committed evidence.
+    for role, (value, filename) in KEPLER.items():
+        text = read(filename)
+        if value not in text:
+            failures.append(f"Kepler {role} {value} not found in {filename}")
+        else:
+            print(f"ok  Kepler {role:<9} {value}  <- {filename}")
+
+    # The channel class must also appear in the UVM's own host_table and in
+    # the symbol name that spells it.
+    uvm = read("Kepler470UvmHalTables.txt")
+    for value in ("0xa06f", "0xa0b5"):
+        if value not in uvm:
+            failures.append(f"{value} not found in Kepler470UvmHalTables.txt")
+        else:
+            print(f"ok  UVM tables   {value}")
+
+    arch = read("Kepler470UvmArchTable.txt")
+    if "uvm_hal_kepler_host_wait_for_idle_a06f" not in arch:
+        failures.append("symbol-name evidence for the Kepler channel class is missing")
+    else:
+        print("ok  UVM symbol   uvm_hal_kepler_host_wait_for_idle_a06f")
+
+    # 2. The controlled comparison must hold: the 470 kernel module's quads
+    #    for the shared architectures have to equal the 580 repository's.
+    for instance, quad in SHARED.items():
+        filename = f"Kepler470KernelClassId{instance}.txt"
+        text = read(filename)
+        for value in quad:
+            if value not in text:
+                failures.append(f"{value} (470 {instance}) not found in {filename}")
+        print(f"ok  470 {instance:<3} quad {' '.join(quad)}")
+
+    repo = (ROOT.parents[1] / "src/nvidia/src/gpu/chip_arch.rs").read_text()
+
+    def primary_row(family):
+        """The `PrimaryClasses::new(...)` arguments of a family's match arm.
+
+        A family may have more than one row (Pascal splits GP100 from
+        GP102+), so the caller names the implementation discriminator as
+        `Family:0` or `Family:!0`.
+        """
+        if ":" in family:
+            family, impl = family.split(":", 1)
+            disc = "0" if impl == "0" else "_"
+            pattern = (
+                rf"\(ArchFamily::{family},\s*{disc}\)\s*=>\s*PrimaryClasses::new\(([^)]*)\)"
+            )
+        else:
+            pattern = (
+                rf"\(ArchFamily::{family},\s*_\)\s*=>\s*PrimaryClasses::new\(([^)]*)\)"
+            )
+        match = re.search(pattern, repo)
+        if match is None:
+            return None
+        return tuple(
+            f"0x{int(x, 0):04x}"
+            for x in re.findall(r"0x[0-9a-fA-F]+", match.group(1))
+        )
+
+    for family, quad in REPO_580.items():
+        found = primary_row(family)
+        if found is None:
+            failures.append(f"no primary_classes row for {family} in chip_arch.rs")
+            continue
+        if found != quad:
+            failures.append(f"{family} in chip_arch.rs is {found}, expected {quad}")
+        else:
+            print(f"ok  580 {family:<9} quad {' '.join(quad)}")
+
+    # 3. The Kepler row itself must be in the repository with the same values.
+    found = primary_row("Kepler")
+    expected = ("0xa0c0", "0xa097", "0xa06f", "0xa0b5")
+    if found is None:
+        failures.append("no Kepler row in chip_arch.rs")
+    elif found != expected:
+        failures.append(f"Kepler row in chip_arch.rs is {found}, expected {expected}")
+    else:
+        print(f"ok  repo Kepler  quad {' '.join(expected)}")
+
+    print()
+    if failures:
+        for failure in failures:
+            print(f"FAIL {failure}")
+        return 1
+    print("all Kepler claims are backed by the committed evidence")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
