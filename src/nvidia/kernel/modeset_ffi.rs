@@ -217,7 +217,7 @@ pub(crate) fn queue_live_display_config(gpu_id: u32, boot0: u32, opt_display_fus
     });
 }
 
-fn discard_pending_live_display(gpu_id: u32) {
+pub(crate) fn discard_pending_live_display(gpu_id: u32) {
     if gpu_id == u32::MAX {
         return;
     }

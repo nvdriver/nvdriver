@@ -4917,10 +4917,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
-        match (&mut *node).gpus.remove(gpu_id) {
+        let rc = match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
-        }
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::modeset_ffi::discard_pending_live_display(gpu_id);
+        rc
     }
 }
 

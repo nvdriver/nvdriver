@@ -149,18 +149,30 @@ fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
 
-/// 1-word PROM read cache (8 bytes on stack) so sequential BIT header scans issue one 32-bit
-/// read per aligned dword instead of re-reading the same word for every byte offset.
+/// Maximum faulted aligned dwords allowed one reread during a live BAR0 BIT header scan
+/// (`PromWordCache`) so a transient PRI fault at e.g. `0x180` cannot poison an unaligned
+/// BIT signature at `0x181`, while persistent `0xffff_ffff` erased-PROM prefixes remain
+/// bounded to ~1 read per dword instead of multiplying BAR0 reads.
+const LIVE_PROM_MAX_FAULT_REREADS: u8 = 16;
+
+/// 1-word PROM read cache so sequential BIT header scans issue one 32-bit read per aligned
+/// dword instead of re-reading the same word for every byte offset.
 struct PromWordCache {
     word_off: u32,
     word: u32,
+    /// Aligned dword offset that already returned one fault word and was left uncached so
+    /// the next byte offset can retry once; `u32::MAX` when none is pending.
+    retried_fault_off: u32,
+    fault_rereads_remaining: u8,
 }
 
 impl PromWordCache {
-    const fn new() -> Self {
+    const fn new(fault_rereads_remaining: u8) -> Self {
         Self {
             word_off: u32::MAX,
             word: 0,
+            retried_fault_off: u32::MAX,
+            fault_rereads_remaining,
         }
     }
 
@@ -180,13 +192,25 @@ impl PromWordCache {
                 word_off,
             )
             .ok_or(())?;
-            // Never cache PRI/bus-loss fault words so a transient fault at an aligned word
-            // (e.g. `0x180`) does not poison a BIT header starting at an unaligned offset in
-            // the same dword (e.g. `0x181`); trusted ROM scans still preserve literal
-            // fault-shaped bytes (`!reject_pri_faults`) and reuse `PromDiscoveryWordRing`.
-            if !crate::gpu::bar0_poll::is_pri_fault_word(w) {
+            if crate::gpu::bar0_poll::is_pri_fault_word(w) {
+                if self.retried_fault_off != word_off && self.fault_rereads_remaining > 0 {
+                    // First fault read at `word_off` within budget: leave uncached so a
+                    // transient glitch at e.g. `0x180` can recover on one reread at `0x181`.
+                    self.retried_fault_off = word_off;
+                    self.fault_rereads_remaining -= 1;
+                } else {
+                    // Second fault at `word_off` (e.g. persistent erased flash `0xffff_ffff`),
+                    // budget exhausted, or trusted ROM (`fault_rereads_remaining == 0`): cache
+                    // `(word_off, w)` so remaining bytes in this dword hit cache directly.
+                    self.word_off = word_off;
+                    self.word = w;
+                }
+            } else {
                 self.word_off = word_off;
                 self.word = w;
+                if self.retried_fault_off == word_off {
+                    self.retried_fault_off = u32::MAX;
+                }
             }
             w
         };
@@ -288,9 +312,14 @@ fn prom_bit_scan_try<E>(
     rd32: &mut impl FnMut(u64) -> Result<u32, E>,
     verify: bool,
     reject_pri_faults: bool,
+    allow_fault_reread: bool,
     max_scan: u32,
 ) -> Option<(u32, u32, u32, u32)> {
-    let mut cache = PromWordCache::new();
+    let mut cache = PromWordCache::new(if allow_fault_reread {
+        LIVE_PROM_MAX_FAULT_REREADS
+    } else {
+        0
+    });
     let mut off = 0u32;
     while off + 12 <= max_scan {
         if prom_bit_signature_at_try(&mut cache, rd32, off, reject_pri_faults).ok()? {
@@ -307,7 +336,13 @@ fn prom_bit_scan_try<E>(
 }
 
 fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
-    prom_bit_scan_try(&mut |addr| Ok::<u32, ()>(rd32(addr)), verify, false, 0x1000)
+    prom_bit_scan_try(
+        &mut |addr| Ok::<u32, ()>(rd32(addr)),
+        verify,
+        false,
+        true,
+        0x1000,
+    )
 }
 
 /// Finds the BIT header when its sizes are usable; the first signature is authoritative.
@@ -575,6 +610,7 @@ fn prom_bit_scan_cached<E>(
         },
         true,
         reject_pri_faults,
+        reject_pri_faults,
         max_scan,
     )
 }
@@ -652,7 +688,7 @@ pub fn read_prom_vbios_ecc_capable_at_checked<E>(
     bit_off: u32,
     mut rd32: impl FnMut(u64) -> Result<u32, E>,
 ) -> Option<bool> {
-    let mut cache = PromWordCache::new();
+    let mut cache = PromWordCache::new(0);
     if !crate::gpu::rom_bit::table_extent_fits(PROM_BYTES as usize, bit_off as usize, 12, 0, 0)
         || !prom_bit_signature_at_try(&mut cache, &mut rd32, bit_off, true).ok()?
     {
@@ -4201,9 +4237,9 @@ mod tests {
 
         // 3. Trusted ROM source (`read_vbios_rom_ecc_capable_checked`) with erased-flash
         //    `0xff 0xff 0xff` padding before a BIT header at `0x183` (making word `0x180`
-        //    literally `0xffff_ffff`) still preserves literal bytes and succeeds.
+        //    literally `0xffff_ffff`) preserves literal bytes with 0 fault-reread retries.
         let mut trusted = [0u8; 0x600];
-        trusted[0x180..0x183].fill(0xff);
+        trusted[0x000..0x183].fill(0xff);
         bit_header_at(&mut trusted, 0x183, 12, 6, 1, true);
         let tp = 0x183 + 12;
         trusted[tp] = b'i';
@@ -4211,10 +4247,72 @@ mod tests {
         trusted[tp + 2..tp + 4].copy_from_slice(&0x200u16.to_le_bytes());
         trusted[tp + 4..tp + 6].copy_from_slice(&0x300u16.to_le_bytes());
         trusted[0x300 + 0x43] = 0x01;
+        let mut trusted_reads = 0usize;
         let mut rd_trusted = prom_reader(&trusted);
         assert_eq!(
-            read_vbios_rom_ecc_capable_checked(|addr| Ok::<u32, ()>(rd_trusted(addr))),
+            read_vbios_rom_ecc_capable_checked(|addr| -> Result<u32, ()> {
+                trusted_reads += 1;
+                Ok(rd_trusted(addr))
+            }),
             Some(true)
+        );
+        // 0x183 / 4 + header + token reads: every erased prefix dword is read strictly once.
+        assert!(
+            trusted_reads <= (0x184 / 4) + 16,
+            "trusted ROM scan must not issue fault rereads, got {trusted_reads}"
+        );
+
+        // 4. All-ones (`0xffff_ffff`) 4 KiB legacy scan remains bounded (~1 read/dword +
+        //    <= LIVE_PROM_MAX_FAULT_REREADS) rather than multiplying BAR0 reads to ~8,170.
+        let mut all_ones_bver_reads = 0usize;
+        assert_eq!(
+            read_prom_bios_version(|_| {
+                all_ones_bver_reads += 1;
+                u32::MAX
+            }),
+            None
+        );
+        assert!(
+            all_ones_bver_reads <= (0x1000 / 4) + usize::from(LIVE_PROM_MAX_FAULT_REREADS),
+            "expected bounded legacy scan reads on all-ones PROM, got {all_ones_bver_reads}"
+        );
+
+        let mut all_ones_clk_reads = 0usize;
+        assert_eq!(
+            read_prom_vbios_clocks(|_| {
+                all_ones_clk_reads += 1;
+                u32::MAX
+            }),
+            None
+        );
+        assert!(
+            all_ones_clk_reads <= 2 * ((0x1000 / 4) + usize::from(LIVE_PROM_MAX_FAULT_REREADS)),
+            "expected bounded clock scan reads on all-ones PROM, got {all_ones_clk_reads}"
+        );
+
+        // 5. Erased `0xffff_ffff` prefix `0x0000..0x1800` followed by a valid BIT header at
+        //    `0x1800` on `read_prom_vbios_ecc_capable_checked` stays well inside the 4,160-read
+        //    budget and decodes the ECC capability flag cleanly.
+        let mut erased_prefix = [0xffu8; 0x2000];
+        bit_header_at(&mut erased_prefix, 0x1800, 12, 6, 1, true);
+        let ep = 0x1800 + 12;
+        erased_prefix[ep] = b'i';
+        erased_prefix[ep + 1] = 2;
+        erased_prefix[ep + 2..ep + 4].copy_from_slice(&0x200u16.to_le_bytes());
+        erased_prefix[ep + 4..ep + 6].copy_from_slice(&0x1a00u16.to_le_bytes());
+        erased_prefix[0x1a00 + 0x43] = 0xfe; // ECC disabled
+        let mut erased_reads = 0usize;
+        let mut rd_erased = prom_reader(&erased_prefix);
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|addr| -> Result<u32, ()> {
+                erased_reads += 1;
+                Ok(rd_erased(addr))
+            }),
+            Some(false)
+        );
+        assert!(
+            erased_reads <= (0x1800 / 4) + usize::from(LIVE_PROM_MAX_FAULT_REREADS) + 32,
+            "expected erased-prefix ECC discovery well inside budget, got {erased_reads}"
         );
     }
 
