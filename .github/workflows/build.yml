@@ -4,7 +4,8 @@ name: Build gate
 # test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
 # without a GPU and without the proprietary analysis artefacts.
 #
-# Pull requests only run the gate when a maintainer adds the "ci-gate" label,
+# Pull requests only run the gate when a maintainer adds the "ci-gate" label
+# (labeled runs for other labels are filtered out by the job conditions),
 # so the open PRs do not all get red X marks at once. That label check is a
 # job-level `if`, so an unlabelled PR reports these jobs as "skipped" — do not
 # mark them as required checks until the condition is removed and the gate runs
@@ -20,9 +21,9 @@ permissions:
   contents: read
 
 concurrency:
-  # A newer push to the same PR supersedes its run; a master push must never
-  # lose its result to a later push.
-  group: build-gate-${{ github.ref }}
+  # A newer push to the same PR supersedes its run. Every other run gets its own
+  # group (keyed by the commit), so no master run can ever replace another.
+  group: build-gate-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -33,7 +34,7 @@ jobs:
   rust-and-fixtures:
     name: cargo fmt/clippy/lib tests + fixture gates
     runs-on: ubuntu-24.04
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -65,7 +66,7 @@ jobs:
   offline-python:
     name: offline python tests (py${{ matrix.python }})
     runs-on: ubuntu-24.04
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -129,7 +130,7 @@ jobs:
   kernel-modules:
     name: kernel module build (nvidia_rs)
     runs-on: ubuntu-24.04
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
