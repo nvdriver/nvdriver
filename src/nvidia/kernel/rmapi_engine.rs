@@ -968,6 +968,9 @@ pub struct LiveEngine {
     pub uvm_rl_entries: [KernelVec<(u16, u16, u64, u64)>; MAX_RUNLISTS],
     /// GV100 hardware PCIe P2P Mailbox / NVLink HSHUB peer table (`0..8`).
     pub p2p_peers: [P2pPeerSlot; 8],
+    /// Bitmask of GV100 peer IDs (`0..8`) whose HSHUB NVLink -> PCIe clear has not yet been
+    /// confirmed; reserved from free-slot allocation until a retry verifies PCIe routing.
+    pub hshub_clear_pending_mask: u8,
     /// GV100 NVLink 2.0 MINION ready flag, one-time PHY/PLL init flag, discovered link mask,
     /// per-session monotonic epoch, stop/in-flight training gates, and per-link peer topology.
     pub nvlink_ready: bool,
@@ -1186,6 +1189,7 @@ impl LiveEngine {
             fault_ring_entries: 0,
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             p2p_peers: [P2pPeerSlot::empty(); 8],
+            hshub_clear_pending_mask: 0,
             nvlink_ready: false,
             nvlink_phy_init_done: false,
             nvlink_discovered_mask: 0,
@@ -5388,6 +5392,7 @@ impl LiveEngine {
         self.nvlink_stopping = false;
         self.nvlink_train_in_flight = 0;
         self.nvlink_epoch = 0;
+        self.hshub_clear_pending_mask = 0;
         // VRAM window is reset below; previously allocated scrubber backing and pending
         // scheduling masks belong to the prior activation and must not be reused.
         self.scrub_ce = ScrubCeState::empty();
@@ -7488,19 +7493,23 @@ impl LiveEngine {
         if !self.pci.is_null() {
             for peer_id in 0..8usize {
                 let slot = self.p2p_peers[peer_id];
+                let clear_pending = (self.hshub_clear_pending_mask & (1u8 << peer_id)) != 0;
                 if slot.remote_gpu_id != 0 {
-                    if slot.is_nvlink || slot.invalidated {
+                    if slot.is_nvlink || slot.invalidated || clear_pending {
                         nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
                     }
                     if !slot.is_nvlink || slot.invalidated {
                         self.destroy_p2p_mailbox_slot(peer_id as u8);
                     }
+                } else if clear_pending {
+                    nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
                 }
             }
         }
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
+        self.hshub_clear_pending_mask = 0;
         self.nvlink_ready = false;
         self.nvlink_phy_init_done = false;
         self.nvlink_discovered_mask = 0;
@@ -12306,7 +12315,7 @@ impl LiveEnginePool {
         let mut c0 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG0))?;
         let mut c1 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG1))?;
         let mut c2 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG2))?;
-        let c6 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG6)).unwrap_or(0);
+        let c6 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG6))?;
         c0 &= !(1u32 << (16 + u32::from(peer_id)));
         if peer_id < 4 {
             let shift = u32::from(peer_id) * 8;
@@ -12329,28 +12338,54 @@ impl LiveEnginePool {
         if peer_id >= 8 {
             return false;
         }
-        if let (Some(mut c0), Some(mut c1), Some(mut c2)) = (
+        let (Some(mut c0), Some(mut c1), Some(mut c2), Some(c6)) = (
             Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG0)),
             Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG1)),
             Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG2)),
-        ) {
-            let c6 = Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG6)).unwrap_or(0);
-            c0 |= 1u32 << (16 + u32::from(peer_id));
-            if peer_id < 4 {
-                c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
-            } else {
-                c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
-            }
-            let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-            if rc != 0 {
-                nvl::clear_hshub_peer(eng, peer_id);
-            } else {
-                let _ = nvl::set_use_nvlink_peer(eng, peer_id, false);
-            }
+            Self::read_bar0_valid(eng, u64::from(nvl::HSHUB_CONFIG6)),
+        ) else {
+            eng.hshub_clear_pending_mask |= 1u8 << peer_id;
+            return false;
+        };
+        c0 |= 1u32 << (16 + u32::from(peer_id));
+        if peer_id < 4 {
+            c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
         } else {
-            nvl::clear_hshub_peer(eng, peer_id);
+            c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
         }
-        Self::verify_hshub_peer(eng, peer_id, 0, false).is_some()
+        let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
+        if rc != 0 {
+            // PMU unavailable: checked direct fallback (never writes fault words).
+            nvl::clear_hshub_peer(eng, peer_id);
+        } else {
+            let _ = nvl::set_use_nvlink_peer(eng, peer_id, false);
+        }
+        if Self::verify_hshub_peer(eng, peer_id, 0, false).is_some() {
+            eng.hshub_clear_pending_mask &= !(1u8 << peer_id);
+            true
+        } else {
+            eng.hshub_clear_pending_mask |= 1u8 << peer_id;
+            false
+        }
+    }
+
+    /// Retries any zero-reference peer IDs whose HSHUB clear failed to verify, returning each
+    /// ID to the free pool only after a confirmed PCIe readback.
+    fn retry_pending_hshub_clears(eng: &mut LiveEngine) {
+        if !eng.active || eng.pci.is_null() {
+            return;
+        }
+        let pending = eng.hshub_clear_pending_mask;
+        if pending == 0 {
+            return;
+        }
+        for peer_id in 0..8u8 {
+            if (pending & (1u8 << peer_id)) != 0
+                && eng.p2p_peers[peer_id as usize].remote_gpu_id == 0
+            {
+                let _ = Self::clear_hshub_peer_checked(eng, peer_id);
+            }
+        }
     }
 
     /// Upgrades an existing cached PCIe P2P mailbox pair `(peer_a, peer_b)` to NVLink HSHUB
@@ -12513,14 +12548,24 @@ impl LiveEnginePool {
                 return Some((peer_a as u8, peer_b as u8));
             }
         }
+        Self::retry_pending_hshub_clears(&mut self.engines[idx_a]);
+        Self::retry_pending_hshub_clears(&mut self.engines[idx_b]);
         let peer_a = self.engines[idx_a]
             .p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == 0)? as u8;
+            .enumerate()
+            .position(|(id, s)| {
+                s.remote_gpu_id == 0
+                    && (self.engines[idx_a].hshub_clear_pending_mask & (1u8 << id)) == 0
+            })? as u8;
         let peer_b = self.engines[idx_b]
             .p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == 0)? as u8;
+            .enumerate()
+            .position(|(id, s)| {
+                s.remote_gpu_id == 0
+                    && (self.engines[idx_b].hshub_clear_pending_mask & (1u8 << id)) == 0
+            })? as u8;
 
         let mask_a = self.nvlink_mask_between(gpu_a, gpu_b);
         let mask_b = self.nvlink_mask_between(gpu_b, gpu_a);
@@ -12603,6 +12648,8 @@ impl LiveEnginePool {
         else {
             return;
         };
+        Self::retry_pending_hshub_clears(&mut self.engines[idx_a]);
+        Self::retry_pending_hshub_clears(&mut self.engines[idx_b]);
         if let Some(peer_a) = self.engines[idx_a]
             .p2p_peers
             .iter()
@@ -24736,11 +24783,67 @@ mod tests {
             None
         );
 
-        // Teardown still drains the refcount and clears both slots cleanly.
+        // Teardown drains the refcount and clears A's slot cleanly, while B's readback fault is
+        // still active -> B's peer ID 0 stays reserved in `hshub_clear_pending_mask` so a new
+        // PCIe pair cannot inherit an unconfirmed HSHUB route.
         pool.teardown_p2p_mailbox(97, 98);
         assert_eq!(pool.engines[0].p2p_peers[0].remote_gpu_id, 0);
         assert_eq!(pool.engines[1].p2p_peers[0].remote_gpu_id, 0);
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
+        assert_eq!(pool.engines[1].hshub_clear_pending_mask, 1u8 << 0);
+
+        // Case 3: While B's peer ID 0 clear is still unconfirmed, allocating a new PCIe pair with
+        // GPU C (99) skips B's reserved peer ID 0 and assigns peer ID 1.
+        let peer_c_mock = ExtraMockGuard::install(0x3400 as *mut c_void);
+        pool.engines[2].active = true;
+        pool.engines[2].gpu_id = 99;
+        pool.engines[2].pci = peer_c_mock.pci();
+        pool.engines[2].arch_mode = EngineArchMode::VoltaGv100;
+        let (pb_c, pc_b) = pool
+            .setup_p2p_mailbox(98, 0xb000_0000, 0xc000_0000, 99, 0xd000_0000, 0xe000_0000)
+            .expect("PCIe setup with GPU C must succeed on a free peer ID");
+        assert_eq!(pb_c, 1);
+        assert_eq!(pc_b, 0);
+        assert_eq!(pool.engines[1].hshub_clear_pending_mask, 1u8 << 0);
+
+        // Once B's HSHUB readback fault clears, retrying returns peer ID 0 to B's free pool.
+        peer_b_mock.with(|m| {
+            m.extra_regs
+                .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG1), 0);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG2), 0);
+            m.extra_regs.insert(u64::from(nvl::FBHUB_NUM_ACTIVE_LTCS), 0);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_NUM_ACTIVE_LTCS), 0);
+        });
+        LiveEnginePool::retry_pending_hshub_clears(&mut pool.engines[1]);
+        assert_eq!(pool.engines[1].hshub_clear_pending_mask, 0);
+        pool.teardown_p2p_mailbox(98, 99);
+
+        // Case 4: Unreadable `HSHUB_CONFIG6` aborts checked apply before PMU request and
+        // unpublished rollback reserves any peer ID whose PCIe clear cannot be verified.
+        mock.with(|m| {
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), u32::MAX);
+        });
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 98, 0xb000_0000, 0xc000_0000),
+            None
+        );
+        // Peer 0 on A stayed reserved while `HSHUB_CONFIG6` faulted; next PCIe pair (97 <-> 99)
+        // skips peer 0 on A and allocates peer 1.
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        assert_eq!(
+            pool.setup_p2p_mailbox(97, 0x9000_0000, 0xa000_0000, 99, 0xd000_0000, 0xe000_0000),
+            Some((1, 0))
+        );
+        // Once `HSHUB_CONFIG6` recovers, teardown/retry confirms PCIe clear and frees peer 0 on A.
+        mock.with(|m| {
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), 0);
+        });
+        pool.teardown_p2p_mailbox(97, 99);
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
+
         pool.engines[0].clear_and_free();
         pool.engines[1].clear_and_free();
+        pool.engines[2].clear_and_free();
     }
 }

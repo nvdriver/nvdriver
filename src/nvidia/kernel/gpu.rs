@@ -1896,15 +1896,16 @@ fn ce_unconfirmed_slot_matches(
     if !slot.occupied {
         return false;
     }
-    let uuid_match = match (slot.silicon_uuid, uuid) {
+    match (slot.silicon_uuid, uuid) {
+        // When both stored and live silicon UUIDs are readable, match strictly by die UUID so
+        // a different card at a reused BDF can never merge into or clear another die's record.
         (Some(a), Some(b)) => nv_rs_core::le::idx::eq(&a, &b),
-        _ => false,
-    };
-    let dbd_match = match (slot.domain_bus_device, dbd) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    };
-    uuid_match || dbd_match
+        // Fall back to PCI BDF only when either side lacks a readable silicon UUID.
+        _ => match (slot.domain_bus_device, dbd) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
+    }
 }
 
 fn durable_gv100_ce_map_unconfirmed(dbd: Option<u64>, uuid: Option<[u8; 16]>) -> bool {
@@ -3801,11 +3802,24 @@ mod pm_tests {
         assert!(!durable_gv100_ce_map_unconfirmed(dbd_b, uuid_b));
 
         // Recording unconfirmed map on owner A persists for a recreated owner matching either
-        // PCI BDF or silicon UUID, without affecting unrelated GPU B.
+        // PCI BDF (when UUID unavailable) or silicon UUID, without affecting unrelated GPU B.
         set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_a, true);
         assert!(durable_gv100_ce_map_unconfirmed(dbd_a, None));
         assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
         assert!(!durable_gv100_ce_map_unconfirmed(dbd_b, uuid_b));
+
+        // A different die (uuid_b) appearing at the SAME BDF (dbd_a) must NOT match, clear, or
+        // merge into die A's record when both silicon UUIDs are readable.
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_a, uuid_b));
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_b, false);
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
+        // Recording die B at the same BDF creates a separate slot; clearing die B leaves die A.
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_b, true);
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_a, uuid_b));
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
+        set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_b, false);
+        assert!(!durable_gv100_ce_map_unconfirmed(dbd_a, uuid_b));
+        assert!(durable_gv100_ce_map_unconfirmed(dbd_b, uuid_a));
 
         // Clearing once verified clears the barrier for subsequent opens/reprobes.
         set_durable_gv100_ce_map_unconfirmed(dbd_a, uuid_a, false);

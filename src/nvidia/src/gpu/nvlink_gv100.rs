@@ -1077,9 +1077,17 @@ pub fn program_hshub_peer<R: RegisterIo>(
         );
     }
     let mask = u32::from(link_mask & GV100_LINK_MASK);
-    let mut cfg0 = rd(regs, HSHUB_CONFIG0);
-    let mut cfg1 = rd(regs, HSHUB_CONFIG1);
-    let mut cfg2 = rd(regs, HSHUB_CONFIG2);
+    let (Some(mut cfg0), Some(mut cfg1), Some(mut cfg2)) = (
+        try_rd_valid(regs, HSHUB_CONFIG0),
+        try_rd_valid(regs, HSHUB_CONFIG1),
+        try_rd_valid(regs, HSHUB_CONFIG2),
+    ) else {
+        return (
+            rd(regs, HSHUB_CONFIG0),
+            rd(regs, HSHUB_CONFIG1),
+            rd(regs, HSHUB_CONFIG2),
+        );
+    };
     // Bit (16 + peer_id) == 0 routes `peer_id` over NVLink (1 = PCIe).
     cfg0 &= !(1u32 << (16 + u32::from(peer_id)));
     if peer_id < 4 {
@@ -1102,6 +1110,7 @@ pub fn program_hshub_peer<R: RegisterIo>(
 /// Sets or clears `USE_NVLINK_PEER[peer_id]` (bit `16 + peer_id`) in
 /// `NV_PFB_FBHUB_NUM_ACTIVE_LTCS (0x100800)` and mirrors it to
 /// `NV_PFB_HSHUB_NUM_ACTIVE_LTCS (0x1fbc20)` (`_nv045547rm`, `_nv045423rm`).
+/// Aborts without writing if the source read faults.
 pub fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, enable: bool) -> (u32, u32) {
     if peer_id >= 8 {
         return (
@@ -1109,8 +1118,13 @@ pub fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, enable: boo
             rd(regs, HSHUB_NUM_ACTIVE_LTCS),
         );
     }
+    let Some(mut fbhub) = try_rd_valid(regs, FBHUB_NUM_ACTIVE_LTCS) else {
+        return (
+            rd(regs, FBHUB_NUM_ACTIVE_LTCS),
+            rd(regs, HSHUB_NUM_ACTIVE_LTCS),
+        );
+    };
     let bit = 1u32 << (16 + u32::from(peer_id));
-    let mut fbhub = rd(regs, FBHUB_NUM_ACTIVE_LTCS);
     if enable {
         fbhub |= bit;
     } else {
@@ -1118,8 +1132,9 @@ pub fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, enable: boo
     }
     wr(regs, FBHUB_NUM_ACTIVE_LTCS, fbhub);
     wr(regs, HSHUB_NUM_ACTIVE_LTCS, fbhub);
-    let fbhub2 = rd(regs, FBHUB_NUM_ACTIVE_LTCS2);
-    wr(regs, HSHUB_NUM_ACTIVE_LTCS2, fbhub2);
+    if let Some(fbhub2) = try_rd_valid(regs, FBHUB_NUM_ACTIVE_LTCS2) {
+        wr(regs, HSHUB_NUM_ACTIVE_LTCS2, fbhub2);
+    }
     (
         rd(regs, FBHUB_NUM_ACTIVE_LTCS),
         rd(regs, HSHUB_NUM_ACTIVE_LTCS),
@@ -1127,14 +1142,21 @@ pub fn set_use_nvlink_peer<R: RegisterIo>(regs: &mut R, peer_id: u8, enable: boo
 }
 
 /// Clears HSHUB NVLink routing for `peer_id` (`0..7`), restoring PCIe routing for that slot.
+/// Uses checked reads so a faulted BAR0 read never writes `0xffff_ffff` into shared HSHUB/FBHUB
+/// registers and corrupts unrelated NVLink peers.
 pub fn clear_hshub_peer<R: RegisterIo>(regs: &mut R, peer_id: u8) {
     if peer_id >= 8 {
         return;
     }
+    let (Some(mut cfg0), Some(mut cfg1), Some(mut cfg2), Some(_fbhub)) = (
+        try_rd_valid(regs, HSHUB_CONFIG0),
+        try_rd_valid(regs, HSHUB_CONFIG1),
+        try_rd_valid(regs, HSHUB_CONFIG2),
+        try_rd_valid(regs, FBHUB_NUM_ACTIVE_LTCS),
+    ) else {
+        return;
+    };
     let _ = set_use_nvlink_peer(regs, peer_id, false);
-    let mut cfg0 = rd(regs, HSHUB_CONFIG0);
-    let mut cfg1 = rd(regs, HSHUB_CONFIG1);
-    let mut cfg2 = rd(regs, HSHUB_CONFIG2);
     cfg0 |= 1u32 << (16 + u32::from(peer_id));
     if peer_id < 4 {
         let shift = u32::from(peer_id) * 8;
@@ -3341,5 +3363,40 @@ mod tests {
         init_ioctrl_and_links_masked(&mut ok_bar, 0x03, |_| {});
         assert_eq!(ok_bar.get(IOCTRL_DEBUG_RESET), 0x8000_0103);
         assert_eq!(ok_bar.get(IOCTRL_RESET), 0x0001_0300);
+    }
+
+    #[test]
+    fn clear_hshub_peer_aborts_without_writing_fault_words_on_unreadable_regs() {
+        // Faulted HSHUB_CONFIG0 read must NOT write `0xffff_ffff` to HSHUB_CONFIG0 or touch
+        // FBHUB/HSHUB_NUM_ACTIVE_LTCS for unrelated NVLink peers.
+        let mut bad_c0 = MockBar0::new();
+        bad_c0
+            .set(HSHUB_CONFIG0, u32::MAX)
+            .set(HSHUB_CONFIG1, 0x0000_0301)
+            .set(FBHUB_NUM_ACTIVE_LTCS, 0x0003_0000)
+            .set(HSHUB_NUM_ACTIVE_LTCS, 0x0003_0000);
+        clear_hshub_peer(&mut bad_c0, 0);
+        assert!(bad_c0.writes.is_empty());
+
+        // Faulted FBHUB_NUM_ACTIVE_LTCS read also aborts before writing any register.
+        let mut bad_fb = MockBar0::new();
+        bad_fb
+            .set(HSHUB_CONFIG0, 0xfffc_0000)
+            .set(HSHUB_CONFIG1, 0x0000_0301)
+            .set(FBHUB_NUM_ACTIVE_LTCS, 0xbadf_0001);
+        clear_hshub_peer(&mut bad_fb, 0);
+        assert!(bad_fb.writes.is_empty());
+
+        // When all reads succeed, direct clear updates only target peer 0 while preserving peer 1.
+        let mut ok = MockBar0::new();
+        ok.set(HSHUB_CONFIG0, 0xfffc_0000)
+            .set(HSHUB_CONFIG1, 0x0000_0301)
+            .set(FBHUB_NUM_ACTIVE_LTCS, 0x0003_0000)
+            .set(HSHUB_NUM_ACTIVE_LTCS, 0x0003_0000);
+        clear_hshub_peer(&mut ok, 0);
+        assert_eq!(ok.get(HSHUB_CONFIG0), 0xfffd_0000);
+        assert_eq!(ok.get(HSHUB_CONFIG1), 0x0000_0300);
+        assert_eq!(ok.get(FBHUB_NUM_ACTIVE_LTCS), 0x0002_0000);
+        assert_eq!(ok.get(HSHUB_NUM_ACTIVE_LTCS), 0x0002_0000);
     }
 }
