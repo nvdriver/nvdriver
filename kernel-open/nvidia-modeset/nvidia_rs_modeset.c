@@ -3249,8 +3249,9 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
 {
-	/* C67D/C77D+ still validate FORMAT with ENABLE clear. */
-	return dev->caps.core_channel_class >= 0xc67dU ? 0xcfU : 0U;
+	/* C57D+ (Turing) and C67D/C77D+ still validate FORMAT with ENABLE clear: the
+	 * class rejects the cursor method outright when it is sent as 0. */
+	return dev->caps.core_channel_class >= 0xc57dU ? 0xcfU : 0U;
 }
 
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
@@ -3432,6 +3433,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
 		bool is_c67d_plus = dev->caps.core_channel_class >= 0xc67dU;
+		/* Turing (C57D) already validates the format, usage and usage-bounds
+		 * words the way C67D does: the older encodings below are rejected with a
+		 * display command error on TU106, so the new ones must not be gated on
+		 * C67D. */
+		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
 		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
@@ -3498,17 +3504,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF +
-				win * 0x80U, is_c67d_plus ? 0x0eU : 0x0003ffffU);
+				win * 0x80U, is_c57d_plus ? 0x0eU : 0x0003ffffU);
 		if (dev->caps.core_channel_class >= 0xc57dU) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_MAX_SCALE_OFF +
 					win * 0x80U, NVDISP_SCALE_FACTOR_1X_XY);
 		}
-		/* C67D/C77D+ unscaled viewport: allow ILUT/TMO LUT and two input taps.
+		/* C57D+ unscaled viewport: allow ILUT/TMO LUT and two input taps.
 		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
-				win * 0x80U, is_c67d_plus ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
+				win * 0x80U, is_c57d_plus ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
 							  : 0x00120000U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U,
@@ -3537,9 +3543,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_MAX_OUT_SCALE, NVDISP_SCALE_FACTOR_1X_XY);
-		/* C67D/C77D+: cursor up to 256x256, OLUT allowed, two output scaler taps. */
+		/* C57D+ and C67D/C77D+: cursor up to 256x256, OLUT allowed, two output
+		 * scaler taps. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c67d_plus ? 0x1014U : 0x4U);
+				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c57d_plus ? 0x1014U : 0x4U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SIZE,
 				((m->vtotal & 0x7fffU) << 16) |
