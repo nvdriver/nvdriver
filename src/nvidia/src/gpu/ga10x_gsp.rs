@@ -2586,6 +2586,103 @@ pub const fn is_gsp_media_class(class: u32) -> bool {
     )
 }
 
+/// Read-only lookup of `va`'s small-page entry: `dirs` are its entry offsets from the root down
+/// (the last one the small half of a dual PD0 entry), `child` a directory entry's table.
+/// Returns `(levels resolved, last entry read, PD0 big half)`; the PD0 big half is read only
+/// when the walk stops at the small half, and is 0 otherwise.
+pub fn walk_4k(
+    dirs: &[u64],
+    root: u64,
+    va: u64,
+    rd: impl Fn(u64) -> u64,
+    child: impl Fn(u64) -> Option<u64>,
+) -> (u32, u64, u64) {
+    let mut t = root;
+    for (i, &off) in dirs.iter().enumerate() {
+        let e = rd(t + off);
+        match child(e) {
+            Some(c) => t = c,
+            None if i + 1 == dirs.len() => return (i as u32, e, rd(t + off - 8)),
+            None => return (i as u32, e, 0),
+        }
+    }
+    (dirs.len() as u32, rd(t + ((va >> 12) & 0x1ff) * 8), 0)
+}
+
+/// Video memory holding an MMU version 3 page tree, as [`v3_set_4k`] reads, writes and grows it.
+pub trait V3Tables {
+    fn rd64(&self, pa: u64) -> u64;
+    fn wr64(&mut self, pa: u64, v: u64);
+    /// A zeroed 4 KiB table; `None` when there is no room.
+    fn alloc_table(&mut self) -> Option<u64>;
+}
+
+/// `va`'s entry in each MMU version 3 directory from the root down, as byte offsets: PD4 (VA 56), PD3 (55:47),
+/// PD2 (46:38), PD1 (37:29), and the small-page half of its PD0 dual entry (28:21).
+pub const fn v3_dirs(va: u64) -> [u64; 5] {
+    [
+        ((va >> 56) & 1) * 8,
+        ((va >> 47) & 0x1ff) * 8,
+        ((va >> 38) & 0x1ff) * 8,
+        ((va >> 29) & 0x1ff) * 8,
+        ((va >> 21) & 0xff) * 16 + 8,
+    ]
+}
+
+/// The version 3 4 KiB PTE for the attributes a version 2 range map takes: NVIDIA's kernel-side PTE
+/// (`mmu_v3::make_rm_pte`), uncached when `volatile`.
+pub const fn v3_range_pte(pa: u64, sys: bool, kind: u8, read_only: bool, volatile: bool) -> u64 {
+    // NV_MMU_VER3_PTE_PCF bit 0 (PTE bit 3): uncached
+    crate::uvm::mmu_v3::make_rm_pte(pa, sys, kind, false, read_only)
+        | if volatile { 1 << 3 } else { 0 }
+}
+
+/// Sets the `n` 4 KiB entries from `va` in the version 3 space `root` to `entry(page index, old entry)`.
+/// `create`: make each missing directory and page table; otherwise pages without a page table are skipped.
+/// An entry that is a leaf PTE above the page table is never replaced. `Err` carries the pages already set.
+pub fn v3_set_4k<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    create: bool,
+    mut entry: impl FnMut(u64, u64) -> u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    // ponytail: 4 KiB entries only (no 64 KiB / 2 MiB leaves, no sparse directories); a page table per 2 MiB.
+    let mut pt_for = (u64::MAX, None);
+    for i in 0..n {
+        let cur = va + (i << 12);
+        if cur >> 21 != pt_for.0 {
+            let mut table = Some(root);
+            for off in v3_dirs(cur) {
+                let Some(t_pa) = table else { break };
+                let e = t.rd64(t_pa + off);
+                table = match mmu_v3::pde_child(e) {
+                    Some(child) => Some(child),
+                    None if e & mmu_v3::PTE_VALID_TRUE != 0 && create => return Err(i),
+                    None if !create => None,
+                    None => {
+                        let child = t.alloc_table().ok_or(i)?;
+                        t.wr64(
+                            t_pa + off,
+                            mmu_v3::make_single_pde(Some((child, true)), false),
+                        );
+                        Some(child)
+                    }
+                };
+            }
+            pt_for = (cur >> 21, table);
+        }
+        if let Some(pt) = pt_for.1 {
+            let a = pt + ((cur >> 12) & 0x1ff) * 8;
+            let old = t.rd64(a);
+            t.wr64(a, entry(i, old));
+        }
+    }
+    Ok(())
+}
+
 // ---- boot RPC payloads ----
 
 /// `GspSystemInfo` (580.178.04: 0x3a8 bytes).
@@ -7102,5 +7199,147 @@ mod tests {
         let events_src = include_str!("../../kernel/ga10x_events.rs");
         assert!(events_src.contains("fw::intr_kernel_table_param_size("));
         assert!(events_src.contains("fw::resolve_disp_stall_vector("));
+    }
+
+    #[test]
+    fn walk_4k_names_the_level_a_lookup_stops_at() {
+        let va = 0x1_200a_0000u64;
+        let pte_at = 0x4000 + ((va >> 12) & 0x1ff) * 8;
+        let dirs = [0x8u64, 0x10, 0x18];
+        // in this fake a directory entry is `child << 4 | 1`
+        let child = |e: u64| if e & 1 != 0 { Some(e >> 4) } else { None };
+        let full = [
+            (0x1008, 0x2000 << 4 | 1),
+            (0x2010, 0x3000 << 4 | 1),
+            (0x3018, 0x4000 << 4 | 1),
+            (0x3010, 0x77),
+            (pte_at, 0xabcd),
+        ];
+        let rd = |m: &[(u64, u64)], a: u64| m.iter().find(|e| e.0 == a).map_or(0, |e| e.1);
+        assert_eq!(
+            walk_4k(&dirs, 0x1000, va, |a| rd(&full, a), child),
+            (3, 0xabcd, 0)
+        );
+        // the small half of the last directory is empty: its big half (8 bytes before) comes back
+        let no_small = [full[0], full[1], full[3]];
+        assert_eq!(
+            walk_4k(&dirs, 0x1000, va, |a| rd(&no_small, a), child),
+            (2, 0, 0x77)
+        );
+        // nothing under the root
+        assert_eq!(
+            walk_4k(&dirs, 0x5000, va, |a| rd(&full, a), child),
+            (0, 0, 0)
+        );
+    }
+
+    /// Video memory as 8-byte words; tables come from 0x10_0000 up, `room` of them.
+    struct FakeVram {
+        words: std::collections::BTreeMap<u64, u64>,
+        next: u64,
+        room: u32,
+    }
+
+    impl V3Tables for FakeVram {
+        fn rd64(&self, pa: u64) -> u64 {
+            self.words.get(&pa).copied().unwrap_or(0)
+        }
+        fn wr64(&mut self, pa: u64, v: u64) {
+            self.words.insert(pa, v);
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            self.room = self.room.checked_sub(1)?;
+            self.next += 0x1000;
+            Some(self.next)
+        }
+    }
+
+    #[test]
+    fn v3_set_4k_maps_the_whole_range_where_the_v3_walk_reads_it() {
+        use crate::uvm::mmu_v3;
+        let pde = |pa| mmu_v3::make_single_pde(Some((pa, true)), false);
+        // a kernel space as `vas_server_pdes` builds it: PD4[0] -> PD3[0] -> PD2[0] -> PD1[8] -> GSP-RM's PD0
+        let (root, pd3, pd2, pd1, gsp_pd0) =
+            (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64, 0x5000u64);
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 64,
+        };
+        for (a, v) in [(root, pd3), (pd3, pd2), (pd2, pd1), (pd1 + 8 * 8, gsp_pd0)] {
+            f.wr64(a, pde(v));
+        }
+        // HW-CODEC5: hMem 0x80000012 at 0x120080000, 0x30000 bytes; the GPFIFO at 0x1200a0000
+        let (va, n) = (0x1_2008_0000u64, 0x30u64);
+        let pte = |i: u64| v3_range_pte(0x7000_0000 + (i << 12), true, 0, false, true);
+        assert_eq!(
+            pte(0),
+            0x7000_0000 | 0x8d,
+            "sysmem: coherent, uncached, access counters off"
+        );
+        assert_eq!(v3_range_pte(0x4000, false, 6, false, false), 0x4681);
+        assert_eq!(v3_range_pte(0x4000, false, 6, true, true), 0x4000 | 0x6e9);
+        v3_set_4k(&mut f, root, va, n, true, |i, _| pte(i)).unwrap();
+        let walk = |f: &FakeVram, va: u64| {
+            walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
+        };
+        for i in [0, 0x20, n - 1] {
+            assert_eq!(walk(&f, va + (i << 12)), (5, pte(i), 0), "page {i:#x}");
+        }
+        assert_eq!(walk(&f, va + (n << 12)).1, 0, "past the end");
+        assert_eq!(walk(&f, va - 0x1000).1, 0, "before the start");
+        assert_eq!(f.rd64(pd1 + 8 * 8), pde(gsp_pd0), "GSP-RM's PD0 stays");
+        assert_eq!(f.rd64(pd1 + 9 * 8) & mmu_v3::PDE_ADDRESS, 0x10_1000);
+
+        // across a 2 MiB boundary inside one PD0, then across a 512 MiB one
+        let mid = 0x1_201f_e000u64;
+        let far = 0x1_3fff_e000u64;
+        for at in [mid, far] {
+            v3_set_4k(&mut f, root, at, 4, true, |i, _| pte(i)).unwrap();
+            for i in 0..4 {
+                assert_eq!(walk(&f, at + (i << 12)), (5, pte(i), 0), "{at:#x} page {i}");
+            }
+        }
+        let every_field = 1 << 56 | 3 << 47 | 5 << 38 | 7 << 29 | 9 << 21 | 0x1f_f000;
+        assert_eq!(v3_dirs(every_field), [8, 3 * 8, 5 * 8, 7 * 8, 9 * 16 + 8]);
+
+        // unmap: entries cleared, nothing made where nothing is mapped
+        v3_set_4k(&mut f, root, va, n, false, |_, _| 0).unwrap();
+        assert_eq!(walk(&f, va + 0x2_0000), (5, 0, 0));
+        let used = f.next;
+        v3_set_4k(&mut f, root, 0x2_0000_0000, 4, false, |_, _| 0).unwrap();
+        assert_eq!(f.next, used);
+
+        // sparse fill keeps mapped pages
+        v3_set_4k(&mut f, root, far, 2, false, |_, _| 0).unwrap();
+        v3_set_4k(&mut f, root, far, 1, true, |_, _| 0x1234_5001).unwrap();
+        v3_set_4k(
+            &mut f,
+            root,
+            far,
+            2,
+            true,
+            |_, old| if old == 0 { 8 } else { old },
+        )
+        .unwrap();
+        assert_eq!(walk(&f, far).1, 0x1234_5001);
+        assert_eq!(walk(&f, far + 0x1000).1, 8);
+
+        // a leaf PTE above the page table is kept, and so are the pages set before it
+        let leaf_va = 0x1_4000_0000u64;
+        f.wr64(pd1 + 10 * 8, 0x8000_0001);
+        assert_eq!(
+            v3_set_4k(&mut f, root, leaf_va - 0x2000, 4, true, |i, _| pte(i)),
+            Err(2)
+        );
+        assert_eq!(f.rd64(pd1 + 10 * 8), 0x8000_0001);
+        assert_eq!(walk(&f, leaf_va - 0x1000).1, pte(1));
+
+        // out of tables: the pages set so far
+        f.room = 0;
+        assert_eq!(
+            v3_set_4k(&mut f, root, 0x1_6000_0000, 1, true, |i, _| pte(i)),
+            Err(0)
+        );
     }
 }
