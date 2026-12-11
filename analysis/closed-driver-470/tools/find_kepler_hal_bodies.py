@@ -324,17 +324,27 @@ def main(argv=None):
         table = {disp: target for disp, (target, _) in rows.items()}
     out.append("")
 
-    # 4. The structure's slot map, and what Kepler overrides in it.
+    # 4. The slot map the common table and the per-chip installers share,
+    #    and what Kepler overrides in it.
     out.append("=== 4. the chip HAL structure's slot map, and Kepler's overrides ===")
-    all_slots = sorted({entry[0] for entry in writes})
-    out.append(f"  slots the module writes into the chip HAL structure: {len(all_slots)}")
-    out.append(f"  slots the common table fills: {len(table)}")
-    missing = [slot for slot in table if slot not in set(all_slots)]
-    out.append(f"  common-table slots no code writes: {len(missing)}")
+    all_slots = {entry[0] for entry in writes}
+    out.append(f"  offsets the module writes a function pointer at, in total: "
+               f"{len(all_slots)}")
+    out.append("  (that total spans several structures: different installers")
+    out.append("   fill different-sized structures, and the same offset is")
+    out.append("   written by dozens of functions with different targets -- one")
+    out.append("   for each chip's own copy of the layout)")
+    out.append(f"  offsets the common table fills: {len(table)} "
+               f"(0x{min(table):03x}..0x{max(table):03x})")
+    missing = [slot for slot in table if slot not in all_slots]
+    out.append(f"  common-table offsets no code writes: {len(missing)}")
     overrides = collections.defaultdict(dict)
     for slot, body, installer in kepler_writes:
         overrides[slot][body] = installer
-    out.append(f"  slots Kepler overrides with its own body: {len(overrides)}")
+    replaced = len(set(overrides) & set(table))
+    out.append(f"  offsets Kepler installs a body into: {len(overrides)}")
+    out.append(f"    of which replace a common implementation: {replaced}")
+    out.append(f"    of which are Kepler's own: {len(set(overrides) - set(table))}")
     out.append("")
     out.append("  slot      common implementation   Kepler body            installer")
     for slot in sorted(overrides):
@@ -342,6 +352,29 @@ def main(argv=None):
         for body, installer in sorted(overrides[slot].items()):
             names = ",".join(sorted(body_names.get(body, ())))
             out.append(f"  0x{slot:03x}    {common:22s} {body:20s} {installer:18s} {names}")
+    out.append("")
+
+    # 5. How much of the common map each chip family overrides.
+    out.append("=== 5. what each chip family overrides ===")
+    by_family = collections.defaultdict(set)
+    for slot, body, installer in writes:
+        names = body_names.get(body, ())
+        families = {CHIP_NAME.match(name).group(1) for name in names
+                    if CHIP_NAME.match(name)}
+        for family in families:
+            by_family[family].add(slot)
+    union = set()
+    for family in sorted(by_family):
+        slots = by_family[family]
+        union |= slots
+        common = len(slots & set(table))
+        out.append(f"  {family:8s} overrides {len(slots):3d} slots "
+                   f"({common} of them have a common implementation, "
+                   f"{len(slots) - common} are its own)")
+    out.append(f"  offsets at least one family overrides: {len(union)}")
+    out.append(f"  of the {len(table)} common offsets, {len(union & set(table))} are "
+               f"overridden by some family and "
+               f"{len(table) - len(union & set(table))} are common to all")
     out.append("")
 
     destination = pathlib.Path(args.out)

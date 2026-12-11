@@ -312,10 +312,16 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   table's displacements are not
 
 === 4. the chip HAL structure's slot map, and Kepler's overrides ===
-  slots the module writes into the chip HAL structure: 880
-  slots the common table fills: 142
-  common-table slots no code writes: 0
-  slots Kepler overrides with its own body: 32
+  offsets the module writes a function pointer at, in total: 880
+  (that total spans several structures: different installers
+   fill different-sized structures, and the same offset is
+   written by dozens of functions with different targets -- one
+   for each chip's own copy of the layout)
+  offsets the common table fills: 142 (0x080..0x520)
+  common-table offsets no code writes: 0
+  offsets Kepler installs a body into: 32
+    of which replace a common implementation: 19
+    of which are Kepler's own: 13
 
   slot      common implementation   Kepler body            installer
   0x2a0    _nv036373rm            _nv013959rm          _nv003085rm        busMapFbAperture_GK104
@@ -350,4 +356,15 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   0x960    (no common implementation) _nv020861rm          _nv003107rm        fifoSetChannelGroupInUse_GK110
   0xde0    (no common implementation) _nv025373rm          _nv003060rm        grWaitIdle_GK104
   0xde8    (no common implementation) _nv025371rm          _nv003060rm        grWaitIdleForSwMethod_GK104
+
+=== 5. what each chip family overrides ===
+  GA102    overrides   1 slots (1 of them have a common implementation, 0 are its own)
+  GA10X    overrides   2 slots (0 of them have a common implementation, 2 are its own)
+  GK104    overrides  30 slots (18 of them have a common implementation, 12 are its own)
+  GK110    overrides   2 slots (1 of them have a common implementation, 1 are its own)
+  GM200    overrides   3 slots (3 of them have a common implementation, 0 are its own)
+  GP100    overrides   3 slots (2 of them have a common implementation, 1 are its own)
+  TU102    overrides   1 slots (0 of them have a common implementation, 1 are its own)
+  offsets at least one family overrides: 40
+  of the 142 common offsets, 23 are overridden by some family and 119 are common to all
 

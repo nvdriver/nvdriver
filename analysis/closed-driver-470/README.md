@@ -96,8 +96,14 @@ busCreateFbSegment_GK104
 
 The install is a plain store into the chip's HAL object
 (`mov qword ptr [rdi+0x438], body`), so the slot offset is the operation's
-index in that structure.  The same script also recovers the 470's **per-chip**
-table in `_nv036857rm` -- 142 populated 8-byte slots.
+index in that layout.  The same script also recovers the 470's **common**
+slot map in `_nv036857rm` -- 142 slots -- and Kepler's 32 bodies: 19 replace
+a common implementation and 13 are Kepler's own.
+
+(The module writes function pointers at 880 distinct offsets in total, but
+that spans several structures: different installers fill different-sized
+structures, and the same offset is written by dozens of functions with
+different targets, one for each chip's own copy of the layout.)
 
 > **Correction (2026-12-11).** An earlier version of this directory called
 > that table *per-architecture* and said the slot displacement is the legacy

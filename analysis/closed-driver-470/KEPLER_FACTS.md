@@ -20,10 +20,10 @@ Every value below was read out of the oracle with the Ghidra scripts in
 > `uvm_hal.c` (section 1.4), not from this table.
 
 `_nv036857rm` fills the **chip HAL structure's common slots**.  The chip's
-HAL object is an array of function pointers; the module writes **880** slots
-in it, and `_nv036857rm` supplies the **142** of those that have an
-implementation common to every chip.  The displacement is the **structure
-slot offset**, not an index into a per-architecture table:
+HAL object is an array of function pointers, and `_nv036857rm` supplies the
+**142** of its slots that have an implementation common to every chip, at
+offsets `0x080`..`0x520`.  The displacement is the **structure slot offset**,
+not an index into a per-architecture table:
 
 ```
 0x080 0x088 0x090 0x098 0x0a0 0x0a8 0x0b8 0x0c0 0x0c8 0x0d0 0x0d8 0x0e0
@@ -49,14 +49,23 @@ wrong:
 
 That the displacements are *structure slots* is not a guess: the per-chip
 installers write the Kepler's own bodies into **the same offsets** (section
-3), so both are writing into one structure.  For example slot `0x438` holds
+3), so both are writing into the same layout.  For example slot `0x438` holds
 the common `busCreateFbSegment` implementation, and the Kepler installer
 replaces it with `busCreateFbSegment_GK104`.
 
-Kepler overrides **32** of the 880 slots with its own bodies; 19 of those
-override a common implementation and 13 are Kepler-only slots with no common
-implementation at all.  The full map is in
+Kepler overrides **32** of the layout's slots with its own bodies; 19 of
+those replace a common implementation and 13 are Kepler-only slots with no
+common implementation at all.  The full map is in
 `evidence/Kepler470HalBodies.txt` section 4.
+
+> **Correction (2026-12-11).**  An earlier version of this section said the
+> module writes "**880** function pointers into the chip's HAL object".  The
+> 880 is the number of distinct offsets the module writes a function pointer
+> at *in total*, and it spans **several structures**: different installers
+> fill different-sized structures, and the same offset is written by dozens
+> of functions with different targets -- one for each chip's own copy of the
+> layout.  The chip HAL layout's common map is the **142** offsets above.
+> The Kepler's 32 are unchanged.
 
 The wrapper at slot `0x100`, `_nv036406rm`, allocates the chip HAL object
 (`MOV EDX,0x78`), stores the architecture at `+0x20` and the implementation at
@@ -456,10 +465,10 @@ So the Kepler HAL surface is fully specified: **46 operations** (41 named
 `GK104`, 5 named `GK110`), each with its body, its installer and its slot
 offset.
 
-**The slot is an index into the chip HAL structure**, which is what makes it
-useful.  The module writes **880** slots in that structure;
-`_nv036857rm` supplies the **142** that have an implementation common to every
-chip, and the per-chip installers overwrite 32 of them for Kepler:
+**The slot is an index into the chip HAL layout**, which is what makes it
+useful.  `_nv036857rm` supplies the **142** slots of that layout that have an
+implementation common to every chip, and the per-chip installers overwrite 32
+of them for Kepler:
 
 | slot | common implementation | Kepler body | operation |
 |---|---|---|---|
@@ -478,6 +487,23 @@ Nineteen of Kepler's 32 overrides replace a common implementation; **13 are
 Kepler-only slots** with no common implementation at all -- and all 13 are
 `fifo`, `gr` or `sec` operations, which is where Kepler differs most from
 the generations above it.
+
+The same measurement for every family the 470 names:
+
+| family | slots overridden | replacing a common one | its own |
+|---|---:|---:|---:|
+| `GK104` | 30 | 18 | 12 |
+| `GK110` | 2 | 1 | 1 |
+| `GP100` | 3 | 2 | 1 |
+| `GM200` | 3 | 3 | 0 |
+| `GA10X` | 2 | 0 | 2 |
+| `GA102` | 1 | 1 | 0 |
+| `TU102` | 1 | 0 | 1 |
+
+Forty offsets are overridden by at least one family; of the 142 common
+offsets, **23** are overridden by some family and **119** are common to
+all.  Kepler overrides more of them than any other family, which is the
+quantitative form of "Kepler is the most divergent generation in the 470".
 
 The other **14** Kepler bodies are not installed into the structure but
 *called*: the `dma` bodies, `_memmgrScrubMemoryCpu_GK104`, the five
@@ -922,8 +948,19 @@ per-chip directories come from `linux-firmware`, not from the installer.
   repository's `src/nvidia/src/uvm/mmu_v1.rs` already implements -- with
   Kepler's own geometry.  The plan's `memory` domain is therefore recorded
   as `changed` with interface version `[0, 0]` (the repository's `MmuFormat`
-  Ver0) against the reference's `[1, 0]` (Ver1).  That is the first of the
-  eleven domains whose decision the evidence supports.
+  Ver0) against the reference's `[1, 0]` (Ver1).
+- The **interconnect** is no longer open either.  Kepler has no link, and
+  neither does the reference chip: the link was introduced with the Pascal
+  Tesla P100, the 470's architecture ladder puts Kepler three generations
+  below Pascal, the 470 UVM's host and copy-engine class tables carry no
+  link class for any architecture, and the classes the 470 dispatches for
+  Kepler are channel, graphics, copy, compute, NVDEC, NVENC and display.
+  The plan's `interconnect` domain is recorded as `absent`
+  (`evidence/Kepler470Interconnect.txt`).
+
+  So two of the eleven domains now have decisions the evidence supports:
+  `memory` is `changed` and `interconnect` is `absent`.  The other nine are
+  still unknown.
 - The **firmware bundle** is no longer an open question, in either direction.
   Section 6 establishes that the 470 kernel module carries **no** firmware
   payload, that `gsp.bin` has no Kepler section, and that the 470 stack never

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "baseline_commit": "ebfd0215571c49e14b6ecaeae6d70ec13dd33ec9",
+ "baseline_commit": "0fd68c672191b236919b5d06f5599a0c21fd7a29",
  "baseline_sha256": {
   "abi/hardware/chip-tuples.json": "da500258801cbd7be5d7a7ce66ab295743e324624a929d0f3507763983f53a64",
   "abi/hardware/product-matrix.json": "1dd424c2e0706f286980cd5cd80ab81b69acefaaafe09e8822c41ddb689137a8",
@@ -190,11 +190,16 @@
   {
    "kind": "interconnect",
    "instance": 0,
-   "decision": "unknown",
+   "decision": "absent",
    "interface": null,
    "requires": [],
-   "evidence": [],
-   "note": "Kepler has no NVLink: the link was introduced with the Pascal Tesla P100, and the 470 Kepler classes carry no link capability."
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470Interconnect.txt",
+     "sha256": "3e8c6b94da9ecaae976869874901ff64e7b2c829f3c92f3c21a9f65a3dde13ab"
+    }
+   ],
+   "note": "Kepler has no interconnect, and so does the plan's reference chip: Maxwell1. The link was introduced with the Pascal Tesla P100, and the 470's own architecture ladder puts Kepler three generations below Pascal, at the root of the UVM's architecture chain. The 470 UVM's host and copy-engine class tables carry no link class for any architecture, and the classes the 470 dispatches for Kepler are channel, graphics, copy, compute, NVDEC, NVENC and display -- no link. The repository's own NvlinkProfile::for_family already puts Kepler in the same no-link group as Maxwell1. The decision is absent: there is no interconnect interface to reuse, to change or to supply."
   }
  ]
 }

@@ -9,14 +9,15 @@ unknown/reuse/changed/new/absent, a rationale, and evidence references
 
 Upstream's guidance is explicit: "The initial plan exits nonzero on check
 because all eleven core domains are unknown. Keep it that way until evidence
-exists."  The *memory* domain now has evidence for a decision -- Kepler uses
-the same per-architecture MMU interface as Maxwell1 with a different
-implementation -- so it is recorded as `changed`, with the interface versions
+exists."  Two domains now have evidence for a decision.  The *memory* domain
+uses the same per-architecture MMU interface as Maxwell1 with a different
+implementation, so it is recorded as `changed`, with the interface versions
 the repository's own `MmuFormat` generation carries (Ver0 for Kepler, Ver1
-for the Maxwell1 reference).  The other ten domains stay unknown: equivalence
-with the Maxwell1 reference has not been established for them.  Each domain
-that has evidence records it, so the plan is the living document the method
-intends rather than an empty stub.
+for the Maxwell1 reference).  The *interconnect* domain is `absent`: Kepler
+has no link, and neither does the reference chip.  The other nine domains
+stay unknown: equivalence with the Maxwell1 reference has not been
+established for them.  Each domain that has evidence records it, so the plan
+is the living document the method intends rather than an empty stub.
 
 Usage:
     build_kepler_plan.py [--out analysis/generation-review/kepler-gk208-plan.json]
@@ -48,6 +49,9 @@ DOMAIN_DECISIONS = {
         "decision": "changed",
         "interface": [0, 0],
         "reference_interface": [1, 0],
+    },
+    "interconnect": {
+        "decision": "absent",
     },
 }
 
@@ -185,9 +189,18 @@ DOMAIN_EVIDENCE = {
         ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
     ),
     "interconnect": (
-        "Kepler has no NVLink: the link was introduced with the Pascal Tesla "
-        "P100, and the 470 Kepler classes carry no link capability.",
-        [],
+        "Kepler has no interconnect, and so does the plan's reference chip: "
+        "Maxwell1. The link was introduced with the Pascal Tesla P100, and "
+        "the 470's own architecture ladder puts Kepler three generations "
+        "below Pascal, at the root of the UVM's architecture chain. The 470 "
+        "UVM's host and copy-engine class tables carry no link class for any "
+        "architecture, and the classes the 470 dispatches for Kepler are "
+        "channel, graphics, copy, compute, NVDEC, NVENC and display -- no "
+        "link. The repository's own NvlinkProfile::for_family already puts "
+        "Kepler in the same no-link group as Maxwell1. The decision is "
+        "absent: there is no interconnect interface to reuse, to change or "
+        "to supply.",
+        ["analysis/closed-driver-470/evidence/Kepler470Interconnect.txt"],
     ),
 }
 
@@ -232,7 +245,9 @@ def main(argv=None):
         decision = DOMAIN_DECISIONS.get(kind)
         if decision:
             component["decision"] = decision["decision"]
-            component["interface"] = decision["interface"]
+            # An `absent` component asserts no interface at all.
+            if "interface" in decision:
+                component["interface"] = decision["interface"]
             if "reference_interface" in decision:
                 component["reference_interface"] = decision["reference_interface"]
         evidence = []

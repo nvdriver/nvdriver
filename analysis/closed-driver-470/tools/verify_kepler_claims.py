@@ -183,31 +183,36 @@ def main(argv=None):
 
     # 5b. The chip HAL structure's slot map: the module writes 880 slots, the
     #     common table fills 142 of them, and Kepler overrides 32.
-    structure = re.search(
-        r"slots the module writes into the chip HAL structure: (\d+)", tables)
-    common = re.search(r"slots the common table fills: (\d+)", tables)
-    unwritten = re.search(r"common-table slots no code writes: (\d+)", tables)
-    overrides = re.search(r"slots Kepler overrides with its own body: (\d+)", tables)
-    if structure is None or common is None or unwritten is None or overrides is None:
-        failures.append("the HAL structure slot map is missing from the evidence")
+    offsets = re.search(
+        r"offsets the module writes a function pointer at, in total: (\d+)", tables)
+    common = re.search(r"offsets the common table fills: (\d+)", tables)
+    unwritten = re.search(r"common-table offsets no code writes: (\d+)", tables)
+    kepler = re.search(r"offsets Kepler installs a body into: (\d+)", tables)
+    replaced = re.search(r"of which replace a common implementation: (\d+)", tables)
+    own = re.search(r"of which are Kepler's own: (\d+)", tables)
+    if not all((offsets, common, unwritten, kepler, replaced, own)):
+        failures.append("the HAL slot map is missing from the evidence")
     else:
-        if int(structure.group(1)) != 880:
+        if int(offsets.group(1)) != 880:
             failures.append(
-                f"the HAL structure has {structure.group(1)} slots, expected 880")
+                f"the module writes function pointers at {offsets.group(1)} offsets, "
+                "expected 880")
         if int(common.group(1)) != 142:
             failures.append(
                 f"the common table fills {common.group(1)} slots, expected 142")
         if int(unwritten.group(1)) != 0:
             failures.append(
-                f"{unwritten.group(1)} common-table slots are never written by code")
-        if int(overrides.group(1)) != 32:
+                f"{unwritten.group(1)} common-table offsets are never written by code")
+        if int(kepler.group(1)) != 32:
             failures.append(
-                f"Kepler overrides {overrides.group(1)} slots, expected 32")
-        if not (structure and common and unwritten and overrides):
-            pass
-        elif (int(structure.group(1)) == 880 and int(common.group(1)) == 142
-                and int(unwritten.group(1)) == 0 and int(overrides.group(1)) == 32):
-            print("ok  HAL structure       880 slots, 142 common, 32 Kepler overrides")
+                f"Kepler installs {kepler.group(1)} bodies, expected 32")
+        if int(replaced.group(1)) != 19 or int(own.group(1)) != 13:
+            failures.append(
+                f"Kepler's split is {replaced.group(1)} replacing and {own.group(1)} "
+                "its own, expected 19 and 13")
+        if not failures:
+            print("ok  HAL layout          142 common slots, 32 Kepler bodies "
+                  "(19 replacing, 13 its own)")
 
     # 6. The 470 supported-chip table: Kepler at boot42 architecture 0x10,
     #    implementation 8 (GK208) and 6 (GK106).
@@ -297,12 +302,20 @@ def main(argv=None):
         if memory.get("reference_interface") != [1, 0]:
             failures.append(
                 "the plan's memory reference interface is not [1, 0] (MmuFormat Ver1)")
-        unknown = [kind for kind, c in decisions.items() if c["decision"] == "unknown"]
-        if len(unknown) != 10:
+        interconnect = decisions.get("interconnect", {})
+        if interconnect.get("decision") != "absent":
             failures.append(
-                f"{len(unknown)} plan domains are still unknown, expected 10")
+                f"the plan's interconnect decision is {interconnect.get('decision')}, "
+                "expected absent")
+        if interconnect.get("interface") is not None:
+            failures.append("an absent interconnect component must not supply an interface")
+        unknown = [kind for kind, c in decisions.items() if c["decision"] == "unknown"]
+        if len(unknown) != 9:
+            failures.append(
+                f"{len(unknown)} plan domains are still unknown, expected 9")
         if not failures:
-            print("ok  plan           memory=changed [0,0] vs [1,0]; 10 domains unknown")
+            print("ok  plan           memory=changed [0,0] vs [1,0]; "
+                  "interconnect=absent; 9 domains unknown")
 
     print()
     if failures:
