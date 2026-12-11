@@ -242,7 +242,7 @@ impl VfTlbInvalidate {
 }
 
 /// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed
-/// `Ga10xMem` stays on `tlb_invalidate(0)`.
+/// `Ga10xMem` stays on the generic invalidate.
 ///
 /// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
 /// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
@@ -256,6 +256,8 @@ pub enum Bar1Invalidate {
     Ampere = 2,
 }
 
+type Bar1Result = core::result::Result<(), i32>;
+
 impl Bar1Invalidate {
     /// One arch dispatch for the root write and any later BAR1 invalidate.
     pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
@@ -268,15 +270,123 @@ impl Bar1Invalidate {
         }
     }
 
-    /// `Some` is a BAR1-PDB invalidate. `None` is `tlb_invalidate(0)`.
-    pub const fn command(self, pdb: u64) -> Option<VfTlbInvalidate> {
+    /// Invalidates BAR1 translations without rebinding the instance block.
+    pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
+        let command = match self {
+            Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
+            Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+        };
+        command.issue(
+            || io.invalidate_wait(),
+            |reg, value| io.write_reg(reg, value),
+        )
+    }
+
+    /// Reject a saved Turing or GA10x root if either DWORD reads as all ones.
+    pub const fn root_entry_readable(self, entry: u64) -> bool {
         match self {
-            Self::Turing => Some(VfTlbInvalidate::TuringBar1(pdb)),
-            Self::Ampere => Some(VfTlbInvalidate::AmpereBar1(pdb)),
-            Self::AllPdbs => None,
+            Self::AllPdbs => true,
+            Self::Turing | Self::Ampere => {
+                entry as u32 != u32::MAX && (entry >> 32) as u32 != u32::MAX
+            }
         }
     }
+
+    fn update_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        entry: u64,
+        fb_len: u64,
+    ) -> Bar1Result {
+        io.write_root(root, entry);
+        // Drain the PRAMIN writes before rebinding or invalidating.
+        if self == Self::AllPdbs {
+            let _ = io.read_fb32(root);
+        } else if io.read_root(root) != entry {
+            return Err(EIO);
+        }
+        if matches!(self, Self::Ampere) {
+            rebind_bar1(io, root, fb_len)?;
+        }
+        self.issue(io, root)
+    }
+
+    /// Restore the old root if either installation or verification fails.
+    /// Return the original error and the rollback result separately.
+    pub fn replace_bar1_root(
+        self,
+        io: &impl Bar1RootIo,
+        root: u64,
+        old: u64,
+        new: u64,
+        fb_len: u64,
+        verify: impl FnOnce() -> Bar1Result,
+    ) -> core::result::Result<(), (i32, Bar1Result)> {
+        if let Err(e) = self
+            .update_bar1_root(io, root, new, fb_len)
+            .and_then(|()| verify())
+        {
+            return Err((e, self.update_bar1_root(io, root, old, fb_len)));
+        }
+        Ok(())
+    }
 }
+
+const EIO: i32 = -5;
+const ETIMEDOUT: i32 = -110;
+
+/// Re-fetch the enabled video-memory instance block, which must name this PDB.
+fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
+    const BLOCK: u32 = 0xb8_0f40;
+    let value = io.read_reg(BLOCK);
+    let block = u64::from(value & 0x0fff_ffff) << 12;
+    if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
+        return Err(EIO);
+    }
+    let pdb = (u64::from(io.read_fb32(block + 0x204)) << 32)
+        | u64::from(io.read_fb32(block + 0x200) & 0xffff_f000);
+    if pdb != root {
+        return Err(EIO);
+    }
+    // A prior timed-out bind may still be pending when rollback gets here.
+    wait_bind_idle(io)?;
+    io.write_reg(BLOCK, value);
+    wait_bind_idle(io)
+}
+
+fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
+    const STATUS: u32 = 0xb8_0f50;
+    let mut pri = false;
+    let done = io.poll_bind(|| {
+        let status = io.read_reg(STATUS);
+        pri = crate::gpu::gr_golden::is_pri_error(status);
+        pri || status & 3 == 0
+    });
+    if pri {
+        Err(EIO)
+    } else if done {
+        Ok(())
+    } else {
+        Err(ETIMEDOUT)
+    }
+}
+
+/// Mockable BAR1 root write, instance-block bind, and invalidate.
+pub trait Bar1RootIo {
+    fn read_reg(&self, reg: u32) -> u32;
+    fn write_reg(&self, reg: u32, value: u32);
+    fn read_fb32(&self, addr: u64) -> u32;
+    fn read_root(&self, addr: u64) -> u64;
+    fn write_root(&self, addr: u64, entry: u64);
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
+    fn invalidate_wait(&self) -> Bar1Result;
+}
+
+#[cfg(test)]
+#[path = "ga10x_gsp_bar1_tests.rs"]
+mod bar1_tests;
 
 /// How much of the video memory `[at, end)` to zero next through a BAR1 window that shows `[0, mapped)` 1:1: up to the
 /// next multiple of 16 MiB, so that one mapping stays small. `None`: nothing left that the window shows.
@@ -3911,106 +4021,6 @@ mod tests {
                 (0xb8_30a0, Some(0x02b7_3510)),
                 (0xb8_30a4, Some(0)),
                 (0xb8_30b0, Some(0x8000_00c5)),
-                (0xb8_30b0, None),
-            ]
-        );
-    }
-
-    /// Register trace of the command a BAR1 PD0/PTE remap issues. `None` is the
-    /// generic `tlb_invalidate(0)` command (`AllPdbs`). This path does not rebind.
-    fn remap_trace(kind: Bar1Invalidate, pdb: u64) -> Vec<(u32, Option<u32>)> {
-        use core::cell::RefCell;
-        let trace = RefCell::new(Vec::new());
-        let command = kind.command(pdb).unwrap_or(VfTlbInvalidate::AllPdbs);
-        command
-            .issue(
-                || {
-                    trace.borrow_mut().push((0xb8_30b0, None));
-                    Ok::<(), ()>(())
-                },
-                |reg, value| trace.borrow_mut().push((reg, Some(value))),
-            )
-            .unwrap();
-        trace.into_inner()
-    }
-
-    #[test]
-    fn ga102_bar1_remap_issues_ampere_bar1() {
-        use crate::gpu::chip_arch::BootId;
-        // Same BAR1 PDB as the stock R580 Ampere oracle.
-        const PDB: u64 = 0x2_f1ca_c000;
-        let ampere = [
-            (0xb8_30b0, None),
-            (0xb8_30a0, Some(0x02f1_cac0)),
-            (0xb8_30a4, Some(0)),
-            (0xb8_30b0, Some(0x8001_0005)),
-            (0xb8_30b0, None),
-        ];
-        // GA100 (implementation 0) keeps the generic command.
-        let ga100 = BootId::from_pmc_boot(0x1700_00a1, 0x1700_0000);
-        assert_eq!(ga100.implementation, 0);
-        assert_eq!(
-            remap_trace(Bar1Invalidate::from_boot(ga100), PDB),
-            [
-                (0xb8_30b0, None),
-                (0xb8_30b0, Some(0x8000_0003)),
-                (0xb8_30b0, None),
-            ]
-        );
-        // GA102 (RTX A4500 / 3090): implementation 2. A remap issues AmpereBar1
-        // and does not write the instance-block bind register.
-        let ga102 = BootId::from_pmc_boot(0x1720_00a1, 0x1720_0000);
-        assert_ne!(ga102.implementation, 0);
-        assert_eq!(remap_trace(Bar1Invalidate::from_boot(ga102), PDB), ampere);
-
-        let src = include_str!("../../kernel/ga10x_mem.rs");
-        let (_, invalidate_rest) = src.split_once("fn bar1_invalidate(").unwrap();
-        let (invalidate, _) = invalidate_rest.split_once("fn update_bar1_root(").unwrap();
-        assert!(invalidate.contains("bar1_invalidate_kind.command("));
-        assert!(invalidate.contains("tlb_invalidate(0)"));
-        assert!(!invalidate.contains("rebind_bar1"));
-        let (_, root_rest) = src.split_once("fn update_bar1_root(").unwrap();
-        let (root_fn, _) = root_rest.split_once("fn rebind_bar1(").unwrap();
-        assert!(root_fn.contains("rebind_bar1()"));
-        assert!(root_fn.contains("AmpereBar1"));
-        let (_, identity_rest) = src.split_once("fn bar1_identity(").unwrap();
-        let (identity, _) = identity_rest.split_once("fn zero(").unwrap();
-        assert!(identity.contains("Bar1Invalidate::from_boot("));
-        assert!(identity.contains("bar1_invalidate_kind.command("));
-        assert!(!identity.contains("ArchFamily::"));
-        assert!(!src.contains("bar1_turing"));
-    }
-
-    #[test]
-    fn turing_bar1_remap_issues_turing_bar1() {
-        use crate::gpu::chip_arch::BootId;
-        const PDB: u64 = 0x2_b735_1000;
-        let tu102 = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
-        assert_eq!(
-            remap_trace(Bar1Invalidate::from_boot(tu102), PDB),
-            [
-                (0xb8_30b0, None),
-                (0xb8_30a0, Some(0x02b7_3510)),
-                (0xb8_30a4, Some(0)),
-                (0xb8_30b0, Some(0x8000_00c5)),
-                (0xb8_30b0, None),
-            ]
-        );
-    }
-
-    #[test]
-    fn zeroed_bar1_invalidate_issues_generic_command() {
-        // `Ga10xMem` is allocated with `Heap::zeroed`. This tag is one byte and its
-        // zero discriminant is `AllPdbs`, so that allocation is the generic command.
-        assert_eq!(core::mem::size_of::<Bar1Invalidate>(), 1);
-        assert_eq!(Bar1Invalidate::AllPdbs as u8, 0);
-        let kind = Bar1Invalidate::AllPdbs;
-        assert!(kind.command(0x2_f1ca_c000).is_none());
-        assert_eq!(
-            remap_trace(kind, 0x2_f1ca_c000),
-            [
-                (0xb8_30b0, None),
-                (0xb8_30b0, Some(0x8000_0003)),
                 (0xb8_30b0, None),
             ]
         );

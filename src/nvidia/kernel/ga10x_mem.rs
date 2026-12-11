@@ -75,7 +75,6 @@ unsafe extern "C" {
         flags: u64,
         count: u32,
     ) -> i32;
-    fn nv_rs_pci_context_wc_flush();
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
@@ -203,7 +202,7 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
-    /// BAR1 PD0/PTE invalidate. All-zero is the generic `tlb_invalidate(0)`.
+    /// BAR1 PD0/PTE invalidate. All-zero selects the generic invalidate.
     bar1_invalidate_kind: fw::Bar1Invalidate,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
@@ -226,6 +225,36 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+}
+
+impl fw::Bar1RootIo for Ga10xMem {
+    fn read_reg(&self, reg: u32) -> u32 {
+        self.regs.rd(reg)
+    }
+
+    fn write_reg(&self, reg: u32, value: u32) {
+        self.regs.wr(reg, value)
+    }
+
+    fn read_fb32(&self, addr: u64) -> u32 {
+        self.rd32(addr)
+    }
+
+    fn read_root(&self, addr: u64) -> u64 {
+        self.rd64(addr)
+    }
+
+    fn write_root(&self, addr: u64, entry: u64) {
+        self.wr64(addr, entry)
+    }
+
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool {
+        crate::ga10x_gsp::poll_busy(200_000, done)
+    }
+
+    fn invalidate_wait(&self) -> Result<(), i32> {
+        Ga10xMem::invalidate_wait(self)
+    }
 }
 
 impl Ga10xMem {
@@ -660,72 +689,9 @@ impl Ga10xMem {
         )
     }
 
-    /// Invalidates BAR1 translations after a PD0/PTE change. Turing issues
-    /// `TuringBar1`, GA10x issues `AmpereBar1`, and every other chip calls
-    /// `tlb_invalidate(0)`. Does not rebind.
+    /// Invalidates BAR1 translations after a PD0/PTE change. Does not rebind.
     fn bar1_invalidate(&self) -> Result<(), i32> {
-        match self.bar1_invalidate_kind.command(self.info.bar1_pde) {
-            Some(command) => command.issue(
-                || self.invalidate_wait(),
-                |reg, value| self.regs.wr(reg, value),
-            ),
-            None => self.tlb_invalidate(0),
-        }
-    }
-
-    fn update_bar1_root(
-        &self,
-        root: u64,
-        entry: u64,
-        command: Option<VfTlbInvalidate>,
-    ) -> Result<(), i32> {
-        self.wr64(root, entry);
-        let Some(command) = command else {
-            let _ = self.rd32(root);
-            return self.tlb_invalidate(0);
-        };
-
-        // Drain the PRAMIN writes and verify the root before invalidating BAR1.
-        if self.rd64(root) != entry {
-            return Err(EIO);
-        }
-        if matches!(command, VfTlbInvalidate::AmpereBar1(_)) {
-            self.rebind_bar1()?;
-        }
-        self.bar1_invalidate()
-    }
-
-    /// Re-fetches the BAR1 instance block. Only the root write calls this, and only
-    /// for `AmpereBar1`. The block must already be enabled, target video memory, and
-    /// name this PDB (580.178.04: `_nv039291rm`).
-    fn rebind_bar1(&self) -> Result<(), i32> {
-        const BLOCK: u32 = 0xb8_0f40;
-        const STATUS: u32 = 0xb8_0f50;
-        let value = self.regs.rd(BLOCK);
-        let block = u64::from(value & 0x0fff_ffff) << 12;
-        if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > self.info.fb_length {
-            return Err(EIO);
-        }
-        let pdb = (u64::from(self.rd32(block + 0x204)) << 32)
-            | u64::from(self.rd32(block + 0x200) & 0xffff_f000);
-        if pdb != self.info.bar1_pde {
-            return Err(EIO);
-        }
-        self.regs.wr(BLOCK, value);
-        unsafe { nv_rs_pci_context_wc_flush() };
-        let mut read_failed = false;
-        let done = crate::ga10x_gsp::poll_busy(200_000, || {
-            let status = self.regs.rd(STATUS);
-            read_failed = nv_rs_core::gpu::gr_golden::is_pri_error(status);
-            read_failed || status & 3 == 0
-        });
-        if read_failed {
-            Err(EIO)
-        } else if done {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
-        }
+        self.bar1_invalidate_kind.issue(self, self.info.bar1_pde)
     }
 
     // ---- page-table entries ----
@@ -800,7 +766,6 @@ impl Ga10xMem {
         chip: nv_rs_core::gpu::chip_arch::BootId,
     ) -> Result<(), i32> {
         self.bar1_invalidate_kind = fw::Bar1Invalidate::from_boot(chip);
-        let turing = self.bar1_invalidate_kind == fw::Bar1Invalidate::Turing;
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -819,9 +784,8 @@ impl Ga10xMem {
             return Err(EINVAL);
         };
         let root = self.info.bar1_pde;
-        let command = self.bar1_invalidate_kind.command(root);
         let old = self.rd64(root);
-        if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
+        if !self.bar1_invalidate_kind.root_entry_readable(old) {
             crate::ga10x_gsp::error(
                 self.regs.0,
                 b"BAR1 root: unreadable entry (root, entry)\0",
@@ -880,29 +844,35 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         let check_page = self.alloc(0x1000, 0x1000);
-        let r = self.update_bar1_root(root, entry, command).and_then(|()| {
-            // Probe a page from the kernel's own allocation, inside the 1:1 window: the check cannot write a client's
-            // page after a GSP-RM restart. No kernel page in the window: skip the destructive probe.
-            let Some(check_at) =
-                check_page.filter(|pa| pa.checked_add(0x1000).is_some_and(|end| end <= vram))
-            else {
-                crate::ga10x_gsp::note(
-                    self.regs.0,
-                    b"BAR1 check: skipped, no kernel page inside the window (vram)\0",
-                    vram,
-                    0,
-                    0,
-                    0,
-                );
-                return Ok(());
-            };
-            self.bar1_check(check_at, vram)
-        });
+        let r = self.bar1_invalidate_kind.replace_bar1_root(
+            self,
+            root,
+            old,
+            entry,
+            self.info.fb_length,
+            || {
+                // Probe a page from the kernel's own allocation, inside the 1:1 window: the check cannot write a client's
+                // page after a GSP-RM restart. No kernel page in the window: skip the destructive probe.
+                let Some(check_at) =
+                    check_page.filter(|pa| pa.checked_add(0x1000).is_some_and(|end| end <= vram))
+                else {
+                    crate::ga10x_gsp::note(
+                        self.regs.0,
+                        b"BAR1 check: skipped, no kernel page inside the window (vram)\0",
+                        vram,
+                        0,
+                        0,
+                        0,
+                    );
+                    return Ok(());
+                };
+                self.bar1_check(check_at, vram)
+            },
+        );
         if let Some(page) = check_page {
             self.free(page, 0x1000);
         }
-        if let Err(e) = r {
-            let rollback = self.update_bar1_root(root, old, command);
+        if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
