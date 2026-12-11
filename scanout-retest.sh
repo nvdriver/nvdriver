@@ -50,6 +50,9 @@ STAGE_DIR=""
 # Device and inode of the report directory that init_report_dir() approved:
 # every publication re-checks them instead of trusting the path alone.
 REPORT_ID=""
+# Token written into the claim this run takes on the report directory, so a
+# release removes its own claim only and never the one a later run took.
+CLAIM_TOKEN=""
 CARD=""
 # Empty means "pick a default in init_work_dir": the helpers are executed from
 # here, so the choice has to be exec-capable, and a root run must not depend on
@@ -292,16 +295,6 @@ init_report_dir() {
         # replaced by the published copy instead of receiving it.
         [[ -d $REPORT_DIR ]] ||
             die "$REPORT_DIR exists but is not a plain directory" 5
-        # Artifacts of an earlier run are refused instead of being overwritten
-        # one file at a time: a run that fails before it writes anything would
-        # otherwise leave the previous verdict in place, and the directory would
-        # read as a pass this run never produced. Any artifact counts, not just
-        # the verdict, because a retry that inherits a stale log would publish a
-        # report assembled from two runs.
-        for artifact in "${ARTIFACTS[@]}"; do
-            [[ ! -e $REPORT_DIR/$artifact ]] ||
-                die "$REPORT_DIR already holds $artifact from an earlier run; use a fresh --report directory" 5
-        done
     else
         mkdir -p -- "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
     fi
@@ -312,17 +305,31 @@ init_report_dir() {
     REPORT_ID=$(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) ||
         die "cannot identify $REPORT_DIR" 1
     # Two runs may name the same explicit --report directory and both pass the
-    # checks above before either writes anything; the directory is therefore
-    # claimed with mkdir, which is atomic. A leftover claim after a killed run is
-    # reported with the path to remove.
+    # checks below before either writes anything; the directory is therefore
+    # claimed with mkdir, which is atomic, and the claim is taken before the
+    # freshness check so a second run cannot slip files in between the two. A
+    # leftover claim after a killed run is reported with the path to remove.
+    CLAIM_TOKEN=$$-${RANDOM:-0}-${RANDOM:-0}
     mkdir -- "$REPORT_DIR/.lock" 2>/dev/null ||
         die "$REPORT_DIR is claimed by another run (remove $REPORT_DIR/.lock if no run is publishing into it)" 5
+    printf '%s\n' "$CLAIM_TOKEN" >"$REPORT_DIR/.lock/token" 2>/dev/null || true
     # The claim is the only thing this script creates in the caller's directory,
     # so releasing it on every exit path cannot undo anything else: a run that
     # dies before it publishes must not leave the directory unusable. This trap
     # covers the window before the run installs its own exit trap, which releases
     # the claim through publish_all().
     trap release_report EXIT
+    # Checked under the claim, so a concurrent run cannot slip its files in
+    # between the claim and this loop. Artifacts of an earlier run are refused
+    # instead of being overwritten one file at a time: a run that fails before it
+    # writes anything would otherwise leave the previous verdict in place, and the
+    # directory would read as a pass this run never produced. Any artifact counts,
+    # not just the verdict, because a retry that inherits a stale log would
+    # publish a report assembled from two runs.
+    for artifact in "${ARTIFACTS[@]}"; do
+        [[ ! -e $REPORT_DIR/$artifact ]] ||
+            die "$REPORT_DIR already holds $artifact from an earlier run; use a fresh --report directory" 5
+    done
 }
 
 # Copy a log into the user-visible report directory without ever writing through
@@ -346,7 +353,18 @@ publish() {
 # failed: the directory is left with whatever landed in it, and the next run
 # refuses it because those artifacts are still there.
 release_report() {
-    [[ -n $REPORT_DIR ]] && rmdir -- "$REPORT_DIR/.lock" 2>/dev/null
+    local token=""
+
+    [[ -n $REPORT_DIR && -d $REPORT_DIR/.lock ]] || return 0
+    token=$(cat -- "$REPORT_DIR/.lock/token" 2>/dev/null) || token=""
+    # Its own claim only: the directory may have been replaced and claimed by a
+    # later run, whose claim must survive this one.
+    if [[ -n $CLAIM_TOKEN && $token == "$CLAIM_TOKEN" ]]; then
+        rm -f -- "$REPORT_DIR/.lock/token" 2>/dev/null
+        rmdir -- "$REPORT_DIR/.lock" 2>/dev/null
+    elif [[ -d $REPORT_DIR/.lock ]]; then
+        say "  note: $REPORT_DIR/.lock now belongs to another run; its claim is left alone"
+    fi
     return 0
 }
 
@@ -354,10 +372,11 @@ release_report() {
 # log directory is present in the report with the same size. A copy that went
 # through a path replaced after the identity check would fail this.
 report_complete() {
-    local f
+    local f list=("$@")
 
     [[ $(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) == "$REPORT_ID" ]] || return 1
-    for f in "${ARTIFACTS[@]}"; do
+    ((${#list[@]})) || list=("${ARTIFACTS[@]}")
+    for f in "${list[@]}"; do
         [[ -e $LOG_DIR/$f ]] || continue
         [[ -e $REPORT_DIR/$f ]] || return 1
         [[ $(stat -c '%s' -- "$REPORT_DIR/$f" 2>/dev/null) == \
@@ -385,7 +404,15 @@ publish_all() {
         release_report
         return 1
     fi
+    # The verdict is the one file that must not exist before the evidence it
+    # summarises: it is published last, and only after every supporting copy went
+    # through and checked out. A report that lost a log reads as incomplete
+    # instead of as a pass.
+    local -a support=()
     for f in "${ARTIFACTS[@]}"; do
+        [[ $f == verdict.txt ]] || support+=("$f")
+    done
+    for f in "${support[@]}"; do
         publish "$f" || failed=$((failed + 1))
     done
     if (( failed )); then
@@ -393,6 +420,18 @@ publish_all() {
         # land in the work directory; the caller turns the count into an exit code.
         printf '%s report file(s) could not be published into %s\n' \
             "$failed" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        release_report
+        return 1
+    fi
+    if ! report_complete "${support[@]}"; then
+        printf '%s could not be published: %s does not hold the logs this run produced\n' \
+            "every report file" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        release_report
+        return 1
+    fi
+    if ! publish verdict.txt; then
+        printf '%s could not be published: the verdict did not reach %s\n' \
+            "verdict.txt" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
         release_report
         return 1
     fi
