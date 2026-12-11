@@ -11525,6 +11525,7 @@ fn gv100_nvlink_discovered_mask_controls_caps_status_and_ce_all_caps() {
             n.gpus.add(g).unwrap();
             n.gpu_open_with_nvlink(0, nvlink_on).unwrap();
             let mut vals = [BAD; super::node::ATTACH_REGISTERS.len()];
+            vals[1] = 0; // valid display-fuse word so register attach itself is complete
             vals[23..29].fill(3); // stale DLPL ACTIVE words must be ignored when disabled or unverified
             n.gpu_attach_registers_with_nvlink(0, &vals, nvlink_on, probe)
                 .unwrap();
