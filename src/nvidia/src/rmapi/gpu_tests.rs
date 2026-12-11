@@ -22552,6 +22552,29 @@ mod pr10_tests {
                 0
             );
             assert_eq!(ctrl[0x10 + 0x0c], 0);
+            // Modifying an unapplied PMU parameter (e.g. max_fan_pwm at +0x24) in AUTO must fail
+            // with NOT_SUPPORTED and leave GET_CONTROL unchanged.
+            let orig_max_fan_pwm = word(&ctrl, 0x10 + 0x24);
+            let mut bad_ctrl = ctrl;
+            bad_ctrl[0x10 + 0x24..0x10 + 0x28].copy_from_slice(&pct_to_fxp16_16(75).to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c531, &mut bad_ctrl),
+                status::NOT_SUPPORTED.0
+            );
+            let mut verify_auto = [0u8; 912];
+            verify_auto[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(
+                    &mut node,
+                    who,
+                    client,
+                    subdev,
+                    0x2080_8530,
+                    &mut verify_auto
+                ),
+                0
+            );
+            assert_eq!(word(&verify_auto, 0x10 + 0x24), orig_max_fan_pwm);
             ctrl[4..8].fill(0);
             ctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
             ctrl[0x10 + 0x0c] = 1;

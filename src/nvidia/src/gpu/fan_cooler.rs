@@ -1246,6 +1246,12 @@ impl SavedPwmRecovery {
         }
     }
 
+    /// Returns `true` iff this recovery record targets the exact same hardware PWM source and polarity.
+    #[inline]
+    pub const fn matches_target(&self, pwm_source: PwmSource, pwm_inverted: bool) -> bool {
+        (self.pwm_source as u8) == (pwm_source as u8) && self.pwm_inverted == pwm_inverted
+    }
+
     /// Returns `true` iff this recovery record belongs to `current_device` at `current_binding_gen`.
     ///
     /// - Within the same PCI binding session (`self.binding_gen == current_binding_gen`), matching
@@ -1795,6 +1801,7 @@ pub fn apply_hw_control_transaction(
     let binding_gen = recovery.binding_gen;
     let mut hw_applied = prev_hw_applied;
     let mut written_mask = 0u32;
+    let mut migrated_cleared = 0u32;
     let mut unconfirmed_add_mask = 0u32;
     let mut write_err: Option<NvStatus> = None;
     let mut pre_write_rec: [Option<SavedPwmRecovery>; MAX_FAN_SLOTS] = [None; MAX_FAN_SLOTS];
@@ -1821,12 +1828,36 @@ pub fn apply_hw_control_transaction(
                     break;
                 }
                 if (prev_hw_applied & bit) != 0 {
-                    if !recovery.saved[i].is_some_and(|r| r.matches_device(cur_device, binding_gen))
-                    {
+                    let Some(rec) = recovery.saved[i] else {
+                        write_err = Some(status::INVALID_STATE);
+                        break;
+                    };
+                    if !rec.matches_device(cur_device, binding_gen) {
                         write_err = Some(status::INVALID_STATE);
                         break;
                     }
-                } else {
+                    if !rec.matches_target(c.pwm_source, c.pwm_inverted) {
+                        // Retained recovery belongs to a different PWM source/polarity (e.g.
+                        // SciFan before rediscovery resolved ThermPwm): restore the retained
+                        // target first and fail closed if that restore fails, so the old
+                        // target is never abandoned and the new target captures its own baseline.
+                        match rec.restore_to_hw(io, cur_device, binding_gen, &mut delay_us) {
+                            Ok(_) => {
+                                hw_applied &= !bit;
+                                recovery.saved[i] = None;
+                                migrated_cleared |= bit;
+                            }
+                            Err(werr) => {
+                                if werr.hw_may_have_changed {
+                                    unconfirmed_add_mask |= bit;
+                                }
+                                write_err = Some(werr.status);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (hw_applied & bit) == 0 {
                     let cur_duty =
                         match read_latched_pwm_duty_fxp16_16(io, c.pwm_source, c.pwm_inverted) {
                             Ok(Some(cur)) => cur,
@@ -1865,10 +1896,8 @@ pub fn apply_hw_control_transaction(
                         if werr.hw_may_have_changed {
                             hw_applied |= bit;
                             unconfirmed_add_mask |= bit;
-                            if (prev_hw_applied & bit) == 0 {
-                                if let Some(rec) = pre_write_rec[i] {
-                                    recovery.saved[i] = Some(rec);
-                                }
+                            if let Some(rec) = pre_write_rec[i] {
+                                recovery.saved[i] = Some(rec);
                             }
                         }
                         write_err = Some(werr.status);
@@ -1904,6 +1933,8 @@ pub fn apply_hw_control_transaction(
             let bit = 1u32 << k;
             if (written_mask & bit) != 0 {
                 let c = &fan.coolers[k];
+                let had_same_target_override =
+                    (prev_hw_applied & bit) != 0 && pre_write_rec[k].is_none();
                 let saved_rec =
                     recovery.saved[k].filter(|r| r.matches_device(cur_device, binding_gen));
                 let undo_target = recovery.effective_target(
@@ -1913,7 +1944,7 @@ pub fn apply_hw_control_transaction(
                     c.pwm_inverted,
                     cur_device,
                 );
-                let (prev_duty, lo, hi) = if (prev_hw_applied & bit) != 0 {
+                let (prev_duty, lo, hi) = if had_same_target_override {
                     if backup[k].pwm_sim_active {
                         let (s_lo, s_hi) =
                             c.safe_hw_pwm_bounds_for(backup[k].pwm_min, backup[k].pwm_max);
@@ -1940,7 +1971,7 @@ pub fn apply_hw_control_transaction(
                     )
                     .is_ok()
                     {
-                        if (prev_hw_applied & bit) != 0 {
+                        if had_same_target_override {
                             hw_applied |= bit;
                         } else {
                             hw_applied &= !bit;
@@ -1948,19 +1979,15 @@ pub fn apply_hw_control_transaction(
                     } else {
                         hw_applied |= bit;
                         unconfirmed_add_mask |= bit;
-                        if (prev_hw_applied & bit) == 0 {
-                            if let Some(rec) = pre_write_rec[k] {
-                                recovery.saved[k] = Some(rec);
-                            }
+                        if let Some(rec) = pre_write_rec[k] {
+                            recovery.saved[k] = Some(rec);
                         }
                     }
                 } else {
                     hw_applied |= bit;
                     unconfirmed_add_mask |= bit;
-                    if (prev_hw_applied & bit) == 0 {
-                        if let Some(rec) = pre_write_rec[k] {
-                            recovery.saved[k] = Some(rec);
-                        }
+                    if let Some(rec) = pre_write_rec[k] {
+                        recovery.saved[k] = Some(rec);
                     }
                 }
             }
@@ -1970,7 +1997,7 @@ pub fn apply_hw_control_transaction(
         return FanHwControlOutcome {
             err: write_err,
             hw_applied,
-            confirmed_mask: 0,
+            confirmed_mask: migrated_cleared & !hw_applied & !unconfirmed_add_mask,
             unconfirmed_add_mask,
             replacement_cleared,
             capture_seq: 0,
@@ -1980,11 +2007,11 @@ pub fn apply_hw_control_transaction(
     let mut k = 0;
     while k < MAX_FAN_SLOTS {
         let bit = 1u32 << k;
-        if (prev_hw_applied & bit) == 0 && (hw_applied & bit) != 0 {
+        if (hw_applied & bit) != 0 {
             if let Some(rec) = pre_write_rec[k] {
                 recovery.saved[k] = Some(rec);
             }
-        } else if (prev_hw_applied & bit) != 0 && (hw_applied & bit) == 0 {
+        } else if (prev_hw_applied & bit) != 0 {
             recovery.saved[k] = None;
         }
         k += 1;
@@ -2931,6 +2958,7 @@ impl FanCoolerState {
                 let max_fan_pwm = get_u32(params, e + 0x24);
                 // Stock `_nv013271rm`: `+0x28` = `propGain` (`SFXP16.16`), `+0x2c` = `pwmFloorLimitOffset`.
                 let prop_gain = get_u32(params, e + 0x28);
+                let pwm_floor_offset = get_u32(params, e + 0x2c) as i32;
                 let b_rpm_sim = params[e + 0x30] != 0;
                 let rpm_sim = get_u32(params, e + 0x34);
                 if rpm_min > rpm_max
@@ -2945,7 +2973,37 @@ impl FanCoolerState {
                 {
                     return status::INVALID_ARGUMENT;
                 }
-                if b_rpm_sim && !b_pwm_sim && !b_level_sim {
+                // Reject mutations to cooler parameters that the host runtime does not push to
+                // hardware (PMU loop/limit params, RPM simulation, inactive sim targets, or
+                // AUTO-mode pwmMin/pwmMax changes outside returning to VBIOS defaults) so
+                // SET_CONTROL never reports NV_OK for a software-only cache edit.
+                let unapplied_changed = rpm_min != u32::from(c.rpm_min)
+                    || rpm_max != u32::from(c.rpm_max)
+                    || max_fan_pwm != c.max_fan_pwm
+                    || prop_gain != u32::from(c.prop_gain)
+                    || pwm_floor_offset != c.pwm_floor_offset
+                    || b_rpm_sim
+                    || rpm_sim != u32::from(c.rpm_sim)
+                    || (b_pwm_sim && b_level_sim)
+                    || (!b_level_sim
+                        && if c.level_sim_active {
+                            level_sim != 0 && level_sim != c.level_sim
+                        } else {
+                            level_sim != c.level_sim
+                        })
+                    || (!b_pwm_sim
+                        && if c.pwm_sim_active {
+                            pwm_sim != 0 && pwm_sim != c.pwm_sim
+                        } else {
+                            pwm_sim != c.pwm_sim
+                        })
+                    || (!b_pwm_sim
+                        && !b_level_sim
+                        && (pwm_min != c.pwm_min || pwm_max != c.pwm_max)
+                        && !(c.is_manual()
+                            && pwm_min == c.default_pwm_min_fxp()
+                            && pwm_max == c.default_pwm_max_fxp()));
+                if unapplied_changed {
                     return status::NOT_SUPPORTED;
                 }
                 if b_pwm_sim || b_level_sim {
@@ -2975,25 +3033,29 @@ impl FanCoolerState {
         if self.has_shared_pwm_source_conflict(target_mask, target_mask, other_manual) {
             return status::INVALID_ARGUMENT;
         }
-        // Phase 2: apply validated state.
+        // Phase 2: apply validated hardware-backed control state (unapplied PMU fields are
+        // guaranteed unchanged by Phase 1).
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             if (req_mask & (1u32 << i)) != 0 {
                 let c = &mut self.coolers[i];
                 let e = 0x10 + i * 0x38;
-                c.rpm_min = get_u32(params, e + 0x04) as u16;
-                c.rpm_max = get_u32(params, e + 0x08) as u16;
-                c.level_sim_active = params[e + 0x0c] != 0;
-                c.level_sim = get_u32(params, e + 0x10);
+                let b_level_sim = params[e + 0x0c] != 0;
+                let b_pwm_sim = params[e + 0x1c] != 0;
+                c.level_sim_active = b_level_sim;
+                c.level_sim = if b_level_sim {
+                    get_u32(params, e + 0x10)
+                } else {
+                    0
+                };
                 c.pwm_min = get_u32(params, e + 0x14);
                 c.pwm_max = get_u32(params, e + 0x18);
-                c.pwm_sim_active = params[e + 0x1c] != 0;
-                c.pwm_sim = get_u32(params, e + 0x20);
-                c.max_fan_pwm = get_u32(params, e + 0x24);
-                c.prop_gain = get_u32(params, e + 0x28) as u16;
-                c.pwm_floor_offset = get_u32(params, e + 0x2c) as i32;
-                c.rpm_sim_active = params[e + 0x30] != 0;
-                c.rpm_sim = get_u32(params, e + 0x34).min(u32::from(u16::MAX)) as u16;
+                c.pwm_sim_active = b_pwm_sim;
+                c.pwm_sim = if b_pwm_sim {
+                    get_u32(params, e + 0x20)
+                } else {
+                    0
+                };
             }
             i += 1;
         }
@@ -3020,7 +3082,8 @@ impl FanCoolerState {
     }
 
     /// Like [`has_shared_pwm_source_conflict`], also considering verified PWM sources retained in
-    /// `recovery` for coolers whose live discovery transiently failed while an override is active.
+    /// `recovery` for coolers whose live discovery transiently failed or resolved to a different
+    /// PWM source while a prior override is still active.
     pub fn has_shared_pwm_source_conflict_with_recovery(
         &self,
         target_mask: u32,
@@ -3029,40 +3092,56 @@ impl FanCoolerState {
         recovery: &FanOverrideRecovery,
         current_device: Option<FanDeviceIdentity>,
     ) -> bool {
+        let retained_src = |idx: usize| -> Option<PwmSource> {
+            if (prev_hw_applied & (1u32 << idx)) == 0 {
+                return None;
+            }
+            recovery.saved[idx]
+                .filter(|r| r.matches_device(current_device, recovery.binding_gen))
+                .map(|r| r.pwm_source)
+        };
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             let bit_i = 1u32 << i;
             let ci = &self.coolers[i];
             if (write_mask & bit_i) != 0 {
-                if let Some((src_i, _)) = recovery.effective_target(
-                    i,
-                    ci.active && ci.pwm_source_resolved,
-                    ci.pwm_source,
-                    ci.pwm_inverted,
-                    current_device,
-                ) {
-                    let mut j = 0;
-                    while j < MAX_FAN_SLOTS {
-                        let bit_j = 1u32 << j;
-                        let cj = &self.coolers[j];
-                        if j != i
-                            && ((write_mask & bit_j) != 0
-                                || ((target_mask & bit_i) != 0 && (prev_hw_applied & bit_j) != 0))
-                        {
-                            if let Some((src_j, _)) = recovery.effective_target(
+                let eff_i = recovery
+                    .effective_target(
+                        i,
+                        ci.active && ci.pwm_source_resolved,
+                        ci.pwm_source,
+                        ci.pwm_inverted,
+                        current_device,
+                    )
+                    .map(|(s, _)| s);
+                let ret_i = retained_src(i);
+                let mut j = 0;
+                while j < MAX_FAN_SLOTS {
+                    let bit_j = 1u32 << j;
+                    let cj = &self.coolers[j];
+                    if j != i
+                        && ((write_mask & bit_j) != 0
+                            || ((target_mask & bit_i) != 0 && (prev_hw_applied & bit_j) != 0))
+                    {
+                        let eff_j = recovery
+                            .effective_target(
                                 j,
                                 cj.active && cj.pwm_source_resolved,
                                 cj.pwm_source,
                                 cj.pwm_inverted,
                                 current_device,
-                            ) {
-                                if src_i == src_j {
-                                    return true;
-                                }
-                            }
+                            )
+                            .map(|(s, _)| s);
+                        let ret_j = retained_src(j);
+                        let conflict = [eff_i, ret_i]
+                            .into_iter()
+                            .flatten()
+                            .any(|si| [eff_j, ret_j].into_iter().flatten().any(|sj| si == sj));
+                        if conflict {
+                            return true;
                         }
-                        j += 1;
                     }
+                    j += 1;
                 }
             }
             i += 1;
@@ -3758,27 +3837,53 @@ mod tests {
         put_u32(&mut rpm_only, 0x10 + 0x34, 3000);
         assert_eq!(fan.apply_cooler_control(&rpm_only), status::NOT_SUPPORTED);
 
-        // Switch to manual 70% + propGain=150 + pwmFloorLimitOffset=-0x0800 via legacy coolerMask (+0x08).
+        // Idempotent no-change write in AUTO succeeds without mutating state.
+        assert_eq!(fan.apply_cooler_control(&ctrl), status::OK);
+
+        // Unapplied PMU cooler fields (maxFanPwm, propGain, pwmFloorLimitOffset, AUTO pwmMin)
+        // must be rejected with NOT_SUPPORTED without mutating cached state.
+        let mut bad_max_fan = ctrl;
+        put_u32(&mut bad_max_fan, 0x10 + 0x24, pct_to_fxp16_16(80));
+        assert_eq!(
+            fan.apply_cooler_control(&bad_max_fan),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(fan.coolers[0].max_fan_pwm, FXP16_16_ONE);
+
+        let mut bad_prop = ctrl;
+        put_u32(&mut bad_prop, 0x10 + 0x28, 150);
+        assert_eq!(fan.apply_cooler_control(&bad_prop), status::NOT_SUPPORTED);
+        assert_eq!(fan.coolers[0].prop_gain, 100);
+
+        let mut bad_floor = ctrl;
+        put_u32(&mut bad_floor, 0x10 + 0x2c, (-0x0800i32) as u32);
+        assert_eq!(fan.apply_cooler_control(&bad_floor), status::NOT_SUPPORTED);
+        assert_eq!(fan.coolers[0].pwm_floor_offset, 0);
+
+        let mut bad_auto_pwm_min = ctrl;
+        put_u32(&mut bad_auto_pwm_min, 0x10 + 0x14, pct_to_fxp16_16(40));
+        assert_eq!(
+            fan.apply_cooler_control(&bad_auto_pwm_min),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(fan.coolers[0].pwm_min, pct_to_fxp16_16(30));
+
+        // Out-of-range propGain (> u16::MAX) at +0x28 still returns INVALID_ARGUMENT before support checks.
+        let mut oob_prop = ctrl;
+        put_u32(&mut oob_prop, 0x10 + 0x28, u32::from(u16::MAX) + 1);
+        assert_eq!(
+            fan.apply_cooler_control(&oob_prop),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(fan.coolers[0].prop_gain, 100);
+
+        // Switch to manual 70% via legacy coolerMask (+0x08) while keeping unapplied fields unchanged.
         put_u32(&mut ctrl, 0x04, 0);
         put_u32(&mut ctrl, 0x08, 0x1);
         ctrl[0x10 + 0x0c] = 1;
         put_u32(&mut ctrl, 0x10 + 0x10, pct_to_fxp16_16(70));
-        put_u32(&mut ctrl, 0x10 + 0x28, 150);
-        put_u32(&mut ctrl, 0x10 + 0x2c, (-0x0800i32) as u32);
         assert_eq!(fan.apply_cooler_control(&ctrl), status::OK);
-        assert_eq!(fan.coolers[0].prop_gain, 150);
-        assert_eq!(fan.coolers[0].pwm_floor_offset, -0x0800);
         assert_eq!(fan.hwmon_snapshot().unwrap().2, 1); // pwm1_enable == 1 (manual)
-
-        // Also accept full-scale unsigned FXP16.16 pwmFloorLimitOffset == 0x10000 at +0x2c.
-        put_u32(&mut ctrl, 0x10 + 0x2c, FXP16_16_ONE);
-        assert_eq!(fan.apply_cooler_control(&ctrl), status::OK);
-        assert_eq!(fan.coolers[0].pwm_floor_offset, FXP16_16_ONE as i32);
-
-        // Reject out-of-range propGain (> u16::MAX) at +0x28 without mutating state.
-        put_u32(&mut ctrl, 0x10 + 0x28, u32::from(u16::MAX) + 1);
-        assert_eq!(fan.apply_cooler_control(&ctrl), status::INVALID_ARGUMENT);
-        assert_eq!(fan.coolers[0].prop_gain, 150);
 
         // bDefault=1 returns VBIOS default (bLevelSimActive == 0, propGain == 100), while bDefault=0 keeps manual.
         let mut def_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
@@ -5149,5 +5254,149 @@ mod tests {
             (hist.rpm_curr, hist.rpm_last, hist.last_capture_seq),
             (2200, 1800, 11)
         );
+    }
+
+    #[test]
+    fn retained_recovery_target_mismatch_restores_old_source_before_writing_new_source() {
+        let dev = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some([0x33u8; 16]),
+        };
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        // Cooler 0 was previously overridden on SCI_FAN (inverted, saved boot duty 30%),
+        // teardown failed so recovery retained SCI_FAN, and rediscovery now resolves ThermPwm.
+        fan.coolers[0].pwm_source = PwmSource::ThermPwm;
+        fan.coolers[0].pwm_source_resolved = true;
+        fan.coolers[0].pwm_inverted = false;
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].pwm_sim = pct_to_fxp16_16(75);
+        let backup = [CoolerControlBackup::EMPTY; MAX_FAN_SLOTS];
+
+        let sci_saved = SavedPwmRecovery {
+            duty_fxp: pct_to_fxp16_16(30),
+            pwm_source: PwmSource::SciFan,
+            pwm_inverted: true,
+            device: dev,
+            binding_gen: 1,
+        };
+
+        // 1. If restoring the retained SCI_FAN target fails (priv-locked), fail closed:
+        //    keep the retained SCI_FAN record intact and do NOT write ThermPwm!
+        let mut rec_fail = FanOverrideRecovery::EMPTY;
+        rec_fail.device = Some(dev);
+        rec_fail.binding_gen = 1;
+        rec_fail.applied_mask = 1;
+        rec_fail.saved[0] = Some(sci_saved);
+
+        let mut locked_io = MockBar0::new();
+        locked_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 200) // currently 80% inverted
+            .set_read_only(NV_PGC6_SCI_FAN_CFG0)
+            .set_read_only(NV_PGC6_SCI_FAN_CFG1)
+            .set(NV_THERM_PWM0, 1000)
+            .set(NV_THERM_PWM1, 400); // ThermPwm 40% boot duty
+        let out_fail = apply_hw_control_transaction(
+            &mut locked_io,
+            &mut fan,
+            1,
+            Some(dev),
+            &mut rec_fail,
+            &backup,
+            |_| {},
+            || 1,
+        );
+        assert_eq!(out_fail.err, Some(status::INSUFFICIENT_PERMISSIONS));
+        assert_eq!(out_fail.hw_applied, 1);
+        assert_eq!(rec_fail.saved[0], Some(sci_saved));
+        assert!(
+            !locked_io
+                .writes
+                .iter()
+                .any(|(reg, _)| *reg == NV_THERM_PWM1),
+            "must not write ThermPwm when retained SciFan restore fails"
+        );
+        assert_eq!(locked_io.get(NV_THERM_PWM1), 400);
+
+        // 2. When restoring the retained SCI_FAN target succeeds, SCI_FAN is restored to 30%
+        //    first, a fresh baseline (40%) is captured from ThermPwm, ThermPwm is programmed to
+        //    75%, and a later AUTO restores ThermPwm to 40% (leaving SCI_FAN at 30%).
+        let mut rec_ok = FanOverrideRecovery::EMPTY;
+        rec_ok.device = Some(dev);
+        rec_ok.binding_gen = 1;
+        rec_ok.applied_mask = 1;
+        rec_ok.saved[0] = Some(sci_saved);
+
+        let mut io = MockBar0::new();
+        io.set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 200)
+            .push_reads(NV_PGC6_SCI_FAN_CFG1, &[200, 700]) // 30% inverted = hi 700 latched
+            .set(NV_THERM_PWM0, 1000)
+            .set(NV_THERM_PWM1, 400) // ThermPwm 40% boot duty
+            .push_reads(NV_THERM_PWM1, &[400, 400, 750, 750]); // baseline 40%, pre-write 40%, poll-clear 75%, post-poll
+        let out_ok = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            1,
+            Some(dev),
+            &mut rec_ok,
+            &backup,
+            |_| {},
+            || 2,
+        );
+        assert_eq!(out_ok.err, None);
+        assert_eq!(out_ok.hw_applied, 1);
+        // Retained SCI_FAN restored to 30% inverted (hi = 700) BEFORE ThermPwm written to 750.
+        let sci_write_pos = io
+            .writes
+            .iter()
+            .position(|(r, v)| {
+                *r == NV_PGC6_SCI_FAN_CFG1 && (*v & PwmSource::SciFan.value_mask()) == 700
+            })
+            .expect("SCI_FAN restore write missing");
+        let therm_write_pos = io
+            .writes
+            .iter()
+            .position(|(r, v)| {
+                *r == NV_THERM_PWM1 && (*v & PwmSource::ThermPwm.value_mask()) == 750
+            })
+            .expect("ThermPwm manual write missing");
+        assert!(sci_write_pos < therm_write_pos);
+        // Recovery record now tracks ThermPwm with its captured 40% boot baseline.
+        let new_rec = rec_ok.saved[0].expect("new ThermPwm baseline must be saved");
+        assert_eq!(new_rec.pwm_source, PwmSource::ThermPwm);
+        assert!(!new_rec.pwm_inverted);
+        assert_eq!(new_rec.duty_fxp, pct_to_fxp16_16(40));
+
+        // Later AUTO restores ThermPwm to 40% (hi = 400) and clears recovery without touching SCI_FAN.
+        fan.coolers[0].pwm_sim_active = false;
+        fan.coolers[0].pwm_sim = 0;
+        let mut auto_io = MockBar0::new();
+        auto_io
+            .set(NV_THERM_PWM0, 1000)
+            .set(NV_THERM_PWM1, 750)
+            .push_reads(NV_THERM_PWM1, &[750, 400, 400]);
+        let out_auto = apply_hw_control_transaction(
+            &mut auto_io,
+            &mut fan,
+            1,
+            Some(dev),
+            &mut rec_ok,
+            &backup,
+            |_| {},
+            || 3,
+        );
+        assert_eq!(out_auto.err, None);
+        assert_eq!(out_auto.hw_applied, 0);
+        assert_eq!(rec_ok.saved[0], None);
+        assert!(auto_io.writes.iter().any(|(r, v)| {
+            *r == NV_THERM_PWM1 && (*v & PwmSource::ThermPwm.value_mask()) == 400
+        }));
+        assert!(!auto_io
+            .writes
+            .iter()
+            .any(|(r, _)| *r == NV_PGC6_SCI_FAN_CFG1));
     }
 }

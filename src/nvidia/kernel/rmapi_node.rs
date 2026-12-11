@@ -4778,6 +4778,7 @@ unsafe fn apply_gpu_fan_hw_control(
                 slot.manual_override_mask = 0;
                 slot.unconfirmed_mode_mask = 0;
             }
+            slot.unconfirmed_mode_mask &= !outcome.confirmed_mask;
             let unresolved_auto = outcome.hw_applied & !slot.manual_override_mask;
             let added_unconfirmed = outcome.unconfirmed_add_mask | unresolved_auto;
             slot.unconfirmed_mode_mask |= added_unconfirmed;
