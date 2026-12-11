@@ -2485,24 +2485,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         } else {
                             acpi_clocks
                         };
-                        // Read on its own so a failed fetch keeps the clocks decoded above.
-                        let acpi_boost =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(
-                                |addr| acpi_cache.read32(addr, acpi_fetch),
-                            );
-                        let acpi_boost = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_boost
-                        };
-                        let clocks = acpi_clocks.or_else(|| {
+                        facts.vbios_clocks = acpi_clocks.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
                         });
-                        let boost = acpi_boost.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(&rd)
-                        });
-                        facts.vbios_clocks =
-                            nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_boost(clocks, boost);
                         let acpi_ecc =
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
                                 acpi_cache.read32(addr, acpi_fetch)
@@ -2515,6 +2500,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_ecc_capable = acpi_ecc.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
                         });
+                        // Last, and on its own: it may replace the cached page, and a failed fetch
+                        // here must not cost the clocks or the ECC gate read above.
+                        let acpi_boost =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(
+                                |addr| acpi_cache.read32(addr, acpi_fetch),
+                            );
+                        let acpi_boost = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_boost
+                        };
+                        let boost = acpi_boost.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_vpstate_v10_boost_khz(&rd)
+                        });
+                        facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_vpstate_v10_boost(
+                            facts.vbios_clocks,
+                            boost,
+                        );
                         acpi_ok = true;
                     }
                 }
