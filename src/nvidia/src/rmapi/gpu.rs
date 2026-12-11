@@ -3799,6 +3799,7 @@ fn fb_info_index_val(
     largest_base_kib: u32,
     bar1_kib: u32,
     bar1_avail_kib: u32,
+    bar1_max_contig_kib: u32,
     topology: Option<FbTopology>,
     idx: u32,
 ) -> Result<u32, NvStatus> {
@@ -3813,7 +3814,8 @@ fn fb_info_index_val(
             Some(align) => align,
             None => return Err(status::NOT_SUPPORTED),
         },
-        0x1d | 0x1f => bar1_avail_kib,
+        0x1d => bar1_avail_kib,
+        0x1f => bar1_max_contig_kib,
         0x7 | 0x8 | 0x20 => ram_kib,
         0x9 => heap_kib,
         0xa => heap_kib.min(bar1_kib),
@@ -3897,6 +3899,103 @@ fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_fb_info<A: RmAlloc>(
+    gpu: &GpuFacts,
+    memory_table: &mut memory::Table<A>,
+    os: &dyn OsMemory,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    method_id: u32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    let Some(bars) = &gpu.bars else {
+        return status::NOT_SUPPORTED;
+    };
+    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
+        (
+            gpu.vram_total_bytes,
+            gpu.video
+                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
+        )
+    } else {
+        (
+            gpu.video
+                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000)),
+            None,
+        )
+    };
+    let stats = match gpu.video {
+        Some(v) => memory_table
+            .video_heap_stats_with_base_and_engine(
+                engine,
+                gpu_id,
+                memory::Extent {
+                    base: v.base,
+                    last: v.last,
+                },
+            )
+            .map(|(used, largest_sz, largest_base)| {
+                (used, Some((v.base, largest_sz, largest_base)))
+            }),
+        None => memory_table
+            .video_allocated_bytes_with_engine(engine, gpu_id)
+            .map(|used| (used, None)),
+    };
+    match stats {
+        Ok((used, heap_stats)) => {
+            let bar1_stats = os.bar1_aperture_stats(gpu_id);
+            if method_id == CMD_FB_INFO_V1 {
+                fb_info_v1_with_stats(
+                    bars,
+                    fb_topology_for_gpu(gpu, gpu.fb_geo),
+                    usable_vram,
+                    explicit_heap,
+                    used,
+                    heap_stats,
+                    bar1_stats,
+                    params,
+                    nested,
+                )
+            } else {
+                fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+                    gpu,
+                    bars,
+                    gpu.fb_geo,
+                    usable_vram,
+                    explicit_heap,
+                    used,
+                    heap_stats,
+                    bar1_stats,
+                    params,
+                )
+            }
+        }
+        Err(st) => st,
+    }
+}
+
+fn fb_info_bar1_kib(bars: &PciBars, bar1_stats: Option<(u64, u64)>) -> (u32, u32, u32) {
+    let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
+        (bars.bar1_size >> 10) as u32
+    } else {
+        0x200_0000
+    };
+    let (avail_kib, max_contig_kib) = match bar1_stats {
+        Some((avail_bytes, max_contig_bytes)) => (
+            (avail_bytes >> 10).min(u64::from(bar1_kib)) as u32,
+            (max_contig_bytes >> 10).min(u64::from(bar1_kib)) as u32,
+        ),
+        None => {
+            let avail = bar1_kib.saturating_sub(2048);
+            (avail, avail)
+        }
+    };
+    (bar1_kib, avail_kib, max_contig_kib)
+}
+
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit effective total VRAM size and
 /// optional client heap size (supporting sub-1 GiB `vram_limit_mb` caps where the reserved
 /// top window scales below 512 MiB).
@@ -3912,6 +4011,7 @@ pub fn fb_info_v2_with_heap(
         usable_vram_bytes,
         explicit_heap_bytes,
         allocated_vram_bytes,
+        None,
         None,
         Some(fb_topology_from_geometry(FbGeometry::gv100_default())),
         params,
@@ -3953,10 +4053,12 @@ pub fn fb_info_v2_for_gpu_with_heap(
         None,
         allocated_vram_bytes,
         heap_stats,
+        None,
         params,
     )
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     gpu: &GpuFacts,
@@ -3966,6 +4068,7 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
+    bar1_stats: Option<(u64, u64)>,
     params: &mut [u8],
 ) -> NvStatus {
     let topology = fb_topology_for_gpu(gpu, fb_geo);
@@ -3975,11 +4078,13 @@ fn fb_info_v2_for_gpu_with_explicit_heap_and_stats(
         explicit_heap_bytes,
         allocated_vram_bytes,
         heap_stats,
+        bar1_stats,
         topology,
         params,
     )
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fb_info_v2_with_arch_heap_opt(
     bars: &PciBars,
@@ -3987,6 +4092,7 @@ fn fb_info_v2_with_arch_heap_opt(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
+    bar1_stats: Option<(u64, u64)>,
     topology: Option<FbTopology>,
     params: &mut [u8],
 ) -> NvStatus {
@@ -4014,12 +4120,7 @@ fn fb_info_v2_with_arch_heap_opt(
         ),
         None => (0, free_kib, 0),
     };
-    let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
-        (bars.bar1_size >> 10) as u32
-    } else {
-        0x200_0000
-    };
-    let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    let (bar1_kib, bar1_avail_kib, bar1_max_contig_kib) = fb_info_bar1_kib(bars, bar1_stats);
     let mut first_err: Option<NvStatus> = None;
     for i in 0..count {
         let idx = get(params, 4 + 8 * i);
@@ -4032,6 +4133,7 @@ fn fb_info_v2_with_arch_heap_opt(
             largest_base_kib,
             bar1_kib,
             bar1_avail_kib,
+            bar1_max_contig_kib,
             topology,
             idx,
         ) {
@@ -4062,11 +4164,13 @@ pub fn fb_info_v1_with_usable(
         None,
         allocated_vram_bytes,
         None,
+        None,
         params,
         nested,
     )
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fb_info_v1_with_stats(
     bars: &PciBars,
@@ -4075,6 +4179,7 @@ fn fb_info_v1_with_stats(
     explicit_heap_bytes: Option<u64>,
     allocated_vram_bytes: u64,
     heap_stats: Option<(u64, u64, u64)>,
+    bar1_stats: Option<(u64, u64)>,
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
@@ -4105,12 +4210,7 @@ fn fb_info_v1_with_stats(
         ),
         None => (0, free_kib, 0),
     };
-    let bar1_kib = if bars.bar1_size >= (1u64 << 20) {
-        (bars.bar1_size >> 10) as u32
-    } else {
-        0x200_0000
-    };
-    let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    let (bar1_kib, bar1_avail_kib, bar1_max_contig_kib) = fb_info_bar1_kib(bars, bar1_stats);
     let mut first_err: Option<NvStatus> = None;
     for i in 0..count {
         let idx = get(nested, 8 * i);
@@ -4123,6 +4223,7 @@ fn fb_info_v1_with_stats(
             largest_base_kib,
             bar1_kib,
             bar1_avail_kib,
+            bar1_max_contig_kib,
             topology,
             idx,
         ) {
@@ -5402,8 +5503,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let _ = self
                 .memory
                 .visit_video_extents(offset, bytes, scatter_id, |ext| {
-                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                    engine.async_scrub_video_memory(gpu, ext.base, len);
+                    if !engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
+                        let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                        engine.async_scrub_video_memory(gpu, ext.base, len);
+                    }
                     Ok(())
                 });
         }
@@ -7941,7 +8044,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let compr_req = (get(params, 24) >> 12) & 3;
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let granted = match self.classes.memory.video_alloc_for_arch(
+        let granted = match self.classes.memory.video_alloc_for_arch_with_engine(
+            self.engine,
             device.gpu_id,
             &mut reply,
             &region,
@@ -9981,14 +10085,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             Some(Kind::Channel) => {
                 let channel = self.classes.channels.channel(object.client, object.handle);
-                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
-                    let os = &mut *self.os;
-                    self.classes
-                        .memory
-                        .drop_mappings(object.client, object.handle, |mapping| {
+                let channel_gpu = channel.map_or(0, |c| c.gpu);
+                let os = &mut *self.os;
+                self.classes
+                    .memory
+                    .drop_mappings(object.client, object.handle, |mapping| {
+                        if mapping.userd_cookie != 0 {
                             os.unmap_pascal_userd(mapping.userd_cookie);
-                        });
-                }
+                        } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
+                            memory::release_video_mapping(os, channel_gpu, mapping);
+                        }
+                    });
                 self.classes.channels.channel_free_with_memory(
                     &mut *self.engine,
                     &mut self.classes.memory,
@@ -10317,13 +10424,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
                         Backing::Video { .. } => {
-                            if mapping.phys_only {
-                                // Raw physical address: no CPU virtual mapping to release.
-                            } else if mapping.kernel {
-                                os.kernel_unmap_io(mapping.address);
-                            } else {
-                                os.unmap_video(memory.gpu, mapping.address);
-                            }
+                            memory::release_video_mapping(os, memory.gpu, mapping);
                         }
                         Backing::Register { .. } => {
                             if mapping.kernel {
@@ -10997,73 +11098,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 &gpu.live_ecc_per_fbpa_dbe,
                 params,
             ),
-            CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => match &gpu.bars {
-                Some(bars) => {
-                    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
-                        (
-                            gpu.vram_total_bytes,
-                            gpu.video
-                                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
-                        )
-                    } else {
-                        (
-                            gpu.video.map_or(0, |v| {
-                                v.last.saturating_add(1).saturating_add(0x2000_0000)
-                            }),
-                            None,
-                        )
-                    };
-                    let stats = match gpu.video {
-                        Some(v) => self
-                            .classes
-                            .memory
-                            .video_heap_stats_with_base(
-                                entry.gpu_id,
-                                memory::Extent {
-                                    base: v.base,
-                                    last: v.last,
-                                },
-                            )
-                            .map(|(used, largest_sz, largest_base)| {
-                                (used, Some((v.base, largest_sz, largest_base)))
-                            }),
-                        None => self
-                            .classes
-                            .memory
-                            .video_allocated_bytes(entry.gpu_id)
-                            .map(|used| (used, None)),
-                    };
-                    match stats {
-                        Ok((used, heap_stats)) => {
-                            if method.id == CMD_FB_INFO_V1 {
-                                fb_info_v1_with_stats(
-                                    bars,
-                                    fb_topology_for_gpu(gpu, gpu.fb_geo),
-                                    usable_vram,
-                                    explicit_heap,
-                                    used,
-                                    heap_stats,
-                                    params,
-                                    self.nested,
-                                )
-                            } else {
-                                fb_info_v2_for_gpu_with_explicit_heap_and_stats(
-                                    gpu,
-                                    bars,
-                                    gpu.fb_geo,
-                                    usable_vram,
-                                    explicit_heap,
-                                    used,
-                                    heap_stats,
-                                    params,
-                                )
-                            }
-                        }
-                        Err(st) => st,
-                    }
-                }
-                None => status::NOT_SUPPORTED,
-            },
+            CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info(
+                gpu,
+                &mut self.classes.memory,
+                self.os,
+                self.engine,
+                entry.gpu_id,
+                method.id,
+                params,
+                self.nested,
+            ),
             CMD_GPU_GID_INFO => gpu_gid_info(entry.gpu_id, gpu, params),
             // 0x20800195 `_nv057789rm` [D]: compute policy config (version 1, policy 0).
             CMD_GPU_COMPUTE_POLICY => {

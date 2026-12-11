@@ -81,7 +81,7 @@ fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
     )
 }
 
-mod kernel_alloc {
+pub(crate) mod kernel_alloc {
     use crate::kernel_vec::{AutoKernelVec, Heap};
     use core::ffi::c_void;
     use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
@@ -144,8 +144,21 @@ mod kernel_alloc {
             AutoKernelVec::clear(self);
         }
         #[inline]
+        fn clear_and_free(&mut self) {
+            AutoKernelVec::clear(self);
+            self.0.clear_and_free();
+        }
+        #[inline]
         fn try_push(&mut self, value: T) -> bool {
             self.0.push(value).is_some()
+        }
+        #[inline]
+        fn pop(&mut self) -> Option<T> {
+            self.0.pop_owned()
+        }
+        #[inline]
+        fn reserve_total(&mut self, min_cap: usize) -> bool {
+            self.0.reserve_total(min_cap)
         }
     }
 
@@ -243,6 +256,18 @@ unsafe extern "C" {
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_acquire_kms_pages(
+        token: u64,
+        expected_bytes: u64,
+        out_pages: *mut *mut core::ffi::c_void,
+        out_page_count: *mut u32,
+        out_pin_token: *mut u64,
+    ) -> i32;
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
@@ -331,7 +356,8 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
 }
 
 /// True when `gpu_id` has an active Volta/GSP runtime engine whose BAR1 identity map
-/// failed to establish (`bar1_identity_base == 0` or mapped length `0`).
+/// failed to establish (`bar1_identity_base == 0` or mapped length `0`) and dynamic BAR1
+/// is not active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
     unsafe {
@@ -342,9 +368,84 @@ pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
                     e.arch_mode,
                     crate::rmapi_engine::EngineArchMode::VoltaGv100
                         | crate::rmapi_engine::EngineArchMode::GspRm(_)
-                ) && (e.bar1_identity_base == 0
-                    || (e.bar1_ext_bytes == 0 && e.bar1_identity_bytes == 0))
+                ) && !e.has_dynamic_bar1()
+                    && (e.bar1_identity_base == 0
+                        || (e.bar1_ext_bytes == 0 && e.bar1_identity_bytes == 0))
             })
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|e| e.has_dynamic_bar1())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .bar1_dynamic_stats()
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn bar1_dynamic_map(
+    gpu_id: u32,
+    extents: &[(u64, u64)],
+    read_only: bool,
+    allow_discontig: bool,
+    out_extents: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
+) -> Result<u64, nv_rs_abi::NvStatus> {
+    unsafe {
+        if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        let Some(engine) = (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        };
+        engine.bar1_map_dynamic(extents, read_only, allow_discontig, out_extents)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn bar1_dynamic_map_contiguous(
+    gpu_id: u32,
+    vram_phys: u64,
+    len: u64,
+    read_only: bool,
+) -> Result<(u64, u64), nv_rs_abi::NvStatus> {
+    let mut chunks = crate::kernel_vec::KernelVec::new();
+    let res = bar1_dynamic_map(gpu_id, &[(vram_phys, len)], read_only, false, &mut chunks);
+    let out = match res {
+        Ok(cookie) => {
+            if chunks.len() == 1 {
+                Ok((chunks.as_slice()[0].base, cookie))
+            } else {
+                bar1_dynamic_unmap(gpu_id, cookie);
+                Err(nv_rs_core::rmapi::status::INVALID_STATE)
+            }
+        }
+        Err(err) => Err(err),
+    };
+    chunks.clear_and_free();
+    out
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn bar1_dynamic_unmap(gpu_id: u32, cookie: u64) {
+    if cookie == 0 {
+        return;
+    }
+    unsafe {
+        (*ptr::addr_of_mut!(LIVE_ENGINES)).bar1_unmap_dynamic(gpu_id, cookie);
     }
 }
 
@@ -2066,6 +2167,7 @@ pub(crate) unsafe fn activate_runtime(
     main_ctx_size: u64,
     bar1_base: u64,
     bar1_bytes: u64,
+    use_dynamic_bar1: bool,
     vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
@@ -2095,6 +2197,7 @@ pub(crate) unsafe fn activate_runtime(
             main_ctx_size,
             bar1_base,
             bar1_bytes,
+            use_dynamic_bar1,
             clamped_vram,
             golden,
             &node.classes.channels,
@@ -2106,6 +2209,9 @@ pub(crate) unsafe fn activate_runtime(
                 base: 0,
                 last: video_last,
             });
+        }
+        if bar1_dynamic_active(gpu_id) {
+            nv_rs_rmapi_dyn_bar1_ready(gpu_id);
         }
         if nvlink_ready {
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
@@ -2646,12 +2752,20 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             nv_rs_rmapi_node_lock();
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
-                (&mut *node_ptr).recover_mem_mapper_map_pins(
+                let node = &mut *node_ptr;
+                node.recover_mem_mapper_map_pins(
                     &mut KernelOs,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     gpu_id,
                     false,
                 );
+                // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
+                // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
+                // so a later re-activation can neither alias a stale kernel `ioremap` nor
+                // collide with recycled cookies/addresses.
+                node.classes
+                    .memory
+                    .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
             let retired = deactivate_runtime_gpu(
                 gpu_id,
@@ -4222,6 +4336,28 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
 #[cfg(not(nv_rs_edu_guest))]
+fn static_bar1_mappable(
+    bar1_phys_base: u64,
+    bar1_mapped: u64,
+    offset: u64,
+    size: u64,
+) -> (bool, u64) {
+    let mappable = bar1_phys_base != 0
+        && bar1_mapped != 0
+        && offset
+            .checked_add(size)
+            .is_some_and(|end| end <= bar1_mapped);
+    (
+        mappable,
+        if mappable {
+            bar1_phys_base.saturating_add(offset)
+        } else {
+            0
+        },
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn modeset_vram_alloc(
     gpu_id: u32,
@@ -4247,9 +4383,12 @@ pub(crate) unsafe fn modeset_vram_alloc(
         else {
             return -19; // -ENODEV
         };
+        let dyn_bar1 = bar1_dynamic_active(gpu_id);
         let bar1_req = (flags & 1) != 0;
+        // On dynamic-BAR1 GPUs, fail closed on `BAR1_MAPPABLE` modeset allocations until
+        // DRM GEM VMA revocation is wired (scanout-only `flags & 1 == 0` stays supported).
         let region_last = if bar1_req {
-            if bar1_phys_base == 0 || bar1_mapped == 0 {
+            if dyn_bar1 || bar1_phys_base == 0 || bar1_mapped == 0 {
                 return -12; // -ENOMEM
             }
             client_last.min(bar1_mapped.saturating_sub(1))
@@ -4289,7 +4428,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         wr64(block, 64, size);
         wr64(block, 72, eff_align);
 
-        let granted = match node.classes.memory.video_alloc(gpu_id, block, &region) {
+        let granted = match node.classes.memory.video_alloc_for_arch_with_engine(
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu_id,
+            block,
+            &region,
+            false,
+        ) {
             Ok(v) => v,
             Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
             Err(_) => return -12, // -ENOMEM
@@ -4344,19 +4489,14 @@ pub(crate) unsafe fn modeset_vram_alloc(
             return -12; // -ENOMEM
         }
 
-        let is_bar1 = bar1_phys_base != 0
-            && bar1_mapped != 0
-            && granted
-                .offset
-                .checked_add(granted.size)
-                .is_some_and(|end| end <= bar1_mapped);
+        let (is_bar1, out_bar1_phys) = if dyn_bar1 {
+            (false, 0)
+        } else {
+            static_bar1_mappable(bar1_phys_base, bar1_mapped, granted.offset, granted.size)
+        };
         *out = crate::modeset_ffi::NvRsModesetVramAlloc {
             vram_offset: granted.offset,
-            bar1_phys: if is_bar1 {
-                bar1_phys_base.saturating_add(granted.offset)
-            } else {
-                0
-            },
+            bar1_phys: out_bar1_phys,
             size: granted.size,
             token: (u64::from(MODESET_VRAM_CLIENT) << 32) | u64::from(handle),
             pte_kind,
@@ -4389,7 +4529,17 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
         }
         let node = &mut *node_ptr;
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
-            if gpu_id == 0 || obj.gpu == gpu_id {
+            let obj_gpu = obj.gpu;
+            if gpu_id == 0 || obj_gpu == gpu_id {
+                node.classes
+                    .memory
+                    .drop_mappings(MODESET_VRAM_CLIENT, handle, |mapping| {
+                        nv_rs_core::rmapi::memory::release_video_mapping(
+                            &mut KernelOs,
+                            obj_gpu,
+                            mapping,
+                        );
+                    });
                 let _ = node.classes.memory.remove(MODESET_VRAM_CLIENT, handle);
             }
         }
@@ -4434,20 +4584,17 @@ pub(crate) unsafe fn query_modeset_rm_mem(
                 if scatter_id != 0 || bytes == 0 {
                     return -22; // -EINVAL
                 }
-                let (bar1_phys_base, bar1_mapped) =
-                    modeset_bar1_window(node, gpu_id).unwrap_or((0, 0));
-                let is_bar1 = bar1_phys_base != 0
-                    && bar1_mapped != 0
-                    && offset
-                        .checked_add(bytes)
-                        .is_some_and(|end| end <= bar1_mapped);
+                // Never hand out an unrefcounted dynamic BAR1 physical address to modeset/DRM.
+                let (is_bar1, out_bar1_phys) = if bar1_dynamic_active(gpu_id) {
+                    (false, 0)
+                } else {
+                    let (bar1_phys_base, bar1_mapped) =
+                        modeset_bar1_window(node, gpu_id).unwrap_or((0, 0));
+                    static_bar1_mappable(bar1_phys_base, bar1_mapped, offset, bytes)
+                };
                 *out = crate::modeset_ffi::NvRsModesetVramAlloc {
                     vram_offset: offset,
-                    bar1_phys: if is_bar1 {
-                        bar1_phys_base.saturating_add(offset)
-                    } else {
-                        0
-                    },
+                    bar1_phys: out_bar1_phys,
                     size: bytes,
                     token: 0,
                     pte_kind: pte_kind as u8,
@@ -4458,6 +4605,75 @@ pub(crate) unsafe fn query_modeset_rm_mem(
             }
             _ => -19, // -ENODEV
         }
+    }
+}
+
+/// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem or user-pages
+/// handle (`Backing::System` or `Backing::UserPages`) owned by `h_client` so `kms_import_memory_fd`
+/// can expose coherent CPU `mmap` access on imported fallback buffers.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
+    h_client: u32,
+    h_memory: u32,
+    out_pages: *mut *mut core::ffi::c_void,
+    out_page_count: *mut u32,
+    out_size: *mut u64,
+    out_pin_token: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_pages.is_null()
+            || out_page_count.is_null()
+            || out_size.is_null()
+            || out_pin_token.is_null()
+        {
+            return -22; // -EINVAL
+        }
+        *out_pages = ptr::null_mut();
+        *out_page_count = 0;
+        *out_size = 0;
+        *out_pin_token = 0;
+        if h_client == 0 || h_memory == 0 {
+            return -22; // -EINVAL
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        let node = &mut *node_ptr;
+        let Some(obj) = node.classes.memory.find(h_client, h_memory) else {
+            return -2; // -ENOENT
+        };
+        let bytes = obj.size;
+        if bytes == 0 || (bytes & 0xfff) != 0 {
+            return -22; // -EINVAL
+        }
+        let token = match obj.backing {
+            nv_rs_core::rmapi::memory::Backing::System { pages, .. } => pages,
+            nv_rs_core::rmapi::memory::Backing::UserPages {
+                pages, writable, ..
+            } => {
+                if !writable {
+                    return -95; // -EOPNOTSUPP
+                }
+                pages
+            }
+            _ => return -19, // -ENODEV
+        };
+        let rc = nv_rs_rmapi_os_acquire_kms_pages(
+            token,
+            bytes,
+            out_pages,
+            out_page_count,
+            out_pin_token,
+        );
+        if rc == 0 {
+            *out_size = bytes;
+        }
+        rc
     }
 }
 
@@ -4490,6 +4706,9 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         if !valid(node_ptr) {
             return -19; // -ENODEV
         }
+        if bar1_dynamic_active(gpu_id) {
+            return -34; // -ERANGE (unrefcounted dynamic BAR1 addresses are never exposed)
+        }
         let Some((bar1_phys_base, bar1_mapped)) = modeset_bar1_window(&mut *node_ptr, gpu_id)
         else {
             return -19; // -ENODEV
@@ -4500,6 +4719,76 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         *out_bar1_phys = bar1_phys_base.saturating_add(vram_offset);
         0
     }
+}
+
+/// Reserves a revocable contiguous dynamic BAR1 aperture window for `[vram_offset, vram_offset + size)`
+/// on a dynamic-BAR1 GPU (e.g. 256 MiB BAR1 Quadro GV100) for `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko`.
+/// Returns `0` with `(*out_bar1_phys, *out_cookie)` on success, `-95` (`-EOPNOTSUPP`) when dynamic
+/// BAR1 is not active on `gpu_id`, `-19` (`-ENODEV`) if the runtime/PM window is not live, or
+/// `-12`/`-22` on allocation/range failure.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn modeset_bar1_map(
+    gpu_id: u32,
+    vram_offset: u64,
+    size: u64,
+    out_bar1_phys: &mut u64,
+    out_cookie: &mut u64,
+) -> i32 {
+    *out_bar1_phys = 0;
+    *out_cookie = 0;
+    if size == 0 || vram_offset.checked_add(size).is_none() {
+        return EINVAL;
+    }
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        if !bar1_dynamic_active(gpu_id) {
+            return -95; // -EOPNOTSUPP
+        }
+        if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
+            return -19; // -ENODEV
+        }
+        let Some(bar1_base_phys) = (&*node_ptr).gpus.bar1_phys(gpu_id) else {
+            return -19; // -ENODEV
+        };
+        let mut extents = crate::kernel_vec::AutoKernelVec::new();
+        let cookie = match bar1_dynamic_map(gpu_id, &[(vram_offset, size)], false, false, &mut extents.0) {
+            Ok(c) => c,
+            Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
+            Err(_) => return -12, // -ENOMEM
+        };
+        let slice = extents.0.as_slice();
+        if slice.len() != 1 || cookie == 0 {
+            bar1_dynamic_unmap(gpu_id, cookie);
+            return -12; // -ENOMEM
+        }
+        let Some(phys) = bar1_base_phys.checked_add(slice[0].base) else {
+            bar1_dynamic_unmap(gpu_id, cookie);
+            return EINVAL;
+        };
+        *out_bar1_phys = phys;
+        *out_cookie = cookie;
+        0
+    }
+}
+
+/// Releases a dynamic BAR1 cookie previously obtained from [`modeset_bar1_map`].
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
+    if cookie == 0 {
+        return;
+    }
+    bar1_dynamic_unmap(gpu_id, cookie);
 }
 
 /// Looks up the `gpu_id` associated with an RM object `(client, handle)` under `nv_rs_rmapi_lock`.

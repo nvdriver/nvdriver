@@ -1381,12 +1381,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
                         memory: handle,
+                        gpu: object.gpu,
                         address,
                         video: false,
                         kernel: true,
                         phys_only: false,
                         kernel_io: false,
                         userd_cookie: 0,
+                        bar1_cookie: 0,
                     });
                     return status::OK;
                 }
@@ -1444,12 +1446,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
+                    gpu: object.gpu,
                     address,
                     video: false,
                     kernel: false,
                     phys_only: false,
                     kernel_io: false,
                     userd_cookie: 0,
+                    bar1_cookie: 0,
                 });
                 status::OK
             }
@@ -1459,7 +1463,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_BASE;
                 };
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
-                let (address, userd_cookie) = if seg_avail < length {
+                let read_only = (flags & 3) == 1;
+                let (address, userd_cookie, bar1_cookie) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -1471,8 +1476,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(extents) => extents,
                         Err(status) => return status,
                     };
-                    match os.map_video_scatter(object.gpu, extents, descriptor) {
-                        Ok(address) => (address, 0),
+                    match os
+                        .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
+                    {
+                        Ok((address, cookie)) => (address, 0, cookie),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -1484,26 +1491,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok(values) => values,
+                        Ok((address, cookie)) => (address, cookie, 0),
                         Err(status) => return status,
                     }
                 } else if phys_only {
-                    match os.kernel_video_phys(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                    match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
+                        Ok((address, cookie)) => (address, 0, cookie),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
-                    match os.kernel_map_video(object.gpu, phys, length) {
-                        Ok(address) => (address, 0),
+                    match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
+                        Ok((address, cookie)) => (address, 0, cookie),
                         Err(status) => return status,
                     }
                 } else {
-                    match os.map_video(object.gpu, phys, length, descriptor) {
-                        Ok(address) => (address, 0),
+                    match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
+                    {
+                        Ok((address, cookie)) => (address, 0, cookie),
                         Err(status) => return status,
                     }
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                crate::le::idx::put_u64(top, 32, address);
                 if target.kind == Kind::Channel {
                     set_word(top, 44, flags);
                 } else {
@@ -1511,19 +1519,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     // the workload's request 0xc0000 comes back as 0x010d0000).
                     set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
                 }
-                if let Err(error) = self.classes.memory.add_mapping(memory::Mapping {
+                let mapping = memory::Mapping {
                     client,
                     memory: handle,
+                    gpu: object.gpu,
                     address,
                     video: true,
                     kernel: is_kernel,
                     phys_only,
                     kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
-                }) {
-                    if userd_cookie != 0 {
-                        os.unmap_pascal_userd(userd_cookie);
-                    }
+                    bar1_cookie,
+                };
+                if let Err(error) = self.classes.memory.add_mapping(mapping) {
+                    memory::release_video_mapping(os, object.gpu, &mapping);
                     return error;
                 }
                 status::OK
@@ -1571,12 +1580,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,
+                    gpu: object.gpu,
                     address,
                     video: false,
                     kernel: is_kernel,
                     phys_only: false,
                     kernel_io: false,
                     userd_cookie: 0,
+                    bar1_cookie: 0,
                 });
                 status::OK
             }
@@ -1611,13 +1622,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             Some((gpu, Backing::Video { .. })) => {
-                if is_kernel {
-                    if !mapping.phys_only {
-                        os.kernel_unmap_io(mapping.address);
-                    }
-                } else {
-                    os.unmap_video(gpu, mapping.address);
-                }
+                memory::release_video_mapping(os, gpu, &mapping);
             }
             Some((gpu, Backing::Register { .. })) => {
                 if is_kernel {
@@ -1628,9 +1633,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => {
                 // A channel USERD mapping has no memory-table object: the mapping
-                // record is the only evidence that `kernel_map_video` ioremapped it.
-                if mapping.kernel_io {
-                    os.kernel_unmap_io(mapping.address);
+                // record carries `kernel_io` / `bar1_cookie` / `gpu` for teardown.
+                if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
+                    memory::release_video_mapping(os, mapping.gpu, &mapping);
                 }
             }
         }
@@ -3563,7 +3568,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::INVALID_OBJECT_PARENT;
                 };
                 let gpu_id = entry.gpu_id;
-                let alloc_bytes = match self.classes.memory.video_allocated_bytes(gpu_id) {
+                let alloc_bytes = match self
+                    .classes
+                    .memory
+                    .video_allocated_bytes_with_engine(engine, gpu_id)
+                {
                     Ok(b) => b,
                     Err(st) => return st,
                 };
@@ -3581,11 +3590,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         base: region.base,
                         last: region.last,
                     };
-                    let (used, largest_sz, largest_base) =
-                        match self.classes.memory.video_heap_stats_with_base(gpu_id, ext) {
-                            Ok(stats) => stats,
-                            Err(st) => return st,
-                        };
+                    let (used, largest_sz, largest_base) = match self
+                        .classes
+                        .memory
+                        .video_heap_stats_with_base_and_engine(engine, gpu_id, ext)
+                    {
+                        Ok(stats) => stats,
+                        Err(st) => return st,
+                    };
                     set_quad(top, 0x18, tot);
                     set_quad(top, 0x20, tot.saturating_sub(used));
                     set_quad(top, 0x30, largest_base);
@@ -3888,12 +3900,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let _ = self.classes.memory.add_mapping(memory::Mapping {
                 client: root,
                 memory: alloc.new,
+                gpu: object.gpu,
                 address,
                 video: false,
                 kernel: true,
                 phys_only: false,
                 kernel_io: false,
                 userd_cookie: 0,
+                bar1_cookie: 0,
             });
             return status::OK;
         }
@@ -3955,12 +3969,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let _ = self.classes.memory.add_mapping(memory::Mapping {
             client: root,
             memory: alloc.new,
+            gpu: object.gpu,
             address,
             video: false,
             kernel: false,
             phys_only: false,
             kernel_io: false,
             userd_cookie: 0,
+            bar1_cookie: 0,
         });
         status::OK
     }
@@ -4135,7 +4151,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let gpu_id = entry.gpu_id;
-        let alloc_bytes = match self.classes.memory.video_allocated_bytes(gpu_id) {
+        let alloc_bytes = match self
+            .classes
+            .memory
+            .video_allocated_bytes_with_engine(engine, gpu_id)
+        {
             Ok(b) => b,
             Err(st) => return st,
         };
