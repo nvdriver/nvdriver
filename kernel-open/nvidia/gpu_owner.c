@@ -440,7 +440,7 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
 }
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 190=1425MHz on SXM2 / 184=1380MHz on PCIe w/ PMU VOLT V/F scaling, auto-caps to live rail ceiling if VOLT HS scaling unavailable; explicit override e.g. 204=1530MHz V100, 217=1627.5MHz Quadro GV100; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 190=1425MHz on V100-SXM2 / 184=1380MHz on V100-PCIe / 180=1350MHz @ 1000mV on workstation GV100 w/ PMU VOLT V/F scaling, auto-caps to live rail ceiling if VOLT HS scaling unavailable; explicit override e.g. 204=1530MHz V100, 188=1410MHz @ 1.05V Quadro GV100 static-NAFLL max [217=1627.5MHz VBIOS peak]; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);

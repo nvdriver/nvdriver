@@ -3655,13 +3655,20 @@ mod pm_tests {
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gv100_recovery());
 
-        // 8) Phase 3 recovery state persisted before clearing PMU VOLT survives handoff and
-        //    re-probe intact (keeping the module pinned) and is retired by a verified cold reset.
+        // 8) Phase 3 recovery state (including workstation rail_cal) persisted before clearing
+        //    PMU VOLT survives handoff and re-probe intact (keeping the module pinned) and is
+        //    retired by a verified cold reset.
+        let ws_rail_cal = nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration {
+            slave_ratio_pct: nv_rs_core::gpu::gv100_p0_boost::QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: nv_rs_core::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration::V100_DEFAULT
+        };
         let phase3_rec = RetainedGv100P0 {
             saved: saved_state_a,
             phase3: Some(nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3 {
                 rail_uv: 668_750,
                 expected_pwm: Some((nv_rs_core::gpu::gv100_p0_boost::P0_VID_PERIOD, 0x3b)),
+                rail_cal: Some(ws_rail_cal),
             }),
         };
         assert_eq!(
@@ -3807,6 +3814,7 @@ mod pm_tests {
                     phase3: Some(PendingP0Phase3 {
                         rail_uv: 668_750,
                         expected_pwm: Some((P0_VID_PERIOD, 0x3b)),
+                        rail_cal: None,
                     }),
                 },
                 |_| {},
@@ -3815,6 +3823,57 @@ mod pm_tests {
         );
         assert_eq!((io_p3.nafll[3] >> 4) & 0x1ff, 100);
         assert_eq!(io_p3.vid_writes, 0);
+
+        // With workstation calibration persisted in `phase3.rail_cal`, removal retry enforces
+        // `WorkstationStaticNafll` + Quadro GV100 slave ratios rather than Tesla V100 defaults.
+        let ws_cal = nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration {
+            slave_ratio_pct: nv_rs_core::gpu::gv100_p0_boost::QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: nv_rs_core::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration::V100_DEFAULT
+        };
+        let ws_saved = SavedP0State {
+            orig_ndiv: [171, 74, 74, 180],
+            max_gpc_ndiv: 188,
+            ..post_raise_saved
+        };
+        let mut io_ws_950 = PrivLockedP0Io::new(P0_VID_PERIOD, 0x68, 74);
+        assert_eq!(
+            retry_retained_gv100_p0_bar0(
+                &mut io_ws_950,
+                RetainedGv100P0 {
+                    saved: ws_saved,
+                    phase3: Some(PendingP0Phase3 {
+                        rail_uv: 950_000,
+                        expected_pwm: Some((P0_VID_PERIOD, 0x68)),
+                        rail_cal: Some(ws_cal),
+                    }),
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!((io_ws_950.nafll[3] >> 4) & 0x1ff, 74);
+        assert_eq!(io_ws_950.vid_writes, 0);
+
+        let mut io_ws_1000 = PrivLockedP0Io::new(P0_VID_PERIOD, 0x70, 74);
+        assert_eq!(
+            retry_retained_gv100_p0_bar0(
+                &mut io_ws_1000,
+                RetainedGv100P0 {
+                    saved: ws_saved,
+                    phase3: Some(PendingP0Phase3 {
+                        rail_uv: 1_000_000,
+                        expected_pwm: Some((P0_VID_PERIOD, 0x70)),
+                        rail_cal: Some(ws_cal),
+                    }),
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!((io_ws_1000.nafll[0] >> 4) & 0x1ff, 171);
+        assert_eq!((io_ws_1000.nafll[3] >> 4) & 0x1ff, 180);
+        assert_eq!(io_ws_1000.vid_writes, 0);
 
         // Missing or mismatched expected_pwm fails closed without ramping clocks.
         for bad_expected in [None, Some((P0_VID_PERIOD, 0x3c))] {
@@ -3827,6 +3886,7 @@ mod pm_tests {
                         phase3: Some(PendingP0Phase3 {
                             rail_uv: 668_750,
                             expected_pwm: bad_expected,
+                            rail_cal: None,
                         }),
                     },
                     |_| {},

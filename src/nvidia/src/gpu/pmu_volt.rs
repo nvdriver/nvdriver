@@ -300,6 +300,205 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     VoltBounds::DEFAULT.clamp(uv)
 }
 
+/// Sustained all-bin default P0 GPC NDIV (`180 = 1350.0 MHz @ 1000 mV`) for workstation
+/// GV100 silicon when `v100_p0_gpc_ndiv` is left at auto (`511`) and no explicit
+/// `v100_p0_volt_uv` override is set.
+pub const WORKSTATION_DEFAULT_P0_GPC_NDIV: u16 = 180;
+
+/// Workstation static-NAFLL droop-guardband V/F baseline (`950.0 mV` at `NDIV <= 172`,
+/// `+6.25 mV` / `+1 PWM quantum` per NDIV up to `1050.0 mV` at `NDIV 188`).
+///
+/// Anchored to live-verified Quadro GV100 (including worst-bin `0x3b` `07:00.0`) running fixed
+/// `SW_OVERRIDE_NDIV` clocks without AVFS ADC droop slowdown:
+/// - `NDIV <= 172 (1290.0 MHz)` -> `950_000 uV` (`0x68`)
+/// - `NDIV  = 180 (1350.0 MHz)` -> `1_000_000 uV` (`0x70`, sustained all-bin sweet spot)
+/// - `NDIV  = 184 (1380.0 MHz)` -> `1_025_000 uV` (`0x74`)
+/// - `NDIV  = 188 (1410.0 MHz)` -> `1_050_000 uV` (`0x78`, hard ceiling)
+pub const WORKSTATION_BOOT_GUARD_VOLT_UV: u32 = 950_000;
+
+/// Highest GPC NDIV backed by [`MAX_SAFE_VOLT_UV`] (`1050 mV`) on the workstation static-NAFLL
+/// V/F curve (`950 mV + (188 - 172) * 6.25 mV = 1050 mV`).
+pub const WORKSTATION_MAX_GUARDED_GPC_NDIV: u16 = 188;
+
+/// GV100 LOGIC rail V/F curve profile selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfCurveProfile {
+    /// Live-verified stock-anchored Tesla V100 curve (`750 mV` @ `172` -> `837.5 mV` @ `190` ->
+    /// `900 mV` @ `204` -> `1050 mV` @ `217`).
+    TeslaV100,
+    /// Workstation GV100 static-NAFLL droop-guardband curve (`950 mV` @ `172`, `+6.25 mV`/NDIV:
+    /// `1000 mV` @ `180`, `1025 mV` @ `184`, `1050 mV` @ `188` hard ceiling).
+    WorkstationStaticNafll,
+}
+
+impl VfCurveProfile {
+    /// Returns `true` for the workstation static-NAFLL droop-guardband profile.
+    #[inline]
+    pub const fn is_workstation(self) -> bool {
+        matches!(self, Self::WorkstationStaticNafll)
+    }
+
+    /// Highest GPC NDIV backed by [`MAX_SAFE_VOLT_UV`] (`1050 mV`) under this V/F profile.
+    #[inline]
+    pub const fn max_guarded_ndiv(self) -> u16 {
+        match self {
+            Self::TeslaV100 => 217,
+            Self::WorkstationStaticNafll => WORKSTATION_MAX_GUARDED_GPC_NDIV,
+        }
+    }
+
+    /// Unclamped LOGIC rail voltage (uV) required to safely back `ndiv` under this V/F profile.
+    ///
+    /// Unlike [`Self::target_volt_uv`], this does NOT saturate at [`MAX_SAFE_VOLT_UV`] (`1050 mV`),
+    /// so rail-backing checks never allow 1050 mV clamping to prematurely unlock higher NDIVs
+    /// (for example `189..=217` on [`Self::WorkstationStaticNafll`] or `> 217` on [`Self::TeslaV100`]).
+    #[inline]
+    pub const fn required_volt_uv(self, ndiv: u16) -> u32 {
+        match self {
+            Self::TeslaV100 => {
+                if ndiv <= 172 {
+                    return BOOT_VOLT_UV;
+                }
+                if ndiv > 217 {
+                    return u32::MAX;
+                }
+                if ndiv == 217 {
+                    return MAX_SAFE_VOLT_UV;
+                }
+                // Linear ramp from (172 -> 750.0 mV) to (190 -> 837.5 mV) to (204 -> 900.0 mV)
+                // to (217 -> 1050.0 mV).
+                let uv = if ndiv <= 190 {
+                    let d = (ndiv - 172) as u32;
+                    BOOT_VOLT_UV + (d * 87_500) / 18
+                } else if ndiv <= 204 {
+                    let d = (ndiv - 190) as u32;
+                    837_500 + (d * 62_500) / 14
+                } else {
+                    let d = (ndiv - 204) as u32;
+                    900_000 + (d * (MAX_SAFE_VOLT_UV - 900_000)) / 13
+                };
+                // Round to exact 6,250 uV (`VOLT_STEP_UV`) PWM step resolution matching stock 0x2080b205.
+                let rounded = ((uv + VOLT_STEP_UV / 2) / VOLT_STEP_UV) * VOLT_STEP_UV;
+                clamp_safe_volt_uv(rounded)
+            }
+            Self::WorkstationStaticNafll => {
+                if ndiv <= 172 {
+                    return WORKSTATION_BOOT_GUARD_VOLT_UV;
+                }
+                let d = (ndiv - 172) as u32;
+                WORKSTATION_BOOT_GUARD_VOLT_UV.saturating_add(d.saturating_mul(VOLT_STEP_UV))
+            }
+        }
+    }
+
+    /// Calibrated GV100 target LOGIC rail voltage (uV) for `ndiv` under this V/F profile,
+    /// clamped to [`VoltBounds::DEFAULT`].
+    #[inline]
+    pub const fn target_volt_uv(self, ndiv: u16) -> u32 {
+        clamp_safe_volt_uv(self.required_volt_uv(ndiv))
+    }
+
+    /// Computes the target LOGIC rail voltage (uV) for `ndiv` bounded by `[vbios_min_uv, vbios_max_uv]`.
+    #[inline]
+    pub const fn target_volt_uv_bounded(
+        self,
+        ndiv: u16,
+        vbios_min_uv: u32,
+        vbios_max_uv: u32,
+    ) -> u32 {
+        let lo = clamp_safe_volt_uv(vbios_min_uv);
+        let hi = clamp_safe_volt_uv(vbios_max_uv);
+        let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
+        let v = self.target_volt_uv(ndiv);
+        if v < lo {
+            lo
+        } else if v > eff_hi {
+            eff_hi
+        } else {
+            v
+        }
+    }
+
+    /// Returns the highest safe GPC NDIV `<= requested_ndiv` (at or above `74` / 555 MHz,
+    /// and `<= max_ndiv`) whose unclamped V/F voltage requirement fits within `vbios_max_uv`,
+    /// or `None` if even the minimum P0 floor (`74`) exceeds `vbios_max_uv`. Preserves explicit
+    /// `requested_ndiv == 0` (leave boot clocks untouched).
+    #[inline]
+    pub const fn max_ndiv_for_volt_ceiling_capped(
+        self,
+        requested_ndiv: u16,
+        vbios_max_uv: u32,
+        max_ndiv: u16,
+    ) -> Option<u16> {
+        if requested_ndiv == 0 {
+            return Some(0);
+        }
+        let ceiling = clamp_safe_volt_uv(vbios_max_uv);
+        let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+        if requested_ndiv < floor || requested_ndiv > max_ndiv {
+            return None;
+        }
+        let mut ndiv = requested_ndiv;
+        while ndiv > floor && self.required_volt_uv(ndiv) > ceiling {
+            ndiv -= 1;
+        }
+        if self.required_volt_uv(ndiv) > ceiling {
+            None
+        } else {
+            Some(ndiv)
+        }
+    }
+
+    /// Returns the required LOGIC rail voltage (uV) to safely authorize `ndiv` within the
+    /// `[vbios_min_uv, vbios_max_uv]` envelope under this profile, or `None` if the envelope
+    /// is inverted (`max < min`) or `vbios_max_uv` is below `ndiv`'s unclamped requirement.
+    #[inline]
+    pub const fn required_volt_uv_bounded(
+        self,
+        ndiv: u16,
+        vbios_min_uv: u32,
+        vbios_max_uv: u32,
+    ) -> Option<u32> {
+        let lo = clamp_safe_volt_uv(vbios_min_uv);
+        let hi = clamp_safe_volt_uv(vbios_max_uv);
+        if hi < lo {
+            return None;
+        }
+        let v = self.required_volt_uv(ndiv);
+        if v > hi {
+            None
+        } else if v < lo {
+            Some(lo)
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Returns `true` iff `rail_uv` meets or exceeds the unclamped required voltage for `ndiv`.
+    #[inline]
+    pub const fn rail_supports_ndiv(self, rail_uv: u32, ndiv: u16) -> bool {
+        rail_uv >= self.required_volt_uv(ndiv)
+    }
+
+    /// Exact inverse of [`Self::required_volt_uv`] above `BOOT_VOLT_MAX_GPC_NDIV` (`172`):
+    /// returns the highest GPC NDIV in `173..=self.max_guarded_ndiv()` whose unclamped required
+    /// voltage does not exceed `rail_uv`, or `None` when `rail_uv` is below the `173`-NDIV threshold.
+    #[inline]
+    pub const fn max_gpc_ndiv_for_rail_uv(self, rail_uv: u32) -> Option<u16> {
+        if !self.rail_supports_ndiv(rail_uv, 173) {
+            return None;
+        }
+        let mut ndiv = self.max_guarded_ndiv();
+        while ndiv > 172 {
+            if self.rail_supports_ndiv(rail_uv, ndiv) {
+                return Some(ndiv);
+            }
+            ndiv -= 1;
+        }
+        None
+    }
+}
+
 /// Calibrated GV100 target LOGIC rail voltage (uV) for a given GPC NDIV under rigid open-loop
 /// `SW_OVERRIDE_NDIV` (no hardware NAFLL ADC/LUT `di/dt` droop scaling), anchored to live stock
 /// `580.196.07` (`0x2080b202`) V/F telemetry and validated across all 4 V100-SXM2 silicon bins
@@ -313,26 +512,7 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
 /// - `NDIV  = 217 (1627.5 MHz)` -> `1_050_000 uV` (1.050 V hard ceiling, Quadro GV100 peak boost)
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
-    if ndiv <= 172 {
-        return BOOT_VOLT_UV;
-    }
-    if ndiv >= 217 {
-        return MAX_SAFE_VOLT_UV;
-    }
-    // Linear ramp from (172 -> 750.0 mV) to (190 -> 837.5 mV) to (204 -> 900.0 mV) to (217 -> 1050.0 mV).
-    let uv = if ndiv <= 190 {
-        let d = (ndiv - 172) as u32;
-        BOOT_VOLT_UV + (d * 87_500) / 18
-    } else if ndiv <= 204 {
-        let d = (ndiv - 190) as u32;
-        837_500 + (d * 62_500) / 14
-    } else {
-        let d = (ndiv - 204) as u32;
-        900_000 + (d * (MAX_SAFE_VOLT_UV - 900_000)) / 13
-    };
-    // Round to exact 6,250 uV (`VOLT_STEP_UV`) PWM step resolution matching stock 0x2080b205.
-    let rounded = ((uv + VOLT_STEP_UV / 2) / VOLT_STEP_UV) * VOLT_STEP_UV;
-    clamp_safe_volt_uv(rounded)
+    VfCurveProfile::TeslaV100.target_volt_uv(ndiv)
 }
 
 /// Computes the target LOGIC rail voltage (uV) for `ndiv` bounded by the card's own VBIOS
@@ -343,17 +523,7 @@ pub const fn target_volt_uv_for_ndiv_bounded(
     vbios_min_uv: u32,
     vbios_max_uv: u32,
 ) -> u32 {
-    let lo = clamp_safe_volt_uv(vbios_min_uv);
-    let hi = clamp_safe_volt_uv(vbios_max_uv);
-    let eff_hi = if hi < lo { MAX_SAFE_VOLT_UV } else { hi };
-    let v = target_volt_uv_for_ndiv(ndiv);
-    if v < lo {
-        lo
-    } else if v > eff_hi {
-        eff_hi
-    } else {
-        v
-    }
+    VfCurveProfile::TeslaV100.target_volt_uv_bounded(ndiv, vbios_min_uv, vbios_max_uv)
 }
 
 /// Returns the highest safe GPC NDIV `<= requested_ndiv` (at or above `74` / 555 MHz,
@@ -366,23 +536,11 @@ pub const fn max_ndiv_for_volt_ceiling_capped(
     vbios_max_uv: u32,
     max_ndiv: u16,
 ) -> Option<u16> {
-    if requested_ndiv == 0 {
-        return Some(0);
-    }
-    let ceiling = clamp_safe_volt_uv(vbios_max_uv);
-    let floor = crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
-    if requested_ndiv < floor || requested_ndiv > max_ndiv {
-        return None;
-    }
-    let mut ndiv = requested_ndiv;
-    while ndiv > floor && target_volt_uv_for_ndiv(ndiv) > ceiling {
-        ndiv -= 1;
-    }
-    if target_volt_uv_for_ndiv(ndiv) > ceiling {
-        None
-    } else {
-        Some(ndiv)
-    }
+    VfCurveProfile::TeslaV100.max_ndiv_for_volt_ceiling_capped(
+        requested_ndiv,
+        vbios_max_uv,
+        max_ndiv,
+    )
 }
 
 /// Returns the highest safe GPC NDIV `<= requested_ndiv` (up to `MAX_SAFE_GPC_NDIV` = `204`)
@@ -405,19 +563,7 @@ pub const fn required_volt_uv_for_ndiv(
     vbios_min_uv: u32,
     vbios_max_uv: u32,
 ) -> Option<u32> {
-    let lo = clamp_safe_volt_uv(vbios_min_uv);
-    let hi = clamp_safe_volt_uv(vbios_max_uv);
-    if hi < lo {
-        return None;
-    }
-    let v = target_volt_uv_for_ndiv(ndiv);
-    if v > hi {
-        None
-    } else if v < lo {
-        Some(lo)
-    } else {
-        Some(v)
-    }
+    VfCurveProfile::TeslaV100.required_volt_uv_bounded(ndiv, vbios_min_uv, vbios_max_uv)
 }
 
 /// Computes the next safe voltage step from `current_uv` toward `target_uv` in EITHER direction
@@ -435,17 +581,7 @@ pub const fn next_safe_restore_step_uv(current_uv: u32, target_uv: u32) -> Optio
 /// clocks than the verified rail voltage supports.
 #[inline]
 pub const fn max_gpc_ndiv_for_rail_uv(rail_uv: u32) -> Option<u16> {
-    if rail_uv < target_volt_uv_for_ndiv(173) {
-        return None;
-    }
-    let mut ndiv = 217u16;
-    while ndiv > 172 {
-        if target_volt_uv_for_ndiv(ndiv) <= rail_uv {
-            return Some(ndiv);
-        }
-        ndiv -= 1;
-    }
-    None
+    VfCurveProfile::TeslaV100.max_gpc_ndiv_for_rail_uv(rail_uv)
 }
 
 /// Computes the next safe voltage step from `current_uv` toward `target_uv` (`<= 25 mV` delta).
@@ -1173,6 +1309,44 @@ mod tests {
         assert_eq!(max_gpc_ndiv_for_rail_uv(837_500), Some(190));
         assert_eq!(max_gpc_ndiv_for_rail_uv(900_000), Some(204));
         assert_eq!(max_gpc_ndiv_for_rail_uv(1_050_000), Some(217));
+        assert!(!VfCurveProfile::TeslaV100.rail_supports_ndiv(1_050_000, 218));
+        // Workstation static-NAFLL droop-guardband V/F curve (exact 6.25 mV PWM quanta,
+        // no premature unlock above NDIV 188 at the 1.05 V ceiling).
+        let ws = VfCurveProfile::WorkstationStaticNafll;
+        assert_eq!(ws.target_volt_uv(172), 950_000);
+        assert_eq!(
+            ws.target_volt_uv(WORKSTATION_DEFAULT_P0_GPC_NDIV),
+            1_000_000
+        );
+        assert_eq!(ws.target_volt_uv(184), 1_025_000);
+        assert_eq!(ws.target_volt_uv(188), 1_050_000);
+        assert_eq!(ws.target_volt_uv(204), MAX_SAFE_VOLT_UV);
+        assert!(ws.required_volt_uv(189) > MAX_SAFE_VOLT_UV);
+        assert!(ws.rail_supports_ndiv(1_000_000, 180));
+        assert!(!ws.rail_supports_ndiv(1_000_000, 181));
+        assert!(ws.rail_supports_ndiv(1_050_000, 188));
+        assert!(!ws.rail_supports_ndiv(1_050_000, 189));
+        assert!(!ws.rail_supports_ndiv(1_050_000, 217));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(950_000), None);
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(1_000_000), Some(180));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(1_025_000), Some(184));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(1_050_000), Some(188));
+        assert_eq!(ws.max_gpc_ndiv_for_rail_uv(u32::MAX), Some(188));
+        let mut ws_prev = 0u32;
+        for ndiv in 172u16..=WORKSTATION_MAX_GUARDED_GPC_NDIV {
+            let req = ws.required_volt_uv(ndiv);
+            assert_eq!(req % VOLT_STEP_UV, 0);
+            assert_eq!(ws.target_volt_uv(ndiv), req);
+            assert!(req > ws_prev);
+            ws_prev = req;
+            if ndiv > 172 {
+                assert_eq!(ws.max_gpc_ndiv_for_rail_uv(req), Some(ndiv));
+                assert_eq!(
+                    ws.max_gpc_ndiv_for_rail_uv(req.saturating_sub(1)),
+                    if ndiv == 173 { None } else { Some(ndiv - 1) }
+                );
+            }
+        }
         for ndiv in 173u16..=217 {
             let req_uv = target_volt_uv_for_ndiv(ndiv);
             let backed = max_gpc_ndiv_for_rail_uv(req_uv).expect("backed above 172");
@@ -1760,11 +1934,31 @@ mod tests {
         assert_eq!(max_ndiv_for_volt_ceiling(190, 725_000), None);
         // Inverted [min, max] envelope is rejected instead of widening to 1.05 V.
         assert_eq!(required_volt_uv_for_ndiv(172, 825_000, 800_000), None);
-        // Full ceiling preserves NDIV 190 and authorizes 837.5 mV.
+        // Full ceiling preserves NDIV 190 and authorizes 837.5 mV on Tesla V100.
         assert_eq!(max_ndiv_for_volt_ceiling(190, 950_000), Some(190));
         assert_eq!(
             required_volt_uv_for_ndiv(190, 625_000, 950_000),
             Some(837_500)
         );
+        // WorkstationStaticNafll enforces +115 mV guardband and hard 188 NDIV ceiling at 1.05 V.
+        let ws = VfCurveProfile::WorkstationStaticNafll;
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(190, 1_050_000, 217),
+            Some(188)
+        );
+        assert_eq!(
+            ws.max_ndiv_for_volt_ceiling_capped(188, 1_000_000, 217),
+            Some(180)
+        );
+        assert_eq!(ws.max_ndiv_for_volt_ceiling_capped(180, 900_000, 217), None);
+        assert_eq!(
+            ws.required_volt_uv_bounded(180, 625_000, 1_050_000),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            ws.required_volt_uv_bounded(188, 625_000, 1_050_000),
+            Some(1_050_000)
+        );
+        assert_eq!(ws.required_volt_uv_bounded(189, 625_000, 1_050_000), None);
     }
 }
