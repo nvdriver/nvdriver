@@ -94,13 +94,27 @@ pub enum ArchFamily {
 }
 
 impl ArchFamily {
-    /// Maps the 6-bit `PMC_BOOT_42` architecture field (`0x11..=0x1c`) to its family.
+    /// Maps the 6-bit `PMC_BOOT_42` architecture field to its family.
     ///
-    /// Kepler is absent by construction: the 470 driver that supports it never
-    /// reads `PMC_BOOT_42`. Use [`Self::from_boot0_arch`] for a pre-`PMC_BOOT_42`
-    /// chip.
+    /// The NVIDIA 470.256.02 driver uses the **same** `PMC_BOOT_42`
+    /// architecture numbering as the 580 line for every family both
+    /// support, and adds two older ones below it.  Its supported-chip table is
+    /// 82 rows of `(architecture, implementation, soc)`, of which the
+    /// pre-Maxwell rows are:
+    ///
+    /// | architecture | implementation | chip |
+    /// |---|---|---|
+    /// | `0x0e` | 4, 6, 7 | Fermi GF10x |
+    /// | `0x0f` | 0, 1, 2 | Fermi GF11x |
+    /// | **`0x10`** | **8, 6** | **GK208, GK106 (Kepler)** |
+    /// | `0x11` | 7, 8 | GM107, GM108 (Maxwell1) |
+    ///
+    /// so Kepler is one step below Maxwell1 here, exactly as the legacy
+    /// `PMC_BOOT_0` architecture field (`0x100..=0x10f`) is one step below
+    /// Maxwell1's `0x110..=0x11f`.
     pub const fn from_boot42_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x10 => Some(Self::Kepler),
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
             0x13 => Some(Self::Pascal),
@@ -118,10 +132,11 @@ impl ArchFamily {
 
     /// Maps the 9-bit legacy `PMC_BOOT_0` architecture field to its family.
     ///
-    /// The 470.256.02 driver compares the architecture against `0x100` in 23
-    /// distinct sites to select the Kepler implementation, which is one nibble
-    /// below Maxwell1's `0x110`. Every later family keeps the same encoding,
-    /// so the whole ladder is decoded here.
+    /// The 470.256.02 driver's supported-chip table selects on the
+    /// `PMC_BOOT_42` architecture field, whose numbering for every family the
+    /// 580 also supports is identical; the legacy boot0 field carries the same
+    /// value scaled by 16, so Kepler is `0x100..=0x10f` here and `0x10` in
+    /// [`Self::from_boot42_arch`].
     pub const fn from_boot0_arch(arch: u32) -> Option<Self> {
         match arch {
             0x100..=0x10f => Some(Self::Kepler),
@@ -765,9 +780,11 @@ mod tests {
 
     #[test]
     fn kepler_boot0_arch_decodes_without_pmc_boot_42() {
-        // The 470 driver that supports Kepler never reads `PMC_BOOT_42`, so
-        // the boot0 architecture field (`0x100..=0x10f`) is the only way to
-        // identify the chip.
+        // The 470.256.02 driver's supported-chip table selects on the
+        // `PMC_BOOT_42` architecture field, and its numbering matches the
+        // 580's for every family both support: Kepler is `0x10`, one step
+        // below Maxwell1's `0x11`.  The legacy boot0 field carries the same
+        // value scaled by 16, so Kepler is `0x100..=0x10f` there.
         assert_eq!(ArchFamily::from_boot0_arch(0x100), Some(ArchFamily::Kepler));
         assert_eq!(ArchFamily::from_boot0_arch(0x10f), Some(ArchFamily::Kepler));
         assert_eq!(
@@ -776,9 +793,12 @@ mod tests {
         );
         assert_eq!(ArchFamily::from_boot0_arch(0x0ff), None);
 
-        // `PMC_BOOT_42` cannot name a Kepler chip: the 470 driver has no
-        // reference to that register at all.
-        assert_eq!(ArchFamily::from_boot42_arch(0x10), None);
+        assert_eq!(ArchFamily::from_boot42_arch(0x10), Some(ArchFamily::Kepler));
+        assert_eq!(
+            ArchFamily::from_boot42_arch(0x11),
+            Some(ArchFamily::Maxwell1)
+        );
+        assert_eq!(ArchFamily::from_boot42_arch(0x0f), None);
 
         // Kepler is pre-GSP: the 470 module carries no GMCAPI / GSP-RM.
         assert!(ArchFamily::Kepler.is_pre_gsp());

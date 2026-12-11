@@ -172,6 +172,22 @@ def main(argv=None):
     else:
         print("ok  repo boot0   0x100..=0x10f => Kepler")
 
+    if "0x10 => Some(Self::Kepler)" not in repo:
+        failures.append("the repository's boot42 decoder does not map 0x10 to Kepler")
+    else:
+        print("ok  repo boot42  0x10 => Kepler")
+
+    # 5. The 470 supported-chip table: Kepler at boot42 architecture 0x10,
+    #    implementation 8 (GK208) and 6 (GK106).
+    chip_table = read("Kepler470ChipTable.txt")
+    kepler_rows = re.findall(r"row\s+\d+:\s+arch=0x10\s+impl=0x([0-9a-f]+)", chip_table)
+    if sorted(kepler_rows) != ["6", "8"]:
+        failures.append(
+            f"the 470 chip table's Kepler rows are {kepler_rows}, expected ['6', '8']"
+        )
+    else:
+        print("ok  470 chip table  arch 0x10 impl 6, 8 (GK106, GK208)")
+
     print()
     if failures:
         for failure in failures:

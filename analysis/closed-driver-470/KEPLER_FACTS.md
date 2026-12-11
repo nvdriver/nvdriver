@@ -77,13 +77,54 @@ So the derivation is: **`boot0` architecture `0x100` = Kepler**, and the
 implementation field distinguishes GK10x from GK11x, exactly as it
 distinguishes GP100 from GP102 in the existing code.
 
-### 1.3 The 470 module has no `PMC_BOOT_42`
+### 1.3 The 470 chip table, and the `PMC_BOOT_42` correction
 
-The 470 kernel module contains **no reference to `PMC_BOOT_42`** at all
-(`KeplerBoot42.java`). Every architecture in the 470 line, Kepler included, is
-identified from the legacy `PMC_BOOT_0` register alone. So Kepler's family
-cannot be decoded through the `PMC_BOOT_42` path the 580 driver uses, and the
-new `ArchFamily` arm has to be driven by the boot0 architecture field.
+**Correction: the 470 driver does use `PMC_BOOT_42`.**  An earlier pass here
+claimed the opposite ("no reference to `PMC_BOOT_42` at all"), on the strength
+of a search that missed the real use.  The 470 kernel module selects a chip
+from an **82-row × 12-byte `(architecture, implementation, soc)` table** with
+`_nv026030rm` (`.text+0x5c40`):
+
+```
+SHR $0x14,%eax ; AND $0xf,%eax     -> implementation = (boot42 >> 20) & 0xf
+SHR $0x18,%r13d ; AND $0x1f,%r13d   -> architecture  = (boot42 >> 24) & 0x1f
+CMP RAX,0x52                         -> 82 rows
+CMP R9D, dword ptr [R8]             -> row[0] = architecture
+CMP R9D, dword ptr [R8 + 0x4]       -> row[4] = implementation
+CMP qword ptr [RDI + RAX*0x8 + 0x90], 0x0   -> row[8] = soc
+```
+
+The table itself is recovered by
+`Kepler470ChipTable.java` (`evidence/Kepler470ChipTable.txt`); its non-empty
+rows are:
+
+| architecture | implementation | chip |
+|---|---|---|
+| `0x0e` | 4, 6, 7 | Fermi GF10x |
+| `0x0f` | 0, 1, 2 | Fermi GF11x |
+| **`0x10`** | **8, 6** | **GK208, GK106 (Kepler)** |
+| `0x11` | 7, 8 | GM107, GM108 (Maxwell1) |
+| `0x12` | 0, 4, 6 | GM20x (Maxwell2) |
+| `0x13` | 0, 2, 4, 6, 7, 8 | GP10x (Pascal) |
+| `0x14` | 0 | GV100 (Volta) |
+| `0x16` | 2, 4, 6, 7, 8 | TU10x (Turing) |
+| `0x17` | 0, 2, 3, 4, 6, 7, f | GA10x (Ampere) |
+
+**This is the important consequence: the `PMC_BOOT_42` architecture numbering
+of the 470 line is identical to the 580's for every family both support**, with
+Kepler at `0x10`, one step below Maxwell1's `0x11`.  So:
+
+- the admission path is **not** a new mechanism.  It is the existing
+  `(architecture, implementation, soc)` gate with the 470's 82-row table, the
+  same shape as this repository's 580 `CHIPS` table;
+- the legacy `PMC_BOOT_0` architecture field carries the same value scaled by
+  16, so boot0 `0x100..=0x10f` and boot42 `0x10` name the same family.  Both
+  decoders are in `ArchFamily` (`from_boot42_arch`, `from_boot0_arch`).
+
+This correction came from another contributor's independent REA of the same
+470 driver (`s-b-repo/nvdriver`,
+`reports/kepler-gk208-470-class-and-arch-REA.md`), which also confirms every
+class ID derived here; see `FORK_SURVEY.md`.
 
 ## 2. RM class IDs
 
@@ -255,10 +296,9 @@ Those immediates compare a *class-like* value in a shared code path that is not
 Kepler-specific; the actual Kepler class IDs are `0xa06f`/`0xa16f` (host) and
 `0xa0b5` (copy), read from the UVM's own per-architecture tables.
 
-The `0x10` high byte is worth noting though: the 470 kernel module does
-compare against `0x100` in 23 sites, and the per-architecture HAL dispatch
-table of section 1.1 shows that `0x100` **is** the Kepler architecture
-number. The two readings were confused because both use a `0x10` prefix:
+The `0x10` high byte is worth noting though: `0x100` is the Kepler
+architecture in the legacy `PMC_BOOT_0` encoding (section 1.1), and `0x10` is
+the same value in the `PMC_BOOT_42` encoding (section 1.3). The two readings were confused because both use a `0x10` prefix:
 `0x10b5` and `0x106f` are not class IDs, while `0x100` is an architecture.
 
 ## 3. The Kepler HAL surface
@@ -506,27 +546,23 @@ different channel.
 
 ## 7. What is still unknown
 
-- The **admission gate**. `hardware::chip_dispatch` (`src/nvidia/src/hardware.rs:227`)
-  selects a chip tuple with `boot42 != 0 && t.architecture == (boot42 >> 24) & 63
-  && t.implementation == (boot42 >> 20) & 15`. The 470 driver that supports
-  Kepler never reads `PMC_BOOT_42`, so a Kepler card reports `boot42 == 0`
-  and **cannot be admitted by the current code at all**. A Kepler bring-up
-  therefore needs a boot0-based admission path (the `0x100..=0x10f`
-  architecture field of section 1.1 plus the implementation field), not just
-  a new `ArchFamily` arm. This is the first thing that has to change before a
-  GTX 770 can be opened by this driver.
+- The **admission gate**, now much smaller than it looked. `hardware::chip_dispatch`
+  (`src/nvidia/src/hardware.rs:227`) selects a chip tuple with
+  `boot42 != 0 && t.architecture == (boot42 >> 24) & 63
+  && t.implementation == (boot42 >> 20) & 15` — and section 1.3 shows that the
+  470 driver uses the **same shape** of table, with the same architecture
+  numbering, and Kepler at `0x10`.  So the change is a table, not a mechanism:
+  the 470 chip table has to be added alongside the 580 `CHIPS` fixture, with
+  its own provenance, and `ArchFamily::from_boot42_arch` needs the
+  `0x10 => Kepler` arm (which is now in place).
   - The `CHIPS` table is a hash-pinned fixture recovered from the 580
     original (`abi/hardware/chip-tuples.json`, 113 tuples), so the 470
-    legacy ladder cannot simply be added to it: the boot0-based path needs
-    its own small table, and the `boot42 != 0` clause has to become
-    family-dependent.
-  - The 470 driver's own supported-chip list has **not** been recovered
-    yet. The architecture ladder of section 1.1 gives the families, but
-    which `(architecture, implementation)` pairs the 470 driver admits — and
-    how it maps them onto the nine HAL entry points — is still open.
-    `Kepler470SupportedChipTable2.java` scans the module's data for a
-    table of `(architecture, implementation)` pairs in four plausible
-    layouts and finds none, so the 470 list is not stored that way.
+    table needs its own reviewed provenance rather than being appended to
+    that one.
+  - The 470 chip table is recovered (section 1.3), but how the 470 driver
+    maps each `(architecture, implementation)` pair onto its HAL entry
+    point — the nine slots of section 1.1 are indexed by architecture
+    alone — is still to be established.
 - The **per-chip HAL implementation addresses**. The *entry* points are known
   (section 1.1), but the per-chip HAL **bodies** behind the 42 name strings
   of section 3 are not: the 470 HAL is name-based, and the implementation
