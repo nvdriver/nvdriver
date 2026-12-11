@@ -53,5 +53,36 @@ class DrmExitOrder(unittest.TestCase):
         self.assertIn("drm_dev_put(", body)
 
 
+class DrmTeardownRetention(unittest.TestCase):
+    """A timed-out Window update and a failed teardown disable must keep the fbs pinned."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = SRC.read_text()
+
+    def test_timeout_pins_every_kicked_off_fb(self):
+        src = self.src
+        # Both the flush failure arm and the deferred retry arm pin the fbs on -ETIMEDOUT,
+        # and the old "move pending -> single in-flight slot" hand-off (which a newer flush
+        # could bypass) is gone.
+        self.assertEqual(src.count("nv_rs_crtc_hold_inflight_locked(nv_crtc,"), 3)
+        self.assertNotIn("inflight_primary_fb", src)
+
+    def test_gpu_remove_leaks_instead_of_dropping_or_deferring_active_fbs(self):
+        m = re.search(r"\nstatic void nv_rs_drm_cb_gpu_remove\(.*?\n\}", self.src, re.S)
+        self.assertIsNotNone(m)
+        body = m.group(0)
+        # PCI access is retired after this callback: no deferred HW retry, leak on failure.
+        self.assertIn("bool done = nv_rs_drm_quiesce_crtcs(found)", body)
+        self.assertNotIn("quiesce_or_defer", body)
+        self.assertRegex(body, r"if \(done\) \{\s*drm_dev_put\(dev\);")
+        self.assertIn("leaking drm device", body)
+
+    def test_exit_drains_deferred_teardowns(self):
+        body = function_body(self.src, "nv_rs_drm_exit") or ""
+        self.assertIn("cancel_delayed_work_sync(&nv_rs_drm_teardown_work)", body)
+        self.assertIn("nv_rs_drm_teardown_run(true)", body)
+
+
 if __name__ == "__main__":
     unittest.main()

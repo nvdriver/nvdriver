@@ -634,6 +634,8 @@ struct nv_rs_rmapi_gpu_node {
     char name[32];
     char bdf[32];
     bool live;
+    /* A display root of this GPU was leaked by nvidia_rs_modeset; see nv_rs_modeset_leak_gpu(). */
+    bool display_leaked;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
     bool userd_pm_lost;
@@ -9282,6 +9284,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
+        node->display_leaked = false;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     }
@@ -9631,6 +9634,12 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
         return -ENODEV;
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live &&
+        nv_rs_rmapi_gpu_nodes[minor].display_leaked) {
+        /* The previous modeset module leaked a live display root: a second root would collide. */
+        mutex_unlock(&nv_rs_rmapi_lock);
+        return -EBUSY;
+    }
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         if (owner)
@@ -9658,6 +9667,24 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
     mutex_unlock(&nv_rs_rmapi_lock);
     return result;
+}
+
+/* Called by nvidia_rs_modeset on unload for every display root it leaves behind (its RM client
+ * and the nvidia_rs GPU reference stay held on purpose). Until the GPU node is re-registered,
+ * kernel opens fail with -EBUSY instead of building a second root over live channels. */
+void nv_rs_modeset_leak_gpu(u32 gpu_id);
+void nv_rs_modeset_leak_gpu(u32 gpu_id)
+{
+    int minor;
+
+    if (!nv_rs_rmapi_state)
+        return;
+    mutex_lock(&nv_rs_rmapi_lock);
+    minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, (gpu_id >> 16) & 0xffffU,
+                                  (u8)((gpu_id >> 8) & 0xffU), (u8)(gpu_id & 0xffU));
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS)
+        nv_rs_rmapi_gpu_nodes[minor].display_leaked = true;
+    mutex_unlock(&nv_rs_rmapi_lock);
 }
 
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
