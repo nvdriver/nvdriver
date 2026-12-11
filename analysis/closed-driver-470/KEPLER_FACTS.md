@@ -191,6 +191,21 @@ The Kepler classes are confirmed by three independent readings:
 The UVM and the kernel module agree, and the UVM additionally names the class
 in the symbol itself (`uvm_hal_kepler_host_wait_for_idle_a06f`).
 
+**NVIDIA's own 470 headers confirm two of them by name.**  The `.run`'s
+`kernel/nvidia-uvm/` carries one header per RM class, and the Kepler ones are
+named after the family:
+
+| Header | Definition |
+|---|---|
+| `cla06f.h` | `#define KEPLER_CHANNEL_GPFIFO_A (0x0000A06F)` |
+| `cla16f.h` | `#define KEPLER_CHANNEL_GPFIFO_B (0x0000A16F)` |
+| `cla0b5.h` | `#define KEPLER_DMA_COPY_A (0x0000A0B5)` |
+
+So the channel and copy class IDs derived from the binary are the ones NVIDIA
+itself calls `KEPLER_*`, which settles the family assignment independently of
+the role-byte argument.  (The compute, 3D, NVDEC and NVENC classes are not
+among the UVM's headers, because the UVM does not use them.)
+
 ### 2.5 The media (NVDEC / NVENC) classes
 
 The 470 kernel module names Kepler's media classes too:
@@ -291,6 +306,29 @@ bodies here include `flcnBootstrapWithNoLoader`, which is not a Maxwell concept.
 
 ## 4. Kepler page-table geometry (from `nvidia-uvm.ko`)
 
+> **Source oracle.** The NVIDIA 470.256.02 `.run` ships the complete UVM
+> source, including the Kepler implementation.  That is the same class of
+> oracle this repository already uses for the 580 line, where
+> `analysis/closed-driver-580/uvm.md` lists
+> `reference/open-gpu-kernel-modules-580.178.04/kernel-open/nvidia-uvm` and
+> `/usr/src/nvidia-srv-580.178.04/nvidia-uvm` as `[S]` sources beside the
+> binary.  The 470 UVM source is therefore used here as `[S]`, and the binary
+> readings below as `[A]/[D]/[E]`, with the two cross-checked against each
+> other.
+>
+> * `NVIDIA-Linux-x86_64-470.256.02.run`, SHA-256
+>   `d6451862deb695bb0447f3b7cd6268f73e81168c10e2c10597ff3fa01349b1de`;
+>   the source lives in `kernel/nvidia-uvm/` inside it.
+> * `kernel/nvidia-uvm/uvm_kepler_mmu.c`, SHA-256
+>   `a16a267691114ed45a6e96e39481d54abca6d9f0f548c1e662263711bc27e700`.
+> * `kernel/nvidia-uvm/hwref/kepler/gk104/dev_mmu.h`, SHA-256
+>   `6e2a52b9e5c8f9e918961c68f41039a7d2482ec5f8f668863e4182fd32fdbe78`.
+>
+> The `.run` is **not committed** (it is a proprietary NVIDIA artifact).  The
+> RM source is **not** in it: `kernel/` carries the kernel-interface module
+> and the UVM, but not `resman`, so the 42 Kepler HAL bodies and the RM
+> control table remain binary-only.
+
 The 470 UVM module carries a **dedicated Kepler page-table implementation**, with
 Pascal-shaped but distinct function names:
 
@@ -302,20 +340,34 @@ allocation_size_kepler_64  allocation_size_kepler_128
 page_sizes_kepler_64       page_sizes_kepler_128
 ```
 
-Decompiled constants (`KeplerPageGeom.java`, re-read with
-`Kepler470UvmKeplerGeometry.java`):
+### 4.0 The geometry, from the source
+
+`uvm_kepler_mmu.c` gives the values directly, and the binary agrees:
 
 | Function | Value | Meaning |
 |---|---|---|
-| `entry_size_kepler` | `MOV EAX,0x8` | **8 bytes per page-table entry** |
-| `index_bits_kepler_64` | `MOV EAX,0xa` / `MOV EAX,0xe` | **10 index bits** for 64 KiB pages, **14** for 128 KiB |
-| `index_bits_kepler_128` | `MOV EAX,0xd`, then `LEA EAX,[RAX+RAX*4+0xa]` | base **13**, +5x the 64 KiB index bits |
-| `entry_offset_kepler` | `CMP ESI,0x1000` | distinguishes the 4 KiB case |
-| `entries_per_index_kepler` | `MOV EAX,0x1` | one entry per index word |
-| `page_table_depth_kepler` | `MOV EAX,0x1` | **1** level |
-| `num_va_bits_kepler` | `MOV EAX,0x28` | **40-bit VA** |
-| `page_sizes_kepler_64` | `MOV EAX,0x11000` | 64 KiB page plus 4 KiB |
-| `page_sizes_kepler_128` | `MOV EAX,0x21000` | 128 KiB page plus 4 KiB |
+| `entry_size_kepler(depth)` | `8` | **8 bytes per page-table entry** (`depth < 2`) |
+| `num_va_bits_kepler()` | `40` | **40-bit VA** |
+| `page_table_depth_kepler(page_size)` | `1` | **1** level |
+| `page_sizes_kepler_64()` | `64K \| 4K` | 64 KiB big pages plus 4 KiB |
+| `page_sizes_kepler_128()` | `128K \| 4K` | 128 KiB big pages plus 4 KiB |
+| `index_bits_kepler_64(depth, page_size)` | depth 0 → **14**; depth 1 → **14** (4 KiB) / **10** (64 KiB) | |
+| `index_bits_kepler_128(depth, page_size)` | depth 0 → **13**; depth 1 → **15** (4 KiB) / **10** (128 KiB) | |
+
+**Correction to an earlier reading of the binary.** The earlier note here
+recorded the index bits as "10 for 64 KiB pages, 14 for 128 KiB" and, for the
+128 KiB variant, "base 13, +5x the 64 KiB index bits".  Both were wrong: the
+functions are **depth-dependent**, and the `LEA EAX,[RAX+RAX*4+0xa]` in
+`index_bits_kepler_128` operates on the *4 KiB test result* (0 or 1), not on
+the 13.  The binary reads correctly as
+
+```
+index_bits_kepler_64:   page_size == 4K ? 14 : (depth == 0 ? 14 : 10)
+index_bits_kepler_128:  depth == 0 ? 13 : (page_size == 4K ? 15 : 10)
+```
+
+which is exactly the source.  The entry size, VA width, depth and page-size
+sets of the earlier reading were correct.
 
 So Kepler is a **new page-table format**, not Maxwell's "MMU v1": 8-byte entries (the
 project's Ver1 uses 8-byte PDB/PTD entries too, but with a different level structure and
@@ -332,33 +384,46 @@ its own variant, not a reuse of Ver1.
 
 ### 4.1 The Kepler page-table entry format
 
-`make_pde_kepler` and `make_pte_kepler` in the 470 UVM build the entries
-(`Kepler470UvmKeplerPageTables.java`).
+`hwref/kepler/gk104/dev_mmu.h` gives the layout in source form, and
+`make_pde_kepler` / `make_pte_kepler` build it.
 
-**PDE** — `make_pde_kepler(out, a, b)` takes two source descriptors, each a
-64-bit address and a 32-bit page-size field, and folds them into one 8-byte
-entry:
+**PDE** — one 64-bit entry holding *two* 32-bit halves, the **big** page in
+the low half and the **small** page in the high half:
 
-| Page-size field | Entry |
+| Bits | Field |
 |---|---|
-| `9` (64 KiB) | `((addr_a >> 12) << 4) \| 0x800000002 \| (((addr_b >> 12) << 0x24) & 0x1ffffff000000000) \| 0x600000000` |
-| `0xa` (128 KiB) | `(((addr_a >> 12) << 4) & 0x1ffffff0) \| 0x800000001 \| (((addr_b >> 12) << 0x24) & 0x1ffffff000000000) \| 0x500000000` |
-| anything else (sparse) | `0x800000000`, plus bit `0x22` when the second descriptor is present |
+| 0..1 | `PDE_APERTURE_BIG` (invalid / video / sys-coherent / sys-non-coherent) |
+| 2..3 | `PDE_SIZE` (FULL / HALF / QUARTER / EIGHTH) |
+| 4..31 | `PDE_ADDRESS_BIG_SYS` (28 bits); `PDE_ADDRESS_BIG_VID` is bits 4..28 and `PDE_ADDRESS_BIG_VID_PEER` bits 32..60 |
+| 32..33 | `PDE_APERTURE_SMALL` |
+| 34 | `PDE_VOL_SMALL` |
+| 35 | `PDE_VOL_BIG` |
+| 36..63 | `PDE_ADDRESS_SMALL_SYS` (28 bits); `PDE_ADDRESS_SMALL_VID` bits 36..60 and `..._PEER` bits 64.. |
 
-So a Kepler PDE holds **two** physical frame numbers — one at bit 4, one at
-bit `0x24` — which is how a 64 or 128 KiB page is backed by more than one
-4 KiB frame.
+`make_pde_kepler` asserts `depth == 0` and ORs
+`big_half_pde_kepler(phys_allocs[MMU_BIG])` with
+`small_half_pde_kepler(phys_allocs[MMU_SMALL])` — the two halves are
+independent, which is why the binary builds the entry from two source
+descriptors.
 
-**PTE** — `make_pte_kepler(size, addr, read_only, device)`:
+**PTE** — one 64-bit entry:
 
-| Page-size field | Entry |
+| Bits | Field |
 |---|---|
-| `9` (64 KiB) | `(addr >> 12) << 4`, bit `0x22`, bit 32 (`0x500000000`), and bit 0 (writable) or bit 2 (read-only) |
-| `0xa` (128 KiB) | `(addr >> 12) << 4`, bit 32 (`BTS 0x20`), and bit 0 / bit 2 |
-| otherwise (small page) | `(addr >> 12) << 4` masked to `0x1ffffff0`, the frame's upper bits shifted left by `0x1d`, the size kind (`size & 7`) in the same shift, and bit 33 |
+| 0 | `PTE_VALID` |
+| 1 | `PTE_PRIVILEGE` |
+| 2 | `PTE_READ_ONLY` |
+| 3 | `PTE_ENCRYPTED` |
+| 4..31 | `PTE_ADDRESS_SYS` (28 bits); `PTE_ADDRESS_VID` bits 4..28, `PTE_ADDRESS_VID_PEER` bits 32..60 |
 
-with bit 63 set for a read-only mapping, and the "device" variant dropping
-the flag bits (`CMOVZ` back to the plain address).
+The binary readings agree with this: the two frame numbers at bit 4 and bit
+`0x24`, the access bits at 0 and 2, the aperture / volume bits at 32..35, and
+the read-only bit at 63.
+
+`unmapped_pte_kepler` is worth noting for the driver work: for a big page it
+sets `PRIVILEGE` and clears `VOL`, because the MMU still reads the `VOL` and
+`PRIVILEGE` fields of an invalid entry, and that is what makes invalidating a
+mixed PDE range fast.
 
 ### 4.2 The 470 UVM's per-architecture HAL init
 `nvidia-uvm.ko` exports one `uvm_hal_<arch>_arch_init_properties` per
