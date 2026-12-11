@@ -651,37 +651,52 @@ int main(void) {
     assert(kms.commit_calls == 1);
     assert(fb1.dst_pixels[0] == 0x11 && fb1.dst_pixels[sizeof(fb1.dst_pixels) - 1] == 0x11);
     assert(fb1.dmabuf.begin_cpu_calls == 3 && fb1.dmabuf.end_cpu_calls == 2);
-    assert(fb1.fb.prime_staging_valid);
+    assert(!fb1.fb.prime_staging_valid);
     assert(nv_crtc.hw_primary_fb == &fb1.fb.base && nv_crtc.hw_cursor_fb == &cur1.fb.base);
     assert(ev3.armed == 0 && ev3.sent == 0 && ev3.canceled == 1);
     assert(out_f3.error == -ENOMEM && out_f3.signaled == 1);
     assert(comp3.completed == 1 && comp3.released == 1 && crtc_st3.staging_failed);
 
-    /* 5. Recovery flip succeeds, retires old FBs to crtc_state, and arms normal event. */
-    fb2.dmabuf.begin_cpu_fail_count = 0;
+    /* 5. Recovery commit with fb1 retained refreshes invalidated staging + flips cursor. */
     cur2.dmabuf.begin_cpu_fail_count = 0;
+    struct drm_pending_vblank_event ev4a = {0};
+    struct nv_rs_crtc_state crtc_st4a = { .base = { .active = true, .event = &ev4a } };
+    nv_rs_drm_atomic_state_t st4a = { .crtc_state = &crtc_st4a.base };
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st4a);
+    assert(kms.commit_calls == 2);
+    assert(memcmp(fb1.dst_pixels, fb1.src_pixels, sizeof(fb1.dst_pixels)) == 0);
+    assert(memcmp(cur2.dst_pixels, cur2.src_pixels, sizeof(cur2.dst_pixels)) == 0);
+    assert(fb1.fb.prime_staging_valid && cur2.fb.prime_staging_valid);
+    assert(nv_crtc.hw_primary_fb == &fb1.fb.base && fb1.fb.base.refs == 2);
+    assert(nv_crtc.hw_cursor_fb == &cur2.fb.base && cur2.fb.base.refs == 2);
+    assert(crtc_st4a.retired_primary_fb == NULL);
+    assert(crtc_st4a.retired_cursor_fb == &cur1.fb.base);
+    assert(ev4a.armed == 1 && ev4a.canceled == 0 && !crtc_st4a.staging_failed);
+    drm_framebuffer_put(crtc_st4a.retired_cursor_fb);
+    assert(cur1.fb.base.refs == 1);
+
+    /* 6. Subsequent primary flip to fb2 retires fb1 cleanly. */
+    fb2.dmabuf.begin_cpu_fail_count = 0;
     primary.state = &ps2.base;
     struct drm_pending_vblank_event ev4 = {0};
     struct nv_rs_crtc_state crtc_st4 = { .base = { .active = true, .event = &ev4 } };
-    nv_rs_drm_atomic_state_t st4 = { .crtc_state = &crtc_st4.base };
+    nv_rs_drm_atomic_state_t st4 = { .crtc_state = &crtc_st4.base, .new_primary = &ps2.base };
     nv_rs_crtc_atomic_flush(&nv_crtc.base, &st4);
-    assert(kms.commit_calls == 2);
+    assert(kms.commit_calls == 3);
     assert(kms.last_commit.primary_mem == &fb2.staging_mem);
     assert(kms.last_commit.cursor_mem == &cur2.staging_mem);
     assert(memcmp(fb2.dst_pixels, fb2.src_pixels, sizeof(fb2.dst_pixels)) == 0);
-    assert(memcmp(cur2.dst_pixels, cur2.src_pixels, sizeof(cur2.dst_pixels)) == 0);
     assert(nv_crtc.hw_primary_fb == &fb2.fb.base && fb2.fb.base.refs == 2);
     assert(nv_crtc.hw_cursor_fb == &cur2.fb.base && cur2.fb.base.refs == 2);
     assert(crtc_st4.retired_primary_fb == &fb1.fb.base);
-    assert(crtc_st4.retired_cursor_fb == &cur1.fb.base);
+    assert(crtc_st4.retired_cursor_fb == NULL);
     assert(ev4.armed == 1 && ev4.canceled == 0 && !crtc_st4.staging_failed);
     drm_framebuffer_put(crtc_st4.retired_primary_fb);
-    drm_framebuffer_put(crtc_st4.retired_cursor_fb);
-    assert(fb1.fb.base.refs == 1 && cur1.fb.base.refs == 1);
+    assert(fb1.fb.base.refs == 1);
 
-    /* 6. Disable releases active hw FBs and cleanup_fb unmaps all prepared vmaps. */
+    /* 7. Disable releases active hw FBs and cleanup_fb unmaps all prepared vmaps. */
     nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
-    assert(kms.commit_calls == 3 && kms.last_commit.enable == 0);
+    assert(kms.commit_calls == 4 && kms.last_commit.enable == 0);
     assert(nv_crtc.hw_primary_fb == NULL && nv_crtc.hw_cursor_fb == NULL);
     assert(fb2.fb.base.refs == 1 && cur2.fb.base.refs == 1);
 

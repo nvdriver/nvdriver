@@ -2914,6 +2914,7 @@ static void nv_rs_fb_abort_prime_sync(struct nv_rs_prime_sync_ctx *ctx)
 	if (!ctx || !ctx->active)
 		return;
 	dma_buf_end_cpu_access(ctx->dmabuf, DMA_FROM_DEVICE);
+	WRITE_ONCE(ctx->nv_fb->prime_staging_valid, false);
 	ctx->active = false;
 }
 
