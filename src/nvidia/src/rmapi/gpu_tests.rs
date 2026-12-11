@@ -22497,6 +22497,7 @@ mod pr10_tests {
                     rpm_valid: true,
                     level_current: pct_to_fxp16_16(40),
                     pwm_valid: true,
+                    pwm_update_pending: false,
                     max_fan_active: false,
                 });
             }

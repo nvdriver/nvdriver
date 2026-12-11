@@ -61,8 +61,9 @@ void nv_rs_hwmon_update(u32 gpu_id,
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 
 /* Called from Rust active-fan telemetry/control (e.g. Quadro GV100 / TITAN V) to publish fan RPM,
- * PWM duty, and control mode (`mode_valid` independent of `pwm_valid`; monotonic `seq` drops older
- * periodic polls that race behind a newer control commit). */
+ * PWM duty, and control mode (`mode_valid` independent of `pwm_valid`; `pwm_enable == 0` with
+ * `mode_valid` invalidates `pwm1_enable` to `-ENODATA` for unconfirmed hardware mode; monotonic
+ * `seq` drops older periodic polls that race behind a newer control commit). */
 void nv_rs_hwmon_update_fan(u32 gpu_id,
                             u32 rpm,
                             u32 pwm_0_255,

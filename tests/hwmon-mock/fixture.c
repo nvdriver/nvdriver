@@ -938,9 +938,25 @@ static void test_active_fan_visibility_and_freshness(void)
     CHECK(read_pwm_dev(&active_pci.dev) == 255,
           "active poll over nv_rs_hwmon_sample does not invalidate pwm1");
 
+    /* Unconfirmed mode (pwm_enable == 0, mode_valid == true) invalidates pwm1_enable to -ENODATA
+     * while preserving independently valid fan1_input/pwm1 and blocking stale older mode updates. */
+    nv_rs_hwmon_update_fan(active_gpu_id, 2450, 160, 0, true, true, true, 14);
+    CHECK(read_fan_rpm_dev(&active_pci.dev) == 2450,
+          "unconfirmed mode preserves valid fan1_input");
+    CHECK(read_pwm_dev(&active_pci.dev) == 160,
+          "unconfirmed mode preserves valid pwm1");
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA,
+          "unconfirmed mode invalidates pwm1_enable to -ENODATA");
+    nv_rs_hwmon_update_fan(active_gpu_id, 2450, 160, 2, false, false, true, 13);
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == -ENODATA,
+          "stale older AUTO mode cannot revive invalidated pwm1_enable");
+    nv_rs_hwmon_update_fan(active_gpu_id, 2450, 160, 2, false, false, true, 15);
+    CHECK(read_pwm_enable_dev(&active_pci.dev) == 2,
+          "newer confirmed AUTO mode restores pwm1_enable=2");
+
     /* Mirror-only fan channels use fixed 2000 ms TTL even when hwmon_poll_ms=50 (no 1100 ms flap). */
     hwmon_poll_ms = 50;
-    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 13);
+    nv_rs_hwmon_update_fan(active_gpu_id, 2400, 140, 2, true, true, true, 16);
     mock_jiffies += 1500;
     CHECK(read_fan_rpm_dev(&active_pci.dev) == 2400,
           "fan1_input stays fresh at 1500 ms with hwmon_poll_ms=50");

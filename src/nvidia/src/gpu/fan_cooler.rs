@@ -206,6 +206,41 @@ pub const fn fxp16_16_to_pwm255(fxp: u32) -> u32 {
     (((clamped as u64 * 255) + 0x8000) >> 16) as u32
 }
 
+/// Linux `hwmon` `pwm1_enable` encoding: `0` = unconfirmed/invalidate (`-ENODATA`),
+/// `1` = manual override, `2` = automatic control.
+#[inline]
+pub const fn hwmon_pwm_enable(manual: bool, unconfirmed: bool) -> u32 {
+    if unconfirmed {
+        0
+    } else if manual {
+        1
+    } else {
+        2
+    }
+}
+
+/// Formats primary cooler telemetry into `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)`
+/// for Linux `/sys/class/hwmon`, emitting `pwm_enable = 0` (`-ENODATA`) whenever `unconfirmed`
+/// indicates hardware mode may diverge from software state.
+#[inline]
+pub const fn hwmon_snapshot_from_mode(
+    rpm: u32,
+    level_current: u32,
+    manual: bool,
+    unconfirmed: bool,
+    tach_supported: bool,
+    rpm_valid: bool,
+    pwm_valid: bool,
+) -> (u32, u32, u32, bool, bool) {
+    (
+        rpm,
+        fxp16_16_to_pwm255(level_current),
+        hwmon_pwm_enable(manual, unconfirmed),
+        tach_supported && rpm_valid,
+        pwm_valid,
+    )
+}
+
 /// Formats primary cooler telemetry into `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)`
 /// for Linux `/sys/class/hwmon` (`pwm_enable`: `1` = manual, `2` = automatic).
 #[inline]
@@ -217,11 +252,13 @@ pub const fn hwmon_snapshot_from(
     rpm_valid: bool,
     pwm_valid: bool,
 ) -> (u32, u32, u32, bool, bool) {
-    (
+    hwmon_snapshot_from_mode(
         rpm,
-        fxp16_16_to_pwm255(level_current),
-        if manual { 1 } else { 2 },
-        tach_supported && rpm_valid,
+        level_current,
+        manual,
+        false,
+        tach_supported,
+        rpm_valid,
         pwm_valid,
     )
 }
@@ -260,15 +297,39 @@ pub const fn decode_tach_rpm(raw: u32, tach_rate: u8) -> Option<u32> {
     Some(((60u64 * numerator + denom / 2) / denom) as u32)
 }
 
-/// Reads raw `(period, hi)` ticks for `source` from BAR0.
-pub fn read_pwm_raw(io: &mut impl RegisterIo, source: PwmSource) -> Result<(u32, u32), NvStatus> {
+/// Raw PWM register snapshot from BAR0 (`PWM0` period, `PWM1` hi ticks, and bit 31 pending flag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PwmRawSample {
+    pub period: u32,
+    pub hi: u32,
+    /// True when bit 31 (`SCI_FAN_CFG1_UPDATE_TRIGGER` / `PWM1_SETTING_NEW_PENDING`) is set,
+    /// indicating the shadow register holds an unlatched duty not yet active on the PWM output.
+    pub update_pending: bool,
+}
+
+/// Reads raw `(period, hi, update_pending)` ticks for `source` from BAR0.
+pub fn read_pwm_raw(io: &mut impl RegisterIo, source: PwmSource) -> Result<PwmRawSample, NvStatus> {
     let raw0 = io.read32(source.pwm0_reg())?;
     let raw1 = io.read32(source.pwm1_reg())?;
     if is_bad_reg_read(raw0) || is_bad_reg_read(raw1) {
         return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
     }
     let mask = source.value_mask();
-    Ok((raw0 & mask, raw1 & mask))
+    Ok(PwmRawSample {
+        period: raw0 & mask,
+        hi: raw1 & mask,
+        update_pending: (raw1 & PWM1_SETTING_NEW_PENDING) != 0,
+    })
+}
+
+/// Reads live PWM duty in UFXP16.16 (`0..=0x1_0000`) alongside bit 31 `update_pending`.
+pub fn read_pwm_duty_with_pending(
+    io: &mut impl RegisterIo,
+    source: PwmSource,
+    inverted: bool,
+) -> Result<Option<(u32, bool)>, NvStatus> {
+    let raw = read_pwm_raw(io, source)?;
+    Ok(duty_fxp16_16_from_raw(raw.period, raw.hi, inverted).map(|duty| (duty, raw.update_pending)))
 }
 
 /// Reads live PWM duty in UFXP16.16 (`0..=0x1_0000`) for `source`, respecting `inverted`.
@@ -277,8 +338,19 @@ pub fn read_pwm_duty_fxp16_16(
     source: PwmSource,
     inverted: bool,
 ) -> Result<Option<u32>, NvStatus> {
-    let (period, hi) = read_pwm_raw(io, source)?;
-    Ok(duty_fxp16_16_from_raw(period, hi, inverted))
+    Ok(read_pwm_duty_with_pending(io, source, inverted)?.map(|(duty, _)| duty))
+}
+
+/// Reads live latched PWM duty in UFXP16.16 (`0..=0x1_0000`) for restore-baseline capture,
+/// returning `Ok(None)` when `period == 0` or bit 31 (`UPDATE_TRIGGER`/`SETTING_NEW_PENDING`)
+/// indicates an unlatched shadow write is still pending.
+pub fn read_latched_pwm_duty_fxp16_16(
+    io: &mut impl RegisterIo,
+    source: PwmSource,
+    inverted: bool,
+) -> Result<Option<u32>, NvStatus> {
+    Ok(read_pwm_duty_with_pending(io, source, inverted)?
+        .and_then(|(duty, pending)| (!pending).then_some(duty)))
 }
 
 /// Error returned by [`write_pwm_duty_fxp16_16_checked`], distinguishing pre-write refusals
@@ -898,9 +970,12 @@ pub fn poll_cooler_hardware(
 ) -> LiveCoolerSample {
     let mut out = LiveCoolerSample::EMPTY;
     if pwm_source_resolved {
-        if let Ok(Some(duty)) = read_pwm_duty_fxp16_16(io, pwm_source, pwm_inverted) {
+        if let Ok(Some((duty, update_pending))) =
+            read_pwm_duty_with_pending(io, pwm_source, pwm_inverted)
+        {
             out.level_current = duty;
             out.pwm_valid = true;
+            out.pwm_update_pending = update_pending;
         }
     }
     if tach_supported && tach_rate > 0 {
@@ -926,6 +1001,9 @@ pub struct LiveCoolerSample {
     pub rpm_valid: bool,
     pub level_current: u32,
     pub pwm_valid: bool,
+    /// True when bit 31 (`SCI_FAN_CFG1_UPDATE_TRIGGER` / `PWM1_SETTING_NEW_PENDING`) was set
+    /// when reading the PWM register; baseline capture skips pending samples until latched.
+    pub pwm_update_pending: bool,
     pub max_fan_active: bool,
 }
 
@@ -935,6 +1013,7 @@ impl LiveCoolerSample {
         rpm_valid: false,
         level_current: 0,
         pwm_valid: false,
+        pwm_update_pending: false,
         max_fan_active: false,
     };
 }
@@ -977,16 +1056,81 @@ impl CoolerControlBackup {
 }
 
 /// PCI / silicon identity of the physical board that owns a saved PWM override recovery record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `unique_board_id` holds the per-die fuse-derived 16-byte GPU UUID when available. Within a
+/// single live PCI binding session, matching static PCI/PMC fields suffices; across a PCI rebind
+/// (`binding_gen` changed), matching `Some(id_a) == Some(id_b)` on `unique_board_id` is strictly
+/// required so a same-model replacement board at the same PCI BDF can never inherit another
+/// board's saved duty.
+#[derive(Clone, Copy, Debug)]
 pub struct FanDeviceIdentity {
     pub boot0: u32,
     pub pci_device_id: u32,
     pub pci_subsys_id: u32,
+    pub unique_board_id: Option<[u8; 16]>,
 }
 
+impl PartialEq for FanDeviceIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.boot0 == other.boot0
+            && self.pci_device_id == other.pci_device_id
+            && self.pci_subsys_id == other.pci_subsys_id
+            && match (self.unique_board_id, other.unique_board_id) {
+                (Some(a), Some(b)) => crate::le::idx::eq(&a, &b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for FanDeviceIdentity {}
+
 impl FanDeviceIdentity {
+    /// Copies `self` field-by-field through `le::idx::copy` so the kernel object never lowers
+    /// `FanDeviceIdentity` moves inside `FanOverrideRecovery` to a `memcpy` libcall (`AGENTS.md` §4).
+    #[inline]
+    pub fn copy_opaque(self) -> Self {
+        let unique_board_id = self.unique_board_id.map(|src| {
+            let mut dst = [0u8; 16];
+            crate::le::idx::copy(&mut dst, &src);
+            dst
+        });
+        Self {
+            boot0: self.boot0,
+            pci_device_id: self.pci_device_id,
+            pci_subsys_id: self.pci_subsys_id,
+            unique_board_id,
+        }
+    }
+
+    /// Converts a raw 16-byte GPU UUID into `unique_board_id`, rejecting all-zero sentinels
+    /// without emitting a `memcmp` libcall.
+    #[inline]
+    pub fn uuid_to_board_id(uuid: [u8; 16]) -> Option<[u8; 16]> {
+        (!crate::le::idx::eq(&uuid, &[0u8; 16])).then_some(uuid)
+    }
+
+    #[inline]
+    pub const fn static_matches(self, other: Self) -> bool {
+        self.boot0 == other.boot0
+            && self.pci_device_id == other.pci_device_id
+            && self.pci_subsys_id == other.pci_subsys_id
+    }
+
+    #[inline]
+    pub fn unique_id_matches(self, other: Self) -> bool {
+        matches!(
+            (self.unique_board_id, other.unique_board_id),
+            (Some(a), Some(b)) if crate::le::idx::eq(&a, &b)
+        )
+    }
+
     /// Reads live board identity from standard BAR0 PCI/PMC mirrors (`NV_PMC_BOOT_0`,
-    /// `NV_XVE_ID`, `NV_XVE_SUBSYSTEM`), returning `None` if any read faults.
+    /// `NV_XVE_ID`, `NV_XVE_SUBSYSTEM`) and per-die fuses (`try_compute_gpu_uuid_from_fuses`),
+    /// returning `None` if static PCI/PMC reads fault. If fuse reads fail or return PRI error
+    /// sentinels, `unique_board_id` is `None` (sufficient for in-session restore, fail-closed
+    /// across a PCI rebind).
+    #[inline(never)]
     pub fn read_from_bar0(io: &mut impl RegisterIo) -> Option<Self> {
         let boot0 = io.read32(0x0000_0000).ok()?;
         let pci_device_id = io.read32(0x0008_8000).ok()?;
@@ -999,10 +1143,14 @@ impl FanDeviceIdentity {
         {
             return None;
         }
+        let unique_board_id =
+            crate::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| io.read32(off as u32).ok())
+                .and_then(Self::uuid_to_board_id);
         Some(Self {
             boot0,
             pci_device_id,
             pci_subsys_id,
+            unique_board_id,
         })
     }
 }
@@ -1012,38 +1160,72 @@ impl FanDeviceIdentity {
 /// Retained alongside `applied_mask` so AUTO restore and teardown can write back the original
 /// boot duty to the exact verified PWM register even if a subsequent bring-up discovery pass
 /// transiently fails on GPIO or `SCI_FAN` config reads, while refusing restore if a different
-/// board is now installed at the same PCI address.
+/// board (including a same-model replacement board with a different/unavailable silicon UUID)
+/// is installed at the same PCI address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedPwmRecovery {
     pub duty_fxp: u32,
     pub pwm_source: PwmSource,
     pub pwm_inverted: bool,
     pub device: FanDeviceIdentity,
+    /// PCI binding session generation when this record was captured.
+    pub binding_gen: u64,
 }
 
 impl SavedPwmRecovery {
-    /// Returns `true` iff this recovery record belongs to `current_device`.
+    /// Copies `self` field-by-field so the kernel object never lowers recovery copies to `memcpy`.
     #[inline]
-    pub const fn matches_device(self, current_device: Option<FanDeviceIdentity>) -> bool {
-        match current_device {
-            Some(cur) => {
-                cur.boot0 == self.device.boot0
-                    && cur.pci_device_id == self.device.pci_device_id
-                    && cur.pci_subsys_id == self.device.pci_subsys_id
+    pub fn copy_opaque(self) -> Self {
+        Self {
+            duty_fxp: self.duty_fxp,
+            pwm_source: self.pwm_source,
+            pwm_inverted: self.pwm_inverted,
+            device: self.device.copy_opaque(),
+            binding_gen: self.binding_gen,
+        }
+    }
+
+    /// Returns `true` iff this recovery record belongs to `current_device` at `current_binding_gen`.
+    ///
+    /// - Within the same PCI binding session (`self.binding_gen == current_binding_gen`), matching
+    ///   static `(boot0, pci_device_id, pci_subsys_id)` authorizes restore even when fuse-derived
+    ///   `unique_board_id` is unavailable, while still rejecting any conflicting `Some(a) != Some(b)`.
+    /// - Across a PCI rebind (`self.binding_gen != current_binding_gen`), both this record and
+    ///   `current_device` MUST carry matching `Some(unique_board_id)` (failing closed if either
+    ///   side is `None` or mismatched).
+    #[inline]
+    pub fn matches_device(
+        self,
+        current_device: Option<FanDeviceIdentity>,
+        current_binding_gen: u64,
+    ) -> bool {
+        let Some(cur) = current_device else {
+            return false;
+        };
+        if !self.device.static_matches(cur) {
+            return false;
+        }
+        if self.binding_gen == current_binding_gen {
+            match (self.device.unique_board_id, cur.unique_board_id) {
+                (Some(a), Some(b)) => crate::le::idx::eq(&a, &b),
+                _ => true,
             }
-            None => false,
+        } else {
+            self.device.unique_id_matches(cur)
         }
     }
 
     /// Writes `duty_fxp` back to the verified `(pwm_source, pwm_inverted)` target iff
-    /// `current_device` matches the owning board; otherwise fails closed pre-write.
+    /// `current_device` matches the owning board for `current_binding_gen`; otherwise fails
+    /// closed pre-write.
     pub fn restore_to_hw(
         self,
         io: &mut impl RegisterIo,
         current_device: Option<FanDeviceIdentity>,
+        current_binding_gen: u64,
         delay_us: impl FnMut(u32),
     ) -> Result<u32, PwmWriteError> {
-        if !self.matches_device(current_device) {
+        if !self.matches_device(current_device, current_binding_gen) {
             return Err(PwmWriteError::pre_write(status::INVALID_STATE));
         }
         write_pwm_duty_fxp16_16_checked(
@@ -1059,10 +1241,11 @@ impl SavedPwmRecovery {
 }
 
 /// Per-GPU fan PWM override recovery state retained across same-device restarts until confirmed
-/// restored, while clearing/refusing on board replacement.
+/// restored, while clearing/refusing on board replacement or unverifiable rebind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FanOverrideRecovery {
     pub device: Option<FanDeviceIdentity>,
+    pub binding_gen: u64,
     pub applied_mask: u32,
     pub pending_mask: u32,
     pub saved: [Option<SavedPwmRecovery>; MAX_FAN_SLOTS],
@@ -1071,6 +1254,7 @@ pub struct FanOverrideRecovery {
 impl FanOverrideRecovery {
     pub const EMPTY: Self = Self {
         device: None,
+        binding_gen: 1,
         applied_mask: 0,
         pending_mask: 0,
         saved: [None; MAX_FAN_SLOTS],
@@ -1080,6 +1264,7 @@ impl FanOverrideRecovery {
     /// `memcpy`/`memset` libcall from `*self = Self::EMPTY`.
     pub fn reset_in_place(&mut self) {
         self.device = None;
+        self.binding_gen = self.binding_gen.wrapping_add(1).max(1);
         self.applied_mask = 0;
         self.pending_mask = 0;
         let mut i = 0;
@@ -1089,22 +1274,151 @@ impl FanOverrideRecovery {
         }
     }
 
+    /// Copies `src` into `self` field-by-field (`AGENTS.md` §4: prevents LLVM from lowering
+    /// `FanOverrideRecovery` copies out of `FAN_STATE_SLOTS` to a `memcpy` libcall).
+    #[inline(never)]
+    pub fn copy_from_in_place(&mut self, src: &Self) {
+        self.device = src.device.map(FanDeviceIdentity::copy_opaque);
+        self.binding_gen = src.binding_gen;
+        self.applied_mask = src.applied_mask;
+        self.pending_mask = src.pending_mask;
+        self.copy_saved_from_in_place(&src.saved);
+    }
+
+    /// Copies `saved` entries into `self.saved` field-by-field (no `memcpy` libcall).
+    #[inline(never)]
+    pub fn copy_saved_from_in_place(&mut self, src: &[Option<SavedPwmRecovery>; MAX_FAN_SLOTS]) {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            self.saved[i] = src[i].map(SavedPwmRecovery::copy_opaque);
+            i += 1;
+        }
+    }
+
     #[inline]
     pub const fn has_pending_or_applied(&self) -> bool {
         (self.applied_mask | self.pending_mask) != 0
     }
 
-    /// Rebinds this recovery slot to `device` during PCI probe/rebind.
-    /// Returns `true` when an existing pending/applied override belonged to the same board and
-    /// was preserved; returns `false` on a new slot, idle slot, or board replacement (clearing
-    /// any prior board's recovery records so a replacement board is never touched).
+    /// Rebinds this recovery slot to `device` across a PCI remove/re-probe.
+    ///
+    /// Preserves a pending/applied recovery record ONLY when static PCI/PMC fields match AND
+    /// both prior and incoming identities carry matching `Some(unique_board_id)` (failing closed
+    /// on `None` or mismatched unique board IDs so a same-model replacement board at the same
+    /// PCI BDF can never inherit another board's saved duty).
     pub fn rebind_device(&mut self, device: FanDeviceIdentity) -> bool {
-        if self.device == Some(device) && self.has_pending_or_applied() {
-            return true;
+        if self.has_pending_or_applied() {
+            if let Some(prev) = self.device {
+                if prev.static_matches(device) && prev.unique_id_matches(device) {
+                    self.binding_gen = self.binding_gen.wrapping_add(1).max(1);
+                    self.device = Some(device);
+                    return true;
+                }
+            }
         }
         self.reset_in_place();
         self.device = Some(device);
         false
+    }
+
+    /// Two-phase PCI probe rebind used when BAR0 fuses have not been read yet (`device.unique_board_id`
+    /// is `None` at `nv_rs_rmapi_gpu_add`).
+    ///
+    /// - If `device.unique_board_id.is_some()`, delegates strictly to [`Self::rebind_device`].
+    /// - If the previous board had `unique_board_id == None`, fails closed immediately.
+    /// - If static fields match and the previous board had `Some(unique_board_id)`, advances
+    ///   `binding_gen` past `saved[*].binding_gen` so every write/restore refuses until
+    ///   [`Self::confirm_live_device`] confirms matching `Some(unique_board_id)` from BAR0 fuses.
+    pub fn rebind_device_defer_unique_check(&mut self, device: FanDeviceIdentity) -> bool {
+        if device.unique_board_id.is_some() {
+            return self.rebind_device(device);
+        }
+        if self.has_pending_or_applied() {
+            if let Some(prev) = self.device {
+                if prev.static_matches(device) && prev.unique_board_id.is_some() {
+                    self.binding_gen = self.binding_gen.wrapping_add(1).max(1);
+                    return true;
+                }
+            }
+        }
+        self.reset_in_place();
+        self.device = Some(device);
+        false
+    }
+
+    /// Confirms live BAR0/fuse board identity against this recovery slot.
+    ///
+    /// - Returns `true` if any pending/applied recovery records remain valid for `live` (upgrading
+    ///   same-session records' `unique_board_id` from `None` to `Some(...)` once fuses are read).
+    /// - Returns `false` and clears stale recovery records if a post-rebind or live identity check
+    ///   fails (e.g. a same-model replacement board with a different UUID, or unreadable fuses
+    ///   after a PCI rebind).
+    pub fn confirm_live_device(&mut self, live: FanDeviceIdentity) -> bool {
+        if !self.has_pending_or_applied() {
+            let board_changed = self.device.is_some_and(|prev| {
+                !prev.static_matches(live)
+                    || matches!(
+                        (prev.unique_board_id, live.unique_board_id),
+                        (Some(a), Some(b)) if !crate::le::idx::eq(&a, &b)
+                    )
+            });
+            if board_changed {
+                let mut i = 0;
+                while i < MAX_FAN_SLOTS {
+                    self.saved[i] = None;
+                    i += 1;
+                }
+            } else if live.unique_board_id.is_some() {
+                let mut i = 0;
+                while i < MAX_FAN_SLOTS {
+                    if let Some(rec) = &mut self.saved[i] {
+                        if rec.binding_gen == self.binding_gen
+                            && rec.device.unique_board_id.is_none()
+                        {
+                            rec.device.unique_board_id = live.unique_board_id;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            self.device = Some(live);
+            return true;
+        }
+
+        let mut any_mismatch = false;
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let bit = 1u32 << i;
+            if ((self.applied_mask | self.pending_mask) & bit) != 0 {
+                match self.saved[i] {
+                    Some(rec) if rec.matches_device(Some(live), self.binding_gen) => {}
+                    _ => {
+                        any_mismatch = true;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if any_mismatch {
+            self.reset_in_place();
+            self.device = Some(live);
+            return false;
+        }
+
+        if live.unique_board_id.is_some() {
+            let mut k = 0;
+            while k < MAX_FAN_SLOTS {
+                if let Some(rec) = &mut self.saved[k] {
+                    if rec.binding_gen == self.binding_gen && rec.device.unique_board_id.is_none() {
+                        rec.device.unique_board_id = live.unique_board_id;
+                    }
+                }
+                k += 1;
+            }
+        }
+        self.device = Some(live);
+        true
     }
 
     /// Records `device` only if no owning board identity is set yet.
@@ -1131,7 +1445,7 @@ impl FanOverrideRecovery {
         }
         if idx < MAX_FAN_SLOTS && ((self.applied_mask | self.pending_mask) & (1u32 << idx)) != 0 {
             if let Some(rec) = self.saved[idx] {
-                if rec.matches_device(current_device) {
+                if rec.matches_device(current_device, self.binding_gen) {
                     return Some((rec.pwm_source, rec.pwm_inverted));
                 }
             }
@@ -1167,16 +1481,18 @@ impl FanOverrideRecovery {
     }
 
     /// Captures a boot baseline + verified PWM target from a 1 Hz poll sample iff no baseline
-    /// is saved yet, no cooler on the same PWM source has an override, and device identity is set.
+    /// is saved yet, the sample is latched (`!update_pending`), no cooler on the same PWM source
+    /// has an override, and device identity is set.
     pub fn capture_baseline_from_poll(
         &mut self,
         idx: usize,
         duty_fxp: u32,
+        update_pending: bool,
         pwm_source: PwmSource,
         pwm_inverted: bool,
         sources: &[(bool, bool, PwmSource); MAX_FAN_SLOTS],
     ) {
-        if idx >= MAX_FAN_SLOTS || self.saved[idx].is_some() {
+        if idx >= MAX_FAN_SLOTS || update_pending || self.saved[idx].is_some() {
             return;
         }
         let Some(device) = self.device else {
@@ -1190,12 +1506,13 @@ impl FanOverrideRecovery {
             pwm_source,
             pwm_inverted,
             device,
+            binding_gen: self.binding_gen,
         });
     }
 
     /// Restores cooler `idx` directly to its stored verified PWM target (for AUTO restore or
-    /// teardown) iff `current_device` matches the owning board. Clears the applied bit and saved
-    /// record only once hardware restoration is confirmed.
+    /// teardown) iff `current_device` matches the owning board for `self.binding_gen`. Clears
+    /// the applied bit and saved record only once hardware restoration is confirmed.
     pub fn restore_cooler(
         &mut self,
         idx: usize,
@@ -1209,7 +1526,7 @@ impl FanOverrideRecovery {
         let Some(rec) = self.saved[idx] else {
             return Err(PwmWriteError::pre_write(status::INVALID_STATE));
         };
-        let duty = rec.restore_to_hw(io, current_device, delay_us)?;
+        let duty = rec.restore_to_hw(io, current_device, self.binding_gen, delay_us)?;
         self.applied_mask &= !(1u32 << idx);
         self.saved[idx] = None;
         Ok(duty)
@@ -1238,6 +1555,252 @@ impl FanOverrideRecovery {
             i += 1;
         }
         restored_mask
+    }
+}
+
+/// Outcome of executing a `0x2080_c531` hardware PWM write/restore transaction against BAR0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanHwControlOutcome {
+    /// First hardware/validation error encountered, if any (`None` = all requested writes succeeded).
+    pub err: Option<NvStatus>,
+    /// Bitmask of coolers that hold an active (or unconfirmed post-write) hardware override.
+    pub hw_applied: u32,
+    /// Bitmask of coolers that completed a confirmed hardware write or restore in this transaction.
+    pub confirmed_mask: u32,
+    /// Bitmask of coolers whose hardware mode may now diverge from software state due to a
+    /// post-write fault or failed undo in this transaction.
+    pub unconfirmed_add_mask: u32,
+}
+
+/// Executes the BAR0 PWM write, restore, and rollback transaction for `0x2080_c531`.
+///
+/// - For every requested manual cooler whose `hw_applied` bit was clear before this call, ALWAYS
+///   reads the fresh latched hardware duty (`read_latched_pwm_duty_fxp16_16`) immediately before
+///   writing (failing closed pre-write if unreadable or if bit 31 `update_pending` is set).
+/// - Uses that fresh `pre_write_duty` as the failed-call undo target (never an older cached
+///   `saved[i]`), and updates `recovery.saved[i]` to the fresh record when the override succeeds,
+///   faults post-write, or fails undo.
+/// - On a post-write fault (`werr.hw_may_have_changed == true`) in either the manual SET or AUTO
+///   restore branch, keeps `hw_applied |= bit` and records `unconfirmed_add_mask |= bit` WITHOUT
+///   marking the faulting cooler in `written_mask`, so the undo loop never issues a speculative
+///   nested MMIO write to the faulting cooler while still undoing earlier-succeeded coolers.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_hw_control_transaction(
+    io: &mut impl RegisterIo,
+    fan: &mut FanCoolerState,
+    req_mask: u32,
+    cur_device: Option<FanDeviceIdentity>,
+    recovery: &mut FanOverrideRecovery,
+    backup: &[CoolerControlBackup; MAX_FAN_SLOTS],
+    mut delay_us: impl FnMut(u32),
+) -> FanHwControlOutcome {
+    if let Some(dev) = cur_device {
+        if dev.unique_board_id.is_some()
+            && recovery
+                .device
+                .is_none_or(|d| d.static_matches(dev) && d.unique_board_id.is_none())
+        {
+            recovery.device = Some(dev);
+        }
+    }
+    let prev_hw_applied = recovery.applied_mask;
+    let binding_gen = recovery.binding_gen;
+    let mut hw_applied = prev_hw_applied;
+    let mut written_mask = 0u32;
+    let mut unconfirmed_add_mask = 0u32;
+    let mut write_err: Option<NvStatus> = None;
+    let mut pre_write_rec: [Option<SavedPwmRecovery>; MAX_FAN_SLOTS] = [None; MAX_FAN_SLOTS];
+
+    let mut i = 0;
+    while i < MAX_FAN_SLOTS {
+        let c = &fan.coolers[i];
+        let bit = 1u32 << i;
+        if c.active && (req_mask & bit) != 0 {
+            if let Some(target_fxp) = c.manual_duty_fxp() {
+                if !c.pwm_source_resolved {
+                    write_err = Some(status::NOT_SUPPORTED);
+                    break;
+                }
+                let Some(device) = cur_device else {
+                    write_err = Some(status::INVALID_STATE);
+                    break;
+                };
+                if (prev_hw_applied & bit) != 0 {
+                    if !recovery.saved[i].is_some_and(|r| r.matches_device(cur_device, binding_gen))
+                    {
+                        write_err = Some(status::INVALID_STATE);
+                        break;
+                    }
+                } else {
+                    let cur_duty =
+                        match read_latched_pwm_duty_fxp16_16(io, c.pwm_source, c.pwm_inverted) {
+                            Ok(Some(cur)) => cur,
+                            Ok(None) => {
+                                write_err = Some(status::INVALID_STATE);
+                                break;
+                            }
+                            Err(err) => {
+                                write_err = Some(err);
+                                break;
+                            }
+                        };
+                    pre_write_rec[i] = Some(SavedPwmRecovery {
+                        duty_fxp: cur_duty,
+                        pwm_source: c.pwm_source,
+                        pwm_inverted: c.pwm_inverted,
+                        device,
+                        binding_gen,
+                    });
+                }
+                let (lo, hi) = c.safe_hw_pwm_bounds();
+                match write_pwm_duty_fxp16_16_checked(
+                    io,
+                    c.pwm_source,
+                    target_fxp,
+                    lo,
+                    hi,
+                    c.pwm_inverted,
+                    &mut delay_us,
+                ) {
+                    Ok(_) => {
+                        hw_applied |= bit;
+                        written_mask |= bit;
+                    }
+                    Err(werr) => {
+                        if werr.hw_may_have_changed {
+                            hw_applied |= bit;
+                            unconfirmed_add_mask |= bit;
+                            if (prev_hw_applied & bit) == 0 {
+                                if let Some(rec) = pre_write_rec[i] {
+                                    recovery.saved[i] = Some(rec);
+                                }
+                            }
+                        }
+                        write_err = Some(werr.status);
+                        break;
+                    }
+                }
+            } else if (hw_applied & bit) != 0 {
+                let Some(rec) = recovery.saved[i] else {
+                    write_err = Some(status::INVALID_STATE);
+                    break;
+                };
+                match rec.restore_to_hw(io, cur_device, binding_gen, &mut delay_us) {
+                    Ok(_) => {
+                        hw_applied &= !bit;
+                        written_mask |= bit;
+                    }
+                    Err(werr) => {
+                        if werr.hw_may_have_changed {
+                            unconfirmed_add_mask |= bit;
+                        }
+                        write_err = Some(werr.status);
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if write_err.is_some() {
+        let mut k = 0;
+        while k < MAX_FAN_SLOTS {
+            let bit = 1u32 << k;
+            if (written_mask & bit) != 0 {
+                let c = &fan.coolers[k];
+                let saved_rec =
+                    recovery.saved[k].filter(|r| r.matches_device(cur_device, binding_gen));
+                let undo_target = recovery.effective_target(
+                    k,
+                    c.pwm_source_resolved,
+                    c.pwm_source,
+                    c.pwm_inverted,
+                    cur_device,
+                );
+                let (prev_duty, lo, hi) = if (prev_hw_applied & bit) != 0 {
+                    if backup[k].pwm_sim_active {
+                        let (s_lo, s_hi) =
+                            c.safe_hw_pwm_bounds_for(backup[k].pwm_min, backup[k].pwm_max);
+                        (Some(backup[k].pwm_sim), s_lo, s_hi)
+                    } else if backup[k].level_sim_active {
+                        let (s_lo, s_hi) =
+                            c.safe_hw_pwm_bounds_for(backup[k].pwm_min, backup[k].pwm_max);
+                        (Some(backup[k].level_sim), s_lo, s_hi)
+                    } else {
+                        (saved_rec.map(|r| r.duty_fxp), 0, FXP16_16_ONE)
+                    }
+                } else {
+                    (pre_write_rec[k].map(|r| r.duty_fxp), 0, FXP16_16_ONE)
+                };
+                if let (Some((undo_src, undo_inv)), Some(duty)) = (undo_target, prev_duty) {
+                    if write_pwm_duty_fxp16_16_checked(
+                        io,
+                        undo_src,
+                        duty,
+                        lo,
+                        hi,
+                        undo_inv,
+                        &mut delay_us,
+                    )
+                    .is_ok()
+                    {
+                        if (prev_hw_applied & bit) != 0 {
+                            hw_applied |= bit;
+                        } else {
+                            hw_applied &= !bit;
+                        }
+                    } else {
+                        hw_applied |= bit;
+                        unconfirmed_add_mask |= bit;
+                        if (prev_hw_applied & bit) == 0 {
+                            if let Some(rec) = pre_write_rec[k] {
+                                recovery.saved[k] = Some(rec);
+                            }
+                        }
+                    }
+                } else {
+                    hw_applied |= bit;
+                    unconfirmed_add_mask |= bit;
+                    if (prev_hw_applied & bit) == 0 {
+                        if let Some(rec) = pre_write_rec[k] {
+                            recovery.saved[k] = Some(rec);
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        recovery.applied_mask = hw_applied;
+        return FanHwControlOutcome {
+            err: write_err,
+            hw_applied,
+            confirmed_mask: 0,
+            unconfirmed_add_mask,
+        };
+    }
+
+    let mut k = 0;
+    while k < MAX_FAN_SLOTS {
+        let bit = 1u32 << k;
+        if (prev_hw_applied & bit) == 0 && (hw_applied & bit) != 0 {
+            if let Some(rec) = pre_write_rec[k] {
+                recovery.saved[k] = Some(rec);
+            }
+        } else if (prev_hw_applied & bit) != 0 && (hw_applied & bit) == 0 {
+            recovery.saved[k] = None;
+        }
+        k += 1;
+    }
+    recovery.applied_mask = hw_applied;
+    fan.poll_hardware(io);
+
+    FanHwControlOutcome {
+        err: None,
+        hw_applied,
+        confirmed_mask: written_mask,
+        unconfirmed_add_mask: 0,
     }
 }
 
@@ -1880,9 +2443,13 @@ impl FanCoolerState {
         }
     }
 
-    /// Extracts primary cooler `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)` for `hwmon`.
-    /// `pwm_enable` uses Linux standard values: `1` = manual override, `2` = automatic control.
-    pub const fn hwmon_snapshot(&self) -> Option<(u32, u32, u32, bool, bool)> {
+    /// Extracts primary cooler `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)` for `hwmon`,
+    /// emitting `pwm_enable = 0` (`-ENODATA`) when `unconfirmed_mode_mask` marks the primary
+    /// cooler's hardware mode as unconfirmed (`1` = manual override, `2` = automatic control).
+    pub const fn hwmon_snapshot_with_unconfirmed(
+        &self,
+        unconfirmed_mode_mask: u32,
+    ) -> Option<(u32, u32, u32, bool, bool)> {
         if !self.is_active() {
             return None;
         }
@@ -1890,14 +2457,21 @@ impl FanCoolerState {
             return None;
         };
         let c = &self.coolers[idx];
-        Some(hwmon_snapshot_from(
+        Some(hwmon_snapshot_from_mode(
             c.rpm_curr as u32,
             c.level_current,
             c.is_manual(),
+            (unconfirmed_mode_mask & (1u32 << idx)) != 0,
             c.tach_supported,
             c.rpm_valid,
             c.pwm_valid,
         ))
+    }
+
+    /// Extracts primary cooler `(rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid)` for `hwmon`.
+    /// `pwm_enable` uses Linux standard values: `1` = manual override, `2` = automatic control.
+    pub const fn hwmon_snapshot(&self) -> Option<(u32, u32, u32, bool, bool)> {
+        self.hwmon_snapshot_with_unconfirmed(0)
     }
 
     /// `0x2080_852e` (`NV2080_CTRL_CMD_FAN_COOLER_GET_INFO`, `_nv057638rm`, 528 B / R620 1432 B).
@@ -2544,6 +3118,8 @@ pub fn select_control_mask(params: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use crate::gpu::test_mmio::MockBar0;
 
@@ -3445,6 +4021,7 @@ mod tests {
             rpm_valid: true,
             level_current: pct_to_fxp16_16(40),
             pwm_valid: true,
+            pwm_update_pending: false,
             max_fan_active: false,
         };
         let s2 = LiveCoolerSample {
@@ -3452,6 +4029,7 @@ mod tests {
             rpm_valid: true,
             level_current: pct_to_fxp16_16(60),
             pwm_valid: true,
+            pwm_update_pending: false,
             max_fan_active: false,
         };
 
@@ -3492,15 +4070,31 @@ mod tests {
 
     #[test]
     fn recovery_record_restores_across_unresolved_restart_and_refuses_board_replacement() {
+        let uuid_a = [0x11u8; 16];
+        let uuid_b = [0x22u8; 16];
         let dev_a = FanDeviceIdentity {
             boot0: 0x1400_00a1,
             pci_device_id: 0x1dba_10de,
             pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some(uuid_a),
+        };
+        let dev_same_model_other_board = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some(uuid_b),
+        };
+        let dev_same_model_no_uuid = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: None,
         };
         let dev_b = FanDeviceIdentity {
             boot0: 0x1400_00a1,
             pci_device_id: 0x1d81_10de,
             pci_subsys_id: 0x121b_10de,
+            unique_board_id: Some(uuid_b),
         };
         let boot_duty = pct_to_fxp16_16(30);
         let manual_duty = pct_to_fxp16_16(70);
@@ -3508,6 +4102,7 @@ mod tests {
         // 1. Initial boot on dev_a: cooler 0 resolves to SCI_FAN (inverted = true).
         let mut rec = FanOverrideRecovery::EMPTY;
         assert!(!rec.rebind_device(dev_a));
+        let session1_gen = rec.binding_gen;
         let mut io = MockBar0::new();
         io.set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
             .set(NV_PGC6_SCI_FAN_CFG1, 700); // 30% inverted (1000 - 700 = 300)
@@ -3516,7 +4111,7 @@ mod tests {
             (true, true, PwmSource::SciFan),
             (false, false, PwmSource::ThermPwm),
         ];
-        rec.capture_baseline_from_poll(0, boot_duty, PwmSource::SciFan, true, &init_sources);
+        rec.capture_baseline_from_poll(0, boot_duty, false, PwmSource::SciFan, true, &init_sources);
         assert_eq!(
             rec.saved[0],
             Some(SavedPwmRecovery {
@@ -3524,6 +4119,7 @@ mod tests {
                 pwm_source: PwmSource::SciFan,
                 pwm_inverted: true,
                 device: dev_a,
+                binding_gen: session1_gen,
             })
         );
 
@@ -3543,9 +4139,11 @@ mod tests {
         );
         rec.applied_mask |= 1;
 
-        // 2. Same-device restart: rebind preserves recovery, while transient GPIO/SCI_FAN read
-        // failure leaves the newly discovered VBIOS cooler unresolved (defaulting to ThermPwm).
+        // 2. Same-device restart (matching unique_board_id): rebind preserves recovery while
+        // advancing binding_gen, even when transient GPIO/SCI_FAN read failure leaves cooler 0
+        // unresolved (defaulting to ThermPwm).
         assert!(rec.rebind_device(dev_a));
+        assert_ne!(rec.binding_gen, session1_gen);
         assert_eq!(rec.applied_mask, 1);
 
         let mut vbios_cfg = VbiosFanConfig::EMPTY;
@@ -3588,23 +4186,27 @@ mod tests {
         ];
         assert!(rec.pwm_source_overridden(&unresolved_sources, 1));
 
-        // 3. Board-replacement identity mismatch (dev_b or None) must fail closed with 0 writes.
+        // 3. Board-replacement identity mismatch (different SKU dev_b, same-model different UUID,
+        // same-model missing UUID after rebind, or None) must ALL fail closed with 0 writes.
         let mut mismatch_io = MockBar0::new();
         mismatch_io
             .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
             .set(NV_PGC6_SCI_FAN_CFG1, 300);
-        assert_eq!(
-            rec.restore_cooler(0, &mut mismatch_io, Some(dev_b), |_| {}),
-            Err(PwmWriteError::pre_write(status::INVALID_STATE))
-        );
-        assert_eq!(
-            rec.restore_cooler(0, &mut mismatch_io, None, |_| {}),
-            Err(PwmWriteError::pre_write(status::INVALID_STATE))
-        );
-        assert_eq!(
-            rec.restore_all_on_teardown(&mut mismatch_io, Some(dev_b), &mut |_| {}),
-            0
-        );
+        for bad_dev in [
+            Some(dev_b),
+            Some(dev_same_model_other_board),
+            Some(dev_same_model_no_uuid),
+            None,
+        ] {
+            assert_eq!(
+                rec.restore_cooler(0, &mut mismatch_io, bad_dev, |_| {}),
+                Err(PwmWriteError::pre_write(status::INVALID_STATE))
+            );
+            assert_eq!(
+                rec.restore_all_on_teardown(&mut mismatch_io, bad_dev, &mut |_| {}),
+                0
+            );
+        }
         assert!(mismatch_io.writes.is_empty());
         assert_eq!(rec.applied_mask, 1);
 
@@ -3650,11 +4252,426 @@ mod tests {
             ]
         );
 
-        // 6. Rebinding the slot to a replacement board (dev_b) drops dev_a's stale recovery record.
-        let mut replaced_rec = rec;
-        assert!(!replaced_rec.rebind_device(dev_b));
-        assert_eq!(replaced_rec.device, Some(dev_b));
-        assert_eq!(replaced_rec.applied_mask, 0);
-        assert_eq!(replaced_rec.saved[0], None);
+        // 6. Rebinding the slot to a replacement board (different SKU, same-model different UUID,
+        // or missing UUID) drops dev_a's stale recovery record cleanly.
+        for bad_dev in [dev_b, dev_same_model_other_board, dev_same_model_no_uuid] {
+            let mut replaced_rec = rec;
+            assert!(!replaced_rec.rebind_device(bad_dev));
+            assert_eq!(replaced_rec.device, Some(bad_dev));
+            assert_eq!(replaced_rec.applied_mask, 0);
+            assert_eq!(replaced_rec.saved[0], None);
+        }
+
+        // 7. Two-phase PCI probe rebind (`rebind_device_defer_unique_check` + `confirm_live_device`):
+        // - Refuses writes while probe-time UUID is `None`;
+        // - Authorizes restore once BAR0 fuses confirm `dev_a`;
+        // - Clears stale recovery immediately when BAR0 fuses show replacement `dev_same_model_other_board`
+        //   or unreadable fuses (`dev_same_model_no_uuid`).
+        let mut two_phase = rec;
+        assert!(two_phase.rebind_device_defer_unique_check(dev_same_model_no_uuid));
+        assert_eq!(
+            two_phase.restore_cooler(0, &mut mismatch_io, Some(dev_same_model_no_uuid), |_| {}),
+            Err(PwmWriteError::pre_write(status::INVALID_STATE))
+        );
+        let mut tp_same = two_phase;
+        assert!(tp_same.confirm_live_device(dev_a));
+        assert_eq!(tp_same.applied_mask, 1);
+        let mut tp_other = two_phase;
+        assert!(!tp_other.confirm_live_device(dev_same_model_other_board));
+        assert_eq!(tp_other.applied_mask, 0);
+        assert_eq!(tp_other.saved[0], None);
+        let mut tp_unreadable = two_phase;
+        assert!(!tp_unreadable.confirm_live_device(dev_same_model_no_uuid));
+        assert_eq!(tp_unreadable.applied_mask, 0);
+        assert_eq!(tp_unreadable.saved[0], None);
+
+        // 8. Same-session restore STILL works without fuse UUID (`unique_board_id: None`), while
+        // a subsequent PCI rebind from an un-UUID'd session fails closed immediately.
+        let mut no_uuid_rec = FanOverrideRecovery::EMPTY;
+        assert!(!no_uuid_rec.rebind_device(dev_same_model_no_uuid));
+        no_uuid_rec.capture_baseline_from_poll(
+            0,
+            boot_duty,
+            false,
+            PwmSource::SciFan,
+            true,
+            &init_sources,
+        );
+        no_uuid_rec.applied_mask = 1;
+        let mut same_sess_io = MockBar0::new();
+        same_sess_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .push_reads(NV_PGC6_SCI_FAN_CFG1, &[300, 700]);
+        let mut same_sess_restore = no_uuid_rec;
+        assert_eq!(
+            same_sess_restore.restore_cooler(
+                0,
+                &mut same_sess_io,
+                Some(dev_same_model_no_uuid),
+                |_| {},
+            ),
+            Ok(boot_duty)
+        );
+        assert!(!no_uuid_rec.rebind_device_defer_unique_check(dev_same_model_no_uuid));
+        assert_eq!(no_uuid_rec.applied_mask, 0);
+        assert_eq!(no_uuid_rec.saved[0], None);
+
+        // 9. `FanDeviceIdentity::read_from_bar0` derives `Some(unique_board_id)` from live fuses
+        // and falls back to `unique_board_id: None` on PRI fuse fault without failing static read.
+        let mut bar0_io = MockBar0::new();
+        bar0_io
+            .set(0x0000_0000, 0x1400_00a1)
+            .set(0x0000_0a00, 0x0000_0010)
+            .set(0x0008_8000, 0x1dba_10de)
+            .set(0x0008_802c, 0x121a_10de)
+            .set(0x0002_125c, 0x1111_2222)
+            .set(0x0002_1260, 0x3333_4444)
+            .set(0x0002_1264, 0x5555_6666)
+            .set(0x0002_1268, 0x7777_8888)
+            .set(0x0002_126c, 0x9999_aaaa)
+            .set(0x0002_1270, 0xbbbb_cccc)
+            .set(0x0002_1274, 0xdddd_eeee);
+        let live_id = FanDeviceIdentity::read_from_bar0(&mut bar0_io).unwrap();
+        assert_eq!(live_id.boot0, 0x1400_00a1);
+        assert!(live_id.unique_board_id.is_some());
+        bar0_io.set(0x0002_125c, 0xbad0_0001);
+        let fault_fuse_id = FanDeviceIdentity::read_from_bar0(&mut bar0_io).unwrap();
+        assert_eq!(fault_fuse_id.boot0, 0x1400_00a1);
+        assert_eq!(fault_fuse_id.unique_board_id, None);
+    }
+
+    #[test]
+    fn pending_pwm_update_trigger_blocks_baseline_capture_and_pre_write_read() {
+        let dev = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some([0x33u8; 16]),
+        };
+        let mut io = MockBar0::new();
+        io.set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 400); // 60% inverted, pending
+
+        let raw = read_pwm_raw(&mut io, PwmSource::SciFan).unwrap();
+        assert_eq!(
+            raw,
+            PwmRawSample {
+                period: 1000,
+                hi: 400,
+                update_pending: true,
+            }
+        );
+        assert_eq!(
+            read_latched_pwm_duty_fxp16_16(&mut io, PwmSource::SciFan, true),
+            Ok(None)
+        );
+
+        let pending_sample =
+            poll_cooler_hardware(&mut io, PwmSource::SciFan, true, true, false, 0, 0);
+        assert!(pending_sample.pwm_valid);
+        assert!(pending_sample.pwm_update_pending);
+
+        let mut rec = FanOverrideRecovery::EMPTY;
+        rec.device = Some(dev);
+        let sources = [
+            (true, true, PwmSource::SciFan),
+            (false, false, PwmSource::ThermPwm),
+        ];
+        rec.capture_baseline_from_poll(
+            0,
+            pending_sample.level_current,
+            pending_sample.pwm_update_pending,
+            PwmSource::SciFan,
+            true,
+            &sources,
+        );
+        assert_eq!(
+            rec.saved[0], None,
+            "pending update sample must not capture restore baseline"
+        );
+
+        // Pre-write manual SET must also fail closed without writing BAR0 while bit 31 is set.
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        fan.coolers[0].pwm_source = PwmSource::SciFan;
+        fan.coolers[0].pwm_source_resolved = true;
+        fan.coolers[0].pwm_inverted = true;
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].pwm_sim = pct_to_fxp16_16(80);
+        let backup = [CoolerControlBackup::EMPTY; MAX_FAN_SLOTS];
+        let out = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            1,
+            Some(dev),
+            &mut rec,
+            &backup,
+            |_| {},
+        );
+        assert_eq!(out.err, Some(status::INVALID_STATE));
+        assert_eq!(out.hw_applied, 0);
+        assert!(io.writes.is_empty());
+
+        // Once bit 31 clears and the real active duty (30% inverted -> hi = 700) is latched,
+        // the next poll captures the true baseline.
+        io.set(NV_PGC6_SCI_FAN_CFG1, 700);
+        let latched_sample =
+            poll_cooler_hardware(&mut io, PwmSource::SciFan, true, true, false, 0, 0);
+        assert!(latched_sample.pwm_valid);
+        assert!(!latched_sample.pwm_update_pending);
+        rec.capture_baseline_from_poll(
+            0,
+            latched_sample.level_current,
+            latched_sample.pwm_update_pending,
+            PwmSource::SciFan,
+            true,
+            &sources,
+        );
+        assert_eq!(rec.saved[0].map(|r| r.duty_fxp), Some(pct_to_fxp16_16(30)));
+    }
+
+    #[test]
+    fn manual_set_uses_fresh_pre_write_duty_for_undo_and_commits_fresh_restore_baseline() {
+        let dev = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some([0x44u8; 16]),
+        };
+        let stale_duty = pct_to_fxp16_16(30);
+        let live_duty_1 = pct_to_fxp16_16(55);
+        let live_duty_2 = pct_to_fxp16_16(62);
+        let manual_duty = pct_to_fxp16_16(80);
+
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        fan.coolers[0].pwm_source = PwmSource::ThermPwm;
+        fan.coolers[0].pwm_source_resolved = true;
+        fan.coolers[0].pwm_inverted = false;
+        fan.coolers[1] = fan.coolers[0];
+        fan.coolers[1].pwm_source = PwmSource::PmgrPwm;
+        fan.coolers[1].pwm_source_resolved = false; // forces cooler 1 pre-write NOT_SUPPORTED
+
+        let mut rec = FanOverrideRecovery::EMPTY;
+        rec.device = Some(dev);
+        // Simulate an older saved baseline (30%) left from an earlier poll or failed call while
+        // hw_applied is clear (AUTO).
+        rec.saved[0] = Some(SavedPwmRecovery {
+            duty_fxp: stale_duty,
+            pwm_source: PwmSource::ThermPwm,
+            pwm_inverted: false,
+            device: dev,
+            binding_gen: rec.binding_gen,
+        });
+
+        let mut backup = [CoolerControlBackup::EMPTY; MAX_FAN_SLOTS];
+        fan.save_cooler_controls_into(&mut backup);
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].pwm_sim = manual_duty;
+        fan.coolers[1].pwm_sim_active = true;
+        fan.coolers[1].pwm_sim = pct_to_fxp16_16(75);
+
+        // Hardware AUTO fan curve has since moved cooler 0 to 55% (hi = 550 / 1000).
+        let mut io = MockBar0::new();
+        io.set(NV_THERM_PWM0, 1000).set(NV_THERM_PWM1, 550);
+
+        let out = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b11,
+            Some(dev),
+            &mut rec,
+            &backup,
+            |_| {},
+        );
+        assert_eq!(out.err, Some(status::NOT_SUPPORTED));
+        assert_eq!(out.hw_applied, 0);
+        assert_eq!(out.unconfirmed_add_mask, 0);
+        // Cooler 0 wrote 80% (800), then undo restored FRESH 55% (550), NOT stale 30% (300).
+        let pwm1_writes: std::vec::Vec<u32> = io
+            .writes
+            .iter()
+            .filter(|(reg, _)| *reg == NV_THERM_PWM1)
+            .map(|(_, val)| *val & THERM_PWM_VALUE_MASK)
+            .collect();
+        assert_eq!(pwm1_writes, std::vec![800, 550]);
+        assert_eq!(
+            read_pwm_duty_fxp16_16(&mut io, PwmSource::ThermPwm, false),
+            Ok(Some(live_duty_1))
+        );
+
+        // Now hardware moves to 62% (620) in AUTO, and a single-cooler manual SET (80%) succeeds:
+        // recovery.saved[0] MUST update from stale 30% to fresh 62% so subsequent AUTO restore
+        // never restores the stale 30% duty!
+        io.set(NV_THERM_PWM1, 620);
+        io.writes.clear();
+        fan.restore_cooler_controls(&backup);
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].pwm_sim = manual_duty;
+        let ok_out = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b01,
+            Some(dev),
+            &mut rec,
+            &backup,
+            |_| {},
+        );
+        assert_eq!(ok_out.err, None);
+        assert_eq!(ok_out.hw_applied, 0b01);
+        assert_eq!(ok_out.confirmed_mask, 0b01);
+        assert_eq!(rec.saved[0].map(|r| r.duty_fxp), Some(live_duty_2));
+    }
+
+    #[test]
+    fn post_write_fault_skips_nested_undo_on_faulting_cooler_and_marks_unconfirmed_mode() {
+        let dev = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some([0x55u8; 16]),
+        };
+
+        // Two-cooler board: cooler 0 on THERM_PWM, cooler 1 on SCI_FAN.
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        fan.coolers[0].pwm_source = PwmSource::ThermPwm;
+        fan.coolers[0].pwm_source_resolved = true;
+        fan.coolers[0].pwm_inverted = false;
+        fan.coolers[0].rpm_curr = 2100;
+        fan.coolers[0].rpm_valid = true;
+        fan.coolers[0].level_current = pct_to_fxp16_16(40);
+        fan.coolers[0].pwm_valid = true;
+        fan.coolers[1] = fan.coolers[0];
+        fan.coolers[1].pwm_source = PwmSource::SciFan;
+        fan.coolers[1].pwm_source_resolved = true;
+        fan.coolers[1].pwm_inverted = true;
+
+        let mut backup = [CoolerControlBackup::EMPTY; MAX_FAN_SLOTS];
+        fan.save_cooler_controls_into(&mut backup);
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].pwm_sim = pct_to_fxp16_16(75);
+        fan.coolers[1].pwm_sim_active = true;
+        fan.coolers[1].pwm_sim = pct_to_fxp16_16(80);
+
+        // Cooler 0 succeeds (400 -> 750), then cooler 1 accepts CFG1 write (hi = 200) but
+        // UPDATE_TRIGGER stays stuck pending (post-write fault with hw_may_have_changed = true).
+        let mut io = MockBar0::new();
+        io.set(NV_THERM_PWM0, 1000)
+            .set(NV_THERM_PWM1, 400)
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 600); // 40% inverted latched before write
+        let mut stuck_reads = std::vec![600u32, 600u32]; // pre-write read + initial CFG1 read
+        stuck_reads.resize(
+            2 + PWM_PENDING_POLL_LIMIT as usize + 4,
+            SCI_FAN_CFG1_UPDATE_TRIGGER | 200,
+        );
+        io.push_reads(NV_PGC6_SCI_FAN_CFG1, &stuck_reads);
+
+        let mut rec = FanOverrideRecovery::EMPTY;
+        rec.device = Some(dev);
+        let out = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b11,
+            Some(dev),
+            &mut rec,
+            &backup,
+            |_| {},
+        );
+        assert_eq!(out.err, Some(NvStatus(0x65)));
+        // Cooler 0 was cleanly undone (hw_applied bit 0 cleared); faulting cooler 1 retains
+        // hw_applied bit 1 AND marks unconfirmed_add_mask bit 1, with fresh saved duty 40%.
+        assert_eq!(out.hw_applied, 0b10);
+        assert_eq!(out.unconfirmed_add_mask, 0b10);
+        assert_eq!(rec.saved[1].map(|r| r.duty_fxp), Some(pct_to_fxp16_16(40)));
+        // Earlier-succeeded cooler 0 received write (750) + undo (400).
+        let therm_writes: std::vec::Vec<u32> = io
+            .writes
+            .iter()
+            .filter(|(reg, _)| *reg == NV_THERM_PWM1)
+            .map(|(_, val)| *val & THERM_PWM_VALUE_MASK)
+            .collect();
+        assert_eq!(therm_writes, std::vec![750, 400]);
+        // Faulting cooler 1 received ONLY the single failing CFG1 write — ZERO nested undo writes!
+        let sci_cfg1_writes: std::vec::Vec<u32> = io
+            .writes
+            .iter()
+            .filter(|(reg, _)| *reg == NV_PGC6_SCI_FAN_CFG1)
+            .map(|(_, val)| *val)
+            .collect();
+        assert_eq!(
+            sci_cfg1_writes,
+            std::vec![SCI_FAN_CFG1_UPDATE_TRIGGER | 200]
+        );
+
+        // Also verify AUTO restore branch post-write fault skips nested undo and marks unconfirmed,
+        // and hwmon_snapshot_with_unconfirmed publishes pwm_enable = 0 while keeping valid RPM/PWM.
+        fan.restore_cooler_controls(&backup);
+        let mut restore_io = MockBar0::new();
+        restore_io
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .set(NV_PGC6_SCI_FAN_CFG1, 200);
+        let mut restore_stuck = std::vec![200u32];
+        restore_stuck.resize(
+            1 + PWM_PENDING_POLL_LIMIT as usize + 4,
+            SCI_FAN_CFG1_UPDATE_TRIGGER | 600,
+        );
+        restore_io.push_reads(NV_PGC6_SCI_FAN_CFG1, &restore_stuck);
+        let restore_out = apply_hw_control_transaction(
+            &mut restore_io,
+            &mut fan,
+            0b10,
+            Some(dev),
+            &mut rec,
+            &backup,
+            |_| {},
+        );
+        assert_eq!(restore_out.err, Some(NvStatus(0x65)));
+        assert_eq!(restore_out.hw_applied, 0b10);
+        assert_eq!(restore_out.unconfirmed_add_mask, 0b10);
+        let restore_cfg1_writes: std::vec::Vec<u32> = restore_io
+            .writes
+            .iter()
+            .filter(|(reg, _)| *reg == NV_PGC6_SCI_FAN_CFG1)
+            .map(|(_, val)| *val)
+            .collect();
+        assert_eq!(
+            restore_cfg1_writes,
+            std::vec![SCI_FAN_CFG1_UPDATE_TRIGGER | 600],
+            "AUTO restore post-write fault must not issue speculative nested undo write"
+        );
+
+        // hwmon_snapshot_with_unconfirmed reports pwm_enable = 0 (-ENODATA) while preserving
+        // independently valid RPM and PWM readings; once a later AUTO restore confirms cleanly,
+        // `confirmed_mask` clears unconfirmed mode and AUTO (2) returns.
+        let mut unconfirmed_mask = restore_out.unconfirmed_add_mask;
+        assert_eq!(
+            fan.hwmon_snapshot_with_unconfirmed(0b01),
+            Some((2100, fxp16_16_to_pwm255(pct_to_fxp16_16(40)), 0, true, true))
+        );
+        let mut confirm_io = MockBar0::new();
+        confirm_io
+            .set(NV_THERM_PWM0, 1000)
+            .set(NV_THERM_PWM1, 400)
+            .set(NV_THERM_FAN_TACH, 15_000) // 2000 RPM @ 2 pulses/rev
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
+            .push_reads(NV_PGC6_SCI_FAN_CFG1, &[200, 600, 600]);
+        let confirm_out = apply_hw_control_transaction(
+            &mut confirm_io,
+            &mut fan,
+            0b10,
+            Some(dev),
+            &mut rec,
+            &backup,
+            |_| {},
+        );
+        assert_eq!(confirm_out.err, None);
+        assert_eq!(confirm_out.hw_applied, 0);
+        assert_eq!(confirm_out.confirmed_mask, 0b10);
+        assert_eq!(rec.saved[1], None);
+        unconfirmed_mask &= !confirm_out.confirmed_mask;
+        assert_eq!(unconfirmed_mask, 0);
+        assert_eq!(
+            fan.hwmon_snapshot_with_unconfirmed(unconfirmed_mask),
+            Some((2000, fxp16_16_to_pwm255(pct_to_fxp16_16(40)), 2, true, true))
+        );
     }
 }

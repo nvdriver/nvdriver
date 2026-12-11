@@ -995,9 +995,16 @@ void nv_rs_hwmon_update_fan(u32 gpu_id,
                         (seq == 0 || seq >= slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])) {
                         if (seq > slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE])
                             slot->fan_pub_seq[NV_RS_HWMON_FAN_PWM_ENABLE] = seq;
-                        atomic_set(&slot->pwm_enable, (pwm_enable == 1u) ? 1 : 2);
-                        slot->fan_stamps[NV_RS_HWMON_FAN_PWM_ENABLE] = jiffies;
-                        bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
+                        if (pwm_enable == 0u) {
+                            /* Unconfirmed hardware mode: invalidate pwm1_enable (-ENODATA)
+                             * while keeping independently valid RPM and PWM channels intact. */
+                            atomic_andnot((int)(1u << NV_RS_HWMON_FAN_PWM_ENABLE),
+                                          &slot->fan_valid_mask);
+                        } else {
+                            atomic_set(&slot->pwm_enable, (pwm_enable == 1u) ? 1 : 2);
+                            slot->fan_stamps[NV_RS_HWMON_FAN_PWM_ENABLE] = jiffies;
+                            bits |= 1u << NV_RS_HWMON_FAN_PWM_ENABLE;
+                        }
                     }
                     if (bits)
                         atomic_or((int)bits, &slot->fan_valid_mask);
