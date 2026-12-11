@@ -32,19 +32,63 @@ for 580 — this is a kernel module, not the RM object.
 The shared Ghidra project for 580 is read-only and must not be mutated; create a separate
 project for 470.
 
+### Ghidra version
+
+**Ghidra 12.2.0 or newer is required.** The REA provider's Ghidra bridge does not
+accept 12.1.x for this work, and several 12.2 API changes affect the scripts in
+`scripts/`:
+
+| Change | Effect on these scripts |
+|---|---|
+| `Symbol.getSize()` removed | object sizes come from the listing's defined data, or from `readelf -sW` |
+| `Function.getAddress()` removed | use `Function.getEntryPoint()` |
+| `Function.getInstructions()` removed | use `Listing.getInstructions(function.getBody(), true)` |
+| `Relocation.getSymbol()` removed | resolve the target through `SymbolTable.getPrimarySymbol` |
+| `RelocationTable.getRelocations()` returns `Iterator<Relocation>` | iterate with `hasNext()`/`next()` |
+| `RelocationManager.RelocationIterator` is private | use the public `RelocationTable` API |
+| `Program.getAddress(long)` removed | use `AddressFactory.getDefaultAddressSpace().getAddress(long)` |
+| `MemoryBlock.getPermissions()` / `isReadOnly()` removed | use `MemoryBlock.isWrite()` |
+
+A stale script in `scripts/` breaks the whole script path (Ghidra compiles every
+`.java` file in the path before running any of them), so the scripts are kept
+compile-clean.
+
 ## Contents
 
 | Path | What |
 |---|---|
 | `BRIEF.md` | Scope, architecture, rules, deliverable format |
+| `KEPLER_FACTS.md` | The derived Kepler facts: architecture, class IDs, HAL surface, MMU geometry |
 | `nvidia.ko` | The 470.256.02 module (untracked; see below) |
+| `nvidia-uvm.ko` | The 470.256.02 UVM module (untracked; see below) |
 | `rm_syms.txt` | 38,565 unique `_nv*rm` symbol names from the module |
 | `repo_rm.txt` | 4,542 `_nv*rm` names referenced by this repo (580 vintage) |
 | `overlap.txt` | The 2,180 class names common to both |
+| `scripts/` | Ghidra scripts that produce every value in `KEPLER_FACTS.md` |
+| `tools/` | Host-side scripts (class-table scanning, evidence extraction) |
+| `evidence/` | The raw output of each script, committed |
 
-`nvidia.ko` (42 MB) is **not committed** — it is a proprietary NVIDIA artifact. Fetch it
-with the command above and verify the digest. The derived text files are small and are
-committed as evidence.
+`nvidia.ko` (42 MB) and `nvidia-uvm.ko` (2.6 MB) are **not committed** — they are
+proprietary NVIDIA artifacts. Fetch them with the command above and verify the digests.
+The derived text files are small and are committed as evidence.
+
+### The UVM module is the better source for class IDs
+
+`nvidia.ko` carries 38,640 `_nv*rm` symbols and is dense enough that a
+role-byte sweep over it is mostly noise. `nvidia-uvm.ko` is unstripped **and
+carries upstream NVIDIA source names**, so its tables are directly readable:
+
+- `host_table` — one entry per architecture, naming that architecture's host
+  (channel) class.
+- `ce_table` — one entry per architecture, naming that architecture's DMA copy
+  class.
+- `uvm_hal_<arch>_arch_init_properties` — one function per architecture, holding
+  that architecture's MMU geometry.
+- Symbol names that spell the class ID, e.g.
+  `uvm_hal_kepler_host_wait_for_idle_a06f`.
+
+The kernel module remains the source for the compute and 3D classes, which the
+UVM tables do not carry.
 
 ## Why the oracle is 470 and not 580
 
