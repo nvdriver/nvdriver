@@ -3930,6 +3930,8 @@ struct FanRuntimeSlot {
     last_hwmon_inval_mask: u32,
     #[cfg(test)]
     last_hwmon_inval_seq: u64,
+    #[cfg(test)]
+    last_hwmon_pub: (u32, bool, bool, bool, u64),
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3955,6 +3957,8 @@ impl FanRuntimeSlot {
         last_hwmon_inval_mask: 0,
         #[cfg(test)]
         last_hwmon_inval_seq: 0,
+        #[cfg(test)]
+        last_hwmon_pub: (0, false, false, false, 0),
     };
 
     /// Kernel-object constraint (`AGENTS.md` §4): field-by-field reset avoids emitting a
@@ -3984,6 +3988,7 @@ impl FanRuntimeSlot {
         {
             self.last_hwmon_inval_mask = 0;
             self.last_hwmon_inval_seq = 0;
+            self.last_hwmon_pub = (0, false, false, false, 0);
         }
     }
 
@@ -4453,7 +4458,14 @@ fn publish_fan_hwmon(
         );
     }
     #[cfg(test)]
-    let _ = (gpu_id, rpm, pwm_0_255, pwm_enable, rpm_valid, pwm_valid, mode_valid, seq);
+    {
+        let _ = (rpm, pwm_0_255);
+        with_fan_slots(|slots| {
+            if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
+                slot.last_hwmon_pub = (pwm_enable, rpm_valid, pwm_valid, mode_valid, seq);
+            }
+        });
+    }
 }
 
 /// Invalidates cached Linux `/sys/class/hwmon` fan channels in `channel_mask`
@@ -4621,6 +4633,57 @@ fn sync_gpu_fan_state_from_slot(
     });
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn commit_fan_hw_control_error(
+    gpu_id: u32,
+    recovery: &mut nv_rs_core::gpu::fan_cooler::FanOverrideRecovery,
+    outcome: &nv_rs_core::gpu::fan_cooler::FanHwControlOutcome,
+) {
+    let hwmon_mode = with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false)?;
+        recovery.applied_mask = outcome.hw_applied;
+        recovery.pending_mask = 0;
+        slot.recovery.copy_from_in_place(recovery);
+        if outcome.replacement_cleared {
+            slot.manual_override_mask = 0;
+            slot.unconfirmed_mode_mask = 0;
+        }
+        slot.manual_override_mask &= !(outcome.confirmed_mask & !outcome.hw_applied);
+        slot.unconfirmed_mode_mask &= !outcome.confirmed_mask;
+        let unresolved_auto = outcome.hw_applied & !slot.manual_override_mask;
+        let added_unconfirmed = outcome.unconfirmed_add_mask | unresolved_auto;
+        slot.unconfirmed_mode_mask |= added_unconfirmed;
+        slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
+        let idx = slot.primary_cooler_index()?;
+        let bit = 1u32 << idx;
+        let primary_unconfirmed = (slot.unconfirmed_mode_mask & bit) != 0
+            || ((slot.recovery.applied_mask & bit) != 0
+                && (slot.manual_override_mask & bit) == 0);
+        if added_unconfirmed != 0 && primary_unconfirmed {
+            Some((0u32, slot.next_hwmon_seq()))
+        } else if (outcome.confirmed_mask & bit) != 0
+            && !primary_unconfirmed
+            && (slot.recovery.applied_mask & bit) == 0
+        {
+            // Retained prior-target restore confirmed AUTO before a later pre-write failure:
+            // publish mode-only AUTO (`pwm1_enable = 2`) without touching RPM/PWM timestamps.
+            Some((2u32, slot.next_hwmon_seq()))
+        } else {
+            None
+        }
+    });
+    if let Some((mode, seq)) = hwmon_mode {
+        if mode == 0 {
+            // Publish ONLY the `pwm1_enable` mode invalidation without republishing cached
+            // RPM or PWM readings, so their original timestamps remain unchanged and they
+            // expire on their original schedule.
+            invalidate_fan_hwmon(gpu_id, HWMON_FAN_MASK_PWM_ENABLE, seq);
+        } else {
+            publish_fan_hwmon(gpu_id, Some((0, 0, mode, false, false)), true, seq);
+        }
+    }
+}
+
 /// Applies accepted `0x2080_c531` manual/auto fan cooler control updates to live hardware
 /// (strictly clamped to VBIOS `[pwm_min, pwm_max]`, restoring saved boot duty to the verified
 /// recovery target on return to AUTO or transition to `bRpmSimActive`) and refreshes `hwmon`.
@@ -4769,38 +4832,7 @@ unsafe fn apply_gpu_fan_hw_control(
     }
 
     if let Some(err) = outcome.err {
-        let hwmon_seq = with_fan_slots(|slots| {
-            let slot = find_fan_slot_mut(slots, gpu_id, false)?;
-            recovery.applied_mask = outcome.hw_applied;
-            recovery.pending_mask = 0;
-            slot.recovery.copy_from_in_place(recovery);
-            if outcome.replacement_cleared {
-                slot.manual_override_mask = 0;
-                slot.unconfirmed_mode_mask = 0;
-            }
-            slot.unconfirmed_mode_mask &= !outcome.confirmed_mask;
-            let unresolved_auto = outcome.hw_applied & !slot.manual_override_mask;
-            let added_unconfirmed = outcome.unconfirmed_add_mask | unresolved_auto;
-            slot.unconfirmed_mode_mask |= added_unconfirmed;
-            slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
-            if added_unconfirmed != 0 {
-                let primary_unconfirmed = slot.primary_cooler_index().is_some_and(|idx| {
-                    let bit = 1u32 << idx;
-                    (slot.unconfirmed_mode_mask & bit) != 0
-                        || ((slot.recovery.applied_mask & bit) != 0
-                            && (slot.manual_override_mask & bit) == 0)
-                });
-                primary_unconfirmed.then(|| slot.next_hwmon_seq())
-            } else {
-                None
-            }
-        });
-        if let Some(seq) = hwmon_seq {
-            // Publish ONLY the `pwm1_enable` mode invalidation without republishing cached
-            // RPM or PWM readings, so their original timestamps remain unchanged and they
-            // expire on their original schedule.
-            invalidate_fan_hwmon(gpu_id, HWMON_FAN_MASK_PWM_ENABLE, seq);
-        }
+        commit_fan_hw_control_error(gpu_id, recovery, &outcome);
         return Err(err);
     }
 
@@ -5818,6 +5850,76 @@ fn fan_slot_supports_gpu_id_zero_and_clears_history_on_mapping_change() {
         assert_eq!(slot.recovery.saved[0], Some(saved_rec));
         slot.reset_in_place();
         assert!(!slot.occupied);
+    });
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+#[test]
+fn fan_error_commit_publishes_mode_only_auto_after_retained_restore_succeeds() {
+    use nv_rs_core::gpu::fan_cooler::{
+        FanCoolerState, FanDeviceIdentity, FanHwControlOutcome, FanOverrideRecovery,
+    };
+
+    let gpu_id = 0x00fa_1273u32;
+    let dev = FanDeviceIdentity {
+        boot0: 0x1400_00a1,
+        pci_device_id: 0x1dba_10de,
+        pci_subsys_id: 0x121a_10de,
+        unique_board_id: Some([0xaa; 16]),
+    };
+    let fan = FanCoolerState::gv100_workstation_default();
+    seed_gpu_fan_slot(gpu_id, dev, Some(&fan));
+
+    // Start with cooler 0 previously unconfirmed from a retained prior-target override.
+    with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false).unwrap();
+        slot.recovery.applied_mask = 1;
+        slot.unconfirmed_mode_mask = 1;
+    });
+
+    // Retained prior-target restore succeeded (hw_applied == 0, confirmed_mask == 1), then
+    // the new target failed pre-write: commit must clear unconfirmed state and publish a
+    // mode-only AUTO update (`pwm_enable = 2`, `rpm_valid = false`, `pwm_valid = false`,
+    // `mode_valid = true`) without invalidating pwm1_enable or touching RPM/PWM timestamps.
+    let mut rec = FanOverrideRecovery::EMPTY;
+    rec.device = Some(dev);
+    let migrated_outcome = FanHwControlOutcome {
+        err: Some(nv_rs_core::rmapi::status::INVALID_STATE),
+        hw_applied: 0,
+        confirmed_mask: 1,
+        unconfirmed_add_mask: 0,
+        replacement_cleared: false,
+        capture_seq: 0,
+    };
+    commit_fan_hw_control_error(gpu_id, &mut rec, &migrated_outcome);
+    let auto_seq = with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false).unwrap();
+        assert_eq!(slot.recovery.applied_mask, 0);
+        assert_eq!(slot.unconfirmed_mode_mask, 0);
+        assert_eq!(slot.last_hwmon_inval_mask, 0);
+        let (mode, rpm_v, pwm_v, mode_v, seq) = slot.last_hwmon_pub;
+        assert_eq!((mode, rpm_v, pwm_v, mode_v), (2, false, false, true));
+        assert!(seq > 0);
+        seq
+    });
+
+    // Conversely, a post-write fault (`unconfirmed_add_mask == 1`) invalidates pwm1_enable
+    // rather than publishing AUTO.
+    let fault_outcome = FanHwControlOutcome {
+        err: Some(nv_rs_core::rmapi::status::TIMEOUT),
+        hw_applied: 1,
+        confirmed_mask: 0,
+        unconfirmed_add_mask: 1,
+        replacement_cleared: false,
+        capture_seq: 0,
+    };
+    commit_fan_hw_control_error(gpu_id, &mut rec, &fault_outcome);
+    with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false).unwrap();
+        assert_eq!(slot.unconfirmed_mode_mask, 1);
+        assert_eq!(slot.last_hwmon_inval_mask, HWMON_FAN_MASK_PWM_ENABLE);
+        assert!(slot.last_hwmon_inval_seq > auto_seq);
+        slot.reset_in_place();
     });
 }
 
