@@ -235,7 +235,20 @@ def main(argv=None):
     else:
         print("ok  repo boot0   0x0e0..=0x10f => Kepler")
 
-    # 8. The 470's own chip-tuple fixture, with its own provenance.  It is a
+    # 8. The firmware consumers: the open stack's per-chip firmware names
+    #    must be exactly the eight images the directory provides.
+    consumers = read("Kepler470FirmwareConsumers.txt")
+    for name in ("fecs_inst", "fecs_data", "gpccs_inst", "gpccs_data",
+                 "sw_bundle_init", "sw_ctx", "sw_method_init", "sw_nonctx"):
+        if f"    {name}  <-- per-chip firmware" not in consumers:
+            failures.append(f"{name} is missing from the firmware consumers evidence")
+    if "the two sets are the same" not in consumers:
+        failures.append(
+            "the open stack's firmware names and the provided images are not the same set")
+    if not failures:
+        print("ok  firmware       the open stack's 8 names match the directory")
+
+    # 9. The 470's own chip-tuple fixture, with its own provenance.  It is a
     #    separate table from a separate driver vintage, so it does not go into
     #    the 580's `abi/hardware/chip-tuples.json`.
     fixture = ROOT / "chip-tuples.json"
@@ -265,6 +278,31 @@ def main(argv=None):
             failures.append("the provenance's original ELF digest is malformed")
         if not failures:
             print("ok  470 fixture  chip-tuples.json (82 rows) with matching provenance")
+
+    # 10. The plan: the memory domain's decision is the first the evidence
+    #     supports, and the upstream checker must accept the plan.
+    plan_path = ROOT.parents[1] / "analysis/generation-review/kepler-gk208-plan.json"
+    if not plan_path.is_file():
+        failures.append("the Kepler generation-integration plan is missing")
+    else:
+        plan = json.loads(plan_path.read_text())
+        decisions = {c["kind"]: c for c in plan["components"]}
+        memory = decisions.get("memory", {})
+        if memory.get("decision") != "changed":
+            failures.append(
+                f"the plan's memory decision is {memory.get('decision')}, expected changed")
+        if memory.get("interface") != [0, 0]:
+            failures.append(
+                f"the plan's memory interface is {memory.get('interface')}, expected [0, 0]")
+        if memory.get("reference_interface") != [1, 0]:
+            failures.append(
+                "the plan's memory reference interface is not [1, 0] (MmuFormat Ver1)")
+        unknown = [kind for kind, c in decisions.items() if c["decision"] == "unknown"]
+        if len(unknown) != 10:
+            failures.append(
+                f"{len(unknown)} plan domains are still unknown, expected 10")
+        if not failures:
+            print("ok  plan           memory=changed [0,0] vs [1,0]; 10 domains unknown")
 
     print()
     if failures:

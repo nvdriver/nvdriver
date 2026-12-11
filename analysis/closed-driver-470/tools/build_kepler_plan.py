@@ -9,10 +9,14 @@ unknown/reuse/changed/new/absent, a rationale, and evidence references
 
 Upstream's guidance is explicit: "The initial plan exits nonzero on check
 because all eleven core domains are unknown. Keep it that way until evidence
-exists."  For Kepler the *decisions* stay unknown -- equivalence with the
-Maxwell1 reference has not been established for any domain -- but each domain
-that now has evidence records it, so the plan is the living document the
-method intends rather than an empty stub.
+exists."  The *memory* domain now has evidence for a decision -- Kepler uses
+the same per-architecture MMU interface as Maxwell1 with a different
+implementation -- so it is recorded as `changed`, with the interface versions
+the repository's own `MmuFormat` generation carries (Ver0 for Kepler, Ver1
+for the Maxwell1 reference).  The other ten domains stay unknown: equivalence
+with the Maxwell1 reference has not been established for them.  Each domain
+that has evidence records it, so the plan is the living document the method
+intends rather than an empty stub.
 
 Usage:
     build_kepler_plan.py [--out analysis/generation-review/kepler-gk208-plan.json]
@@ -33,19 +37,44 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 REFERENCE = "11:7"
 TARGET = "10:8"
 
+# The domains whose decision the evidence now supports, and the interface
+# version each one carries.  The interface version is the repository's own
+# `MmuFormat` generation for the memory domain: Ver0 for Kepler, Ver1 for
+# Maxwell1, which is the reference chip.  A `changed` decision needs an
+# exact [major, minor] interface version; the checker verifies the format and
+# that a `reuse` decision's reference interface matches.
+DOMAIN_DECISIONS = {
+    "memory": {
+        "decision": "changed",
+        "interface": [0, 0],
+        "reference_interface": [1, 0],
+    },
+}
+
 # Per-domain notes and the committed evidence that backs them.
 DOMAIN_EVIDENCE = {
     "memory": (
-        "Kepler has its own MMU, not Maxwell1's MMU v1: 8-byte entries, one "
-        "level, a 40-bit VA, and 64 KiB / 128 KiB big pages "
+        "Kepler has its own MMU geometry, not Maxwell1's MMU v1: 8-byte "
+        "entries, one level, a 40-bit VA, and 64 KiB / 128 KiB big pages "
         "(index_bits_kepler_64 = 14/14/10, index_bits_kepler_128 = "
-        "13/15/10). Carried in the code as MmuFormat::Ver0. The decision "
-        "stays unknown: whether the page-table interface is Maxwell1's with a "
-        "changed encoding or a separate interface has not been established.",
+        "13/15/10). Carried in the code as MmuFormat::Ver0. The decision is "
+        "changed: the interface is the same one the repository already "
+        "implements. The 470 UVM carries the per-architecture MMU as the "
+        "uvm_mmu_mode_hal_struct vtable, with fourteen operations, and "
+        "Kepler fills it twice (64 KiB and 128 KiB big pages); the "
+        "repository's src/nvidia/src/uvm/mmu_v1.rs is Maxwell1's instance of "
+        "that same interface. The 470 UVM's architecture chain makes Kepler "
+        "the root -- GK100 -> GK110 -> GK200 -> GM000 -> GM200 -> GP100 -> "
+        "GV100 -> TU100 -> GA100 -- with each architecture inheriting its "
+        "parent's unset operations, so Maxwell1 takes its MMU geometry from "
+        "Kepler in this driver vintage and Pascal, Volta, Turing and Ampere "
+        "each override it. So: the same interface, a different "
+        "implementation.",
         [
             "analysis/closed-driver-470/evidence/Kepler470UvmKeplerGeometry.txt",
             "analysis/closed-driver-470/evidence/Kepler470UvmKeplerPageTables.txt",
             "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
+            "analysis/closed-driver-470/evidence/Kepler470MmuGeometry.txt",
         ],
     ),
     "copy": (
@@ -101,11 +130,16 @@ DOMAIN_EVIDENCE = {
         "nv-kernel.o_binary. For a clean-room target the images are "
         "therefore available from the same place the 580 line already loads "
         "per-chip images from, through the same Linux firmware loader, so "
-        "the loading mechanism is reuse. The decision stays unknown because "
-        "the Kepler falcon HAL that consumes them has not been recovered.",
+        "the loading mechanism is reuse. The image set matches what the open "
+        "stack uses: nouveau's in-kernel NVKM lists exactly these eight "
+        "names, and linux-firmware provides exactly these eight files. The "
+        "decision stays unknown because the Kepler falcon HAL that consumes "
+        "them has not been recovered, and because the distribution's copies "
+        "are not the bytes inside the 470's encrypted netlists.",
         [
             "analysis/closed-driver-470/evidence/Kepler470FirmwareSource.txt",
             "analysis/closed-driver-470/evidence/Kepler470Firmware.txt",
+            "analysis/closed-driver-470/evidence/Kepler470FirmwareConsumers.txt",
         ],
     ),
     "scheduler": (
@@ -195,6 +229,12 @@ def main(argv=None):
         note, paths = DOMAIN_EVIDENCE.get(kind, ("", []))
         if note:
             component["note"] = note
+        decision = DOMAIN_DECISIONS.get(kind)
+        if decision:
+            component["decision"] = decision["decision"]
+            component["interface"] = decision["interface"]
+            if "reference_interface" in decision:
+                component["reference_interface"] = decision["reference_interface"]
         evidence = []
         for rel in paths:
             path = ROOT / rel

@@ -1,0 +1,235 @@
+Kepler's MMU against the repository's Maxwell1 MMU V1
+
+470 UVM source: /tmp/opencode/470-extract/kernel/nvidia-uvm
+repository:     /mnt/build/src/github/nvdriver
+
+=== 1. the interface both architectures use ===
+  the 470 UVM's per-architecture MMU vtable: uvm_mmu_mode_hal_struct
+    make_pte
+    make_sked_reflected_pte
+    make_sparse_pte
+    unmapped_pte
+    poisoned_pte
+    make_pde
+    entry_size
+    entries_per_index
+    entry_offset
+    index_bits
+    num_va_bits
+    allocation_size
+    page_table_depth
+    page_sizes
+
+=== 2. the architecture chain the 470 UVM builds ===
+  uvm_hal.c's arch_table, and uvm_hal.c's ops_init_from_parent,
+  which copies each architecture's unset operations from its parent.
+  The chain is a *parent* chain, so an architecture that does not
+  set an operation inherits it.
+    GK100    parent=(root)   mmu_mode_hal=uvm_hal_mmu_mode_kepler
+    GK110    parent=GK100    mmu_mode_hal=(inherited)
+    GK200    parent=GK110    mmu_mode_hal=(inherited)
+    GM000    parent=GK200    mmu_mode_hal=(inherited)
+    GM200    parent=GM000    mmu_mode_hal=(inherited)
+    GP100    parent=GM200    mmu_mode_hal=uvm_hal_mmu_mode_pascal
+    GV100    parent=GP100    mmu_mode_hal=uvm_hal_mmu_mode_volta
+    TU100    parent=GV100    mmu_mode_hal=uvm_hal_mmu_mode_turing
+    GA100    parent=TU100    mmu_mode_hal=uvm_hal_mmu_mode_ampere
+
+=== 3. Kepler's two instances of that vtable ===
+  kepler_64_mmu_mode_hal:
+    make_pte
+    make_sked_reflected_pte
+    make_sparse_pte
+    unmapped_pte
+    poisoned_pte
+    make_pde
+    entry_size
+    index_bits
+    entries_per_index
+    entry_offset
+    num_va_bits
+    allocation_size
+    page_table_depth
+    page_sizes
+  kepler_128_mmu_mode_hal:
+    make_pte
+    make_sked_reflected_pte
+    make_sparse_pte
+    unmapped_pte
+    poisoned_pte
+    make_pde
+    entry_size
+    index_bits
+    entries_per_index
+    entry_offset
+    num_va_bits
+    allocation_size
+    page_table_depth
+    page_sizes
+
+=== 4. Kepler's geometry (uvm_kepler_mmu.c) ===
+  --- entries_per_index_kepler ---
+    entries_per_index_kepler(NvU32 depth)
+    {
+        UVM_ASSERT(depth < 2);
+        if (depth == 0)
+            return 2;
+        return 1;
+    }
+  --- entry_offset_kepler ---
+    entry_offset_kepler(NvU32 depth, NvU32 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        if (page_size == UVM_PAGE_SIZE_4K && depth == 0)
+            return MMU_SMALL;
+        return MMU_BIG;
+    }
+  --- entry_size_kepler ---
+    entry_size_kepler(NvU32 depth)
+    {
+        UVM_ASSERT(depth < 2);
+        return 8;
+    }
+  --- index_bits_kepler_64 ---
+    index_bits_kepler_64(NvU32 depth, NvU32 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        UVM_ASSERT(page_size == UVM_PAGE_SIZE_4K ||
+                   page_size == UVM_PAGE_SIZE_64K ||
+                   (depth == 0 && page_size == UVM_PAGE_SIZE_AGNOSTIC));
+    
+        if (depth == 0) {
+            return 14;
+        }
+        else {
+            if (page_size == UVM_PAGE_SIZE_4K)
+                return 14;
+            else
+                return 10;
+        }
+    }
+  --- index_bits_kepler_128 ---
+    index_bits_kepler_128(NvU32 depth, NvU32 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        UVM_ASSERT(page_size == UVM_PAGE_SIZE_4K ||
+                   page_size == UVM_PAGE_SIZE_128K ||
+                   (depth == 0 && page_size == UVM_PAGE_SIZE_AGNOSTIC));
+    
+        if (depth == 0) {
+            return 13;
+        }
+        else {
+            if (page_size == UVM_PAGE_SIZE_4K)
+                return 15;
+            else
+                return 10;
+        }
+    }
+  --- num_va_bits_kepler ---
+    num_va_bits_kepler(void)
+    {
+        return 40;
+    }
+  --- allocation_size_kepler_64 ---
+    allocation_size_kepler_64(NvU32 depth, NvU32 page_size)
+    {
+        return entry_size_kepler(depth) << index_bits_kepler_64(depth, page_size);
+    }
+  --- allocation_size_kepler_128 ---
+    allocation_size_kepler_128(NvU32 depth, NvU32 page_size)
+    {
+        return entry_size_kepler(depth) << index_bits_kepler_128(depth, page_size);
+    }
+  --- page_table_depth_kepler ---
+    page_table_depth_kepler(NvU32 page_size)
+    {
+        return 1;
+    }
+  --- page_sizes_kepler_64 ---
+    page_sizes_kepler_64(void)
+    {
+        return UVM_PAGE_SIZE_64K | UVM_PAGE_SIZE_4K;
+    }
+  --- page_sizes_kepler_128 ---
+    page_sizes_kepler_128(void)
+    {
+        return UVM_PAGE_SIZE_128K | UVM_PAGE_SIZE_4K;
+    }
+
+=== 5. the repository's Maxwell1 MMU V1 (src/nvidia/src/uvm/mmu_v1.rs) ===
+    //! Exact Maxwell (GM10x/GM20x) 2-level 40-bit MMU V1 page-table entry encoders and geometry,
+    //! matching NVIDIA 580.178.04 `nvidia-uvm/uvm_maxwell_mmu.c` and `hwref/maxwell/gm107/dev_mmu.h`
+    //! bit-for-bit.
+    //!
+    //! Layout (`uvm_maxwell_mmu.c:25-35`):
+    //! - 64 KiB big page: Depth 0 = PDE (`39:26`, 14 bits), Depth 1 = PTE Big (`25:16`, 10 bits) / PTE 4K (`25:12`, 14 bits)
+    //! - 128 KiB big page: Depth 0 = PDE (`39:27`, 13 bits), Depth 1 = PTE Big (`26:17`, 10 bits) / PTE 4K (`26:12`, 15 bits)
+    
+    use super::va_space::Protection;
+    
+    pub const PAGE_4K: u64 = 1 << 12;
+    pub const PAGE_64K: u64 = 1 << 16;
+    pub const PAGE_128K: u64 = 1 << 17;
+    pub const NUM_VA_BITS: u32 = 40;
+    
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Aperture {
+        Video,
+        Peer(u8),
+        SystemCoherent,
+    }
+    
+    /// `NV_MMU_PDE_*` (64-bit packed dual PDE: low u32 = BIG, high u32 = SMALL).
+    pub const PDE_APERTURE_BIG_VIDEO: u64 = 1;
+    pub const PDE_APERTURE_BIG_SYS_COHERENT: u64 = 2;
+    pub const PDE_APERTURE_SMALL_VIDEO: u64 = 1 << 32;
+    pub const PDE_APERTURE_SMALL_SYS_COHERENT: u64 = 2 << 32;
+    pub const PDE_VOL_SMALL_TRUE: u64 = 1 << 34;
+    pub const PDE_VOL_BIG_TRUE: u64 = 1 << 35;
+    
+    /// `NV_MMU_PTE_*` (64-bit Maxwell MMU V1 PTE).
+    pub const PTE_VALID_TRUE: u64 = 1 << 0;
+    pub const PTE_PRIVILEGE_TRUE: u64 = 1 << 1;
+    pub const PTE_READ_ONLY_TRUE: u64 = 1 << 2;
+    pub const PTE_VOL_TRUE: u64 = 1 << 32;
+    pub const PTE_APERTURE_VIDEO: u64 = 0 << 33;
+    pub const PTE_APERTURE_PEER: u64 = 1 << 33;
+    pub const PTE_APERTURE_SYS_COHERENT: u64 = 2 << 33;
+    pub const PTE_WRITE_DISABLE_TRUE: u64 = 1 << 63;
+    
+    pub const PTE_KIND_PITCH: u64 = 0x00;
+    pub const PTE_KIND_SMSKED_MESSAGE: u64 = 0xca;
+    
+    /// Exact `index_bits_maxwell_64` / `index_bits_maxwell_128`.
+    #[inline]
+    pub const fn index_bits(depth: u32, page_size: u64, big_128k: bool) -> u32 {
+        match (depth, big_128k) {
+            (0, false) => 14,
+            (0, true) => 13,
+            (1, false) => {
+                if page_size == PAGE_4K {
+                    14
+                } else {
+                    10
+                }
+            }
+            (1, true) => {
+                if page_size == PAGE_4K {
+                    15
+                } else {
+
+=== 6. the comparison ===
+  interface:  the same.  Both architectures fill the 470 UVM's
+              uvm_mmu_mode_hal_t, and the generic walk in uvm_mmu.c
+              uses it; the repository's mmu_v1.rs is Maxwell1's
+              instance of that same interface.
+  geometry:   different.  Kepler is one level with 8-byte entries
+              (one entry packs the big and small halves); Maxwell1
+              is two levels with 16-byte entries.  The index bit
+              counts are the same numbers (14/13 at the top, 14/15
+              and 10 below), the VA is 40 bits in both, and both
+              support 64 KiB and 128 KiB big pages.
+  so the domain's decision is `changed`: the same interface, a
+  different implementation.
+

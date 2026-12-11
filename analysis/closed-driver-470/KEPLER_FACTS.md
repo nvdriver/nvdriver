@@ -645,6 +645,49 @@ sets `PRIVILEGE` and clears `VOL`, because the MMU still reads the `VOL` and
 `PRIVILEGE` fields of an invalid entry, and that is what makes invalidating a
 mixed PDE range fast.
 
+### 4.1a The interface, and what it says about Kepler
+
+The 470 UVM carries the per-architecture MMU as a vtable,
+`uvm_mmu_mode_hal_struct`, with fourteen operations:
+
+```
+make_pte  make_sked_reflected_pte  make_sparse_pte  unmapped_pte
+poisoned_pte  make_pde  entry_size  entries_per_index  entry_offset
+index_bits  num_va_bits  allocation_size  page_table_depth  page_sizes
+```
+
+Kepler fills it twice -- once for 64 KiB big pages and once for 128 KiB --
+and the generic walk in `uvm_mmu.c` uses it.  The repository's
+`src/nvidia/src/uvm/mmu_v1.rs` is Maxwell1's instance of the same interface,
+so **Kepler's MMU is the same interface with a different implementation**:
+one level and 8-byte entries (one entry packs the big and small halves),
+against Maxwell1's two levels and 16-byte entries.  The index bit counts are
+the same numbers (14/13 at the top, 14/15 and 10 below), the VA is 40 bits
+in both, and both support 64 KiB and 128 KiB big pages.
+
+**And the 470 UVM's architecture chain makes Kepler the root.**  The chain is
+a *parent* chain -- `ops_init_from_parent` copies each architecture's unset
+operations from its parent -- and it runs
+
+```
+GK100 -> GK110 -> GK200 -> GM000 -> GM200 -> GP100 -> GV100 -> TU100 -> GA100
+```
+
+with GK100 (Kepler) at the root supplying `uvm_hal_mmu_mode_kepler`.  GK110
+and GK200 inherit it; **GM000 and GM200 inherit it too**, because neither
+sets its own `mmu_mode_hal`; Pascal, Volta, Turing and Ampere each override
+it.
+
+So in this driver vintage the repository's own reference chip -- Maxwell1 --
+takes its MMU geometry from Kepler, and Kepler's is the base every later
+architecture inherits from unless it overrides.  That is the same shape as
+the class-ID inheritance chains in section 2.4a: **Kepler is the root of the
+470's inheritance chains**, and the geometry the later generations carry
+descends from it.
+
+`evidence/Kepler470MmuGeometry.txt` carries the vtable, the chain and the
+geometry functions.
+
 ### 4.2 The 470 UVM's per-architecture HAL init
 `nvidia-uvm.ko` exports one `uvm_hal_<arch>_arch_init_properties` per
 architecture, and the 470 module's are present for Kepler, Maxwell, Pascal,
@@ -818,10 +861,31 @@ controlled one.)
   (`nvdriver/<version>/...`) as the fallback when a distribution drops them.
   **No new installer work is required**, and the private-store mechanism that
   already exists covers the fallback.
-- **The consumer of those images is the open-source stack.**  nouveau's
-  in-kernel NVKM carries the names `fecs_inst` and `fecs_data` and the
-  per-chip path `drivers/gpu/drm/nouveau/nvkm/subdev/instmem/gk20a.c`, which
-  is where the `nvidia/gk20a/` directory name comes from.
+
+  The one thing this does *not* give is parity with the proprietary driver:
+  the images the open stack loads are the distribution's copies, not the
+  bytes inside the 470's encrypted netlists.  A Kepler target that has to
+  match the proprietary driver exactly would need those bytes, and getting
+  them means decrypting the netlists -- a separate piece of work, and one
+  the open stack's route does not need.
+- **The consumer of those images is the open-source stack, and the set
+  matches exactly.**  nouveau's in-kernel NVKM lists the per-chip firmware
+  names in one run:
+
+  ```
+  sw_nonctx  sw_ctx  sw_bundle_init  sw_method_init
+  fecs_inst  fecs_data  gpccs_inst  gpccs_data
+  ```
+
+  -- the same eight roles the inventory records, and exactly the eight files
+  `linux-firmware` provides in `nvidia/gk20a/`.  Its per-chip path is
+  `drivers/gpu/drm/nouveau/nvkm/subdev/instmem/gk20a.c`, which is where the
+  directory name comes from
+  (`evidence/Kepler470FirmwareConsumers.txt`).
+
+  So the two stacks need the same image *roles*; the proprietary driver has
+  its own copies inside the encrypted netlists, and the open stack reads the
+  distribution's copies.
 - **What remains proprietary is the RM code, not the firmware.**  For Kepler
   the firmware half of "survive NVIDIA dropping support" is already covered by
   `linux-firmware`; what a clean-room driver replaces is the resource
@@ -845,14 +909,21 @@ per-chip directories come from `linux-firmware`, not from the installer.
     original (`abi/hardware/chip-tuples.json`, 113 tuples), so the 470
     table needs its own reviewed provenance rather than being appended to
     that one.
-  - The 470 chip table is recovered (section 1.3), but how the 470 driver
-    maps each `(architecture, implementation)` pair onto its per-chip HAL
-    entry point is still to be established: section 1.1 shows the table has
-    142 populated chip slots, and which chip code each slot stands for has
-    not been pinned.
+  - The 470 chip table is recovered (section 1.3) and is machine-readable with
+    its own provenance, but how the 470 driver maps each `(architecture,
+    implementation)` pair onto its per-chip HAL entry point is still to be
+    established: section 1.1 shows the table has 142 populated chip slots,
+    and which chip code each slot stands for has not been pinned.
 - The **RM control table** for the 470 line. The project's
   `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
   the 470 module's control names are the source.
+- The **page-table interface** is no longer open: section 4.1a settles it.
+  Kepler uses the same per-architecture MMU vtable as Maxwell1 -- the one the
+  repository's `src/nvidia/src/uvm/mmu_v1.rs` already implements -- with
+  Kepler's own geometry.  The plan's `memory` domain is therefore recorded
+  as `changed` with interface version `[0, 0]` (the repository's `MmuFormat`
+  Ver0) against the reference's `[1, 0]` (Ver1).  That is the first of the
+  eleven domains whose decision the evidence supports.
 - The **firmware bundle** is no longer an open question, in either direction.
   Section 6 establishes that the 470 kernel module carries **no** firmware
   payload, that `gsp.bin` has no Kepler section, and that the 470 stack never
