@@ -136,7 +136,7 @@ impl CeMapping {
     /// From the values of [`REGISTERS`]. A word with the pattern the bus returns for a
     /// register that did not answer (0xbadxxxxx) makes the mapping unknown.
     pub fn from_registers(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Option<Self> {
-        if values.iter().any(|value| value >> 20 == 0xbad) {
+        if values.iter().any(|&value| register_unreadable(value)) {
             return None;
         }
         let mut mapping = Self {
@@ -214,17 +214,12 @@ impl CeMapping {
         }
     }
 
-    fn decode_partial_pce(
-        arch: [u32; 3],
+    fn apply_partial_pce_words(
+        mapping: &mut Self,
         values: &[u32; PCE_COUNT + GRCE_COUNT],
         pce_count: usize,
         max_lce: u32,
-    ) -> Option<Self> {
-        let max_lce_mask: u32 = (1u32 << max_lce) - 1;
-        let mut mapping = Self {
-            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
-            grce: [0; GRCE_COUNT],
-        };
+    ) -> bool {
         let mut any_valid = false;
         for (dst, &val) in mapping.pce2lce[..pce_count]
             .iter_mut()
@@ -245,11 +240,25 @@ impl CeMapping {
                 any_valid = true;
             }
         }
+        any_valid
+    }
+
+    fn decode_partial_pce_hardware(
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+        pce_count: usize,
+        max_lce: u32,
+    ) -> Option<Self> {
+        let max_lce_mask: u32 = (1u32 << max_lce) - 1;
+        let mut mapping = Self {
+            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
+            grce: [0; GRCE_COUNT],
+        };
+        let any_valid = Self::apply_partial_pce_words(&mut mapping, values, pce_count, max_lce);
         let present = (!mapping.stubbed()) & max_lce_mask;
         if any_valid && present != 0 {
             Some(mapping)
         } else {
-            Self::default_for_arch(arch)
+            None
         }
     }
 
@@ -262,25 +271,129 @@ impl CeMapping {
     ///   GV100 PCE registers returning `0xbadf10xx` do not discard Pascal CE state (#177).
     /// - Maxwell (`0x110`/`0x120`): has no `PCE2LCE_CONFIG` crossbar at `0x104040`; returns
     ///   the fixed Maxwell CE topology (#245).
-    pub fn from_registers_for_arch(
+    #[inline]
+    const fn pascal_pce_count(imp: u32) -> usize {
+        if imp == 0 {
+            GP100_PCE_COUNT
+        } else if imp <= 6 {
+            4
+        } else {
+            3
+        }
+    }
+
+    #[inline]
+    const fn partial_pce_window(arch: [u32; 3]) -> Option<(usize, u32)> {
+        match arch[0] {
+            0x130 => {
+                let pce_count = Self::pascal_pce_count(arch[1]);
+                Some((pce_count, pce_count as u32))
+            }
+            0x150 => Some((4, 4)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    const fn required_word_mask_for_arch(arch: [u32; 3]) -> u16 {
+        match arch[0] {
+            0x110 | 0x120 => 0,
+            _ => {
+                let pce_count = match Self::partial_pce_window(arch) {
+                    Some((n, _)) => n,
+                    None => PCE_COUNT,
+                };
+                ((1u16 << pce_count) - 1) | (0b11u16 << PCE_COUNT)
+            }
+        }
+    }
+
+    /// Bitmask of required `REGISTERS` slots for `arch` that returned readable (non-fault)
+    /// values in `values`. Bits `0..PCE_COUNT` map to `PCE2LCE_CONFIG(0..9)` and bits
+    /// `PCE_COUNT..PCE_COUNT + GRCE_COUNT` map to `GRCE_CONFIG(0..2)`.
+    pub fn observed_word_mask_for_arch(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> u16 {
+        let required = Self::required_word_mask_for_arch(arch);
+        let mut observed = 0u16;
+        let mut i = 0usize;
+        while i < PCE_COUNT + GRCE_COUNT {
+            let bit = 1u16 << i;
+            if (required & bit) != 0 && !register_unreadable(values[i]) {
+                observed |= bit;
+            }
+            i += 1;
+        }
+        observed
+    }
+
+    /// Returns `true` when `observed_mask` covers every physical `PCE2LCE_CONFIG` and
+    /// `GRCE_CONFIG` register required for `arch`.
+    pub const fn observed_mask_complete_for_arch(arch: [u32; 3], observed_mask: u16) -> bool {
+        let required = Self::required_word_mask_for_arch(arch);
+        (observed_mask & required) == required
+    }
+
+    /// Returns `true` when every physical `PCE2LCE_CONFIG` and `GRCE_CONFIG` register
+    /// inspected for `arch` was readable (no `0xbad*` / `u32::MAX` PRI faults).
+    pub fn registers_complete_for_arch(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> bool {
+        Self::observed_mask_complete_for_arch(arch, Self::observed_word_mask_for_arch(arch, values))
+    }
+
+    /// Decodes hardware `REGISTERS` for `arch` without falling back to [`Self::default_for_arch`]
+    /// on partial-crossbar chips (`0x130` Pascal / `0x150` GV11B).
+    pub fn from_hardware_registers_for_arch(
         arch: [u32; 3],
         values: &[u32; PCE_COUNT + GRCE_COUNT],
     ) -> Option<Self> {
         match arch[0] {
             0x110 | 0x120 => Self::default_for_arch(arch),
-            0x130 => {
-                let (pce_count, max_lce) = if arch[1] == 0 {
-                    (GP100_PCE_COUNT, GP100_PCE_COUNT as u32)
-                } else if arch[1] <= 6 {
-                    (4usize, 4u32)
-                } else {
-                    (3usize, 3u32)
-                };
-                Self::decode_partial_pce(arch, values, pce_count, max_lce)
-            }
-            0x150 => Self::decode_partial_pce(arch, values, 4, 4),
-            _ => Self::from_registers(values),
+            _ => match Self::partial_pce_window(arch) {
+                Some((pce_count, max_lce)) => {
+                    Self::decode_partial_pce_hardware(values, pce_count, max_lce)
+                }
+                None => Self::from_registers(values),
+            },
         }
+    }
+
+    /// Merges readable `PCE2LCE_CONFIG` and `GRCE_CONFIG` words from `values` onto an
+    /// incomplete prior mapping for `arch`, retaining prior entries whose reads faulted in
+    /// `values`. Returns `None` when `arch` does not support partial crossbar decoding, no
+    /// required word in `values` was readable, or the merged result leaves zero present LCEs.
+    pub fn merge_partial_for_arch(
+        &self,
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> Option<Self> {
+        let (pce_count, max_lce) = Self::partial_pce_window(arch)?;
+        let max_lce_mask: u32 = (1u32 << max_lce) - 1;
+        let mut merged = *self;
+        if !Self::apply_partial_pce_words(&mut merged, values, pce_count, max_lce) {
+            return None;
+        }
+        if ((!merged.stubbed()) & max_lce_mask) != 0 {
+            Some(merged)
+        } else {
+            None
+        }
+    }
+
+    pub fn from_registers_for_arch(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> Option<Self> {
+        Self::from_hardware_registers_for_arch(arch, values).or_else(|| {
+            if Self::partial_pce_window(arch).is_some() {
+                Self::default_for_arch(arch)
+            } else {
+                None
+            }
+        })
     }
 
     /// `_nv019120rm`: bit i set when LCE i is stubbed.

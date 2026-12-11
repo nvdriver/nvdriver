@@ -110,6 +110,106 @@ class HbmPrewriteTests(unittest.TestCase):
         self.assertIs(json.loads(stdout)["restore_ok"], True)
         self.assertIn("write failed", stderr)
 
+    def test_allow_no_ecc_mode_passes_clean_non_ecc_rung_and_restores(self):
+        no_ecc_base = hbm_gate.EccSample(
+            sec_total=None,
+            ded_total=None,
+            gpu_temp_c=48,
+            mem_clock_mhz=850.5,
+            available=True,
+        )
+        no_ecc_target = hbm_gate.EccSample(
+            sec_total=None,
+            ded_total=None,
+            gpu_temp_c=55,
+            mem_clock_mhz=904.5,
+            available=True,
+        )
+        seen_allow = []
+        samples = iter([no_ecc_base, no_ecc_base, no_ecc_target, no_ecc_target, no_ecc_target, no_ecc_base])
+
+        def telemetry(_gpu, *, allow_no_ecc=False):
+            seen_allow.append(allow_no_ecc)
+            return next(samples)
+
+        def fake_sweep(_gpu, _chunk_mb, sweeps, per_sweep_telemetry_fn=None, **_kw):
+            mid = []
+            if per_sweep_telemetry_fn is not None:
+                sample, abort = per_sweep_telemetry_fn(0)
+                mid.append(sample)
+                self.assertFalse(abort)
+            return 0, ["fp16_ok"] * sweeps, ["fp32_ok"] * sweeps, sweeps, mid, False
+
+        with tempfile.TemporaryDirectory() as td:
+            param = Path(td) / "ndiv_map"
+            param.write_text("")
+            writes = []
+
+            def write_map(path, value):
+                writes.append(value)
+                path.write_text(value)
+
+            with (
+                mock.patch.dict(hbm_gate.SYSFS_MAP_PARAM_BY_ARCH, {"gv100": param}),
+                mock.patch.object(hbm_gate, "resolve_live_nvidia_smi_id", return_value="0"),
+                mock.patch.object(hbm_gate, "query_gpu_pci_bdf_nvidia_smi", return_value="0000:04:00.0"),
+                mock.patch.object(hbm_gate, "sysfs_param_lock", side_effect=lambda *a, **kw: contextlib.nullcontext()),
+                mock.patch.object(hbm_gate, "query_ecc_and_temp_nvidia_smi", side_effect=telemetry),
+                mock.patch.object(hbm_gate, "write_sysfs_ndiv_map", side_effect=write_map),
+                mock.patch.object(hbm_gate, "run_cuda_sweep_subprocess", side_effect=fake_sweep),
+                mock.patch.object(hbm_gate.time, "sleep"),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = hbm_gate.main(["--arch", "gv100", "--ndiv", "67", "--sweeps", "2", "--allow-no-ecc"])
+            self.assertEqual(rc, 0)
+            report = json.loads(stdout.getvalue())
+            self.assertTrue(report["allow_no_ecc"])
+            self.assertEqual(report["recommended_ndiv"], 67)
+            self.assertIs(report["restore_ok"], True)
+            self.assertEqual(report["history"][0]["verdict"], "PASS")
+            self.assertTrue(all(seen_allow))
+            self.assertEqual(writes, ["0000:04:00.0=67", ""])
+
+    def test_default_mode_rejects_non_ecc_before_sysfs_write_with_error_detail(self):
+        na_sample = hbm_gate.parse_nvidia_smi_csv("[N/A], [N/A], 48, [N/A], 850")
+        self.assertFalse(na_sample.available)
+        rc, events, stdout, stderr = self.run_gate(iter([na_sample]))
+        self.assertEqual(rc, 2)
+        self.assertEqual(events, ["telemetry"])
+        self.assertIn("ecc.corrected", stderr)
+        report = json.loads(stdout)
+        self.assertIsNone(report["recommended_ndiv"])
+        self.assertIn("ecc.corrected", report["probe_error"])
+
+    def test_allow_no_ecc_with_no_sysfs_and_workload_only(self):
+        no_ecc = hbm_gate.EccSample(
+            sec_total=None,
+            ded_total=None,
+            gpu_temp_c=50,
+            mem_clock_mhz=850.5,
+            available=True,
+        )
+        samples = iter([no_ecc, no_ecc, no_ecc, no_ecc])
+        with (
+            mock.patch.object(hbm_gate, "resolve_live_nvidia_smi_id", return_value="0"),
+            mock.patch.object(hbm_gate, "query_ecc_and_temp_nvidia_smi", side_effect=lambda _g, allow_no_ecc=False: next(samples)),
+            mock.patch.object(hbm_gate, "run_workload_command", return_value=(0, True)),
+            mock.patch.object(hbm_gate, "run_cuda_sweep_subprocess", side_effect=AssertionError("unexpected sweep")),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            rc = hbm_gate.main([
+                "--arch", "gv100", "--no-sysfs", "--allow-no-ecc",
+                "--workload-only", "--workload", "true", "--sweeps", "1",
+            ])
+        self.assertEqual(rc, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertTrue(report["live_clock_qualified"])
+        self.assertTrue(report["allow_no_ecc"])
+        self.assertEqual(report["history"][0]["verdict"], "PASS")
+        self.assertTrue(any("ECC delta gate omitted" in n for n in report["history"][0]["notes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

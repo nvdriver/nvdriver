@@ -19,6 +19,7 @@ fn get(buf: &[u8], offset: usize) -> u32 {
 }
 
 use crate::le::idx::put_u32 as put;
+use crate::le::idx::put_u64 as put64;
 
 #[inline(never)]
 fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
@@ -32,6 +33,18 @@ fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
 /// BAR0 window of the GPU's PROM (`NV_PROM_DATA`, 1 MiB).
 const PROM_BASE: u64 = 0x30_0000;
 const PROM_BYTES: u32 = 0x10_0000;
+/// Bounded live BAR0 / ACPI `_ROM` BIT discovery scan window (16 KiB = at most 4,096
+/// 32-bit reads through `PromWordCache`), keeping an all-zero PROM from sweeping 512 KiB
+/// under `nv_rs_rm_api_lock` while still discovering BIT headers past 4 KiB (e.g. `0x1200`).
+/// Already-captured VBIOS slices (`vbios_capture_ecc_capable`, `vbios_image_ecc_disabled`)
+/// scan the full capture length up to `PROM_BYTES` (`GV100_MAX_BYTES` = 512 KiB).
+const LIVE_PROM_BIT_SCAN_BYTES: u32 = 0x4000;
+/// Maximum 32-bit BAR0 / ROM reads allowed during live BIT header discovery (including
+/// checksum validation reads for rejected candidates). Covers a sequential 16 KiB scan plus
+/// one worst-case 255-byte header checksum at the end of the window, preventing repeated
+/// checksum-invalid candidates declaring 255-byte headers from multiplying discovery reads.
+/// Qualified token reads after header discovery and full capture scans remain separate.
+const LIVE_PROM_BIT_DISCOVERY_READ_BUDGET: u32 = (LIVE_PROM_BIT_SCAN_BYTES / 4) + 64;
 
 /// 4 KiB-paged PROM reader over `PROM_BASE..PROM_BASE + PROM_BYTES`.
 ///
@@ -62,19 +75,22 @@ impl<'a> CachedPromPage<'a> {
         core::mem::replace(&mut self.read_failed, false)
     }
 
-    /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`.
-    pub fn read32(&mut self, addr: u64, mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool) -> u32 {
-        let Some(off) = addr.checked_sub(PROM_BASE) else {
-            return 0;
-        };
+    /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`,
+    /// returning `None` if `addr` is out of the PROM window or the backing page fetch failed.
+    pub fn try_read32(
+        &mut self,
+        addr: u64,
+        mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
+    ) -> Option<u32> {
+        let off = addr.checked_sub(PROM_BASE)?;
         if off >= u64::from(PROM_BYTES) || self.page.len() < 4096 {
-            return 0;
+            return None;
         }
         let off = off as u32;
         let pg = off & !0xfff;
         if pg == self.failed_page {
             self.read_failed = true;
-            return 0;
+            return None;
         }
         if pg != self.cached_page {
             // Invalidate before calling `fetch_page` so a failing callback that
@@ -83,18 +99,47 @@ impl<'a> CachedPromPage<'a> {
             if !fetch_page(pg, &mut self.page[..4096]) {
                 self.failed_page = pg;
                 self.read_failed = true;
-                return 0;
+                return None;
             }
             self.cached_page = pg;
         }
         let idx = (off & 0xfff) as usize;
         let s = &self.page[..4096];
         if idx + 4 <= s.len() {
-            u32::from_le_bytes([s[idx], s[idx + 1], s[idx + 2], s[idx + 3]])
+            Some(crate::le::idx::u32(s, idx))
         } else {
-            0
+            None
         }
     }
+
+    /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`.
+    pub fn read32(&mut self, addr: u64, fetch_page: impl FnMut(u32, &mut [u8]) -> bool) -> u32 {
+        self.try_read32(addr, fetch_page).unwrap_or(0)
+    }
+}
+
+/// Reads PROM byte `off` through a fallible 32-bit BAR0 reader using `rom_bit::prom_read32_checked`.
+#[inline(always)]
+fn prom_try_u8<E>(rd32: &mut impl FnMut(u64) -> Result<u32, E>, off: u32) -> Option<u8> {
+    let w = crate::gpu::rom_bit::prom_read32_checked(
+        &mut |rel| rd32(PROM_BASE + u64::from(rel)),
+        off & !3,
+    )?;
+    Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
+}
+
+/// Reads PROM byte `off` through a fallible 32-bit BAR0 reader, also rejecting
+/// PRI-fault and PCIe bus-loss words (`bar0_poll::is_pri_fault_word`).
+#[inline(always)]
+fn prom_checked_u8<E>(rd32: &mut impl FnMut(u64) -> Result<u32, E>, off: u32) -> Option<u8> {
+    let w = crate::gpu::rom_bit::prom_read32_checked(
+        &mut |rel| rd32(PROM_BASE + u64::from(rel)),
+        off & !3,
+    )?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(w) {
+        return None;
+    }
+    Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
 }
 
 /// Reads PROM byte `off` through 32-bit BAR0 reads.
@@ -104,46 +149,156 @@ fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
 
-/// Scans the first 4 KiB of the PROM for a usable BIT header
-/// (`ff b8 "BIT" 00`) and returns `(bit_offset, header_bytes, token_bytes, token_count)`.
+/// 1-word PROM read cache (8 bytes on stack) so sequential BIT header scans issue one 32-bit
+/// read per aligned dword instead of re-reading the same word for every byte offset.
+struct PromWordCache {
+    word_off: u32,
+    word: u32,
+}
+
+impl PromWordCache {
+    const fn new() -> Self {
+        Self {
+            word_off: u32::MAX,
+            word: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn read_u8<E>(
+        &mut self,
+        rd32: &mut impl FnMut(u64) -> Result<u32, E>,
+        off: u32,
+        reject_pri_faults: bool,
+    ) -> Result<Option<u8>, ()> {
+        let word_off = off & !3;
+        if self.word_off != word_off {
+            let w = crate::gpu::rom_bit::prom_read32_checked(
+                &mut |rel| rd32(PROM_BASE + u64::from(rel)),
+                word_off,
+            )
+            .ok_or(())?;
+            self.word_off = word_off;
+            self.word = w;
+        }
+        let w = self.word;
+        if reject_pri_faults && crate::gpu::bar0_poll::is_pri_fault_word(w) {
+            return Ok(None);
+        }
+        Ok(Some(((w >> ((off & 3) * 8)) & 0xff) as u8))
+    }
+}
+
+/// True when PROM offset `off` begins with the 6-byte `ff b8 "BIT" 00` signature.
+/// Returns `Err(())` immediately if the underlying read fails.
+fn prom_bit_signature_at_try<E>(
+    cache: &mut PromWordCache,
+    rd32: &mut impl FnMut(u64) -> Result<u32, E>,
+    off: u32,
+) -> Result<bool, ()> {
+    const SIG: [u8; 6] = [0xff, 0xb8, b'B', b'I', b'T', 0x00];
+    let mut k = 0u32;
+    while k < 6 {
+        let Some(b) = cache.read_u8(rd32, off + k, false)? else {
+            return Ok(false);
+        };
+        if b != SIG[k as usize] {
+            return Ok(false);
+        }
+        k += 1;
+    }
+    Ok(true)
+}
+
+/// Validates the BIT header fields at `off` (already known to match `prom_bit_signature_at_try`)
+/// and returns `Ok(Some((header_bytes, token_bytes, token_count)))`. Returns `Err(())` on a
+/// transport read failure. When `verify` is true, also checks that the header fits `PROM_BYTES`
+/// and its `header_bytes` sum to zero; when `reject_pri_faults` is true, rejects any candidate
+/// whose header/checksum reads hit a PRI/bus-loss fault word.
+fn prom_bit_header_fields_at_try<E>(
+    cache: &mut PromWordCache,
+    rd32: &mut impl FnMut(u64) -> Result<u32, E>,
+    off: u32,
+    verify: bool,
+    reject_pri_faults: bool,
+) -> Result<Option<(u32, u32, u32)>, ()> {
+    let Some(hdr_sz) = cache
+        .read_u8(rd32, off + 8, reject_pri_faults)?
+        .map(u32::from)
+    else {
+        return Ok(None);
+    };
+    let Some(tok_sz) = cache
+        .read_u8(rd32, off + 9, reject_pri_faults)?
+        .map(u32::from)
+    else {
+        return Ok(None);
+    };
+    let Some(tok_cnt) = cache
+        .read_u8(rd32, off + 10, reject_pri_faults)?
+        .map(u32::from)
+    else {
+        return Ok(None);
+    };
+    if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
+        return Ok(None);
+    }
+    if verify {
+        if !crate::gpu::rom_bit::table_extent_fits(
+            PROM_BYTES as usize,
+            off as usize,
+            hdr_sz as usize,
+            0,
+            0,
+        ) {
+            return Ok(None);
+        }
+        let mut sum = 0u8;
+        let mut k = 0u32;
+        while k < hdr_sz {
+            let Some(b) = cache.read_u8(rd32, off + k, reject_pri_faults)? else {
+                return Ok(None);
+            };
+            sum = sum.wrapping_add(b);
+            k += 1;
+        }
+        if sum != 0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some((hdr_sz, tok_sz, tok_cnt)))
+}
+
+/// Scans `0..max_scan` of the PROM for a usable BIT header (`ff b8 "BIT" 00`) using a
+/// fallible reader, aborting immediately on any transport read failure (`Err`).
 ///
 /// `verify` selects the callers' contract: the unchecked path stops at the first
 /// signature whose sizes are unusable, while the checksummed path skips it and keeps
 /// scanning until it finds a header whose `hdr_sz` bytes sum to zero.
-fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
+fn prom_bit_scan_try<E>(
+    rd32: &mut impl FnMut(u64) -> Result<u32, E>,
+    verify: bool,
+    reject_pri_faults: bool,
+    max_scan: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let mut cache = PromWordCache::new();
     let mut off = 0u32;
-    while off + 12 <= 0x1000 {
-        if prom_u8(rd32, off) == 0xff
-            && prom_u8(rd32, off + 1) == 0xb8
-            && prom_u8(rd32, off + 2) == b'B'
-            && prom_u8(rd32, off + 3) == b'I'
-            && prom_u8(rd32, off + 4) == b'T'
-            && prom_u8(rd32, off + 5) == 0x00
-        {
-            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
-            let tok_sz = u32::from(prom_u8(rd32, off + 9));
-            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
-            if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
-                if !verify {
-                    return None;
-                }
-            } else if !verify {
-                return Some((off, hdr_sz, tok_sz, tok_cnt));
-            } else if off.saturating_add(hdr_sz) <= PROM_BYTES {
-                let mut sum = 0u8;
-                let mut k = 0u32;
-                while k < hdr_sz {
-                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
-                    k += 1;
-                }
-                if sum == 0 {
-                    return Some((off, hdr_sz, tok_sz, tok_cnt));
-                }
+    while off + 12 <= max_scan {
+        if prom_bit_signature_at_try(&mut cache, rd32, off).ok()? {
+            let fields =
+                prom_bit_header_fields_at_try(&mut cache, rd32, off, verify, reject_pri_faults)
+                    .ok()?;
+            if !verify || fields.is_some() {
+                return fields.map(|(h, t, c)| (off, h, t, c));
             }
         }
         off += 1;
     }
     None
+}
+
+fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
+    prom_bit_scan_try(&mut |addr| Ok::<u32, ()>(rd32(addr)), verify, false, 0x1000)
 }
 
 /// Finds the BIT header when its sizes are usable; the first signature is authoritative.
@@ -152,20 +307,25 @@ fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, 
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
-fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+fn bit_token_pointer_try(
+    read_u8: &mut impl FnMut(u32) -> Option<u8>,
+    p: u32,
+    tok_sz: u32,
+) -> Option<u32> {
+    let b0 = read_u8(p + 4)?;
+    let b1 = read_u8(p + 5)?;
     if tok_sz >= 8 {
-        u32::from_le_bytes([
-            prom_u8(rd32, p + 4),
-            prom_u8(rd32, p + 5),
-            prom_u8(rd32, p + 6),
-            prom_u8(rd32, p + 7),
-        ])
+        let b2 = read_u8(p + 6)?;
+        let b3 = read_u8(p + 7)?;
+        Some(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16) | (u32::from(b3) << 24))
     } else {
-        u32::from(u16::from_le_bytes([
-            prom_u8(rd32, p + 4),
-            prom_u8(rd32, p + 5),
-        ]))
+        Some(u32::from(b0) | (u32::from(b1) << 8))
     }
+}
+
+/// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
+fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+    bit_token_pointer_try(&mut |off| Some(prom_u8(rd32, off)), p, tok_sz).unwrap_or(0)
 }
 
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
@@ -221,44 +381,394 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
 /// This repeats the BIT walk of `gpu::rom_bit` on purpose: that module parses a ROM image
 /// copied into a buffer, while this one reads the PROM through 32-bit BAR0 reads with no
 /// stack buffer (kernel frames are capped at 1 KiB), like `read_prom_bios_version`.
-#[inline(never)]
-pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+fn vbios_ecc_capable_from_header(
+    bit_off: u32,
+    hdr_sz: u32,
+    tok_sz: u32,
+    tok_cnt: u32,
+    window_bytes: u32,
+    validate_dir_words: bool,
+    read_u8: &mut impl FnMut(u32) -> Option<u8>,
+) -> Option<bool> {
     const TOKEN_INFO: u8 = 0x69;
     const ECC_FLAGS_BYTE: u32 = 0x43;
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
+    if !crate::gpu::rom_bit::table_extent_fits(
+        window_bytes as usize,
+        bit_off as usize,
+        hdr_sz as usize,
+        tok_sz as usize,
+        tok_cnt as usize,
+    ) {
+        return None;
+    }
+    if validate_dir_words {
+        // On live BAR0 reads and raw BAR0 captures, validate every aligned 32-bit word
+        // overlapping the selected token directory (including skipped non-`'i'` tokens'
+        // pointer dwords) before trusting any token in the directory.
+        let dir_start = bit_off + hdr_sz;
+        let dir_end = dir_start + tok_sz * tok_cnt;
+        let mut w_off = dir_start & !3;
+        while w_off < dir_end {
+            read_u8(w_off)?;
+            w_off += 4;
+        }
+    }
     let mut gate_set = false;
     let mut gate_bit = false;
     let mut i = 0u32;
     while i < tok_cnt {
         let p = bit_off + hdr_sz + i * tok_sz;
         i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_INFO {
+        if read_u8(p)? != TOKEN_INFO {
             continue;
         }
-        let version = prom_u8(&mut rd32, p + 1);
+        let version = read_u8(p + 1)?;
         if version > 2 {
             continue;
         }
-        let size = u32::from(u16::from_le_bytes([
-            prom_u8(&mut rd32, p + 2),
-            prom_u8(&mut rd32, p + 3),
-        ]));
-        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-        if dptr >= PROM_BYTES || size > PROM_BYTES - dptr {
+        let size = u32::from(read_u8(p + 2)?) | (u32::from(read_u8(p + 3)?) << 8);
+        let dptr = bit_token_pointer_try(read_u8, p, tok_sz)?;
+        if dptr == 0
+            || dptr >= window_bytes
+            || !crate::gpu::rom_bit::table_extent_fits(
+                window_bytes as usize,
+                dptr as usize,
+                size as usize,
+                0,
+                0,
+            )
+        {
+            if version == 2 && size > ECC_FLAGS_BYTE {
+                // A null or out-of-bounds applicable v2 `'i'` token could have overridden an
+                // earlier token's ECC bit; treat the result as inconclusive rather than
+                // reading ROM offset 0x43 or confirming ECC disabled from a preceding token.
+                return None;
+            }
             continue;
         }
         if version == 2 && size > ECC_FLAGS_BYTE {
             gate_set = true;
-            gate_bit = prom_u8(&mut rd32, dptr + ECC_FLAGS_BYTE) & 1 != 0;
+            gate_bit = read_u8(dptr + ECC_FLAGS_BYTE)? & 1 != 0;
         } else {
             gate_bit = false;
         }
     }
-    if gate_set {
-        Some(gate_bit)
-    } else {
-        None
+    gate_set.then_some(gate_bit)
+}
+
+/// 128-word (512-byte) forward sliding cache for BIT header discovery over `PROM_BASE..`.
+///
+/// Because `prom_bit_scan_try` advances `off` monotonically and validates headers of at most
+/// 255 bytes (<= 65 aligned 32-bit words), every aligned word within `[0..max_scan + 255]`
+/// is read from BAR0 at most once even when checksum-invalid 255-byte candidates overlap.
+struct PromDiscoveryWordRing {
+    base_word: u32,
+    valid: [u64; 2],
+}
+
+impl PromDiscoveryWordRing {
+    #[inline]
+    fn is_valid(&self, slot: usize) -> bool {
+        (self.valid[slot >> 6] & (1u64 << (slot & 63))) != 0
     }
+
+    #[inline]
+    fn set_valid(&mut self, slot: usize, ok: bool) {
+        let mask = 1u64 << (slot & 63);
+        if ok {
+            self.valid[slot >> 6] |= mask;
+        } else {
+            self.valid[slot >> 6] &= !mask;
+        }
+    }
+
+    fn read32<E>(
+        &mut self,
+        words: &mut [u32; 128],
+        addr: u64,
+        reads: &mut u32,
+        max_reads: u32,
+        reject_pri_faults: bool,
+        rd32: &mut impl FnMut(u64) -> Result<u32, E>,
+    ) -> Result<u32, ()> {
+        let Some(rel) = addr.checked_sub(PROM_BASE) else {
+            return Err(());
+        };
+        let word_idx = (rel >> 2) as u32;
+        if word_idx < self.base_word {
+            if *reads >= max_reads {
+                return Err(());
+            }
+            *reads += 1;
+            return rd32(addr).map_err(|_| ());
+        }
+        if word_idx >= self.base_word.saturating_add(128) {
+            let advance = word_idx - (self.base_word + 127);
+            if advance >= 128 {
+                self.valid = [0, 0];
+                self.base_word = word_idx;
+            } else {
+                let mut k = 0u32;
+                while k < advance {
+                    let old_slot = (self.base_word.wrapping_add(k) as usize) & 127;
+                    self.set_valid(old_slot, false);
+                    k += 1;
+                }
+                self.base_word += advance;
+            }
+        }
+        let slot = (word_idx as usize) & 127;
+        if self.is_valid(slot) {
+            return Ok(words[slot]);
+        }
+        if *reads >= max_reads {
+            return Err(());
+        }
+        *reads += 1;
+        let w = rd32(addr).map_err(|_| ())?;
+        // On live BAR0 scans, never cache a transient PRI fault word so a glitch while
+        // checking an earlier rejected candidate cannot poison a later valid BIT header;
+        // trusted ROM scans (`!reject_pri_faults`) continue caching literal PRI-shaped words.
+        if !(reject_pri_faults && crate::gpu::bar0_poll::is_pri_fault_word(w)) {
+            words[slot] = w;
+            self.set_valid(slot, true);
+        }
+        Ok(w)
+    }
+}
+
+#[inline(never)]
+fn prom_bit_scan_cached<E>(
+    rd32: &mut impl FnMut(u64) -> Result<u32, E>,
+    reject_pri_faults: bool,
+    max_scan: u32,
+    max_discovery_reads: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    // Keep the 128-word backing array as a standalone local initialized via `black_box(0)`
+    // rather than inside a struct literal so LLVM emits neither `memset` nor a struct-move
+    // `memcpy` + double stack allocation.
+    let mut words = [core::hint::black_box(0u32); 128];
+    let mut ring = PromDiscoveryWordRing {
+        base_word: 0,
+        valid: [0, 0],
+    };
+    let mut discovery_reads = 0u32;
+    prom_bit_scan_try(
+        &mut |addr| {
+            ring.read32(
+                &mut words,
+                addr,
+                &mut discovery_reads,
+                max_discovery_reads,
+                reject_pri_faults,
+                rd32,
+            )
+        },
+        true,
+        reject_pri_faults,
+        max_scan,
+    )
+}
+
+fn read_vbios_ecc_capable_impl<E>(
+    mut rd32: impl FnMut(u64) -> Result<u32, E>,
+    reject_pri_faults: bool,
+    max_scan: u32,
+    max_discovery_reads: u32,
+) -> Option<bool> {
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) =
+        prom_bit_scan_cached(&mut rd32, reject_pri_faults, max_scan, max_discovery_reads)?;
+    vbios_ecc_capable_from_header(
+        bit_off,
+        hdr_sz,
+        tok_sz,
+        tok_cnt,
+        PROM_BYTES,
+        reject_pri_faults,
+        &mut |off| {
+            if reject_pri_faults {
+                prom_checked_u8(&mut rd32, off)
+            } else {
+                prom_try_u8(&mut rd32, off)
+            }
+        },
+    )
+}
+
+/// Reads the VBIOS ECC gate through a fallible 32-bit BAR0 PROM reader, returning `None`
+/// on any PCI read failure, PRI fault, or bus-loss word rather than mistaking a failed read
+/// for a clear ECC bit (`Some(false)`). Scans at most [`LIVE_PROM_BIT_SCAN_BYTES`] (16 KiB)
+/// and caps total discovery reads (including checksum validation) at
+/// [`LIVE_PROM_BIT_DISCOVERY_READ_BUDGET`] so missing or malformed BIT headers never stall
+/// activation under `nv_rs_rm_api_lock`; GV100 activation reuses the full 512 KiB pre-PMU
+/// capture via `vbios_capture_ecc_capable` when available.
+#[inline(never)]
+pub fn read_prom_vbios_ecc_capable_checked<E>(
+    rd32: impl FnMut(u64) -> Result<u32, E>,
+) -> Option<bool> {
+    read_vbios_ecc_capable_impl(
+        rd32,
+        true,
+        LIVE_PROM_BIT_SCAN_BYTES,
+        LIVE_PROM_BIT_DISCOVERY_READ_BUDGET,
+    )
+}
+
+/// Reads the VBIOS ECC gate from a trusted non-BAR0 ROM source (such as ACPI `_ROM`),
+/// validating the BIT header checksum over [`LIVE_PROM_BIT_SCAN_BYTES`] (within
+/// [`LIVE_PROM_BIT_DISCOVERY_READ_BUDGET`] discovery reads) while preserving literal ROM
+/// bytes that resemble BAR0 PRI-fault sentinels (e.g. `0xbadf_5040`).
+#[inline(never)]
+pub fn read_vbios_rom_ecc_capable_checked<E>(
+    rd32: impl FnMut(u64) -> Result<u32, E>,
+) -> Option<bool> {
+    read_vbios_ecc_capable_impl(
+        rd32,
+        false,
+        LIVE_PROM_BIT_SCAN_BYTES,
+        LIVE_PROM_BIT_DISCOVERY_READ_BUDGET,
+    )
+}
+
+#[inline(never)]
+pub fn read_prom_vbios_ecc_capable(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    read_prom_vbios_ecc_capable_checked(|addr| Ok::<u32, ()>(rd32(addr)))
+}
+
+/// Reads the VBIOS ECC gate directly from a checksum-validated BIT header at `bit_off`
+/// (such as `rom_bit::locate`'s offset in a captured PROM image) without running the
+/// full PROM scan.
+#[inline(never)]
+pub fn read_prom_vbios_ecc_capable_at_checked<E>(
+    bit_off: u32,
+    mut rd32: impl FnMut(u64) -> Result<u32, E>,
+) -> Option<bool> {
+    let mut cache = PromWordCache::new();
+    if !crate::gpu::rom_bit::table_extent_fits(PROM_BYTES as usize, bit_off as usize, 12, 0, 0)
+        || !prom_bit_signature_at_try(&mut cache, &mut rd32, bit_off).ok()?
+    {
+        return None;
+    }
+    let (hdr_sz, tok_sz, tok_cnt) =
+        prom_bit_header_fields_at_try(&mut cache, &mut rd32, bit_off, true, true).ok()??;
+    vbios_ecc_capable_from_header(
+        bit_off,
+        hdr_sz,
+        tok_sz,
+        tok_cnt,
+        PROM_BYTES,
+        true,
+        &mut |off| prom_checked_u8(&mut rd32, off),
+    )
+}
+
+#[inline(never)]
+pub fn read_prom_vbios_ecc_capable_at(
+    bit_off: u32,
+    mut rd32: impl FnMut(u64) -> u32,
+) -> Option<bool> {
+    read_prom_vbios_ecc_capable_at_checked(bit_off, |addr| Ok::<u32, ()>(rd32(addr)))
+}
+
+fn slice_u8_checked(window: &[u8], off: u32, reject_pri_faults: bool) -> Option<u8> {
+    if !reject_pri_faults {
+        return window.get(off as usize).copied();
+    }
+    let word_off = (off & !3) as usize;
+    let slice = crate::gpu::rom_bit::table_slice(window, word_off, 4, 0, 0)?;
+    let w = crate::le::idx::u32(slice, 0);
+    if crate::gpu::bar0_poll::is_pri_fault_word(w) {
+        return None;
+    }
+    Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
+}
+
+fn is_valid_ecc_bit_header_slice(window: &[u8], off: usize, reject_pri_faults: bool) -> bool {
+    if !crate::gpu::rom_bit::is_valid_bit_header_at(window, off)
+        || !matches!(window[off + 10], 1..=64)
+    {
+        return false;
+    }
+    if reject_pri_faults {
+        let hdr_sz = usize::from(window[off + 8]);
+        let mut k = 0usize;
+        while k < hdr_sz {
+            if slice_u8_checked(window, (off + k) as u32, true).is_none() {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    true
+}
+
+fn locate_ecc_bit_header(
+    window: &[u8],
+    preferred: usize,
+    reject_pri_faults: bool,
+) -> Option<usize> {
+    if is_valid_ecc_bit_header_slice(window, preferred, reject_pri_faults) {
+        return Some(preferred);
+    }
+    let mut cursor = 0usize;
+    while let Some(rel) = crate::gpu::rom_bit::locate_validated(&window[cursor..]) {
+        let cand = cursor + rel;
+        if is_valid_ecc_bit_header_slice(window, cand, reject_pri_faults) {
+            return Some(cand);
+        }
+        cursor = cand + 1;
+    }
+    None
+}
+
+fn vbios_ecc_capable_from_slice(
+    bytes: &[u8],
+    bit_off: u32,
+    reject_pri_faults: bool,
+) -> Option<bool> {
+    let window_len = bytes.len().min(PROM_BYTES as usize);
+    let window = &bytes[..window_len];
+    let preferred = usize::try_from(bit_off).unwrap_or(usize::MAX);
+    let off = locate_ecc_bit_header(window, preferred, reject_pri_faults)?;
+    let hdr_sz = u32::from(window[off + 8]);
+    let tok_sz = u32::from(window[off + 9]);
+    let tok_cnt = u32::from(window[off + 10]);
+    vbios_ecc_capable_from_header(
+        off as u32,
+        hdr_sz,
+        tok_sz,
+        tok_cnt,
+        window_len as u32,
+        reject_pri_faults,
+        &mut |o| slice_u8_checked(window, o, reject_pri_faults),
+    )
+}
+
+/// Returns `true` only when a trusted VBIOS image slice confirms ECC is disabled at a valid
+/// ECC BIT header (preferring `bit_off`, and scanning past rejected legacy candidates such as
+/// a `header_size=8` decoy). Decodes exact bytes from the bounded slice without applying the
+/// live BAR0 PRI-fault filter, so legitimate ROM byte patterns matching `0xbadfxxxx` are
+/// accepted.
+#[inline(never)]
+pub fn vbios_image_ecc_disabled(bytes: &[u8], bit_off: u32) -> bool {
+    vbios_ecc_capable_from_slice(bytes, bit_off, false) == Some(false)
+}
+
+/// Evaluates the VBIOS ECC gate (`Some(true)` enabled, `Some(false)` disabled, `None`
+/// inconclusive) from a raw BAR0 PROM capture (such as the pre-PMU capture passed to
+/// `pmu_bringup`). Any 4-byte-aligned PRI fault word (`bar0_poll::is_pri_fault_word`,
+/// e.g. `0xbadf5040`) in the BIT header, anywhere in the selected token directory, or in
+/// the ECC flag dword is treated as inconclusive (`None`) so callers fall back to live
+/// `ECC_CONTROL`.
+#[inline(never)]
+pub fn vbios_capture_ecc_capable(bytes: &[u8], bit_off: u32) -> Option<bool> {
+    vbios_ecc_capable_from_slice(bytes, bit_off, true)
+}
+
+/// Returns `true` only when a raw BAR0 PROM capture confirms ECC is disabled.
+#[inline(never)]
+pub fn vbios_capture_ecc_disabled(bytes: &[u8], bit_off: u32) -> bool {
+    vbios_capture_ecc_capable(bytes, bit_off) == Some(false)
 }
 
 /// The chip SKU in the VBIOS: the first three characters of the 12-byte string at BIT `'i'`
@@ -1109,27 +1619,47 @@ pub fn ecc_aggregate_error_counts_with_dram(
     dram_dbe: u64,
     params: &mut [u8],
 ) -> NvStatus {
+    ecc_aggregate_error_counts_with_dram_availability(
+        ecc_enabled,
+        ecc_enabled,
+        dram_sbe,
+        dram_dbe,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn ecc_aggregate_error_counts_with_dram_availability(
+    ecc_enabled: bool,
+    dram_valid: bool,
+    dram_sbe: u64,
+    dram_dbe: u64,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 1440 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
     if ecc_enabled {
-        const WORDS: [(usize, u32); 6] = [
+        const SRAM_WORDS: [(usize, u32); 5] = [
             (0x000, 0x3), // unit 0: LRF (Register File): VALID | UNIQUE_VALID
             (0x028, 0x3), // unit 1: CBU: VALID | UNIQUE_VALID
             (0x078, 0x3), // unit 3: L1TAG: VALID | UNIQUE_VALID
             (0x0a0, 0x3), // unit 4: SHM: VALID | UNIQUE_VALID
             (0x140, 0x1), // unit 8: LTC (L2): VALID
-            (0x168, 0x1), // unit 9: DRAM (Device Memory): VALID
         ];
-        apply_words(params, &WORDS);
-        // Unit 9 (DRAM) starts at 9 * 0x28 = 0x168:
-        //   +0x08 (0x170) = correctedTotalCounts (SBE)
-        //   +0x18 (0x180) = uncorrectedTotalCounts (DBE)
-        put(params, 0x170, dram_sbe as u32);
-        put(params, 0x174, (dram_sbe >> 32) as u32);
-        put(params, 0x180, dram_dbe as u32);
-        put(params, 0x184, (dram_dbe >> 32) as u32);
+        apply_words(params, &SRAM_WORDS);
+        if dram_valid {
+            // Unit 9 (DRAM) starts at 9 * 0x28 = 0x168:
+            //   +0x00 (0x168) = flags: VALID (0x1)
+            //   +0x08 (0x170) = correctedTotalCounts (SBE)
+            //   +0x18 (0x180) = uncorrectedTotalCounts (DBE)
+            put(params, 0x168, 0x1);
+            put(params, 0x170, dram_sbe as u32);
+            put(params, 0x174, (dram_sbe >> 32) as u32);
+            put(params, 0x180, dram_dbe as u32);
+            put(params, 0x184, (dram_dbe >> 32) as u32);
+        }
     }
     status::OK
 }
@@ -1155,8 +1685,42 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    per_fbpa_sbe: &[u32; 16],
+    per_fbpa_dbe: &[u32; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    ecc_detailed_error_counts_with_dram_availability(
+        ecc_enabled,
+        ecc_enabled,
+        per_fbpa_sbe,
+        per_fbpa_dbe,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn ecc_detailed_error_counts_with_dram_availability(
+    ecc_enabled: bool,
+    dram_valid: bool,
+    per_fbpa_sbe: &[u32; 16],
+    per_fbpa_dbe: &[u32; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    ecc_detailed_error_counts_with_dram_mask(
+        ecc_enabled,
+        if dram_valid { u16::MAX } else { 0 },
+        per_fbpa_sbe,
+        per_fbpa_dbe,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn ecc_detailed_error_counts_with_dram_mask(
+    ecc_enabled: bool,
+    valid_fbpa_mask: u16,
+    per_fbpa_sbe: &[u32; 16],
+    per_fbpa_dbe: &[u32; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 56 {
@@ -1170,13 +1734,21 @@ pub fn ecc_detailed_error_counts_with_dram(
     put(params, 4, loc);
     put(params, 8, subloc);
     if ecc_enabled {
-        let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
-        put(params, 0x10, flags);
-        if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
-            let sbe = u32::from(per_fbpa_sbe[loc as usize]);
-            let dbe = u32::from(per_fbpa_dbe[loc as usize]);
-            put(params, 0x18, sbe);
-            put(params, 0x28, dbe);
+        if unit == 9 {
+            let loc_valid =
+                (loc as usize) < per_fbpa_sbe.len() && ((valid_fbpa_mask >> loc) & 1) != 0;
+            if loc_valid {
+                put(params, 0x10, 0x1);
+                if subloc == 0 {
+                    let sbe = u64::from(per_fbpa_sbe[loc as usize]);
+                    let dbe = u64::from(per_fbpa_dbe[loc as usize]);
+                    put64(params, 0x18, sbe);
+                    put64(params, 0x28, dbe);
+                }
+            }
+        } else {
+            let flags = if unit == 8 { 0x1 } else { 0x3 };
+            put(params, 0x10, flags);
         }
     }
     status::OK
@@ -1190,14 +1762,34 @@ pub fn ecc_detailed_error_counts_with_dram(
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    per_fbpa_sbe: &[u32; 16],
+    per_fbpa_dbe: &[u32; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    fb_ecc_get_errors_with_dram_availability(
+        ecc_enabled,
+        ecc_enabled,
+        per_fbpa_sbe,
+        per_fbpa_dbe,
+        params,
+    )
+}
+
+#[inline(never)]
+pub fn fb_ecc_get_errors_with_dram_availability(
+    ecc_enabled: bool,
+    dram_valid: bool,
+    per_fbpa_sbe: &[u32; 16],
+    per_fbpa_dbe: &[u32; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 0x610 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
+    if ecc_enabled && !dram_valid {
+        return status::NOT_READY;
+    }
     put(params, 0x00, 4); // sliceCount
     put(params, 0x04, 2); // subPartitionCount
     put(params, 0x08, 16); // partitionCount
@@ -1208,8 +1800,8 @@ pub fn fb_ecc_get_errors_with_dram(
             let off = (5 + part * 6) * 16;
             if off + 16 <= params.len() {
                 // +0x00 = uncorrected (DBE), +0x08 = corrected (SBE).
-                put(params, off, u32::from(per_fbpa_dbe[part]));
-                put(params, off + 8, u32::from(per_fbpa_sbe[part]));
+                put64(params, off, u64::from(per_fbpa_dbe[part]));
+                put64(params, off + 8, u64::from(per_fbpa_sbe[part]));
             }
             part += 1;
         }
@@ -1690,8 +2282,19 @@ pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Valid live board power telemetry range in milliwatts (10 W–350 W), spanning low-power
+/// idle states (e.g. Quadro GV100 P8) through 350 W high-TGP V100-SXM3 / unlocked boards.
+pub const PMGR_PWR_LIVE_MIN_MW: u32 = 10_000;
+pub const PMGR_PWR_LIVE_MAX_MW: u32 = 350_000;
+
+/// True when `mw` falls within the sane live board power telemetry range.
+#[inline]
+pub const fn is_valid_live_power_mw(mw: u32) -> bool {
+    mw >= PMGR_PWR_LIVE_MIN_MW && mw <= PMGR_PWR_LIVE_MAX_MW
+}
+
 /// 0x2080a613 `_nv058590rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`, 16916 bytes):
-/// Reports live V100-SXM2-32GB board power draw in milliwatts.
+/// Reports live board power draw in milliwatts.
 #[inline(never)]
 pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 16916 {
@@ -1730,7 +2333,7 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
     if power_mw == 0 {
         return status::NOT_SUPPORTED;
     }
-    let mw = power_mw.clamp(25_000, 300_000);
+    let mw = power_mw.clamp(PMGR_PWR_LIVE_MIN_MW, PMGR_PWR_LIVE_MAX_MW);
     put(params, 0x008, mw);
     put(params, 0x010, mw);
     put(params, 0x024, mw);
@@ -1820,9 +2423,11 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
-/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
-/// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
+/// GV100 250 W PCIe fallback board envelope: min 100 W, default and max 250 W, matching
+/// stock 580.178.04 VBIOS `PWR_POLICY` on Tesla V100 PCIe (`10de:1db4`/`10de:1db6`) [O] and
+/// used as the conservative 250 W PCIe fallback for Tesla V100S PCIe (`10de:1df6`),
+/// Quadro GV100 / TITAN V CEO (`10de:1dba`), and NVIDIA TITAN V (`10de:1d81`) whenever
+/// VBIOS `PWR_POLICY` has not been loaded (offline tests or without PROM read).
 pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: 100_000,
     default_mw: 250_000,
@@ -1835,7 +2440,10 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
     let dev = pci_device_id >> 16;
     if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
-    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+    } else if arch[0] == 0x140
+        && arch[1] == 0
+        && matches!(dev, 0x1d81 | 0x1db4 | 0x1db6 | 0x1dba | 0x1df6)
+    {
         GV100_PCIE_PWR_LIMITS
     } else {
         pwr_limits_for_arch(arch)
@@ -1988,9 +2596,10 @@ pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080a0a7 `_nv058503rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes):
-/// GV100-SXM2-32GB P0 clock ranges (Graphics max 1530 MHz, Memory 877 MHz, Video 1372 MHz).
+/// GV100 P0 clock ranges overlaid with parsed VBIOS clocks when present (defaulting to
+/// Tesla V100-SXM2-32GB 1530 MHz GPC / 877 MHz MCLK / 1372 MHz Video).
 #[inline(never)]
-pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
+pub fn perf_pstates_info_with_clocks(clocks: Option<VbiosP0Clocks>, params: &mut [u8]) -> NvStatus {
     if params.len() < 14988 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2070,12 +2679,57 @@ pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
         (0x698, 0x3),
     ];
     apply_words(params, &WORDS);
+    if let Some(c) = clocks {
+        apply_pstate_clocks(params, 0x5a8, 0x5d8, c);
+    }
     status::OK
+}
+
+/// Overlays nonzero VBIOS P0 graphics and/or memory clock ratings onto a P-states info or
+/// status reply, preserving existing reply values for any domain the VBIOS did not supply
+/// (for example GM107 P-state 4.0 tables that supply `p0_mclk_khz` with zero graphics ratings)
+/// and keeping GPCCLK `min <= nom <= max` (retaining the default graphics range when applying
+/// `gpc_max_khz` would invert the reply's minimum, and lowering nominal to the VBIOS base/max
+/// when `gpc_max_khz` is below the template's default nominal clock).
+#[inline]
+fn apply_pstate_clocks(params: &mut [u8], gpc_off: usize, mclk_off: usize, c: VbiosP0Clocks) {
+    let gpc_min_khz = get(params, gpc_off - 8);
+    let gpc_nom_default = get(params, gpc_off + 8);
+    let gpc_max_khz = c.boost_gpc_khz.max(c.base_gpc_khz);
+    if gpc_max_khz >= gpc_min_khz && gpc_max_khz != 0 {
+        put(params, gpc_off, gpc_max_khz);
+        put(params, gpc_off + 4, gpc_max_khz);
+        if gpc_max_khz < gpc_nom_default {
+            let nom_khz = if c.base_gpc_khz >= gpc_min_khz && c.base_gpc_khz <= gpc_max_khz {
+                c.base_gpc_khz
+            } else {
+                gpc_max_khz
+            };
+            put(params, gpc_off + 8, nom_khz);
+            put(params, gpc_off + 12, nom_khz);
+        }
+    }
+    if c.p0_mclk_khz != 0 {
+        let mut off = mclk_off;
+        while off <= mclk_off + 0x14 {
+            put(params, off, c.p0_mclk_khz);
+            off += 4;
+        }
+    }
+}
+
+/// 0x2080a0a7 with default Tesla V100-SXM2-32GB P0 clock ranges.
+#[inline(never)]
+pub fn perf_pstates_info(params: &mut [u8]) -> NvStatus {
+    perf_pstates_info_with_clocks(None, params)
 }
 
 /// 0x2080a0a8 `_nv058504rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_STATUS`, 19724 bytes).
 #[inline(never)]
-pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
+pub fn perf_pstates_status_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 19724 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2150,7 +2804,16 @@ pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
         (0x01c, 0x0),
     ];
     apply_words(params, &WORDS);
+    if let Some(c) = clocks {
+        apply_pstate_clocks(params, 0x758, 0x788, c);
+    }
     status::OK
+}
+
+/// 0x2080a0a8 with default Tesla V100-SXM2-32GB P0 clock status.
+#[inline(never)]
+pub fn perf_pstates_status(params: &mut [u8]) -> NvStatus {
+    perf_pstates_status_with_clocks(None, params)
 }
 
 /// 0x20809019 `_nv057530rm` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 10800 bytes).
@@ -2240,10 +2903,31 @@ pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Writes a 3-word VPState clock triple (`[val<<16, (val<<16)|val, val]`) into `params` at `off`.
+#[inline]
+fn put_vpstate_info_clk(params: &mut [u8], off: usize, mhz: u32) {
+    let m = mhz & 0xffff;
+    put(params, off, m << 16);
+    put(params, off + 4, (m << 16) | m);
+    put(params, off + 8, m);
+}
+
+/// Writes a 2-word VPState control clock pair (`[val<<16, val]`) into `params` at `off`.
+#[inline]
+fn put_vpstate_ctrl_clk(params: &mut [u8], off: usize, mhz: u32) {
+    let m = mhz & 0xffff;
+    put(params, off, m << 16);
+    put(params, off + 4, m);
+}
+
 /// 0x2080a0a4 `_nv058555rm` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes):
-/// GV100-SXM2-32GB VPStates (Applications Clocks 1290/877 MHz, Boost 1530 MHz).
+/// GV100 VPStates overlaid with parsed VBIOS clocks when present (defaulting to
+/// Tesla V100-SXM2-32GB 1290/877 MHz base, 1530 MHz boost).
 #[inline(never)]
-pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
+pub fn perf_vpstates_info_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 67396 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2268,7 +2952,7 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
         (0x060, 0x036d_0000),
         (0x064, 0x036d_036d),
         (0x068, 0x036d),
-        // VPState 1: Boost (1530 MHz)
+        // VPState 1: Boost / CUDA Max (1530 MHz)
         (0x154, 0x303),
         (0x158, 0x05fa_0000),
         (0x15c, 0x05fa_05fa),
@@ -2278,7 +2962,7 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
         (0x260, 0x050a_0000),
         (0x264, 0x050a_050a),
         (0x268, 0x050a),
-        // VPState 3: Max Customer Boost (1530 MHz)
+        // VPState 3: Turbo Boost / Max Customer Boost (1530 MHz)
         (0x364, 0x303),
         (0x368, 0x05fa_0000),
         (0x36c, 0x05fa_05fa),
@@ -2292,12 +2976,40 @@ pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
     apply_words(params, &WORDS);
     put(params, 0x88c, 0x303);
     put(params, 0x994, 0x303);
+    if let Some(c) = clocks {
+        let base_mhz = c.base_gpc_khz / 1000;
+        let boost_mhz = c.boost_gpc_khz.max(c.base_gpc_khz) / 1000;
+        let cuda_mhz = c.cuda_max_gpc_khz.max(c.base_gpc_khz) / 1000;
+        let mclk_mhz = c.p0_mclk_khz / 1000;
+        if base_mhz != 0 {
+            put_vpstate_info_clk(params, 0x050, base_mhz);
+            put_vpstate_info_clk(params, 0x260, base_mhz);
+        }
+        if mclk_mhz != 0 {
+            put_vpstate_info_clk(params, 0x060, mclk_mhz);
+        }
+        if cuda_mhz != 0 {
+            put_vpstate_info_clk(params, 0x158, cuda_mhz);
+        }
+        if boost_mhz != 0 {
+            put_vpstate_info_clk(params, 0x368, boost_mhz);
+        }
+    }
     status::OK
+}
+
+/// 0x2080a0a4 with default Tesla V100-SXM2-32GB VPStates.
+#[inline(never)]
+pub fn perf_vpstates_info(params: &mut [u8]) -> NvStatus {
+    perf_vpstates_info_with_clocks(None, params)
 }
 
 /// 0x2080a0a6 `_nv058554rm` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_CONTROL`, 34720 bytes).
 #[inline(never)]
-pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
+pub fn perf_vpstates_control_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 34720 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -2333,7 +3045,32 @@ pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
         (0x4f0, 0x303),
     ];
     apply_words(params, &WORDS);
+    if let Some(c) = clocks {
+        let base_mhz = c.base_gpc_khz / 1000;
+        let boost_mhz = c.boost_gpc_khz.max(c.base_gpc_khz) / 1000;
+        let cuda_mhz = c.cuda_max_gpc_khz.max(c.base_gpc_khz) / 1000;
+        let mclk_mhz = c.p0_mclk_khz / 1000;
+        if base_mhz != 0 {
+            put_vpstate_ctrl_clk(params, 0x02c, base_mhz);
+            put_vpstate_ctrl_clk(params, 0x13c, base_mhz);
+        }
+        if mclk_mhz != 0 {
+            put_vpstate_ctrl_clk(params, 0x034, mclk_mhz);
+        }
+        if cuda_mhz != 0 {
+            put_vpstate_ctrl_clk(params, 0x0b4, cuda_mhz);
+        }
+        if boost_mhz != 0 {
+            put_vpstate_ctrl_clk(params, 0x1c4, boost_mhz);
+        }
+    }
     status::OK
+}
+
+/// 0x2080a0a6 with default Tesla V100-SXM2-32GB VPStates.
+#[inline(never)]
+pub fn perf_vpstates_control(params: &mut [u8]) -> NvStatus {
+    perf_vpstates_control_with_clocks(None, params)
 }
 
 /// 0x2080a060 `_nv058420rm` (`NV2080_CTRL_CMD_PERF_GET_PSTATES20_DATA` /
@@ -2771,14 +3508,11 @@ mod tests {
         );
     }
 
-    /// PROM with a BIT header at 0x1b0 holding one token `(id, version, size, ptr)` whose
-    /// data starts at 0x400 with byte 0x43 = `flags`.
+    /// PROM with a checksum-valid BIT header at 0x1b0 holding one token
+    /// `(id, version, size, ptr)` whose data starts at 0x400 with byte 0x43 = `flags`.
     fn prom_with_token(id: u8, version: u8, size: u16, flags: u8) -> [u8; 0x600] {
         let mut prom = [0u8; 0x600];
-        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
-        prom[0x1b8] = 12;
-        prom[0x1b9] = 6;
-        prom[0x1ba] = 1;
+        bit_header_at(&mut prom, 0x1b0, 12, 6, 1, true);
         let s = size.to_le_bytes();
         prom[0x1bc..0x1c2].copy_from_slice(&[id, version, s[0], s[1], 0x00, 0x04]);
         prom[0x400 + 0x43] = flags;
@@ -2890,15 +3624,12 @@ mod tests {
         assert_eq!(read_prom_vbios_ecc_capable(|_| 0), None);
     }
 
-    /// PROM with a BIT header at 0x1b0 and `tok_sz`-byte token entries
+    /// PROM with a checksum-valid BIT header at 0x1b0 and `tok_sz`-byte token entries
     /// `(id, version, size, data pointer)`; byte 0x43 of the data at 0x400 is `0x01` and of
     /// the data at 0x500 is `0xfe`.
     fn prom_with_tokens(tok_sz: u8, tokens: &[(u8, u8, u16, u32)]) -> [u8; 0x600] {
         let mut prom = [0u8; 0x600];
-        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
-        prom[0x1b8] = 12;
-        prom[0x1b9] = tok_sz;
-        prom[0x1ba] = tokens.len() as u8;
+        bit_header_at(&mut prom, 0x1b0, 12, tok_sz, tokens.len() as u8, true);
         let mut p = 0x1bc;
         for &(id, version, size, ptr) in tokens {
             let s = size.to_le_bytes();
@@ -2961,6 +3692,452 @@ mod tests {
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), Some(true));
         let p = prom_with_tokens(6, &[(b'i', 2, 0x40, 0x400), (b'i', 3, 0x44, 0x500)]);
         assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p)), None);
+    }
+
+    /// A transient PRI error (`0xbadf5040`, where byte 3 is `0xba` with bit 0 clear) or
+    /// bus-loss `u32::MAX` while reading a BIT token or the ECC flags dword must return
+    /// `None` rather than `Some(false)`.
+    #[test]
+    fn read_prom_vbios_ecc_capable_rejects_pri_and_bus_loss_reads() {
+        let p = prom_with_tokens(6, &[(b'i', 2, 0x44, 0x200)]);
+        for bad in [0xbadf_5040u32, 0xbad0_0000, u32::MAX] {
+            assert_eq!(
+                read_prom_vbios_ecc_capable(|a| {
+                    if a == PROM_BASE + 0x240 {
+                        bad
+                    } else {
+                        prom_reader(&p)(a)
+                    }
+                }),
+                None
+            );
+            assert_eq!(
+                read_prom_vbios_ecc_capable(|a| {
+                    if a == PROM_BASE + 0x1bc {
+                        bad
+                    } else {
+                        prom_reader(&p)(a)
+                    }
+                }),
+                None
+            );
+        }
+        // Failed PCI read on the ECC flags word returns `None`, whereas a genuine `0` word
+        // still confirms `Some(false)`.
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|a| {
+                if a == PROM_BASE + 0x240 {
+                    Err(())
+                } else {
+                    Ok(prom_reader(&p)(a))
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|a| -> Result<u32, ()> {
+                if a == PROM_BASE + 0x240 {
+                    Ok(0)
+                } else {
+                    Ok(prom_reader(&p)(a))
+                }
+            }),
+            Some(false)
+        );
+
+        // 16-byte BIT header whose first 12 bytes sum to `0xd7`: a final dword of `0x0000_0029`
+        // satisfies checksum == 0 and is accepted, while a PRI fault word `0xbadf_5040` whose
+        // bytes also sum to `0x29 (mod 256)` MUST be rejected on live checked reads.
+        let mut h16 = [0u8; 0x600];
+        h16[0x1b0..0x1bc].copy_from_slice(&[
+            0xff, 0xb8, b'B', b'I', b'T', 0x00, 0x00, 0x01, 16, 6, 1, 0x00,
+        ]);
+        let sum12 = h16[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        h16[0x1bb] = 0xd7u8.wrapping_sub(sum12);
+        h16[0x1bc..0x1c0].copy_from_slice(&0x0000_0028u32.to_le_bytes()); // invalid checksum
+        let tok = 0x1b0 + 16;
+        h16[tok] = b'i';
+        h16[tok + 1] = 2;
+        h16[tok + 2..tok + 4].copy_from_slice(&0x44u16.to_le_bytes());
+        h16[tok + 4..tok + 6].copy_from_slice(&0x300u16.to_le_bytes());
+        h16[0x300 + 0x43] = 0xfe;
+
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|a| -> Result<u32, ()> {
+                if a == PROM_BASE + 0x1bc {
+                    Ok(0xbadf_5040)
+                } else {
+                    Ok(prom_reader(&h16)(a))
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            read_prom_vbios_ecc_capable_at_checked(0x1b0, |a| -> Result<u32, ()> {
+                if a == PROM_BASE + 0x1bc {
+                    Ok(0xbadf_5040)
+                } else {
+                    Ok(prom_reader(&h16)(a))
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|a| -> Result<u32, ()> {
+                if a == PROM_BASE + 0x1bc {
+                    Ok(0x0000_0029)
+                } else {
+                    Ok(prom_reader(&h16)(a))
+                }
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            read_prom_vbios_ecc_capable_at_checked(0x1b0, |a| -> Result<u32, ()> {
+                if a == PROM_BASE + 0x1bc {
+                    Ok(0x0000_0029)
+                } else {
+                    Ok(prom_reader(&h16)(a))
+                }
+            }),
+            Some(false)
+        );
+    }
+
+    /// Both the live PROM activation path (`read_prom_vbios_ecc_capable`) and the PMU capture
+    /// path (`vbios_capture_ecc_disabled` / `read_prom_vbios_ecc_capable_at`) validate BIT
+    /// header checksums identically, reject unverified bad-checksum decoys, support headers
+    /// past 4 KiB on captured images, and enforce declared `'i'` payload bounds against capture
+    /// length.
+    #[test]
+    fn vbios_capture_ecc_disabled_uses_validated_bit_header_not_decoy() {
+        let write_info_token = |prom: &mut [u8], hdr_off: usize, size: u16, dptr: u16| {
+            let p = hdr_off + 12;
+            prom[p] = b'i';
+            prom[p + 1] = 2;
+            prom[p + 2..p + 4].copy_from_slice(&size.to_le_bytes());
+            prom[p + 4..p + 6].copy_from_slice(&dptr.to_le_bytes());
+        };
+
+        // Bad-checksum decoy at 0x100 with ECC bit clear (0xfe) placed before a checksum-valid
+        // BIT header at 0x240 with ECC bit set (0x01).
+        let mut prom = [0u8; 0x1600];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, false);
+        write_info_token(&mut prom, 0x100, 0x44, 0x400);
+        prom[0x400 + 0x43] = 0xfe;
+
+        bit_header_at(&mut prom, 0x240, 12, 6, 1, true);
+        write_info_token(&mut prom, 0x240, 0x44, 0x500);
+        prom[0x500 + 0x43] = 0x01;
+
+        let loc = crate::gpu::rom_bit::locate(&prom, 0).unwrap();
+        assert_eq!(loc.status, status::OK);
+        assert_eq!(loc.offset, 0x240);
+
+        // Both activation's PROM scanner and capture-validated reading skip the bad-checksum
+        // decoy and agree on ECC capable (`Some(true)` / not disabled).
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&prom)), Some(true));
+        assert_eq!(
+            read_prom_vbios_ecc_capable_at(loc.offset, prom_reader(&prom)),
+            Some(true)
+        );
+        assert!(!vbios_capture_ecc_disabled(&prom, loc.offset));
+        // Passing the bad-checksum decoy offset directly cannot confirm ECC disabled.
+        assert_eq!(
+            read_prom_vbios_ecc_capable_at(0x100, prom_reader(&prom)),
+            None
+        );
+        assert!(!vbios_capture_ecc_disabled(&prom, 0x100));
+
+        // Unverified PROM (only a bad-checksum header with ECC bit clear) stays `None` /
+        // not confirmed disabled on both paths.
+        let mut only_decoy = [0u8; 0x600];
+        bit_header_at(&mut only_decoy, 0x100, 12, 6, 1, false);
+        write_info_token(&mut only_decoy, 0x100, 0x44, 0x400);
+        only_decoy[0x400 + 0x43] = 0xfe;
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&only_decoy)), None);
+        assert!(!vbios_capture_ecc_disabled(&only_decoy, 0x100));
+
+        // Reversed: bad-checksum decoy has ECC bit set, validated header has ECC bit clear.
+        prom[0x400 + 0x43] = 0x01;
+        prom[0x500 + 0x43] = 0xfe;
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&prom)), Some(false));
+        assert!(vbios_capture_ecc_disabled(&prom, loc.offset));
+
+        // Validated BIT header beyond 4 KiB (0x1200) agrees across BOTH capture and live PROM scan.
+        let mut far = [0u8; 0x1600];
+        bit_header_at(&mut far, 0x1200, 12, 6, 1, true);
+        write_info_token(&mut far, 0x1200, 0x200, 0x1400);
+        far[0x1400 + 0x43] = 0xfe;
+        let far_loc = crate::gpu::rom_bit::locate(&far, 0).unwrap();
+        assert_eq!(far_loc.offset, 0x1200);
+        assert_eq!(vbios_capture_ecc_capable(&far, far_loc.offset), Some(false));
+        assert!(vbios_capture_ecc_disabled(&far, far_loc.offset));
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&far)), Some(false));
+
+        // Truncated capture where the flag word (0x1443) fits, but the declared 0x200-byte
+        // payload (0x1400..0x1600) extends past `bytes.len()`, must fail safe (`false`).
+        assert!(!vbios_capture_ecc_disabled(&far[..0x1480], far_loc.offset));
+        // Truncated before the flag word itself also fails safe (`false`).
+        assert!(!vbios_capture_ecc_disabled(&far[..0x1440], far_loc.offset));
+
+        // Earlier valid v2 `'i'` token that clears the ECC bit followed by a truncated
+        // applicable v2 `'i'` token must be inconclusive (`None` / `false`), not confirmed
+        // disabled from the earlier token.
+        let mut two_tok = [0u8; 0x1600];
+        bit_header_at(&mut two_tok, 0x240, 12, 6, 2, true);
+        write_info_token(&mut two_tok, 0x240, 0x44, 0x500);
+        let p2 = 0x240 + 12 + 6;
+        two_tok[p2] = b'i';
+        two_tok[p2 + 1] = 2;
+        two_tok[p2 + 2..p2 + 4].copy_from_slice(&0x200u16.to_le_bytes());
+        two_tok[p2 + 4..p2 + 6].copy_from_slice(&0x1400u16.to_le_bytes());
+        two_tok[0x500 + 0x43] = 0xfe;
+        two_tok[0x1400 + 0x43] = 0xfe;
+        // Complete capture confirms disabled from the final token.
+        assert!(vbios_capture_ecc_disabled(&two_tok, 0x240));
+        // Truncated capture cutting off the second applicable token is inconclusive.
+        assert!(!vbios_capture_ecc_disabled(&two_tok[..0x1480], 0x240));
+        // Live PROM with an earlier ECC-clear token followed by an out-of-window v2 `'i'`
+        // token is also inconclusive (`None`).
+        let p_trunc = prom_with_tokens(
+            8,
+            &[(b'i', 2, 0x44, 0x500), (b'i', 2, 0x44, 0x10_0000 - 0x43)],
+        );
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p_trunc)), None);
+
+        // Checksum-valid decoy with `header_size = 8` wins legacy `rom_bit::locate`, yet
+        // `vbios_capture_ecc_disabled` scans past it to find the later valid ECC directory.
+        let mut short_decoy = [0u8; 0x800];
+        short_decoy[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        short_decoy[0x108] = 8; // header_size < 12
+        let sum8 = short_decoy[0x100..0x108]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        short_decoy[0x107] = 0u8.wrapping_sub(sum8);
+        bit_header_at(&mut short_decoy, 0x240, 12, 6, 1, true);
+        write_info_token(&mut short_decoy, 0x240, 0x44, 0x500);
+        short_decoy[0x500 + 0x43] = 0xfe;
+        let legacy_loc = crate::gpu::rom_bit::locate(&short_decoy, 0).unwrap();
+        assert_eq!(legacy_loc.offset, 0x100);
+        assert!(vbios_capture_ecc_disabled(&short_decoy, legacy_loc.offset));
+
+        // Distinguish trusted VBIOS image bytes from raw BAR0 PMU captures when a dword
+        // matches a PRI fault word (`0xbadf5040`, high byte `0xba` with bit 0 clear):
+        // - trusted image (`vbios_image_ecc_disabled`) accepts the exact byte pattern (`true`);
+        // - raw BAR0 capture (`vbios_capture_ecc_disabled`) treats it as inconclusive (`false`)
+        //   so the PMU falls back to checking live `ECC_CONTROL`;
+        // - live BAR0 (`read_prom_vbios_ecc_capable`) likewise returns `None`.
+        let mut pri_shaped = [0u8; 0x800];
+        bit_header_at(&mut pri_shaped, 0x240, 12, 6, 1, true);
+        write_info_token(&mut pri_shaped, 0x240, 0x44, 0x500);
+        pri_shaped[0x540..0x544].copy_from_slice(&0xbadf_5040u32.to_le_bytes());
+        assert!(vbios_image_ecc_disabled(&pri_shaped, 0x240));
+        assert!(!vbios_capture_ecc_disabled(&pri_shaped, 0x240));
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&pri_shaped)), None);
+
+        // Same distinction for a 16-byte BIT header whose trailing checksum dword is `0xbadf5040`.
+        let mut pri_hdr = [0u8; 0x800];
+        pri_hdr[0x240..0x24c].copy_from_slice(&[
+            0xff, 0xb8, b'B', b'I', b'T', 0x00, 0x00, 0x01, 16, 6, 1, 0x00,
+        ]);
+        let s12 = pri_hdr[0x240..0x24b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        pri_hdr[0x24b] = 0xd7u8.wrapping_sub(s12);
+        pri_hdr[0x24c..0x250].copy_from_slice(&0xbadf_5040u32.to_le_bytes());
+        let pt = 0x240 + 16;
+        pri_hdr[pt] = b'i';
+        pri_hdr[pt + 1] = 2;
+        pri_hdr[pt + 2..pt + 4].copy_from_slice(&0x44u16.to_le_bytes());
+        pri_hdr[pt + 4..pt + 6].copy_from_slice(&0x500u16.to_le_bytes());
+        pri_hdr[0x500 + 0x43] = 0xfe;
+        assert!(vbios_image_ecc_disabled(&pri_hdr, 0x240));
+        assert!(!vbios_capture_ecc_disabled(&pri_hdr, 0x240));
+
+        // Zero-length v1 `'i'` token at exclusive PROM bound (`dptr == PROM_BYTES`) must be
+        // rejected so it cannot clear an earlier v2 `'i'` token's ECC-enabled bit, while a
+        // nonempty payload ending exactly at `PROM_BYTES` remains accepted.
+        let p_excl = prom_with_tokens(8, &[(b'i', 2, 0x44, 0x400), (b'i', 1, 0, PROM_BYTES)]);
+        assert_eq!(
+            read_prom_vbios_ecc_capable(prom_reader(&p_excl)),
+            Some(true)
+        );
+
+        // Null payload pointer (`dptr == 0`) on an applicable v2 `'i'` token must be treated
+        // as inconclusive (`None`) rather than reading ROM offset `0x43` as the ECC flag.
+        let mut p_null = prom_with_tokens(8, &[(b'i', 2, 0x44, 0)]);
+        p_null[0x43] = 0xfe;
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p_null)), None);
+        assert!(!vbios_capture_ecc_disabled(&p_null, 0x1b0));
+        assert!(!vbios_image_ecc_disabled(&p_null, 0x1b0));
+
+        // PRI fault word (`0xbadf_5040`) inside a non-`'i'` 8-byte token's pointer dword
+        // followed by an ECC-clear `'i'` token must be rejected on raw capture and live BAR0,
+        // while trusted images and ACPI `_ROM` (`read_vbios_rom_ecc_capable_checked`) still
+        // accept exact ROM bytes.
+        let p_non_i_pri =
+            prom_with_tokens(8, &[(b'B', 2, 0x2c, 0xbadf_5040), (b'i', 2, 0x44, 0x500)]);
+        assert!(!vbios_capture_ecc_disabled(&p_non_i_pri, 0x1b0));
+        assert_eq!(vbios_capture_ecc_capable(&p_non_i_pri, 0x1b0), None);
+        assert_eq!(read_prom_vbios_ecc_capable(prom_reader(&p_non_i_pri)), None);
+        assert!(vbios_image_ecc_disabled(&p_non_i_pri, 0x1b0));
+        let mut page = [0u8; 4096];
+        let mut acpi_cache = CachedPromPage::new(&mut page);
+        let acpi_res = read_vbios_rom_ecc_capable_checked(|addr| {
+            acpi_cache
+                .try_read32(addr, |pg, dst| {
+                    let start = pg as usize;
+                    if start >= p_non_i_pri.len() {
+                        return false;
+                    }
+                    dst.fill(0);
+                    let n = (p_non_i_pri.len() - start).min(dst.len());
+                    dst[..n].copy_from_slice(&p_non_i_pri[start..start + n]);
+                    true
+                })
+                .ok_or(())
+        });
+        assert!(!acpi_cache.take_read_failure());
+        assert_eq!(acpi_res, Some(false));
+
+        // Live BAR0 scan stops within `LIVE_PROM_BIT_SCAN_BYTES` (<= 4,096 reads on an
+        // all-zero PROM) and aborts on the first transport error, while captured-image scan
+        // still finds validated BIT headers beyond 16 KiB (e.g. 0x5000).
+        let mut zero_reads = 0usize;
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|_| -> Result<u32, ()> {
+                zero_reads += 1;
+                Ok(0)
+            }),
+            None
+        );
+        assert!(zero_reads <= (LIVE_PROM_BIT_SCAN_BYTES as usize) / 4);
+        let mut err_reads = 0usize;
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|_| -> Result<u32, ()> {
+                err_reads += 1;
+                Err(())
+            }),
+            None
+        );
+        assert_eq!(err_reads, 1);
+        let mut deep = [0u8; 0x5600];
+        bit_header_at(&mut deep, 0x5000, 12, 6, 1, true);
+        write_info_token(&mut deep, 0x5000, 0x200, 0x5200);
+        deep[0x5200 + 0x43] = 0xfe;
+        assert_eq!(vbios_capture_ecc_capable(&deep, 0), Some(false));
+        assert!(vbios_capture_ecc_disabled(&deep, 0));
+
+        // Repeated 12-byte checksum-invalid candidates declaring `hdr_sz = 255` cannot
+        // multiply BAR0 reads past `LIVE_PROM_BIT_DISCOVERY_READ_BUDGET`.
+        let mut spam = [0u8; 0x4400];
+        let mut off = 0usize;
+        while off + 12 <= LIVE_PROM_BIT_SCAN_BYTES as usize {
+            spam[off..off + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+            spam[off + 8] = 255; // hdr_sz
+            spam[off + 9] = 6; // tok_sz
+            spam[off + 10] = 1; // tok_cnt
+            spam[off + 11] = 0xff; // force non-zero checksum
+            off += 12;
+        }
+        let mut spam_reads = 0usize;
+        let mut spam_rd = prom_reader(&spam);
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|addr| -> Result<u32, ()> {
+                spam_reads += 1;
+                Ok(spam_rd(addr))
+            }),
+            None
+        );
+        assert!(spam_reads <= LIVE_PROM_BIT_DISCOVERY_READ_BUDGET as usize);
+
+        // A valid BIT header right at the end of the 16 KiB discovery window (`0x3ff0`)
+        // still succeeds, and its qualified token reads run outside the discovery budget.
+        let mut edge = [0u8; 0x4400];
+        bit_header_at(&mut edge, 0x3ff0, 12, 6, 1, true);
+        write_info_token(&mut edge, 0x3ff0, 0x200, 0x4200);
+        edge[0x4200 + 0x43] = 0xfe;
+        let mut edge_rd = prom_reader(&edge);
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|addr| Ok::<u32, ()>(edge_rd(addr))),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn live_prom_bit_discovery_reuses_words_across_rejected_candidates_to_reach_boundary() {
+        // Two checksum-invalid 255-byte BIT candidates at `0x100` and `0x300` followed by a
+        // valid BIT header right near the 16 KiB boundary (`0x3ff0`). Sliding word reuse
+        // prevents the rejected candidates from burning the capped discovery budget through
+        // repeated BAR0 reads, so discovery reaches `0x3ff0` and decodes its `'i'` token.
+        let mut prom = [0u8; 0x4400];
+        for bad_off in [0x100usize, 0x300usize] {
+            prom[bad_off..bad_off + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+            prom[bad_off + 8] = 255; // hdr_sz
+            prom[bad_off + 9] = 6; // tok_sz
+            prom[bad_off + 10] = 1; // tok_cnt
+            prom[bad_off + 11] = 0xff; // non-zero checksum
+        }
+        bit_header_at(&mut prom, 0x3ff0, 12, 6, 1, true);
+        let p = 0x3ff0 + 12;
+        prom[p] = b'i';
+        prom[p + 1] = 2;
+        prom[p + 2..p + 4].copy_from_slice(&0x200u16.to_le_bytes());
+        prom[p + 4..p + 6].copy_from_slice(&0x4200u16.to_le_bytes());
+        prom[0x4200 + 0x43] = 0xfe; // ECC disabled
+
+        let mut total_reads = 0usize;
+        let mut rd = prom_reader(&prom);
+        assert_eq!(
+            read_prom_vbios_ecc_capable_checked(|addr| -> Result<u32, ()> {
+                total_reads += 1;
+                Ok(rd(addr))
+            }),
+            Some(false)
+        );
+        // Discovery reads each unique aligned word in `0..0x3ffc` at most once (4,095 reads)
+        // plus a handful of qualified token reads outside the discovery budget.
+        assert!(
+            total_reads <= LIVE_PROM_BIT_DISCOVERY_READ_BUDGET as usize,
+            "expected sliding cache reuse to keep total reads bounded, got {total_reads}"
+        );
+    }
+
+    #[test]
+    fn live_prom_bit_discovery_does_not_cache_transient_pri_fault_word() {
+        // Rejected 255-byte candidate at `0x100` reads `0x18c` during checksum validation and
+        // encounters a transient PRI fault (`0xbadf_5040`). The live discovery cache must not
+        // retain that fault word, so when scanning reaches the valid BIT header at `0x180`,
+        // rereading `0x18c` returns the clean word and succeeds.
+        let mut prom = [0u8; 0x600];
+        prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x108] = 255; // hdr_sz spans past 0x18c
+        prom[0x109] = 6;
+        prom[0x10a] = 1;
+        prom[0x10b] = 0xff; // non-zero checksum
+
+        bit_header_at(&mut prom, 0x180, 16, 6, 1, true);
+        let p = 0x180 + 16;
+        prom[p] = b'i';
+        prom[p + 1] = 2;
+        prom[p + 2..p + 4].copy_from_slice(&0x200u16.to_le_bytes());
+        prom[p + 4..p + 6].copy_from_slice(&0x300u16.to_le_bytes());
+        prom[0x300 + 0x43] = 0xfe;
+
+        let mut fault_injected = false;
+        let mut rd = prom_reader(&prom);
+        let got = read_prom_vbios_ecc_capable_checked(|addr| -> Result<u32, ()> {
+            if addr == PROM_BASE + 0x18c && !fault_injected {
+                fault_injected = true;
+                return Ok(0xbadf_5040);
+            }
+            Ok(rd(addr))
+        });
+        assert!(fault_injected);
+        assert_eq!(got, Some(false));
     }
 
     #[test]

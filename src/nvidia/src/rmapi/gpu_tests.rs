@@ -1188,6 +1188,16 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         ),
         0
     );
+    assert_eq!(ecc, [0, 0]); // ecc_enabled defaults false before attach register read
+    node.gpus.facts_mut(0xb300).unwrap().ecc_enabled = true;
+    assert_eq!(
+        ctrl(
+            &mut node,
+            CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO,
+            &mut ecc
+        ),
+        0
+    );
     assert_eq!(ecc, [1, 0]);
 
     // 5. CMD_GPU_GET_ID (0x20800142, _nv057815rm): 4-byte GPU ID.
@@ -4310,8 +4320,8 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(word(&agg, 0x188), 0); // DRAM uncorrectedUniqueCounts
 
     // 2. 0x2080b402 detailed per-partition DRAM SBE/DBE counts (unit 9 = DRAM, subloc 0 only)
-    let mut per_sbe = [0u16; 16];
-    let mut per_dbe = [0u16; 16];
+    let mut per_sbe = [0u32; 16];
+    let mut per_dbe = [0u32; 16];
     per_sbe[3] = 7;
     per_dbe[3] = 1;
     let mut det = [0u8; 56];
@@ -10848,13 +10858,1008 @@ fn gsp_rm_power_limit_set_is_not_accepted_locally() {
 
 #[test]
 fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
-    for pci in [0x1db4_10de, 0x1db6_10de] {
-        let pcie = GpuFacts::new(0x1400_00a1, pci, 0x1249_10de, 0xa1);
-        assert_eq!(pcie.power_limit_mw, 250_000);
-        assert_eq!(pcie.pwr_limits().min_mw, 100_000);
-        assert_eq!(pcie.pwr_limits().default_mw, 250_000);
-        assert_eq!(pcie.pwr_limits().max_mw, 250_000);
+    for pci in [
+        0x1d81_10de,
+        0x1db4_10de,
+        0x1db6_10de,
+        0x1dba_10de,
+        0x1df6_10de,
+    ] {
+        let pcie = GpuFacts::new(0x1400_00a1, pci, 0x121a_10de, 0xa1);
+        assert_eq!(pcie.power_limit_mw, 250_000, "pci {pci:#x}");
+        assert_eq!(pcie.pwr_limits().min_mw, 100_000, "pci {pci:#x}");
+        assert_eq!(pcie.pwr_limits().default_mw, 250_000, "pci {pci:#x}");
+        assert_eq!(pcie.pwr_limits().max_mw, 250_000, "pci {pci:#x}");
     }
+
+    // Live power monitor accepts low-idle (18 W) through high-TGP (340 W) without clipping to
+    // 25 W / 300 W, while still failing closed on 0 mW.
+    let mut pwr = std::vec![0u8; 16916];
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(18_000, &mut pwr),
+        status::OK
+    );
+    assert_eq!(word(&pwr, 0x008), 18_000);
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(340_000, &mut pwr),
+        status::OK
+    );
+    assert_eq!(word(&pwr, 0x008), 340_000);
+    assert!(crate::rmapi::nvml_ctrl::is_valid_live_power_mw(18_000));
+    assert!(crate::rmapi::nvml_ctrl::is_valid_live_power_mw(350_000));
+    assert!(!crate::rmapi::nvml_ctrl::is_valid_live_power_mw(9_999));
+    assert!(!crate::rmapi::nvml_ctrl::is_valid_live_power_mw(350_001));
+
+    // GV100 ECC gate: non-ECC TITAN V (`vbios_ecc_capable == Some(false)`) answers NOT_SUPPORTED
+    // on 0x2080012f AND keeps all sibling ECC controls (0x20800133, 0x2080b400, 0x2080b402,
+    // 0xc3e10101) consistent with ECC disabled even if hardware 0x9a050c bit 0 were set.
+    let (st_tv, reply_tv) = ecc_status_reply(0x1400_00a1, 0x1d81, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(false);
+    });
+    assert_eq!(st_tv, status::NOT_SUPPORTED.0);
+    assert!(reply_tv.iter().all(|&b| b == 0));
+
+    {
+        let mut tv = Gp100Subdevice::with_chip(0x1400_00a1, 0x1d81_10de);
+        tv.facts().ecc_enabled = true;
+        tv.facts().vbios_ecc_capable = Some(false);
+        tv.facts().live_ecc_dram_sbe = 7;
+        tv.facts().live_ecc_per_fbpa_sbe[0] = 7;
+
+        let mut cfg = std::vec![0u8; 8];
+        assert_eq!(tv.control(CMD_GPU_QUERY_ECC_CONFIGURATION, &mut cfg), 0);
+        assert_eq!((word(&cfg, 0), word(&cfg, 4)), (0, 0));
+
+        let mut exposed = std::vec![0xffu8; 2];
+        assert_eq!(
+            tv.control(CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO, &mut exposed),
+            0
+        );
+        assert_eq!(exposed, [0, 0]);
+
+        let mut agg = std::vec![0u8; 1440];
+        assert_eq!(tv.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg), 0);
+        assert!(agg.iter().all(|&b| b == 0));
+
+        let mut det = std::vec![0u8; 56];
+        det[0] = 9; // NV2080_ECC_UNITS_DRAM
+        assert_eq!(tv.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det), 0);
+        assert_eq!(word(&det, 0x10), 0); // eccCounts.flags == 0
+        assert_eq!(word(&det, 0x18), 0); // correctedTotalCounts == 0
+
+        let (rc, subdev_fb) = alloc(&mut tv.node, &tv.who, tv.subdevice, 0xc3e1, &[]);
+        assert_eq!(rc, 0);
+        let mut fb_ecc = std::vec![0u8; 0x610];
+        assert_eq!(
+            tv.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_ecc),
+            0
+        );
+        assert!(fb_ecc[0x10..].iter().all(|&b| b == 0));
+
+        // ECC-enabled GV100 reports exposed-counters enabled, and keeps DRAM ECC unavailable
+        // before the first live BAR0 poll (e.g. `runtime_engines=0`).
+        tv.facts().vbios_ecc_capable = Some(true);
+        assert_eq!(
+            tv.control(CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO, &mut exposed),
+            0
+        );
+        assert_eq!(exposed, [1, 0]);
+        let mut agg_prepoll = std::vec![0u8; 1440];
+        assert_eq!(
+            tv.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_prepoll),
+            0
+        );
+        assert_eq!(word(&agg_prepoll, 0x000), 0x3); // LRF still valid
+        assert_eq!(word(&agg_prepoll, 0x168), 0x0); // DRAM unavailable before first poll
+        let mut det_prepoll = std::vec![0u8; 56];
+        det_prepoll[0] = 9;
+        assert_eq!(
+            tv.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_prepoll),
+            0
+        );
+        assert_eq!(word(&det_prepoll, 0x10), 0x0);
+        let mut fb_prepoll = std::vec![0xAAu8; 0x610];
+        assert_eq!(
+            tv.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_prepoll),
+            status::NOT_READY.0
+        );
+        assert!(fb_prepoll.iter().all(|&b| b == 0));
+
+        // Once a poll has established valid masks, explicit `live_ecc_poll_unavailable` still
+        // masks DRAM availability cleanly and clearing it restores valid counts.
+        tv.facts().live_ecc_valid_fbpa_mask = u16::MAX;
+        tv.facts().live_ecc_enabled_fbpa_mask = u16::MAX;
+        tv.facts().live_ecc_poll_unavailable = true;
+        let mut agg_unavail = std::vec![0u8; 1440];
+        assert_eq!(
+            tv.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_unavail),
+            0
+        );
+        assert_eq!(word(&agg_unavail, 0x000), 0x3); // LRF still valid
+        assert_eq!(word(&agg_unavail, 0x168), 0x0); // DRAM marked unavailable
+        let mut det_unavail = std::vec![0u8; 56];
+        det_unavail[0] = 9;
+        assert_eq!(
+            tv.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_unavail),
+            0
+        );
+        assert_eq!(word(&det_unavail, 0x10), 0x0);
+        let mut fb_unavail = std::vec![0xAAu8; 0x610];
+        assert_eq!(
+            tv.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_unavail),
+            status::NOT_READY.0
+        );
+        assert!(fb_unavail.iter().all(|&b| b == 0));
+        tv.facts().live_ecc_poll_unavailable = false;
+        let mut agg_avail = std::vec![0u8; 1440];
+        assert_eq!(
+            tv.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_avail),
+            0
+        );
+        assert_eq!(word(&agg_avail, 0x168), 0x1);
+        let mut fb_avail = std::vec![0u8; 0x610];
+        assert_eq!(
+            tv.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_avail),
+            0
+        );
+        assert_eq!(word(&fb_avail, 5 * 16 + 8), 7);
+
+        // Non-GV100 (e.g. GP100) keeps its unpolled compatibility default separate from GV100.
+        let mut gp100 = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
+        gp100.facts().ecc_enabled = true;
+        assert_eq!(gp100.facts().live_ecc_valid_fbpa_mask, 0);
+        assert_eq!(gp100.facts().live_ecc_enabled_fbpa_mask, 0);
+        assert!(gp100.facts().live_ecc_total_valid());
+        assert_eq!(gp100.facts().live_ecc_detailed_valid_mask(), u16::MAX);
+    }
+
+    // Live ECC poll startup gap vs healthy startup baseline:
+    // (a) Healthy startup poll with pre-existing sticky counts baselines volatile counts to 0
+    //     and preserves that baseline across a later transient poll failure.
+    // (b) Failed startup poll (`valid_partitions == 0` / `None`) marks telemetry unavailable
+    //     (`NOT_READY` / DRAM VALID=0). A recovered nonzero count without a baseline stays
+    //     unavailable. A recovered zero count sets its baseline to zero.
+    {
+        use crate::gpu::hbm_clock::{fbpa_mask_to_subp_mask, FbpaEccSnapshot};
+        let make_snap = |enabled: u16, valid_sbe: u16, valid_dbe: u16| {
+            let mut s = FbpaEccSnapshot::zero();
+            s.enabled_mask = enabled;
+            s.valid_sbe_mask = valid_sbe;
+            s.valid_dbe_mask = valid_dbe;
+            s.valid_subp_sbe_mask = fbpa_mask_to_subp_mask(valid_sbe);
+            s.valid_subp_dbe_mask = fbpa_mask_to_subp_mask(valid_dbe);
+            s.valid_partitions = (valid_sbe & valid_dbe & enabled).count_ones();
+            s
+        };
+
+        // (a) Healthy startup poll with sticky pre-existing counts.
+        let mut healthy = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        healthy.facts().ecc_enabled = true;
+        healthy.facts().vbios_ecc_capable = Some(true);
+        let mut sticky = make_snap(u16::MAX, u16::MAX, u16::MAX);
+        sticky.subp_sbe[0] = 4;
+        sticky.subp_dbe[3 * 2] = 2;
+        sticky.total_sbe = 4;
+        sticky.total_dbe = 2;
+        healthy.facts().update_live_ecc_poll(Some(&sticky));
+        assert!(!healthy.facts().live_ecc_poll_unavailable);
+        let mut agg = std::vec![0u8; 1440];
+        assert_eq!(
+            healthy.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg),
+            0
+        );
+        assert_eq!(word(&agg, 0x168), 0x1); // DRAM valid
+        assert_eq!(word(&agg, 0x170), 0); // sticky SBE baselined to 0
+        assert_eq!(word(&agg, 0x180), 0); // sticky DBE baselined to 0
+
+        // Transient poll failure after baseline keeps original baseline intact on recovery.
+        healthy.facts().update_live_ecc_poll(None);
+        assert!(healthy.facts().live_ecc_poll_unavailable);
+        sticky.subp_dbe[3 * 2] = 3;
+        sticky.total_dbe = 3;
+        healthy.facts().update_live_ecc_poll(Some(&sticky));
+        assert!(!healthy.facts().live_ecc_poll_unavailable);
+        assert_eq!(
+            healthy.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg),
+            0
+        );
+        assert_eq!(word(&agg, 0x180), 1); // delta 3 - 2 = 1
+
+        // (b) Failed startup poll (`valid_partitions == 0`) followed by recovery:
+        //     nonzero unbaselined counters stay unavailable (neither fabricating a valid session
+        //     error from a pre-load sticky count nor reporting a valid error-free zero), while
+        //     zero-valued counters prove zero accumulated errors and recover cleanly.
+        let mut gap = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        gap.facts().ecc_enabled = true;
+        gap.facts().vbios_ecc_capable = Some(true);
+        let (rc, subdev_fb) = alloc(&mut gap.node, &gap.who, gap.subdevice, 0xc3e1, &[]);
+        assert_eq!(rc, 0);
+
+        let empty = FbpaEccSnapshot::zero();
+        gap.facts().update_live_ecc_poll(Some(&empty));
+        assert!(gap.facts().live_ecc_poll_unavailable);
+        let mut agg_gap = std::vec![0u8; 1440];
+        assert_eq!(
+            gap.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_gap),
+            0
+        );
+        assert_eq!(word(&agg_gap, 0x168), 0x0); // DRAM unavailable during startup gap
+        let mut fb_gap = std::vec![0xAAu8; 0x610];
+        assert_eq!(
+            gap.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_gap),
+            status::NOT_READY.0
+        );
+        assert!(fb_gap.iter().all(|&b| b == 0));
+
+        // First readable poll recovers with nonzero counts on partitions 0 and 2 and 0 on others:
+        // partitions 0 & 2 keep unknown baselines (invalid), while clean-0 partitions recover.
+        let mut recovered = make_snap(u16::MAX, u16::MAX, u16::MAX);
+        recovered.subp_sbe[0] = 3;
+        recovered.subp_dbe[2 * 2] = 1;
+        recovered.total_sbe = 3;
+        recovered.total_dbe = 1;
+        gap.facts().update_live_ecc_poll(Some(&recovered));
+        assert_eq!(
+            gap.facts().live_ecc_detailed_valid_mask(),
+            !((1u16 << 0) | (1u16 << 2))
+        );
+        assert!(!gap.facts().live_ecc_total_valid());
+
+        let mut agg_rec = std::vec![0u8; 1440];
+        assert_eq!(
+            gap.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_rec),
+            0
+        );
+        assert_eq!(word(&agg_rec, 0x168), 0x0); // DRAM aggregate stays unavailable until all baselines known
+
+        let mut det_rec = std::vec![0u8; 56];
+        det_rec[0] = 9; // NV2080_ECC_UNITS_DRAM
+        det_rec[4] = 2; // partition 2 (unbaselined nonzero)
+        assert_eq!(
+            gap.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_rec),
+            0
+        );
+        assert_eq!(word(&det_rec, 0x10), 0x0); // baseline unknown -> invalid, not bogus 1 or 0
+
+        let mut det_clean = std::vec![0u8; 56];
+        det_clean[0] = 9;
+        det_clean[4] = 1; // partition 1 (zero -> baseline 0 proven)
+        assert_eq!(
+            gap.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_clean),
+            0
+        );
+        assert_eq!(word(&det_clean, 0x10), 0x1);
+        assert_eq!(word(&det_clean, 0x28), 0);
+
+        let mut fb_rec = std::vec![0xAAu8; 0x610];
+        assert_eq!(
+            gap.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_rec),
+            status::NOT_READY.0
+        );
+        assert!(fb_rec.iter().all(|&b| b == 0));
+
+        // Once all partitions read clean zero (e.g. hardware clear / clean startup recovery),
+        // baselines are established and subsequent real session deltas are reported cleanly.
+        let mut clean_all = make_snap(u16::MAX, u16::MAX, u16::MAX);
+        gap.facts().update_live_ecc_poll(Some(&clean_all));
+        assert!(gap.facts().live_ecc_total_valid());
+        clean_all.subp_sbe[0] = 3;
+        clean_all.subp_dbe[2 * 2] = 1;
+        clean_all.total_sbe = 3;
+        clean_all.total_dbe = 1;
+        gap.facts().update_live_ecc_poll(Some(&clean_all));
+        assert_eq!(
+            gap.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_rec),
+            0
+        );
+        assert_eq!(word(&agg_rec, 0x168), 0x1);
+        assert_eq!(word(&agg_rec, 0x170), 3);
+        assert_eq!(word(&agg_rec, 0x180), 1);
+        assert_eq!(
+            gap.control_on(subdev_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_rec),
+            0
+        );
+        assert_eq!(word(&fb_rec, 5 * 16 + 8), 3); // partition 0 SBE
+        assert_eq!(word(&fb_rec, (5 + 2 * 6) * 16), 1); // partition 2 DBE
+
+        // (c) Partial ECC poll after healthy baseline must NOT zero unread baselines or mark
+        //     unread FBPAs / incomplete totals valid.
+        let mut partial = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        partial.facts().ecc_enabled = true;
+        partial.facts().vbios_ecc_capable = Some(true);
+        let (rc, partial_fb) = alloc(
+            &mut partial.node,
+            &partial.who,
+            partial.subdevice,
+            0xc3e1,
+            &[],
+        );
+        assert_eq!(rc, 0);
+
+        let mut base_snap = make_snap(0x0003, 0x0003, 0x0003);
+        base_snap.subp_sbe[0] = 4;
+        base_snap.subp_dbe[0] = 5;
+        partial.facts().update_live_ecc_poll(Some(&base_snap));
+
+        // Poll 2: FBPA 0 unread (left at 0 in snapshot), FBPA 1 read with DBE=1.
+        let mut drop_p0 = make_snap(0x0003, 0x0002, 0x0002);
+        drop_p0.subp_dbe[2] = 1;
+        drop_p0.total_dbe = 1;
+        partial.facts().update_live_ecc_poll(Some(&drop_p0));
+
+        // Detailed query: unread FBPA 0 -> flags=0; read FBPA 1 -> flags=1, DBE=1.
+        let mut det_p0 = std::vec![0u8; 56];
+        det_p0[0] = 9;
+        det_p0[4] = 0;
+        assert_eq!(
+            partial.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_p0),
+            0
+        );
+        assert_eq!(word(&det_p0, 0x10), 0x0);
+        let mut det_p1 = std::vec![0u8; 56];
+        det_p1[0] = 9;
+        det_p1[4] = 1;
+        assert_eq!(
+            partial.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_p1),
+            0
+        );
+        assert_eq!(word(&det_p1, 0x10), 0x1);
+        assert_eq!(word(&det_p1, 0x28), 1);
+
+        // Aggregate DRAM total and whole-FB snapshot are incomplete -> marked unavailable.
+        let mut agg_partial = std::vec![0u8; 1440];
+        assert_eq!(
+            partial.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_partial),
+            0
+        );
+        assert_eq!(word(&agg_partial, 0x000), 0x3); // SRAM LRF still valid
+        assert_eq!(word(&agg_partial, 0x168), 0x0); // DRAM aggregate invalid while FBPA 0 unread
+        let mut fb_partial = std::vec![0xAAu8; 0x610];
+        assert_eq!(
+            partial.control_on(partial_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_partial),
+            status::NOT_READY.0
+        );
+        assert!(fb_partial.iter().all(|&b| b == 0));
+
+        // Poll 3: half-partition read on FBPA 0 (SEC valid at 6 -> +2 SBE, DED unread at 0)
+        // must preserve FBPA 0's DED baseline of 5 while keeping FBPA 0 detailed + totals invalid.
+        let mut half_p0 = make_snap(0x0003, 0x0003, 0x0002);
+        half_p0.subp_sbe[0] = 6;
+        half_p0.subp_dbe[2] = 1;
+        partial.facts().update_live_ecc_poll(Some(&half_p0));
+        det_p0.fill(0);
+        det_p0[0] = 9;
+        det_p0[4] = 0;
+        assert_eq!(
+            partial.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_p0),
+            0
+        );
+        assert_eq!(word(&det_p0, 0x10), 0x0); // DED unread -> FBPA 0 still invalid
+
+        // Poll 4: FBPA 0 recovers at SBE=6, unchanged DBE=5 -> NO fake DBE spike of 5!
+        let mut rec_p0 = make_snap(0x0003, 0x0003, 0x0003);
+        rec_p0.subp_sbe[0] = 6;
+        rec_p0.subp_dbe[0] = 5;
+        rec_p0.subp_dbe[2] = 1;
+        rec_p0.total_sbe = 6;
+        rec_p0.total_dbe = 6;
+        partial.facts().update_live_ecc_poll(Some(&rec_p0));
+        det_p0.fill(0);
+        det_p0[0] = 9;
+        det_p0[4] = 0;
+        assert_eq!(
+            partial.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det_p0),
+            0
+        );
+        assert_eq!(word(&det_p0, 0x10), 0x1);
+        assert_eq!(word(&det_p0, 0x18), 2); // SBE delta 6 - 4 = 2
+        assert_eq!(word(&det_p0, 0x28), 0); // DBE baseline 5 preserved -> 5 - 5 = 0
+        assert_eq!(
+            partial.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_partial),
+            0
+        );
+        assert_eq!(word(&agg_partial, 0x168), 0x1);
+        assert_eq!(word(&agg_partial, 0x170), 2);
+        assert_eq!(word(&agg_partial, 0x180), 1);
+        assert_eq!(
+            partial.control_on(partial_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_partial),
+            0
+        );
+        assert_eq!(word(&fb_partial, 5 * 16), 0); // FBPA 0 DBE = 0
+        assert_eq!(word(&fb_partial, 5 * 16 + 8), 2); // FBPA 0 SBE = 2
+        assert_eq!(word(&fb_partial, (5 + 6) * 16), 1); // FBPA 1 DBE = 1
+
+        // (d) Partial startup poll: FBPA 0 readable with sticky count 5, FBPA 1 unreadable
+        //     at startup -> FBPA 0 baselines to 0 while FBPA 1's pre-load sticky count of 2
+        //     stays unbaselined (invalid, NOT reported as 2 volatile DBEs and NOT marked valid 0).
+        let mut pstart = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        pstart.facts().ecc_enabled = true;
+        pstart.facts().vbios_ecc_capable = Some(true);
+        let mut ps1 = make_snap(0x0003, 0x0001, 0x0001);
+        ps1.subp_dbe[0] = 5;
+        pstart.facts().update_live_ecc_poll(Some(&ps1));
+        assert!(!pstart.facts().live_ecc_total_valid());
+        assert_eq!(pstart.facts().live_ecc_detailed_valid_mask(), 0x0001);
+
+        let mut ps2 = make_snap(0x0003, 0x0003, 0x0003);
+        ps2.subp_dbe[0] = 5;
+        ps2.subp_dbe[2] = 2;
+        pstart.facts().update_live_ecc_poll(Some(&ps2));
+        assert!(!pstart.facts().live_ecc_total_valid());
+        assert_eq!(pstart.facts().live_ecc_detailed_valid_mask(), 0x0001);
+        assert_eq!(pstart.facts().live_ecc_per_fbpa_dbe[0], 0); // sticky baselined at 5
+        assert_eq!(pstart.facts().live_ecc_per_fbpa_dbe[1], 0); // NOT fabricated as 2
+        assert_eq!(pstart.facts().live_ecc_dram_dbe, 0);
+
+        // If FBPA 1 recovers with clean 0 instead, its baseline (0) is proven and valid.
+        let mut pstart_zero = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        pstart_zero.facts().ecc_enabled = true;
+        pstart_zero.facts().vbios_ecc_capable = Some(true);
+        pstart_zero.facts().update_live_ecc_poll(Some(&ps1));
+        ps2.subp_dbe[2] = 0;
+        pstart_zero.facts().update_live_ecc_poll(Some(&ps2));
+        assert!(pstart_zero.facts().live_ecc_total_valid());
+        assert_eq!(pstart_zero.facts().live_ecc_detailed_valid_mask(), 0x0003);
+        ps2.subp_dbe[2] = 1;
+        pstart_zero.facts().update_live_ecc_poll(Some(&ps2));
+        assert_eq!(pstart_zero.facts().live_ecc_per_fbpa_dbe[1], 1);
+        assert_eq!(pstart_zero.facts().live_ecc_dram_dbe, 1);
+
+        // (e) Unknown partition mask (`poll_for_telemetry(None)`) retains readable startup
+        //     per-partition counter baselines privately while keeping RM DRAM ECC telemetry
+        //     unavailable, detects HBM backoff on counter increases, and exposes the real
+        //     session delta (0 -> 1) once the enabled partition mask recovers (while leaving
+        //     counters genuinely unreadable at startup unbaselined).
+        let mut io = crate::gpu::test_mmio::MockBar0::new().with_default(0xbadf_5040);
+        for p in 0u32..2 {
+            let b = 0x0090_0000 + p * 0x4000;
+            for s in 0u32..2 {
+                io.set(b + 0x478 + s * 4, 0)
+                    .set(b + 0x480 + s * 4, 0)
+                    .set(b + 0x488 + s * 4, 0);
+            }
+        }
+        let mut tracker = crate::gpu::hbm_clock::FbpaEccDeltaTracker::new();
+        let mut nomask = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        nomask.facts().ecc_enabled = true;
+        nomask.facts().vbios_ecc_capable = Some(true);
+        let (rc, nomask_fb) = alloc(&mut nomask.node, &nomask.who, nomask.subdevice, 0xc3e1, &[]);
+        assert_eq!(rc, 0);
+
+        let (snap0, r0) = tracker.poll_for_telemetry(&mut io, None, false);
+        assert!(snap0.is_some_and(|s| s.enabled_mask == 0 && s.valid_subp_dbe_mask == 0x000f));
+        assert_eq!(r0, None);
+        nomask.facts().update_live_ecc_poll(snap0.as_ref());
+        assert!(nomask.facts().live_ecc_poll_unavailable);
+        assert!(!nomask.facts().live_ecc_total_valid());
+
+        // Counter increase while mask is still unreadable triggers HBM backoff and carries
+        // private counter observations (`enabled_mask == 0`), while RM stays unavailable.
+        io.set(0x0090_0000 + 0x488, 1); // FBPA 0 subp 0 DED = 1
+        let (snap1, r1) = tracker.poll_for_telemetry(&mut io, None, true);
+        assert!(snap1.is_some_and(|s| s.enabled_mask == 0 && s.subp_dbe[0] == 1));
+        assert_eq!(r1, Some(crate::gpu::hbm_clock::HbmBackoffReason::EccDbe));
+        nomask.facts().update_live_ecc_poll(snap1.as_ref());
+        let mut agg_nm = std::vec![0u8; 1440];
+        assert_eq!(
+            nomask.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_nm),
+            0
+        );
+        assert_eq!(word(&agg_nm, 0x168), 0x0);
+        let mut fb_nm = std::vec![0xAAu8; 0x610];
+        assert_eq!(
+            nomask.control_on(nomask_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_nm),
+            status::NOT_READY.0
+        );
+
+        // Once the enabled partition mask (0x0003) becomes known, RM uses the saved startup
+        // baselines for confirmed enabled partitions and immediately exposes DED=1.
+        let (snap2, r2) = tracker.poll_for_telemetry(&mut io, Some(0x0003), true);
+        assert_eq!(r2, None);
+        nomask.facts().update_live_ecc_poll(snap2.as_ref());
+        assert_eq!(nomask.facts().live_ecc_detailed_valid_mask(), 0x0003);
+        assert!(nomask.facts().live_ecc_total_valid());
+        assert_eq!(
+            nomask.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg_nm),
+            0
+        );
+        assert_eq!(word(&agg_nm, 0x168), 0x1);
+        assert_eq!(word(&agg_nm, 0x180), 1);
+        assert_eq!(
+            nomask.control_on(nomask_fb, CMD_FB_ECC_GET_ERRORS, &mut fb_nm),
+            0
+        );
+        assert_eq!(word(&fb_nm, 5 * 16), 1); // partition 0 DBE = 1
+
+        // Counter reset while the FBPA mask is unknown (startup DED=5 -> unknown-mask runtime
+        // DED=0 -> known-mask DED=6): public telemetry stays unavailable during the unknown-mask
+        // polls, yet RM privately resets partition 0's baseline to 0 and exposes DED=6 (not 1).
+        let mut io_rst = crate::gpu::test_mmio::MockBar0::new().with_default(0xbadf_5040);
+        for s in 0u32..2 {
+            io_rst
+                .set(0x0090_0000 + 0x478 + s * 4, 0)
+                .set(0x0090_0000 + 0x480 + s * 4, 0)
+                .set(0x0090_0000 + 0x488 + s * 4, 0);
+        }
+        io_rst.set(0x0090_0000 + 0x488, 5);
+        let mut t_rst = crate::gpu::hbm_clock::FbpaEccDeltaTracker::new();
+        let mut nm_rst = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        nm_rst.facts().ecc_enabled = true;
+        nm_rst.facts().vbios_ecc_capable = Some(true);
+        let (u0, _) = t_rst.poll_for_telemetry(&mut io_rst, None, false);
+        nm_rst.facts().update_live_ecc_poll(u0.as_ref());
+        assert!(nm_rst.facts().live_ecc_poll_unavailable);
+        io_rst.set(0x0090_0000 + 0x488, 0);
+        let (u1, _) = t_rst.poll_for_telemetry(&mut io_rst, None, true);
+        nm_rst.facts().update_live_ecc_poll(u1.as_ref());
+        assert!(nm_rst.facts().live_ecc_poll_unavailable);
+        io_rst.set(0x0090_0000 + 0x488, 6);
+        let (u2, r_u2) = t_rst.poll_for_telemetry(&mut io_rst, Some(0x0001), true);
+        assert_eq!(r_u2, Some(crate::gpu::hbm_clock::HbmBackoffReason::EccDbe));
+        nm_rst.facts().update_live_ecc_poll(u2.as_ref());
+        assert!(nm_rst.facts().live_ecc_total_valid());
+        assert_eq!(nm_rst.facts().live_ecc_per_fbpa_dbe[0], 6);
+        assert_eq!(nm_rst.facts().live_ecc_dram_dbe, 6);
+
+        // A partition genuinely unreadable at startup (FBPA 2) stays unbaselined if later
+        // confirmed enabled with a nonzero count.
+        let mut nomask_unr = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        nomask_unr.facts().ecc_enabled = true;
+        nomask_unr.facts().vbios_ecc_capable = Some(true);
+        nomask_unr.facts().update_live_ecc_poll(snap0.as_ref());
+        let mut snap_p2 = snap2.unwrap();
+        snap_p2.enabled_mask = 0x0007;
+        snap_p2.valid_sbe_mask = 0x0007;
+        snap_p2.valid_dbe_mask = 0x0007;
+        snap_p2.valid_subp_sbe_mask = fbpa_mask_to_subp_mask(0x0007);
+        snap_p2.valid_subp_dbe_mask = fbpa_mask_to_subp_mask(0x0007);
+        snap_p2.subp_dbe[2 * 2] = 2;
+        nomask_unr.facts().update_live_ecc_poll(Some(&snap_p2));
+        assert_eq!(nomask_unr.facts().live_ecc_detailed_valid_mask(), 0x0003);
+        assert!(!nomask_unr.facts().live_ecc_total_valid());
+
+        // (g) `StagedLiveEccTable` stages worker control + startup/latest snapshots under a leaf
+        //     spinlock without losing the startup baseline across multi-tick bursts, preserves
+        //     coalesced per-counter baseline (`0`) and reset (`raw < prev`) observations, never
+        //     lets a later `None` control read overwrite a pending confirmation, and supports
+        //     per-GPU draining (`drain_gpu`) during activation without touching other GPUs.
+        let staged = crate::rmapi::gpu::StagedLiveEccTable::new();
+        let mut synced = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        synced.facts().vbios_ecc_capable = Some(true);
+        staged.stage(Gp100Subdevice::GPU_ID, None, snap0.as_ref());
+        staged.stage(Gp100Subdevice::GPU_ID, Some(true), None);
+        staged.stage(Gp100Subdevice::GPU_ID, None, snap2.as_ref());
+        // Stage another GPU to confirm `drain_gpu` leaves unrelated GPUs pending.
+        let other_gpu = Gp100Subdevice::GPU_ID + 1;
+        staged.stage(other_gpu, Some(true), snap2.as_ref());
+        assert!(staged.has_pending());
+        let mut first_buf = FbpaEccSnapshot::zero();
+        let mut obs_buf = crate::rmapi::gpu::CoalescedEccObs::zero();
+        let mut latest_buf = FbpaEccSnapshot::zero();
+        let (ctrl, first_st, latest_st) = staged
+            .drain_gpu(
+                Gp100Subdevice::GPU_ID,
+                &mut first_buf,
+                &mut obs_buf,
+                &mut latest_buf,
+            )
+            .expect("target GPU entry present");
+        assert_eq!(ctrl, Some(true));
+        assert_eq!(first_st, Some(true));
+        assert_eq!(latest_st, Some(true));
+        assert!(staged.has_pending(), "other GPU must remain pending");
+        let (drained_other, _, _, _) = staged
+            .drain_one(&mut first_buf, &mut obs_buf, &mut latest_buf)
+            .expect("other GPU still queued");
+        assert_eq!(drained_other, other_gpu);
+        assert!(!staged.has_pending());
+        // Re-drain target GPU cleanly after staging fresh polls.
+        staged.clear(Gp100Subdevice::GPU_ID);
+        staged.stage(Gp100Subdevice::GPU_ID, None, snap0.as_ref());
+        staged.stage(Gp100Subdevice::GPU_ID, Some(true), None);
+        staged.stage(Gp100Subdevice::GPU_ID, None, snap2.as_ref());
+        let (gid, ctrl, first_st, latest_st) = staged
+            .drain_one(&mut first_buf, &mut obs_buf, &mut latest_buf)
+            .expect("staged entry present");
+        assert_eq!(gid, Gp100Subdevice::GPU_ID);
+        assert_eq!(ctrl, Some(true));
+        assert_eq!(first_st, Some(true));
+        assert_eq!(latest_st, Some(true));
+        assert!(!staged.has_pending());
+        assert_eq!(synced.facts().apply_live_ecc_control(ctrl), Some(true));
+        synced.facts().update_live_ecc_poll(Some(&first_buf));
+        synced.facts().apply_coalesced_ecc_observations(&obs_buf);
+        synced.facts().update_live_ecc_poll(Some(&latest_buf));
+        assert!(synced.facts().effective_ecc_enabled());
+        assert!(synced.facts().live_ecc_total_valid());
+        assert_eq!(synced.facts().live_ecc_dram_dbe, 1);
+
+        // Coalesced baseline recovery: unreadable startup (`None`) -> runtime `DED=0` -> runtime
+        // `DED=1` before RM drains preserves the intermediate `0` baseline and reports valid `1`.
+        let staged_rec = crate::rmapi::gpu::StagedLiveEccTable::new();
+        let mut coal_rec = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        coal_rec.facts().ecc_enabled = true;
+        coal_rec.facts().vbios_ecc_capable = Some(true);
+        let s_zero = make_snap(0x0001, 0x0001, 0x0001);
+        let mut s_one = s_zero;
+        s_one.subp_dbe[0] = 1;
+        s_one.total_dbe = 1;
+        staged_rec.stage(Gp100Subdevice::GPU_ID, Some(true), None);
+        staged_rec.stage(Gp100Subdevice::GPU_ID, None, Some(&s_zero));
+        staged_rec.stage(Gp100Subdevice::GPU_ID, None, Some(&s_one));
+        let (_, _, f_st, l_st) = staged_rec
+            .drain_one(&mut first_buf, &mut obs_buf, &mut latest_buf)
+            .unwrap();
+        coal_rec
+            .facts()
+            .update_live_ecc_poll(f_st.unwrap().then_some(&first_buf));
+        coal_rec.facts().apply_coalesced_ecc_observations(&obs_buf);
+        coal_rec
+            .facts()
+            .update_live_ecc_poll(l_st.unwrap().then_some(&latest_buf));
+        assert!(coal_rec.facts().live_ecc_total_valid());
+        assert_eq!(coal_rec.facts().live_ecc_dram_dbe, 1);
+
+        // Coalesced reset between two nonzero samples (startup DED=5 -> runtime DED=7 -> runtime
+        // DED=6 before RM drains): decrease `6 < 7` records a reset so RM reports `6` (not `1`).
+        let staged_rst = crate::rmapi::gpu::StagedLiveEccTable::new();
+        let mut coal_rst = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        coal_rst.facts().ecc_enabled = true;
+        coal_rst.facts().vbios_ecc_capable = Some(true);
+        let mut s5 = s_zero;
+        s5.subp_dbe[0] = 5;
+        let mut s7 = s_zero;
+        s7.subp_dbe[0] = 7;
+        let mut s6 = s_zero;
+        s6.subp_dbe[0] = 6;
+        staged_rst.stage(Gp100Subdevice::GPU_ID, Some(true), Some(&s5));
+        staged_rst.stage(Gp100Subdevice::GPU_ID, None, Some(&s7));
+        staged_rst.stage(Gp100Subdevice::GPU_ID, None, Some(&s6));
+        let (_, _, f_st, l_st) = staged_rst
+            .drain_one(&mut first_buf, &mut obs_buf, &mut latest_buf)
+            .unwrap();
+        coal_rst
+            .facts()
+            .update_live_ecc_poll(f_st.unwrap().then_some(&first_buf));
+        coal_rst.facts().apply_coalesced_ecc_observations(&obs_buf);
+        coal_rst
+            .facts()
+            .update_live_ecc_poll(l_st.unwrap().then_some(&latest_buf));
+        assert!(coal_rst.facts().live_ecc_total_valid());
+        assert_eq!(coal_rst.facts().live_ecc_dram_dbe, 6);
+
+        // Staging a confirmed disable (`Some(false)`, `None`) clears RM on drain, and `clear()`
+        // discards pending updates cleanly on session teardown.
+        staged.stage(Gp100Subdevice::GPU_ID, Some(false), None);
+        let (_, ctrl_off, first_off, latest_off) = staged
+            .drain_one(&mut first_buf, &mut obs_buf, &mut latest_buf)
+            .expect("disable entry present");
+        assert_eq!(ctrl_off, Some(false));
+        assert_eq!(first_off, None);
+        assert_eq!(latest_off, Some(false));
+        assert_eq!(synced.facts().apply_live_ecc_control(ctrl_off), Some(false));
+        synced.facts().update_live_ecc_poll(None);
+        assert!(!synced.facts().effective_ecc_enabled());
+        assert!(synced.facts().live_ecc_poll_unavailable);
+        staged.stage(Gp100Subdevice::GPU_ID, Some(true), snap2.as_ref());
+        staged.clear(Gp100Subdevice::GPU_ID);
+        assert!(!staged.has_pending());
+
+        // (f) Explicit `apply_live_ecc_control` transitions (`Some(true)`, `Some(false)`, `None`)
+        //     and `confirmed_ecc_state()` distinction for UVM registration.
+        let mut retry_gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        // Attach had `0xbadf_5040` -> inconclusive (`None`), so UVM keeps V100 enabled default.
+        assert!(!retry_gpu.facts().ecc_enabled);
+        assert_eq!(retry_gpu.facts().confirmed_ecc_state(), None);
+        assert_eq!(retry_gpu.facts().apply_live_ecc_control(None), None);
+        assert_eq!(retry_gpu.facts().confirmed_ecc_state(), None);
+        assert_eq!(
+            retry_gpu.facts().apply_live_ecc_control(Some(true)),
+            Some(true)
+        );
+        assert_eq!(retry_gpu.facts().confirmed_ecc_state(), Some(true));
+        assert_eq!(retry_gpu.facts().apply_live_ecc_control(Some(true)), None);
+        retry_gpu.facts().update_live_ecc_poll(snap2.as_ref());
+        let mut exposed_retry = std::vec![0xffu8; 2];
+        assert_eq!(
+            retry_gpu.control(CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO, &mut exposed_retry),
+            0
+        );
+        assert_eq!(exposed_retry, [1, 0]);
+        assert_eq!(retry_gpu.facts().live_ecc_detailed_valid_mask(), 0x0003);
+        assert!(retry_gpu.facts().live_ecc_total_valid());
+
+        // Unreadable control poll (`None`) leaves enabled state intact, while a confirmed clean
+        // zero (`Some(false)`) clears RM's effective ECC flag (so `QUERY_ECC_CONFIGURATION`
+        // reports disabled) and signals UVM update `Some(false)`.
+        assert_eq!(retry_gpu.facts().apply_live_ecc_control(None), None);
+        assert!(retry_gpu.facts().effective_ecc_enabled());
+        assert_eq!(
+            retry_gpu.facts().apply_live_ecc_control(Some(false)),
+            Some(false)
+        );
+        assert_eq!(retry_gpu.facts().apply_live_ecc_control(Some(false)), None);
+        assert!(!retry_gpu.facts().effective_ecc_enabled());
+        assert_eq!(retry_gpu.facts().confirmed_ecc_state(), Some(false));
+        let mut cfg_off = std::vec![0u8; 8];
+        assert_eq!(
+            retry_gpu.control(CMD_GPU_QUERY_ECC_CONFIGURATION, &mut cfg_off),
+            0
+        );
+        assert_eq!(word(&cfg_off, 0), 0);
+
+        let mut vbios_off = Gp100Subdevice::with_chip(0x1400_00a1, 0x1d81_10de);
+        vbios_off.facts().vbios_ecc_capable = Some(false);
+        assert_eq!(vbios_off.facts().confirmed_ecc_state(), Some(false));
+        assert_eq!(vbios_off.facts().apply_live_ecc_control(Some(true)), None);
+        assert!(!vbios_off.facts().ecc_enabled);
+        assert!(!vbios_off.facts().effective_ecc_enabled());
+    }
+
+    // Memory-only VBIOS clocks (e.g. GM107 P-state 4.0 with `p0_mclk_khz != 0` and zero
+    // graphics ratings) and sub-minimum P0 graphics ratings (e.g. 100 MHz < 135 MHz min)
+    // must preserve the default ordered graphics range while applying the memory rating.
+    {
+        let mut gm = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+        gm.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_mclk_khz: 2_700_000,
+        });
+        let mut p_info = std::vec![0u8; 14988];
+        assert_eq!(gm.control(CMD_PERF_PSTATES_GET_INFO, &mut p_info), 0);
+        assert_eq!(word(&p_info, 0x5a0), 0x2_0f58); // 135 MHz min
+        assert_eq!(word(&p_info, 0x5a8), 0x17_5890); // default 1530 MHz graphics preserved
+        assert_eq!(word(&p_info, 0x5d8), 2_700_000); // GM107 2700 MHz MCLK applied
+
+        let mut p_stat = std::vec![0u8; 19724];
+        assert_eq!(gm.control(CMD_PERF_PSTATES_GET_STATUS, &mut p_stat), 0);
+        assert_eq!(word(&p_stat, 0x750), 0x2_0f58);
+        assert_eq!(word(&p_stat, 0x758), 0x17_5890);
+        assert_eq!(word(&p_stat, 0x788), 2_700_000);
+
+        let mut vp_info = std::vec![0u8; 67396];
+        assert_eq!(gm.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info), 0);
+        assert_eq!(word(&vp_info, 0x058), 1290); // base graphics preserved
+        assert_eq!(word(&vp_info, 0x160), 1530); // CUDA max graphics preserved
+        assert_eq!(word(&vp_info, 0x370), 1530); // boost graphics preserved
+        assert_eq!(word(&vp_info, 0x068), 2700); // MCLK applied
+
+        let mut vp_ctrl = std::vec![0u8; 34720];
+        assert_eq!(gm.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl), 0);
+        assert_eq!(word(&vp_ctrl, 0x030), 1290);
+        assert_eq!(word(&vp_ctrl, 0x0b8), 1530);
+        assert_eq!(word(&vp_ctrl, 0x1c8), 1530);
+        assert_eq!(word(&vp_ctrl, 0x038), 2700);
+
+        // 100 MHz P0 graphics rating must NOT invert the 135 MHz GPCCLK minimum in P-state
+        // info/status replies, while still applying the parsed memory clock independently.
+        gm.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 100_000,
+            boost_gpc_khz: 100_000,
+            cuda_max_gpc_khz: 100_000,
+            p0_mclk_khz: 2_600_000,
+        });
+        assert_eq!(gm.control(CMD_PERF_PSTATES_GET_INFO, &mut p_info), 0);
+        assert!(word(&p_info, 0x5a0) <= word(&p_info, 0x5a8));
+        assert_eq!(word(&p_info, 0x5a0), 135_000);
+        assert_eq!(word(&p_info, 0x5a8), 1_530_000);
+        assert_eq!(word(&p_info, 0x5d8), 2_600_000);
+
+        assert_eq!(gm.control(CMD_PERF_PSTATES_GET_STATUS, &mut p_stat), 0);
+        assert!(word(&p_stat, 0x750) <= word(&p_stat, 0x758));
+        assert_eq!(word(&p_stat, 0x750), 135_000);
+        assert_eq!(word(&p_stat, 0x758), 1_530_000);
+        assert_eq!(word(&p_stat, 0x788), 2_600_000);
+
+        // 500 MHz P0 graphics max (< 555 MHz template nominal) must keep min <= nom <= max.
+        gm.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 450_000,
+            boost_gpc_khz: 500_000,
+            cuda_max_gpc_khz: 500_000,
+            p0_mclk_khz: 2_600_000,
+        });
+        assert_eq!(gm.control(CMD_PERF_PSTATES_GET_INFO, &mut p_info), 0);
+        assert_eq!(word(&p_info, 0x5a0), 135_000);
+        assert_eq!(word(&p_info, 0x5a8), 500_000);
+        assert_eq!(word(&p_info, 0x5b0), 450_000);
+        assert!(word(&p_info, 0x5b0) <= word(&p_info, 0x5a8));
+
+        assert_eq!(gm.control(CMD_PERF_PSTATES_GET_STATUS, &mut p_stat), 0);
+        assert_eq!(word(&p_stat, 0x750), 135_000);
+        assert_eq!(word(&p_stat, 0x758), 500_000);
+        assert_eq!(word(&p_stat, 0x760), 450_000);
+        assert!(word(&p_stat, 0x760) <= word(&p_stat, 0x758));
+
+        // GM20x (0x120) must exclude the VBIOS domain-3 MCLK rating across all 4 P-state
+        // dispatch arms, supplying GM20x's 1752 MHz architecture default (matching `0x2080a026`,
+        // #1251) instead of Tesla V100's 877 MHz template, while still overlaying graphics clocks.
+        let mut gm20x = Gp100Subdevice::with_chip(0x1240_00a1, 0x13c2_10de);
+        gm20x.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_126_000,
+            boost_gpc_khz: 1_216_000,
+            cuda_max_gpc_khz: 1_216_000,
+            p0_mclk_khz: 3_505_000,
+        });
+        assert_eq!(gm20x.control(CMD_PERF_PSTATES_GET_INFO, &mut p_info), 0);
+        assert_eq!(word(&p_info, 0x5a8), 1_216_000);
+        assert_eq!(word(&p_info, 0x5d8), 1_752_000); // GM20x default MCLK (1752 MHz)
+        assert_eq!(gm20x.control(CMD_PERF_PSTATES_GET_STATUS, &mut p_stat), 0);
+        assert_eq!(word(&p_stat, 0x758), 1_216_000);
+        assert_eq!(word(&p_stat, 0x788), 1_752_000);
+        assert_eq!(gm20x.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info), 0);
+        assert_eq!(word(&vp_info, 0x058), 1126);
+        assert_eq!(word(&vp_info, 0x068), 1752); // GM20x default MCLK (1752 MHz)
+        assert_eq!(
+            gm20x.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl),
+            0
+        );
+        assert_eq!(word(&vp_ctrl, 0x030), 1126);
+        assert_eq!(word(&vp_ctrl, 0x038), 1752);
+        gm20x.facts().live_mclk_khz = 1_900_000;
+        assert_eq!(gm20x.facts().vp_mclk_khz(), 1_900_000);
+
+        // Even when `vbios_clocks` is `None`, GM20x still supplies its 1752 MHz memory-only
+        // default across all 4 P-state replies while preserving the template's graphics clocks.
+        let mut gm20x_none = Gp100Subdevice::with_chip(0x1240_00a1, 0x13c2_10de);
+        assert!(gm20x_none.facts().vbios_clocks.is_none());
+        assert_eq!(
+            gm20x_none.control(CMD_PERF_PSTATES_GET_INFO, &mut p_info),
+            0
+        );
+        assert_eq!(word(&p_info, 0x5a8), 1_530_000); // graphics default preserved
+        assert_eq!(word(&p_info, 0x5d8), 1_752_000); // GM20x default MCLK
+        assert_eq!(
+            gm20x_none.control(CMD_PERF_PSTATES_GET_STATUS, &mut p_stat),
+            0
+        );
+        assert_eq!(word(&p_stat, 0x758), 1_530_000);
+        assert_eq!(word(&p_stat, 0x788), 1_752_000);
+        assert_eq!(
+            gm20x_none.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info),
+            0
+        );
+        assert_eq!(word(&vp_info, 0x058), 1290); // graphics default preserved
+        assert_eq!(word(&vp_info, 0x068), 1752);
+        assert_eq!(
+            gm20x_none.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl),
+            0
+        );
+        assert_eq!(word(&vp_ctrl, 0x030), 1290);
+        assert_eq!(word(&vp_ctrl, 0x038), 1752);
+    }
+
+    // `gpu_attach_registers`:
+    // - inconclusive `u32::MAX` / PRI fault on `0x9a050c` leaves a fresh GPU at `false`
+    //   (`confirmed_ecc_state() == None`) and keeps attach discovery retryable on supported
+    //   Pascal/Volta GPUs even when display_fuse and gr_fs are already valid;
+    // - clean `0`, clean `1`, or VBIOS disable completes ECC discovery;
+    // - fault words on initial/retry display_fuse or PCE registers never corrupt an already
+    //   confirmed `display_fuse` or `CeState::Loaded` mapping;
+    // - PRI fault words in `ATTACH_REGISTERS[13..22]` are rejected so `gr_fs` stays `None`
+    //   (or retains the last validated snapshot) rather than decoding a fault word as a fuse mask.
+    {
+        let mut node = Node::new();
+        node.gpus.add(v100(0)).unwrap();
+        let mut vals = [0u32; crate::rmapi::node::ATTACH_REGISTERS.len()];
+        vals[0] = 0xbadf_1001;
+        vals[1] = 0xbadf_1001;
+        vals[13] = 6;
+        vals[14] = 7;
+        vals[16] = 0xbadf_5040; // PRI fault in GPC 0 TPC-disable register
+        vals[22] = u32::MAX;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        // Faulted initial display words are rejected (`display_fuse == None`).
+        assert_eq!(node.gpus.facts(0x0000_b300).unwrap().display_fuse, None);
+        assert!(node.gpu_needs_attach_registers(0));
+
+        // Valid display fuse + valid GV100 CE mapping, while GR floorsweeping faults -> retryable.
+        vals[0] = 0xa;
+        vals[1] = 0; // display present
+        vals[2..11].copy_from_slice(&[0x0000_0001; 9]); // valid non-zero GV100 PCE2LCE words
+        vals[11] = 0x0000_0001;
+        vals[12] = 0;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        assert!(node.gpu_needs_attach_registers(0));
+        let f = node.gpus.facts(0x0000_b300).unwrap();
+        let saved_fuse = f.display_fuse.expect("valid display fuse stored");
+        assert_eq!((saved_fuse.jtag, saved_fuse.fuse), (0xa, 0));
+        let saved_ce = match f.ce {
+            CeState::Loaded(m) => m,
+            other => panic!("expected CeState::Loaded, got {other:?}"),
+        };
+        assert!(!f.ecc_enabled);
+        assert_eq!(f.confirmed_ecc_state(), None);
+        assert_eq!(f.gr_fs, None);
+
+        // Retry recovers GR floorsweeping while display_fuse and PCE registers hit PRI faults,
+        // and ECC_CONTROL is still unreadable (`u32::MAX`): preserves both `display_fuse` and
+        // `CeState::Loaded`, stores `gr_fs`, and stays retryable for ECC discovery!
+        vals[0] = 0xbadf_1001;
+        vals[1] = 0xbadf_1001;
+        vals[2..13].fill(0xbadf_5040);
+        vals[16] = 0;
+        vals[22] = u32::MAX;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        assert!(
+            node.gpu_needs_attach_registers(0),
+            "ECC-only failure on GV100 must remain retryable"
+        );
+        let f = node.gpus.facts(0x0000_b300).unwrap();
+        assert_eq!(f.display_fuse, Some(saved_fuse));
+        assert_eq!(f.ce, CeState::Loaded(saved_ce));
+        let valid_fs = f.gr_fs.expect("valid floorsweeping must be stored");
+        assert_eq!(valid_fs.gpc_mask, 0x3f);
+        assert_eq!(valid_fs.tpc_masks[0], 0x7f);
+
+        // Clean `ECC_CONTROL=1` completes attach discovery while preserving display/CE/GR.
+        vals[22] = 1;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        assert!(!node.gpu_needs_attach_registers(0));
+        let f = node.gpus.facts(0x0000_b300).unwrap();
+        assert!(f.ecc_enabled);
+        assert_eq!(f.confirmed_ecc_state(), Some(true));
+        assert_eq!(f.display_fuse, Some(saved_fuse));
+        assert_eq!(f.ce, CeState::Loaded(saved_ce));
+
+        // Subsequent inconclusive attach read (`u32::MAX` + PRI fault in fs) preserves all!
+        vals[16] = 0xbadf_5040;
+        vals[22] = u32::MAX;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        let f = node.gpus.facts(0x0000_b300).unwrap();
+        assert!(f.ecc_enabled);
+        assert_eq!(f.confirmed_ecc_state(), Some(true));
+        assert_eq!(f.gr_fs, Some(valid_fs));
+
+        // Clean `0` confirms ECC disabled (`Some(false)`) and completes discovery on a fresh hold.
+        node.gpus
+            .facts_mut(0x0000_b300)
+            .unwrap()
+            .reset_hold_ecc_state();
+        assert!(node.gpu_needs_attach_registers(0));
+        vals[22] = 0;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        assert!(!node.gpu_needs_attach_registers(0));
+        let f = node.gpus.facts(0x0000_b300).unwrap();
+        assert!(!f.ecc_enabled);
+        assert_eq!(f.confirmed_ecc_state(), Some(false));
+
+        // Confirmed VBIOS disable (`vbios_ecc_capable == Some(false)`) also completes ECC discovery
+        // even if `ECC_CONTROL` has not yet been read cleanly.
+        node.gpus
+            .facts_mut(0x0000_b300)
+            .unwrap()
+            .reset_hold_ecc_state();
+        node.gpus.facts_mut(0x0000_b300).unwrap().vbios_ecc_capable = Some(false);
+        assert!(!node.gpu_needs_attach_registers(0));
+        vals[22] = 1;
+        node.gpu_attach_registers(0, &vals).unwrap();
+        assert_eq!(
+            node.gpus.facts(0x0000_b300).unwrap().confirmed_ecc_state(),
+            Some(false)
+        );
+    }
+
+    let (st_q, reply_q) = ecc_status_reply(0x1400_00a1, 0x1dba, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(true);
+    });
+    assert_eq!(st_q, 0);
+    for off in [0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {
+        assert_eq!(word(&reply_q, off), 0x0001_0101);
+    }
+
+    // PCI product lookup distinguishes Quadro GV100 vs TITAN V CEO via subsystem ID.
+    let mut name_buf = [0u8; 68];
+    let q_facts = GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0x121a_10de, 0xa1);
+    assert_eq!(gpu_name_string(&q_facts, &mut name_buf), status::OK);
+    assert!(name_buf[4..].starts_with(b"Quadro GV100\0"));
+
+    let ceo_facts = GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0x12eb_10de, 0xa1);
+    assert_eq!(gpu_name_string(&ceo_facts, &mut name_buf), status::OK);
+    assert!(name_buf[4..].starts_with(b"NVIDIA TITAN V JHH Special Edition\0"));
 
     let mut sxm2 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(sxm2.power_limit_mw, 300_000);
@@ -11513,6 +12518,48 @@ fn fb_info_v2_uses_attached_fb_geometry_and_vpstate_mclk_ignores_idle_p8_drop() 
         f.live_mclk_observed = true;
     }
     assert_eq!(query_vp(&mut node, 0x0001_0000), (1_607_000, 1_107_000));
+
+    // Quadro GV100 (`0x1dba`, `boot0 = 0x1400_00a1`) VBIOS clocks (`1132 / 1627 / 1912 / 850 MHz`)
+    // overlay PSTATE/VPSTATE queries (`0x2080_a0a4/a0a6/a0a7/a0a8`) on an actual GV100 fixture.
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    gv100.facts().vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 1_132_000,
+        boost_gpc_khz: 1_627_000,
+        cuda_max_gpc_khz: 1_912_000,
+        p0_mclk_khz: 850_000,
+    });
+    let mut ps_info = std::vec![0u8; 14988];
+    assert_eq!(
+        gv100.control(CMD_PERF_PSTATES_GET_INFO, &mut ps_info),
+        status::OK.0
+    );
+    assert_eq!(word(&ps_info, 0x5a8), 1_627_000);
+    assert_eq!(word(&ps_info, 0x5d8), 850_000);
+    let mut ps_stat = std::vec![0u8; 19724];
+    assert_eq!(
+        gv100.control(CMD_PERF_PSTATES_GET_STATUS, &mut ps_stat),
+        status::OK.0
+    );
+    assert_eq!(word(&ps_stat, 0x758), 1_627_000);
+    assert_eq!(word(&ps_stat, 0x788), 850_000);
+    let mut vp_info = std::vec![0u8; 67396];
+    assert_eq!(
+        gv100.control(CMD_PERF_VPSTATES_GET_INFO, &mut vp_info),
+        status::OK.0
+    );
+    assert_eq!(word(&vp_info, 0x058), 1132);
+    assert_eq!(word(&vp_info, 0x068), 850);
+    assert_eq!(word(&vp_info, 0x160), 1912);
+    assert_eq!(word(&vp_info, 0x370), 1627);
+    let mut vp_ctrl = std::vec![0u8; 34720];
+    assert_eq!(
+        gv100.control(CMD_PERF_VPSTATES_GET_CONTROL, &mut vp_ctrl),
+        status::OK.0
+    );
+    assert_eq!(word(&vp_ctrl, 0x030), 1132);
+    assert_eq!(word(&vp_ctrl, 0x038), 850);
+    assert_eq!(word(&vp_ctrl, 0x0b8), 1912);
+    assert_eq!(word(&vp_ctrl, 0x1c8), 1627);
 }
 
 /// Maxwell's VBIOS gives only the virtual P-state 0x400 clock, so the other three fields
@@ -11691,9 +12738,14 @@ impl Gp100Subdevice {
 
     /// Runs one subdevice control; returns its RM status.
     fn control(&mut self, cmd: u32, params: &mut Vec<u8>) -> u32 {
+        self.control_on(self.subdevice, cmd, params)
+    }
+
+    /// Runs one RM control against `object`; returns its RM status.
+    fn control_on(&mut self, object: u32, cmd: u32, params: &mut Vec<u8>) -> u32 {
         let mut request = [0u8; 0x20];
         request[0..4].copy_from_slice(&self.client.to_le_bytes());
-        request[4..8].copy_from_slice(&self.subdevice.to_le_bytes());
+        request[4..8].copy_from_slice(&object.to_le_bytes());
         request[8..12].copy_from_slice(&cmd.to_le_bytes());
         request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
@@ -22097,7 +23149,14 @@ mod pr10_tests {
 
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
         // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
-        // cached without rereading.
+        // cached without rereading once GR floorsweeping and ECC control are confirmed.
+        let valid_fs =
+            GrFloorsweeping::from_registers_validated(&[6, 7, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        for id in [id0, id1, id2, id4] {
+            let f = node.gpus.facts_mut(id).unwrap();
+            f.gr_fs = Some(valid_fs);
+            f.set_confirmed_ecc_enabled(true);
+        }
         assert!(!node.gpu_needs_attach_registers(0));
         assert!(!node.gpu_needs_attach_registers(1));
         assert!(node.gpu_needs_attach_registers(2));
@@ -22542,4 +23601,733 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+}
+
+#[test]
+fn staged_live_ecc_pending_activation_protects_startup_baseline_from_other_gpu_ioctl_drain() {
+    use crate::gpu::hbm_clock::{fbpa_mask_to_subp_mask, FbpaEccSnapshot};
+    let staged = crate::rmapi::gpu::StagedLiveEccTable::new();
+    let gpu_a = Gp100Subdevice::GPU_ID;
+    let gpu_b = Gp100Subdevice::GPU_ID + 1;
+
+    let mut snap_a = FbpaEccSnapshot::zero();
+    snap_a.enabled_mask = 0x0001;
+    snap_a.valid_sbe_mask = 0x0001;
+    snap_a.valid_dbe_mask = 0x0001;
+    snap_a.valid_subp_sbe_mask = fbpa_mask_to_subp_mask(0x0001);
+    snap_a.valid_subp_dbe_mask = fbpa_mask_to_subp_mask(0x0001);
+    snap_a.valid_partitions = 1;
+
+    let mut snap_b_start = snap_a;
+    snap_b_start.subp_dbe[0] = 5;
+    let mut snap_b_next = snap_a;
+    snap_b_next.subp_dbe[0] = 6;
+
+    // GPU A is already active; GPU B starts a new session and stages its startup baseline (DED=5).
+    staged.stage(gpu_a, Some(true), Some(&snap_a));
+    staged.begin_session(gpu_b);
+    staged.stage(gpu_b, Some(true), Some(&snap_b_start));
+
+    // Concurrent all-GPU ioctl drain on GPU A drains GPU A only and must skip GPU B's
+    // pending-activation startup sample.
+    let mut first = FbpaEccSnapshot::zero();
+    let mut obs = crate::rmapi::gpu::CoalescedEccObs::zero();
+    let mut latest = FbpaEccSnapshot::zero();
+    let (drained_gpu, _, _, _) = staged
+        .drain_one(&mut first, &mut obs, &mut latest)
+        .expect("GPU A must drain");
+    assert_eq!(drained_gpu, gpu_a);
+    assert!(!staged.has_pending());
+    assert!(
+        staged
+            .drain_one(&mut first, &mut obs, &mut latest)
+            .is_none(),
+        "all-GPU drain must not consume GPU B's startup baseline before activation"
+    );
+
+    // GPU B's activation resets hold state and then commits its own staged startup baseline.
+    let mut facts_b = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    facts_b.vbios_ecc_capable = Some(true);
+    facts_b.set_confirmed_ecc_enabled(false);
+    facts_b.reset_hold_ecc_state();
+    let (ctrl, f_st, l_st) = staged
+        .drain_gpu(gpu_b, &mut first, &mut obs, &mut latest)
+        .expect("GPU B startup sample must survive until activation drain_gpu");
+    assert_eq!(facts_b.apply_live_ecc_control(ctrl), Some(true));
+    assert_eq!(f_st, Some(true));
+    assert_eq!(l_st, None);
+    facts_b.update_live_ecc_poll(Some(&first));
+    assert_eq!(facts_b.live_ecc_dram_dbe, 0);
+
+    // Subsequent runtime poll on GPU B (DED=6) is now drained normally and reports delta 1.
+    staged.stage(gpu_b, None, Some(&snap_b_next));
+    assert!(staged.has_pending());
+    let (gid, _, f_st2, l_st2) = staged
+        .drain_one(&mut first, &mut obs, &mut latest)
+        .expect("post-activation runtime poll must drain");
+    assert_eq!(gid, gpu_b);
+    assert_eq!(f_st2, None);
+    assert_eq!(l_st2, Some(true));
+    facts_b.apply_coalesced_ecc_observations(&obs);
+    facts_b.update_live_ecc_poll(Some(&latest));
+    assert!(facts_b.live_ecc_total_valid());
+    assert_eq!(facts_b.live_ecc_dram_dbe, 1);
+}
+
+#[test]
+fn attach_retry_preserves_nvlink_bits_per_link_and_ecc_only_retry_skips_full_reattach() {
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+
+    // Initial attach: valid display fuse, valid CE mapping, links 0 & 1 active (`0b011`),
+    // temp = 42 C, while GR floorsweeping faults and ECC_CONTROL is unreadable.
+    let mut vals = [0u32; crate::rmapi::node::ATTACH_REGISTERS.len()];
+    vals[0] = 0xa;
+    vals[1] = 0; // unfused display
+    vals[2..11].copy_from_slice(&[0x0000_0001; 9]);
+    vals[11] = 0x0000_0001;
+    vals[13] = 6;
+    vals[14] = 7;
+    vals[16] = 0xbadf_5040; // GR fault
+    vals[22] = u32::MAX; // ECC unreadable
+    vals[23] = 3; // link 0 active
+    vals[24] = 3; // link 1 active
+    vals[25] = 0; // link 2 inactive
+    vals[29] = 42;
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(node.gpu_needs_attach_registers(0));
+    let f = node.gpus.facts(0x0000_b300).unwrap();
+    assert_eq!(f.active_nvlink_mask, 0b011);
+    let saved_fuse = f.display_fuse.expect("display fuse recorded");
+    let saved_ce = match f.ce {
+        CeState::Loaded(m) => m,
+        other => panic!("expected CeState::Loaded, got {other:?}"),
+    };
+
+    // GR retry: link 0 faults (`0xbadf_5040` -> preserved!), link 1 reads clean inactive `0`
+    // (-> cleared!), link 2 reads clean active `3` (-> set!), GR succeeds, ECC still `u32::MAX`.
+    vals[0] = 0x55;
+    vals[1] = 1; // already confirmed display_fuse must stay untouched
+    vals[2..13].fill(0xbadf_5040);
+    vals[16] = 0; // valid GR
+    vals[23] = 0xbadf_5040; // link 0 fault -> preserve 1
+    vals[24] = 0; // link 1 clean inactive -> clear 0
+    vals[25] = 3; // link 2 clean active -> set 1
+    vals[26..29].fill(0xbadf_5040);
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(node.gpu_needs_attach_registers(0));
+    let f = node.gpus.facts(0x0000_b300).unwrap();
+    assert_eq!(f.active_nvlink_mask, 0b101);
+    assert_eq!(f.display_fuse, Some(saved_fuse));
+    assert_eq!(f.ce, CeState::Loaded(saved_ce));
+    assert!(f.gr_fs.is_some());
+
+    // ECC-only retry (both `display_fuse` and `gr_fs` already confirmed): updates only ECC,
+    // ignoring modified display, NVLink, CE, and thermal words.
+    vals[0] = 0x99;
+    vals[1] = 1;
+    vals[22] = 1; // clean ECC enabled
+    vals[23..29].fill(0);
+    vals[29] = 88;
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(!node.gpu_needs_attach_registers(0));
+    let f = node.gpus.facts(0x0000_b300).unwrap();
+    assert_eq!(f.confirmed_ecc_state(), Some(true));
+    assert_eq!(f.display_fuse, Some(saved_fuse));
+    assert_eq!(f.active_nvlink_mask, 0b101);
+    assert_eq!(f.ce, CeState::Loaded(saved_ce));
+    assert_eq!(f.temp_celsius, 42);
+}
+
+#[test]
+fn partial_subp_ded_reset_resets_rm_baseline_for_staged_and_direct_polls() {
+    use crate::gpu::hbm_clock::{
+        FbpaEccDeltaTracker, FbpaEccSnapshot, FBPA_ECC_BASE, FBPA_ECC_DED_COUNT_OFF,
+        FBPA_ECC_STRIDE, FBPA_ECC_SUBP_STRIDE,
+    };
+    use crate::gpu::test_mmio::MockBar0;
+    use crate::rmapi::gpu::{CoalescedEccObs, GpuFacts, StagedLiveEccTable};
+
+    let ded_reg = |fbpa: u32, subp: u32| {
+        FBPA_ECC_BASE
+            + fbpa * FBPA_ECC_STRIDE
+            + FBPA_ECC_DED_COUNT_OFF
+            + subp * FBPA_ECC_SUBP_STRIDE
+    };
+
+    let make_facts = || {
+        let mut f = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+        f.set_confirmed_ecc_enabled(true);
+        f
+    };
+
+    // 1. Direct uncoalesced polls: (5, 0) -> (0, unreadable) -> (6, 0) must report
+    // unavailable during poll 2 and volatile DBE delta == 6 (not 1) on poll 3.
+    let mut io = MockBar0::new();
+    io.set(ded_reg(0, 0), 5);
+    let mut tracker = FbpaEccDeltaTracker::new();
+    let (s1, _) = tracker.poll_for_telemetry(&mut io, Some(0x1), false);
+    io.set(ded_reg(0, 0), 0).set(ded_reg(0, 1), 0xbadf_5040);
+    let (s2, _) = tracker.poll_for_telemetry(&mut io, Some(0x1), true);
+    io.set(ded_reg(0, 0), 6).set(ded_reg(0, 1), 0);
+    let (s3, _) = tracker.poll_for_telemetry(&mut io, Some(0x1), true);
+
+    let mut direct = make_facts();
+    direct.update_live_ecc_poll(s1.as_ref());
+    assert!(direct.live_ecc_total_valid());
+    assert_eq!(direct.live_ecc_dram_dbe, 0);
+    direct.update_live_ecc_poll(s2.as_ref());
+    assert!(!direct.live_ecc_total_valid());
+    assert_eq!(direct.live_ecc_detailed_valid_mask(), 0);
+    direct.update_live_ecc_poll(s3.as_ref());
+    assert!(direct.live_ecc_total_valid());
+    assert_eq!(direct.live_ecc_dram_dbe, 6);
+    assert_eq!(direct.live_ecc_per_fbpa_dbe[0], 6);
+
+    // 2. Staged coalesced polls: drain startup (5, 0), then stage BOTH (0, unreadable) and
+    // (6, 0) before draining once -> RM still observes the intermediate reset and reports 6.
+    let table = StagedLiveEccTable::new();
+    let gpu_id = 0x0000_b300;
+    table.begin_session(gpu_id);
+    table.stage(gpu_id, Some(true), s1.as_ref());
+    let mut first = FbpaEccSnapshot::zero();
+    let mut obs = CoalescedEccObs::zero();
+    let mut latest = FbpaEccSnapshot::zero();
+    let mut staged_coalesced = make_facts();
+    let (_, f1, l1) = table
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+    if let Some(has) = f1 {
+        staged_coalesced.update_live_ecc_poll(has.then_some(&first));
+    }
+    assert!(l1.is_none());
+    assert_eq!(staged_coalesced.live_ecc_dram_dbe, 0);
+
+    table.stage(gpu_id, None, s2.as_ref());
+    table.stage(gpu_id, None, s3.as_ref());
+    let (_, _, _, l23) = table.drain_one(&mut first, &mut obs, &mut latest).unwrap();
+    assert!(!obs.is_empty());
+    staged_coalesced.apply_coalesced_ecc_observations(&obs);
+    staged_coalesced.update_live_ecc_poll(l23.unwrap().then_some(&latest));
+    assert!(staged_coalesced.live_ecc_total_valid());
+    assert_eq!(staged_coalesced.live_ecc_dram_dbe, 6);
+    assert_eq!(staged_coalesced.live_ecc_per_fbpa_dbe[0], 6);
+
+    // 3. Staged uncoalesced polls: drain (0, unreadable) BEFORE (6, 0) arrives -> public
+    // count is unavailable after poll 2 and reports 6 after poll 3.
+    let table2 = StagedLiveEccTable::new();
+    table2.begin_session(gpu_id);
+    table2.stage(gpu_id, Some(true), s1.as_ref());
+    let mut staged_split = make_facts();
+    let (_, f1, _) = table2
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+    staged_split.update_live_ecc_poll(f1.unwrap().then_some(&first));
+
+    table2.stage(gpu_id, None, s2.as_ref());
+    let (_, _, _, l2) = table2.drain_one(&mut first, &mut obs, &mut latest).unwrap();
+    assert!(!obs.is_empty());
+    staged_split.apply_coalesced_ecc_observations(&obs);
+    staged_split.update_live_ecc_poll(l2.unwrap().then_some(&latest));
+    assert!(!staged_split.live_ecc_total_valid());
+    assert_eq!(staged_split.live_ecc_detailed_valid_mask(), 0);
+
+    table2.stage(gpu_id, None, s3.as_ref());
+    let (_, _, _, l3) = table2.drain_one(&mut first, &mut obs, &mut latest).unwrap();
+    staged_split.apply_coalesced_ecc_observations(&obs);
+    staged_split.update_live_ecc_poll(l3.unwrap().then_some(&latest));
+    assert!(staged_split.live_ecc_total_valid());
+    assert_eq!(staged_split.live_ecc_dram_dbe, 6);
+
+    // 4. Unbaselined-at-startup safety: a single-subpartition reset on a partition whose
+    // sibling was never readable at startup must NOT fabricate a baseline of 0.
+    let mut unbase = make_facts();
+    let mut io_u = MockBar0::new();
+    io_u.set(ded_reg(0, 0), 0xbadf_5040)
+        .set(ded_reg(0, 1), 0xbadf_5040);
+    let mut tr_u = FbpaEccDeltaTracker::new();
+    let (u1, _) = tr_u.poll_for_telemetry(&mut io_u, Some(0x1), false);
+    unbase.update_live_ecc_poll(u1.as_ref());
+    io_u.set(ded_reg(0, 0), 5).set(ded_reg(0, 1), 0xbadf_5040);
+    let (u2, _) = tr_u.poll_for_telemetry(&mut io_u, Some(0x1), true);
+    io_u.set(ded_reg(0, 0), 0).set(ded_reg(0, 1), 0xbadf_5040);
+    let (u3, _) = tr_u.poll_for_telemetry(&mut io_u, Some(0x1), true);
+    io_u.set(ded_reg(0, 0), 6).set(ded_reg(0, 1), 10);
+    let (u4, _) = tr_u.poll_for_telemetry(&mut io_u, Some(0x1), true);
+
+    let table_u = StagedLiveEccTable::new();
+    table_u.begin_session(gpu_id);
+    table_u.stage(gpu_id, Some(true), u1.as_ref());
+    let _ = table_u.drain_gpu(gpu_id, &mut first, &mut obs, &mut latest);
+    table_u.stage(gpu_id, None, u2.as_ref());
+    table_u.stage(gpu_id, None, u3.as_ref());
+    table_u.stage(gpu_id, None, u4.as_ref());
+    let (_, _, _, lu4) = table_u
+        .drain_one(&mut first, &mut obs, &mut latest)
+        .unwrap();
+    unbase.apply_coalesced_ecc_observations(&obs);
+    unbase.update_live_ecc_poll(lu4.unwrap().then_some(&latest));
+    assert!(!unbase.live_ecc_total_valid());
+    assert_eq!(unbase.live_ecc_detailed_valid_mask(), 0);
+}
+
+#[test]
+fn per_subp_ecc_baselines_and_resets_are_independent() {
+    use crate::gpu::hbm_clock::{
+        FbpaEccDeltaTracker, FbpaEccSnapshot, FBPA_ECC_BASE, FBPA_ECC_DED_COUNT_OFF,
+        FBPA_ECC_STRIDE, FBPA_ECC_SUBP_STRIDE,
+    };
+    use crate::gpu::test_mmio::MockBar0;
+    use crate::rmapi::gpu::{CoalescedEccObs, GpuFacts, StagedLiveEccTable};
+
+    let ded_reg = |fbpa: u32, subp: u32| {
+        FBPA_ECC_BASE
+            + fbpa * FBPA_ECC_STRIDE
+            + FBPA_ECC_DED_COUNT_OFF
+            + subp * FBPA_ECC_SUBP_STRIDE
+    };
+    let make_facts = || {
+        let mut f = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+        f.set_confirmed_ecc_enabled(true);
+        f
+    };
+
+    // 1. Startup `(5, unreadable)` -> Poll 2 `(6, 0)`: subp 0 baselines at `5` at startup,
+    //    subp 1 proves baseline `0` on poll 2 -> partition 0 reports valid delta `1` (not NOT_READY).
+    let mut io1 = MockBar0::new();
+    io1.set(ded_reg(0, 0), 5).set(ded_reg(0, 1), 0xbadf_5040);
+    let mut tr1 = FbpaEccDeltaTracker::new();
+    let (p1_start, _) = tr1.poll_for_telemetry(&mut io1, Some(0x1), false);
+    io1.set(ded_reg(0, 0), 6).set(ded_reg(0, 1), 0);
+    let (p1_next, _) = tr1.poll_for_telemetry(&mut io1, Some(0x1), true);
+
+    let mut f1 = make_facts();
+    f1.update_live_ecc_poll(p1_start.as_ref());
+    assert!(!f1.live_ecc_total_valid());
+    f1.update_live_ecc_poll(p1_next.as_ref());
+    assert!(f1.live_ecc_total_valid());
+    assert_eq!(f1.live_ecc_per_fbpa_dbe[0], 1);
+    assert_eq!(f1.live_ecc_dram_dbe, 1);
+
+    // Same sequence staged before RM drains once -> still reports valid delta `1`.
+    let table1 = StagedLiveEccTable::new();
+    let gpu_id = 0x0000_b300;
+    table1.begin_session(gpu_id);
+    table1.stage(gpu_id, Some(true), p1_start.as_ref());
+    table1.stage(gpu_id, None, p1_next.as_ref());
+    let mut first = FbpaEccSnapshot::zero();
+    let mut obs = CoalescedEccObs::zero();
+    let mut latest = FbpaEccSnapshot::zero();
+    let (_, f1_st, l1_st) = table1
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+    let mut f1_staged = make_facts();
+    f1_staged.update_live_ecc_poll(f1_st.unwrap().then_some(&first));
+    f1_staged.apply_coalesced_ecc_observations(&obs);
+    f1_staged.update_live_ecc_poll(l1_st.unwrap().then_some(&latest));
+    assert!(f1_staged.live_ecc_total_valid());
+    assert_eq!(f1_staged.live_ecc_per_fbpa_dbe[0], 1);
+
+    // 2. Startup `(5, 10)` -> Poll 2 `(0, 15)`: only subp 0 resets to `0` (delta 0), while
+    //    subp 1 preserves its sticky baseline `10` (delta 5) -> partition total is `5` (not `15`).
+    let mut io2 = MockBar0::new();
+    io2.set(ded_reg(0, 0), 5).set(ded_reg(0, 1), 10);
+    let mut tr2 = FbpaEccDeltaTracker::new();
+    let (p2_start, _) = tr2.poll_for_telemetry(&mut io2, Some(0x1), false);
+    io2.set(ded_reg(0, 0), 0).set(ded_reg(0, 1), 15);
+    let (p2_next, _) = tr2.poll_for_telemetry(&mut io2, Some(0x1), true);
+
+    let mut f2 = make_facts();
+    f2.update_live_ecc_poll(p2_start.as_ref());
+    assert_eq!(f2.live_ecc_dram_dbe, 0);
+    f2.update_live_ecc_poll(p2_next.as_ref());
+    assert!(f2.live_ecc_total_valid());
+    assert_eq!(f2.live_ecc_per_fbpa_dbe[0], 5);
+    assert_eq!(f2.live_ecc_dram_dbe, 5);
+
+    // And if subp 0 drops during `(0, unreadable)` followed by `(6, 12)`: subp 0 resets to `0`
+    // (delta 6) while subp 1 keeps baseline `10` (delta 2) -> total `8`!
+    let mut io2b = MockBar0::new();
+    io2b.set(ded_reg(0, 0), 5).set(ded_reg(0, 1), 10);
+    let mut tr2b = FbpaEccDeltaTracker::new();
+    let (p2b_1, _) = tr2b.poll_for_telemetry(&mut io2b, Some(0x1), false);
+    io2b.set(ded_reg(0, 0), 0).set(ded_reg(0, 1), 0xbadf_5040);
+    let (p2b_2, _) = tr2b.poll_for_telemetry(&mut io2b, Some(0x1), true);
+    io2b.set(ded_reg(0, 0), 6).set(ded_reg(0, 1), 12);
+    let (p2b_3, _) = tr2b.poll_for_telemetry(&mut io2b, Some(0x1), true);
+
+    let table2b = StagedLiveEccTable::new();
+    table2b.begin_session(gpu_id);
+    table2b.stage(gpu_id, Some(true), p2b_1.as_ref());
+    table2b.stage(gpu_id, None, p2b_2.as_ref());
+    table2b.stage(gpu_id, None, p2b_3.as_ref());
+    let (_, f2b_st, l2b_st) = table2b
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+    let mut f2b = make_facts();
+    f2b.update_live_ecc_poll(f2b_st.unwrap().then_some(&first));
+    f2b.apply_coalesced_ecc_observations(&obs);
+    f2b.update_live_ecc_poll(l2b_st.unwrap().then_some(&latest));
+    assert!(f2b.live_ecc_total_valid());
+    assert_eq!(f2b.live_ecc_per_fbpa_dbe[0], 8);
+
+    // 3a. Startup `(unreadable, unreadable)` -> `(5, 10)` -> `(0, 10)`: subp 0 resets to `0`
+    //     and establishes baseline `0`, while subp 1 stays unbaselined (`10` never reset) ->
+    //     partition 0 stays unavailable (`NOT_READY`) instead of exposing subp 1's sticky `10`.
+    let mut io3 = MockBar0::new();
+    io3.set(ded_reg(0, 0), 0xbadf_5040)
+        .set(ded_reg(0, 1), 0xbadf_5040);
+    let mut tr3 = FbpaEccDeltaTracker::new();
+    let (p3_1, _) = tr3.poll_for_telemetry(&mut io3, Some(0x1), false);
+    io3.set(ded_reg(0, 0), 5).set(ded_reg(0, 1), 10);
+    let (p3_2, _) = tr3.poll_for_telemetry(&mut io3, Some(0x1), true);
+    io3.set(ded_reg(0, 0), 0).set(ded_reg(0, 1), 10);
+    let (p3_3, _) = tr3.poll_for_telemetry(&mut io3, Some(0x1), true);
+
+    let table3 = StagedLiveEccTable::new();
+    table3.begin_session(gpu_id);
+    table3.stage(gpu_id, Some(true), p3_1.as_ref());
+    table3.stage(gpu_id, None, p3_2.as_ref());
+    table3.stage(gpu_id, None, p3_3.as_ref());
+    let (_, f3_st, l3_st) = table3
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+    let mut f3 = make_facts();
+    f3.update_live_ecc_poll(f3_st.unwrap().then_some(&first));
+    f3.apply_coalesced_ecc_observations(&obs);
+    f3.update_live_ecc_poll(l3_st.unwrap().then_some(&latest));
+    assert!(!f3.live_ecc_total_valid());
+    assert_eq!(f3.live_ecc_detailed_valid_mask(), 0);
+
+    // 3b. Startup `(unreadable, unreadable)` -> `(0, 0)` -> `(2, 3)` coalesced before RM
+    //     drains: preserves the complete `(0, 0)` baseline and reports valid delta `5`.
+    let mut io3b = MockBar0::new();
+    io3b.set(ded_reg(0, 0), 0xbadf_5040)
+        .set(ded_reg(0, 1), 0xbadf_5040);
+    let mut tr3b = FbpaEccDeltaTracker::new();
+    let (p3b_1, _) = tr3b.poll_for_telemetry(&mut io3b, Some(0x1), false);
+    io3b.set(ded_reg(0, 0), 0).set(ded_reg(0, 1), 0);
+    let (p3b_2, _) = tr3b.poll_for_telemetry(&mut io3b, Some(0x1), true);
+    io3b.set(ded_reg(0, 0), 2).set(ded_reg(0, 1), 3);
+    let (p3b_3, _) = tr3b.poll_for_telemetry(&mut io3b, Some(0x1), true);
+
+    let table3b = StagedLiveEccTable::new();
+    table3b.begin_session(gpu_id);
+    table3b.stage(gpu_id, Some(true), p3b_1.as_ref());
+    table3b.stage(gpu_id, None, p3b_2.as_ref());
+    table3b.stage(gpu_id, None, p3b_3.as_ref());
+    let (_, f3b_st, l3b_st) = table3b
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+    let mut f3b = make_facts();
+    f3b.update_live_ecc_poll(f3b_st.unwrap().then_some(&first));
+    f3b.apply_coalesced_ecc_observations(&obs);
+    f3b.update_live_ecc_poll(l3b_st.unwrap().then_some(&latest));
+    assert!(f3b.live_ecc_total_valid());
+    assert_eq!(f3b.live_ecc_per_fbpa_dbe[0], 5);
+    assert_eq!(f3b.live_ecc_dram_dbe, 5);
+}
+
+#[test]
+fn gr_floorsweeping_rejects_zero_tpc_snapshots_and_accepts_sparse_gpcs() {
+    use crate::rmapi::gpu::GrFloorsweeping;
+
+    // Nonzero active GPC mask (`0x3f` from 6 GPCs, fuse=0) with ALL TPCs fused off
+    // (`tpc_fuse = 0x7f` for all 7 TPCs/GPC) -> `tpc_count == 0`, must be rejected so
+    // activation/attach does not mark GR discovery complete.
+    let zero_tpc_words = [6, 7, 0, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f];
+    assert_eq!(
+        GrFloorsweeping::from_registers_validated(&zero_tpc_words),
+        None
+    );
+
+    // Valid sparse GPC mask: GPC 0 and GPC 2 fused off (`gpc_fuse = 0b00_0101`), GPCs 1,3,4,5
+    // active with nonzero TPCs -> accepted with exact counts (4 GPCs, 27 TPCs, max 7/GPC).
+    let sparse_words = [6, 7, 0b00_0101, 0x7f, 0x00, 0x7f, 0x00, 0x00, 0x01];
+    let fs = GrFloorsweeping::from_registers_validated(&sparse_words)
+        .expect("valid sparse GPC topology must be accepted");
+    assert_eq!(fs.gpc_mask, 0b11_1010);
+    assert_eq!(fs.active_counts(), Some((4, 27, 7)));
+
+    // Attach path keeps discovery retryable when GR snapshot has zero active TPCs.
+    let mut node = Node::new();
+    node.gpus.add(v100(0)).unwrap();
+    let mut vals = [0u32; crate::rmapi::node::ATTACH_REGISTERS.len()];
+    vals[13..22].copy_from_slice(&zero_tpc_words);
+    vals[22] = 1; // clean ECC enabled
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(node.gpus.facts(0x0000_b300).unwrap().gr_fs.is_none());
+    assert!(node.gpu_needs_attach_registers(0));
+
+    vals[13..22].copy_from_slice(&sparse_words);
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert_eq!(
+        node.gpus
+            .facts(0x0000_b300)
+            .unwrap()
+            .gr_fs
+            .and_then(|g| g.active_counts()),
+        Some((4, 27, 7))
+    );
+    assert!(!node.gpu_needs_attach_registers(0));
+}
+
+#[test]
+fn staged_nonzero_drop_on_unknown_baseline_stays_unavailable_and_wide_sums_do_not_saturate() {
+    use crate::gpu::hbm_clock::{
+        FbpaEccDeltaTracker, FbpaEccSnapshot, FBPA_ECC_BASE, FBPA_ECC_DED_COUNT_OFF,
+        FBPA_ECC_SEC_COUNT_OFF, FBPA_ECC_STRIDE, FBPA_ECC_SUBP_STRIDE,
+    };
+    use crate::gpu::test_mmio::MockBar0;
+    use crate::rmapi::gpu::{CoalescedEccObs, StagedLiveEccTable};
+
+    let sec_reg = |fbpa: u32, subp: u32| {
+        FBPA_ECC_BASE
+            + fbpa * FBPA_ECC_STRIDE
+            + FBPA_ECC_SEC_COUNT_OFF
+            + subp * FBPA_ECC_SUBP_STRIDE
+    };
+    let ded_reg = |fbpa: u32, subp: u32| {
+        FBPA_ECC_BASE
+            + fbpa * FBPA_ECC_STRIDE
+            + FBPA_ECC_DED_COUNT_OFF
+            + subp * FBPA_ECC_SUBP_STRIDE
+    };
+
+    // 1. Unknown-baseline subpartition reading `5 -> 4` (nonzero drop) through StagedLiveEccTable
+    //    must NOT initialize its baseline to 0; telemetry stays unavailable until a clean 0.
+    let mut io = MockBar0::new();
+    io.set(ded_reg(0, 0), 0xbadf_5040);
+    let mut tr = FbpaEccDeltaTracker::new();
+    let (s_start, _) = tr.poll_for_telemetry(&mut io, Some(0x1), false);
+    io.set(ded_reg(0, 0), 5);
+    let (s_5, _) = tr.poll_for_telemetry(&mut io, Some(0x1), true);
+    io.set(ded_reg(0, 0), 4);
+    let (s_4, _) = tr.poll_for_telemetry(&mut io, Some(0x1), true);
+
+    let staged = StagedLiveEccTable::new();
+    let gpu_id = Gp100Subdevice::GPU_ID;
+    staged.begin_session(gpu_id);
+    staged.stage(gpu_id, Some(true), s_start.as_ref());
+    staged.stage(gpu_id, None, s_5.as_ref());
+    staged.stage(gpu_id, None, s_4.as_ref());
+    let mut first = FbpaEccSnapshot::zero();
+    let mut obs = CoalescedEccObs::zero();
+    let mut latest = FbpaEccSnapshot::zero();
+    let (_, f_st, l_st) = staged
+        .drain_gpu(gpu_id, &mut first, &mut obs, &mut latest)
+        .unwrap();
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    sub.facts().set_confirmed_ecc_enabled(true);
+    sub.facts().vbios_ecc_capable = Some(true);
+    sub.facts()
+        .update_live_ecc_poll(f_st.unwrap().then_some(&first));
+    sub.facts().apply_coalesced_ecc_observations(&obs);
+    sub.facts()
+        .update_live_ecc_poll(l_st.unwrap().then_some(&latest));
+    assert!(!sub.facts().live_ecc_total_valid());
+    assert_eq!(sub.facts().live_ecc_detailed_valid_mask(), 0);
+
+    // 2. Wide per-partition sums (`40,000 + 30,000 = 70,000` SEC, `45,000 + 35,000 = 80,000`
+    //    DED) must never saturate at `u16::MAX` (65,535) in aggregate, detailed, or whole-FB ABI.
+    let mut io_w = MockBar0::new();
+    let mut tr_w = FbpaEccDeltaTracker::new();
+    let (w0, _) = tr_w.poll_for_telemetry(&mut io_w, Some(0x1), false);
+    io_w.set(sec_reg(0, 0), 40_000)
+        .set(sec_reg(0, 1), 30_000)
+        .set(ded_reg(0, 0), 45_000)
+        .set(ded_reg(0, 1), 35_000);
+    let (w1, _) = tr_w.poll_for_telemetry(&mut io_w, Some(0x1), true);
+    let w1_snap = w1.unwrap();
+    assert_eq!(w1_snap.per_fbpa_sbe(0), 70_000);
+    assert_eq!(w1_snap.per_fbpa_dbe(0), 80_000);
+    assert_eq!(w1_snap.total_sbe, 70_000);
+    assert_eq!(w1_snap.total_dbe, 80_000);
+
+    let mut wide = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    wide.facts().set_confirmed_ecc_enabled(true);
+    wide.facts().vbios_ecc_capable = Some(true);
+    let (rc, fb_obj) = alloc(&mut wide.node, &wide.who, wide.subdevice, 0xc3e1, &[]);
+    assert_eq!(rc, 0);
+    wide.facts().update_live_ecc_poll(w0.as_ref());
+    wide.facts().update_live_ecc_poll(Some(&w1_snap));
+    assert!(wide.facts().live_ecc_total_valid());
+    assert_eq!(wide.facts().live_ecc_per_fbpa_sbe[0], 70_000);
+    assert_eq!(wide.facts().live_ecc_per_fbpa_dbe[0], 80_000);
+    assert_eq!(wide.facts().live_ecc_dram_sbe, 70_000);
+    assert_eq!(wide.facts().live_ecc_dram_dbe, 80_000);
+
+    let mut agg = std::vec![0u8; 1440];
+    assert_eq!(
+        wide.control(CMD_ECC_GET_AGGREGATE_ERROR_COUNTS, &mut agg),
+        0
+    );
+    assert_eq!(word(&agg, 0x168), 0x1);
+    assert_eq!(
+        u64::from_le_bytes(agg[0x170..0x178].try_into().unwrap()),
+        70_000
+    );
+    assert_eq!(
+        u64::from_le_bytes(agg[0x180..0x188].try_into().unwrap()),
+        80_000
+    );
+
+    let mut det = std::vec![0u8; 56];
+    det[0] = 9;
+    assert_eq!(wide.control(CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut det), 0);
+    assert_eq!(word(&det, 0x10), 0x1);
+    assert_eq!(
+        u64::from_le_bytes(det[0x18..0x20].try_into().unwrap()),
+        70_000
+    );
+    assert_eq!(
+        u64::from_le_bytes(det[0x28..0x30].try_into().unwrap()),
+        80_000
+    );
+
+    let mut fb = std::vec![0u8; 0x610];
+    assert_eq!(wide.control_on(fb_obj, CMD_FB_ECC_GET_ERRORS, &mut fb), 0);
+    assert_eq!(
+        u64::from_le_bytes(fb[5 * 16..5 * 16 + 8].try_into().unwrap()),
+        80_000
+    );
+    assert_eq!(
+        u64::from_le_bytes(fb[5 * 16 + 8..5 * 16 + 16].try_into().unwrap()),
+        70_000
+    );
+}
+
+#[test]
+fn pascal_attach_retry_retains_confirmed_ce_mapping_on_partial_pce_fault() {
+    use crate::rmapi::gpu::CeState;
+    let make_p100 = || {
+        let mut g = v100(0);
+        g.card.pci_info.device_id = 0x15f8;
+        g.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        g
+    };
+
+    // Initial P100 attach: all 6 physical PCEs + 2 GRCEs readable (PCE0->LCE0, PCE1->LCE1),
+    // while GR floorsweeping faults -> CE mapping is confirmed Loaded and retry remains pending.
+    let mut node = Node::new();
+    node.gpus.add(make_p100()).unwrap();
+    let mut vals = [0u32; crate::rmapi::node::ATTACH_REGISTERS.len()];
+    vals[2] = 0; // PCE0 -> LCE0
+    vals[3] = 1; // PCE1 -> LCE1
+    vals[4] = 0xf;
+    vals[5] = 0xf;
+    vals[6] = 0xf;
+    vals[7] = 0xf;
+    vals[8] = 0xbadf_1000; // unimplemented on GP100 (outside 6-PCE window)
+    vals[9] = 0xbadf_1000;
+    vals[10] = 0xbadf_1000;
+    vals[11] = 0; // GRCE0
+    vals[12] = 0; // GRCE1
+    vals[13] = 6;
+    vals[14] = 7;
+    vals[16] = 0xbadf_5040; // GR fault -> retry needed
+    vals[22] = 1; // ECC enabled
+    node.gpu_attach_registers(0, &vals).unwrap();
+    let confirmed = match node.gpus.facts(0x0000_b300).unwrap().ce {
+        CeState::Loaded(m) => m,
+        other => panic!("expected CeState::Loaded, got {other:?}"),
+    };
+    assert_eq!(confirmed.pce_mask_for_lce(0), 1 << 0);
+    assert_eq!(confirmed.pce_mask_for_lce(1), 1 << 1);
+    assert!(node.gpu_needs_attach_registers(0));
+
+    // Retry recovers GR while PCE1 returns a PRI fault (`0xbadf_5040`): must RETAIN the
+    // already-confirmed CE mapping (keeping LCE1 routed to PCE1).
+    vals[3] = 0xbadf_5040; // PCE1 fault on retry
+    vals[16] = 0; // GR recovered
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(!node.gpu_needs_attach_registers(0));
+    assert_eq!(
+        node.gpus.facts(0x0000_b300).unwrap().ce,
+        CeState::Loaded(confirmed)
+    );
+
+    // Initial discovery on a fresh P100 with no prior confirmed mapping STILL accepts the
+    // partial mapping (PCE0 readable, PCE1 faulted).
+    let mut fresh = Node::new();
+    fresh.gpus.add(make_p100()).unwrap();
+    fresh.gpu_attach_registers(0, &vals).unwrap();
+    match fresh.gpus.facts(0x0000_b300).unwrap().ce {
+        CeState::Loaded(partial) => {
+            assert_eq!(partial.pce_mask_for_lce(0), 1 << 0);
+            assert_eq!(partial.pce_mask_for_lce(1), 0);
+        }
+        other => panic!("expected partial CeState::Loaded on fresh discovery, got {other:?}"),
+    }
+}
+
+#[test]
+fn pascal_attach_retry_merges_partial_ce_mappings_and_locks_when_complete() {
+    use crate::rmapi::gpu::CeState;
+    let make_p100 = || {
+        let mut g = v100(0);
+        g.card.pci_info.device_id = 0x15f8;
+        g.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        g
+    };
+
+    // Attach 1: PCE0 ok, PCE1 faults, GRCE1 shared ok, GR faults (retry pending).
+    let mut node = Node::new();
+    node.gpus.add(make_p100()).unwrap();
+    let mut vals = [0u32; crate::rmapi::node::ATTACH_REGISTERS.len()];
+    vals[2] = 0; // PCE0 -> LCE0
+    vals[3] = 0xbadf_5040; // PCE1 fault on initial attach
+    vals[4] = 0xf;
+    vals[5] = 0xf;
+    vals[6] = 0xf;
+    vals[7] = 0xf;
+    vals[8] = 0xbadf_1000;
+    vals[9] = 0xbadf_1000;
+    vals[10] = 0xbadf_1000;
+    vals[11] = 0; // GRCE0
+    vals[12] = 1 << 30; // GRCE1 shared with LCE0
+    vals[13] = 6;
+    vals[14] = 7;
+    vals[16] = 0xbadf_5040; // GR fault -> retry needed
+    vals[22] = 1; // ECC enabled
+    node.gpu_attach_registers(0, &vals).unwrap();
+    let facts = node.gpus.facts(0x0000_b300).unwrap();
+    assert!(facts.ce_partial_mask.is_some());
+    match facts.ce {
+        CeState::Loaded(partial) => {
+            assert_eq!(partial.pce_mask_for_lce(0), 1 << 0);
+            assert_eq!(partial.pce_mask_for_lce(2), 0);
+            assert!(partial.grce_shared(1));
+        }
+        other => panic!("expected partial CeState::Loaded, got {other:?}"),
+    }
+
+    // Attach 2 (retry): PCE1 recovers (routed to LCE2) while GRCE1 faults. The incomplete
+    // stored mapping must merge PCE1=2 onto prior state while retaining GRCE1=shared, and
+    // graduate to complete because every required GP100 word has now been observed.
+    vals[3] = 2; // PCE1 -> LCE2 recovered
+    vals[12] = 0xbadf_5040; // GRCE1 fault on retry
+    node.gpu_attach_registers(0, &vals).unwrap();
+    let merged = match node.gpus.facts(0x0000_b300).unwrap().ce {
+        CeState::Loaded(m) => m,
+        other => panic!("expected merged CeState::Loaded, got {other:?}"),
+    };
+    assert_eq!(node.gpus.facts(0x0000_b300).unwrap().ce_partial_mask, None);
+    assert_eq!(merged.pce_mask_for_lce(0), 1 << 0);
+    assert_eq!(merged.pce_mask_for_lce(2), 1 << 1);
+    assert!(merged.grce_shared(1));
+
+    // Attach 3 (retry after graduation to complete): partial fault must NEVER degrade the
+    // confirmed complete mapping.
+    vals[2] = 3; // would move PCE0 if not guarded
+    vals[3] = 0xbadf_5040; // incomplete snapshot
+    vals[12] = 0; // would clear GRCE1 shared if not guarded
+    vals[16] = 0; // GR recovered
+    node.gpu_attach_registers(0, &vals).unwrap();
+    assert!(!node.gpu_needs_attach_registers(0));
+    assert_eq!(
+        node.gpus.facts(0x0000_b300).unwrap().ce,
+        CeState::Loaded(merged)
+    );
 }

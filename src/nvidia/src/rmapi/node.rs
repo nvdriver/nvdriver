@@ -75,7 +75,7 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     0x21c44,
     0x21c48,
     0x21c4c,
-    0x9a_050c,
+    crate::gpu::hbm_clock::FBPA_ECC_CONTROL_REG,
     0xa1_0000,
     0xa1_8000,
     0xa2_0000,
@@ -6471,18 +6471,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(())
     }
 
-    /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet
-    /// or cached a PCIe bus-loss / PRI fault word.
+    /// Whether the GPU's attach-time registers (`class_db::REGISTERS` + floorsweeping +
+    /// hardware `ECC_CONTROL` on supported Pascal/Volta GPUs) are still to be read,
+    /// including when a prior display-fuse read cached a PCIe bus-loss / PRI fault word.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
+                    && (facts
                         .display_fuse
                         .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                        || facts.gr_fs.is_none()
+                        || (facts.supports_ecc_attach_discovery()
+                            && facts.confirmed_ecc_state().is_none()))
             })
     }
 
@@ -6497,41 +6500,118 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .ok_or(system::ENOENT)?;
-        facts.display_fuse = Some(DisplayFuse {
-            jtag: values[0],
-            fuse: values[1],
-        });
+        let display_fuse_confirmed = facts
+            .display_fuse
+            .is_some_and(|fuse| !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse));
+        // On an ECC-only retry (display fuse and GR floorsweeping are already confirmed),
+        // update only `ECC_CONTROL` without re-running full attach discovery over display,
+        // GR, CE, NVLink, thermal, or framebuffer geometry.
+        if display_fuse_confirmed && facts.gr_fs.is_some() {
+            if let Some(ecc) = crate::gpu::hbm_clock::fbpa_ecc_enabled_from_control(values[22]) {
+                facts.set_confirmed_ecc_enabled(ecc);
+            }
+            facts.gpu_initialized = true;
+            return Ok(());
+        }
+        if !display_fuse_confirmed
+            && !crate::gpu::bar0_poll::is_pri_fault_word(values[0])
+            && !crate::gpu::bar0_poll::is_pri_fault_word(values[1])
+        {
+            facts.display_fuse = Some(DisplayFuse {
+                jtag: values[0],
+                fuse: values[1],
+            });
+        }
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
-        fs_words.copy_from_slice(&values[13..22]);
-        facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
-            &fs_words,
-        ));
-        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
-        let mut active_nvlink_mask = 0u32;
+        let mut i = 0usize;
+        while i < fs_words.len() {
+            fs_words[i] = values[13 + i];
+            i += 1;
+        }
+        if let Some(fs) = crate::rmapi::gpu::GrFloorsweeping::from_registers_validated(&fs_words) {
+            facts.gr_fs = Some(fs);
+        }
+        if let Some(ecc) = crate::gpu::hbm_clock::fbpa_ecc_enabled_from_control(values[22]) {
+            facts.set_confirmed_ecc_enabled(ecc);
+        }
+        let mut active_nvlink_mask = facts.active_nvlink_mask;
         for (link, &val) in values[23..29].iter().enumerate() {
-            if (val >> 20) != 0xbad && (val & 0xff) == 3 {
-                active_nvlink_mask |= 1u32 << link;
+            if !crate::gpu::bar0_poll::is_pri_fault_word(val) {
+                let bit = 1u32 << link;
+                if (val & 0xff) == 3 {
+                    active_nvlink_mask |= bit;
+                } else {
+                    active_nvlink_mask &= !bit;
+                }
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
-        let mapping = if facts.pci_device_id == 0x15f8_10de
+        let p100_pcie_fallback = facts.pci_device_id == 0x15f8_10de
             && arch[..2] == [0x130, 0]
-            && active_nvlink_mask == 0
-            && CeMapping::gp100_topology_unreadable(&words)
-        {
+            && facts.active_nvlink_mask == 0
+            && CeMapping::gp100_topology_unreadable(&words);
+        let observed = CeMapping::observed_word_mask_for_arch(arch, &words);
+        let complete = CeMapping::observed_mask_complete_for_arch(arch, observed);
+        let hw_mapping = if p100_pcie_fallback {
+            None
+        } else {
+            CeMapping::from_hardware_registers_for_arch(arch, &words)
+        };
+        let fallback_mapping = if p100_pcie_fallback {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
             // Publish one mapping for the CE caps and engine/class enumeration.
             Some(CeMapping::from_present_mask(0x07, 0))
+        } else if hw_mapping.is_none() && matches!(arch[0], 0x130 | 0x150) {
+            CeMapping::default_for_arch(arch)
         } else {
-            CeMapping::from_registers_for_arch(arch, &words)
+            None
         };
-        facts.ce = match mapping {
-            Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
-        };
+        if complete && let Some(mapping) = hw_mapping {
+            // Complete hardware read (or Maxwell fixed default): authoritative.
+            facts.ce = CeState::Loaded(mapping);
+            facts.ce_partial_mask = None;
+        } else {
+            match (facts.ce, facts.ce_partial_mask) {
+                // Already confirmed complete mapping: never degrade with an incomplete retry.
+                (CeState::Loaded(_), None) => {}
+                // Prior incomplete hardware mapping: merge newly readable words onto `prev`
+                // without losing entries whose reads faulted on this retry, graduating to
+                // confirmed complete once the union of observed words covers `arch`.
+                (CeState::Loaded(prev), Some(prev_mask)) if prev_mask != 0 => {
+                    if let Some(merged) = prev.merge_partial_for_arch(arch, &words) {
+                        let union_mask = prev_mask | observed;
+                        facts.ce = CeState::Loaded(merged);
+                        facts.ce_partial_mask =
+                            if CeMapping::observed_mask_complete_for_arch(arch, union_mask) {
+                                None
+                            } else {
+                                Some(union_mask)
+                            };
+                    }
+                }
+                // Prior synthetic fallback (`Some(0)`) or no loaded mapping yet: accept any
+                // partial live hardware read, upgrading a synthetic fallback once hardware answers.
+                _ if let Some(mapping) = hw_mapping => {
+                    facts.ce = CeState::Loaded(mapping);
+                    facts.ce_partial_mask = Some(observed);
+                }
+                // Retain an existing synthetic fallback when the retry still has no hardware map.
+                (CeState::Loaded(_), Some(_)) => {}
+                // Initial discovery fallback when all hardware crossbar reads faulted.
+                _ if let Some(fallback) = fallback_mapping => {
+                    facts.ce = CeState::Loaded(fallback);
+                    facts.ce_partial_mask = Some(0);
+                }
+                (CeState::Invalidated, _) => {}
+                _ => {
+                    facts.ce = CeState::Unknown;
+                    facts.ce_partial_mask = None;
+                }
+            }
+        }
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
         if (tsense >> 20) != 0xbad && tsense != u32::MAX {

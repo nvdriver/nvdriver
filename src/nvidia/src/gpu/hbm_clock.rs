@@ -393,30 +393,32 @@ fn program_coeff_with_fallback(
         return Err(None);
     }
     let mut elapsed_us = 0u32;
-    for _ in 0..LOCK_TIMEOUT_POLLS {
-        let mut all_locked = true;
-        for i in 0..FBPA_COUNT {
-            if !fbpa_enabled(enabled, i) {
-                continue;
-            }
-            match safe_read(io, fbpa_cfg(i)) {
-                Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
-                _ => {
-                    all_locked = false;
-                    break;
+    super::bar0_poll::poll_until_checked(
+        LOCK_TIMEOUT_POLLS,
+        LOCK_POLL_US,
+        || {
+            for i in 0..FBPA_COUNT {
+                if !fbpa_enabled(enabled, i) {
+                    continue;
+                }
+                match safe_read(io, fbpa_cfg(i)) {
+                    Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
+                    _ => return Ok(0),
                 }
             }
-        }
-        if all_locked {
-            return match survey_gv100_hbm_with_fallback(io, fallback_mask) {
-                Ok(confirmed) if confirmed == coeff => Ok(elapsed_us),
-                _ => Err(None),
-            };
-        }
-        delay_us(LOCK_POLL_US);
-        elapsed_us = elapsed_us.saturating_add(LOCK_POLL_US);
+            Ok(1)
+        },
+        |locked| locked != 0,
+        |us| {
+            delay_us(us);
+            elapsed_us = elapsed_us.saturating_add(us);
+        },
+    )
+    .map_err(|_| None)?;
+    match survey_gv100_hbm_with_fallback(io, fallback_mask) {
+        Ok(confirmed) if confirmed == coeff => Ok(elapsed_us),
+        _ => Err(None),
     }
-    Err(None)
 }
 
 /// Attempts to raise a GV100 card's HBM2 clock to `target_ndiv` (default `78` = 1053 MHz).
@@ -576,19 +578,30 @@ pub const STOCK_V100_NDIV: u8 = 65;
 /// -> `67` (904.5 MHz) -> `65` (877.5 MHz stock).
 pub const HBM_BACKOFF_LADDER: [u8; 6] = [82, 78, 74, 70, 67, STOCK_V100_NDIV];
 
-/// Returns the next lower stability rung strictly below `current_ndiv`, or `None` if already
-/// at or below stock (`65` = 877.5 MHz).
+/// Returns the next lower stability rung strictly below `current_ndiv` down to `floor_ndiv`
+/// (e.g. `65` = 877.5 MHz on Tesla V100, `63` = 850.5 MHz on Quadro GV100 / TITAN V), or
+/// `None` if already at or below `floor_ndiv`.
 #[inline]
-pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
+pub const fn next_lower_hbm_ndiv_to_floor(current_ndiv: u8, floor_ndiv: u8) -> Option<u8> {
+    if current_ndiv <= floor_ndiv {
+        return None;
+    }
     let mut i = 0usize;
     while i < HBM_BACKOFF_LADDER.len() {
         let rung = HBM_BACKOFF_LADDER[i];
         if rung < current_ndiv {
-            return Some(rung);
+            return Some(if rung > floor_ndiv { rung } else { floor_ndiv });
         }
         i += 1;
     }
-    None
+    Some(floor_ndiv)
+}
+
+/// Returns the next lower stability rung strictly below `current_ndiv`, or `None` if already
+/// at or below stock (`65` = 877.5 MHz).
+#[inline]
+pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
+    next_lower_hbm_ndiv_to_floor(current_ndiv, STOCK_V100_NDIV)
 }
 
 /// Memory-subsystem trigger reason for adaptive HBM2 stability backoff (#260).
@@ -626,9 +639,10 @@ pub const fn is_hbm_ecc_xid(xid_code: u32) -> bool {
 
 /// Adaptive HBM2 stability backoff controller: starts at the requested NDIV and
 /// automatically steps down on genuine memory-subsystem instability (FBPA ECC SBE/DBE,
-/// ECC poison Xids, or CE scrub timeout) until stable.
+/// ECC poison Xids, or CE scrub timeout) until stable or back at `baseline_ndiv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HbmAutoBackoff {
+    pub baseline_ndiv: u8,
     pub user_ndiv: u8,
     pub active_ndiv: u8,
     pub ceiling_ndiv: u8,
@@ -637,7 +651,12 @@ pub struct HbmAutoBackoff {
 
 impl HbmAutoBackoff {
     pub const fn new(initial_ndiv: u8) -> Self {
+        Self::with_baseline(initial_ndiv, STOCK_V100_NDIV)
+    }
+
+    pub const fn with_baseline(initial_ndiv: u8, baseline_ndiv: u8) -> Self {
         Self {
+            baseline_ndiv,
             user_ndiv: initial_ndiv,
             active_ndiv: initial_ndiv,
             ceiling_ndiv: MAX_SAFE_NDIV,
@@ -649,10 +668,8 @@ impl HbmAutoBackoff {
     /// SBE/DBE, or ECC poison Xid) occurs.
     /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
     pub fn on_instability(&mut self) -> Option<u8> {
-        if self.active_ndiv <= STOCK_V100_NDIV {
-            return None;
-        }
-        let next = next_lower_hbm_ndiv(self.active_ndiv)?;
+        let floor = self.baseline_ndiv.min(STOCK_V100_NDIV);
+        let next = next_lower_hbm_ndiv_to_floor(self.active_ndiv, floor)?;
         self.active_ndiv = next;
         self.ceiling_ndiv = next;
         self.backoff_count = self.backoff_count.saturating_add(1);
@@ -676,7 +693,7 @@ impl HbmAutoBackoff {
     pub fn on_user_write(&mut self, requested_ndiv: u8) -> Option<u8> {
         self.user_ndiv = requested_ndiv;
         let target = if requested_ndiv == 0 {
-            STOCK_V100_NDIV
+            self.baseline_ndiv
         } else {
             requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
         };
@@ -687,6 +704,19 @@ impl HbmAutoBackoff {
         } else {
             None
         }
+    }
+}
+
+/// `NV_PFB_FBPA_ECC_CONTROL` broadcast BAR0 offset (`0x9a050c`): bit 0 = DRAM ECC enabled.
+pub const FBPA_ECC_CONTROL_REG: u32 = 0x009a_050c;
+
+/// Decodes `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`) bit 0; returns `None` on bus/PRI error words.
+#[inline]
+pub const fn fbpa_ecc_enabled_from_control(word: u32) -> Option<bool> {
+    if is_bus_error(word) {
+        None
+    } else {
+        Some((word & 1) != 0)
     }
 }
 
@@ -704,15 +734,49 @@ pub const FBPA_ECC_STATUS_OFF: u32 = 0x0478;
 pub const FBPA_ECC_SEC_COUNT_OFF: u32 = 0x0480;
 pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
 
-/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
+/// Total GV100 FBPA subpartition ECC counter slots (`16` FBPAs × `2` subpartitions).
+pub const FBPA_ECC_COUNTER_SLOTS: usize = FBPA_COUNT * (FBPA_ECC_SUBPARTITIONS as usize);
+const _: () = assert!(FBPA_ECC_COUNTER_SLOTS <= 32);
+
+/// Expands a 16-bit enabled-FBPA partition mask into a 32-bit subpartition mask
+/// (partition bit `i` -> subpartition bits `2*i` and `2*i + 1`).
+#[inline]
+pub const fn fbpa_mask_to_subp_mask(enabled_mask: u16) -> u32 {
+    let mut out = 0u32;
+    let mut i = 0usize;
+    while i < FBPA_COUNT {
+        if (enabled_mask & (1u16 << i)) != 0 {
+            out |= 0b11u32 << (i * 2);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions (32 subpartitions).
 /// GV100 FBPA hardware ECC counters are 16-bit saturating (`& 0xffff`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FbpaEccSnapshot {
     pub total_sbe: u64,
     pub total_dbe: u64,
-    pub per_fbpa_sbe: [u16; FBPA_COUNT],
-    pub per_fbpa_dbe: [u16; FBPA_COUNT],
+    /// Per-subpartition raw SEC counters (`slot = fbpa * 2 + subp`), valid iff bit `slot` is
+    /// set in [`Self::valid_subp_sbe_mask`].
+    pub subp_sbe: [u16; FBPA_ECC_COUNTER_SLOTS],
+    /// Per-subpartition raw DED counters (`slot = fbpa * 2 + subp`), valid iff bit `slot` is
+    /// set in [`Self::valid_subp_dbe_mask`].
+    pub subp_dbe: [u16; FBPA_ECC_COUNTER_SLOTS],
     pub valid_partitions: u32,
+    /// Bit `fbpa * 2 + subp` is set iff that subpartition's SEC counter read cleanly.
+    pub valid_subp_sbe_mask: u32,
+    /// Bit `fbpa * 2 + subp` is set iff that subpartition's DED counter read cleanly.
+    pub valid_subp_dbe_mask: u32,
+    /// Enabled FBPA partition mask targeted by this poll (bit `i` = FBPA `i`), or `0` for a
+    /// private unknown-mask observation.
+    pub enabled_mask: u16,
+    /// Bit `i` is set iff both subpartitions of FBPA `i` had SEC read cleanly.
+    pub valid_sbe_mask: u16,
+    /// Bit `i` is set iff both subpartitions of FBPA `i` had DED read cleanly.
+    pub valid_dbe_mask: u16,
 }
 
 impl FbpaEccSnapshot {
@@ -720,65 +784,336 @@ impl FbpaEccSnapshot {
         Self {
             total_sbe: 0,
             total_dbe: 0,
-            per_fbpa_sbe: [0; FBPA_COUNT],
-            per_fbpa_dbe: [0; FBPA_COUNT],
+            subp_sbe: [0; FBPA_ECC_COUNTER_SLOTS],
+            subp_dbe: [0; FBPA_ECC_COUNTER_SLOTS],
             valid_partitions: 0,
+            valid_subp_sbe_mask: 0,
+            valid_subp_dbe_mask: 0,
+            enabled_mask: 0,
+            valid_sbe_mask: 0,
+            valid_dbe_mask: 0,
+        }
+    }
+
+    /// Resets all fields in place without emitting `memset`.
+    pub fn clear(&mut self) {
+        self.total_sbe = 0;
+        self.total_dbe = 0;
+        let mut i = 0usize;
+        while i < FBPA_ECC_COUNTER_SLOTS {
+            self.subp_sbe[i] = core::hint::black_box(0);
+            self.subp_dbe[i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.valid_partitions = 0;
+        self.valid_subp_sbe_mask = 0;
+        self.valid_subp_dbe_mask = 0;
+        self.enabled_mask = 0;
+        self.valid_sbe_mask = 0;
+        self.valid_dbe_mask = 0;
+    }
+
+    /// Sums both subpartitions' SEC counts for FBPA `part` as `u32` (never saturating at
+    /// `u16::MAX`) when both read cleanly, else `0`.
+    #[inline]
+    pub fn per_fbpa_sbe(&self, part: usize) -> u32 {
+        if part >= FBPA_COUNT || (self.valid_sbe_mask & (1u16 << part)) == 0 {
+            return 0;
+        }
+        u32::from(self.subp_sbe[part * 2]) + u32::from(self.subp_sbe[part * 2 + 1])
+    }
+
+    /// Sums both subpartitions' DED counts for FBPA `part` as `u32` (never saturating at
+    /// `u16::MAX`) when both read cleanly, else `0`.
+    #[inline]
+    pub fn per_fbpa_dbe(&self, part: usize) -> u32 {
+        if part >= FBPA_COUNT || (self.valid_dbe_mask & (1u16 << part)) == 0 {
+            return 0;
+        }
+        u32::from(self.subp_dbe[part * 2]) + u32::from(self.subp_dbe[part * 2 + 1])
+    }
+
+    /// Bit `i` is set iff both subpartitions of FBPA `i` had both SEC and DED read cleanly.
+    #[inline]
+    pub const fn complete_fbpa_mask(&self) -> u16 {
+        self.valid_sbe_mask & self.valid_dbe_mask
+    }
+}
+
+/// Polls enabled GV100 FBPA ECC partitions across both subpartitions into `out`, invoking
+/// `on_subp` with independent SEC and DED read results `(fbpa, subp, sec, ded)` whenever at
+/// least one counter read succeeds. Every readable subpartition value is stored individually
+/// in `out.subp_sbe` / `out.subp_dbe` with its bit set in `out.valid_subp_sbe_mask` /
+/// `out.valid_subp_dbe_mask`; partition-level `valid_sbe_mask` / `valid_dbe_mask` are set
+/// only when both subpartitions of that partition read cleanly.
+fn poll_gv100_fbpa_ecc_into(
+    io: &mut impl RegisterIo,
+    enabled_mask: u16,
+    out: &mut FbpaEccSnapshot,
+    mut on_subp: impl FnMut(usize, usize, Option<u16>, Option<u16>),
+) {
+    out.clear();
+    out.enabled_mask = enabled_mask;
+    for i in 0..FBPA_COUNT {
+        if (enabled_mask & (1u16 << i)) == 0 {
+            continue;
+        }
+        let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
+        let mut sbe_ok_subps = 0u32;
+        let mut dbe_ok_subps = 0u32;
+        let mut part_sbe = 0u32;
+        let mut part_dbe = 0u32;
+        for s in 0..FBPA_ECC_SUBPARTITIONS {
+            let subp = s * FBPA_ECC_SUBP_STRIDE;
+            let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
+                continue;
+            };
+            if is_bus_error(status) {
+                continue;
+            }
+            // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
+            let subp_sbe = io
+                .read32(base + FBPA_ECC_SEC_COUNT_OFF + subp)
+                .ok()
+                .filter(|&w| !is_bus_error(w))
+                .map(|w| (w & 0xffff) as u16);
+            let subp_dbe = io
+                .read32(base + FBPA_ECC_DED_COUNT_OFF + subp)
+                .ok()
+                .filter(|&w| !is_bus_error(w))
+                .map(|w| (w & 0xffff) as u16);
+            let slot = i * (FBPA_ECC_SUBPARTITIONS as usize) + (s as usize);
+            let slot_bit = 1u32 << slot;
+            if subp_sbe.is_some() || subp_dbe.is_some() {
+                on_subp(i, s as usize, subp_sbe, subp_dbe);
+            }
+            if let Some(sbe) = subp_sbe {
+                out.subp_sbe[slot] = core::hint::black_box(sbe);
+                out.valid_subp_sbe_mask |= slot_bit;
+                sbe_ok_subps += 1;
+                part_sbe = part_sbe.saturating_add(u32::from(sbe));
+            }
+            if let Some(dbe) = subp_dbe {
+                out.subp_dbe[slot] = core::hint::black_box(dbe);
+                out.valid_subp_dbe_mask |= slot_bit;
+                dbe_ok_subps += 1;
+                part_dbe = part_dbe.saturating_add(u32::from(dbe));
+            }
+        }
+        let sbe_valid = sbe_ok_subps == FBPA_ECC_SUBPARTITIONS;
+        let dbe_valid = dbe_ok_subps == FBPA_ECC_SUBPARTITIONS;
+        if sbe_valid {
+            out.valid_sbe_mask |= 1u16 << i;
+            out.total_sbe = out.total_sbe.saturating_add(u64::from(part_sbe));
+        }
+        if dbe_valid {
+            out.valid_dbe_mask |= 1u16 << i;
+            out.total_dbe = out.total_dbe.saturating_add(u64::from(part_dbe));
+        }
+        if sbe_valid && dbe_valid {
+            out.valid_partitions += 1;
         }
     }
 }
 
-#[inline]
-fn is_valid_bar0_word(v: u32) -> bool {
-    v != 0xffff_ffff && (v >> 20) != 0xbad
+/// Polls enabled GV100 FBPA ECC partitions across both subpartitions
+/// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
+/// Partitions with bit `i` clear in `enabled_mask` (e.g. TITAN V / CMP 100-210's 4 floorswept
+/// FBPAs) are never touched; any remaining `0xbadf` partitions are skipped safely.
+pub fn poll_gv100_fbpa_ecc_masked(io: &mut impl RegisterIo, enabled_mask: u16) -> FbpaEccSnapshot {
+    let mut snap = FbpaEccSnapshot::zero();
+    poll_gv100_fbpa_ecc_into(io, enabled_mask, &mut snap, |_, _, _, _| {});
+    snap
+}
+
+/// Per-counter GV100 FBPA DRAM ECC delta tracker across polls.
+///
+/// Tracks validity (`sbe_baselined_mask`, `dbe_baselined_mask`, bit `fbpa * 2 + subp`) and
+/// previous counts independently for each of the 32 hardware SEC and 32 hardware DED counters:
+/// - during the startup baseline poll (`signal_on_delta == false`), each readable counter
+///   records its baseline silently;
+/// - during runtime (`signal_on_delta == true`), any counter without a startup baseline
+///   absorbs a zero reading silently and conservatively surfaces any nonzero reading as an
+///   ECC error (preserving backoff across total startup failure, staggered counter recovery,
+///   or partial startup polls where the driver cannot distinguish a post-startup error from
+///   a historical sticky count);
+/// - once a counter is baselined, a transient read failure preserves only that counter's
+///   baseline while any readable baselined counter (including the sibling SEC/DED register
+///   in the same subpartition) still signals on `cur > prev` (`EccDbe` over `EccSbe`);
+/// - an external counter drop (`cur < prev`) re-baselines without signaling so later increments
+///   are caught.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct FbpaEccDeltaTracker {
+    sbe_baselined_mask: u32,
+    dbe_baselined_mask: u32,
+    prev_sbe: [u16; FBPA_ECC_COUNTER_SLOTS],
+    prev_dbe: [u16; FBPA_ECC_COUNTER_SLOTS],
+}
+
+impl Default for FbpaEccDeltaTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FbpaEccDeltaTracker {
+    pub const fn new() -> Self {
+        Self {
+            sbe_baselined_mask: 0,
+            dbe_baselined_mask: 0,
+            prev_sbe: [0; FBPA_ECC_COUNTER_SLOTS],
+            prev_dbe: [0; FBPA_ECC_COUNTER_SLOTS],
+        }
+    }
+
+    /// Clears all per-counter baselines.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.sbe_baselined_mask = 0;
+        self.dbe_baselined_mask = 0;
+    }
+
+    #[inline]
+    fn observe_counter(
+        mask: &mut u32,
+        prev: &mut [u16; FBPA_ECC_COUNTER_SLOTS],
+        slot: usize,
+        val: u16,
+        signal_on_delta: bool,
+    ) -> bool {
+        let bit = 1u32 << slot;
+        let triggered = if (*mask & bit) != 0 {
+            signal_on_delta && val > prev[slot]
+        } else {
+            *mask |= bit;
+            // Counter was not baselined at startup: absorb a zero first runtime sample
+            // silently and conservatively trigger backoff on any nonzero reading.
+            signal_on_delta && val > 0
+        };
+        prev[slot] = val;
+        triggered
+    }
+
+    /// Polls enabled GV100 FBPA partitions into `out`, updating per-counter baselines and
+    /// returning any genuine backoff trigger (`EccDbe` takes precedence over `EccSbe`).
+    pub fn poll_masked_into(
+        &mut self,
+        io: &mut impl RegisterIo,
+        enabled_mask: u16,
+        signal_on_delta: bool,
+        out: &mut FbpaEccSnapshot,
+    ) -> Option<HbmBackoffReason> {
+        let mut saw_sbe = false;
+        let mut saw_dbe = false;
+        poll_gv100_fbpa_ecc_into(io, enabled_mask, out, |i, s, sbe, dbe| {
+            let slot = i * (FBPA_ECC_SUBPARTITIONS as usize) + s;
+            if let Some(v) = sbe
+                && Self::observe_counter(
+                    &mut self.sbe_baselined_mask,
+                    &mut self.prev_sbe,
+                    slot,
+                    v,
+                    signal_on_delta,
+                )
+            {
+                saw_sbe = true;
+            }
+            if let Some(v) = dbe
+                && Self::observe_counter(
+                    &mut self.dbe_baselined_mask,
+                    &mut self.prev_dbe,
+                    slot,
+                    v,
+                    signal_on_delta,
+                )
+            {
+                saw_dbe = true;
+            }
+        });
+        if saw_dbe {
+            Some(HbmBackoffReason::EccDbe)
+        } else if saw_sbe {
+            Some(HbmBackoffReason::EccSbe)
+        } else {
+            None
+        }
+    }
+
+    /// Polls enabled GV100 FBPA partitions, updating per-counter baselines and returning the
+    /// raw snapshot along with any genuine backoff trigger (`EccDbe` takes precedence over
+    /// `EccSbe`).
+    pub fn poll_masked(
+        &mut self,
+        io: &mut impl RegisterIo,
+        enabled_mask: u16,
+        signal_on_delta: bool,
+    ) -> (FbpaEccSnapshot, Option<HbmBackoffReason>) {
+        let mut snap = FbpaEccSnapshot::zero();
+        let reason = self.poll_masked_into(io, enabled_mask, signal_on_delta, &mut snap);
+        (snap, reason)
+    }
+
+    /// Polls ECC counters for both HBM backoff and RM telemetry into caller-owned `out`,
+    /// returning `(has_snapshot, backoff_reason)`.
+    ///
+    /// When `known_mask` is `Some(mask)` (`mask != 0`), polls only enabled partitions and
+    /// returns `has_snapshot = true`. When `known_mask` is `None` (or `Some(0)`, because the
+    /// enabled-FBPA fuse read failed), still polls all 16 slots (`u16::MAX`, skipping `0xbadf`
+    /// floorswept partitions) so counter-driven HBM backoff stays active, and returns a
+    /// private snapshot marked `enabled_mask == 0` (`valid_partitions == 0`, `total_sbe == 0`,
+    /// `total_dbe == 0`, `valid_sbe_mask == 0`, `valid_dbe_mask == 0`) whenever at least one
+    /// subpartition counter was readable so RM can privately retain startup baselines and
+    /// observe runtime counter zeroes/drops per subpartition while keeping public DRAM
+    /// telemetry unavailable until the enabled partition mask is confirmed.
+    pub fn poll_for_telemetry_into(
+        &mut self,
+        io: &mut impl RegisterIo,
+        known_mask: Option<u16>,
+        signal_on_delta: bool,
+        out: &mut FbpaEccSnapshot,
+    ) -> (bool, Option<HbmBackoffReason>) {
+        match known_mask.filter(|&m| m != 0) {
+            Some(mask) => {
+                let reason = self.poll_masked_into(io, mask, signal_on_delta, out);
+                (true, reason)
+            }
+            None => {
+                let reason = self.poll_masked_into(io, u16::MAX, signal_on_delta, out);
+                if (out.valid_subp_sbe_mask | out.valid_subp_dbe_mask) != 0 {
+                    out.enabled_mask = 0;
+                    out.valid_partitions = 0;
+                    out.valid_sbe_mask = 0;
+                    out.valid_dbe_mask = 0;
+                    out.total_sbe = 0;
+                    out.total_dbe = 0;
+                    (true, reason)
+                } else {
+                    (false, reason)
+                }
+            }
+        }
+    }
+
+    /// Convenience value-returning wrapper over [`Self::poll_for_telemetry_into`].
+    pub fn poll_for_telemetry(
+        &mut self,
+        io: &mut impl RegisterIo,
+        known_mask: Option<u16>,
+        signal_on_delta: bool,
+    ) -> (Option<FbpaEccSnapshot>, Option<HbmBackoffReason>) {
+        let mut snap = FbpaEccSnapshot::zero();
+        let (has_snap, reason) =
+            self.poll_for_telemetry_into(io, known_mask, signal_on_delta, &mut snap);
+        (has_snap.then_some(snap), reason)
+    }
 }
 
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
 /// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
 /// Floorswept or `0xbadf` partitions are skipped safely.
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
-    let mut snap = FbpaEccSnapshot {
-        total_sbe: 0,
-        total_dbe: 0,
-        per_fbpa_sbe: [core::hint::black_box(0u16); FBPA_COUNT],
-        per_fbpa_dbe: [core::hint::black_box(0u16); FBPA_COUNT],
-        valid_partitions: 0,
-    };
-    for i in 0..FBPA_COUNT {
-        let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
-        let mut part_valid = false;
-        let mut part_sbe = 0u16;
-        let mut part_dbe = 0u16;
-        for s in 0..FBPA_ECC_SUBPARTITIONS {
-            let subp = s * FBPA_ECC_SUBP_STRIDE;
-            let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
-                continue;
-            };
-            if !is_valid_bar0_word(status) {
-                continue;
-            }
-            let Ok(sec) = io.read32(base + FBPA_ECC_SEC_COUNT_OFF + subp) else {
-                continue;
-            };
-            let Ok(ded) = io.read32(base + FBPA_ECC_DED_COUNT_OFF + subp) else {
-                continue;
-            };
-            if !is_valid_bar0_word(sec) || !is_valid_bar0_word(ded) {
-                continue;
-            }
-            part_valid = true;
-            // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
-            part_sbe = part_sbe.saturating_add((sec & 0xffff) as u16);
-            part_dbe = part_dbe.saturating_add((ded & 0xffff) as u16);
-        }
-        if part_valid {
-            snap.per_fbpa_sbe[i] = part_sbe;
-            snap.per_fbpa_dbe[i] = part_dbe;
-            snap.total_sbe = snap.total_sbe.saturating_add(u64::from(part_sbe));
-            snap.total_dbe = snap.total_dbe.saturating_add(u64::from(part_dbe));
-            snap.valid_partitions += 1;
-        }
-    }
-    snap
+    poll_gv100_fbpa_ecc_masked(io, u16::MAX)
 }
 
 /// Lifecycle state of an [`HbmSession`]. Any state other than [`HbmSessionState::Ready`]
@@ -874,11 +1209,12 @@ impl HbmSession {
                 );
             }
         };
-        let mut backoff = HbmAutoBackoff::new(base.ndiv());
+        let mut backoff = HbmAutoBackoff::with_baseline(base.ndiv(), base.ndiv());
         backoff.user_ndiv = target_ndiv;
         let (st, fault) = unlock_gv100_hbm_noted(io, target_ndiv, &mut delay_us);
         match st {
             HbmUnlockStatus::Unlocked { from, to, .. } => {
+                backoff.baseline_ndiv = from.ndiv();
                 backoff.active_ndiv = to.ndiv();
                 (
                     Self {
@@ -1068,6 +1404,13 @@ impl HbmSession {
         st
     }
 
+    #[inline]
+    fn sync_baseline(&mut self) {
+        if let Some(base) = self.baseline {
+            self.backoff.baseline_ndiv = base.ndiv();
+        }
+    }
+
     /// Steps down one rung on instability (CE timeout / ECC error / RC fault).
     pub fn on_instability(
         &mut self,
@@ -1077,6 +1420,7 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
+        self.sync_baseline();
         let next = self.backoff.on_instability()?;
         Some(self.step_to(io, next, delay_us))
     }
@@ -1092,14 +1436,8 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        let mut target = self.backoff.on_user_request(requested_ndiv)?;
-        if requested_ndiv == 0 {
-            if let Some(base) = self.baseline {
-                target = base.ndiv();
-                self.backoff.ceiling_ndiv = target;
-                self.backoff.active_ndiv = target;
-            }
-        }
+        self.sync_baseline();
+        let target = self.backoff.on_user_request(requested_ndiv)?;
         Some(self.step_to(io, target, delay_us))
     }
 
@@ -1114,18 +1452,7 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        if requested_ndiv == 0 {
-            if let Some(base) = self.baseline {
-                self.backoff.user_ndiv = 0;
-                let target = base.ndiv();
-                self.backoff.ceiling_ndiv = target;
-                if target == self.backoff.active_ndiv {
-                    return None;
-                }
-                self.backoff.active_ndiv = target;
-                return Some(self.step_to(io, target, delay_us));
-            }
-        }
+        self.sync_baseline();
         let target = self.backoff.on_user_write(requested_ndiv)?;
         Some(self.step_to(io, target, delay_us))
     }
@@ -1620,33 +1947,27 @@ fn program_coeff_for_profile(
         return None;
     }
     let mut elapsed_us = 0u32;
-    let mut polls = 0u32;
-    while polls < LOCK_TIMEOUT_POLLS {
-        let mut all_locked = true;
-        let mut idx = 0usize;
-        while idx < profile.sites.len() {
-            let site = profile.sites[idx];
-            match safe_read(io, profile.site_cfg(site)) {
-                Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
-                _ => {
-                    all_locked = false;
-                    break;
+    super::bar0_poll::poll_until_checked(
+        LOCK_TIMEOUT_POLLS,
+        LOCK_POLL_US,
+        || {
+            for &site in profile.sites {
+                match safe_read(io, profile.site_cfg(site)) {
+                    Some(cfg) if (cfg & CFG_PLL_LOCK) != 0 => {}
+                    _ => return Ok(0),
                 }
             }
-            idx += 1;
-        }
-        if all_locked {
-            let confirmed = survey_hbm_for_profile(io, profile)?;
-            if confirmed == coeff {
-                return Some(elapsed_us);
-            }
-            return None;
-        }
-        delay_us(LOCK_POLL_US);
-        elapsed_us = elapsed_us.saturating_add(LOCK_POLL_US);
-        polls += 1;
-    }
-    None
+            Ok(1)
+        },
+        |locked| locked != 0,
+        |us| {
+            delay_us(us);
+            elapsed_us = elapsed_us.saturating_add(us);
+        },
+    )
+    .ok()?;
+    let confirmed = survey_hbm_for_profile(io, profile)?;
+    (confirmed == coeff).then_some(elapsed_us)
 }
 
 /// Programs a GP100 / GV100 / GA100 HBM PLL to an exact `target_ndiv` (clamped to the
@@ -2954,56 +3275,322 @@ mod tests {
         assert_eq!(FBPA_ECC_STATUS_OFF, 0x0478);
         assert_eq!(FBPA_ECC_SEC_COUNT_OFF, 0x0480);
         assert_eq!(FBPA_ECC_DED_COUNT_OFF, 0x0488);
-        struct MockEcc {
-            sbe: [[u32; 2]; FBPA_COUNT],
-            dbe: [[u32; 2]; FBPA_COUNT],
-            floorswept_mask: u16,
+        let mut mock_ecc = crate::gpu::test_mmio::MockBar0::new();
+        for part in 0..FBPA_COUNT {
+            let st = if part == 15 { 0xbadf_5040 } else { 0x0000_0002 };
+            mock_ecc
+                .set(ecc_reg(part, FBPA_ECC_STATUS_OFF, 0), st)
+                .set(ecc_reg(part, FBPA_ECC_STATUS_OFF, 1), st);
         }
-        impl RegisterIo for MockEcc {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                if offset >= FBPA_ECC_BASE {
-                    let idx = ((offset - FBPA_ECC_BASE) / FBPA_ECC_STRIDE) as usize;
-                    let reg = (offset - FBPA_ECC_BASE) % FBPA_ECC_STRIDE;
-                    if idx < FBPA_COUNT {
-                        if (self.floorswept_mask & (1u16 << idx)) != 0 {
-                            return Ok(0xbadf_5040);
-                        }
-                        return Ok(match reg {
-                            0x0478 | 0x047c => 0x0000_0002,
-                            0x0480 => self.sbe[idx][0],
-                            0x0484 => self.sbe[idx][1],
-                            0x0488 => self.dbe[idx][0],
-                            0x048c => self.dbe[idx][1],
-                            _ => 0,
-                        });
-                    }
-                }
-                Ok(0)
-            }
-            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
-                Ok(())
-            }
-        }
-        let mut mock_ecc = MockEcc {
-            sbe: [[0; 2]; FBPA_COUNT],
-            dbe: [[0; 2]; FBPA_COUNT],
-            floorswept_mask: 1u16 << 15,
-        };
-        mock_ecc.sbe[0][0] = 3;
-        mock_ecc.sbe[6][0] = 137;
-        mock_ecc.sbe[6][1] = 2;
-        mock_ecc.sbe[7][0] = 5;
-        mock_ecc.dbe[7][1] = 1;
-        mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
+        mock_ecc
+            .set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 0), 3)
+            .set(ecc_reg(6, FBPA_ECC_SEC_COUNT_OFF, 0), 137)
+            .set(ecc_reg(6, FBPA_ECC_SEC_COUNT_OFF, 1), 2)
+            .set(ecc_reg(7, FBPA_ECC_SEC_COUNT_OFF, 0), 5)
+            .set(ecc_reg(7, FBPA_ECC_DED_COUNT_OFF, 1), 1)
+            .set(ecc_reg(15, FBPA_ECC_SEC_COUNT_OFF, 0), 99); // floorswept -> ignored
         let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
         assert_eq!(snap.valid_partitions, 15);
         assert_eq!(snap.total_sbe, 147);
         assert_eq!(snap.total_dbe, 1);
-        assert_eq!(snap.per_fbpa_sbe[0], 3);
-        assert_eq!(snap.per_fbpa_sbe[6], 139);
-        assert_eq!(snap.per_fbpa_sbe[7], 5);
-        assert_eq!(snap.per_fbpa_dbe[7], 1);
-        assert_eq!(snap.per_fbpa_sbe[15], 0);
+        assert_eq!(snap.per_fbpa_sbe(0), 3);
+        assert_eq!(snap.per_fbpa_sbe(6), 139);
+        assert_eq!(snap.per_fbpa_sbe(7), 5);
+        assert_eq!(snap.per_fbpa_dbe(7), 1);
+        assert_eq!(snap.per_fbpa_sbe(15), 0);
+    }
+
+    fn ecc_reg(part: usize, off: u32, subp: usize) -> u32 {
+        FBPA_ECC_BASE + (part as u32) * FBPA_ECC_STRIDE + off + (subp as u32) * FBPA_ECC_SUBP_STRIDE
+    }
+
+    fn set_ecc_status_unreadable(bar0: &mut crate::gpu::test_mmio::MockBar0, mask: u32) {
+        for part in 0..FBPA_COUNT {
+            for subp in 0..2 {
+                let bad = (mask & (1u32 << (part * 2 + subp))) != 0;
+                bar0.set(
+                    ecc_reg(part, FBPA_ECC_STATUS_OFF, subp),
+                    if bad { 0xbadf_5040 } else { 0 },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn baseline_aware_hbm_backoff_and_masked_fbpa_ecc_polling() {
+        // Quadro GV100 / TITAN V stock NDIV = 63 (850.5 MHz): backoff must step all the way
+        // down to 63 rather than stranding the card overclocked at 65 (877.5 MHz).
+        let mut backoff = HbmAutoBackoff::with_baseline(82, 63);
+        assert_eq!(backoff.on_instability(), Some(78));
+        assert_eq!(backoff.on_instability(), Some(74));
+        assert_eq!(backoff.on_instability(), Some(70));
+        assert_eq!(backoff.on_instability(), Some(67));
+        assert_eq!(backoff.on_instability(), Some(65));
+        assert_eq!(backoff.on_instability(), Some(63));
+        assert_eq!(backoff.on_instability(), None);
+        assert_eq!(backoff.backoff_count, 6);
+        assert_eq!(backoff.on_user_write(70), Some(70));
+        assert_eq!(backoff.on_user_write(0), Some(63));
+        assert_eq!(backoff.on_user_write(0), None);
+
+        // Elevated startup baseline (e.g. V100S NDIV = 82): preserve automatic downward
+        // backoff to STOCK_V100_NDIV (65) on instability while restoring 82 on user write 0.
+        let mut v100s = HbmAutoBackoff::with_baseline(82, 82);
+        assert_eq!(v100s.on_instability(), Some(78));
+        assert_eq!(v100s.on_instability(), Some(74));
+        assert_eq!(v100s.on_instability(), Some(70));
+        assert_eq!(v100s.on_instability(), Some(67));
+        assert_eq!(v100s.on_instability(), Some(65));
+        assert_eq!(v100s.on_instability(), None);
+        assert_eq!(v100s.active_ndiv, 65);
+        assert_eq!(v100s.on_user_write(0), Some(82));
+        assert_eq!(v100s.active_ndiv, 82);
+
+        // HbmSession on a 12-FBPA card starting at NDIV=63 steps back to 63 on instability
+        // and on writing 0 from 65.
+        let mut gpu = MockGv100::new(63);
+        gpu.fbio_fuse = 0x000f;
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 70, |_| {});
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 70));
+        assert_eq!(sess.backoff.baseline_ndiv, 63);
+        assert!(matches!(
+            sess.on_instability(&mut gpu, |_| {}),
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 67
+        ));
+        assert!(matches!(
+            sess.on_instability(&mut gpu, |_| {}),
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 65
+        ));
+        assert!(matches!(
+            sess.on_user_request(&mut gpu, 0, |_| {}),
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 63
+        ));
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+
+        // Masked ECC poll must never issue BAR0 reads to floorswept/disabled partitions (0..4).
+        let mut strict = crate::gpu::test_mmio::MockBar0::new();
+        strict.set(ecc_reg(4, FBPA_ECC_SEC_COUNT_OFF, 0), 7);
+        let snap = poll_gv100_fbpa_ecc_masked(&mut strict, 0xfff0);
+        assert_eq!(snap.valid_partitions, 12);
+        assert_eq!(snap.total_sbe, 7);
+        assert_eq!(snap.per_fbpa_sbe(4), 7);
+        assert_eq!(strict.reads.len(), 12 * 2 * 3);
+        assert!(strict.reads.iter().all(|&off| {
+            let part = ((off - FBPA_ECC_BASE) / FBPA_ECC_STRIDE) as usize;
+            (0xfff0u16 & (1u16 << part)) != 0
+        }));
+
+        // `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`) decoder.
+        assert_eq!(fbpa_ecc_enabled_from_control(0x0000_0000), Some(false));
+        assert_eq!(fbpa_ecc_enabled_from_control(0x0000_0001), Some(true));
+        assert_eq!(fbpa_ecc_enabled_from_control(0xbadf_0001), None);
+        assert_eq!(fbpa_ecc_enabled_from_control(u32::MAX), None);
+    }
+
+    #[test]
+    fn fbpa_ecc_delta_tracker_handles_partial_reads_and_baselines() {
+        use crate::gpu::test_mmio::MockBar0;
+
+        // 1. Partial startup poll: FBPA 0 subp 0 is baselined silently at startup (even with
+        //    sticky dbe=5), while FBPA 0 subp 1 and FBPA 1 are unreadable.
+        //    - When an unbaselined slot recovers at runtime with 0 (FBPA 1 subp 1), it
+        //      establishes baseline 0 silently.
+        //    - When an unbaselined slot recovers at runtime with a nonzero count (FBPA 1 subp 0
+        //      dbe=1, FBPA 0 subp 1 sbe=3/dbe=1), it conservatively signals EccDbe once and
+        //      baselines the slot so an unchanged subsequent poll does not re-trigger.
+        let mut io = MockBar0::new();
+        set_ecc_status_unreadable(&mut io, (1u32 << 1) | (1u32 << 2) | (1u32 << 3));
+        io.set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 0), 5)
+            .set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 3)
+            .set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 1), 1)
+            .set(ecc_reg(1, FBPA_ECC_DED_COUNT_OFF, 0), 1);
+
+        let mut tracker = FbpaEccDeltaTracker::new();
+        let (snap0, r0) = tracker.poll_masked(&mut io, 0x0003, false);
+        assert_eq!(r0, None);
+        // FBPA 0 subp 1 failed, so neither partition had all counters read cleanly.
+        assert_eq!(snap0.valid_partitions, 0);
+        assert_eq!(snap0.valid_sbe_mask, 0);
+        assert_eq!(snap0.valid_dbe_mask, 0);
+        assert_eq!(snap0.total_dbe, 0);
+
+        // Recover only FBPA 1 subpartition 1 at zero: silent baseline.
+        set_ecc_status_unreadable(&mut io, (1u32 << 1) | (1u32 << 2));
+        let (_, r0b) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r0b, None);
+
+        // Recover FBPA 1 subpartition 0 (dbe=1) and FBPA 0 subpartition 1 (sbe=3, dbe=1):
+        // conservatively triggers EccDbe once, then stays quiet when unchanged.
+        set_ecc_status_unreadable(&mut io, 0);
+        let (snap1, r1) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r1, Some(HbmBackoffReason::EccDbe));
+        assert_eq!(snap1.valid_partitions, 2);
+        assert_eq!(snap1.valid_sbe_mask, 0x0003);
+        assert_eq!(snap1.valid_dbe_mask, 0x0003);
+        assert_eq!(snap1.total_dbe, 7);
+        let (_, r1_steady) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r1_steady, None);
+
+        // 2. Subsequent genuine DBE increase on FBPA 1 signals EccDbe, even while previously
+        //    baselined FBPA 0 subpartition 0 (dbe=5) fails transiently (which previously masked
+        //    the aggregate total from 7 down to 2).
+        set_ecc_status_unreadable(&mut io, 1u32 << 0);
+        io.set(ecc_reg(1, FBPA_ECC_DED_COUNT_OFF, 0), 2);
+        let (_, r2) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r2, Some(HbmBackoffReason::EccDbe));
+
+        // 3. FBPA 0 subpartition 0 recovers at its unchanged historical dbe=5: its preserved
+        //    baseline prevents a spurious trigger.
+        set_ecc_status_unreadable(&mut io, 0);
+        let (_, r3) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r3, None);
+
+        // 4. Separate SEC/DED read validity within the SAME subpartition:
+        //    a) SEC rises 3 -> 4 on FBPA 0 subpartition 1 while its DED read fails -> still
+        //       signals EccSbe, propagates SEC valid (`valid_sbe_mask` bit 0 set) while
+        //       marking DED invalid (`valid_dbe_mask` bit 0 clear, `complete_fbpa_mask` bit 0
+        //       clear, `valid_partitions == 1`).
+        io.set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 1), 0xbadf_5040)
+            .set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 4);
+        let (snap4, r4) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r4, Some(HbmBackoffReason::EccSbe));
+        assert_eq!(snap4.valid_sbe_mask, 0x0003);
+        assert_eq!(snap4.valid_dbe_mask, 0x0002);
+        assert_eq!(snap4.complete_fbpa_mask(), 0x0002);
+        assert_eq!(snap4.valid_partitions, 1);
+        assert_eq!(snap4.per_fbpa_sbe(0), 4);
+        assert_eq!(snap4.per_fbpa_dbe(0), 0);
+        //    b) DED rises 1 -> 2 on FBPA 0 subpartition 1 while its SEC read fails -> still
+        //       signals EccDbe and preserves SEC baseline (=4).
+        io.set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 1), 2)
+            .set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 0xbadf_5040);
+        let (snap4b, r4b) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r4b, Some(HbmBackoffReason::EccDbe));
+        assert_eq!(snap4b.valid_sbe_mask, 0x0002);
+        assert_eq!(snap4b.valid_dbe_mask, 0x0003);
+        assert_eq!(snap4b.complete_fbpa_mask(), 0x0002);
+        assert_eq!(snap4b.valid_partitions, 1);
+        //    c) SEC recovers unchanged at 4 -> preserved baseline does not re-signal.
+        io.set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 4);
+        let (_, r4c) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r4c, None);
+
+        // 5. Simultaneous SBE + DBE increase prefers EccDbe and updates both baselines so the
+        //    next unchanged poll does not re-trigger SBE.
+        io.set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 5)
+            .set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 0), 6);
+        let (_, r5) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r5, Some(HbmBackoffReason::EccDbe));
+        let (_, r6) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r6, None);
+
+        // 6. All-fail poll preserves baselines; external counter reset drops baseline cleanly so
+        //    the next increment signals.
+        set_ecc_status_unreadable(&mut io, 0x000f);
+        let (snap_fail, r7) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(snap_fail.valid_partitions, 0);
+        assert_eq!(r7, None);
+        set_ecc_status_unreadable(&mut io, 0);
+        io.set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 0);
+        let (_, r8) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r8, None);
+        io.set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 1);
+        let (_, r9) = tracker.poll_masked(&mut io, 0x0003, true);
+        assert_eq!(r9, Some(HbmBackoffReason::EccSbe));
+        assert!(io.reads.iter().all(|&off| {
+            let part = ((off - FBPA_ECC_BASE) / FBPA_ECC_STRIDE) as usize;
+            (0x0003u16 & (1u16 << part)) != 0
+        }));
+
+        // 7. Total startup ECC poll failure (`valid_partitions == 0`) with staggered counter
+        //    recovery across separate runtime polls:
+        //    - Poll 1 recovers FBPA 0 at zero (silent);
+        //    - Poll 2 recovers FBPA 1 at DBE=1 (must STILL signal EccDbe, not get swallowed
+        //      by poll 1's zero reading on FBPA 0);
+        //    - Poll 3 unchanged stays silent.
+        let mut total_fail_io = MockBar0::new();
+        set_ecc_status_unreadable(&mut total_fail_io, 0x000f);
+        let mut t_stagger = FbpaEccDeltaTracker::new();
+        let (s_init, r_init) = t_stagger.poll_masked(&mut total_fail_io, 0x0003, false);
+        assert_eq!(s_init.valid_partitions, 0);
+        assert_eq!(r_init, None);
+        // Poll 1: only FBPA 0 becomes readable at zero.
+        set_ecc_status_unreadable(&mut total_fail_io, (1u32 << 2) | (1u32 << 3));
+        let (_, r_st1) = t_stagger.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_st1, None);
+        // Poll 2: FBPA 1 becomes readable with DBE=1.
+        set_ecc_status_unreadable(&mut total_fail_io, 0);
+        total_fail_io.set(ecc_reg(1, FBPA_ECC_DED_COUNT_OFF, 0), 1);
+        let (_, r_st2) = t_stagger.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_st2, Some(HbmBackoffReason::EccDbe));
+        // Poll 3: unchanged does not re-trigger.
+        let (_, r_st3) = t_stagger.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_st3, None);
+
+        // 8. Total startup failure followed by simultaneous recovery with FBPA 0 = (0, 0) and
+        //    FBPA 1 = (0, 1) signals EccDbe, while an all-zero recovery absorbs silently and
+        //    still catches later increments.
+        let mut t_fail = FbpaEccDeltaTracker::new();
+        set_ecc_status_unreadable(&mut total_fail_io, 0x000f);
+        let (_, r_f0) = t_fail.poll_masked(&mut total_fail_io, 0x0003, false);
+        assert_eq!(r_f0, None);
+        set_ecc_status_unreadable(&mut total_fail_io, 0);
+        let (_, r_f1) = t_fail.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_f1, Some(HbmBackoffReason::EccDbe));
+        let (_, r_f2) = t_fail.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_f2, None);
+
+        let mut t_zero = FbpaEccDeltaTracker::new();
+        set_ecc_status_unreadable(&mut total_fail_io, 0x000f);
+        total_fail_io.set(ecc_reg(1, FBPA_ECC_DED_COUNT_OFF, 0), 0);
+        let (_, r_z0) = t_zero.poll_masked(&mut total_fail_io, 0x0003, false);
+        assert_eq!(r_z0, None);
+        set_ecc_status_unreadable(&mut total_fail_io, 0);
+        let (_, r_z1) = t_zero.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_z1, None);
+        total_fail_io.set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 0), 1);
+        let (_, r_z2) = t_zero.poll_masked(&mut total_fail_io, 0x0003, true);
+        assert_eq!(r_z2, Some(HbmBackoffReason::EccSbe));
+
+        // 9. Unknown partition mask (`known_mask == None`): `poll_for_telemetry` still polls
+        //    all 16 slots (skipping `0xbadf` floorswept partitions) so counter increases still
+        //    trigger HBM backoff; readable startup and runtime polls both return a private
+        //    snapshot (`enabled_mask == 0`, `valid_partitions == 0`) so RM retains startup
+        //    baselines and observes runtime counter resets/zeroes while keeping public
+        //    telemetry unavailable until the enabled mask recovers.
+        let mut unknown_mask_io = MockBar0::new();
+        set_ecc_status_unreadable(&mut unknown_mask_io, 0x0000_00ff); // FBPAs 0..3 floorswept
+        let mut t_unk = FbpaEccDeltaTracker::new();
+        let (tele0, r_u0) = t_unk.poll_for_telemetry(&mut unknown_mask_io, None, false);
+        let base0 = tele0.expect("startup poll retains readable per-partition baselines");
+        assert_eq!(base0.enabled_mask, 0);
+        assert_eq!(base0.valid_partitions, 0);
+        assert_eq!(base0.valid_sbe_mask, 0);
+        assert_eq!(base0.valid_dbe_mask, 0);
+        assert_eq!(base0.valid_subp_sbe_mask, fbpa_mask_to_subp_mask(0xfff0));
+        assert_eq!(base0.valid_subp_dbe_mask, fbpa_mask_to_subp_mask(0xfff0));
+        assert_eq!(r_u0, None);
+        unknown_mask_io.set(ecc_reg(4, FBPA_ECC_DED_COUNT_OFF, 0), 1);
+        let (tele1, r_u1) = t_unk.poll_for_telemetry(&mut unknown_mask_io, None, true);
+        let rt1 = tele1.expect("runtime unknown-mask poll carries private counter observations");
+        assert_eq!(rt1.enabled_mask, 0);
+        assert_eq!(rt1.valid_partitions, 0);
+        assert_eq!(rt1.subp_dbe[4 * 2], 1);
+        assert_eq!(r_u1, Some(HbmBackoffReason::EccDbe));
+        // A counter reset while the mask is still unknown is also carried privately.
+        unknown_mask_io.set(ecc_reg(4, FBPA_ECC_DED_COUNT_OFF, 0), 0);
+        let (tele_rst, r_rst) = t_unk.poll_for_telemetry(&mut unknown_mask_io, None, true);
+        let rt_rst = tele_rst.expect("runtime unknown-mask reset snapshot present");
+        assert_eq!(rt_rst.enabled_mask, 0);
+        assert_eq!(rt_rst.subp_dbe[4 * 2], 0);
+        assert_eq!(r_rst, None);
+        // Once the enabled partition mask (0xfff0) becomes known, telemetry resumes cleanly.
+        let (tele2, r_u2) = t_unk.poll_for_telemetry(&mut unknown_mask_io, Some(0xfff0), true);
+        let snap_u2 = tele2.expect("telemetry snapshot present once mask is known");
+        assert_eq!(r_u2, None);
+        assert_eq!(snap_u2.enabled_mask, 0xfff0);
+        assert_eq!(snap_u2.complete_fbpa_mask(), 0xfff0);
+        assert_eq!(snap_u2.valid_partitions, 12);
     }
 
     #[test]
@@ -3458,5 +4045,64 @@ mod tests {
         assert_eq!(sess2.baseline.map(|c| c.ndiv()), Some(66));
         assert!(sess2.restore(&mut mock2, |_| {}));
         assert_eq!(HbmCoeff(mock2.coeff[0]).ndiv(), 66);
+    }
+
+    #[test]
+    fn subpartition_ded_reset_is_retained_privately_when_sibling_unreadable() {
+        // Known FBPA mask (FBPA 0): DED readings (5, 0) -> (0, unreadable) -> (6, 0).
+        // The middle poll must keep partition 0's public DED invalid while carrying the
+        // private reset bit so RM resets its baseline and reports delta 6 (not 1) on poll 3.
+        let mut io = crate::gpu::test_mmio::MockBar0::new();
+        for part in 1..FBPA_COUNT {
+            io.set(ecc_reg(part, FBPA_ECC_STATUS_OFF, 0), 0xbadf_5040)
+                .set(ecc_reg(part, FBPA_ECC_STATUS_OFF, 1), 0xbadf_5040);
+        }
+        io.set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 0), 5);
+        let mut tracker = FbpaEccDeltaTracker::new();
+
+        let (snap1, r1) = tracker.poll_for_telemetry(&mut io, Some(0x1), false);
+        let snap1 = snap1.expect("startup poll readable");
+        assert_eq!(r1, None);
+        assert_eq!(snap1.valid_dbe_mask, 0x1);
+        assert_eq!(snap1.valid_subp_dbe_mask, 0b11);
+        assert_eq!(snap1.subp_dbe[0], 5);
+        assert_eq!(snap1.subp_dbe[1], 0);
+        assert_eq!(snap1.per_fbpa_dbe(0), 5);
+
+        // Middle poll: subp 0 drops 5 -> 0 while subp 1 DED returns PRI fault.
+        // Public partition DED is unavailable, while subp 0's reading (`0`) is retained.
+        io.set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 0), 0)
+            .set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 1), 0xbadf_5040);
+        let (snap2, r2) = tracker.poll_for_telemetry(&mut io, Some(0x1), true);
+        let snap2 = snap2.expect("known-mask poll returns snapshot");
+        assert_eq!(r2, None);
+        assert_eq!(snap2.valid_dbe_mask, 0);
+        assert_eq!(snap2.valid_subp_dbe_mask, 0b01);
+        assert_eq!(snap2.subp_dbe[0], 0);
+
+        // Poll 3: both subpartitions readable again with (6, 0).
+        io.set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 0), 6)
+            .set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 1), 0);
+        let (snap3, r3) = tracker.poll_for_telemetry(&mut io, Some(0x1), true);
+        let snap3 = snap3.expect("recovered poll readable");
+        assert_eq!(r3, Some(HbmBackoffReason::EccDbe));
+        assert_eq!(snap3.valid_dbe_mask, 0x1);
+        assert_eq!(snap3.valid_subp_dbe_mask, 0b11);
+        assert_eq!(snap3.per_fbpa_dbe(0), 6);
+
+        // Same middle partial drop while the FBPA partition mask itself is unknown (`None`)
+        // still returns a private `enabled_mask == 0` snapshot carrying subp 0's reading.
+        io.set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 0), 0xbadf_5040)
+            .set(ecc_reg(0, FBPA_ECC_SEC_COUNT_OFF, 1), 0xbadf_5040)
+            .set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 0), 0)
+            .set(ecc_reg(0, FBPA_ECC_DED_COUNT_OFF, 1), 0xbadf_5040);
+        let (snap_unk, r_unk) = tracker.poll_for_telemetry(&mut io, None, true);
+        let snap_unk = snap_unk.expect("unknown-mask poll retains private subp reading");
+        assert_eq!(r_unk, None);
+        assert_eq!(snap_unk.enabled_mask, 0);
+        assert_eq!(snap_unk.valid_partitions, 0);
+        assert_eq!(snap_unk.valid_dbe_mask, 0);
+        assert_eq!(snap_unk.valid_subp_dbe_mask, 0b01);
+        assert_eq!(snap_unk.subp_dbe[0], 0);
     }
 }

@@ -84,6 +84,8 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_disable_ecc() -> bool;
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -287,6 +289,10 @@ const NOTE_P0_RESTORE_INCOMPLETE: u32 = 0x504d_007a;
 /// the pending rollback record remains retained on `KernelGpu` for a subsequent session.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_PMU_VOLT_RESTORE_INCOMPLETE: u32 = 0x504d_007b;
+/// Logged once when `FBPA_ECC_CONTROL_REG` or the enabled-FBPA floorsweep mask cannot be read
+/// while initializing GV100 DRAM ECC polling; polling retries on later ticks.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_ECC_POLL_READ_FAIL: u32 = 0x504d_007c;
 /// An assertion or status report of a core routine: its line.
 const NOTE_DIAGNOSTIC: u32 = 0x504d_00d0;
 /// Plus the word index 0 to 14: the INIT message as the PMU wrote it.
@@ -524,6 +530,10 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// Heap-backed GV100 BAR0 FBPA DRAM ECC poll & per-counter delta tracker so kernel
+    /// stack frames stay strictly <= 1,024 bytes.
+    #[cfg(not(nv_rs_edu_guest))]
+    ecc_tracker: Gv100EccPollTracker,
 }
 
 impl Persist {
@@ -562,6 +572,7 @@ impl Persist {
             {
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                Gv100EccPollTracker::init_zero(&raw mut (*place).ecc_tracker);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -2064,6 +2075,41 @@ mod retirement_tests {
         assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
         assert!(matches!(level_status(STEPS_ALL, runtime_result), (Err(-5), None)));
     }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pmu_power_copyout_range_check_rejects_out_of_range_samples() {
+        use nv_rs_core::gpu::thermal_power::PowerSample;
+        assert_eq!(super::validate_pmu_power_record(None), PowerSample::Absent);
+        assert_eq!(
+            super::validate_pmu_power_record(Some((0, 0))),
+            PowerSample::Rejected
+        );
+        assert_eq!(
+            super::validate_pmu_power_record(Some((9_999, 800))),
+            PowerSample::Rejected
+        );
+        assert_eq!(
+            super::validate_pmu_power_record(Some((350_001, 29_000))),
+            PowerSample::Rejected
+        );
+        assert_eq!(
+            super::validate_pmu_power_record(Some((u32::MAX, 0))),
+            PowerSample::Rejected
+        );
+        assert_eq!(
+            super::validate_pmu_power_record(Some((10_000, 833))),
+            PowerSample::Valid(10_000)
+        );
+        assert_eq!(
+            super::validate_pmu_power_record(Some((125_000, 10_400))),
+            PowerSample::Valid(125_000)
+        );
+        assert_eq!(
+            super::validate_pmu_power_record(Some((350_000, 29_000))),
+            PowerSample::Valid(350_000)
+        );
+    }
 }
 
 /// PMU InitLocked as far as it touches the device (`_nv051858rm`): the
@@ -2798,11 +2844,13 @@ fn run_runtime_engines(
                                 //    (`VFE -> PMGR -> VOLT`, `#543`, `#353`).
                                 let ina3221_loc = runtime_ina3221_init(io.registers);
                                 #[cfg(nv_rs_edu_guest)]
-                                let vbios_vf: Option<
-                                    nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile,
-                                > = None;
+                                let (vbios_vf, vbios_ecc_disabled): (
+                                    Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+                                    bool,
+                                ) = (None, false);
                                 #[cfg(not(nv_rs_edu_guest))]
-                                let vbios_vf = publish_vbios_limits_and_vf(io);
+                                let (vbios_vf, vbios_ecc_disabled) =
+                                    publish_vbios_limits_and_vf(io);
 
                                 // 3) RM_PMU_UNIT_VOLT (0x0e) Level-3 HS dynamic V/F scaling
                                 //    (enabled by default via `v100_pmu_volt=1` using each card's
@@ -3069,8 +3117,15 @@ fn run_runtime_engines(
                                     nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(
                                         init_hbm_snap,
                                     );
-                                let (init_ecc_sbe, init_ecc_dbe) =
-                                    poll_and_publish_ecc(io.registers);
+                                {
+                                    let ecc_tracker = field!(io, ecc_tracker);
+                                    ecc_tracker.begin_session(
+                                        io.registers,
+                                        hbm_session.enabled_fbpa_mask,
+                                        vbios_ecc_disabled,
+                                    );
+                                    ecc_tracker.poll(io.registers, false);
+                                }
                                 let init_power_mw = ina3221_loc
                                     .and_then(|(port, addr)| {
                                         runtime_ina3221_poll(io.registers, port, addr)
@@ -3078,7 +3133,7 @@ fn run_runtime_engines(
                                     .or_else(|| {
                                         #[cfg(not(nv_rs_edu_guest))]
                                         {
-                                            pmu_power_read(io)
+                                            pmu_power_read(io).valid_mw()
                                         }
                                         #[cfg(nv_rs_edu_guest)]
                                         None
@@ -3121,8 +3176,6 @@ fn run_runtime_engines(
                                     live_mclk_khz: u32,
                                     seen_instability_epoch: u32,
                                     last_activity_epoch: u32,
-                                    prev_ecc_sbe: u64,
-                                    prev_ecc_dbe: u64,
                                     last_hw_util: Option<(u32, u32)>,
                                     saved_idle_pcie_gen: Option<
                                         nv_rs_core::gpu::pcie_bif::PcieSpeed,
@@ -3145,8 +3198,6 @@ fn run_runtime_engines(
                                     last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(
                                         init_gpu_id,
                                     ),
-                                    prev_ecc_sbe: init_ecc_sbe,
-                                    prev_ecc_dbe: init_ecc_dbe,
                                     last_hw_util: None,
                                     saved_idle_pcie_gen: io
                                         .registers
@@ -3382,20 +3433,10 @@ fn run_runtime_engines(
                                     tick_aux.last_target_gpc = new_gpc;
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
                                     // SBE/DBE triggers adaptive HBM2 stability backoff.
-                                    let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
-                                    if ecc_dbe > tick_aux.prev_ecc_dbe {
-                                        tick_aux.prev_ecc_dbe = ecc_dbe;
-                                        tick_aux.prev_ecc_sbe = tick_aux.prev_ecc_sbe.max(ecc_sbe);
-                                        crate::rmapi_node::signal_hbm_instability(
-                                            this_gpu_id,
-                                            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccDbe,
-                                        );
-                                    } else if ecc_sbe > tick_aux.prev_ecc_sbe {
-                                        tick_aux.prev_ecc_sbe = ecc_sbe;
-                                        crate::rmapi_node::signal_hbm_instability(
-                                            this_gpu_id,
-                                            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccSbe,
-                                        );
+                                    unsafe {
+                                        (*(*parts_ptr).persist.as_ptr())
+                                            .ecc_tracker
+                                            .poll(regs, true);
                                     }
                                     // Adaptive HBM2 auto-backoff on genuine memory-subsystem instability
                                     // (FBPA DRAM ECC SBE/DBE, ECC poison Xid, CE scrub timeout) plus
@@ -3963,11 +4004,14 @@ fn run_runtime_engines(
                                     } // end 1 Hz slow-path tick
                                     let new_gpc = tick_aux.last_target_gpc;
                                     let hw_util = tick_aux.last_hw_util;
-                                    let hw_power_mw = ina3221_loc
+                                    let power_sample = match ina3221_loc
                                         .and_then(|(port, addr)| {
                                             runtime_ina3221_poll(regs, port, addr)
-                                        })
-                                        .or_else(|| {
+                                        }) {
+                                        Some(mw) => {
+                                            nv_rs_core::gpu::thermal_power::PowerSample::Valid(mw)
+                                        }
+                                        None => {
                                             // #136: the PMU's PWR_DEVICE copy-out, once
                                             // `runtime_pmu_power_bringup` succeeded.
                                             #[cfg(not(nv_rs_edu_guest))]
@@ -3979,8 +4023,10 @@ fn run_runtime_engines(
                                                 pmu_power_read(&mut pio)
                                             }
                                             #[cfg(nv_rs_edu_guest)]
-                                            None
-                                        });
+                                            nv_rs_core::gpu::thermal_power::PowerSample::Absent
+                                        }
+                                    };
+                                    let hw_power_mw = power_sample.valid_mw();
                                     // Live `nvidia-smi -pl` & default VBIOS TDP power-limit
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
                                     // INA3221/PMU power, or proportional open-loop GPC cap when
@@ -4027,9 +4073,12 @@ fn run_runtime_engines(
                                             }
                                         });
                                         let pl_gpc = power_cap_gov
-                                            .tick(effective_pl_mw, new_gpc, hw_power_mw)
+                                            .tick_sample(effective_pl_mw, new_gpc, power_sample)
                                             .min(thermal_cap);
-                                        if hw_power_mw.is_some() {
+                                        if !matches!(
+                                            power_sample,
+                                            nv_rs_core::gpu::thermal_power::PowerSample::Absent
+                                        ) {
                                             power_cap_gov.clamp_closed_loop_cap(pl_gpc);
                                         }
                                         let live_gpc = p0_restore
@@ -4149,7 +4198,10 @@ fn run_runtime_engines(
                                                 }
                                                 let boost_target = if volt_up_ok { eff_pl_gpc } else { prev_gpc };
                                                 if (!volt_up_ok || eff_pl_gpc < pl_gpc)
-                                                    && hw_power_mw.is_some()
+                                                    && !matches!(
+                                                        power_sample,
+                                                        nv_rs_core::gpu::thermal_power::PowerSample::Absent
+                                                    )
                                                 {
                                                     power_cap_gov.clamp_closed_loop_cap(boost_target);
                                                 }
@@ -4483,6 +4535,10 @@ fn run_runtime_engines(
                                         &mut on_hshub_update,
                                     );
                                 }
+                                // Release any staged startup ECC slot if startup exited before
+                                // `activate_runtime` / `deactivate_runtime` (idempotent on normal
+                                // teardown, prevents stranding a `pending_activation` slot).
+                                crate::rmapi_node::clear_staged_live_ecc(init_gpu_id);
                                 if nvlink_ready {
                                     nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
                                         io.registers,
@@ -4539,11 +4595,16 @@ fn run_runtime_engines(
 #[inline(never)]
 fn publish_vbios_limits_and_vf(
     io: &mut PmuIo<'_, '_>,
-) -> Option<gv100_pmu_tables::Gv100VbiosVfProfile> {
-    // Publish VBIOS PWR_POLICY TGP limits and extract SKU-specific V/F clock &
-    // voltage limits only after PMU boot succeeds (and before `pmu_vbios` is
-    // consumed/dropped after VOLT startup).
+) -> (Option<gv100_pmu_tables::Gv100VbiosVfProfile>, bool) {
+    // Publish VBIOS PWR_POLICY TGP limits, VBIOS ECC capability, and SKU-specific V/F clock &
+    // voltage limits only after PMU boot succeeds (and before `pmu_vbios` is consumed/dropped
+    // after VOLT startup; reading PROM while PMU runs halts it).
     let pwr_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let captured_vbios_ecc = field!(io, pmu_vbios).as_ref().map(|cap| {
+        nv_rs_core::rmapi::nvml_ctrl::vbios_capture_ecc_capable(cap.bytes(), cap.bit)
+    });
+    crate::rmapi_node::set_gpu_captured_vbios_ecc(pwr_gpu_id, captured_vbios_ecc);
+    let ecc_disabled = captured_vbios_ecc == Some(Some(false));
     let (vbios_limits, parsed_vf) = field!(io, pmu_vbios)
         .as_ref()
         .and_then(|cap| {
@@ -4560,7 +4621,7 @@ fn publish_vbios_limits_and_vf(
         let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
         crate::rmapi_node::clear_gpu_vbios_power_limits(pwr_gpu_id, [0x140, 0, 0], xve_id);
     }
-    parsed_vf
+    (parsed_vf, ecc_disabled)
 }
 
 /// Out-of-line wrapper around `boost_gv100_p0` for idle/wake transitions so the large
@@ -4714,16 +4775,6 @@ fn retry_pending_idle_volt_drop(
     }
     *live_volt_uv = runtime_pmu_volt_step_live(&mut pio, *live_volt_uv, idle_v);
     !live_volt_uv.is_some_and(|v| v <= idle_v) && !field!(pio, transport).has_failed()
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
-fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters) -> (u64, u64) {
-    let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
-    unsafe {
-        crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc);
-    }
-    (ecc.total_sbe, ecc.total_dbe)
 }
 
 /// Restores GV100 P0 clocks and PMU LOGIC rail voltage in V/F-safe 3-phase order on teardown:
@@ -5261,6 +5312,154 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
     complete
 }
 
+/// Tracks GV100 BAR0 FBPA DRAM ECC polling across a runtime hold.
+///
+/// Separates confirmed ECC-disabled (`nv_rs_disable_ecc()`, VBIOS BIT `'i'` ECC bit clear,
+/// or `FBPA_ECC_CONTROL_REG` decoded as `Some(false)`) from transient/unreadable control or
+/// floorsweep reads (`Err`/`None`). Only confirmed-disabled stops polling; unreadable reads
+/// log once via `NOTE_ECC_POLL_READ_FAIL`, retry on later ticks, and keep polling whenever
+/// the enabled FBPA mask is known so ECC-driven HBM2 backoff is never silently lost.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gv100EccPollTracker {
+    disabled: bool,
+    control_confirmed: bool,
+    control_fail_logged: bool,
+    mask_fail_logged: bool,
+    mask: u16,
+    deltas: nv_rs_core::gpu::hbm_clock::FbpaEccDeltaTracker,
+    snap_scratch: nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Gv100EccPollTracker {
+    /// Initializes `place` in-place inside `Persist` without constructing a stack copy.
+    ///
+    /// # Safety
+    /// `place` must be valid, aligned, and exclusively writable for `Self`.
+    #[inline(never)]
+    unsafe fn init_zero(place: *mut Self) {
+        unsafe {
+            (&raw mut (*place).disabled).write(false);
+            (&raw mut (*place).control_confirmed).write(false);
+            (&raw mut (*place).control_fail_logged).write(false);
+            (&raw mut (*place).mask_fail_logged).write(false);
+            (&raw mut (*place).mask).write(0);
+            // All fields of `FbpaEccDeltaTracker` and `FbpaEccSnapshot` are zero-valid;
+            // `write_volatile` avoids LLVM lowering initialization to `memset`.
+            let ptr = (&raw mut (*place).deltas).cast::<u8>();
+            for i in 0..core::mem::size_of::<nv_rs_core::gpu::hbm_clock::FbpaEccDeltaTracker>() {
+                core::ptr::write_volatile(ptr.add(i), 0);
+            }
+            let sptr = (&raw mut (*place).snap_scratch).cast::<u8>();
+            for i in 0..core::mem::size_of::<nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot>() {
+                core::ptr::write_volatile(sptr.add(i), 0);
+            }
+        }
+    }
+
+    fn disable(&mut self, regs: &LockedGpuRegisters) {
+        self.disabled = true;
+        self.control_confirmed = false;
+        self.mask = 0;
+        self.deltas.reset();
+        unsafe {
+            crate::rmapi_node::update_live_ecc(regs.pci_token(), None, Some(false));
+        }
+    }
+
+    #[inline(never)]
+    fn begin_session(
+        &mut self,
+        regs: &mut LockedGpuRegisters,
+        initial_mask: Option<u16>,
+        vbios_ecc_disabled: bool,
+    ) {
+        self.disabled = false;
+        self.control_confirmed = false;
+        self.control_fail_logged = false;
+        self.mask_fail_logged = false;
+        self.mask = initial_mask.unwrap_or(0);
+        self.deltas.reset();
+        crate::rmapi_node::reset_staged_live_ecc(unsafe { nv_rs_pci_gpu_id(regs.pci_token()) });
+        if unsafe { nv_rs_disable_ecc() } || vbios_ecc_disabled {
+            self.disable(regs);
+            return;
+        }
+        self.refresh_control_and_mask(regs);
+    }
+
+    #[inline(never)]
+    fn refresh_control_and_mask(&mut self, regs: &mut LockedGpuRegisters) {
+        if !self.control_confirmed {
+            match regs.read32(nv_rs_core::gpu::hbm_clock::FBPA_ECC_CONTROL_REG) {
+                Ok(raw) => match nv_rs_core::gpu::hbm_clock::fbpa_ecc_enabled_from_control(raw) {
+                    Some(false) => {
+                        self.disable(regs);
+                        return;
+                    }
+                    Some(true) => {
+                        self.control_confirmed = true;
+                    }
+                    None => {
+                        if !self.control_fail_logged {
+                            self.control_fail_logged = true;
+                            Notes(regs.pci_token()).note(NOTE_ECC_POLL_READ_FAIL, raw);
+                        }
+                    }
+                },
+                Err(_) => {
+                    if !self.control_fail_logged {
+                        self.control_fail_logged = true;
+                        Notes(regs.pci_token()).note(NOTE_ECC_POLL_READ_FAIL, u32::MAX);
+                    }
+                }
+            }
+        }
+        if self.mask == 0 {
+            if let Some(m) = nv_rs_core::gpu::hbm_clock::gv100_enabled_fbpa_mask(regs) {
+                self.mask = m;
+            } else if !self.mask_fail_logged {
+                self.mask_fail_logged = true;
+                Notes(regs.pci_token()).note(NOTE_ECC_POLL_READ_FAIL, 0x1_0000);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn poll(&mut self, regs: &mut LockedGpuRegisters, signal_on_delta: bool) {
+        if self.disabled {
+            return;
+        }
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+        if crate::rmapi_node::gpu_vbios_ecc_disabled(gpu_id) {
+            self.disable(regs);
+            return;
+        }
+        if !self.control_confirmed || self.mask == 0 {
+            self.refresh_control_and_mask(regs);
+            if self.disabled {
+                return;
+            }
+        }
+        let (has_ecc, reason) = self.deltas.poll_for_telemetry_into(
+            regs,
+            (self.mask != 0).then_some(self.mask),
+            signal_on_delta,
+            &mut self.snap_scratch,
+        );
+        unsafe {
+            crate::rmapi_node::update_live_ecc(
+                regs.pci_token(),
+                has_ecc.then_some(&self.snap_scratch),
+                self.control_confirmed.then_some(true),
+            );
+        }
+        if let Some(reason) = reason {
+            crate::rmapi_node::signal_hbm_instability(gpu_id, reason);
+        }
+    }
+}
+
 /// Logs a GV100 HBM2 session outcome other than a verified unlock (which has its own lines).
 #[cfg(not(nv_rs_edu_guest))]
 fn log_hbm_outcome(
@@ -5422,7 +5621,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
         nv_rs_os_busy_us(us)
     })
     .ok()?;
-    if (10_000..=350_000).contains(&r.total_mw) {
+    if nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(r.total_mw) {
         Some(r.total_mw)
     } else {
         None
@@ -5638,18 +5837,37 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     ))
 }
 
-/// One live board-power read (mW) for the monitor tick. None until this session's boot
-/// sequence completed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn validate_pmu_power_record(
+    record: Option<(u32, u32)>,
+) -> nv_rs_core::gpu::thermal_power::PowerSample {
+    match record {
+        None => nv_rs_core::gpu::thermal_power::PowerSample::Absent,
+        Some((mw, _)) if nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(mw) => {
+            nv_rs_core::gpu::thermal_power::PowerSample::Valid(mw)
+        }
+        Some(_) => nv_rs_core::gpu::thermal_power::PowerSample::Rejected,
+    }
+}
+
+/// One live board-power read (mW) for the monitor tick. Returns `PowerSample::Absent`
+/// until this session's boot sequence completed.
 ///
 /// A failed read (including a reply timeout, after which the transport refuses every
 /// later command, as the original does: a timed-out request may still act in the
 /// firmware) turns polling off for the rest of the session and is logged once (stage 8:
 /// status, CPUCTL), so the tick never keeps issuing commands to a PMU that stopped
-/// answering. The governor then falls back to its no-sensor behaviour.
+/// answering. The governor then falls back to its no-sensor behaviour (`Absent`). An
+/// out-of-range power sample returns `PowerSample::Rejected` while keeping `status_shape`
+/// set so the governor holds its active cap briefly (enforcing a conservative limit-derived
+/// cap if rejected readings persist) and the next read can still produce a valid sample.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
-    let (mask, count) = (*field!(io, status_shape))?;
+fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> nv_rs_core::gpu::thermal_power::PowerSample {
+    let Some((mask, count)) = *field!(io, status_shape) else {
+        return nv_rs_core::gpu::thermal_power::PowerSample::Absent;
+    };
     let (st, cpuctl) = if pmu_write_copy_out(io, mask, count).is_ok() {
         let saved = *field!(io, budget);
         *field!(io, budget) = None;
@@ -5669,7 +5887,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, 0) };
     }
-    record.map(|(mw, _)| mw)
+    validate_pmu_power_record(record)
 }
 
 /// Dry-runs every VBIOS group serializer before touching BAR2 or the live PMU,
@@ -5866,7 +6084,10 @@ fn runtime_pmu_pmgr_init(io: &mut PmuIo<'_, '_>) -> bool {
     unsafe {
         nv_rs_pmgr_power_log(gpu_id, load_st, poll_st, ch0_mw, ch7_mw);
     }
-    load_st == 0 && poll_st == 0 && (ch7_mw >= 10_000 || ch0_mw >= 10_000)
+    load_st == 0
+        && poll_st == 0
+        && (nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(ch7_mw)
+            || nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(ch0_mw))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5888,13 +6109,13 @@ fn runtime_pmu_pmgr_poll(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     let ch7 = pmu_pmgr::parse_pwr_channel_status(rpc, 7)
         .map(|r| r.pwr_avg_mw)
         .unwrap_or(0);
-    if (10_000..=350_000).contains(&ch7) {
+    if nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(ch7) {
         return Some(ch7);
     }
     let ch0 = pmu_pmgr::parse_pwr_channel_status(rpc, 0)
         .map(|r| r.pwr_avg_mw)
         .unwrap_or(0);
-    if (10_000..=350_000).contains(&ch0) {
+    if nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(ch0) {
         return Some(ch0);
     }
     None
