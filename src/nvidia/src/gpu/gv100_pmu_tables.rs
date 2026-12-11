@@ -173,11 +173,18 @@ impl<'a> Vbios<'a> {
         if func_id == 0xff {
             return None;
         }
-        let dcb = usize::from(self.u16(0x36)?);
-        if dcb == 0 || self.u32(dcb + 6)? != 0x4edc_bdcb {
+        let dcb = u32::from(self.u16(0x36)?);
+        if dcb == 0 {
             return None;
         }
-        let gpio = usize::from(self.u16(dcb + 0x0a)?);
+        let mut dcb_hdr = [0u8; 60];
+        if crate::gpu::rom_dcb::parse_header(self.rom, dcb, &mut dcb_hdr).ok()?
+            != nv_rs_abi::NvStatus::OK
+            || crate::le::idx::u32(&dcb_hdr, 12) != 0x4edc_bdcb
+        {
+            return None;
+        }
+        let gpio = crate::le::idx::u32(&dcb_hdr, 16) as usize;
         if gpio == 0 {
             return None;
         }
@@ -1546,7 +1553,7 @@ pub fn parse_fan_tables_into(
             p.ctrl.curve_rpm[1] = d5 >> 16;
             p.ctrl.curve_tj[2] = (d6 & 0xffff) << 3;
             p.ctrl.curve_rpm[2] = d6 >> 16;
-            p.ctrl.fan_stop_enable = (pflags & 4) != 0;
+            p.ctrl.fan_stop_enable = p.fan_stop_supported && (pflags & 4) != 0;
             if pes >= 53 {
                 let d7 = crate::le::idx::u32(policy_tbl, off + 33);
                 let d8 = crate::le::idx::u32(policy_tbl, off + 37);

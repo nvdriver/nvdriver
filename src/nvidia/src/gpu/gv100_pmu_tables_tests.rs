@@ -817,6 +817,24 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
         assert_eq!(parse_fan_tables(&vb_trunc), None);
     }
 
+    // Unsupported DCB header version (0x30) is rejected by rom_dcb::parse_header before reading GPIO.
+    rom[0x200] = 0x30;
+    let vb_dcb30 = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg_dcb30 = parse_fan_tables(&vb_dcb30).unwrap();
+    assert!(!cfg_dcb30.coolers[0].pwm_source_resolved);
+    assert_eq!(cfg_dcb30.coolers[0].gpio_pin, 0xff);
+    assert!(!cfg_dcb30.coolers[0].tach_supported);
+    rom[0x200] = 0x41;
+
+    // Policy with enable bit (0x04) set but capability bit (0x02) clear clears fan_stop_enable.
+    let saved_pflags = rom[pol0 + 1];
+    rom[pol0 + 1] = 0x04;
+    let vb_nostop = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let cfg_nostop = parse_fan_tables(&vb_nostop).unwrap();
+    assert!(!cfg_nostop.policies[0].fan_stop_supported);
+    assert!(!cfg_nostop.policies[0].ctrl.fan_stop_enable);
+    rom[pol0 + 1] = saved_pflags;
+
     // Disabled cooler entry (type == 0) yields None (passive).
     rom[c0] = 0;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();

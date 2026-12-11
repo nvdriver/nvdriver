@@ -328,14 +328,16 @@ pub fn write_pwm_duty_fxp16_16(
         .map_err(|e| e.status)
 }
 
-/// Polls `reg` until `PWM1_SETTING_NEW_PENDING` (bit 31) clears, failing fast on PRI faults.
+/// Polls `reg` up to `max_iters` times until bit 31 (`SETTING_NEW_PENDING` /
+/// `SCI_FAN_CFG1_UPDATE_TRIGGER`) clears, failing fast on PRI faults.
 fn poll_pwm1_pending_clear(
     io: &mut impl RegisterIo,
     reg: u32,
+    max_iters: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<u32, NvStatus> {
     poll_until_checked(
-        PWM_PENDING_POLL_LIMIT,
+        max_iters,
         PWM_PENDING_POLL_DELAY_US,
         || {
             let v = io.read32(reg)?;
@@ -425,19 +427,28 @@ pub fn write_pwm_duty_fxp16_16_checked(
             }
             return probe_res.map_err(PwmWriteError::pre_write);
         }
+        let mut cleared_trigger = false;
         if (raw1 & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
             io.write32(NV_PGC6_SCI_FAN_CFG1, raw1 & !SCI_FAN_CFG1_UPDATE_TRIGGER)
                 .map_err(PwmWriteError::pre_write)?;
+            cleared_trigger = true;
         }
-        io.write32(NV_PGC6_SCI_FAN_CFG0, raw0)
-            .map_err(PwmWriteError::pre_write)?;
+        if let Err(st) = io.write32(NV_PGC6_SCI_FAN_CFG0, raw0) {
+            let unchanged =
+                !cleared_trigger || matches!(io.read32(NV_PGC6_SCI_FAN_CFG1), Ok(rb) if rb == raw1);
+            return Err(if unchanged {
+                PwmWriteError::pre_write(st)
+            } else {
+                PwmWriteError::post_write(st)
+            });
+        }
         let new_cfg1 = (raw1 & !mask) | (hi & mask) | SCI_FAN_CFG1_UPDATE_TRIGGER;
         io.write32(NV_PGC6_SCI_FAN_CFG1, new_cfg1)
             .map_err(PwmWriteError::post_write)?;
-        // Verify hardware latched the new duty; on priv-locked Volta SKUs (e.g. Quadro GV100
+        // Verify hardware accepted the new duty; on priv-locked Volta SKUs (e.g. Quadro GV100
         // where `NV_PGC6_SCI_FAN_CFG1` is Level-2 PMU-owned) CPU BAR0 writes are silently
-        // dropped — fail closed so `0x2080_c531` rolls back to AUTO instead of falsely claiming
-        // a manual duty change took effect.
+        // dropped — fail closed before spinning on bit 31, and only report `pre_write` when the
+        // entire register (including bit 31) remained unchanged.
         let readback = io
             .read32(NV_PGC6_SCI_FAN_CFG1)
             .map_err(PwmWriteError::post_write)?;
@@ -445,16 +456,32 @@ pub fn write_pwm_duty_fxp16_16_checked(
             return Err(PwmWriteError::post_write(NvStatus(0x0f)));
         }
         if (readback & mask) != (hi & mask) {
-            if (readback & mask) == (raw1 & mask) {
+            if readback == raw1 {
                 return Err(PwmWriteError::pre_write(status::INSUFFICIENT_PERMISSIONS));
             }
             return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
         }
+        // Wait for bit 31 (`UPDATE_TRIGGER` / pending) to clear using the same bounded poll
+        // budget as the non-SCI path before reporting the override as latched.
+        if (readback & SCI_FAN_CFG1_UPDATE_TRIGGER) != 0 {
+            delay_us(PWM_PENDING_POLL_DELAY_US);
+            let latched = poll_pwm1_pending_clear(
+                io,
+                NV_PGC6_SCI_FAN_CFG1,
+                PWM_PENDING_POLL_LIMIT - 1,
+                &mut delay_us,
+            )
+            .map_err(PwmWriteError::post_write)?;
+            if (latched & mask) != (hi & mask) {
+                return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
+            }
+        }
         return Ok(clamped);
     }
 
-    let raw1 = poll_pwm1_pending_clear(io, source.pwm1_reg(), &mut delay_us)
-        .map_err(PwmWriteError::pre_write)?;
+    let raw1 =
+        poll_pwm1_pending_clear(io, source.pwm1_reg(), PWM_PENDING_POLL_LIMIT, &mut delay_us)
+            .map_err(PwmWriteError::pre_write)?;
 
     if (raw1 & mask) == hi {
         return Ok(clamped);
@@ -466,8 +493,9 @@ pub fn write_pwm_duty_fxp16_16_checked(
     io.write32(source.pwm1_reg(), new_pwm1)
         .map_err(PwmWriteError::post_write)?;
     // Wait for `PWM1_SETTING_NEW_PENDING` (bit 31) to clear and confirm the masked duty latched.
-    let readback = poll_pwm1_pending_clear(io, source.pwm1_reg(), &mut delay_us)
-        .map_err(PwmWriteError::post_write)?;
+    let readback =
+        poll_pwm1_pending_clear(io, source.pwm1_reg(), PWM_PENDING_POLL_LIMIT, &mut delay_us)
+            .map_err(PwmWriteError::post_write)?;
     if (readback & mask) != (hi & mask) {
         return Err(PwmWriteError::post_write(status::INSUFFICIENT_PERMISSIONS));
     }
@@ -1170,18 +1198,30 @@ impl CoolerState {
         }
     }
 
-    /// Hardware-safe `[min_fxp, max_fxp]` envelope intersecting active bounds with VBIOS limits.
+    /// Intersects requested `(pwm_min, pwm_max)` with VBIOS limits, returning `None` when disjoint.
     #[inline]
-    /// Safe hardware PWM bounds `(lo, hi)` intersecting `(pwm_min, pwm_max)` with VBIOS defaults.
-    pub const fn safe_hw_pwm_bounds_for(&self, pwm_min: u32, pwm_max: u32) -> (u32, u32) {
+    pub const fn checked_hw_pwm_bounds_for(
+        &self,
+        pwm_min: u32,
+        pwm_max: u32,
+    ) -> Option<(u32, u32)> {
         let def_lo = self.default_pwm_min_fxp();
         let def_hi = self.default_pwm_max_fxp();
         let lo = if pwm_min > def_lo { pwm_min } else { def_lo };
         let hi = if pwm_max < def_hi { pwm_max } else { def_hi };
         if lo > hi {
-            (def_lo, def_hi)
+            None
         } else {
-            (lo, hi)
+            Some((lo, hi))
+        }
+    }
+
+    /// Safe hardware PWM bounds `(lo, hi)` intersecting `(pwm_min, pwm_max)` with VBIOS defaults.
+    #[inline]
+    pub const fn safe_hw_pwm_bounds_for(&self, pwm_min: u32, pwm_max: u32) -> (u32, u32) {
+        match self.checked_hw_pwm_bounds_for(pwm_min, pwm_max) {
+            Some(bounds) => bounds,
+            None => (self.default_pwm_min_fxp(), self.default_pwm_max_fxp()),
         }
     }
 
@@ -1775,6 +1815,7 @@ impl FanCoolerState {
             return status::INVALID_ARGUMENT;
         }
         // Phase 1: validate every selected entry.
+        let mut target_mask = 0u32;
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             if (req_mask & (1u32 << i)) != 0 {
@@ -1812,11 +1853,32 @@ impl FanCoolerState {
                 if b_rpm_sim && !b_pwm_sim && !b_level_sim {
                     return status::NOT_SUPPORTED;
                 }
-                if (b_pwm_sim || b_level_sim) && !c.pwm_source_resolved {
-                    return status::NOT_SUPPORTED;
+                if b_pwm_sim || b_level_sim {
+                    if !c.pwm_source_resolved {
+                        return status::NOT_SUPPORTED;
+                    }
+                    if c.checked_hw_pwm_bounds_for(pwm_min, pwm_max).is_none() {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    target_mask |= 1u32 << i;
                 }
             }
             i += 1;
+        }
+        let mut other_manual = 0u32;
+        let mut k = 0;
+        while k < MAX_FAN_SLOTS {
+            let bit = 1u32 << k;
+            if (req_mask & bit) == 0
+                && self.coolers[k].active
+                && self.coolers[k].manual_duty_fxp().is_some()
+            {
+                other_manual |= bit;
+            }
+            k += 1;
+        }
+        if self.has_shared_pwm_source_conflict(target_mask, target_mask, other_manual) {
+            return status::INVALID_ARGUMENT;
         }
         // Phase 2: apply validated state.
         let mut i = 0;
@@ -1841,6 +1903,42 @@ impl FanCoolerState {
             i += 1;
         }
         status::OK
+    }
+
+    /// Returns `true` if `write_mask` (`selected_target_pwm_mask | selected_restore_mask`)
+    /// targets two active coolers sharing a resolved `PwmSource`, or if a requested manual
+    /// override in `target_mask` shares a resolved `PwmSource` with another cooler already
+    /// holding an active hardware override in `prev_hw_applied`.
+    pub fn has_shared_pwm_source_conflict(
+        &self,
+        target_mask: u32,
+        write_mask: u32,
+        prev_hw_applied: u32,
+    ) -> bool {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let bit_i = 1u32 << i;
+            let ci = &self.coolers[i];
+            if ci.active && ci.pwm_source_resolved && (write_mask & bit_i) != 0 {
+                let mut j = 0;
+                while j < MAX_FAN_SLOTS {
+                    let bit_j = 1u32 << j;
+                    let cj = &self.coolers[j];
+                    if j != i
+                        && cj.active
+                        && cj.pwm_source_resolved
+                        && ci.pwm_source == cj.pwm_source
+                        && ((write_mask & bit_j) != 0
+                            || ((target_mask & bit_i) != 0 && (prev_hw_applied & bit_j) != 0))
+                    {
+                        return true;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        false
     }
 
     /// `0x2080_8532` (`NV2080_CTRL_CMD_FAN_POLICY_GET_INFO`, `_nv057644rm`, 336 B).
@@ -1931,7 +2029,9 @@ impl FanCoolerState {
                 }
                 put_u32(params, e + 0x1c, live_power_mw);
                 let stopped = p.ctrl.fan_stop_enable
-                    && cooler.is_some_and(|c| c.level_current == 0 && c.rpm_curr == 0);
+                    && cooler.is_some_and(|c| {
+                        c.pwm_valid && c.rpm_valid && c.level_current == 0 && c.rpm_curr == 0
+                    });
                 params[e + 0x20] = u8::from(stopped);
             }
             i += 1;
@@ -2640,6 +2740,70 @@ mod tests {
         fan.coolers[0].reset_controls_to_defaults();
         assert_eq!(fan.coolers[0].rpm_min, 1000);
         assert!(!fan.coolers[0].pwm_sim_active);
+
+        // Disjoint manual PWM bounds (0..20% vs VBIOS 30..100%) are rejected before committing,
+        // while overlapping bounds (10..80% -> intersection 30..80%) succeed.
+        let mut bounds_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
+        put_u32(&mut bounds_ctrl, 0x08, 0x1);
+        assert_eq!(fan.encode_cooler_control(&mut bounds_ctrl), status::OK);
+        bounds_ctrl[0x10 + 0x0c] = 1;
+        put_u32(&mut bounds_ctrl, 0x10 + 0x10, pct_to_fxp16_16(20));
+        put_u32(&mut bounds_ctrl, 0x10 + 0x14, 0);
+        put_u32(&mut bounds_ctrl, 0x10 + 0x18, pct_to_fxp16_16(20));
+        assert_eq!(
+            fan.apply_cooler_control(&bounds_ctrl),
+            status::INVALID_ARGUMENT
+        );
+        assert!(!fan.coolers[0].is_manual());
+        put_u32(&mut bounds_ctrl, 0x10 + 0x14, pct_to_fxp16_16(10));
+        put_u32(&mut bounds_ctrl, 0x10 + 0x18, pct_to_fxp16_16(80));
+        assert_eq!(fan.apply_cooler_control(&bounds_ctrl), status::OK);
+        assert_eq!(
+            fan.coolers[0].safe_hw_pwm_bounds(),
+            (pct_to_fxp16_16(30), pct_to_fxp16_16(80))
+        );
+        fan.coolers[0].reset_controls_to_defaults();
+
+        // GET_POLICY_STATUS `stopped` requires BOTH valid duty and valid RPM == 0.
+        fan.policies[0].fan_stop_supported = true;
+        fan.policies[0].ctrl.fan_stop_enable = true;
+        fan.coolers[0].level_current = 0;
+        fan.coolers[0].rpm_curr = 0;
+        fan.coolers[0].pwm_valid = false;
+        fan.coolers[0].rpm_valid = false;
+        let mut stop_st = [0u8; SIZE_580_POLICY_STATUS];
+        put_u32(&mut stop_st, 0x04, 1);
+        assert_eq!(
+            fan.encode_policy_status(30, 20_000, &mut stop_st),
+            status::OK
+        );
+        assert_eq!(stop_st[0x08 + 0x20], 0);
+        fan.coolers[0].pwm_valid = true;
+        put_u32(&mut stop_st, 0x04, 1);
+        assert_eq!(
+            fan.encode_policy_status(30, 20_000, &mut stop_st),
+            status::OK
+        );
+        assert_eq!(stop_st[0x08 + 0x20], 0);
+        fan.coolers[0].rpm_valid = true;
+        put_u32(&mut stop_st, 0x04, 1);
+        assert_eq!(
+            fan.encode_policy_status(30, 20_000, &mut stop_st),
+            status::OK
+        );
+        assert_eq!(stop_st[0x08 + 0x20], 1);
+
+        // Shared PwmSource conflict rejected while distinct PwmSources allow independent control.
+        let mut dual = FanCoolerState::gv100_workstation_default();
+        dual.coolers[0].pwm_source = PwmSource::ThermPwm;
+        dual.coolers[0].pwm_source_resolved = true;
+        dual.coolers[1] = dual.coolers[0];
+        assert!(dual.has_shared_pwm_source_conflict(0b11, 0b11, 0));
+        assert!(dual.has_shared_pwm_source_conflict(0b10, 0b10, 0b01));
+        assert!(!dual.has_shared_pwm_source_conflict(0b00, 0b01, 0b01));
+        dual.coolers[1].pwm_source = PwmSource::PmgrFan;
+        assert!(!dual.has_shared_pwm_source_conflict(0b11, 0b11, 0));
+        assert!(!dual.has_shared_pwm_source_conflict(0b10, 0b10, 0b01));
     }
 
     #[test]
@@ -2667,7 +2831,17 @@ mod tests {
         let pct = (u64::from(duty) * 100 + 0x8000) >> 16;
         assert_eq!(pct, 32);
 
-        // Write 50% (inverted => hi = 540): must clear stale bit 31 first, then write CFG0, then CFG1|bit31.
+        // Write 50% (inverted => hi = 540): clears stale bit 31 first, writes CFG0, writes CFG1|bit31,
+        // then waits for bit 31 (PENDING) to clear before returning Ok.
+        io.push_reads(
+            NV_PGC6_SCI_FAN_CFG1,
+            &[
+                SCI_FAN_CFG1_UPDATE_TRIGGER | 734,
+                SCI_FAN_CFG1_UPDATE_TRIGGER | 540,
+                540,
+            ],
+        );
+        let mut sci_delays = 0u32;
         let applied = write_pwm_duty_fxp16_16(
             &mut io,
             PwmSource::SciFan,
@@ -2675,10 +2849,11 @@ mod tests {
             0,
             FXP16_16_ONE,
             true,
-            |_| {},
+            |_| sci_delays += 1,
         )
         .unwrap();
         assert_eq!(applied, pct_to_fxp16_16(50));
+        assert_eq!(sci_delays, 1);
         assert_eq!(
             io.writes.as_slice(),
             &[
@@ -2688,8 +2863,78 @@ mod tests {
             ]
         );
 
+        // Stuck bit 31 after SCI_FAN duty write returns post-write TIMEOUT so callers roll back.
+        let mut stuck = MockBar0::new();
+        stuck
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+            .set(NV_PGC6_SCI_FAN_CFG1, 734);
+        let mut stuck_delays = 0u32;
+        assert_eq!(
+            write_pwm_duty_fxp16_16_checked(
+                &mut stuck,
+                PwmSource::SciFan,
+                pct_to_fxp16_16(50),
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| stuck_delays += 1,
+            ),
+            Err(PwmWriteError {
+                status: NvStatus(0x65),
+                hw_may_have_changed: true,
+            })
+        );
+        assert_eq!(stuck_delays, PWM_PENDING_POLL_LIMIT - 1);
+
+        // Trigger-clear followed by CFG0 write error or dropped final CFG1 write reports
+        // hw_may_have_changed=true because bit 31 was already cleared.
+        let mut cfg0_fail = MockBar0::new();
+        cfg0_fail
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 734)
+            .push_write_err(NV_PGC6_SCI_FAN_CFG0, NvStatus(0x40));
+        assert_eq!(
+            write_pwm_duty_fxp16_16_checked(
+                &mut cfg0_fail,
+                PwmSource::SciFan,
+                pct_to_fxp16_16(50),
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| {},
+            ),
+            Err(PwmWriteError {
+                status: NvStatus(0x40),
+                hw_may_have_changed: true,
+            })
+        );
+        let mut dropped_after_clear = MockBar0::new();
+        dropped_after_clear
+            .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1080)
+            .set(NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 734)
+            .push_reads(
+                NV_PGC6_SCI_FAN_CFG1,
+                &[SCI_FAN_CFG1_UPDATE_TRIGGER | 734, 734],
+            );
+        assert_eq!(
+            write_pwm_duty_fxp16_16_checked(
+                &mut dropped_after_clear,
+                PwmSource::SciFan,
+                pct_to_fxp16_16(50),
+                0,
+                FXP16_16_ONE,
+                true,
+                |_| {},
+            ),
+            Err(PwmWriteError {
+                status: status::INSUFFICIENT_PERMISSIONS,
+                hw_may_have_changed: true,
+            })
+        );
+
         // Writable SCI_FAN at same duty (50% -> hi == 540): probes shadowed write with bit 31
         // clear, restores exact `raw1`, and returns `Ok`.
+        io.set(NV_PGC6_SCI_FAN_CFG1, 540);
         io.clear_logs();
         let same_ok = write_pwm_duty_fxp16_16(
             &mut io,
@@ -2704,37 +2949,36 @@ mod tests {
         assert_eq!(same_ok, pct_to_fxp16_16(50));
         assert_eq!(
             io.writes.as_slice(),
-            &[
-                (NV_PGC6_SCI_FAN_CFG1, 541),
-                (NV_PGC6_SCI_FAN_CFG1, SCI_FAN_CFG1_UPDATE_TRIGGER | 540),
-            ]
+            &[(NV_PGC6_SCI_FAN_CFG1, 541), (NV_PGC6_SCI_FAN_CFG1, 540)]
         );
-        assert_eq!(
-            io.get(NV_PGC6_SCI_FAN_CFG1),
-            SCI_FAN_CFG1_UPDATE_TRIGGER | 540
-        );
+        assert_eq!(io.get(NV_PGC6_SCI_FAN_CFG1), 540);
 
         // Priv-locked SCI_FAN (writes silently dropped by Level-2 mask, as on Quadro GV100):
-        // must fail closed with INSUFFICIENT_PERMISSIONS both when changing duty AND when the
-        // requested duty matches current hardware `CFG1` (so a priv-locked board can never enter
-        // bogus MANUAL mode).
+        // must fail closed with pre-write INSUFFICIENT_PERMISSIONS (even when bit 31 is set)
+        // both when changing duty AND when the requested duty matches current hardware `CFG1`.
         let mut locked = MockBar0::new();
         locked
             .set(NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE | 1000)
-            .set(NV_PGC6_SCI_FAN_CFG1, 0x2ea) // 746 / 1000 raw -> 254 / 1000 inverted (~25.4%)
+            .set(
+                NV_PGC6_SCI_FAN_CFG1,
+                SCI_FAN_CFG1_UPDATE_TRIGGER | 0x2ea, // 746 / 1000 raw -> 254 / 1000 inverted (~25.4%)
+            )
             .set_read_only(NV_PGC6_SCI_FAN_CFG0)
             .set_read_only(NV_PGC6_SCI_FAN_CFG1);
         assert_eq!(
-            write_pwm_duty_fxp16_16(
+            write_pwm_duty_fxp16_16_checked(
                 &mut locked,
                 PwmSource::SciFan,
                 pct_to_fxp16_16(70),
                 0,
                 FXP16_16_ONE,
                 true,
-                |_| {},
+                |_| panic!("priv-locked SCI_FAN must fail immediately without polling"),
             ),
-            Err(status::INSUFFICIENT_PERMISSIONS)
+            Err(PwmWriteError {
+                status: status::INSUFFICIENT_PERMISSIONS,
+                hw_may_have_changed: false,
+            })
         );
         // Same-duty write on priv-locked SCI_FAN (hi == 0x2ea == 746 -> eff_duty = 0x4100 -> duty ~ 25.4%):
         let same_duty = read_pwm_duty_fxp16_16(&mut locked, PwmSource::SciFan, true)

@@ -4174,7 +4174,7 @@ pub(crate) fn set_gpu_vbios_fan_config(
 fn reset_gpu_fan_slot(gpu_id: u32) {
     with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
-            if slot.hw_override_applied_mask != 0 {
+            if (slot.hw_override_applied_mask | slot.hw_override_pending_mask) != 0 {
                 slot.removing = true;
             } else {
                 slot.reset_in_place();
@@ -4365,7 +4365,7 @@ unsafe fn apply_gpu_fan_hw_control(
     }
 
     let (mut saved_boot, prev_hw_applied) = with_fan_slots(|slots| {
-        if let Some(slot) = find_fan_slot_mut(slots, gpu_id, true) {
+        if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
             (slot.saved_boot_duty, slot.hw_override_applied_mask)
         } else {
             ([None; MAX_FAN_SLOTS], 0u32)
@@ -4373,7 +4373,11 @@ unsafe fn apply_gpu_fan_hw_control(
     });
 
     let selected_restore_mask = (prev_hw_applied & req_mask) & !selected_target_pwm_mask;
-    let needs_hw_write = selected_target_pwm_mask != 0 || selected_restore_mask != 0;
+    let write_mask = selected_target_pwm_mask | selected_restore_mask;
+    let needs_hw_write = write_mask != 0;
+    if fan.has_shared_pwm_source_conflict(selected_target_pwm_mask, write_mask, prev_hw_applied) {
+        return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
+    }
     let Some(pci) = pci.filter(|p| !p.is_null()) else {
         if needs_hw_write {
             return Err(nv_rs_core::rmapi::status::INVALID_STATE);
@@ -4391,14 +4395,30 @@ unsafe fn apply_gpu_fan_hw_control(
         return Ok(());
     };
 
-    // Publish pending override + bump ctrl_epoch BEFORE touching BAR0 so any concurrent
-    // 1 Hz poll_gpu_fan_telemetry cannot capture manual duty as saved_boot_duty or overwrite us.
-    with_fan_slots(|slots| {
-        if let Some(slot) = find_fan_slot_mut(slots, gpu_id, true) {
+    // Reserve recovery slot, publish pending override, and bump ctrl_epoch BEFORE touching BAR0
+    // so recovery/boot-duty state is guaranteed recordable and any concurrent poll_gpu_fan_telemetry
+    // cannot capture manual duty as saved_boot_duty or overwrite us.
+    if needs_hw_write {
+        let reserved_boot = with_fan_slots(|slots| {
+            let slot = find_fan_slot_mut(slots, gpu_id, true)?;
+            if slot.active_mask == 0 {
+                slot.load_poll_cfg_from_state(fan);
+            }
             slot.hw_override_pending_mask |= selected_target_pwm_mask;
             slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
-        }
-    });
+            Some(slot.saved_boot_duty)
+        });
+        let Some(boot) = reserved_boot else {
+            return Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES);
+        };
+        saved_boot = boot;
+    } else {
+        with_fan_slots(|slots| {
+            if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
+                slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
+            }
+        });
+    }
 
     let mut hw_applied = prev_hw_applied;
     let mut written_mask = 0u32;
