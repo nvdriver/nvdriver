@@ -665,15 +665,13 @@ run_audit_and_codegen() {
     return 1
 }
 
-_makeflags_has_jobs() {
+_makeflags_within_kbuild_jobs() {
     (
         set -f
-        [ "$SEM_ACTIVE" = "1" ] && exec 7>&- 8>&-
         _mf_opts=${MAKEFLAGS:-}
         case " $_mf_opts " in *" -- "*) _mf_opts=${_mf_opts%%" -- "*} ;; esac
         _mf_first=1
-        _mf_saw_job=0
-        _mf_saw_js=0
+        _mf_jobs=""
         _mf_expect_num=0
         for _mf_tok in $_mf_opts; do
             if [ "$_mf_expect_num" = "1" ]; then
@@ -681,51 +679,36 @@ _makeflags_has_jobs() {
                 case "$_mf_tok" in
                     *[!0-9]*|'') ;;
                     *[1-9]*)
-                        _mf_saw_job=1
+                        _mf_jobs=$_mf_tok
                         _mf_first=0
                         continue
                         ;;
                 esac
             fi
             case "$_mf_tok" in
-                --jobserver-auth=fifo:*|--jobserver-fds=fifo:*)
-                    _mf_p=${_mf_tok#*=fifo:}
-                    [ -p "$_mf_p" ] && [ -r "$_mf_p" ] && [ -w "$_mf_p" ] || exit 1
-                    _mf_saw_js=1
-                    ;;
-                --jobserver-auth=*,*|--jobserver-fds=*,*)
-                    _mf_fds=${_mf_tok#*=}
-                    _mf_r=${_mf_fds%%,*}
-                    _mf_w=${_mf_fds#*,}
-                    case "$_mf_r:$_mf_w" in
-                        ''|*[!0-9:]*|:*|*:) exit 1 ;;
-                    esac
-                    if [ -d /proc/self/fd ]; then
-                        [ -p "/proc/self/fd/$_mf_r" ] && [ -r "/proc/self/fd/$_mf_r" ] \
-                            && [ -p "/proc/self/fd/$_mf_w" ] && [ -w "/proc/self/fd/$_mf_w" ] || exit 1
-                    else
-                        eval ": <&$_mf_r >&$_mf_w" 2>/dev/null || exit 1
-                    fi
-                    _mf_saw_js=1
+                --jobserver-auth=*|--jobserver-fds=*)
+                    # An external jobserver's token count cannot be proven to fit
+                    # within KBUILD_JOBS, so enforce the local -j"$KBUILD_JOBS" cap.
+                    exit 1
                     ;;
                 --jobs=*)
                     _mf_n=${_mf_tok#--jobs=}
                     case "$_mf_n" in
-                        *[!0-9]*|'') _mf_saw_job=0 ;;
-                        *[1-9]*) _mf_saw_job=1 ;;
-                        *) _mf_saw_job=0 ;;
+                        *[!0-9]*|'') _mf_jobs="" ;;
+                        *[1-9]*) _mf_jobs=$_mf_n ;;
+                        *) _mf_jobs="" ;;
                     esac
                     ;;
                 --jobs|-j)
-                    _mf_saw_job=0
+                    _mf_jobs=""
                     _mf_expect_num=1
                     ;;
                 -j*)
                     _mf_n=${_mf_tok#-j}
                     case "$_mf_n" in
-                        *[!0-9]*|'') _mf_saw_job=0 ;;
-                        *[1-9]*) _mf_saw_job=1 ;;
-                        *) _mf_saw_job=0 ;;
+                        *[!0-9]*|'') _mf_jobs="" ;;
+                        *[1-9]*) _mf_jobs=$_mf_n ;;
+                        *) _mf_jobs="" ;;
                     esac
                     ;;
                 *=*) ;;
@@ -735,10 +718,10 @@ _makeflags_has_jobs() {
                         *)
                             _mf_n=${_mf_tok#*j}
                             case "$_mf_n" in
-                                '') _mf_saw_job=0; _mf_expect_num=1 ;;
-                                *[!0-9]*) _mf_saw_job=0 ;;
-                                *[1-9]*) _mf_saw_job=1 ;;
-                                *) _mf_saw_job=0 ;;
+                                '') _mf_jobs=""; _mf_expect_num=1 ;;
+                                *[!0-9]*) _mf_jobs="" ;;
+                                *[1-9]*) _mf_jobs=$_mf_n ;;
+                                *) _mf_jobs="" ;;
                             esac
                             ;;
                     esac
@@ -751,10 +734,10 @@ _makeflags_has_jobs() {
                             *)
                                 _mf_n=${_mf_tok#*j}
                                 case "$_mf_n" in
-                                    '') _mf_saw_job=0; _mf_expect_num=1 ;;
-                                    *[!0-9]*) _mf_saw_job=0 ;;
-                                    *[1-9]*) _mf_saw_job=1 ;;
-                                    *) _mf_saw_job=0 ;;
+                                    '') _mf_jobs=""; _mf_expect_num=1 ;;
+                                    *[!0-9]*) _mf_jobs="" ;;
+                                    *[1-9]*) _mf_jobs=$_mf_n ;;
+                                    *) _mf_jobs="" ;;
                                 esac
                                 ;;
                         esac
@@ -763,13 +746,21 @@ _makeflags_has_jobs() {
             esac
             _mf_first=0
         done
-        [ "$_mf_saw_job" = "1" ] || [ "$_mf_saw_js" = "1" ]
+        [ -n "$_mf_jobs" ] || exit 1
+        while :; do
+            case "$_mf_jobs" in
+                0?*) _mf_jobs=${_mf_jobs#0} ;;
+                *) break ;;
+            esac
+        done
+        [ "${#_mf_jobs}" -le 9 ] || exit 1
+        [ "$_mf_jobs" -le "$KBUILD_JOBS" ]
     )
 }
 
 _run_modules_step_body() {
     _rms_ok=0
-    if [ "$JOBS" -eq 1 ] || ! _makeflags_has_jobs; then
+    if [ "$JOBS" -eq 1 ] || ! _makeflags_within_kbuild_jobs; then
         run_step_cmd "$LOGS/modules.log" make -j"$KBUILD_JOBS" modules && _rms_ok=1
     else
         run_step_cmd "$LOGS/modules.log" make modules && _rms_ok=1

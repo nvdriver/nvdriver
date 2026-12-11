@@ -249,14 +249,18 @@ def _extract_pgid_supervisor():
     return script_text[start:end]
 
 
-def _kill_session_by_pidfd(
-    sid, *, exclude_pid=None, leader_pidfd=None, leader_poll=None, timeout=3.0
-):
+def _pidfd_exited(pidfd):
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    return bool(poller.poll(0))
+
+
+def _kill_session_by_pidfd(sid, *, exclude_pid=None, leader_pidfd=None, timeout=3.0):
     self_pid = os.getpid()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         found_live = False
-        if leader_pidfd is not None and leader_poll is not None and leader_poll() is None:
+        if leader_pidfd is not None and not _pidfd_exited(leader_pidfd):
             found_live = True
             try:
                 signal.pidfd_send_signal(leader_pidfd, signal.SIGKILL)
@@ -521,7 +525,8 @@ class _IsolatedSession:
             self._close_pipes()
             self._release_teardown_fds()
             _kill_session_by_pidfd(
-                self.pid, leader_pidfd=self._pidfd, leader_poll=self.poll
+                self.pid,
+                leader_pidfd=self._pidfd if self._pidfd >= 0 else None,
             )
         finally:
             if self._pidfd >= 0:
@@ -1082,12 +1087,12 @@ class GuestStepTests(unittest.TestCase):
             self.assertEqual(mk_lines[0], "-j1 modules")
             self.assertEqual(mk_lines[1], r"FOO=bar\ baz -j8")
 
-        for mf in ("-j2", "--jobs=2", "-kj2", "-j 2", "--jobs 2"):
+        for mf in ("-j2", "--jobs=2", "-kj2", "-j 2", "--jobs 2", "-j32 -j2"):
             with self.subTest(makeflags=mf), tempfile.TemporaryDirectory() as work:
                 scratch = Path(work)
                 kj_file = scratch / "guest_kbuild_jobs.txt"
                 mk_file = scratch / "modules_make_args.txt"
-                caller_env = self._write_mem_budget(scratch, host_avail_gib=32)
+                caller_env = self._write_mem_budget(scratch, host_avail_gib=4)
                 caller_env["NV_RS_KBUILD_JOBS"] = "2"
                 caller_env["MAKEFLAGS"] = mf
                 caller_env["GUEST_KBUILD_JOBS_FILE"] = str(kj_file)
@@ -1103,6 +1108,31 @@ class GuestStepTests(unittest.TestCase):
                 mk_lines = mk_file.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(mk_lines[0], "modules")
                 self.assertEqual(mk_lines[1], mf)
+
+        for mf in (
+            "-j32",
+            "--jobs=32",
+            "-kj32",
+            "-j 32",
+            "--jobs 32",
+            "-j2 -j32",
+            "-j99999999999999999999",
+        ):
+            with self.subTest(oversized_makeflags=mf), tempfile.TemporaryDirectory() as work:
+                scratch = Path(work)
+                mk_file = scratch / "modules_make_args.txt"
+                over_env = self._write_mem_budget(scratch, host_avail_gib=4)
+                over_env["MAKEFLAGS"] = mf
+                over_env["MODULES_MAKE_ARGS_FILE"] = str(mk_file)
+                res_over, _ = self.simulate(
+                    "",
+                    extra_args=("--offline", "--jobs", "8"),
+                    extra_env=over_env,
+                )
+                self.assertEqual(res_over.returncode, 0, res_over.stdout + res_over.stderr)
+                over_lines = mk_file.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(over_lines[0], "-j3 modules")
+                self.assertEqual(over_lines[1], mf)
 
         for mf in ("-j", "--jobs", "-kj", "k -j", "-j2 -j"):
             with self.subTest(unlimited_makeflags=mf), tempfile.TemporaryDirectory() as work:
@@ -1123,18 +1153,30 @@ class GuestStepTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
-            mk_file = scratch / "modules_make_args.txt"
-            js_env = self._write_mem_budget(scratch, host_avail_gib=32)
-            js_env["MAKEFLAGS"] = "-j2 --jobserver-auth=3,4"
-            js_env["MODULES_MAKE_ARGS_FILE"] = str(mk_file)
-            res_js, _ = self.simulate(
-                "",
-                extra_args=("--offline", "--jobs", "8"),
-                extra_env=js_env,
-            )
-            self.assertEqual(res_js.returncode, 0, res_js.stdout + res_js.stderr)
-            js_lines = mk_file.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(js_lines[0], "-j4 modules")
+            fifo_path = scratch / "jobserver.fifo"
+            os.mkfifo(fifo_path)
+            fifo_fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                for mf in (
+                    "-j2 --jobserver-auth=3,4",
+                    f"-j2 --jobserver-auth=fifo:{fifo_path}",
+                    f"--jobserver-auth=fifo:{fifo_path}",
+                ):
+                    with self.subTest(jobserver_makeflags=mf):
+                        mk_file = scratch / "modules_make_args.txt"
+                        js_env = self._write_mem_budget(scratch, host_avail_gib=4)
+                        js_env["MAKEFLAGS"] = mf
+                        js_env["MODULES_MAKE_ARGS_FILE"] = str(mk_file)
+                        res_js, _ = self.simulate(
+                            "",
+                            extra_args=("--offline", "--jobs", "8"),
+                            extra_env=js_env,
+                        )
+                        self.assertEqual(res_js.returncode, 0, res_js.stdout + res_js.stderr)
+                        js_lines = mk_file.read_text(encoding="utf-8").splitlines()
+                        self.assertEqual(js_lines[0], "-j3 modules")
+            finally:
+                os.close(fifo_fd)
 
     def test_host_rlib_dir_propagation_ignores_stderr_warnings(self):
         with tempfile.TemporaryDirectory() as work:
@@ -3068,6 +3110,78 @@ class GuestStepTests(unittest.TestCase):
                     f"init-error cleanup left runner {runner_pid} or grandchild {gc_pid} (pgid {gc_pgid})",
                 )
             finally:
+                if gc_fd >= 0:
+                    try:
+                        signal.pidfd_send_signal(gc_fd, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    os.close(gc_fd)
+
+    def test_isolated_session_exit_cleans_up_when_waitid_fails(self):
+        with tempfile.TemporaryDirectory() as work:
+            gc_pid_file = Path(work) / "gc.pid"
+            gc_code = (
+                "import os, pathlib, sys, time\n"
+                "os.setpgid(0, 0)\n"
+                "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()}\\n', encoding='ascii')\n"
+                "time.sleep(30)\n"
+            )
+            leader_pid = None
+            gc_pid = None
+            gc_pgid = None
+            gc_fd = -1
+
+            def faulty_waitid(*_args, **_kwargs):
+                raise OSError(errno.ENOSYS, "simulated waitid failure")
+
+            patcher = mock.patch("os.waitid", side_effect=faulty_waitid)
+            patched = False
+            try:
+                with self.assertRaises(RuntimeError) as ctx:
+                    with self._isolated_session(
+                        [
+                            "/bin/sh",
+                            "-c",
+                            '"$1" -c "$2" "$3" </dev/null >/dev/null 2>&1 & wait',
+                            "_",
+                            sys.executable,
+                            gc_code,
+                            str(gc_pid_file),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    ) as sess:
+                        leader_pid = sess.pid
+                        gc_pid = _wait_until(lambda: self._read_int_file(gc_pid_file), 5.0)
+                        self.assertIsNotNone(gc_pid, "separate-PGID grandchild never wrote its PID")
+                        st = _read_proc_stat(gc_pid)
+                        self.assertIsNotNone(st)
+                        self.assertNotIn(st[0], (b"Z", b"X"))
+                        self.assertEqual(st[3], leader_pid)
+                        self.assertNotEqual(st[2], leader_pid)
+                        gc_pgid = st[2]
+                        gc_fd = os.pidfd_open(gc_pid)
+                        # Keep waitid failing across _IsolatedSession.__exit__.
+                        patcher.start()
+                        patched = True
+                        raise RuntimeError("original body failure")
+                self.assertEqual(str(ctx.exception), "original body failure")
+                dead = _wait_until(
+                    lambda: (
+                        not self._is_pid_running(leader_pid)
+                        and not self._is_pid_running(gc_pid)
+                        and not self._is_pgid_alive(gc_pgid)
+                    ),
+                    2.0,
+                )
+                self.assertTrue(
+                    dead,
+                    f"exit cleanup left leader {leader_pid} or grandchild {gc_pid} (pgid {gc_pgid})",
+                )
+            finally:
+                if patched:
+                    patcher.stop()
                 if gc_fd >= 0:
                     try:
                         signal.pidfd_send_signal(gc_fd, signal.SIGKILL)
