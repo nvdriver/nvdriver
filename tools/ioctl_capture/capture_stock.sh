@@ -5,6 +5,8 @@
 #   sh tools/ioctl_capture/capture_stock.sh run NAME -- CMD...   # record CMD into captures/NAME.jsonl
 #   sh tools/ioctl_capture/capture_stock.sh restore   # unload stock, reload nvidia_rs via dev_reload.sh
 #
+# NV_CAPTURE_LIBRARY_PATH overrides the workload library path after CAPTURE_SUDO.
+# Use only trusted library directories, especially for privileged captures.
 # Needs the stock modules built for the running kernel (STOCK_SRC, default
 # ../nvidia-open-620.73.04/kernel-open) and the user's explicit approval for the swap.
 # Never reset the GPU or reboot from here. A command that times out is a stop signal.
@@ -85,6 +87,12 @@ run)
         echo "invalid CAPTURE_TIMEOUT=$timeout_s (expected positive integer seconds)" >&2
         exit 2 ;;
     esac
+    # Apply the explicit library path to the workload, not the timeout supervisor.
+    if [ -n "${NV_CAPTURE_LIBRARY_PATH:-}" ]; then
+        # Pass the path as data and exec the exact argv; env would parse a
+        # workload executable containing "=" as another assignment.
+        set -- bash -p -c 'export LD_LIBRARY_PATH="$1"; shift; exec -- "$@"' _ "$NV_CAPTURE_LIBRARY_PATH" "$@"
+    fi
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 -- "$timeout_s" "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
     rc=$?
@@ -113,17 +121,22 @@ restore)
         *) echo "refusing: invalid NV_RS_CAPTURE_BDF=$NV_RS_CAPTURE_BDF"; exit 2 ;;
         esac
     fi
+    # Prepare memory on every restore, including retries with a loaded core.
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
-    for m in nvidia_uvm nvidia; do
-        [ -e "/sys/module/$m" ] || continue
-        bounded 120 sudo rmmod "$m" || exit 1
-    done
-    # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
-    sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
-    for n in /dev/nvidia[0-9]*; do
-        [ -e "$n" ] || [ -L "$n" ] || continue
-        sudo rm -f "$n"
-    done
+    # On a restore retry the replacement may already own the device aliases
+    # and compatibility modules. Leave them intact if dev_reload refuses.
+    if [ ! -e /sys/module/nvidia_rs ]; then
+        for m in nvidia_uvm nvidia; do
+            [ -e "/sys/module/$m" ] || continue
+            bounded 120 sudo rmmod "$m" || exit 1
+        done
+        # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
+        sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidiactl
+        for n in /dev/nvidia[0-9]*; do
+            [ -e "$n" ] || [ -L "$n" ] || continue
+            sudo rm -f "$n"
+        done
+    fi
     reload_rc=0
     # Reloading nvidia_rs needs tools/dev_reload.sh (development-mode tooling, separate PR).
     if [ -f tools/dev_reload.sh ]; then
