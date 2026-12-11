@@ -149,11 +149,20 @@ pub const FBHUB_NUM_ACTIVE_LTCS: u32 = 0x0010_0800;
 pub const FBHUB_NUM_ACTIVE_LTCS2: u32 = 0x0010_0804;
 pub const HSHUB_CONFIG0_ALL_PCIE: u32 = 0xffff_0000;
 
+/// Boot-time GV100 NVLink masks separating physically discovered PTOP/IOCTRL links from
+/// links that passed MINION/IOCTRL/DLPL initialization and are eligible for training.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100NvlinkBootMasks {
+    pub discovered_mask: u8,
+    pub enabled_mask: u8,
+}
+
 /// Result of per-GPU MINION boot and link initialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MinionBootReport {
     pub minion_booted: bool,
     pub minion_status: u32,
+    pub discovered_mask: u8,
     pub dlcmd_ok_mask: u8,
     pub safe_mask: u8,
     pub diag_cmd0_pll: u32,
@@ -173,6 +182,11 @@ pub const fn link_mif_base(link: u8) -> u32 {
 #[inline]
 pub const fn tlc_base(link: u8) -> u32 {
     TLC_BASE + (link as u32) * LINK_STRIDE
+}
+
+#[inline]
+fn try_rd_valid<R: RegisterIo>(regs: &mut R, addr: u32) -> Option<u32> {
+    regs.read32(addr).ok().filter(|&v| !is_pri_fault_word(v))
 }
 
 #[inline]
@@ -549,7 +563,7 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     mask: u8,
     mut delay_us: D,
-) {
+) -> bool {
     let mask32 = u32::from(mask);
     wr(regs, MINION_INTR_NONSTALL_EN, 0x0);
     wr(regs, MINION_INTR_STALL_EN, 0xf);
@@ -567,12 +581,18 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
     wr(regs, PTRIM_SYS_NVLINK_UPHY_CFG, cfg2 & 0xffff_fffc);
 
     // 2. Clear IOCTRL+0x148 reset-disable bits 16..21 for enabled links (`_nv038504rm`).
-    let dis = rd(regs, IOCTRL_DISABLE_RESET);
+    let Some(dis) = try_rd_valid(regs, IOCTRL_DISABLE_RESET) else {
+        return false;
+    };
     wr(regs, IOCTRL_DISABLE_RESET, dis & !(mask32 << 16));
 
     // 3. Ensure common reset (bit 31) is deasserted, then pulse per-link reset
-    //    in IOCTRL+0x144 for enabled links only (`_nv038431rm`).
-    let dbg_base = rd(regs, IOCTRL_DEBUG_RESET) | 0x8000_0000 | mask32;
+    //    in IOCTRL+0x144 for enabled links only (`_nv038431rm`). Fail before writing
+    //    if any source read faults so a `0xffff_ffff` read never releases unselected links.
+    let Some(dbg_cur) = try_rd_valid(regs, IOCTRL_DEBUG_RESET) else {
+        return false;
+    };
+    let dbg_base = dbg_cur | 0x8000_0000 | mask32;
     wr(regs, IOCTRL_DEBUG_RESET, dbg_base);
     delay_us(20);
     for link in 0..(GV100_MAX_LINKS as u8) {
@@ -580,10 +600,14 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
             continue;
         }
         let bit = 1u32 << link;
-        let cur = rd(regs, IOCTRL_DEBUG_RESET);
+        let Some(cur) = try_rd_valid(regs, IOCTRL_DEBUG_RESET) else {
+            return false;
+        };
         wr(regs, IOCTRL_DEBUG_RESET, cur & !bit);
         delay_us(20);
-        let cur2 = rd(regs, IOCTRL_DEBUG_RESET);
+        let Some(cur2) = try_rd_valid(regs, IOCTRL_DEBUG_RESET) else {
+            return false;
+        };
         wr(regs, IOCTRL_DEBUG_RESET, cur2 | bit);
         delay_us(20);
     }
@@ -592,7 +616,9 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
     //    include each enabled link AND its PLL master link so odd-only masks can still run
     //    `DLCMD_INITPLL` on the master. Enable `DLPL+0x18` bit 31 (`_nv038145rm`) for enabled links only.
     let reset_mask = u32::from(mask | gv100_pll_master_mask(mask));
-    let rst = rd(regs, IOCTRL_RESET);
+    let Some(rst) = try_rd_valid(regs, IOCTRL_RESET) else {
+        return false;
+    };
     wr(regs, IOCTRL_RESET, rst | (reset_mask << 8));
     delay_us(20);
     for link in 0..(GV100_MAX_LINKS as u8) {
@@ -600,9 +626,11 @@ fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
             continue;
         }
         let reg = dlpl_base(link) + DLPL_LINK_CONFIG;
-        let cur = rd(regs, reg);
-        wr(regs, reg, cur | 0x8000_0000);
+        if let Some(cur) = try_rd_valid(regs, reg) {
+            wr(regs, reg, cur | 0x8000_0000);
+        }
     }
+    true
 }
 
 /// Releases GV100 NVLink UPHY clock gates, pulses per-link IOCTRL resets, enables IOCTRL
@@ -620,7 +648,7 @@ pub fn init_ioctrl_and_links_masked<R: RegisterIo, D: FnMut(u32)>(
         return;
     }
     init_ioctrl_pre_minion_masked(regs, mask);
-    init_ioctrl_and_links_post_boot(regs, mask, delay_us);
+    let _ = init_ioctrl_and_links_post_boot(regs, mask, delay_us);
 }
 
 /// Releases GV100 NVLink UPHY clock gates, IOCTRL resets, and DLPL enables across all 6 links.
@@ -633,10 +661,10 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
     header: &[u8],
     ucode: &[u8],
     mut delay_us: D,
-) -> (bool, u32, u8) {
+) -> (bool, u32, u8, bool) {
     let link_mask = match gv100_try_discovered_nvlink_mask_with_retry(regs) {
         Some(mask) if mask != 0 => mask,
-        _ => return (false, 0, 0),
+        _ => return (false, 0, 0, false),
     };
 
     // Exact `_nv047698rm` order: IOCTRL clock-gating (`_nv038149rm`) and MIF (`_nv038156rm`)
@@ -645,11 +673,11 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
 
     let st = rd(regs, MINION_STATUS);
     if (st & 0xff) == MINION_STATUS_BOOT {
-        init_ioctrl_and_links_post_boot(regs, link_mask, &mut delay_us);
-        return (true, st, link_mask);
+        let post_ok = init_ioctrl_and_links_post_boot(regs, link_mask, &mut delay_us);
+        return (true, st, link_mask, post_ok);
     }
     if header.len() < 44 {
-        return (false, st, link_mask);
+        return (false, st, link_mask, false);
     }
     // Header layout (11 u32 words, verified on GV100 0x114f3f8):
     // [0] non-sec IMEM offset (0x0), [1] non-sec IMEM size (0x1800)
@@ -666,7 +694,7 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
         || imem_sec_off.saturating_add(imem_sec_size) > ucode.len()
         || dmem_off.saturating_add(dmem_size) > ucode.len()
     {
-        return (false, st, link_mask);
+        return (false, st, link_mask, false);
     }
 
     // 1. Load non-secure IMEM starting at offset 0 (AINCW = bit 24).
@@ -744,10 +772,10 @@ fn boot_minion_with_discovered_mask<R: RegisterIo, D: FnMut(u32)>(
     )
     .is_ok()
     {
-        init_ioctrl_and_links_post_boot(regs, link_mask, &mut delay_us);
-        return (true, last_st, link_mask);
+        let post_ok = init_ioctrl_and_links_post_boot(regs, link_mask, &mut delay_us);
+        return (true, last_st, link_mask, post_ok);
     }
-    (false, last_st, link_mask)
+    (false, last_st, link_mask, false)
 }
 
 /// PIO-loads MINION IMEM (non-secure + secure) and DMEM from the unpacked 11-word header
@@ -759,7 +787,7 @@ pub fn boot_minion<R: RegisterIo, D: FnMut(u32)>(
     ucode: &[u8],
     delay_us: D,
 ) -> (bool, u32) {
-    let (booted, status, _) = boot_minion_with_discovered_mask(regs, header, ucode, delay_us);
+    let (booted, status, _, _) = boot_minion_with_discovered_mask(regs, header, ucode, delay_us);
     (booted, status)
 }
 
@@ -843,12 +871,14 @@ pub fn boot_minion_and_init_links<R: RegisterIo, D: FnMut(u32)>(
     ucode: &[u8],
     mut delay_us: D,
 ) -> MinionBootReport {
-    let (booted, minion_status, link_mask) =
+    let (booted, minion_status, link_mask, post_ok) =
         boot_minion_with_discovered_mask(regs, header, ucode, &mut delay_us);
+    let discovered_mask = link_mask & GV100_LINK_MASK;
     if !booted {
         return MinionBootReport {
             minion_booted: false,
             minion_status,
+            discovered_mask,
             dlcmd_ok_mask: 0,
             safe_mask: 0,
             diag_cmd0_pll: 0,
@@ -856,7 +886,11 @@ pub fn boot_minion_and_init_links<R: RegisterIo, D: FnMut(u32)>(
         };
     }
 
-    let ready_mask = verify_initialized_links(regs, link_mask);
+    let ready_mask = if post_ok {
+        verify_initialized_links(regs, discovered_mask)
+    } else {
+        0
+    };
     let diag_cmd0_pll = if ready_mask != 0 {
         let first_link = ready_mask
             .trailing_zeros()
@@ -875,6 +909,7 @@ pub fn boot_minion_and_init_links<R: RegisterIo, D: FnMut(u32)>(
     MinionBootReport {
         minion_booted: true,
         minion_status,
+        discovered_mask,
         dlcmd_ok_mask: ready_mask,
         safe_mask,
         diag_cmd0_pll,
@@ -1149,13 +1184,20 @@ pub fn gv100_find_ioctrl_pri_base<R: RegisterIo>(regs: &mut R) -> PtopIoctrlLook
     }
 }
 
-fn gv100_try_discover_ioctrl_links<R: RegisterIo>(regs: &mut R, pri_base: u32) -> Option<u8> {
+fn gv100_try_discover_ioctrl_links<R: RegisterIo>(
+    regs: &mut R,
+    pri_base: u32,
+    ptop_found: bool,
+) -> Option<u8> {
     let w0 = rd(regs, pri_base);
     if is_pri_fault_word(w0) {
         return None;
     }
     if w0 == 0 || ((w0 >> 2) & 0x3f) != IOCTRL_DISCOVERY_DEVICE_IOCTRL {
-        return Some(0);
+        // When PTOP located an IOCTRL PRI base, a zero or non-IOCTRL header is invalid
+        // (`_nv047224rm` returns `0x56`); fail as `None` so callers retry or fail closed
+        // rather than recording `Verified(0)`. Keep `Some(0)` for unpopulated mock fixtures.
+        return if ptop_found { None } else { Some(0) };
     }
     let w1 = rd(regs, pri_base + 4);
     if is_pri_fault_word(w1) {
@@ -1207,7 +1249,7 @@ fn gv100_try_discover_ioctrl_links<R: RegisterIo>(regs: &mut R, pri_base: u32) -
 /// and masks off init-disabled links from `pri_base + 0x148` bits `[21:16]` (`_nv038017rm`).
 /// Returns the 6-bit mask of physically present, enabled GV100 NVLink links (`0..5`).
 pub fn gv100_discover_ioctrl_links<R: RegisterIo>(regs: &mut R, pri_base: u32) -> u8 {
-    gv100_try_discover_ioctrl_links(regs, pri_base).unwrap_or(0)
+    gv100_try_discover_ioctrl_links(regs, pri_base, true).unwrap_or(0)
 }
 
 /// Discovers available GV100 NVLink links via exact R580 `NV_PTOP_DEVICE_INFO` (`0x22700`,
@@ -1215,19 +1257,22 @@ pub fn gv100_discover_ioctrl_links<R: RegisterIo>(regs: &mut R, pri_base: u32) -
 /// `_nv047224rm`) masked by `~((RD32(pri_base + 0x148) >> 16) & 0x3f)` (`_nv038017rm`).
 ///
 /// Returns `Some(0)` when PTOP/IOCTRL confirms zero links (e.g. TITAN V / PCIe V100) and `None`
-/// when a PRI/bus fault (`u32::MAX` / `0xbad*`) interrupted the scan.
+/// when a PRI/bus fault (`u32::MAX` / `0xbad*`) or an invalid IOCTRL header at a PTOP-located
+/// PRI base interrupted the scan.
 pub fn gv100_try_discovered_nvlink_mask<R: RegisterIo>(regs: &mut R) -> Option<u8> {
-    let pri_base = match gv100_find_ioctrl_pri_base(regs) {
-        PtopIoctrlLookup::Found(base) => base,
+    let (pri_base, ptop_found) = match gv100_find_ioctrl_pri_base(regs) {
+        PtopIoctrlLookup::Found(base) => (base, true),
         PtopIoctrlLookup::Absent => return Some(0),
         PtopIoctrlLookup::Faulted => return None,
-        PtopIoctrlLookup::Unpopulated => IOCTRL_BASE,
+        PtopIoctrlLookup::Unpopulated => (IOCTRL_BASE, false),
     };
-    gv100_try_discover_ioctrl_links(regs, pri_base)
+    gv100_try_discover_ioctrl_links(regs, pri_base, ptop_found)
 }
 
+/// Retries [`gv100_try_discovered_nvlink_mask`] once when the first scan fails (`None`),
+/// while preserving confirmed `Some(0)` without a second scan.
 #[inline]
-fn gv100_try_discovered_nvlink_mask_with_retry<R: RegisterIo>(regs: &mut R) -> Option<u8> {
+pub fn gv100_try_discovered_nvlink_mask_with_retry<R: RegisterIo>(regs: &mut R) -> Option<u8> {
     gv100_try_discovered_nvlink_mask(regs).or_else(|| gv100_try_discovered_nvlink_mask(regs))
 }
 
@@ -1522,10 +1567,12 @@ pub fn initial_gv100_pce2lce_topology(discovered_mask: u8) -> &'static Gv100PceL
 /// Selects the matching `DAT_00f8f4a0` PCE2LCE entry for the GPU's `discovered_mask` and
 /// active peer topology:
 /// - `0` discovered links or no peers/sysmem links: entry `[0]` (`expose = 0x0f`, PCIe-only).
-/// - `1..=2` discovered links with peers (healthy 2-link or degraded 1-link): entry `[5]`
-///   (`expose = 0x1f`, dedicated GRCE0/1 + 2-PCE LCE4; never upgrades to 8-CE SXM2 `[13]`).
-/// - `3..=6` discovered links (Quadro GV100 / Tesla V100-SXM2): matches exact `DAT_00f8f4a0`
-///   entries `[0..=13]`, with partial 4-GPU NV2 fallback (`[11]`) and 8-GPU cube fallback (`[13]`).
+/// - `1..=2` discovered links with at most 1 peer (healthy 2-link or degraded 1-link): entry `[5]`
+///   (`expose = 0x1f`, dedicated GRCE0/1 + 2-PCE LCE4; two-peer topologies fall through to the
+///   table lookup/fallback instead of taking the 1-peer NV2 shortcut).
+/// - `3..=6` discovered links (Quadro GV100 / Tesla V100-SXM2) or multi-peer topologies: matches
+///   exact `DAT_00f8f4a0` entries `[0..=13]`, with partial 4-GPU NV2 fallback (`[11]`) and 8-GPU
+///   cube fallback (`[13]`).
 pub fn select_gv100_pce2lce_topology_for_links(
     discovered_mask: u8,
     sysmem_links: u32,
@@ -1536,7 +1583,7 @@ pub fn select_gv100_pce2lce_topology_for_links(
     if discovered_links == 0 || (sysmem_links == 0 && num_peers == 0) {
         return &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX];
     }
-    if discovered_links <= 2 {
+    if discovered_links <= 2 && num_peers <= 1 {
         return &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DUAL_NV2_IDX];
     }
     for entry in &GV100_PCE2LCE_TOPOLOGY_TABLE {
@@ -3028,18 +3075,145 @@ mod tests {
         assert_eq!(rep_fail.dlcmd_ok_mask, 0);
         assert!(persistent.0.writes.is_empty());
 
-        // 3. Dropped DLPL_LINK_CONFIG write on link 1 excludes link 1 from dlcmd_ok_mask.
+        // 3. Dropped DLPL_LINK_CONFIG write on link 1 excludes link 1 from dlcmd_ok_mask while
+        //    preserving the true physical discovered_mask (0x03).
         let mut dlpl_drop = MinionBar0::new(0x03);
         dlpl_drop.0.set_read_only(dlpl_base(1) + DLPL_LINK_CONFIG);
         let rep_partial = boot_minion_and_init_links(&mut dlpl_drop, &hdr, &ucode, |_| {});
         assert!(rep_partial.minion_booted);
+        assert_eq!(rep_partial.discovered_mask, 0x03);
         assert_eq!(rep_partial.dlcmd_ok_mask, 0x01);
 
-        // 4. Dropped IOCTRL_RESET deassert excludes all links from dlcmd_ok_mask.
+        // 4. Dropped IOCTRL_RESET deassert excludes all links from dlcmd_ok_mask while preserving
+        //    the true physical discovered_mask (0x03).
         let mut rst_drop = MinionBar0::new(0x03);
         rst_drop.0.set_read_only(IOCTRL_RESET);
         let rep_rst = boot_minion_and_init_links(&mut rst_drop, &hdr, &ucode, |_| {});
         assert!(rep_rst.minion_booted);
+        assert_eq!(rep_rst.discovered_mask, 0x03);
         assert_eq!(rep_rst.dlcmd_ok_mask, 0);
+    }
+
+    #[test]
+    fn two_link_two_peer_topology_skips_single_peer_nv2_shortcut() {
+        // 2-link board with 1 peer still takes the dedicated 1-peer NV2 entry [5] (expose = 0x1f).
+        let one_peer = select_gv100_pce2lce_topology_for_links(0x03, 0, 1, 1);
+        assert_eq!(one_peer.expose_ce_mask, 0x1f);
+
+        // 2-link board with 2 distinct peers (e.g. 1 link each) must NOT take the 1-peer NV2
+        // shortcut; it falls through to table lookup / multi-peer fallback (expose = 0xff).
+        let two_peers = select_gv100_pce2lce_topology_for_links(0x03, 0, 1, 2);
+        assert_eq!(
+            two_peers.expose_ce_mask,
+            GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].expose_ce_mask
+        );
+        assert_ne!(two_peers.expose_ce_mask, 0x1f);
+
+        // Exact table hit for 2 peers with sysmem links is also reachable on a 2-link mask.
+        let sysmem_two_peers = select_gv100_pce2lce_topology_for_links(0x03, 2, 2, 2);
+        assert_eq!(sysmem_two_peers.expose_ce_mask, 0x3f);
+    }
+
+    #[test]
+    fn ptop_found_zero_or_invalid_ioctrl_header_returns_none_and_retry_recovers() {
+        // 1. PTOP locates IOCTRL_BASE, but header reads 0 (invalid per `_nv047224rm`): must
+        //    return None instead of Some(0).
+        let mut zero_hdr = MockBar0::new();
+        seed_ptop_sxm(&mut zero_hdr);
+        zero_hdr.set(IOCTRL_BASE, 0);
+        assert_eq!(gv100_try_discovered_nvlink_mask(&mut zero_hdr), None);
+
+        // 2. Non-IOCTRL device ID in header when PTOP located IOCTRL_BASE also returns None.
+        zero_hdr.set(IOCTRL_BASE, 0x8020_0009); // device = 2 != 1
+        assert_eq!(gv100_try_discovered_nvlink_mask(&mut zero_hdr), None);
+
+        // 3. Valid IOCTRL header with no enabled DLPL links (or all disabled in IOCTRL+0x148)
+        //    still returns Some(0), as does populated PTOP without an IOCTRL entry.
+        seed_ioctrl(&mut zero_hdr, 0);
+        assert_eq!(gv100_try_discovered_nvlink_mask(&mut zero_hdr), Some(0));
+        seed_ioctrl(&mut zero_hdr, 0x03);
+        zero_hdr.set(IOCTRL_DISABLE_RESET, 0x0003_0000);
+        assert_eq!(gv100_try_discovered_nvlink_mask(&mut zero_hdr), Some(0));
+
+        let mut no_ioctrl = MockBar0::new();
+        seed_ptop_pcie(&mut no_ioctrl);
+        assert_eq!(
+            gv100_try_discovered_nvlink_mask_with_retry(&mut no_ioctrl),
+            Some(0)
+        );
+        let reads_after_absent = no_ioctrl.reads.len();
+        assert_eq!(reads_after_absent, PTOP_DEVICE_INFO_COUNT as usize);
+
+        // 4. `gv100_try_discovered_nvlink_mask_with_retry` recovers from a one-shot PTOP fault
+        //    and fails closed to None on a persistent fault.
+        let mut one_shot = MockBar0::new();
+        seed_ptop_sxm(&mut one_shot);
+        seed_ioctrl(&mut one_shot, 0x3f);
+        one_shot.push_reads(PTOP_DEVICE_INFO_BASE, &[0xbadf_5000]);
+        assert_eq!(
+            gv100_try_discovered_nvlink_mask_with_retry(&mut one_shot),
+            Some(0x3f)
+        );
+
+        let mut persistent = MockBar0::new();
+        seed_ptop_sxm(&mut persistent);
+        seed_ioctrl(&mut persistent, 0x3f);
+        persistent.set(PTOP_DEVICE_INFO_BASE, 0xbadf_5000);
+        assert_eq!(
+            gv100_try_discovered_nvlink_mask_with_retry(&mut persistent),
+            None
+        );
+    }
+
+    #[test]
+    fn failed_reset_source_reads_abort_before_writing_ioctrl_resets() {
+        let mut hdr = [0u8; 44];
+        hdr[4..8].copy_from_slice(&0x100u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&0x200u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&0x100u32.to_le_bytes());
+        hdr[20..24].copy_from_slice(&0x100u32.to_le_bytes());
+        hdr[24..28].copy_from_slice(&0x100u32.to_le_bytes());
+        let ucode = [0xaa_u8; 0x300];
+
+        // 1. Failed IOCTRL_DEBUG_RESET read must abort BEFORE writing IOCTRL_DEBUG_RESET or
+        //    IOCTRL_RESET, never releasing reset on unselected links via 0xffff_ffff.
+        let mut dbg_fail = MockBar0::new();
+        dbg_fail.fail_reads(IOCTRL_DEBUG_RESET, NvStatus(0x25));
+        init_ioctrl_and_links_masked(&mut dbg_fail, 0x03, |_| {});
+        assert!(dbg_fail.writes_to(IOCTRL_DEBUG_RESET).is_empty());
+        assert!(dbg_fail.writes_to(IOCTRL_RESET).is_empty());
+
+        // 2. Failed IOCTRL_DEBUG_RESET read on the per-link re-assert step must abort without
+        //    writing 0xffff_ffff to IOCTRL_DEBUG_RESET or touching IOCTRL_RESET.
+        let mut dbg_pulse_fail = MockBar0::new();
+        dbg_pulse_fail.push_reads(IOCTRL_DEBUG_RESET, &[0x0, 0x8000_0003, u32::MAX]);
+        init_ioctrl_and_links_masked(&mut dbg_pulse_fail, 0x03, |_| {});
+        assert!(
+            dbg_pulse_fail
+                .writes_to(IOCTRL_DEBUG_RESET)
+                .into_iter()
+                .all(|v| (v & 0x3c) == 0),
+            "unselected debug-reset links must never be released"
+        );
+        assert!(dbg_pulse_fail.writes_to(IOCTRL_RESET).is_empty());
+
+        // 3. Failed IOCTRL_RESET read must abort BEFORE writing IOCTRL_RESET and exclude all
+        //    links from `dlcmd_ok_mask` even if MINION booted.
+        let mut rst_fail = MinionBar0::new(0x03);
+        rst_fail.0.fail_reads(IOCTRL_RESET, NvStatus(0x25));
+        let rep = boot_minion_and_init_links(&mut rst_fail, &hdr, &ucode, |_| {});
+        assert!(rep.minion_booted);
+        assert_eq!(rep.discovered_mask, 0x03);
+        assert_eq!(rep.dlcmd_ok_mask, 0);
+        assert!(rst_fail.0.writes_to(IOCTRL_RESET).is_empty());
+
+        // 4. Successful reads preserve normal RMW targeting only selected links (0x03).
+        let mut ok_bar = MockBar0::new();
+        ok_bar
+            .set(IOCTRL_DEBUG_RESET, 0x0000_0100)
+            .set(IOCTRL_RESET, 0x0001_0000);
+        init_ioctrl_and_links_masked(&mut ok_bar, 0x03, |_| {});
+        assert_eq!(ok_bar.get(IOCTRL_DEBUG_RESET), 0x8000_0103);
+        assert_eq!(ok_bar.get(IOCTRL_RESET), 0x0001_0300);
     }
 }

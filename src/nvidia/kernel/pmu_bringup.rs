@@ -2826,12 +2826,15 @@ fn runtime_nvenc_boot_one(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> Option<u8> {
+fn runtime_nvlink_boot(
+    regs: &mut LockedGpuRegisters,
+    firmware: &LoadedPack,
+) -> Option<nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks> {
     use nv_rs_core::gpu::nvlink_gv100;
     if !unsafe { nv_rs_nvlink_enabled() } {
         return None;
     }
-    let discovered = nvlink_gv100::gv100_discovered_nvlink_mask(regs);
+    let discovered = nvlink_gv100::gv100_try_discovered_nvlink_mask_with_retry(regs).unwrap_or(0);
     if discovered == 0 {
         return None;
     }
@@ -2910,9 +2913,20 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
             rep.diag_cmd0_phy,
         );
     }
-    rep.minion_booted
-        .then_some(rep.dlcmd_ok_mask & nvlink_gv100::GV100_LINK_MASK)
-        .filter(|&m| m != 0)
+    let phys = if rep.discovered_mask != 0 {
+        rep.discovered_mask
+    } else {
+        discovered
+    } & nvlink_gv100::GV100_LINK_MASK;
+    let enabled = if rep.minion_booted {
+        rep.dlcmd_ok_mask & phys
+    } else {
+        0
+    };
+    (phys != 0).then_some(nvlink_gv100::Gv100NvlinkBootMasks {
+        discovered_mask: phys,
+        enabled_mask: enabled,
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3231,7 +3245,9 @@ fn run_runtime_engines(
                                 if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
                                     runtime_nvdec_boot(io, nvdec_wpr_addr);
                                 }
-                                let mut nvlink_discovered_mask: Option<u8> = None;
+                                let mut nvlink_boot_masks: Option<
+                                    nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks,
+                                > = None;
                                 if let Some(firmware) = firmware {
                                     runtime_nvenc_boot_all(
                                         io.registers,
@@ -3239,10 +3255,13 @@ fn run_runtime_engines(
                                         io.parts.computed.usable,
                                         io.parts.records,
                                     );
-                                    nvlink_discovered_mask =
+                                    nvlink_boot_masks =
                                         runtime_nvlink_boot(io.registers, firmware);
                                 }
-                                let nvlink_ready = nvlink_discovered_mask.is_some();
+                                let nvlink_enabled_mask = nvlink_boot_masks
+                                    .map(|m| m.enabled_mask & m.discovered_mask)
+                                    .filter(|&m| m != 0);
+                                let nvlink_ready = nvlink_enabled_mask.is_some();
                                 let main_ctx_size = u64::from(field!(io, sizes).sizes[0]);
                                 let plan = io.parts.plan;
                                 let computed = io.parts.computed;
@@ -4883,14 +4902,14 @@ fn run_runtime_engines(
                                     hshub_ok && seq_ok
                                 };
                                 let (ce_ready, ce_cleanup_needed) =
-                                    if let Some(discovered_nvlink_mask) = nvlink_discovered_mask {
+                                    if let Some(enabled_nvlink_mask) = nvlink_enabled_mask {
                                         // Program the upfront NVLink PCE2LCE map matching the boot-time
-                                        // fused link count before PFIFO/CE bringup (0 links -> Table[0],
+                                        // verified link count before PFIFO/CE bringup (0 links -> Table[0],
                                         // 1..=2 links Quadro GV100 -> Table[5], 3..=6 links SXM2 ->
                                         // Table[13]) so newly bonded PCEs latch cleanly in reset (#134).
                                         let topo =
                                             nv_rs_core::gpu::nvlink_gv100::initial_gv100_pce2lce_topology(
-                                                discovered_nvlink_mask,
+                                                enabled_nvlink_mask,
                                             );
                                         // Hold the CEs in reset if the map changes: a GPU handed over
                                         // warm from stock nvidia.ko has PCE 8 unassigned, and it only
@@ -4943,7 +4962,7 @@ fn run_runtime_engines(
                                         computed,
                                         default_us,
                                         main_ctx_size,
-                                        nvlink_discovered_mask,
+                                        nvlink_boot_masks,
                                         &loaded.golden,
                                         &mut on_gr_reset,
                                         &mut on_tick,

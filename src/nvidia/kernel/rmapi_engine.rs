@@ -969,6 +969,7 @@ pub struct LiveEngine {
     pub nvlink_ready: bool,
     pub nvlink_phy_init_done: bool,
     pub nvlink_discovered_mask: u8,
+    pub nvlink_enabled_mask: u8,
     pub nvlink_stopping: bool,
     pub nvlink_train_in_flight: u32,
     pub nvlink_epoch: u64,
@@ -1184,6 +1185,7 @@ impl LiveEngine {
             nvlink_ready: false,
             nvlink_phy_init_done: false,
             nvlink_discovered_mask: 0,
+            nvlink_enabled_mask: 0,
             nvlink_stopping: false,
             nvlink_train_in_flight: 0,
             nvlink_epoch: 0,
@@ -1221,7 +1223,7 @@ impl LiveEngine {
     pub const fn is_nvlink_ready(&self) -> bool {
         self.active
             && self.nvlink_ready
-            && self.nvlink_discovered_mask != 0
+            && self.nvlink_enabled_mask != 0
             && !self.nvlink_stopping
     }
 
@@ -5327,6 +5329,7 @@ impl LiveEngine {
         self.nvlink_ready = false;
         self.nvlink_phy_init_done = false;
         self.nvlink_discovered_mask = 0;
+        self.nvlink_enabled_mask = 0;
         self.nvlink_stopping = false;
         self.nvlink_train_in_flight = 0;
         self.nvlink_epoch = 0;
@@ -7434,6 +7437,7 @@ impl LiveEngine {
         self.nvlink_ready = false;
         self.nvlink_phy_init_done = false;
         self.nvlink_discovered_mask = 0;
+        self.nvlink_enabled_mask = 0;
         self.nvlink_stopping = false;
         self.nvlink_epoch = 0;
         self.ce_pce2lce_key = u64::MAX;
@@ -10301,6 +10305,11 @@ impl NvlinkTrainingPlan {
         self.ready_count >= 2
     }
 
+    #[cfg(test)]
+    pub(crate) const fn slot_train_mask(&self, slot: usize) -> u8 {
+        self.slots[slot].discovered_mask
+    }
+
     /// Executes GV100 NVLink 2.0 Steps 1a–6 (PLL/PHY init, RXCAL, 100 ms HWCFG->SAFE wait,
     /// AN0 discovery token exchange, MINION equalization, SAFE->HS->ACTIVE polls) strictly via
     /// BAR0 I/O on the snapshotted PCI tokens so `nv_rs_rmapi_node_lock` does not have to be held.
@@ -11318,26 +11327,30 @@ impl LiveEnginePool {
     }
 
     /// Snapshots all NVLink-ready, non-stopping engines into `plan` after latching `gpu_id`'s
-    /// MINION-verified `discovered_mask`, pinning per-engine `nvlink_train_in_flight` counts so
-    /// peer retirement waits for any in-flight hardware training MMIO to complete.
+    /// physical `discovered_mask` and MINION-verified `enabled_mask`, pinning per-engine
+    /// `nvlink_train_in_flight` counts so peer retirement waits for any in-flight hardware
+    /// training MMIO to complete.
     #[cfg(any(test, not(nv_rs_edu_guest)))]
     #[inline(never)]
     pub(crate) fn begin_nvlink_training(
         &mut self,
         gpu_id: u32,
         discovered_mask: u8,
+        enabled_mask: u8,
         plan: &mut NvlinkTrainingPlan,
     ) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         *plan = NvlinkTrainingPlan::new();
         let discovered = discovered_mask & nvl::GV100_LINK_MASK;
+        let enabled = enabled_mask & discovered;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             if eng.nvlink_stopping {
                 return;
             }
             eng.nvlink_discovered_mask = discovered;
-            eng.nvlink_ready = discovered != 0;
-            if discovered == 0 {
+            eng.nvlink_enabled_mask = enabled;
+            eng.nvlink_ready = enabled != 0;
+            if enabled == 0 {
                 return;
             }
         } else {
@@ -11372,7 +11385,7 @@ impl LiveEnginePool {
                 gpu_id: eng.gpu_id,
                 remote_gpu_id,
                 remote_link,
-                discovered_mask: eng.nvlink_discovered_mask,
+                discovered_mask: eng.nvlink_enabled_mask,
                 active_mask,
                 phy_init_done: eng.nvlink_phy_init_done,
                 valid: true,
@@ -11466,19 +11479,30 @@ impl LiveEnginePool {
         unchanged
     }
 
-    /// Marks `gpu_id` as MINION-ready with its verified `discovered_mask` and automatically
-    /// discovers & trains all GV100 NVLink 2.0 peer links across all currently active
-    /// `nvlink_ready` GPUs.
+    #[cfg(test)]
+    pub(crate) fn engine_mut(&mut self, slot: usize) -> &mut LiveEngine {
+        &mut self.engines[slot]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn engine(&self, slot: usize) -> &LiveEngine {
+        &self.engines[slot]
+    }
+
+    /// Marks `gpu_id` as MINION-ready with its physical `discovered_mask` and verified
+    /// `enabled_mask`, and discovers & trains all GV100 NVLink 2.0 peer links across all
+    /// currently active `nvlink_ready` GPUs.
     #[cfg(test)]
     #[inline(never)]
     pub fn set_nvlink_ready_and_train(
         &mut self,
         gpu_id: u32,
         discovered_mask: u8,
+        enabled_mask: u8,
         runlists: &dyn RunlistOwner,
     ) {
         let mut plan = NvlinkTrainingPlan::new();
-        self.begin_nvlink_training(gpu_id, discovered_mask, &mut plan);
+        self.begin_nvlink_training(gpu_id, discovered_mask, enabled_mask, &mut plan);
         if plan.needs_hw_train() {
             plan.run_hardware_training();
         }
@@ -11566,7 +11590,7 @@ impl LiveEnginePool {
                 continue;
             }
             let gid = eng.gpu_id;
-            let mask = eng.nvlink_discovered_mask;
+            let mask = eng.nvlink_enabled_mask;
             let mut peer_ids = [0u32; 6];
             let mut peer_counts = [0u32; 6];
             let mut num_peers = 0usize;
@@ -12029,13 +12053,14 @@ impl LiveEnginePool {
     }
 
     /// Iterates over all active NVLink-ready engines with their
-    /// `(gpu_id, discovered_mask, active_mask, links, ce_words)`.
+    /// `(gpu_id, discovered_mask, enabled_mask, active_mask, links, ce_words)`.
     /// `ce_words` is `None` whenever bounded CE register snapshot reads fail, return
     /// `u32::MAX`/`0xbad*`, or CE topology recovery is pending.
     pub fn for_each_nvlink_state(
         &self,
         mut f: impl FnMut(
             u32,
+            u8,
             u8,
             u32,
             [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6],
@@ -12048,7 +12073,7 @@ impl LiveEnginePool {
             }
             let mut mask = 0u32;
             for (idx, link) in eng.nvlink_links.iter().enumerate() {
-                if (eng.nvlink_discovered_mask & (1u8 << idx)) != 0 && link.active {
+                if (eng.nvlink_enabled_mask & (1u8 << idx)) != 0 && link.active {
                     mask |= 1u32 << idx;
                 }
             }
@@ -12056,6 +12081,7 @@ impl LiveEnginePool {
             f(
                 eng.gpu_id,
                 eng.nvlink_discovered_mask,
+                eng.nvlink_enabled_mask,
                 mask,
                 eng.nvlink_links,
                 ce_words,
@@ -23549,6 +23575,7 @@ mod tests {
         eng.vram_floor = floor;
         eng.vram_cursor = cursor;
         eng.nvlink_discovered_mask = 0x3f;
+        eng.nvlink_enabled_mask = 0x3f;
         eng.nvlink_ready = true;
         eng.ce_pce2lce_key = init_topo.topo_key();
 
@@ -23659,6 +23686,7 @@ mod tests {
         peer.pci = peer_mock.pci();
         peer.arch_mode = EngineArchMode::VoltaGv100;
         peer.nvlink_discovered_mask = 0x3f;
+        peer.nvlink_enabled_mask = 0x3f;
         peer.nvlink_ready = true;
         peer.nvlink_phy_init_done = true;
         peer.ce_pce2lce_key = nv6_topo.topo_key();
@@ -23674,8 +23702,9 @@ mod tests {
 
         assert!(pool.engines[0].scrub_ce.active);
         runlists.fail_submit.set(true);
-        pool.set_nvlink_ready_and_train(82, 0x3f, &runlists);
+        pool.set_nvlink_ready_and_train(82, 0x3f, 0x3f, &runlists);
         assert_eq!(pool.engines[1].nvlink_discovered_mask, 0x3f);
+        assert_eq!(pool.engines[1].nvlink_enabled_mask, 0x3f);
         assert!(pool.engines[1].nvlink_ready);
         assert!(!pool.engines[0].scrub_ce.active);
         assert!(pool.engines[0].scrub_ce.retire_pending);
@@ -23909,6 +23938,7 @@ mod tests {
             race_pool.engines[idx].pci = pci;
             race_pool.engines[idx].arch_mode = EngineArchMode::VoltaGv100;
             race_pool.engines[idx].nvlink_discovered_mask = 0x3f;
+            race_pool.engines[idx].nvlink_enabled_mask = 0x3f;
             race_pool.engines[idx].nvlink_ready = true;
             race_pool.engines[idx].nvlink_phy_init_done = true;
         }
@@ -23919,7 +23949,7 @@ mod tests {
             remote_link: 1,
         };
         let mut plan = NvlinkTrainingPlan::new();
-        race_pool.begin_nvlink_training(87, 0x3f, &mut plan);
+        race_pool.begin_nvlink_training(87, 0x3f, 0x3f, &mut plan);
         assert!(plan.needs_hw_train());
         assert!(race_pool.is_gpu_nvlink_training(86));
         assert!(race_pool.is_gpu_nvlink_training(87));
@@ -23937,7 +23967,7 @@ mod tests {
         assert!(!race_pool.engines[2].is_nvlink_ready());
         assert!(race_pool.is_gpu_nvlink_training(88));
         let mut excluded_plan = NvlinkTrainingPlan::new();
-        race_pool.begin_nvlink_training(88, 0x3f, &mut excluded_plan);
+        race_pool.begin_nvlink_training(88, 0x3f, 0x3f, &mut excluded_plan);
         assert_eq!(excluded_plan.ready_count, 0);
         // Finish training: releases all in-flight pins, commits A <-> B ACTIVE links, clears A -> C!
         assert!(!race_pool.finish_nvlink_training(&plan, &runlists));
