@@ -9795,16 +9795,23 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
         }
-        // Userspace OS events under a GSP-RM or display BinaryApi parent (e.g. display or GSP channel):
+        // Userspace OS events under a GSP-RM BinaryApi parent (e.g. GSP display or GSP channel):
         // register in `events.events` via `self.event()` when a valid source and OS event FD
-        // are provided so GSP posted events and display notifications can be delivered; only
-        // fall back to a `BinaryApi` placeholder when no host OS event registration applies.
+        // are provided so GSP posted events can be delivered; fall back to a `BinaryApi`
+        // placeholder strictly on GSP-RM GPUs when no host OS event registration applies.
+        // Pre-GSP GPUs (including display-present GV100) skip this GSP-only fallback and reach
+        // `event::Table::construct` directly via the `match object.class` arm below so real
+        // registration errors (such as `OBJECT_NOT_FOUND`) are preserved.
         if matches!(object.class, 0x05 | 0x79)
             && self
                 .classes
                 .find(object.client, object.parent)
                 .is_some_and(|p| matches!(p.kind, Kind::BinaryApi))
-            && self.ancestor_allows_display(object)
+            && self
+                .classes
+                .ancestor_device(object.client, object.parent)
+                .and_then(|d| self.gpus.facts_mut(d.gpu_id))
+                .is_some_and(|f| f.uses_gsp_rm())
         {
             let st = self.event(object, object.class, scope.caller.is_kernel(), params);
             if st == status::OK {

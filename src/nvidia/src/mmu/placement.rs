@@ -944,6 +944,10 @@ pub struct Placement {
     /// released its page. The WPR image has this size and alignment; that
     /// no other request precedes it is not established here.
     pub later_wpr_sized_request: Result<u64, Error>,
+    /// 64 KiB-aligned VRAM physical address of `DisplayInstanceMemory` when
+    /// `first_open_with_display` reserved it (after any `Inputs::workaround` prefix),
+    /// or `None` on headless SKUs.
+    display_instance_memory: Option<u64>,
 }
 impl Placement {
     /// The heap once the test released its page: the state the requests of
@@ -964,14 +968,10 @@ impl Placement {
         self.reserved_base + self.layout.bar2_instance
     }
     /// 64 KiB-aligned VRAM physical address of `DisplayInstanceMemory` when
-    /// `first_open_with_display` reserved it ahead of `bar1_instance_block()`,
-    /// or `None` on headless SKUs (`layout.bar1_instance == 0`).
+    /// `first_open_with_display` reserved it (including when `Inputs::workaround`
+    /// precedes the display reservation), or `None` on headless SKUs.
     pub const fn display_instance_memory(&self) -> Option<u64> {
-        if self.layout.bar1_instance >= BIG_PAGE && (self.reserved_base & (BIG_PAGE - 1)) == 0 {
-            Some(self.reserved_base)
-        } else {
-            None
-        }
+        self.display_instance_memory
     }
 }
 
@@ -1076,11 +1076,14 @@ pub fn first_open_with_display(
     )
     .map_err(Error::Levels)?;
     let mut prefix = if inputs.workaround { BIG_PAGE } else { 0 };
-    if let Some(disp) = display {
-        if disp.instance_bytes != 0 {
-            prefix = up(prefix, BIG_PAGE) + u64::from(disp.instance_bytes);
+    let display_instance_offset = match display {
+        Some(disp) if disp.instance_bytes != 0 => {
+            let disp_off = up(prefix, BIG_PAGE);
+            prefix = disp_off + u64::from(disp.instance_bytes);
+            Some(disp_off)
         }
-    }
+        _ => None,
+    };
     let layout = pre_init_reserved_from_offset(prefix, &levels);
     let extra_bytes = match (display, vga_workspace) {
         (Some(_), Some(reg)) => vga_workspace_extra_bytes(megabytes, reg),
@@ -1148,6 +1151,7 @@ pub fn first_open_with_display(
             .allocate(WPR_REQUEST_GV100)
             .map(|allocation| allocation.address)
     });
+    let display_instance_memory = display_instance_offset.map(|off| base.base + off);
     Ok(Placement {
         usable,
         megabytes,
@@ -1167,6 +1171,7 @@ pub fn first_open_with_display(
         flush_page,
         test_page: test.address,
         later_wpr_sized_request,
+        display_instance_memory,
     })
 }
 

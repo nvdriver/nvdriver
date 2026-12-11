@@ -308,13 +308,18 @@ fn bb_stop<R: RegisterIo, D: FnMut(u32)>(
     ovr_reg: u32,
     delay_us: &mut D,
 ) -> Result<(), I2cError> {
-    bb_set(regs, ovr_reg, false, false, delay_us)?;
-    bb_set(regs, ovr_reg, true, false, delay_us)?;
-    let _ = bb_wait_scl_high(regs, ovr_reg, delay_us);
-    bb_set(regs, ovr_reg, true, true, delay_us)?;
-    // Release bit-bang override cleanly back to HW idle.
-    let _ = regs.write32(ovr_reg, OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT);
-    Ok(())
+    let seq_res = (|| {
+        bb_set(regs, ovr_reg, false, false, delay_us)?;
+        bb_set(regs, ovr_reg, true, false, delay_us)?;
+        bb_wait_scl_high(regs, ovr_reg, delay_us)?;
+        bb_set(regs, ovr_reg, true, true, delay_us)
+    })();
+    // Always attempt to release bit-bang override back to HW idle even if an earlier
+    // STOP step failed, and report any STOP or release failure to the caller.
+    let release_res = regs
+        .write32(ovr_reg, OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT)
+        .map_err(|_| I2cError::BusError);
+    seq_res.and(release_res)
 }
 
 fn bb_write_byte<R: RegisterIo, D: FnMut(u32)>(
@@ -416,8 +421,8 @@ pub fn i2c_bitbang_read_bytes<R: RegisterIo, D: FnMut(u32)>(
         }
         Ok(())
     })();
-    let _ = bb_stop(regs, ovr_reg, &mut delay_us);
-    res
+    let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
+    res.and(stop_res)
 }
 
 /// Writes `data` to 8-bit register `reg` on 7-bit I2C device `addr_7bit` via
@@ -446,8 +451,8 @@ pub fn i2c_bitbang_write_bytes<R: RegisterIo, D: FnMut(u32)>(
         }
         Ok(())
     })();
-    let _ = bb_stop(regs, ovr_reg, &mut delay_us);
-    res
+    let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
+    res.and(stop_res)
 }
 
 /// Reads a single 128-byte EDID / CTA-861 extension `block` (`0..=7`) over PMGR DDC I2C,
@@ -709,10 +714,13 @@ mod tests {
         is_read: bool,
         rx_count: usize,
         segment: u8,
+        segment_writes: std::vec::Vec<u8>,
         edid_offset: u8,
         edid: [u8; 384],
         scdc_reg: u8,
         scdc_writes: std::vec::Vec<(u8, u8)>,
+        fail_override_release: bool,
+        release_attempts: u32,
     }
 
     impl MockBitbangBus {
@@ -729,10 +737,13 @@ mod tests {
                 is_read: false,
                 rx_count: 0,
                 segment: 0,
+                segment_writes: std::vec::Vec::new(),
                 edid_offset: 0,
                 edid: [0u8; 384],
                 scdc_reg: 0,
                 scdc_writes: std::vec::Vec::new(),
+                fail_override_release: false,
+                release_attempts: 0,
             }
         }
 
@@ -761,7 +772,14 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            if offset != self.ovr_reg || (value & OVERRIDE_SIGNALS_ENABLE) == 0 {
+            if offset != self.ovr_reg {
+                return Ok(());
+            }
+            if (value & OVERRIDE_SIGNALS_ENABLE) == 0 {
+                self.release_attempts += 1;
+                if self.fail_override_release {
+                    return Err(GPU_IS_LOST);
+                }
                 return Ok(());
             }
             let scl = (value & OVERRIDE_SCL_OUT) != 0;
@@ -775,9 +793,10 @@ mod tests {
                 self.rx_count = 0;
                 self.sda_drive_low = false;
             } else if self.prev_scl && scl && !self.prev_sda && sda {
-                // STOP
+                // STOP: per VESA E-DDC spec, STOP resets the segment pointer to 0.
                 self.phase = 0;
                 self.sda_drive_low = false;
+                self.segment = 0;
             } else if !self.prev_scl && scl {
                 // SCL rising edge
                 match self.phase {
@@ -802,6 +821,7 @@ mod tests {
                             } else {
                                 if self.addr == DDC_SEGMENT_ADDR {
                                     self.segment = self.cur_byte;
+                                    self.segment_writes.push(self.cur_byte);
                                 } else if self.addr == DDC_EDID_ADDR && self.rx_count == 0 {
                                     self.edid_offset = self.cur_byte;
                                 } else if self.addr == HDMI_SCDC_ADDR {
@@ -886,11 +906,52 @@ mod tests {
         assert_eq!(edid_out[129], 0x03);
         assert_eq!(edid_out[256], 0x70);
         assert_eq!(edid_out[383], 0x5a);
-        assert_eq!(bus.segment, 1);
+        assert_eq!(bus.segment_writes, std::vec![1]);
+        assert_eq!(bus.segment, 0); // STOP after block 2 reset the E-DDC segment pointer
+
+        // Immediately reading block 0 on the same bus must return base block bytes (segment 0),
+        // confirming STOP reset the segment pointer without needing an explicit segment 0 write.
+        let mut blk0 = [0u8; EDID_BLOCK_BYTES];
+        i2c_read_edid_block(&mut bus, 3, 0, &mut blk0, |_| {}).unwrap();
+        assert_eq!(
+            &blk0[0..8],
+            &[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]
+        );
+        assert_eq!(blk0[126], 2);
 
         // HDMI 2.0 SCDC scrambling + 1/4 clock ratio write to 0x54 reg 0x20.
         i2c_scdc_configure_tmds(&mut bus, 3, true, true, |_| {}).unwrap();
         i2c_scdc_configure_tmds(&mut bus, 3, false, false, |_| {}).unwrap();
         assert_eq!(bus.scdc_writes, std::vec![(0x20, 0x03), (0x20, 0x00)]);
+    }
+
+    #[test]
+    fn bitbang_propagates_override_release_error_and_preserves_transfer_error() {
+        // 1. Payload succeeds on the wire, but the final override-disable write fails -> BusError.
+        let mut bus = MockBitbangBus::new(3);
+        bus.fail_override_release = true;
+        assert_eq!(
+            i2c_scdc_configure_tmds(&mut bus, 3, true, true, |_| {}),
+            Err(I2cError::BusError)
+        );
+        assert_eq!(bus.scdc_writes, std::vec![(0x20, 0x03)]);
+        assert_eq!(bus.release_attempts, 1);
+
+        // 2. Read payload succeeds on the wire, but final override-disable write fails -> BusError.
+        let mut blk0 = [0u8; EDID_BLOCK_BYTES];
+        assert_eq!(
+            i2c_read_edid_block(&mut bus, 3, 0, &mut blk0, |_| {}),
+            Err(I2cError::BusError)
+        );
+        assert_eq!(bus.release_attempts, 2);
+
+        // 3. Transfer fails first with NoAck (unknown slave 0x42), and release also fails:
+        //    override release is still attempted, and the original NoAck error is preserved.
+        let mut buf = [0u8; 2];
+        assert_eq!(
+            i2c_bitbang_read_bytes(&mut bus, 3, 0x42, None, 0, &mut buf, |_| {}),
+            Err(I2cError::NoAck)
+        );
+        assert_eq!(bus.release_attempts, 3);
     }
 }

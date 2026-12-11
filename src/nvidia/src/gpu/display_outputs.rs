@@ -5,6 +5,10 @@
 //! optionally pairing each display output with its physical connector entry from
 //! the DCB connector table.
 
+use super::display::nvdisp_pushbuf::{
+    SOR_PROTOCOL_DP_A, SOR_PROTOCOL_DP_B, SOR_PROTOCOL_DUAL_TMDS, SOR_PROTOCOL_LVDS,
+    SOR_PROTOCOL_SINGLE_TMDS_A, SOR_PROTOCOL_SINGLE_TMDS_B,
+};
 use super::display::DisplayProfile;
 use super::rom;
 use super::rom_bit;
@@ -135,16 +139,24 @@ impl BoardOutputs {
         let conn_ptr = le::idx::u32(&hdr, 36) as usize;
         let connectors = parse_connector_table(image, conn_ptr);
 
-        let table = rom_bit::table_slice(image, dcb_offset as usize, hdr_len, 8, entry_count)
+        // Validate the DCB header extent first, then validate each device entry incrementally so
+        // an EOL or zero-path terminator stops parsing without requiring a truncated tail after it.
+        rom_bit::table_slice(image, dcb_offset as usize, hdr_len, 0, 0)
+            .ok_or(NV_ERR_INVALID_OFFSET)?;
+        let entries_start = (dcb_offset as usize)
+            .checked_add(hdr_len)
             .ok_or(NV_ERR_INVALID_OFFSET)?;
 
         let mut out = Self::headless();
         let mut seen_conn_mask: u16 = 0;
 
         for i in 0..entry_count {
-            let off = hdr_len + i * 8;
-            let raw_path = le::idx::u32(table, off);
-            let raw_caps = le::idx::u32(table, off + 4);
+            let off = entries_start
+                .checked_add(i.checked_mul(8).ok_or(NV_ERR_INVALID_OFFSET)?)
+                .ok_or(NV_ERR_INVALID_OFFSET)?;
+            let slice = rom_bit::table_slice(image, off, 8, 0, 0).ok_or(NV_ERR_INVALID_OFFSET)?;
+            let raw_path = le::idx::u32(slice, 0);
+            let raw_caps = le::idx::u32(slice, 4);
             if raw_path == 0 {
                 break;
             }
@@ -281,31 +293,41 @@ impl BoardDisplayInfo {
         }
     }
 
-    /// Returns the DP AUX port index (`0..4`) for output `idx`, if it is a DP output or uses
-    /// an AUX-backed hybrid pad.
+    fn has_ccb_table(&self) -> bool {
+        self.i2c_ports.iter().any(Option::is_some)
+    }
+
+    /// Returns the physical DP AUX port index for output `idx` (preserving ports > 3 such as
+    /// AUX 4/5 from CCB 4.1), if it is a DP output or uses an AUX-backed hybrid pad.
     pub fn aux_port_for_output(&self, idx: usize) -> Option<u8> {
         let out = self.outputs.get(idx)?;
         let port_idx = usize::from(out.entry.i2c_port);
-        if let Some(i2c) = self.i2c_ports.get(port_idx).copied().flatten() {
-            if !i2c.is_unused() && (i2c.access_type == 0x06 || out.is_dp()) && i2c.aux_channel < 4 {
-                return Some(i2c.aux_channel);
-            }
+        if self.has_ccb_table() {
+            return self
+                .i2c_ports
+                .get(port_idx)
+                .copied()
+                .flatten()
+                .and_then(|i2c| i2c.aux_port());
         }
-        if out.is_dp() && out.entry.i2c_port < 4 {
+        if out.is_dp() && out.entry.i2c_port < 8 {
             Some(out.entry.i2c_port)
         } else {
             None
         }
     }
 
-    /// Returns the PMGR HW I2C port index (`0..10`) for output `idx`.
+    /// Returns the physical PMGR HW I2C bus index (`0..10`) for output `idx`.
     pub fn pmgr_i2c_port_for_output(&self, idx: usize) -> Option<u8> {
         let out = self.outputs.get(idx)?;
         let port_idx = usize::from(out.entry.i2c_port);
-        if let Some(i2c) = self.i2c_ports.get(port_idx).copied().flatten() {
-            if !i2c.is_unused() && i2c.write_port < 10 {
-                return Some(i2c.write_port);
-            }
+        if self.has_ccb_table() {
+            return self
+                .i2c_ports
+                .get(port_idx)
+                .copied()
+                .flatten()
+                .and_then(|i2c| i2c.pmgr_i2c_port());
         }
         if out.entry.i2c_port < 10 {
             Some(out.entry.i2c_port)
@@ -329,13 +351,13 @@ impl BoardDisplayInfo {
         None
     }
 
-    /// Bitmask of all DP AUX ports (`0..4`) used by outputs on this board.
+    /// Bitmask of all physical DP AUX ports (`0..8`) used by outputs on this board.
     pub fn aux_port_mask(&self) -> u8 {
         let mut mask = 0u8;
         let mut i = 0usize;
         while i < self.outputs.output_count() {
             if let Some(p) = self.aux_port_for_output(i) {
-                if p < 4 {
+                if p < 8 {
                     mask |= 1u8 << p;
                 }
             }
@@ -344,7 +366,7 @@ impl BoardDisplayInfo {
         mask
     }
 
-    /// Bitmask of display IDs mapped to DP AUX `port` (`0..4`).
+    /// Bitmask of display IDs mapped to physical DP AUX `port`.
     pub fn dpy_mask_for_aux_port(&self, port: u8) -> u32 {
         let mut mask = 0u32;
         let mut i = 0usize;
@@ -357,25 +379,27 @@ impl BoardDisplayInfo {
         mask
     }
 
-    /// Returns the SOR protocol code (`NVDISP_SOR_PROTO_*`) for output `idx`.
+    /// Returns the SOR protocol code (`SOR_PROTOCOL_*`) for output `idx`.
     pub fn or_protocol_for_output(&self, idx: usize) -> u32 {
         let Some(out) = self.outputs.get(idx) else {
-            return 0x1;
+            return SOR_PROTOCOL_SINGLE_TMDS_A;
         };
         if out.is_dp() {
             if out.entry.sor_link_mask == 2 {
-                0x9 // SOR_PROTOCOL_DP_B
+                SOR_PROTOCOL_DP_B
             } else {
-                0x8 // SOR_PROTOCOL_DP_A
+                SOR_PROTOCOL_DP_A
             }
         } else if out.is_tmds() {
             match out.entry.sor_link_mask {
-                2 => 0x2, // SINGLE_TMDS_B
-                3 => 0x5, // DUAL_TMDS
-                _ => 0x1, // SINGLE_TMDS_A
+                2 => SOR_PROTOCOL_SINGLE_TMDS_B,
+                3 => SOR_PROTOCOL_DUAL_TMDS,
+                _ => SOR_PROTOCOL_SINGLE_TMDS_A,
             }
+        } else if out.is_lvds() {
+            SOR_PROTOCOL_LVDS
         } else {
-            0x1
+            SOR_PROTOCOL_SINGLE_TMDS_A
         }
     }
 
@@ -494,25 +518,28 @@ where
     if entry_count > 0 && entry_size != 8 {
         return None;
     }
-    if !rom_bit::table_extent_fits(DCB_ROM_LIMIT, dcb_off, hdr_len, 8, entry_count) {
-        return None;
-    }
     let i2c_ptr = le::idx::u32(&hdr, 8) as usize;
     let gpio_ptr = le::idx::u32(&hdr, 16) as usize;
     let conn_ptr = le::idx::u32(&hdr, 36) as usize;
 
-    // Parse connector table (`conn_ptr`).
+    // Parse connector table (`conn_ptr`): absent (`0`) or disabled (`ver == 0`) is valid;
+    // any present table whose header or advertised extent does not fit fails cleanly (`None`).
     let mut connectors = [None; MAX_BOARD_OUTPUTS];
-    if conn_ptr >= 0x40 && rom_bit::table_extent_fits(DCB_ROM_LIMIT, conn_ptr, 4, 0, 0) {
+    if conn_ptr != 0 {
+        if conn_ptr < 0x40 || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, conn_ptr, 4, 0, 0) {
+            return None;
+        }
         let ver = prom_u8_checked(read_word, conn_ptr)?;
-        let chdr = usize::from(prom_u8_checked(read_word, conn_ptr + 1)?);
-        let ccnt = usize::from(prom_u8_checked(read_word, conn_ptr + 2)?);
-        let csz = usize::from(prom_u8_checked(read_word, conn_ptr + 3)?);
-        if ver != 0
-            && chdr >= 4
-            && csz == 4
-            && rom_bit::table_extent_fits(DCB_ROM_LIMIT, conn_ptr, chdr, 4, ccnt)
-        {
+        if ver != 0 {
+            let chdr = usize::from(prom_u8_checked(read_word, conn_ptr + 1)?);
+            let ccnt = usize::from(prom_u8_checked(read_word, conn_ptr + 2)?);
+            let csz = usize::from(prom_u8_checked(read_word, conn_ptr + 3)?);
+            if chdr < 4
+                || csz != 4
+                || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, conn_ptr, chdr, 4, ccnt)
+            {
+                return None;
+            }
             let limit = ccnt.min(MAX_BOARD_OUTPUTS);
             let mut i = 0usize;
             while i < limit {
@@ -527,23 +554,28 @@ where
         }
     }
 
-    // Parse I2C / CCB table (`i2c_ptr`).
-    if i2c_ptr >= 0x40 && rom_bit::table_extent_fits(DCB_ROM_LIMIT, i2c_ptr, 4, 0, 0) {
+    // Parse I2C / CCB table (`i2c_ptr`), dispatching on CCB version (4.0 legacy vs 4.1).
+    if i2c_ptr != 0 {
+        if i2c_ptr < 0x40 || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, i2c_ptr, 4, 0, 0) {
+            return None;
+        }
         let ver = prom_u8_checked(read_word, i2c_ptr)?;
-        let ihdr = usize::from(prom_u8_checked(read_word, i2c_ptr + 1)?);
-        let icnt = usize::from(prom_u8_checked(read_word, i2c_ptr + 2)?);
-        let isz = usize::from(prom_u8_checked(read_word, i2c_ptr + 3)?);
-        if ver != 0
-            && ihdr >= 4
-            && isz == 4
-            && rom_bit::table_extent_fits(DCB_ROM_LIMIT, i2c_ptr, ihdr, 4, icnt)
-        {
+        if ver != 0 {
+            let ihdr = usize::from(prom_u8_checked(read_word, i2c_ptr + 1)?);
+            let icnt = usize::from(prom_u8_checked(read_word, i2c_ptr + 2)?);
+            let isz = usize::from(prom_u8_checked(read_word, i2c_ptr + 3)?);
+            if ihdr < 4
+                || isz != 4
+                || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, i2c_ptr, ihdr, 4, icnt)
+            {
+                return None;
+            }
             let limit = icnt.min(MAX_BOARD_OUTPUTS);
             let mut i = 0usize;
             while i < limit {
                 let off = rom_bit::table_entry_offset(DCB_ROM_LIMIT, i2c_ptr, ihdr, 4, icnt, i)?;
                 let raw = prom_u32_checked(read_word, off)?;
-                let entry = DcbI2cEntry::decode(raw);
+                let entry = DcbI2cEntry::decode_for_version(ver, raw);
                 if !entry.is_unused() {
                     info.i2c_ports[i] = Some(entry);
                 }
@@ -553,16 +585,21 @@ where
     }
 
     // Parse GPIO table (`gpio_ptr`) for HOTPLUG_A..G pin assignments.
-    if gpio_ptr >= 0x40 && rom_bit::table_extent_fits(DCB_ROM_LIMIT, gpio_ptr, 4, 0, 0) {
+    if gpio_ptr != 0 {
+        if gpio_ptr < 0x40 || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, gpio_ptr, 4, 0, 0) {
+            return None;
+        }
         let ver = prom_u8_checked(read_word, gpio_ptr)?;
-        let ghdr = usize::from(prom_u8_checked(read_word, gpio_ptr + 1)?);
-        let gcnt = usize::from(prom_u8_checked(read_word, gpio_ptr + 2)?);
-        let gsz = usize::from(prom_u8_checked(read_word, gpio_ptr + 3)?);
-        if ver != 0
-            && ghdr >= 4
-            && matches!(gsz, 4..=6)
-            && rom_bit::table_extent_fits(DCB_ROM_LIMIT, gpio_ptr, ghdr, gsz, gcnt)
-        {
+        if ver != 0 {
+            let ghdr = usize::from(prom_u8_checked(read_word, gpio_ptr + 1)?);
+            let gcnt = usize::from(prom_u8_checked(read_word, gpio_ptr + 2)?);
+            let gsz = usize::from(prom_u8_checked(read_word, gpio_ptr + 3)?);
+            if ghdr < 4
+                || !matches!(gsz, 4..=6)
+                || !rom_bit::table_extent_fits(DCB_ROM_LIMIT, gpio_ptr, ghdr, gsz, gcnt)
+            {
+                return None;
+            }
             let limit = gcnt.min(64);
             let mut i = 0usize;
             while i < limit {
@@ -596,11 +633,15 @@ where
         }
     }
 
-    // Enumerate DCB 4.x display device entries.
+    // Enumerate DCB 4.x display device entries incrementally, stopping at zero path or EOL.
+    let entries_start = dcb_off.checked_add(hdr_len)?;
     let mut seen_conn_mask: u16 = 0;
     let mut i = 0usize;
     while i < entry_count {
-        let off = rom_bit::table_entry_offset(DCB_ROM_LIMIT, dcb_off, hdr_len, 8, entry_count, i)?;
+        let off = entries_start.checked_add(i.checked_mul(8)?)?;
+        if !rom_bit::table_extent_fits(DCB_ROM_LIMIT, off, 8, 0, 0) {
+            return None;
+        }
         let raw_path = prom_u32_checked(read_word, off)?;
         let raw_caps = prom_u32_checked(read_word, off + 4)?;
         if raw_path == 0 {
@@ -615,7 +656,7 @@ where
             continue;
         }
         if info.outputs.count >= MAX_BOARD_OUTPUTS {
-            break;
+            return None;
         }
         let conn = connectors
             .get(usize::from(entry.connector_index))
@@ -924,10 +965,126 @@ mod tests {
         assert_eq!(info.outputs.output_count(), 8);
         assert_eq!(info.outputs.connector_count(), 5);
         assert_eq!(info.supported_display_mask(), 0xff);
-        assert!(info.ddc_display_mask() != 0);
-        assert!(info.aux_port_mask() != 0);
-        assert_eq!(info.or_protocol_for_output(0), 0x9); // DP_B (link B on AORUS TU106)
-        assert!(matches!(info.or_protocol_for_output(2), 0x1 | 0x2)); // SINGLE_TMDS_A/B
+        assert_eq!(info.ddc_display_mask(), 0xff);
+        // Exact CCB 4.1 per-output (aux_port, pmgr_i2c_port) routes in tu106-aorus-2060s.rom:
+        // CCB slots: 3=(i2c=3,aux=0), 5=(i2c=5,aux=2), 6=(i2c=6,aux=3), 7=(i2c=7,aux=4), 8=(i2c=8,aux=5).
+        let expected_routes: [(Option<u8>, Option<u8>); 8] = [
+            (Some(3), Some(6)), // out 0: DP conn 0 -> slot 6
+            (Some(3), Some(6)), // out 1: TMDS conn 0 -> slot 6
+            (Some(2), Some(5)), // out 2: TMDS conn 1 -> slot 5
+            (Some(4), Some(7)), // out 3: DP conn 2 -> slot 7 (AUX 4 preserved!)
+            (Some(4), Some(7)), // out 4: TMDS conn 2 -> slot 7
+            (Some(5), Some(8)), // out 5: DP conn 3 -> slot 8 (AUX 5 preserved!)
+            (Some(0), Some(3)), // out 6: DP conn 4 -> slot 3
+            (Some(0), Some(3)), // out 7: TMDS conn 4 -> slot 3
+        ];
+        for (i, &(exp_aux, exp_i2c)) in expected_routes.iter().enumerate() {
+            assert_eq!(info.aux_port_for_output(i), exp_aux, "output {i} aux port");
+            assert_eq!(
+                info.pmgr_i2c_port_for_output(i),
+                exp_i2c,
+                "output {i} PMGR I2C port"
+            );
+        }
+        // AUX 0, 2, 3, 4, 5 -> 0b0011_1101 = 0x3d
+        assert_eq!(info.aux_port_mask(), 0x3d);
+        assert_eq!(info.or_protocol_for_output(0), SOR_PROTOCOL_DP_B);
+        assert_eq!(info.or_protocol_for_output(2), SOR_PROTOCOL_SINGLE_TMDS_A);
+    }
+
+    #[test]
+    fn enumerate_stops_at_eol_before_truncated_tail_and_handles_lvds_protocol() {
+        // Advertises entry_count=2 at dcb_off=0x40 (hdr_len=25), image ends at byte 97
+        // right after a complete EOL entry (8 bytes at 89..97) with second entry truncated.
+        let mut img = make_dcb41_image(&[(0x0000_000e, 0)], &[]);
+        img[64 + 2] = 2; // advertised entry_count = 2
+        let trunc = &img[..97];
+        let board = BoardOutputs::enumerate(trunc, 64).expect("EOL before truncated tail is valid");
+        assert!(board.is_headless());
+
+        // Without EOL in entry 0, truncated entry 1 MUST return NV_ERR_INVALID_OFFSET.
+        let mut img_no_eol = make_dcb41_image(&[(dcb_path(6, 0, 0x1, 0, 0x1), 0x10)], &[]);
+        img_no_eol[64 + 2] = 2;
+        assert_eq!(
+            BoardOutputs::enumerate(&img_no_eol[..97], 64),
+            Err(NV_ERR_INVALID_OFFSET)
+        );
+
+        // LVDS (dev_type == 3) returns SOR_PROTOCOL_LVDS (0x0).
+        let lvds_img = make_dcb41_image(
+            &[(dcb_path(3, 0, 0x1, 0, 0x1), 0x10), (0x0000_000e, 0)],
+            &[],
+        );
+        let mut info = BoardDisplayInfo::empty();
+        info.outputs = BoardOutputs::enumerate(&lvds_img, 64).unwrap();
+        assert!(info.outputs.get(0).unwrap().is_lvds());
+        assert_eq!(info.or_protocol_for_output(0), SOR_PROTOCOL_LVDS);
+    }
+
+    #[test]
+    fn read_prom_dcb_board_info_rejects_malformed_subtables_and_excess_outputs() {
+        fn slice_rd32(img: &[u8]) -> impl FnMut(u32) -> Result<u32, ()> + '_ {
+            move |off: u32| {
+                let o = off as usize;
+                if o + 4 <= img.len() {
+                    Ok(u32::from_le_bytes([
+                        img[o],
+                        img[o + 1],
+                        img[o + 2],
+                        img[o + 3],
+                    ]))
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        // 1. Present connector table pointing to 0xffff (4-byte header cannot fit) -> false + cleared.
+        let mut img = make_dcb41_image(
+            &[(dcb_path(6, 0, 0x1, 0, 0x1), 0x10), (0x0000_000e, 0)],
+            &[],
+        );
+        img[0] = 0x55;
+        img[1] = 0xaa;
+        img[0x36..0x38].copy_from_slice(&64u16.to_le_bytes());
+        img[64 + 20..64 + 22].copy_from_slice(&0xffffu16.to_le_bytes());
+        let mut info = BoardDisplayInfo::empty();
+        assert!(!read_prom_dcb_board_info_checked_into(
+            &mut info,
+            slice_rd32(&img)
+        ));
+        assert_eq!(info, BoardDisplayInfo::empty());
+
+        // 2. 16 usable entries followed by EOL -> accepted.
+        let mut entries16 = [(0u32, 0u32); MAX_BOARD_OUTPUTS + 1];
+        for (i, slot) in entries16[..MAX_BOARD_OUTPUTS].iter_mut().enumerate() {
+            *slot = (dcb_path(6, (i & 0xf) as u32, 0x1, 0, 0x1), 0x10);
+        }
+        entries16[MAX_BOARD_OUTPUTS] = (0x0000_000e, 0);
+        let mut img16 = make_dcb41_image(&entries16, &[]);
+        img16[0] = 0x55;
+        img16[1] = 0xaa;
+        img16[0x36..0x38].copy_from_slice(&64u16.to_le_bytes());
+        assert!(read_prom_dcb_board_info_checked_into(
+            &mut info,
+            slice_rd32(&img16)
+        ));
+        assert_eq!(info.outputs.output_count(), MAX_BOARD_OUTPUTS);
+
+        // 3. 17 usable entries (exceeding MAX_BOARD_OUTPUTS) -> rejected + cleared.
+        let mut entries17 = [(0u32, 0u32); MAX_BOARD_OUTPUTS + 1];
+        for (i, slot) in entries17.iter_mut().enumerate() {
+            *slot = (dcb_path(6, (i & 0xf) as u32, 0x1, 0, 0x1), 0x10);
+        }
+        let mut img17 = make_dcb41_image(&entries17, &[]);
+        img17[0] = 0x55;
+        img17[1] = 0xaa;
+        img17[0x36..0x38].copy_from_slice(&64u16.to_le_bytes());
+        assert!(!read_prom_dcb_board_info_checked_into(
+            &mut info,
+            slice_rd32(&img17)
+        ));
+        assert_eq!(info, BoardDisplayInfo::empty());
     }
 
     #[test]

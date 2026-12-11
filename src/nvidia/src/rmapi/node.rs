@@ -4745,10 +4745,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // 0x59 NV_ESC_RM_BIND_CONTEXT_DMA (`RmDeprecatedBindContextDma`): NVOS49_PARAMETERS (0x10 B, status at +0x0c).
             // Matches 580 `rmapi_deprecated_misc.c:RmDeprecatedBindContextDma`: promoted
             // `NV01_MEMORY_SYSTEM_DYNAMIC` (0x70) binds silently with OK; `NV01_CONTEXT_DMA` (0x0002)
-            // binds onto same-GPU NvDisplay channels on display-enabled GPUs (with hardware
-            // DisplayInstanceMemory / GSP-RM writes performed by the kernel display runtime when
-            // live), while compute channels or headless GPUs return NOT_SUPPORTED and non-channel
-            // or cross-GPU handles return INVALID_OBJECT_HANDLE.
+            // onto same-GPU NvDisplay channels on display-enabled GPUs delegates to
+            // `engine.bind_display_context_dma` (returning NOT_SUPPORTED unless a runtime provider
+            // completes the hardware bind), while compute channels or headless GPUs return
+            // NOT_SUPPORTED and non-channel, cross-GPU, or inconsistent-ancestry handles return
+            // INVALID_OBJECT_HANDLE.
             escape::RM_BIND_CONTEXT_DMA => {
                 let h_client = word(top, 0);
                 let h_channel = word(top, 4);
@@ -4779,10 +4780,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             if is_disp_ch {
                                 let ctx_gpu =
                                     self.classes.find(h_client, h_ctx_dma).map(|e| e.gpu_id);
-                                let ch_gpu = self
-                                    .classes
-                                    .ancestor_device(h_client, h_channel)
-                                    .map(|d| d.gpu_id);
+                                let ch_gpu = self.classes.find(h_client, h_channel).and_then(|e| {
+                                    let anc_gpu = self
+                                        .classes
+                                        .ancestor_device(h_client, h_channel)
+                                        .map(|d| d.gpu_id);
+                                    (anc_gpu == Some(e.gpu_id)).then_some(e.gpu_id)
+                                });
                                 match (ctx_gpu, ch_gpu) {
                                     (Some(a), Some(b)) if a == b => {
                                         if self
@@ -4790,7 +4794,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                             .facts_mut(a)
                                             .is_some_and(|f| f.allows_display_rm_objects())
                                         {
-                                            status::OK
+                                            engine.bind_display_context_dma(
+                                                a, h_client, h_channel, h_ctx_dma,
+                                            )
                                         } else {
                                             status::NOT_SUPPORTED
                                         }

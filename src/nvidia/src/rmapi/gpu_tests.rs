@@ -12000,6 +12000,8 @@ mod pr10_tests {
         map_sparse_log: Vec<bool>,
         bar1_quarantined: Vec<(u32, u64, u64)>,
         bar1_can_retire: bool,
+        disp_bind_status: Option<nv_rs_abi::NvStatus>,
+        disp_bind_calls: Vec<(u32, u32, u32, u32)>,
     }
 
     impl TestEngine {
@@ -12311,6 +12313,16 @@ mod pr10_tests {
         }
         fn defers_dma_map_commit(&self, _: u32) -> bool {
             self.defer_dma_commit
+        }
+        fn bind_display_context_dma(
+            &mut self,
+            gpu: u32,
+            client: u32,
+            channel: u32,
+            ctx_dma: u32,
+        ) -> nv_rs_abi::NvStatus {
+            self.disp_bind_calls.push((gpu, client, channel, ctx_dma));
+            self.disp_bind_status.unwrap_or(status::NOT_SUPPORTED)
         }
         fn unmap_space(
             &mut self,
@@ -21568,10 +21580,51 @@ mod pr10_tests {
             assert!(!f.allows_display_rm_objects());
         }
 
-        let who = caller(1, true, 0b111);
+        // GPU 3 (minor 3): second display-present Quadro GV100 (for duplicated-channel ancestry check).
+        let mut g3 = v100(3);
+        g3.card.pci_info.bus = 0x40;
+        g3.card.gpu_id = 0x4000;
+        let id3 = g3.card.gpu_id;
+        node.gpus.add(g3).unwrap();
+        node.gpu_open(3).unwrap();
+        {
+            let f = node.gpus.facts_mut(id3).unwrap();
+            f.pci_device_id = 0x1dba_10de;
+            f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+            f.video = Some(crate::rmapi::memory::VideoRegion {
+                base: 0,
+                last: 0x0fff_ffff,
+            });
+            assert!(f.allows_display_rm_objects());
+        }
+
+        // GPU 4 (minor 4): GV100 whose display fuse read returned a PRI fault word (`0xbadf_1000`
+        // has bit 0 == 0, plus `u32::MAX`) — MUST stay fail-closed.
+        let mut g4 = v100(4);
+        g4.card.pci_info.bus = 0x50;
+        g4.card.gpu_id = 0x5000;
+        let id4 = g4.card.gpu_id;
+        node.gpus.add(g4).unwrap();
+        node.gpu_open(4).unwrap();
+        {
+            let f = node.gpus.facts_mut(id4).unwrap();
+            f.pci_device_id = 0x1dba_10de;
+            f.display_fuse = Some(DisplayFuse {
+                jtag: 0,
+                fuse: u32::MAX,
+            });
+            assert!(!f.allows_display_rm_objects());
+            f.display_fuse = Some(DisplayFuse {
+                jtag: 0,
+                fuse: 0xbadf_1000,
+            });
+            assert!(!f.allows_display_rm_objects());
+        }
+
+        let who = caller(1, true, 0b11111);
         let cl = root(&mut node, &who);
 
-        // 1. Quadro GV100 (device instance 0): all NvDisplay v03_00 classes + 0x59 bind succeed.
+        // 1. Quadro GV100 (device instance 0): all NvDisplay v03_00 classes succeed.
         let mut dev0_p = device_block(cl);
         dev0_p[0..4].copy_from_slice(&0u32.to_le_bytes());
         let (st, dev0) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev0_p);
@@ -21599,9 +21652,23 @@ mod pr10_tests {
         let (st, _h_curs0) = alloc(&mut node, &who, h_disp, 0xc37a, &[0u8; 16]);
         assert_eq!(st, status::OK.0);
 
-        // Allocate VRAM memory + NV01_CONTEXT_DMA (0x0002), then bind via RM_BIND_CONTEXT_DMA (0x59).
+        // Pre-GSP class 0x79 (and 0x05->0x79) OS event under a BinaryApi display parent with an
+        // unregistered FD MUST propagate event::Table::construct's OBJECT_NOT_FOUND instead of
+        // falling into a silent BinaryApi placeholder.
+        let mut ev_p = [0u8; 24];
+        ev_p[0..4].copy_from_slice(&cl.to_le_bytes()); // hParentClient
+        ev_p[4..8].copy_from_slice(&h_disp.to_le_bytes()); // hSrcResource
+        ev_p[8..12].copy_from_slice(&0x79u32.to_le_bytes()); // hClass
+        ev_p[12..16].copy_from_slice(&0u32.to_le_bytes()); // notifyIndex
+        ev_p[16..24].copy_from_slice(&99u64.to_le_bytes()); // unregistered OS event FD
+        let (ev_st, _) = alloc(&mut node, &who, h_disp, 0x79, &ev_p);
+        assert_eq!(ev_st, status::OBJECT_NOT_FOUND.0);
+        let (ev05_st, _) = alloc(&mut node, &who, h_disp, 0x05, &ev_p);
+        assert_eq!(ev05_st, status::OBJECT_NOT_FOUND.0);
+
+        // Allocate VRAM memory + NV01_CONTEXT_DMA (0x0002), then test RM_BIND_CONTEXT_DMA (0x59).
         let mut os = TestOs::default();
-        let mut eng = NoEngine;
+        let mut no_eng = NoEngine;
         let mem_h = 0x5500_0001u32;
         let mut heap = [0u8; 0xb8];
         heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
@@ -21615,7 +21682,7 @@ mod pr10_tests {
             run_escape(
                 &mut node,
                 &mut os,
-                &mut eng,
+                &mut no_eng,
                 who,
                 escape::RM_VID_HEAP_CONTROL,
                 &mut heap,
@@ -21635,7 +21702,7 @@ mod pr10_tests {
             run_escape(
                 &mut node,
                 &mut os,
-                &mut eng,
+                &mut no_eng,
                 who,
                 escape::RM_ALLOC_CONTEXT_DMA2,
                 &mut ctx_req,
@@ -21644,30 +21711,164 @@ mod pr10_tests {
             status::OK.0
         );
 
-        let mut bind = |target: u32| -> u32 {
+        let bind_with = |node: &mut Node,
+                         os: &mut TestOs,
+                         eng: &mut dyn Engine,
+                         target: u32,
+                         ctx: u32|
+         -> u32 {
             let mut req = [0u8; 0x10];
             req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
             req[0x04..0x08].copy_from_slice(&target.to_le_bytes());
-            req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+            req[0x08..0x0c].copy_from_slice(&ctx.to_le_bytes());
             run_escape(
-                &mut node,
-                &mut os,
-                &mut eng,
+                node,
+                os,
+                eng,
                 who,
                 escape::RM_BIND_CONTEXT_DMA,
                 &mut req,
                 &mut [],
             )
         };
-        assert_eq!(bind(h_core), status::OK.0);
-        assert_eq!(bind(h_win0), status::OK.0);
-        assert_eq!(bind(h_disp), status::OK.0);
-        assert_eq!(bind(dev0), status::INVALID_OBJECT_HANDLE.0);
+        // Without a live display-bind runtime provider (`NoEngine`), display binds MUST return
+        // NOT_SUPPORTED instead of silently succeeding, while non-channel targets still fail
+        // with INVALID_OBJECT_HANDLE.
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut no_eng, h_core, ctx_h),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut no_eng, h_win0, ctx_h),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut no_eng, h_disp, ctx_h),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut no_eng, dev0, ctx_h),
+            status::INVALID_OBJECT_HANDLE.0
+        );
 
-        // 2. Headless Tesla V100 (device instance 1) and unknown-fuse GV100 (device instance 2):
-        //    0x0073, 0xc370, 0xc372, and 0xc371 MUST remain NOT_SUPPORTED.
+        // With a runtime display-bind provider, same-GPU display binds delegate and propagate
+        // the provider's status (both OK and errors such as NO_MEMORY).
+        let mut live_eng = TestEngine {
+            disp_bind_status: Some(status::OK),
+            ..TestEngine::default()
+        };
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut live_eng, h_core, ctx_h),
+            status::OK.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut live_eng, h_win0, ctx_h),
+            status::OK.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut live_eng, h_disp, ctx_h),
+            status::OK.0
+        );
+        assert_eq!(
+            live_eng.disp_bind_calls,
+            vec![
+                (id0, cl, h_core, ctx_h),
+                (id0, cl, h_win0, ctx_h),
+                (id0, cl, h_disp, ctx_h),
+            ]
+        );
+        live_eng.disp_bind_status = Some(status::NO_MEMORY);
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut live_eng, h_core, ctx_h),
+            status::NO_MEMORY.0
+        );
+        live_eng.disp_bind_status = Some(status::OK);
+        live_eng.disp_bind_calls.clear();
+
+        // Duplicate GPU 0's `0xc37d` channel under GPU 3's display root (inconsistent ancestry:
+        // stored `gpu_id == id0`, ancestor device `gpu_id == id3`) and verify binding either
+        // GPU 3's ContextDMA or GPU 0's ContextDMA fails with INVALID_OBJECT_HANDLE without
+        // invoking the runtime provider.
+        let mut dev3_p = device_block(cl);
+        dev3_p[0..4].copy_from_slice(&3u32.to_le_bytes());
+        let (st, dev3) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev3_p);
+        assert_eq!(st, status::OK.0);
+        let (st, h_disp3) = alloc(&mut node, &who, dev3, 0xc370, &[]);
+        assert_eq!(st, status::OK.0);
+        let mem_h3 = 0x5503_0001u32;
+        let mut heap3 = [0u8; 0xb8];
+        heap3[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        heap3[0x04..0x08].copy_from_slice(&dev3.to_le_bytes());
+        heap3[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes());
+        heap3[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        heap3[0x2c..0x30].copy_from_slice(&mem_h3.to_le_bytes());
+        heap3[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+        heap3[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut live_eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut heap3,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let ctx_h3 = 0x5503_0002u32;
+        let mut ctx_req3 = [0u8; 0x38];
+        ctx_req3[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        ctx_req3[0x04..0x08].copy_from_slice(&dev3.to_le_bytes());
+        ctx_req3[0x08..0x0c].copy_from_slice(&ctx_h3.to_le_bytes());
+        ctx_req3[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+        ctx_req3[0x18..0x1c].copy_from_slice(&mem_h3.to_le_bytes());
+        ctx_req3[0x28..0x30].copy_from_slice(&0xffffu64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut live_eng,
+                who,
+                escape::RM_ALLOC_CONTEXT_DMA2,
+                &mut ctx_req3,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let dup_core = 0x5503_0003u32;
+        let mut dup_req = [0u8; 28];
+        dup_req[0..4].copy_from_slice(&cl.to_le_bytes()); // hClient
+        dup_req[4..8].copy_from_slice(&h_disp3.to_le_bytes()); // hParent (GPU 3)
+        dup_req[8..12].copy_from_slice(&dup_core.to_le_bytes()); // hObject
+        dup_req[12..16].copy_from_slice(&cl.to_le_bytes()); // hClientSrc
+        dup_req[16..20].copy_from_slice(&h_core.to_le_bytes()); // hObjectSrc (GPU 0)
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut live_eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup_req,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut live_eng, dup_core, ctx_h3),
+            status::INVALID_OBJECT_HANDLE.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut live_eng, dup_core, ctx_h),
+            status::INVALID_OBJECT_HANDLE.0
+        );
+        assert!(live_eng.disp_bind_calls.is_empty());
+
+        // 2. Headless Tesla V100 (inst 1), unknown-fuse GV100 (inst 2), and PRI-fault-fuse GV100
+        //    (inst 4): 0x0073, 0xc370, 0xc372, and 0xc371 MUST remain NOT_SUPPORTED.
         //    Also verify cross-GPU ContextDMA bind (GPU 1 ContextDMA -> GPU 0 h_core) fails.
-        for dev_inst in [1u32, 2u32] {
+        for dev_inst in [1u32, 2u32, 4u32] {
             let mut dev_p = device_block(cl);
             dev_p[0..4].copy_from_slice(&dev_inst.to_le_bytes());
             let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
@@ -21707,7 +21908,7 @@ mod pr10_tests {
                     run_escape(
                         &mut node,
                         &mut os,
-                        &mut eng,
+                        &mut live_eng,
                         who,
                         escape::RM_VID_HEAP_CONTROL,
                         &mut heap1,
@@ -21727,7 +21928,7 @@ mod pr10_tests {
                     run_escape(
                         &mut node,
                         &mut os,
-                        &mut eng,
+                        &mut live_eng,
                         who,
                         escape::RM_ALLOC_CONTEXT_DMA2,
                         &mut ctx_req1,
@@ -21735,22 +21936,11 @@ mod pr10_tests {
                     ),
                     status::OK.0
                 );
-                let mut xgpu_req = [0u8; 0x10];
-                xgpu_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
-                xgpu_req[0x04..0x08].copy_from_slice(&h_core.to_le_bytes());
-                xgpu_req[0x08..0x0c].copy_from_slice(&ctx_h1.to_le_bytes());
                 assert_eq!(
-                    run_escape(
-                        &mut node,
-                        &mut os,
-                        &mut eng,
-                        who,
-                        escape::RM_BIND_CONTEXT_DMA,
-                        &mut xgpu_req,
-                        &mut [],
-                    ),
+                    bind_with(&mut node, &mut os, &mut live_eng, h_core, ctx_h1),
                     status::INVALID_OBJECT_HANDLE.0
                 );
+                assert!(live_eng.disp_bind_calls.is_empty());
             }
         }
     }
