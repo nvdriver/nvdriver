@@ -1330,6 +1330,24 @@ pub enum VbiosFanParseResult {
     ParseFailed,
 }
 
+fn parse_fan_table_slice<'a>(
+    vb: &Vbios<'a>,
+    offset: usize,
+    min_es: usize,
+) -> Option<(&'a [u8], usize, usize, usize)> {
+    let (ver, hs, es, n) = (
+        vb.b(offset)?,
+        usize::from(vb.b(offset + 1)?),
+        usize::from(vb.b(offset + 2)?),
+        usize::from(vb.b(offset + 3)?),
+    );
+    if (ver & 0xf0) != 0x10 || hs < 4 || es < min_es || n > 32 {
+        return None;
+    }
+    let slice = crate::gpu::rom_bit::table_slice(vb.rom, offset, hs, es, n)?;
+    Some((slice, hs, es, n))
+}
+
 /// Parses VBIOS Fan Cooler Table 1.0 (BIT `'P'` slot `0x58`, `_nv013029rm`) and
 /// optional Fan Policy Table 1.0 (BIT `'P'` slot `0x5c`, `_nv013030rm`) into `cfg` in place.
 ///
@@ -1352,25 +1370,18 @@ pub fn parse_fan_tables_into(
         Ok(ptr) => ptr,
         Err(()) => return VbiosFanParseResult::ParseFailed,
     };
-    let policy_ptr = match vb.table_ptr_status(0x5c) {
-        Ok(ptr) => ptr,
+    let policy_table = match vb.table_ptr_status(0x5c) {
+        Ok(Some(pt)) => match parse_fan_table_slice(vb, pt, 33) {
+            Some(parsed) => Some(parsed),
+            None => return VbiosFanParseResult::ParseFailed,
+        },
+        Ok(None) => None,
         Err(()) => return VbiosFanParseResult::ParseFailed,
     };
     let Some(t) = cooler_ptr else {
         return VbiosFanParseResult::ConfirmedPassive;
     };
-    let (Some(ver), Some(hs), Some(es), Some(n)) = (
-        vb.b(t),
-        vb.b(t + 1).map(usize::from),
-        vb.b(t + 2).map(usize::from),
-        vb.b(t + 3).map(usize::from),
-    ) else {
-        return VbiosFanParseResult::ParseFailed;
-    };
-    if (ver & 0xf0) != 0x10 || hs < 4 || es < 22 || n > 32 {
-        return VbiosFanParseResult::ParseFailed;
-    }
-    let Some(cooler_tbl) = crate::gpu::rom_bit::table_slice(vb.rom, t, hs, es, n) else {
+    let Some((cooler_tbl, hs, es, n)) = parse_fan_table_slice(vb, t, 22) else {
         return VbiosFanParseResult::ParseFailed;
     };
 
@@ -1521,26 +1532,9 @@ pub fn parse_fan_tables_into(
     // Stock `_nv027163rm` (`0x46ddff..0x46de87`) + `_nv013030rm` (`0x2b46b0..0x2b4989`):
     // Fan Policy Table 1.0 (`0x5c`) is mandatory for OBJFAN activation; missing/empty table
     // disables Fan 2.0/3.0 completely.
-    let Some(pt) = policy_ptr else {
+    let Some((policy_tbl, phs, pes, pn)) = policy_table else {
         cfg.reset_in_place();
         return VbiosFanParseResult::ConfirmedPassive;
-    };
-    let (Some(pver), Some(phs), Some(pes), Some(pn)) = (
-        vb.b(pt),
-        vb.b(pt + 1).map(usize::from),
-        vb.b(pt + 2).map(usize::from),
-        vb.b(pt + 3).map(usize::from),
-    ) else {
-        cfg.reset_in_place();
-        return VbiosFanParseResult::ParseFailed;
-    };
-    if (pver & 0xf0) != 0x10 || phs < 4 || pes < 33 || pn > 32 {
-        cfg.reset_in_place();
-        return VbiosFanParseResult::ParseFailed;
-    }
-    let Some(policy_tbl) = crate::gpu::rom_bit::table_slice(vb.rom, pt, phs, pes, pn) else {
-        cfg.reset_in_place();
-        return VbiosFanParseResult::ParseFailed;
     };
     if phs >= 5 {
         cfg.acoustic_policy_idx = policy_tbl[4];
