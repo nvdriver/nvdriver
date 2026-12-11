@@ -9,20 +9,6 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
-# The kernel and its modules are built with clang, but `sudo` resets PATH
-# (secure_path), so clang under /usr/lib/llvm/<ver>/bin is not found when this
-# script runs via `sudo bash install.sh`. Prepend the LLVM bin dir when clang
-# is not already on PATH.
-if ! command -v clang >/dev/null 2>&1; then
-  for d in /usr/lib/llvm/*/bin; do
-    if [ -x "$d/clang" ]; then
-      PATH="$d:$PATH"
-      export PATH
-      break
-    fi
-  done
-fi
-
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
 if [[ "$KREL" != "$RUNNING_KREL" ]]; then
@@ -341,25 +327,6 @@ EOF
       echo "nvidia_rs_modeset_bridge"
     fi
   } | sudo tee /etc/modules-load.d/nvdriver.conf >/dev/null
-  # Boot-time escape: a hung test leaves the blacklist behind, and after a reboot
-  # the box then has neither nvdriver (it did not load) nor stock (blacklisted).
-  # If nvidia_rs is absent by the time the 'local' service runs, drop the policy
-  # and bring the stock stack back so the machine stays usable.
-  sudo tee /etc/local.d/nvdriver-rollback-guard.start >/dev/null <<'EOF'
-#!/bin/sh
-# Managed by nvdriver ./install.sh (set CONFIGURE_MODPROBE=0 to opt out)
-# If nvdriver did not come up this boot, the previous run died with the blacklist
-# still installed. Remove it and restore the stock NVIDIA modules.
-if ! grep -q '^nvidia_rs ' /proc/modules 2>/dev/null; then
-    rm -f /etc/modprobe.d/nvdriver.conf /etc/modules-load.d/nvdriver.conf
-    depmod -a >/dev/null 2>&1 || true
-    modprobe nvidia >/dev/null 2>&1 || true
-    modprobe nvidia_modeset >/dev/null 2>&1 || true
-    modprobe nvidia_drm >/dev/null 2>&1 || true
-    modprobe nvidia_uvm >/dev/null 2>&1 || true
-fi
-EOF
-  sudo chmod 0755 /etc/local.d/nvdriver-rollback-guard.start
 fi
 
 if [ "$CONFIGURE_UDEV" = "1" ]; then
@@ -423,26 +390,6 @@ EOF
 fi
 
 echo "== reload =="
-# Never load nvdriver next to the stock stack. install.sh runs while the desktop
-# is up, so the rmmod pass above usually cannot drop nvidia_drm (fbdev/DRM pins
-# it). Loading nvdriver anyway makes nvidia_rs_drm take a second DRM minor
-# (card1), leaves /proc/driver/nvidia with the stock module and collides on the
-# bridge exports; the test harness then cannot find its card. Modules and host
-# configuration are already in place, so stop here and let the harness take over.
-stock_pinned=""
-for m in nvidia nvidia_drm nvidia_modeset nvidia_uvm; do
-  if lsmod | grep -q "^$m "; then
-    stock_pinned="$stock_pinned $m"
-  fi
-done
-if [ -n "$stock_pinned" ]; then
-  echo "WARN: stock modules still loaded:$stock_pinned"
-  echo "      nvdriver not loaded on purpose: it would register alongside the stock driver."
-  echo "      Stop GPU users and unload stock first, or just run the harness, which does both:"
-  echo "        sudo bash $(pwd)/scanout-retest.sh --stage1-only"
-  exit 0
-fi
-
 # shellcheck disable=SC2086
 sudo modprobe nvidia_rs $MODPROBE_ARGS
 if [ "$LOAD_DESKTOP_KMS" = "1" ]; then
