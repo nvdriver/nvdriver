@@ -149,13 +149,17 @@ impl<'a> Vbios<'a> {
         self.remap(self.u32(self.p + slot)?)
     }
     /// BIT 'P' table pointer at `slot`:
-    /// - `Ok(None)` when the slot is absent in a valid BIT 'P' token or explicitly zero
-    ///   (e.g. `FanCoolerTablePtr == 0` on passive Tesla V100);
+    /// - `Ok(None)` when `slot >= self.p_len` (absent in a valid shorter BIT 'P' token) or when
+    ///   a complete 4-byte pointer is explicitly zero (`FanCoolerTablePtr == 0` on passive V100);
     /// - `Ok(Some(off))` when a non-zero pointer maps inside `self.rom`;
-    /// - `Err(())` when the BIT 'P' token is truncated or a non-zero pointer points past ROM end.
+    /// - `Err(())` when `slot` starts inside `self.p_len` but extends past `self.p_len` (truncated
+    ///   pointer), when `self.rom` is truncated, or when a non-zero pointer maps past ROM end.
     fn table_ptr_status(&self, slot: usize) -> Result<Option<usize>, ()> {
-        if slot.checked_add(4).is_none_or(|end| end > self.p_len) {
+        if slot >= self.p_len {
             return Ok(None);
+        }
+        if slot.checked_add(4).is_none_or(|end| end > self.p_len) {
+            return Err(());
         }
         let Some(ptr) = self.u32(self.p + slot) else {
             return Err(());

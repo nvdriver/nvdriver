@@ -1035,6 +1035,28 @@ static void test_active_fan_visibility_and_freshness(void)
               "reassigned slot accepts fan updates for new gpu_id");
         nv_rs_hwmon_unregister(&reused_pci);
     }
+
+    /* GPU at PCI address 0000:00:00.0 packs to gpu_id == 0: explicit in_use occupancy
+     * must accept registration and fan publication cleanly. */
+    {
+        struct pci_bus bus_zero = { .number = 0 };
+        struct pci_dev zero_pci;
+
+        memset(&zero_pci, 0, sizeof(zero_pci));
+        zero_pci.bus = &bus_zero;
+        zero_pci.vendor = PCI_VENDOR_ID_NVIDIA;
+        zero_pci.device = 0x1d81; /* TITAN V */
+        zero_pci.dev.is_pci = 1;
+        zero_pci.dev.pci = &zero_pci;
+        CHECK(nv_rs_hwmon_gpu_id(&zero_pci) == 0, "0000:00:00.0 packs to gpu_id 0");
+        CHECK(nv_rs_hwmon_register(&zero_pci) == 0, "register gpu_id 0 active fan device");
+        nv_rs_hwmon_update_fan(0, 1600, 102, 2, true, true, true, 1);
+        CHECK(read_fan_rpm_dev(&zero_pci.dev) == 1600 &&
+              read_pwm_dev(&zero_pci.dev) == 102 &&
+              read_pwm_enable_dev(&zero_pci.dev) == 2,
+              "gpu_id 0 publishes fan RPM, PWM, and mode");
+        nv_rs_hwmon_unregister(&zero_pci);
+    }
 }
 
 #else /* !IS_ENABLED(CONFIG_HWMON) */

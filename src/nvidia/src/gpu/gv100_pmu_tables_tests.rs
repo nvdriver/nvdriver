@@ -867,6 +867,31 @@ fn parse_fan_tables_extracts_cooler_policy_and_dcb_gpio_and_rejects_passive_zero
     );
     rom[0x40 + 0x58..0x40 + 0x5c].copy_from_slice(&saved_cooler_ptr);
 
+    // BIT 'P' token length boundary checks:
+    // - p_len == 0x58 (slot 0x58 starts at end) -> absent -> ConfirmedPassive
+    // - p_len == 0x5a (slot 0x58 truncated to 2 bytes) -> ParseFailed
+    // - p_len == 0x5e (valid cooler at 0x58, slot 0x5c truncated to 2 bytes) -> ParseFailed
+    let saved_p_len = [rom[14], rom[15]];
+    rom[14..16].copy_from_slice(&0x58u16.to_le_bytes());
+    let vb_short_absent = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb_short_absent, &mut probe_cfg),
+        VbiosFanParseResult::ConfirmedPassive
+    );
+    rom[14..16].copy_from_slice(&0x5au16.to_le_bytes());
+    let vb_trunc_cooler_ptr = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb_trunc_cooler_ptr, &mut probe_cfg),
+        VbiosFanParseResult::ParseFailed
+    );
+    rom[14..16].copy_from_slice(&0x5eu16.to_le_bytes());
+    let vb_trunc_policy_ptr = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(
+        parse_fan_tables_into(&vb_trunc_policy_ptr, &mut probe_cfg),
+        VbiosFanParseResult::ParseFailed
+    );
+    rom[14..16].copy_from_slice(&saved_p_len);
+
     // Disabled cooler entry (type == 0) yields ConfirmedPassive.
     rom[c0] = 0;
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();

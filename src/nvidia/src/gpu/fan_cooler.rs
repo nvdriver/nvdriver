@@ -1037,6 +1037,8 @@ pub struct CoolerSampleHistory {
     pub rpm_last: u16,
     /// Monotonic capture generation (`0` = no sample captured yet).
     pub sample_gen: u64,
+    /// Highest monotonic pre-BAR0 capture sequence committed to this slot (`0` = unordered).
+    pub last_capture_seq: u64,
 }
 
 impl CoolerSampleHistory {
@@ -1045,6 +1047,7 @@ impl CoolerSampleHistory {
         rpm_curr: 0,
         rpm_last: 0,
         sample_gen: 0,
+        last_capture_seq: 0,
     };
 
     /// Records a newly captured hardware [`LiveCoolerSample`], advancing `rpm_last = rpm_curr`
@@ -1058,6 +1061,21 @@ impl CoolerSampleHistory {
         self.sample = sample;
         self.sample_gen = self.sample_gen.wrapping_add(1).max(1);
         self.sample_gen
+    }
+
+    /// Records a hardware [`LiveCoolerSample`] tagged with a pre-BAR0 monotonic `capture_seq`,
+    /// rejecting stale captures (`capture_seq != 0 && capture_seq < self.last_capture_seq`) so a
+    /// concurrent `0x2080_c531` SET commit can never overwrite or reverse `(rpm_curr, rpm_last)`
+    /// after a newer runtime-tick sample has already committed.
+    #[inline]
+    pub fn record_ordered(&mut self, sample: LiveCoolerSample, capture_seq: u64) -> Option<u64> {
+        if capture_seq != 0 {
+            if capture_seq < self.last_capture_seq {
+                return None;
+            }
+            self.last_capture_seq = capture_seq;
+        }
+        Some(self.record(sample))
     }
 }
 
@@ -1429,7 +1447,7 @@ impl FanOverrideRecovery {
     ///   confirmed mismatch (different static PCI/PMC fields, different `Some(uuid)`, or missing
     ///   prior recovery identity).
     pub fn confirm_live_device(&mut self, live: FanDeviceIdentity) -> LiveDeviceConfirm {
-        if !self.has_pending_or_applied() {
+        if self.applied_mask == 0 {
             let board_changed = self.device.is_some_and(|prev| {
                 !prev.static_matches(live)
                     || matches!(
@@ -1466,7 +1484,7 @@ impl FanOverrideRecovery {
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             let bit = 1u32 << i;
-            if ((self.applied_mask | self.pending_mask) & bit) != 0 {
+            if (self.applied_mask & bit) != 0 {
                 match self.saved[i] {
                     Some(rec) if rec.matches_device(Some(live), self.binding_gen) => {}
                     Some(rec)
@@ -1582,7 +1600,11 @@ impl FanOverrideRecovery {
         pwm_inverted: bool,
         sources: &[(bool, bool, PwmSource); MAX_FAN_SLOTS],
     ) {
-        if idx >= MAX_FAN_SLOTS || update_pending || self.saved[idx].is_some() {
+        if idx >= MAX_FAN_SLOTS
+            || update_pending
+            || self.rebind_unconfirmed
+            || self.saved[idx].is_some()
+        {
             return;
         }
         let Some(device) = self.device else {
@@ -1660,10 +1682,23 @@ pub struct FanHwControlOutcome {
     /// Bitmask of coolers whose hardware mode may now diverge from software state due to a
     /// post-write fault or failed undo in this transaction.
     pub unconfirmed_add_mask: u32,
+    /// True when `confirm_live_device` confirmed a replacement board and cleared prior-board
+    /// recovery records before executing this transaction.
+    pub replacement_cleared: bool,
+    /// Pre-BAR0 capture sequence stamped right before post-write `fan.poll_hardware(io)` (`0` if
+    /// no post-write hardware poll ran).
+    pub capture_seq: u64,
 }
 
 /// Executes the BAR0 PWM write, restore, and rollback transaction for `0x2080_c531`.
 ///
+/// - Resolves deferred post-rebind identity (`confirm_live_device`) BEFORE admitting any new PWM
+///   write: if live UUID is still unavailable (`DeferredUnavailable`), refuses all PWM writes
+///   pre-write (`INVALID_STATE`, 0 BAR0 writes) without discarding retained recovery records; if
+///   a replacement board is confirmed (`MismatchCleared`), clears the old board's recovery first.
+/// - Requires a confirmed durable unique board ID (`unique_board_id.is_some()` and
+///   `!recovery.needs_live_device_confirmation()`) before admitting any manual PWM override write,
+///   guaranteeing every admitted override carries durable identity that survives reprobe.
 /// - For every requested manual cooler whose `hw_applied` bit was clear before this call, ALWAYS
 ///   reads the fresh latched hardware duty (`read_latched_pwm_duty_fxp16_16`) immediately before
 ///   writing (failing closed pre-write if unreadable or if bit 31 `update_pending` is set).
@@ -1684,17 +1719,67 @@ pub fn apply_hw_control_transaction(
     recovery: &mut FanOverrideRecovery,
     backup: &[CoolerControlBackup; MAX_FAN_SLOTS],
     mut delay_us: impl FnMut(u32),
+    mut stamp_poll: impl FnMut() -> u64,
 ) -> FanHwControlOutcome {
-    if let Some(dev) = cur_device {
-        if dev.unique_board_id.is_some()
-            && recovery
-                .device
-                .is_none_or(|d| d.static_matches(dev) && d.unique_board_id.is_none())
+    let mut selected_target_pwm_mask = 0u32;
+    let mut idx = 0;
+    while idx < MAX_FAN_SLOTS {
+        let bit = 1u32 << idx;
+        if fan.coolers[idx].active
+            && (req_mask & bit) != 0
+            && fan.coolers[idx].manual_duty_fxp().is_some()
         {
-            recovery.device = Some(dev);
+            selected_target_pwm_mask |= bit;
+        }
+        idx += 1;
+    }
+
+    let mut replacement_cleared = false;
+    if let Some(dev) = cur_device {
+        match recovery.confirm_live_device(dev) {
+            LiveDeviceConfirm::Confirmed => {}
+            LiveDeviceConfirm::DeferredUnavailable => {
+                let selected_restore_mask =
+                    (recovery.applied_mask & req_mask) & !selected_target_pwm_mask;
+                if (selected_target_pwm_mask | selected_restore_mask) != 0 {
+                    return FanHwControlOutcome {
+                        err: Some(status::INVALID_STATE),
+                        hw_applied: recovery.applied_mask,
+                        confirmed_mask: 0,
+                        unconfirmed_add_mask: 0,
+                        replacement_cleared: false,
+                        capture_seq: 0,
+                    };
+                }
+            }
+            LiveDeviceConfirm::MismatchCleared => {
+                replacement_cleared = true;
+            }
         }
     }
+
     let prev_hw_applied = recovery.applied_mask;
+    let selected_restore_mask = (prev_hw_applied & req_mask) & !selected_target_pwm_mask;
+    let write_mask = selected_target_pwm_mask | selected_restore_mask;
+    if write_mask != 0
+        && fan.has_shared_pwm_source_conflict_with_recovery(
+            selected_target_pwm_mask,
+            write_mask,
+            prev_hw_applied,
+            recovery,
+            cur_device,
+        )
+    {
+        return FanHwControlOutcome {
+            err: Some(status::INVALID_ARGUMENT),
+            hw_applied: prev_hw_applied,
+            confirmed_mask: 0,
+            unconfirmed_add_mask: 0,
+            replacement_cleared,
+            capture_seq: 0,
+        };
+    }
+
     let binding_gen = recovery.binding_gen;
     let mut hw_applied = prev_hw_applied;
     let mut written_mask = 0u32;
@@ -1712,10 +1797,17 @@ pub fn apply_hw_control_transaction(
                     write_err = Some(status::NOT_SUPPORTED);
                     break;
                 }
-                let Some(device) = cur_device else {
+                // Require confirmed durable unique per-board silicon identity before admitting
+                // any manual PWM override write so its saved restore target always survives a
+                // supported PCI reprobe cleanly.
+                let Some(device) = cur_device.filter(|d| d.unique_board_id.is_some()) else {
                     write_err = Some(status::INVALID_STATE);
                     break;
                 };
+                if recovery.needs_live_device_confirmation() {
+                    write_err = Some(status::INVALID_STATE);
+                    break;
+                }
                 if (prev_hw_applied & bit) != 0 {
                     if !recovery.saved[i].is_some_and(|r| r.matches_device(cur_device, binding_gen))
                     {
@@ -1868,6 +1960,8 @@ pub fn apply_hw_control_transaction(
             hw_applied,
             confirmed_mask: 0,
             unconfirmed_add_mask,
+            replacement_cleared,
+            capture_seq: 0,
         };
     }
 
@@ -1884,6 +1978,7 @@ pub fn apply_hw_control_transaction(
         k += 1;
     }
     recovery.applied_mask = hw_applied;
+    let capture_seq = stamp_poll();
     fan.poll_hardware(io);
 
     FanHwControlOutcome {
@@ -1891,6 +1986,8 @@ pub fn apply_hw_control_transaction(
         hw_applied,
         confirmed_mask: written_mask,
         unconfirmed_add_mask: 0,
+        replacement_cleared,
+        capture_seq,
     }
 }
 
@@ -2167,6 +2264,16 @@ impl CoolerState {
         self.safe_hw_pwm_bounds_for(self.pwm_min, self.pwm_max)
     }
 
+    /// Returns live measured PWM duty when valid, or `0` when unavailable/pending.
+    #[inline]
+    pub const fn measured_pwm_fxp(&self) -> u32 {
+        if self.pwm_valid {
+            self.level_current
+        } else {
+            0
+        }
+    }
+
     #[inline]
     pub const fn target_level_fxp(&self) -> u32 {
         if self.level_sim_active {
@@ -2174,7 +2281,7 @@ impl CoolerState {
         } else if self.pwm_sim_active {
             self.pwm_sim
         } else {
-            self.level_current
+            self.measured_pwm_fxp()
         }
     }
 
@@ -2185,7 +2292,7 @@ impl CoolerState {
         } else if self.level_sim_active {
             self.level_sim as i32
         } else {
-            self.level_current as i32
+            self.measured_pwm_fxp() as i32
         }
     }
 
@@ -2218,6 +2325,7 @@ impl CoolerState {
             self.level_current = sample.level_current.min(FXP16_16_ONE);
             self.pwm_valid = true;
         } else {
+            self.level_current = 0;
             self.pwm_valid = false;
         }
         self.max_fan_active = sample.max_fan_active;
@@ -2241,6 +2349,7 @@ impl CoolerState {
             self.level_current = hist.sample.level_current.min(FXP16_16_ONE);
             self.pwm_valid = true;
         } else {
+            self.level_current = 0;
             self.pwm_valid = false;
         }
         self.max_fan_active = hist.sample.max_fan_active;
@@ -2667,10 +2776,12 @@ impl FanCoolerState {
                 } else {
                     u32::from(c.rpm_curr)
                 };
+                let measured_pwm = c.measured_pwm_fxp();
                 // Stock `_nv013269rm` (`0x4661b6..0x46629d`): `CONTROL_UNIT_RPM` always keeps
                 // `levelMin`/`levelMax`/`levelCurrent`/`levelTarget` in RPM ratio units (zero when
                 // RPM is unavailable or `rpm_max == 0`) while `pwmCurrent`/`pwmRequested`/`pwmActual`
-                // continue to report PWM duty independently.
+                // continue to report PWM duty independently (with unavailable/pending PWM encoded
+                // as `0` rather than stale cached duty, while manual `pwmRequested` stays intact).
                 let (level_min, level_max, level_curr, level_target) =
                     if c.control_unit == CONTROL_UNIT_RPM {
                         if c.rpm_max > 0 {
@@ -2693,7 +2804,7 @@ impl FanCoolerState {
                             (0, 0, 0, 0)
                         }
                     } else {
-                        (c.pwm_min, c.pwm_max, c.level_current, c.target_level_fxp())
+                        (c.pwm_min, c.pwm_max, measured_pwm, c.target_level_fxp())
                     };
                 params[base] = c.cooler_type;
                 put_u32(params, p + 0x04, u32::from(c.rpm_curr));
@@ -2701,10 +2812,10 @@ impl FanCoolerState {
                 put_u32(params, p + 0x0c, level_max);
                 put_u32(params, p + 0x10, level_curr);
                 put_u32(params, p + 0x14, level_target);
-                put_u32(params, p + 0x18, c.level_current);
+                put_u32(params, p + 0x18, measured_pwm);
                 put_u32(params, p + 0x1c, c.requested_pwm_fxp() as u32);
                 params[p + 0x20] = u8::from(c.max_fan_active);
-                put_u32(params, p + 0x24, c.level_current);
+                put_u32(params, p + 0x24, measured_pwm);
                 put_u32(params, p + 0x28, rpm_target);
                 put_u32(params, p + 0x2c, u32::from(c.rpm_last));
             }
@@ -3025,7 +3136,11 @@ impl FanCoolerState {
                 put_u32(params, e + 0x08, tj_s24_8);
                 put_u32(params, e + 0x0c, tj_s24_8);
                 if p.use_pwm {
-                    put_u32(params, e + 0x10, cooler.map_or(0, |c| c.level_current));
+                    put_u32(
+                        params,
+                        e + 0x10,
+                        cooler.map_or(0, CoolerState::measured_pwm_fxp),
+                    );
                 } else {
                     put_u32(
                         params,
@@ -4546,6 +4661,7 @@ mod tests {
             &mut rec,
             &backup,
             |_| {},
+            || 0,
         );
         assert_eq!(out.err, Some(status::INVALID_STATE));
         assert_eq!(out.hw_applied, 0);
@@ -4621,6 +4737,7 @@ mod tests {
             &mut rec,
             &backup,
             |_| {},
+            || 0,
         );
         assert_eq!(out.err, Some(status::NOT_SUPPORTED));
         assert_eq!(out.hw_applied, 0);
@@ -4654,6 +4771,7 @@ mod tests {
             &mut rec,
             &backup,
             |_| {},
+            || 0,
         );
         assert_eq!(ok_out.err, None);
         assert_eq!(ok_out.hw_applied, 0b01);
@@ -4715,6 +4833,7 @@ mod tests {
             &mut rec,
             &backup,
             |_| {},
+            || 0,
         );
         assert_eq!(out.err, Some(NvStatus(0x65)));
         // Cooler 0 was cleanly undone (hw_applied bit 0 cleared); faulting cooler 1 retains
@@ -4763,6 +4882,7 @@ mod tests {
             &mut rec,
             &backup,
             |_| {},
+            || 0,
         );
         assert_eq!(restore_out.err, Some(NvStatus(0x65)));
         assert_eq!(restore_out.hw_applied, 0b10);
@@ -4802,6 +4922,7 @@ mod tests {
             &mut rec,
             &backup,
             |_| {},
+            || 0,
         );
         assert_eq!(confirm_out.err, None);
         assert_eq!(confirm_out.hw_applied, 0);
@@ -4812,6 +4933,181 @@ mod tests {
         assert_eq!(
             fan.hwmon_snapshot_with_unconfirmed(unconfirmed_mask),
             Some((2000, fxp16_16_to_pwm255(pct_to_fxp16_16(40)), 2, true, true))
+        );
+    }
+
+    #[test]
+    fn durable_uuid_and_deferred_rebind_gate_new_manual_overrides() {
+        let dev_a = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some([0x11u8; 16]),
+        };
+        let dev_no_uuid = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: None,
+        };
+        let dev_b = FanDeviceIdentity {
+            boot0: 0x1400_00a1,
+            pci_device_id: 0x1dba_10de,
+            pci_subsys_id: 0x121a_10de,
+            unique_board_id: Some([0x22u8; 16]),
+        };
+
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        fan.coolers[0].pwm_source = PwmSource::SciFan;
+        fan.coolers[0].pwm_source_resolved = true;
+        fan.coolers[0].pwm_inverted = true;
+        fan.coolers[1] = fan.coolers[0];
+        fan.coolers[1].pwm_source = PwmSource::ThermPwm;
+        fan.coolers[1].pwm_source_resolved = true;
+        fan.coolers[1].pwm_inverted = false;
+        let backup = [CoolerControlBackup::EMPTY; MAX_FAN_SLOTS];
+
+        // 1. Without durable unique_board_id, a new manual override MUST be refused pre-write
+        //    (0 BAR0 writes) so no unrecoverable override is ever admitted.
+        let mut idle_rec = FanOverrideRecovery::EMPTY;
+        idle_rec.device = Some(dev_no_uuid);
+        let mut io = MockBar0::new();
+        io.set(NV_THERM_PWM0, 1000).set(NV_THERM_PWM1, 400);
+        fan.coolers[1].pwm_sim_active = true;
+        fan.coolers[1].pwm_sim = pct_to_fxp16_16(75);
+        let refused = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b10,
+            Some(dev_no_uuid),
+            &mut idle_rec,
+            &backup,
+            |_| {},
+            || 1,
+        );
+        assert_eq!(refused.err, Some(status::INVALID_STATE));
+        assert_eq!(refused.hw_applied, 0);
+        assert!(io.writes.is_empty());
+
+        // 2. Deferred rebind with retained cooler-0 override from dev_a and unreadable UUID:
+        //    manual SET on cooler 1 (distinct PWM source!) MUST be refused pre-write WITHOUT
+        //    discarding cooler 0's retained recovery record.
+        let mut deferred_rec = FanOverrideRecovery::EMPTY;
+        deferred_rec.device = Some(dev_a);
+        let saved_a = SavedPwmRecovery {
+            duty_fxp: pct_to_fxp16_16(30),
+            pwm_source: PwmSource::SciFan,
+            pwm_inverted: true,
+            device: dev_a,
+            binding_gen: deferred_rec.binding_gen,
+        };
+        deferred_rec.saved[0] = Some(saved_a);
+        deferred_rec.applied_mask = 0b01;
+        assert!(deferred_rec.rebind_device_defer_unique_check(dev_no_uuid));
+        let blocked = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b10,
+            Some(dev_no_uuid),
+            &mut deferred_rec,
+            &backup,
+            |_| {},
+            || 2,
+        );
+        assert_eq!(blocked.err, Some(status::INVALID_STATE));
+        assert!(!blocked.replacement_cleared);
+        assert_eq!(deferred_rec.applied_mask, 0b01);
+        assert_eq!(deferred_rec.saved[0], Some(saved_a));
+        assert!(io.writes.is_empty());
+
+        // 3. Once the replacement board's UUID (dev_b) IS confirmed, apply_hw_control_transaction
+        //    clears cooler 0's old dev_a record FIRST and then admits cooler 1 cleanly on dev_b.
+        let replaced_ok = apply_hw_control_transaction(
+            &mut io,
+            &mut fan,
+            0b10,
+            Some(dev_b),
+            &mut deferred_rec,
+            &backup,
+            |_| {},
+            || 3,
+        );
+        assert_eq!(replaced_ok.err, None);
+        assert!(replaced_ok.replacement_cleared);
+        assert_eq!(replaced_ok.capture_seq, 3);
+        assert_eq!(replaced_ok.hw_applied, 0b10);
+        assert_eq!(deferred_rec.applied_mask, 0b10);
+        assert_eq!(deferred_rec.saved[0], None);
+        assert_eq!(deferred_rec.saved[1].map(|r| r.device), Some(dev_b));
+        assert_eq!(
+            deferred_rec.saved[1].map(|r| r.duty_fxp),
+            Some(pct_to_fxp16_16(40))
+        );
+    }
+
+    #[test]
+    fn encode_cooler_status_omits_cached_pwm_actual_while_pending_and_preserves_tach_and_target() {
+        let mut fan = FanCoolerState::gv100_workstation_default();
+        fan.coolers[0].pwm_sim_active = true;
+        fan.coolers[0].pwm_sim = pct_to_fxp16_16(70);
+
+        let mut hist = CoolerSampleHistory::EMPTY;
+        hist.record_ordered(
+            LiveCoolerSample {
+                rpm_curr: 1800,
+                rpm_valid: true,
+                level_current: pct_to_fxp16_16(30),
+                pwm_valid: true,
+                pwm_update_pending: false,
+                max_fan_active: false,
+            },
+            10,
+        );
+        fan.coolers[0].apply_sample_history(hist);
+
+        // Next poll sees a pending 60% PWM update (pwm_valid = false) alongside valid 2200 RPM.
+        hist.record_ordered(
+            LiveCoolerSample {
+                rpm_curr: 2200,
+                rpm_valid: true,
+                level_current: 0,
+                pwm_valid: false,
+                pwm_update_pending: true,
+                max_fan_active: false,
+            },
+            11,
+        );
+        fan.coolers[0].apply_sample_history(hist);
+
+        let mut st = [0u8; SIZE_580_COOLER_STATUS];
+        put_u32(&mut st, 0x04, 0x1);
+        assert_eq!(fan.encode_cooler_status(&mut st), status::OK);
+        // Valid tach RPM + history + manual requested PWM remain independent of pending PWM:
+        assert_eq!(get_u32(&st, 0x08 + 0x04), 2200); // rpmCurr
+        assert_eq!(get_u32(&st, 0x08 + 0x2c), 1800); // rpmLast
+        assert_eq!(get_u32(&st, 0x08 + 0x1c), pct_to_fxp16_16(70)); // pwmRequested
+                                                                    // Pending PWM MUST NOT publish stale cached 30% as pwmCurrent or pwmActual:
+        assert_eq!(get_u32(&st, 0x08 + 0x18), 0); // pwmCurrent
+        assert_eq!(get_u32(&st, 0x08 + 0x24), 0); // pwmActual
+
+        // Verify stale capture_seq (< last_capture_seq) is rejected and cannot reverse RPM history.
+        assert_eq!(
+            hist.record_ordered(
+                LiveCoolerSample {
+                    rpm_curr: 1500,
+                    rpm_valid: true,
+                    level_current: pct_to_fxp16_16(50),
+                    pwm_valid: true,
+                    pwm_update_pending: false,
+                    max_fan_active: false,
+                },
+                10, // stale: < 11
+            ),
+            None
+        );
+        assert_eq!(
+            (hist.rpm_curr, hist.rpm_last, hist.last_capture_seq),
+            (2200, 1800, 11)
         );
     }
 }

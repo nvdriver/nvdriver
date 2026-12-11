@@ -524,6 +524,10 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// True when `pmu_vbios_capture` failed on a GV100 (`Err(e)` with `e != 2`), distinct from
+    /// an intentional skip (non-GV100 or PMU already running).
+    #[cfg(not(nv_rs_edu_guest))]
+    pmu_vbios_capture_failed: bool,
 }
 
 impl Persist {
@@ -562,6 +566,7 @@ impl Persist {
             {
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).pmu_vbios_capture_failed).write(false);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -2090,6 +2095,7 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
             // GV100, which is expected and not logged.
             if let Err(e) = captured.as_ref() {
                 if *e != 2 {
+                    *field!(io, pmu_vbios_capture_failed) = true;
                     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
                     unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
                 }
@@ -4967,12 +4973,20 @@ fn publish_vbios_fan_tables(io: &mut PmuIo<'_, '_>, pwr_gpu_id: u32) {
     let mut fan_cfg_slot =
         core::mem::MaybeUninit::<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>::uninit();
     let fan_cfg = init_empty_vbios_fan_config(&mut fan_cfg_slot);
-    let parsed = field!(io, pmu_vbios).as_ref().map(|cap| {
-        match gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion) {
-            Some(vb) => gv100_pmu_tables::parse_fan_tables_into(&vb, fan_cfg),
-            None => gv100_pmu_tables::VbiosFanParseResult::ParseFailed,
+    let parsed = match field!(io, pmu_vbios).as_ref() {
+        Some(cap) => Some(
+            match gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion) {
+                Some(vb) => gv100_pmu_tables::parse_fan_tables_into(&vb, fan_cfg),
+                None => gv100_pmu_tables::VbiosFanParseResult::ParseFailed,
+            },
+        ),
+        // Capture failed on a GV100 (distinct from intentional non-GV100 / running-PMU skip):
+        // disable polling on any retained prior-binding fan mapping while preserving recovery.
+        None if *field!(io, pmu_vbios_capture_failed) => {
+            Some(gv100_pmu_tables::VbiosFanParseResult::ParseFailed)
         }
-    });
+        None => None,
+    };
     match parsed {
         Some(gv100_pmu_tables::VbiosFanParseResult::Active) => {
             fan_cfg.resolve_pwm_sources_from_gpio(io.registers);
@@ -5386,6 +5400,7 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
     unsafe {
         let persist = parts.persist.as_ptr();
         drop((*persist).pmu_vbios.take());
+        (*persist).pmu_vbios_capture_failed = false;
         (*persist).status_shape = None;
     }
     let mut io = PmuIo { registers, parts };

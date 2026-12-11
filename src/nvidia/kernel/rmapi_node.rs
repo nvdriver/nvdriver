@@ -3855,6 +3855,17 @@ impl CoolerPollCfg {
             Self::EMPTY
         }
     }
+
+    #[inline]
+    const fn same_mapping(&self, other: &Self) -> bool {
+        self.active == other.active
+            && (self.pwm_source as u8) == (other.pwm_source as u8)
+            && self.pwm_source_resolved == other.pwm_source_resolved
+            && self.pwm_inverted == other.pwm_inverted
+            && self.tach_supported == other.tach_supported
+            && self.tach_rate == other.tach_rate
+            && self.max_fan_evt_mask == other.max_fan_evt_mask
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3888,6 +3899,7 @@ fn fan_device_identity(facts: &GpuFacts) -> nv_rs_core::gpu::fan_cooler::FanDevi
 
 #[cfg(not(nv_rs_edu_guest))]
 struct FanRuntimeSlot {
+    occupied: bool,
     gpu_id: u32,
     vbios_gen: u32,
     applied_vbios_gen: u32,
@@ -3908,6 +3920,7 @@ struct FanRuntimeSlot {
 #[cfg(not(nv_rs_edu_guest))]
 impl FanRuntimeSlot {
     const EMPTY: Self = Self {
+        occupied: false,
         gpu_id: 0,
         vbios_gen: 0,
         applied_vbios_gen: 0,
@@ -3929,6 +3942,7 @@ impl FanRuntimeSlot {
     /// `memcpy`/`memset` libcall from `*self = Self::EMPTY`.
     #[inline(never)]
     fn reset_in_place(&mut self) {
+        self.occupied = false;
         self.gpu_id = 0;
         self.vbios_gen = 0;
         self.applied_vbios_gen = 0;
@@ -3960,8 +3974,17 @@ impl FanRuntimeSlot {
         &mut self,
         idx: usize,
         sample: nv_rs_core::gpu::fan_cooler::LiveCoolerSample,
-    ) -> u64 {
-        self.history[idx].record(sample)
+        capture_seq: u64,
+    ) -> Option<u64> {
+        self.history[idx].record_ordered(sample, capture_seq)
+    }
+
+    #[inline]
+    fn set_poll_cfg_slot(&mut self, idx: usize, next: CoolerPollCfg) {
+        if !next.active || !self.poll_cfg[idx].same_mapping(&next) {
+            self.history[idx] = nv_rs_core::gpu::fan_cooler::CoolerSampleHistory::EMPTY;
+        }
+        self.poll_cfg[idx] = next;
     }
 
     #[inline]
@@ -3985,7 +4008,7 @@ impl FanRuntimeSlot {
         let mut i = 0;
         while i < nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS {
             let c = &fan.coolers[i];
-            self.poll_cfg[i] = CoolerPollCfg::new(
+            let next = CoolerPollCfg::new(
                 c.active && self.active_mask != 0,
                 c.pwm_source,
                 c.pwm_source_resolved,
@@ -3994,6 +4017,7 @@ impl FanRuntimeSlot {
                 c.tach_rate,
                 c.max_fan_evt_mask,
             );
+            self.set_poll_cfg_slot(i, next);
             i += 1;
         }
     }
@@ -4007,7 +4031,7 @@ impl FanRuntimeSlot {
         let mut i = 0;
         while i < nv_rs_core::gpu::fan_cooler::MAX_FAN_SLOTS {
             let c = &cfg.coolers[i];
-            self.poll_cfg[i] = CoolerPollCfg::new(
+            let next = CoolerPollCfg::new(
                 c.active && self.active_mask != 0,
                 c.pwm_source,
                 c.pwm_source_resolved,
@@ -4016,6 +4040,7 @@ impl FanRuntimeSlot {
                 c.tach_rate,
                 0,
             );
+            self.set_poll_cfg_slot(i, next);
             i += 1;
         }
     }
@@ -4148,22 +4173,29 @@ fn with_fan_slots<R>(op: impl FnOnce(&mut [FanRuntimeSlot; HBM_INSTABILITY_SLOTS
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+static FAN_CAPTURE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn next_fan_capture_seq() -> u64 {
+    FAN_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn find_fan_slot_mut(
     slots: &mut [FanRuntimeSlot; HBM_INSTABILITY_SLOTS],
     gpu_id: u32,
     allocate: bool,
 ) -> Option<&mut FanRuntimeSlot> {
-    if gpu_id == 0 {
-        return None;
-    }
-    if let Some(idx) = slots.iter().position(|s| s.gpu_id == gpu_id) {
+    if let Some(idx) = slots.iter().position(|s| s.occupied && s.gpu_id == gpu_id) {
         return Some(&mut slots[idx]);
     }
     if !allocate {
         return None;
     }
-    if let Some(idx) = slots.iter().position(|s| s.gpu_id == 0) {
+    if let Some(idx) = slots.iter().position(|s| !s.occupied) {
         slots[idx].reset_in_place();
+        slots[idx].occupied = true;
         slots[idx].gpu_id = gpu_id;
         return Some(&mut slots[idx]);
     }
@@ -4203,6 +4235,7 @@ fn seed_gpu_fan_slot(
                 // recovery record.
                 slot.reset_in_place();
                 if let Some(f) = active_fan {
+                    slot.occupied = true;
                     slot.gpu_id = gpu_id;
                     slot.recovery.device = Some(device);
                     slot.load_poll_cfg_from_state(f);
@@ -4360,6 +4393,7 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
         return;
     };
 
+    let capture_seq = next_fan_capture_seq();
     let mut samples = [LiveCoolerSample::EMPTY; MAX_FAN_SLOTS];
     let mut polled_device = None;
     unsafe {
@@ -4405,11 +4439,17 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
             }
         }
         let sources = slot.poll_sources();
+        let primary_idx = slot.primary_cooler_index();
+        let mut primary_committed = false;
         let mut i = 0;
         while i < MAX_FAN_SLOTS {
             let bit = 1u32 << i;
             if (active_mask & bit) != 0 {
-                slot.record_sample(i, samples[i]);
+                if slot.record_sample(i, samples[i], capture_seq).is_some()
+                    && primary_idx == Some(i)
+                {
+                    primary_committed = true;
+                }
                 if samples[i].pwm_valid && poll_cfg[i].pwm_source_resolved {
                     slot.recovery.capture_baseline_from_poll(
                         i,
@@ -4422,6 +4462,9 @@ unsafe fn poll_gpu_fan_telemetry(gpu_id: u32, pci: *mut core::ffi::c_void) {
                 }
             }
             i += 1;
+        }
+        if !primary_committed {
+            return None;
         }
         let snap = slot.primary_hwmon()?;
         let seq = slot.next_hwmon_seq();
@@ -4523,16 +4566,22 @@ unsafe fn apply_gpu_fan_hw_control(
     let selected_restore_mask = (prev_hw_applied & req_mask) & !selected_target_pwm_mask;
     let write_mask = selected_target_pwm_mask | selected_restore_mask;
     let needs_hw_write = write_mask != 0;
-    if fan.has_shared_pwm_source_conflict_with_recovery(
-        selected_target_pwm_mask,
-        write_mask,
-        prev_hw_applied,
-        &*recovery,
-        cur_device,
-    ) {
+    let pci_opt = pci.filter(|p| !p.is_null());
+    // When a deferred post-rebind identity check is still pending and BAR0 is reachable, defer
+    // shared-source conflict checks to `apply_hw_control_transaction` right after
+    // `confirm_live_device` so a confirmed replacement board clears the prior board's record first.
+    if (!recovery.rebind_unconfirmed || pci_opt.is_none())
+        && fan.has_shared_pwm_source_conflict_with_recovery(
+            selected_target_pwm_mask,
+            write_mask,
+            prev_hw_applied,
+            &*recovery,
+            cur_device,
+        )
+    {
         return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
     }
-    let Some(pci) = pci.filter(|p| !p.is_null()) else {
+    let Some(pci) = pci_opt else {
         if needs_hw_write {
             return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
@@ -4571,6 +4620,7 @@ unsafe fn apply_gpu_fan_hw_control(
             slot.recovery.pending_mask |= selected_target_pwm_mask;
             slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
             recovery.copy_from_in_place(&slot.recovery);
+            recovery.pending_mask = 0;
             true
         });
         if !reserved {
@@ -4589,6 +4639,8 @@ unsafe fn apply_gpu_fan_hw_control(
         hw_applied: prev_hw_applied,
         confirmed_mask: 0,
         unconfirmed_add_mask: 0,
+        replacement_cleared: false,
+        capture_seq: 0,
     };
     unsafe {
         crate::gpu::with_pci_registers(pci, |io| {
@@ -4604,6 +4656,7 @@ unsafe fn apply_gpu_fan_hw_control(
                 recovery,
                 &*ptr::addr_of!(FAN_C531_BACKUP),
                 fan_busy_us,
+                next_fan_capture_seq,
             );
         });
     }
@@ -4611,10 +4664,13 @@ unsafe fn apply_gpu_fan_hw_control(
     if let Some(err) = outcome.err {
         let hwmon_seq = with_fan_slots(|slots| {
             let slot = find_fan_slot_mut(slots, gpu_id, false)?;
-            slot.recovery.device = recovery.device.map(FanDeviceIdentity::copy_opaque);
-            slot.recovery.copy_saved_from_in_place(&recovery.saved);
-            slot.recovery.applied_mask = outcome.hw_applied;
-            slot.recovery.pending_mask = 0;
+            recovery.applied_mask = outcome.hw_applied;
+            recovery.pending_mask = 0;
+            slot.recovery.copy_from_in_place(recovery);
+            if outcome.replacement_cleared {
+                slot.manual_override_mask = 0;
+                slot.unconfirmed_mode_mask = 0;
+            }
             let unresolved_auto = outcome.hw_applied & !slot.manual_override_mask;
             let added_unconfirmed = outcome.unconfirmed_add_mask | unresolved_auto;
             slot.unconfirmed_mode_mask |= added_unconfirmed;
@@ -4640,46 +4696,63 @@ unsafe fn apply_gpu_fan_hw_control(
         return Err(err);
     }
 
-    let (unconfirmed_after, pub_seq) = with_fan_slots(|slots| {
+    let (unconfirmed_after, primary_committed, pub_seq) = with_fan_slots(|slots| {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
             slot.manual_override_mask = manual_mask;
-            slot.recovery.device = recovery.device.map(FanDeviceIdentity::copy_opaque);
-            slot.recovery.copy_saved_from_in_place(&recovery.saved);
-            slot.recovery.applied_mask = outcome.hw_applied;
-            slot.recovery.pending_mask = 0;
+            recovery.applied_mask = outcome.hw_applied;
+            recovery.pending_mask = 0;
+            slot.recovery.copy_from_in_place(recovery);
+            if outcome.replacement_cleared {
+                slot.unconfirmed_mode_mask = 0;
+            }
             slot.unconfirmed_mode_mask &= !outcome.confirmed_mask;
             slot.unconfirmed_mode_mask |= outcome.hw_applied & !manual_mask;
             slot.ctrl_epoch = slot.ctrl_epoch.wrapping_add(1);
+            let primary_idx = slot.primary_cooler_index();
+            let mut primary_committed = false;
             let mut i = 0;
             while i < MAX_FAN_SLOTS {
                 let c = &mut fan.coolers[i];
                 if c.active {
-                    slot.record_sample(
-                        i,
-                        nv_rs_core::gpu::fan_cooler::LiveCoolerSample {
-                            rpm_curr: u32::from(c.rpm_curr),
-                            rpm_valid: c.rpm_valid,
-                            level_current: c.level_current,
-                            pwm_valid: c.pwm_valid,
-                            pwm_update_pending: false,
-                            max_fan_active: c.max_fan_active,
-                        },
-                    );
+                    let committed = slot
+                        .record_sample(
+                            i,
+                            nv_rs_core::gpu::fan_cooler::LiveCoolerSample {
+                                rpm_curr: u32::from(c.rpm_curr),
+                                rpm_valid: c.rpm_valid,
+                                level_current: c.level_current,
+                                pwm_valid: c.pwm_valid,
+                                pwm_update_pending: false,
+                                max_fan_active: c.max_fan_active,
+                            },
+                            outcome.capture_seq,
+                        )
+                        .is_some();
+                    if committed && primary_idx == Some(i) {
+                        primary_committed = true;
+                    }
                     c.apply_sample_history(slot.history[i]);
                 }
                 i += 1;
             }
-            (slot.unconfirmed_mode_mask, slot.next_hwmon_seq())
+            (
+                slot.unconfirmed_mode_mask,
+                primary_committed,
+                slot.next_hwmon_seq(),
+            )
         } else {
-            (0, 0)
+            (0, true, 0)
         }
     });
-    publish_fan_hwmon(
-        gpu_id,
-        fan.hwmon_snapshot_with_unconfirmed(unconfirmed_after),
-        true,
-        pub_seq,
-    );
+    let hwmon_snap = if primary_committed {
+        fan.hwmon_snapshot_with_unconfirmed(unconfirmed_after)
+    } else {
+        // A newer runtime-tick sample already committed for the primary cooler: publish
+        // ONLY the confirmed mode update so older SET RPM/PWM cannot overwrite newer readings.
+        fan.hwmon_snapshot_with_unconfirmed(unconfirmed_after)
+            .map(|(_, _, mode, _, _)| (0, 0, mode, false, false))
+    };
+    publish_fan_hwmon(gpu_id, hwmon_snap, true, pub_seq);
     Ok(())
 }
 
@@ -4723,6 +4796,7 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
 
     let mut restored_mask = 0u32;
     let mut fresh = [LiveCoolerSample::EMPTY; MAX_FAN_SLOTS];
+    let mut capture_seq = 0u64;
     if !pci.is_null() && (recovery.applied_mask != 0 || active_mask != 0) {
         unsafe {
             crate::gpu::with_pci_registers(pci, |io| {
@@ -4734,6 +4808,7 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
                     restored_mask =
                         recovery.restore_all_on_teardown(io, eff_device, &mut fan_busy_us);
                 }
+                capture_seq = next_fan_capture_seq();
                 let mut i = 0;
                 while i < MAX_FAN_SLOTS {
                     let bit = 1u32 << i;
@@ -4786,7 +4861,7 @@ unsafe fn restore_gpu_fan_hw_on_teardown(
                 slot.recovery.saved[i] = None;
             }
             if (active_mask & bit) != 0 {
-                slot.record_sample(i, fresh[i]);
+                slot.record_sample(i, fresh[i], capture_seq);
                 if let Some(fan) = fan.as_deref_mut() {
                     if fan.coolers[i].active {
                         fan.coolers[i].apply_sample_history(slot.history[i]);
@@ -5494,16 +5569,18 @@ fn fan_slot_history_sync_preserves_skipped_poll_rpm_last() {
     };
     with_fan_slots(|slots| {
         let slot = find_fan_slot_mut(slots, gpu_id, false).unwrap();
-        slot.record_sample(0, mk(1200));
+        assert!(slot.record_sample(0, mk(1200), 10).is_some());
     });
     sync_gpu_fan_state_from_slot(gpu_id, Some(dev), &mut fan);
     assert_eq!((fan.coolers[0].rpm_curr, fan.coolers[0].rpm_last), (1200, 0));
 
     // Two polls happen before the next GET_STATUS sync: 1800 then 2000 RPM.
+    // A late stale commit (capture_seq 15 < 20) must be rejected without reversing history.
     with_fan_slots(|slots| {
         let slot = find_fan_slot_mut(slots, gpu_id, false).unwrap();
-        slot.record_sample(0, mk(1800));
-        slot.record_sample(0, mk(2000));
+        assert!(slot.record_sample(0, mk(1800), 16).is_some());
+        assert!(slot.record_sample(0, mk(2000), 20).is_some());
+        assert!(slot.record_sample(0, mk(1500), 15).is_none());
     });
     sync_gpu_fan_state_from_slot(gpu_id, Some(dev), &mut fan);
     assert_eq!(
@@ -5521,6 +5598,93 @@ fn fan_slot_history_sync_preserves_skipped_poll_rpm_last() {
         if let Some(slot) = find_fan_slot_mut(slots, gpu_id, false) {
             slot.reset_in_place();
         }
+    });
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+#[test]
+fn fan_slot_supports_gpu_id_zero_and_clears_history_on_mapping_change() {
+    use nv_rs_core::gpu::fan_cooler::{
+        FanCoolerState, FanDeviceIdentity, LiveCoolerSample, PwmSource, SavedPwmRecovery,
+        VbiosFanConfig, pct_to_fxp16_16,
+    };
+
+    // PCI address 0000:00:00.0 packs to gpu_id == 0: explicit `occupied` tracking must
+    // allow seeding, VBIOS publication, sampling, and GET_STATUS sync without colliding
+    // with free slots.
+    let gpu_id = 0u32;
+    let dev = FanDeviceIdentity {
+        boot0: 0x1400_00a1,
+        pci_device_id: 0x1dba_10de,
+        pci_subsys_id: 0x121a_10de,
+        unique_board_id: Some([0x99u8; 16]),
+    };
+    let mut fan = FanCoolerState::gv100_workstation_default();
+    seed_gpu_fan_slot(gpu_id, dev, Some(&fan));
+
+    let mut cfg_resolved = VbiosFanConfig::EMPTY;
+    cfg_resolved.coolers[0].active = true;
+    cfg_resolved.coolers[0].pwm_source = PwmSource::SciFan;
+    cfg_resolved.coolers[0].pwm_source_resolved = true;
+    cfg_resolved.coolers[0].pwm_inverted = true;
+    cfg_resolved.coolers[0].tach_supported = true;
+    cfg_resolved.coolers[0].tach_rate = 2;
+    cfg_resolved.policies[0].active = true;
+    cfg_resolved.policies[0].cooler_idx = 0;
+    set_gpu_vbios_fan_config(gpu_id, VbiosFanUpdate::Active(&cfg_resolved));
+    sync_gpu_fan_state_from_slot(gpu_id, Some(dev), &mut fan);
+
+    let saved_rec = with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false).expect("gpu_id 0 slot must exist");
+        assert!(slot.occupied);
+        let rec = SavedPwmRecovery {
+            duty_fxp: pct_to_fxp16_16(35),
+            pwm_source: PwmSource::SciFan,
+            pwm_inverted: true,
+            device: dev,
+            binding_gen: slot.recovery.binding_gen,
+        };
+        slot.recovery.saved[0] = Some(rec);
+        slot.recovery.applied_mask = 1;
+        assert!(
+            slot.record_sample(
+                0,
+                LiveCoolerSample {
+                    rpm_curr: 2100,
+                    rpm_valid: true,
+                    level_current: pct_to_fxp16_16(50),
+                    pwm_valid: true,
+                    pwm_update_pending: false,
+                    max_fan_active: false,
+                },
+                30,
+            )
+            .is_some()
+        );
+        rec
+    });
+    sync_gpu_fan_state_from_slot(gpu_id, Some(dev), &mut fan);
+    assert!(fan.coolers[0].pwm_valid);
+    assert_eq!(fan.coolers[0].level_current, pct_to_fxp16_16(50));
+
+    // Republishing VbiosFanUpdate::Active where cooler 0's PWM source becomes unresolved
+    // must clear slot.history[0] so GET_STATUS cannot reuse the old mapping's sample, while
+    // keeping slot.recovery separate and intact.
+    let mut cfg_unresolved = cfg_resolved;
+    cfg_unresolved.coolers[0].pwm_source_resolved = false;
+    set_gpu_vbios_fan_config(gpu_id, VbiosFanUpdate::Active(&cfg_unresolved));
+    sync_gpu_fan_state_from_slot(gpu_id, Some(dev), &mut fan);
+    assert!(!fan.coolers[0].pwm_valid);
+    assert_eq!(fan.coolers[0].level_current, 0);
+    assert_eq!(fan.coolers[0].rpm_curr, 0);
+
+    with_fan_slots(|slots| {
+        let slot = find_fan_slot_mut(slots, gpu_id, false).unwrap();
+        assert_eq!(slot.history[0].sample_gen, 0);
+        assert_eq!(slot.recovery.applied_mask, 1);
+        assert_eq!(slot.recovery.saved[0], Some(saved_rec));
+        slot.reset_in_place();
+        assert!(!slot.occupied);
     });
 }
 
