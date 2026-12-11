@@ -403,49 +403,7 @@ names in the symbols (`uvm_gpu_init_va_space`, `allocate_page_table`,
 `allocation_sizes_for_big_page_size`), which makes the 580-era `uvm_maxwell.c`
 comparison in the project directly applicable.
 
-## 6. What is still unknown
-
-- The **admission gate**. `hardware::chip_dispatch` (`src/nvidia/src/hardware.rs:227`)
-  selects a chip tuple with `boot42 != 0 && t.architecture == (boot42 >> 24) & 63
-  && t.implementation == (boot42 >> 20) & 15`. The 470 driver that supports
-  Kepler never reads `PMC_BOOT_42`, so a Kepler card reports `boot42 == 0`
-  and **cannot be admitted by the current code at all**. A Kepler bring-up
-  therefore needs a boot0-based admission path (the `0x100..=0x10f`
-  architecture field of section 1.1 plus the implementation field), not just
-  a new `ArchFamily` arm. This is the first thing that has to change before a
-  GTX 770 can be opened by this driver.
-  - The `CHIPS` table is a hash-pinned fixture recovered from the 580
-    original (`abi/hardware/chip-tuples.json`, 113 tuples), so the 470
-    legacy ladder cannot simply be added to it: the boot0-based path needs
-    its own small table, and the `boot42 != 0` clause has to become
-    family-dependent.
-  - The 470 driver's own supported-chip list has **not** been recovered
-    yet. The architecture ladder of section 1.1 gives the families, but
-    which `(architecture, implementation)` pairs the 470 driver admits — and
-    how it maps them onto the nine HAL entry points — is still open.
-    `Kepler470SupportedChipTable2.java` scans the module's data for a
-    table of `(architecture, implementation)` pairs in four plausible
-    layouts and finds none, so the 470 list is not stored that way.
-- The **per-chip HAL implementation addresses**. The *entry* points are known
-  (section 1.1), but the per-chip HAL **bodies** behind the 42 name strings
-  of section 3 are not: the 470 HAL is name-based, and the implementation
-  pointers have to be recovered from the name dispatch rather than from a
-  symbol table.
-- The **firmware bundle**. Section 5.1 establishes that the 470 kernel
-  module carries **no** firmware payload and that `gsp.bin` has no Kepler
-  section, so the falcon microcode a Kepler target needs (PMU, FECS, GPCCS)
-  is supplied by the **userspace** driver through `nv_put_firmware`. The
-  container inside `libcuda.so` has not been located yet
-  (`find_firmware_descriptors.py` finds no 580-style descriptors in it
-  either, so its layout differs from the 580's).
-- The **RM control table** for the 470 line. The project's
-  `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
-  the 470 module's control names are the source.
-- Whether the **ACR/PMU/FECS boot sequence** for Kepler matches any existing path.
-  The 470 module's `flcn` bodies (6, including `flcnBootstrapWithNoLoader`) suggest it
-  does not.
-
-## 5.1 Where the 470 driver's firmware comes from
+## 6. Where the 470 driver's firmware comes from
 
 This was measured, and it came out differently from what the 580 driver
 does. Four independent checks:
@@ -481,7 +439,49 @@ This is the same "the driver needs the blob once to prime itself" dependency
 that #1125's GTX 750 Ti result shows on Maxwell, but it arrives through a
 different channel.
 
-## 7. How this was produced
+## 7. What is still unknown
+
+- The **admission gate**. `hardware::chip_dispatch` (`src/nvidia/src/hardware.rs:227`)
+  selects a chip tuple with `boot42 != 0 && t.architecture == (boot42 >> 24) & 63
+  && t.implementation == (boot42 >> 20) & 15`. The 470 driver that supports
+  Kepler never reads `PMC_BOOT_42`, so a Kepler card reports `boot42 == 0`
+  and **cannot be admitted by the current code at all**. A Kepler bring-up
+  therefore needs a boot0-based admission path (the `0x100..=0x10f`
+  architecture field of section 1.1 plus the implementation field), not just
+  a new `ArchFamily` arm. This is the first thing that has to change before a
+  GTX 770 can be opened by this driver.
+  - The `CHIPS` table is a hash-pinned fixture recovered from the 580
+    original (`abi/hardware/chip-tuples.json`, 113 tuples), so the 470
+    legacy ladder cannot simply be added to it: the boot0-based path needs
+    its own small table, and the `boot42 != 0` clause has to become
+    family-dependent.
+  - The 470 driver's own supported-chip list has **not** been recovered
+    yet. The architecture ladder of section 1.1 gives the families, but
+    which `(architecture, implementation)` pairs the 470 driver admits — and
+    how it maps them onto the nine HAL entry points — is still open.
+    `Kepler470SupportedChipTable2.java` scans the module's data for a
+    table of `(architecture, implementation)` pairs in four plausible
+    layouts and finds none, so the 470 list is not stored that way.
+- The **per-chip HAL implementation addresses**. The *entry* points are known
+  (section 1.1), but the per-chip HAL **bodies** behind the 42 name strings
+  of section 3 are not: the 470 HAL is name-based, and the implementation
+  pointers have to be recovered from the name dispatch rather than from a
+  symbol table.
+- The **firmware bundle**. Section 6 establishes that the 470 kernel
+  module carries **no** firmware payload and that `gsp.bin` has no Kepler
+  section, so the falcon microcode a Kepler target needs (PMU, FECS, GPCCS)
+  is supplied by the **userspace** driver through `nv_put_firmware`. The
+  container inside `libcuda.so` has not been located yet
+  (`find_firmware_descriptors.py` finds no 580-style descriptors in it
+  either, so its layout differs from the 580's).
+- The **RM control table** for the 470 line. The project's
+  `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
+  the 470 module's control names are the source.
+- Whether the **ACR/PMU/FECS boot sequence** for Kepler matches any existing path.
+  The 470 module's `flcn` bodies (6, including `flcnBootstrapWithNoLoader`) suggest it
+  does not.
+
+## 8. How this was produced
 
 ```sh
 export GHIDRA_INSTALL_DIR=/mnt/build/ghidraStuff/ghidra_12.2_PUBLIC   # >= 12.2 required
