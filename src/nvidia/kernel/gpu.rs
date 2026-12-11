@@ -111,6 +111,10 @@ pub struct KernelGpu {
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    // Device-level GV100 CE PCE2LCE unconfirmed-map barrier: set when prebond, PMU setup, or
+    // PCIe fallback fails to verify/restore the CE map so the next open must verify or repair
+    // the map while CEs remain in reset before `mc_load::load` can enable copy engines.
+    gv100_ce_map_unconfirmed: AtomicBool,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -450,6 +454,22 @@ pub struct GpuLease {
     pinned_module: bool,
 }
 impl GpuLease {
+    /// Returns `true` if a prior open left this device's GV100 CE PCE2LCE map unconfirmed.
+    #[inline]
+    pub(crate) fn gv100_ce_map_unconfirmed(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).gv100_ce_map_unconfirmed.load(Ordering::Acquire) }
+    }
+
+    /// Updates this device's persistent GV100 CE PCE2LCE unconfirmed-map flag across opens.
+    #[inline]
+    pub(crate) fn set_gv100_ce_map_unconfirmed(&self, unconfirmed: bool) {
+        unsafe {
+            (*self.raw.as_ptr())
+                .gv100_ce_map_unconfirmed
+                .store(unconfirmed, Ordering::Release);
+        }
+    }
+
     /// # Safety
     /// The caller retains this exact same-GPU operation guard and does not
     /// expose or recursively borrow the software cell. The descriptor owns its
@@ -1200,6 +1220,7 @@ impl KernelGpu {
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
+                gv100_ce_map_unconfirmed: AtomicBool::new(false),
             })
         }
     }
@@ -1351,6 +1372,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
                 self.retained_gv100_idle_pcie_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gv100_ce_map_unconfirmed),
+                self.gv100_ce_map_unconfirmed,
             );
         }
     }

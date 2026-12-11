@@ -2663,6 +2663,18 @@ impl FbGeometry {
     }
 }
 
+/// Result of probing GV100 physical NVLink fuse/IOCTRL discovery at attach or activation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachNvlinkProbe {
+    /// Offline fixture without a hardware PTOP/IOCTRL reader: retain the legacy `0x3f` fallback.
+    FixtureFallback,
+    /// Hardware PTOP/IOCTRL discovery succeeded (`0` = confirmed zero-link board).
+    Verified(u8),
+    /// Live hardware PTOP/IOCTRL discovery faulted: report no unverified links (`0`) while
+    /// preserving any already-verified mask, and stay eligible to retry discovery on a later open.
+    Failed,
+}
+
 /// What the original's probe and attach leave in the GPU object for the commands above.
 /// The register-derived fields are named with the routine that fills them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2708,6 +2720,19 @@ pub struct GpuFacts {
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
     pub active_nvlink_mask: u32,
+    /// Physically discovered 6-bit GV100 NVLink link mask from exact R580 `NV_PTOP_DEVICE_INFO`
+    /// (`0x22700`, `_nv047218rm`) + `IOCTRL` discovery table (`0xa00000`, `DLPL`, `_nv047224rm`)
+    /// masked by `~((IOCTRL+0x148 >> 16) & 0x3f)` (`_nv038017rm`).
+    /// `None` when not probed on hardware (unprobed offline fixtures keep the legacy `0x3f` mask);
+    /// `Some(0x00)` on TITAN V / PCIe V100, `Some(0x3f)` on Quadro GV100 / Tesla V100-SXM2.
+    pub discovered_nvlink_mask: Option<u8>,
+    /// True when a live hardware GV100 PTOP/IOCTRL discovery probe faulted with no prior verified
+    /// `discovered_nvlink_mask`: reports `0` unverified links (never `0x3f`) and remains eligible
+    /// for a discovery-only retry on a later open.
+    pub nvlink_discovery_failed: bool,
+    /// Enabled 6-bit GV100 NVLink link mask (`Some(0)` when `nvlink=0`, IOCTRL is absent, or all
+    /// links are disabled; `None` defaults to `nvlink_reported_mask()`).
+    pub enabled_nvlink_mask: Option<u8>,
     /// Per-link live GV100 NVLink 2.0 topology (`active`, `remote_gpu_id`, `remote_link`).
     pub nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo; 6],
     /// GPU core temperature in Celsius from `NV_THERM_I2CS_SENSOR_00` (`0x20400`).
@@ -3013,6 +3038,9 @@ impl GpuFacts {
             fb_geo: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
+            discovered_nvlink_mask: None,
+            nvlink_discovery_failed: false,
+            enabled_nvlink_mask: None,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
                 remote_gpu_id: 0,
@@ -3143,6 +3171,76 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
+    }
+    /// Effective 6-bit GV100 discovered NVLink link mask reported by `0x20803001`:
+    /// uses the hardware-discovered fuse mask when verified, `0` when live discovery faulted
+    /// without a verified mask, or `0x3f` for unprobed offline fixtures.
+    #[inline]
+    pub const fn nvlink_reported_mask(&self) -> u8 {
+        match self.discovered_nvlink_mask {
+            Some(mask) => mask & crate::gpu::nvlink_gv100::GV100_LINK_MASK,
+            None if self.nvlink_discovery_failed => 0,
+            None => crate::gpu::nvlink_gv100::GV100_LINK_MASK,
+        }
+    }
+    /// Records the result of a GV100 PTOP/IOCTRL physical-link discovery probe without
+    /// treating a failed live hardware scan as permission to fall back to the `0x3f` fixture mask.
+    #[inline]
+    pub fn apply_gv100_nvlink_probe(&mut self, probe: AttachNvlinkProbe) {
+        if !self.is_gv100() {
+            return;
+        }
+        match probe {
+            AttachNvlinkProbe::FixtureFallback => {}
+            AttachNvlinkProbe::Verified(mask) => {
+                self.discovered_nvlink_mask =
+                    Some(mask & crate::gpu::nvlink_gv100::GV100_LINK_MASK);
+                self.nvlink_discovery_failed = false;
+            }
+            AttachNvlinkProbe::Failed => {
+                if self.discovered_nvlink_mask.is_none() {
+                    self.nvlink_discovery_failed = true;
+                }
+            }
+        }
+    }
+    /// Effective 6-bit GV100 enabled NVLink link mask (`0x20803001` enabled mask,
+    /// `0x20803002`, and per-link power controls): intersects `enabled_nvlink_mask` with
+    /// `nvlink_reported_mask()` so `nvlink=0` clears enabled links while preserving discovery.
+    #[inline]
+    pub const fn nvlink_enabled_mask(&self) -> u8 {
+        let discovered = self.nvlink_reported_mask();
+        match self.enabled_nvlink_mask {
+            Some(mask) => mask & discovered,
+            None => discovered,
+        }
+    }
+    /// Records effective NVLink disablement (`nvlink=0`) on GV100 without overwriting physical
+    /// link discovery (`discovered_nvlink_mask`).
+    #[inline]
+    pub fn apply_nvlink_disabled(&mut self) {
+        if self.is_gv100() {
+            self.enabled_nvlink_mask = Some(0);
+            self.active_nvlink_mask = 0;
+            for link in self.nvlink_links.iter_mut() {
+                link.active = false;
+                link.remote_gpu_id = 0;
+                link.remote_link = 0;
+            }
+        }
+    }
+    /// Whether `link_id` is a valid enabled NVLink index for per-link RM controls (`0x2080300c`/
+    /// `0x2080300e`/`0x20803023`).
+    #[inline]
+    pub fn nvlink_link_valid(&self, link_id: u32) -> bool {
+        if link_id >= crate::gpu::nvlink_gv100::GV100_MAX_LINKS as u32 {
+            return false;
+        }
+        if self.is_gv100() {
+            (self.nvlink_enabled_mask() & (1u8 << link_id)) != 0
+        } else {
+            true
+        }
     }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then the larger of that rating (or the architecture default) and
@@ -4686,12 +4784,12 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     const GV100_CE_CAPS: [u16; 8] = [
         0x01e3, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0,
     ];
-    let (ce_count, present_mask): (usize, u8) = if active_nvlink_mask != 0 {
-        (8, 0xff)
-    } else {
+    let (count, present_mask): (usize, u8) = if active_nvlink_mask == 0 {
         (4, 0x0f)
+    } else {
+        (8, 0xff)
     };
-    for (i, &cap) in GV100_CE_CAPS[..ce_count].iter().enumerate() {
+    for (i, &cap) in GV100_CE_CAPS[..count].iter().enumerate() {
         if 2 * i + 1 < params.len() {
             params[2 * i] = (cap & 0xff) as u8;
             params[2 * i + 1] = (cap >> 8) as u8;
@@ -4764,7 +4862,10 @@ pub fn ce_all_caps_for_gpu(
 ///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
 ///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
 ///   For physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only), use [`ce_all_caps_for_gpu`].
-/// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
+/// - Volta (`0x140`, GV100): derives per-LCE capabilities and `present` from `mapping` and
+///   `active_nvlink_mask` (with `0x03e3`/`0x03e1` GRCE, `0x03e4`/`0x03e8` sysmem CEs, and
+///   `0x03f0` NVLink P2P CEs when active links are present).
+/// - Default: delegates verbatim to [`ce_all_caps`].
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
     active_nvlink_mask: u32,
@@ -7736,6 +7837,70 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    #[inline(never)]
+    fn nvlink_status_control(&mut self, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+        let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+            return status::INVALID_OBJECT;
+        };
+        let enabled_mask = if gpu.is_gv100() {
+            gpu.nvlink_enabled_mask()
+        } else {
+            crate::gpu::nvlink_gv100::GV100_LINK_MASK
+        };
+        let local_pci = gpu.pci_device_id;
+        let links = gpu.nvlink_links;
+        let mut remote_pcis = [local_pci; 6];
+        for (i, link) in links.iter().enumerate() {
+            if (enabled_mask & (1u8 << i)) != 0 && link.active && link.remote_gpu_id != 0 {
+                if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
+                    if rf.pci_device_id != 0 {
+                        remote_pcis[i] = rf.pci_device_id;
+                    }
+                }
+            }
+        }
+        let st = crate::gpu::nvlink::encode_status_gv100_with_mask_and_pci(
+            gpu_id,
+            local_pci,
+            enabled_mask,
+            &links,
+            &remote_pcis,
+            params,
+        );
+        if st == status::OK {
+            if params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS {
+                if enabled_mask != 0 {
+                    let mut i = links.len();
+                    while i > 0 {
+                        i -= 1;
+                        let src = 0x20 + i * 208;
+                        let dst = 0x20 + i * 216;
+                        if i > 0 {
+                            crate::le::idx::copy_within(params, src, 208, dst);
+                        }
+                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
+                    }
+                }
+            } else if params.len() == crate::rmapi::r620_translate::SIZE_620_NVLINK_STATUS {
+                // R620 layout (`r620_translate.rs:518-548`): `lenMasks = 2` at `+0x08`,
+                // 16-byte `masks[0..2]` + padding at `+0x10..+0x28`, 216-byte link slots at `+0x28`.
+                crate::le::idx::put_u32(params, 0x08, 2);
+                if enabled_mask != 0 {
+                    let mut i = links.len();
+                    while i > 0 {
+                        i -= 1;
+                        let src = 0x20 + i * 208;
+                        let dst = 0x28 + i * 216;
+                        crate::le::idx::copy_within(params, src, 208, dst);
+                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
+                    }
+                    crate::le::idx::zero(&mut params[0x18..0x28]);
+                }
+            }
+        }
+        st
+    }
+
     /// Device: the allocation prologue `_nv054074rm`, then the constructor `_nv022139rm`.
     fn device(&mut self, object: &ObjectRef, params: &[u8], scope: &Scope) -> NvStatus {
         // Prologue: the device class needs its parameter block and a GPU that
@@ -11494,45 +11659,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
                     crate::gpu::chip_arch::ArchFamily::Volta,
                 );
-                let link_mask = (1u64 << profile.max_links) - 1;
-                crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
+                let (discovered_mask, enabled_mask) = if gpu.is_gv100() {
+                    (
+                        u64::from(gpu.nvlink_reported_mask()),
+                        u64::from(gpu.nvlink_enabled_mask()),
+                    )
+                } else {
+                    let full = (1u64 << profile.max_links) - 1;
+                    (full, full)
+                };
+                crate::gpu::nvlink::encode_caps(profile, discovered_mask, enabled_mask, params)
             }
-            CMD_NVLINK_STATUS => {
-                let local_pci = gpu.pci_device_id;
-                let links = gpu.nvlink_links;
-                let mut remote_pcis = [local_pci; 6];
-                for (i, link) in links.iter().enumerate() {
-                    if link.active && link.remote_gpu_id != 0 {
-                        if let Some(rf) = self.gpus.facts_mut(link.remote_gpu_id) {
-                            if rf.pci_device_id != 0 {
-                                remote_pcis[i] = rf.pci_device_id;
-                            }
-                        }
-                    }
-                }
-                let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
-                    entry.gpu_id,
-                    local_pci,
-                    &links,
-                    &remote_pcis,
-                    params,
-                );
-                if st == status::OK
-                    && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS
-                {
-                    let mut i = links.len();
-                    while i > 0 {
-                        i -= 1;
-                        let src = 0x20 + i * 208;
-                        let dst = 0x20 + i * 216;
-                        if i > 0 {
-                            crate::le::idx::copy_within(params, src, 208, dst);
-                        }
-                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
-                    }
-                }
-                st
-            }
+            CMD_NVLINK_STATUS => self.nvlink_status_control(entry.gpu_id, params),
             // 0x20809001 `_nv057541rm` [A][O]: NV2080_CTRL_CMD_CLK_GET_DOMAINS (8 bytes).
             CMD_CLK_GET_DOMAINS => {
                 if params.len() < 8 {
@@ -12471,33 +12609,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, 0x7);
                 status::OK
             }
-            // `_nv058344rm` (`0x2080300c`, 8 bytes): validates `link_id = params[0] < 6` on GV100.
+            // `_nv058344rm` (`0x2080300c`, 8 bytes): validates `link_id` against enabled GV100 links.
             CMD_NVLINK_SET_LINK_POWER => {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                if params[0] >= 6 {
+                if !gpu.nvlink_link_valid(u32::from(params[0])) {
                     return status::INVALID_ARGUMENT;
                 }
                 status::OK
             }
-            // `_nv058284rm` (`0x2080300e`, 8 bytes): validates `link_id = get(0) < 6`, writes 0 (active L0).
+            // `_nv058284rm` (`0x2080300e`, 8 bytes): validates `link_id` against enabled GV100 links, writes 0 (active L0).
             CMD_NVLINK_GET_LINK_POWER => {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                if get(params, 0) >= 6 {
+                if !gpu.nvlink_link_valid(get(params, 0)) {
                     return status::INVALID_ARGUMENT;
                 }
                 put(params, 4, 0);
                 status::OK
             }
-            // `_nv058342rm` (`0x20803023`, 8 bytes): validates `link_id < 6` (else 0x1f), `params[4] <= 6` (else 0x56).
+            // `_nv058342rm` (`0x20803023`, 8 bytes): validates `link_id` against enabled GV100 links (else 0x1f), `params[4] <= 6` (else 0x56).
             CMD_NVLINK_SET_POWER_STATE => {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                if get(params, 0) >= 6 {
+                if !gpu.nvlink_link_valid(get(params, 0)) {
                     return status::INVALID_ARGUMENT;
                 }
                 if params[4] > 6 {

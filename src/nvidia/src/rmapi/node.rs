@@ -49,7 +49,7 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`kernel_ce::REGISTERS`), the nine GV100 GPC/TPC floorsweeping registers
 /// (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38..=0x21c4c`), the FBPA ECC control register
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
-/// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
+/// (`0xa10000 + 0x8000 * i`, `i = 0..6`), the thermal sensor `NV_THERM_I2CS_SENSOR_00`
 /// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
 /// (`FbGeometry::REGISTERS`).
 pub const ATTACH_REGISTERS: [u32; 41] = [
@@ -6455,6 +6455,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// attaches the GPU; in the original that open has run the PreInit pass before any
     /// client can see the GPU, so the class database is the swept one from then on.
     pub fn gpu_open(&mut self, minor: u32) -> Result<(), i32> {
+        self.gpu_open_with_nvlink(minor, true)
+    }
+
+    /// [`Self::gpu_open`] carrying the caller's effective `nvlink` enablement state
+    /// (`nvlink=0` disables GV100 enabled links without clearing physical link discovery).
+    pub fn gpu_open_with_nvlink(&mut self, minor: u32, nvlink_enabled: bool) -> Result<(), i32> {
         self.gpus.open(minor)?;
         if let Some(facts) = self
             .gpus
@@ -6466,6 +6472,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // registers its outcome is unknown.
             if facts.ce == CeState::NotLoaded {
                 facts.ce = CeState::Unknown;
+            }
+            if !nvlink_enabled {
+                facts.apply_nvlink_disabled();
             }
         }
         Ok(())
@@ -6486,11 +6495,62 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             })
     }
 
+    /// Applies a retried live GV100 PTOP/IOCTRL discovery probe on a subsequent open after a
+    /// prior attach probe failed, without repeating register attachment.
+    pub fn retry_gv100_nvlink_discovery(
+        &mut self,
+        minor: u32,
+        probe: super::gpu::AttachNvlinkProbe,
+        nvlink_enabled: bool,
+    ) {
+        let Some(gpu_id) = self.gpus.gpu_id_of_minor(minor) else {
+            return;
+        };
+        let Some(facts) = self.gpus.facts_mut(gpu_id) else {
+            return;
+        };
+        if !facts.is_gv100()
+            || facts.gv100_gr_static_info_loaded
+            || facts.discovered_nvlink_mask.is_some()
+            || !facts.nvlink_discovery_failed
+        {
+            return;
+        }
+        facts.apply_gv100_nvlink_probe(probe);
+        if !nvlink_enabled {
+            facts.apply_nvlink_disabled();
+        }
+        if matches!(probe, super::gpu::AttachNvlinkProbe::Verified(_)) {
+            if let Some(instance) = self.gpus.instance_of(gpu_id) {
+                self.cache.flush(instance as u8);
+            }
+        }
+    }
+
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
     pub fn gpu_attach_registers(
         &mut self,
         minor: u32,
         values: &[u32; ATTACH_REGISTERS.len()],
+    ) -> Result<(), i32> {
+        self.gpu_attach_registers_with_nvlink(
+            minor,
+            values,
+            true,
+            super::gpu::AttachNvlinkProbe::FixtureFallback,
+        )
+    }
+
+    /// [`Self::gpu_attach_registers`] carrying the caller's effective `nvlink` enablement state
+    /// and physical-link discovery outcome (`FixtureFallback` reserves legacy `0x3f` for offline
+    /// fixtures; `Verified(mask)` records completed discovery; `Failed` reports `0` unverified
+    /// links and leaves discovery eligible for retry on a later open without redoing attach).
+    pub fn gpu_attach_registers_with_nvlink(
+        &mut self,
+        minor: u32,
+        values: &[u32; ATTACH_REGISTERS.len()],
+        nvlink_enabled: bool,
+        probe: super::gpu::AttachNvlinkProbe,
     ) -> Result<(), i32> {
         let facts = self
             .gpus
@@ -6509,29 +6569,65 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             &fs_words,
         ));
         facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
-        let mut active_nvlink_mask = 0u32;
-        for (link, &val) in values[23..29].iter().enumerate() {
-            if (val >> 20) != 0xbad && (val & 0xff) == 3 {
-                active_nvlink_mask |= 1u32 << link;
-            }
+        // Explicit `nvlink=0` disablement always clears effective GV100 enablement/active links
+        // (without overwriting physical link discovery), even when called directly on an active
+        // GPU whose verified runtime CE mapping must stay untouched.
+        if !nvlink_enabled {
+            facts.apply_nvlink_disabled();
         }
-        facts.active_nvlink_mask = active_nvlink_mask;
+        // When GV100 runtime has already activated (`gv100_gr_static_info_loaded`),
+        // `activate_runtime` already ran R580 PTOP/IOCTRL NVLink discovery and populated
+        // live `discovered_nvlink_mask` / `active_nvlink_mask` / `ce`: do not overwrite or
+        // fail-open from raw attach words (e.g. stale warm-handoff DLPL state or `0xbad*`).
+        let mut active_nvlink_mask = facts.active_nvlink_mask;
+        if !(facts.is_gv100() && facts.gv100_gr_static_info_loaded) {
+            if facts.is_gv100() && facts.discovered_nvlink_mask.is_none() {
+                facts.apply_gv100_nvlink_probe(probe);
+            }
+            let discovered_mask = if facts.is_gv100() {
+                Some(facts.nvlink_reported_mask())
+            } else {
+                facts.discovered_nvlink_mask
+            };
+            let effective_enabled = if facts.is_gv100() {
+                facts.enabled_nvlink_mask
+            } else {
+                None
+            };
+            active_nvlink_mask = 0u32;
+            for (link, &val) in values[23..29].iter().enumerate() {
+                if discovered_mask.is_some_and(|m| (m & (1u8 << link)) == 0)
+                    || effective_enabled.is_some_and(|m| (m & (1u8 << link)) == 0)
+                {
+                    continue;
+                }
+                if (val >> 20) != 0xbad && (val & 0xff) == 3 {
+                    active_nvlink_mask |= 1u32 << link;
+                }
+            }
+            facts.active_nvlink_mask = active_nvlink_mask;
+        }
         let arch = facts.arch();
-        let mapping = if facts.pci_device_id == 0x15f8_10de
-            && arch[..2] == [0x130, 0]
-            && active_nvlink_mask == 0
-            && CeMapping::gp100_topology_unreadable(&words)
+        if !(facts.is_gv100()
+            && (matches!(facts.ce, CeState::Invalidated)
+                || (facts.gv100_gr_static_info_loaded && matches!(facts.ce, CeState::Loaded(_)))))
         {
-            // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
-            // Publish one mapping for the CE caps and engine/class enumeration.
-            Some(CeMapping::from_present_mask(0x07, 0))
-        } else {
-            CeMapping::from_registers_for_arch(arch, &words)
-        };
-        facts.ce = match mapping {
-            Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
-        };
+            let mapping = if facts.pci_device_id == 0x15f8_10de
+                && arch[..2] == [0x130, 0]
+                && active_nvlink_mask == 0
+                && CeMapping::gp100_topology_unreadable(&words)
+            {
+                // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
+                // Publish one mapping for the CE caps and engine/class enumeration.
+                Some(CeMapping::from_present_mask(0x07, 0))
+            } else {
+                CeMapping::from_registers_for_arch(arch, &words)
+            };
+            facts.ce = match mapping {
+                Some(mapping) => CeState::Loaded(mapping),
+                None => CeState::Unknown,
+            };
+        }
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
         if (tsense >> 20) != 0xbad && tsense != u32::MAX {
