@@ -201,7 +201,13 @@ jobs:
           python-version: '3.12'
       - name: Install the pinned linters
         run: python3 -m pip install --disable-pip-version-check ruff==0.17.7 actionlint-py==1.7.12.25
+      # actionlint also runs the runner shellcheck on run: blocks. The
+      # kernel-modules job has an existing ls call on a glob (SC2012,
+      # info) that is deliberate and fine there, so that one rule is disabled
+      # here instead of touching the line.
       - name: actionlint
+        env:
+          SHELLCHECK_OPTS: -e SC2012
         run: actionlint
       # Only syntax errors and undefined names (E9, F63, F7, F82); no style
       # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
