@@ -503,37 +503,58 @@ pub fn init_ioctrl_pre_minion<R: RegisterIo>(regs: &mut R) {
 ///    pairs needed by `link_mask`, clear bit 13, and set bit 4 (`| 0x10`)
 /// 3. For enabled links: `0x132420 + link*0x10 &= !1`
 /// 4. Poll `(rd(0x132424 + link*0x10) & 0x20) == 0` for enabled links (up to 30 ms).
+///
+/// Returns `true` when all selected link clocks switched cleanly, or `false` if any
+/// required BAR0 read/write faulted or a link clock status poll timed out.
+#[must_use]
 pub fn enable_nvlink_refclk_masked<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     link_mask: u8,
     mut delay_us: D,
-) {
+) -> bool {
     let mask = link_mask & GV100_LINK_MASK;
     if mask == 0 {
-        return;
+        return true;
     }
-    let ctrl = rd(regs, PTRIM_SYS_NVLINK_PLL_CTRL);
-    wr(regs, PTRIM_SYS_NVLINK_PLL_CTRL, ctrl | 0x0000_1000);
+    let Some(ctrl) = try_rd_valid(regs, PTRIM_SYS_NVLINK_PLL_CTRL) else {
+        return false;
+    };
+    let Some(refclk) = try_rd_valid(regs, PTOP_NVLINK_REFCLK_CFG) else {
+        return false;
+    };
+    if regs
+        .write32(PTRIM_SYS_NVLINK_PLL_CTRL, ctrl | 0x0000_1000)
+        .is_err()
+    {
+        return false;
+    }
 
     // Stock `_nv021147rm` (`clkNvlinkInitPll_GV100`): OR only the active PLL master pairs
     // into `[2:0]` and `[12:10]` (preserving existing bits), clear bit 13, set bit 4.
     let pll_bits = gv100_pll_bits(mask);
-    let refclk = rd(regs, PTOP_NVLINK_REFCLK_CFG);
     let lo = (refclk & 0x7) | pll_bits;
     let hi = ((refclk >> 10) & 0x7) | pll_bits;
-    wr(
-        regs,
-        PTOP_NVLINK_REFCLK_CFG,
-        (refclk & 0xffff_c3f8) | lo | (hi << 10) | 0x0000_0010,
-    );
+    if regs
+        .write32(
+            PTOP_NVLINK_REFCLK_CFG,
+            (refclk & 0xffff_c3f8) | lo | (hi << 10) | 0x0000_0010,
+        )
+        .is_err()
+    {
+        return false;
+    }
 
     for link in 0..(GV100_MAX_LINKS as u32) {
         if (mask & (1u8 << link)) == 0 {
             continue;
         }
         let reg = PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE;
-        let cur = rd(regs, reg);
-        wr(regs, reg, cur & !1u32);
+        let Some(cur) = try_rd_valid(regs, reg) else {
+            return false;
+        };
+        if regs.write32(reg, cur & !1u32).is_err() {
+            return false;
+        }
     }
 
     let mut pending = u32::from(mask);
@@ -542,8 +563,10 @@ pub fn enable_nvlink_refclk_masked<R: RegisterIo, D: FnMut(u32)>(
             if (pending & (1 << link)) != 0 {
                 let sts_reg =
                     PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE + 4;
-                if (rd(regs, sts_reg) & 0x20) == 0 {
-                    pending &= !(1 << link);
+                if let Some(sts) = try_rd_valid(regs, sts_reg) {
+                    if (sts & 0x20) == 0 {
+                        pending &= !(1 << link);
+                    }
                 }
             }
         }
@@ -552,11 +575,13 @@ pub fn enable_nvlink_refclk_masked<R: RegisterIo, D: FnMut(u32)>(
         }
         delay_us(100);
     }
+    pending == 0
 }
 
 /// Enables GV100 NVLink PLL reference clocks across all 6 links.
-pub fn enable_nvlink_refclk<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, delay_us: D) {
-    enable_nvlink_refclk_masked(regs, GV100_LINK_MASK, delay_us);
+#[must_use]
+pub fn enable_nvlink_refclk<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, delay_us: D) -> bool {
+    enable_nvlink_refclk_masked(regs, GV100_LINK_MASK, delay_us)
 }
 
 fn init_ioctrl_and_links_post_boot<R: RegisterIo, D: FnMut(u32)>(
@@ -2655,10 +2680,42 @@ mod tests {
             );
             assert_eq!(gv100.0.get(IOCTRL_DISABLE_RESET), 0);
 
-            enable_nvlink_refclk_masked(&mut gv100, expected_mask, |_| {});
+            assert!(enable_nvlink_refclk_masked(
+                &mut gv100,
+                expected_mask,
+                |_| {}
+            ));
             assert_eq!(touched_masks(&gv100.0).3, expected_mask);
             assert_eq!(gv100.0.get(PTOP_NVLINK_REFCLK_CFG), expected_refclk);
         }
+    }
+
+    #[test]
+    fn enable_nvlink_refclk_masked_skips_writes_on_faulted_refclk_read() {
+        // Error return from PTOP_NVLINK_REFCLK_CFG must fail closed without touching any PLL bits.
+        let mut err_regs = MockBar0::new();
+        err_regs.fail_reads(PTOP_NVLINK_REFCLK_CFG, NvStatus(0x25));
+        assert!(!enable_nvlink_refclk_masked(&mut err_regs, 0x03, |_| {}));
+        assert!(err_regs.writes.is_empty());
+
+        // PRI fault words (`u32::MAX` and `0xbad*`) on PTOP_NVLINK_REFCLK_CFG must also skip writes.
+        for bad in [u32::MAX, 0xbadf_0001] {
+            let mut bad_regs = MockBar0::new();
+            bad_regs.set(PTOP_NVLINK_REFCLK_CFG, bad);
+            assert!(!enable_nvlink_refclk_masked(&mut bad_regs, 0x03, |_| {}));
+            assert!(bad_regs.writes.is_empty());
+        }
+
+        // Faulted PTRIM_SYS_NVLINK_PLL_CTRL read also skips all writes.
+        let mut bad_ctrl = MockBar0::new();
+        bad_ctrl.set(PTRIM_SYS_NVLINK_PLL_CTRL, u32::MAX);
+        assert!(!enable_nvlink_refclk_masked(&mut bad_ctrl, 0x03, |_| {}));
+        assert!(bad_ctrl.writes.is_empty());
+
+        // Valid reads succeed and write only the selected PLL pair (pair 0 for links 0..=1).
+        let mut ok_regs = MockBar0::new();
+        assert!(enable_nvlink_refclk_masked(&mut ok_regs, 0x03, |_| {}));
+        assert_eq!(ok_regs.get(PTOP_NVLINK_REFCLK_CFG), 0x0411);
     }
 
     #[test]

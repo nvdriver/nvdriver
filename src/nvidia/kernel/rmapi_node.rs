@@ -294,11 +294,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rm_api_unlock();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_node_lock();
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_trylock() -> i32;
-    #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_nvlink_enabled() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
@@ -2778,7 +2774,11 @@ pub(crate) unsafe fn activate_runtime(
             let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
                 .by_gpu(gpu_id)
                 .map_or((0usize, 0u32), |e| {
-                    (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
+                    if e.fault_ring.enabled {
+                        (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
+                    } else {
+                        (0usize, 0u32)
+                    }
                 });
             live_reg = Some((uuid, f.pci_device_id, fault_ring_cpu, fault_ring_size));
         }
@@ -3307,8 +3307,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_rm_api_lock();
-            fn nv_rs_rm_api_unlock();
             fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
