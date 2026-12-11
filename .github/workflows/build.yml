@@ -4,6 +4,9 @@ name: Build gate
 # test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
 # without a GPU and without the proprietary analysis artefacts.
 #
+# The cargo registry and the workspace target directory are cached, so repeat
+# runs only rebuild what changed.
+#
 # Pull requests only run the gate when a maintainer adds the "ci-gate" label
 # (labeled runs for other labels are filtered out by the job conditions),
 # so the open PRs do not all get red X marks at once. That label check is a
@@ -60,6 +63,16 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
           cargo --version
           rustfmt --version
+      - name: Restore cargo registry and build artefacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
