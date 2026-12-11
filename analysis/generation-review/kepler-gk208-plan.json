@@ -1,0 +1,166 @@
+{
+ "schema": 1,
+ "baseline_commit": "552a72c371c5a91f3eab219b912cdc2fe2252d95",
+ "baseline_sha256": {
+  "abi/hardware/chip-tuples.json": "da500258801cbd7be5d7a7ce66ab295743e324624a929d0f3507763983f53a64",
+  "abi/hardware/product-matrix.json": "1dd424c2e0706f286980cd5cd80ab81b69acefaaafe09e8822c41ddb689137a8",
+  "abi/hardware/pci-blacklist.json": "1e31a889e49eb8b20a361b7728ccda1a70a7716739cf5dfda2d0537ec1496c6b",
+  "analysis/driver-profiles/615.71.09/class-db.json": "b490dd0e37cb4885c3c6931c9068f9aaa483b5beae5ad84d6f3c5716e4fc0ed1",
+  "analysis/driver-profiles/620.85.02/class-db.json": "b0545cd75384346fe865c4fa55a9d102f8c377c128758aa31d9943be617f881c",
+  "analysis/driver-profiles/621.73.03/class-db.json": "037a11968e894b63de3526620adafc5537aa94772d1ac485763190fabc9d4d7a"
+ },
+ "reference_chip": "11:7",
+ "target_chip": "10:8",
+ "components": [
+  {
+   "kind": "memory",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470UvmKeplerGeometry.txt",
+     "sha256": "8cfb8fb07290cef2ada7da566738b7ece60542ee0f28422f595ccf8c191eb9ac"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470UvmKeplerPageTables.txt",
+     "sha256": "f398d08633e9288430d28d5e5e84436bf2dc8a5043d7cc44411c3e16d2e4e40c"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
+     "sha256": "faa21e5d5fb9e75a8a605b088b7eee02c05dc22aa3275387b18c470504ee0e9b"
+    }
+   ],
+   "note": "Kepler has its own MMU, not Maxwell1's MMU v1: 8-byte entries, one level, a 40-bit VA, and 64 KiB / 128 KiB big pages (index_bits_kepler_64 = 14/14/10, index_bits_kepler_128 = 13/15/10). Carried in the code as MmuFormat::Ver0. The decision stays unknown: whether the page-table interface is Maxwell1's with a changed encoding or a separate interface has not been established."
+  },
+  {
+   "kind": "scheduler",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [],
+   "note": "No Kepler scheduler evidence yet: the 470 driver carries 42 Kepler-named HAL bodies, but their implementation addresses are not recovered because the 470 HAL is name-based rather than a vtable."
+  },
+  {
+   "kind": "compute",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt",
+     "sha256": "0658a764610d977874bf86715e91b131a864c17714874e35644d17459af855d2"
+    }
+   ],
+   "note": "Kepler's compute class is 0xa0c0, read from the 470 kernel module's class dispatch (_nv020953rm, _nv025566rm, _nv038176rm) and independently confirmed by another contributor's REA of the same driver."
+  },
+  {
+   "kind": "graphics",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt",
+     "sha256": "0658a764610d977874bf86715e91b131a864c17714874e35644d17459af855d2"
+    }
+   ],
+   "note": "Kepler's 3D class is 0xa097 (with 0xa197 / 0xa297 for the other Kepler variants), read from the 470 kernel module's class dispatch and confirmed independently."
+  },
+  {
+   "kind": "media",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470KernelDisplayRoles.txt",
+     "sha256": "b23506692ac6ff1a914a5ae68f0ca47d63be6d4138dd3c0c52903d3561cfdd5d"
+    }
+   ],
+   "note": "Kepler's NVDEC class is 0xa0b0 and its NVENC class is 0xa0b7, from the 470 kernel module's media dispatch."
+  },
+  {
+   "kind": "display",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470DisplayClassIndexTable.txt",
+     "sha256": "1130b29b624727f4df6fe3f4f676bc46ab7faf47ed37947606d79ec4a64a8d7a"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
+     "sha256": "faa21e5d5fb9e75a8a605b088b7eee02c05dc22aa3275387b18c470504ee0e9b"
+    }
+   ],
+   "note": "Kepler's display class is 0x9170 and its channel classes are 0xa06f (GPFIFO A) and 0xa16f (GPFIFO B), the latter two confirmed by NVIDIA's own header names KEPLER_CHANNEL_GPFIFO_A/B and the former by the 470 driver's per-chip display-class table."
+  },
+  {
+   "kind": "copy",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
+     "sha256": "faa21e5d5fb9e75a8a605b088b7eee02c05dc22aa3275387b18c470504ee0e9b"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt",
+     "sha256": "0658a764610d977874bf86715e91b131a864c17714874e35644d17459af855d2"
+    }
+   ],
+   "note": "Kepler's DMA copy class is 0xa0b5 (KEPLER_DMA_COPY_A), confirmed by the 470 UVM's ce_table, by the 470 kernel module's class dispatch and by NVIDIA's own header name. A GK104 has one DMA copy engine, against Maxwell1's three."
+  },
+  {
+   "kind": "power_thermal",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [],
+   "note": "No Kepler power/thermal evidence yet. The 470 driver does carry a per-chip board-data path (the PROM's base-clock header and FLL records differ from Maxwell1's), which is the shape of the work, but nothing has been derived for Kepler yet."
+  },
+  {
+   "kind": "firmware",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470FirmwareInterface.txt",
+     "sha256": "861356f9e1f5a16b530d7867514a1f5f0facbc95a0fffc9fa4dbf511036e408c"
+    }
+   ],
+   "note": "Kepler has no GSP firmware and no per-chip .fw pack in the kernel module: the 470 module's .modinfo declares only gsp.bin, the 470 firmware directory holds only gsp.bin, gsp.bin is an ELF64 RISC-V GSP-RP0 image with Turing and Ampere sections and no Kepler section, and the module carries no firmware payload at all. The falcon microcode is supplied by the userspace driver through nv_put_firmware, so the firmware interface differs from the 580 line's request_firmware route. The decision stays unknown because the container inside libcuda has not been located."
+  },
+  {
+   "kind": "interrupt_reset",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [],
+   "note": "No Kepler interrupt/reset evidence yet."
+  },
+  {
+   "kind": "interconnect",
+   "instance": 0,
+   "decision": "unknown",
+   "interface": null,
+   "requires": [],
+   "evidence": [],
+   "note": "Kepler has no NVLink: the link was introduced with the Pascal Tesla P100, and the 470 Kepler classes carry no link capability."
+  }
+ ]
+}
