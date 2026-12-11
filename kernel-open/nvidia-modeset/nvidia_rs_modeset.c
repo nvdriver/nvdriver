@@ -64,6 +64,12 @@ extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 					u64 *out_bar1_phys);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
+
+static bool nv_rs_kms_trace;
+module_param_named(trace, nv_rs_kms_trace, bool, 0644);
+MODULE_PARM_DESC(trace, "Log scanout allocations and hardware head commits (default 0)");
+#define KMS_TRACE(dev, fmt, ...) \
+	do { if (nv_rs_kms_trace) pr_info("nvidia_rs_modeset: trace: " fmt "\n", ##__VA_ARGS__); } while (0)
 extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 				   struct nv_rs_modeset_dma_buf *out);
 extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
@@ -1792,6 +1798,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u64 bar1_phys = 0;
 			u32 pte_kind = req_pte_kind;
 			bool bar1_ok = false;
+			bool q_ok;
 
 			memcpy(&vram_size, mp + 0x40, 8);
 			memcpy(&vram_off, mp + 0x50, 8);
@@ -1799,8 +1806,14 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				vram_size = aligned_size;
 
 			memset(&qinfo, 0, sizeof(qinfo));
-			if (nv_rs_modeset_query_rm_mem(dev->h_client, h_mem, &qinfo) == 0 &&
-			    qinfo.bar1_phys != 0) {
+			q_ok = nv_rs_modeset_query_rm_mem(dev->h_client, h_mem, &qinfo) == 0;
+			KMS_TRACE(dev, "alloc vidmem size=0x%llx bl=%d: alloc_off=0x%llx | query ok=%d off=0x%llx bar1=0x%llx size=0x%llx kind=0x%x",
+				  (unsigned long long)aligned_size, block_linear,
+				  (unsigned long long)vram_off, q_ok,
+				  (unsigned long long)qinfo.vram_offset,
+				  (unsigned long long)qinfo.bar1_phys,
+				  (unsigned long long)qinfo.size, qinfo.pte_kind);
+			if (q_ok && qinfo.bar1_phys != 0) {
 				bar1_phys = qinfo.bar1_phys;
 				bar1_ok = true;
 			} else if (nv_rs_modeset_vram_bar1_info(dev->gpu_id, vram_off,
@@ -1822,6 +1835,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				entry->mem.is_vidmem = 1;
 				entry->mem.no_scanout = 0;
 				entry->mem.vram_offset = vram_off;
+				entry->mem.vram_resolved = 1;
 				entry->mem.vram_token = 0;
 				entry->mem.bar1_phys = bar1_phys;
 				entry->mem.rm_mem_handle = h_mem;
@@ -1889,6 +1903,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					     &va) == 0 && va.size >= aligned_size) {
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 
+			KMS_TRACE(dev, "alloc vidmem (bar1 path) size=0x%llx off=0x%llx bar1=0x%llx",
+				  (unsigned long long)va.size, (unsigned long long)va.vram_offset,
+				  (unsigned long long)va.bar1_phys);
+
 			entry->mem.handle_id = hid;
 			entry->mem.size = va.size;
 			entry->mem.page_count = (u32)(va.size >> PAGE_SHIFT);
@@ -1897,6 +1915,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			entry->mem.is_vidmem = 1;
 			entry->mem.no_scanout = 0;
 			entry->mem.vram_offset = va.vram_offset;
+			entry->mem.vram_resolved = 1;
 			entry->mem.vram_token = va.token;
 			entry->mem.bar1_phys = va.bar1_phys;
 			entry->mem.refcount = 1;
@@ -2078,6 +2097,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			}
 			entry->mem.is_vidmem = 1;
 			entry->mem.vram_offset = va.vram_offset;
+			entry->mem.vram_resolved = 1;
 			entry->mem.bar1_phys = va.bar1_phys;
 			entry->mem.block_linear = (va.pte_kind != 0) ? 1 : 0;
 			entry->mem.size = va.size;
@@ -2402,6 +2422,11 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_DFP_ASSIGN_SOR, params, sizeof(params));
+	KMS_TRACE(dev, "assign_sor dpy=0x%x st=0x%x list=%08x %08x %08x %08x tag0=%08x/%u tag1=%08x/%u",
+		  dpy_id, st, *(u32 *)(params + 0x18), *(u32 *)(params + 0x1c),
+		  *(u32 *)(params + 0x20), *(u32 *)(params + 0x24),
+		  *(u32 *)(params + 0x28), *(u32 *)(params + 0x2c),
+		  *(u32 *)(params + 0x30), *(u32 *)(params + 0x34));
 	if (st != 0)
 		return fallback;
 	for (sor = 0; sor < 4U; sor++) {
@@ -2427,8 +2452,12 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	/* +0x00 u8 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u8 enable */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	params[8] = enable ? 1U : 0U;
-	(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	{
+		u32 st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+					NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+
+		KMS_TRACE(dev, "hdmi_enable dpy=0x%x enable=%d st=0x%x", dpy_id, enable, st);
+	}
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO (0x0073028b, 56 bytes, REA _nv003197kms)
@@ -2440,6 +2469,7 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 {
 	u8 params[56];
 	u32 proto = kms_sor_protocol_for_conn(conn_type);
+	u32 st;
 
 	if (conn_type == NV_RS_KMS_CONN_HDMI && tmds_hz > 600000000ULL)
 		return NVDISP_SOR_PROTO_HDMI_FRL;
@@ -2449,8 +2479,13 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			   NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params)) == 0) {
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params));
+	KMS_TRACE(dev, "or_get_info dpy=0x%x st=0x%x index=%u type=%u proto=0x%x location=%u dcb=%u lit_by_vbios=%u",
+		  dpy_id, st, *(u32 *)(params + 0x08), *(u32 *)(params + 0x0c),
+		  *(u32 *)(params + 0x10), *(u32 *)(params + 0x1c), *(u32 *)(params + 0x24),
+		  params[0x30]);
+	if (st == 0) {
 		u32 or_type = 0, or_proto = 0;
 
 		memcpy(&or_type, params + 0x0c, sizeof(or_type));
@@ -2781,6 +2816,13 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 	}
 }
 
+/* Hopper/Blackwell NvDisplay (C97D/CA7D) core channel: a few methods differ from C67D/C77D
+ * (CRC capture, scanout address). */
+static inline bool nvdisp_core_is_c9plus(const struct nv_rs_kms_device *dev)
+{
+	return dev->caps.core_channel_class >= 0xc97dU;
+}
+
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
 {
 	/* C67D/C77D+ still validate FORMAT with ENABLE clear. */
@@ -2868,6 +2910,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u64 cur_handle_id;
 	bool needs_modeset, cursor_changed, will_flip;
 
+	KMS_TRACE(dev, "commit head=%u enable=%d dpy=0x%x conn=%u %ux%u fb=%ux%u mem=%d dma=%d | rm_disp=%d probe_ok=%d phys=%d hw_ch=%d bar0=%d core_pb=%d win_ready=%d",
+		  commit->head, commit->enable, commit->dpy_id, commit->connector_type,
+		  commit->mode.hdisplay, commit->mode.vdisplay, commit->fb_width, commit->fb_height,
+		  commit->primary_mem != NULL, commit->primary_dma_addr != 0,
+		  dev->rm_disp_ready, dev->connector_probe_ok, dev->has_physical_connectors,
+		  dev->hw_channels_ready, dev->disp_bar0 != NULL, dev->core_pb.cpu_va != NULL,
+		  commit->head < NV_RS_KMS_MAX_HEADS ? (int)dev->win_ready[commit->head] : -1);
+
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
 	if (!dev->hw_channels_ready || !dev->disp_bar0 || !dev->has_physical_connectors)
@@ -2892,8 +2942,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (hs->crc_notifier_ready) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, 0U);
+			/* C9/CA have no ctxdma methods: +0x180 is RESERVED_METHOD there. */
+			if (!nvdisp_core_is_c9plus(dev))
+				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+						hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, 0U);
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
@@ -2925,6 +2977,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
 		    commit->fb_width > 0 && commit->fb_height > 0;
+	KMS_TRACE(dev, "head=%u needs_modeset=%d cursor_changed=%d will_flip=%d", head,
+		  needs_modeset, cursor_changed, will_flip);
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window flip that times out with -EBUSY. */
@@ -2988,6 +3042,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
 							pclk_hz, is_10bpc);
 		}
+		KMS_TRACE(dev, "modeset head=%u sor=%u proto=0x%x link_ok=%d pclk=%llu", head, sor,
+			  sor_proto, link_ok, (unsigned long long)pclk_hz);
 		if (!link_ok) {
 			/* Keep hw_active = false so the next commit retries full modeset + link training. */
 			hs->hw_active = false;
@@ -3082,7 +3138,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NVDISP_HEAD_SET_VP_OUT_ADJUST, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_VP_SIZE_OUT, vp);
-		if (hs->crc_notifier_ready && hs->crc_notifier_ctxdma != 0) {
+		/* C9/CA: CRC surfaces use SURFACE_ADDRESS_HI/LO_CRC (+0x150/+0x154), not a ctxdma;
+		 * +0x180 is RESERVED_METHOD there, so leave CRC capture off until that is wired. */
+		if (!nvdisp_core_is_c9plus(dev) &&
+		    hs->crc_notifier_ready && hs->crc_notifier_ctxdma != 0) {
 			/* Arm NVC37D/NVC77D_HEAD_SET_CONTEXT_DMA_CRC + HEAD_SET_CRC_CONTROL:
 			 * DP_A/DP_B use PRIMARY_CRC_SF (0x30), while TMDS/HDMI_FRL use
 			 * PRIMARY_CRC_SOR(sor) (0x50 + sor) (EvoStartHeadCRC32CaptureC3).
@@ -3104,6 +3163,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		if (nv_rs_kms_trace)
+			KMS_TRACE(dev, "core update head=%u put=0x%x idle=%d", head, dev->core_put,
+				  nvdisp_pb_wait_idle(core_ctrl, dev->core_put));
 
 		hs->hw_active = true;
 		hs->hw_dpy_id = commit->dpy_id;
@@ -3140,8 +3202,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0. */
-		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
+		KMS_TRACE(dev, "flip head=%u is_vid=%d vram_off=0x%llx fb_off=0x%llx dma=0x%llx -> addr=0x%llx",
+			  head, is_vid,
+			  commit->primary_mem ? (unsigned long long)commit->primary_mem->vram_offset : 0ULL,
+			  (unsigned long long)commit->fb_offset,
+			  (unsigned long long)commit->primary_dma_addr, (unsigned long long)addr);
+		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0
+		 * or at a VRAM address that was never resolved (e.g. an import flagged as
+		 * vidmem whose backing query failed). A resolved VRAM offset 0 is valid: the
+		 * first BAR1 allocation (fbdev) lands there. */
+		if (dev->caps.window_channel_class >= 0xc97eU &&
+		    (is_vid ? !commit->primary_mem->vram_resolved : addr == 0ULL))
 			goto out_cursor_imm;
 
 		if (is_bl) {
@@ -3189,6 +3260,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, commit->tearing ? 0x1U : 0x0U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		if (nv_rs_kms_trace)
+			KMS_TRACE(dev, "window flip head=%u addr=0x%llx vid=%d bl=%d fmt=0x%x pitch=%u put=0x%x idle=%d",
+				  head, (unsigned long long)addr, is_vid, is_bl, fmt, commit->fb_pitch,
+				  dev->win_put[head], nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]));
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
@@ -3220,6 +3295,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	hs = &dev->heads[commit->head];
 	mutex_lock(&nv_rs_kms_lock);
 	ret = kms_hw_commit_head(dev, commit);
+	KMS_TRACE(dev, "commit head=%u -> ret=%d", commit->head, ret);
 	if (ret == 0) {
 		hs->active = commit->enable;
 		hs->dpy_id = commit->dpy_id;
@@ -3285,6 +3361,10 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
+	/* C9+: CRC capture is never armed (no ctxdma; SURFACE_ADDRESS_*_CRC not wired yet),
+	 * so the notifier would only return stale data. Report it as unsupported. */
+	if (nvdisp_core_is_c9plus(dev))
+		return -EOPNOTSUPP;
 	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
 	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
 		return -ENODEV;
