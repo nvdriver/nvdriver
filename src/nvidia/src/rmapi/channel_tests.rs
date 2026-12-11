@@ -1515,7 +1515,14 @@ fn compute_channel_image_carries_its_subcontext() {
 }
 
 #[test]
-fn channel_retains_every_installed_system_root_until_retirement() {
+fn channel_retains_every_installed_root_until_retirement() {
+    for sysmem in [true, false] {
+        channel_retains_installed_roots(sysmem);
+    }
+}
+
+/// A channel holds the root of each space it was built with, in that root's aperture, until it is retired.
+fn channel_retains_installed_roots(sysmem: bool) {
     const SPACE_B: u32 = 0x5c00_0060;
     const SHARE_B: u32 = 0x5c00_0061;
     let mut world = World::new();
@@ -1530,7 +1537,7 @@ fn channel_retains_every_installed_system_root_until_retirement() {
     );
     let root_a = PageDir {
         address: 0x1_0000_0000,
-        sysmem: true,
+        sysmem,
         ..DIRECTORY
     };
     let root_b = PageDir {
@@ -1593,21 +1600,25 @@ fn channel_retains_every_installed_system_root_until_retirement() {
             world.node.classes.set_page_directory(client, space, None),
             status::OK
         );
-        assert!(world.node.classes.system_root_in_use(
-            world.node.classes.space_id_of(client, space),
-            GPU,
-            root.address
-        ));
+        let space_id = world.node.classes.space_id_of(client, space);
+        assert!(world
+            .node
+            .classes
+            .root_in_use(space_id, GPU, root.address, sysmem));
+        assert!(!world
+            .node
+            .classes
+            .root_in_use(space_id, GPU, root.address, !sysmem));
     }
     assert_eq!(world.free(SHARE_B), 0);
     assert!(world
         .node
         .classes
-        .system_root_in_use(0, GPU, root_b.address));
+        .root_in_use(0, GPU, root_b.address, sysmem));
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
     assert_eq!(world.free(CH0), 0);
     for root in [root_a, root_b] {
-        assert!(world.node.classes.system_root_in_use(0, GPU, root.address));
+        assert!(world.node.classes.root_in_use(0, GPU, root.address, sysmem));
     }
 
     world.engine.fail = None;
@@ -1617,7 +1628,7 @@ fn channel_retains_every_installed_system_root_until_retirement() {
         .channels
         .recover_retired_channels(&mut world.engine, GPU);
     for root in [root_a, root_b] {
-        assert!(!world.node.classes.system_root_in_use(0, GPU, root.address));
+        assert!(!world.node.classes.root_in_use(0, GPU, root.address, sysmem));
     }
 }
 
@@ -3767,6 +3778,48 @@ fn without_an_engine_the_classes_are_unavailable() {
         0
     );
     assert_eq!(word(&top, 40), status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn channel_root_record_out_of_memory_leaves_no_object() {
+    use crate::rmapi::slab::fail;
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    // The channel's root list, then its entry in the roots slab.
+    for pattern in ["Vec<(u64, bool)>", "slab::DynVec<(u64, bool)"] {
+        fail::set(Some(pattern));
+        let st = world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0;
+        let hits = fail::hits();
+        fail::set(None);
+        assert_eq!(st, status::NO_MEMORY.0, "{pattern}");
+        assert!(hits > 0, "{pattern}");
+        assert!(
+            world
+                .node
+                .classes
+                .channels
+                .channel(world.client, CH0)
+                .is_none(),
+            "{pattern}"
+        );
+        assert!(
+            world
+                .engine
+                .log
+                .last()
+                .unwrap()
+                .starts_with("instance-free"),
+            "{pattern}"
+        );
+    }
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
 }
 
 #[test]

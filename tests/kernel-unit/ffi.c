@@ -47,6 +47,7 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *
     return nv_rs_uvm_alloc_pt_page(dma, cpu);
 }
 void nv_rs_uvm_free_pt_page(void *cpu) { free(cpu); }
+bool nv_rs_uvm_pt_location_vid(void) { return true; }
 void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
 {
     if (dev || dma != (uintptr_t)cpu || coherent || offset > 4096 - sizeof(val))
@@ -64,6 +65,7 @@ void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
+void nv_rs_uvm_vid_area_ending(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}

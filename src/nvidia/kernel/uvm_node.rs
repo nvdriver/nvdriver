@@ -59,6 +59,7 @@ unsafe extern "C" {
         count: u64,
         dmas_out: *mut u64,
     ) -> u32;
+    fn nv_rs_uvm_pt_location_vid() -> bool;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -94,6 +95,133 @@ struct PtPage {
     children: *mut u32,
     level: u8,
     coherent: bool,
+    /// Not 0: in the GPU's kernel-side video memory (`phys` is its FB address, `cpu` null), stock's default page-table
+    /// location ([`mmu_v2::uvm_pt_in_vidmem`]), and the generation of the allocator it came from.
+    vid_gen: u32,
+}
+
+impl PtPage {
+    fn vid(&self) -> bool {
+        self.vid_gen != 0
+    }
+}
+
+/// True while an entry that holds the RM API node's lock runs ([`with_rmapi_lock`]: ioctl, fault service, file
+/// release, the deferred drain, module cleanup), under `nv_rs_uvm_lock`. Only then is GA10x state read: a table comes
+/// from or goes back to the kernel-side video memory, whose allocator that lock guards, and a write checks the
+/// allocator's generation. `.mmap` and `vm_ops->close` hold only `nv_rs_uvm_lock` (mmap_lock -> uvm order): their new
+/// tables are in system memory and they write video memory tables through the tree's [`VidArea::window`] alone. PCI
+/// retirement holds only `nv_rs_uvm_lock` and leaves video memory tables.
+static mut RMAPI_LOCK_HELD: bool = false;
+
+/// `f` as an entry that holds the RM API node's lock ([`RMAPI_LOCK_HELD`]).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+unsafe fn with_rmapi_lock<T>(f: impl FnOnce() -> T) -> T {
+    let held = unsafe { ptr::replace(ptr::addr_of_mut!(RMAPI_LOCK_HELD), true) };
+    let result = f();
+    unsafe { *ptr::addr_of_mut!(RMAPI_LOCK_HELD) = held };
+    result
+}
+
+fn rmapi_lock_held() -> bool {
+    unsafe { *ptr::addr_of!(RMAPI_LOCK_HELD) }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+use crate::gsp_route as vid_mem;
+#[cfg(all(not(nv_rs_edu_guest), test))]
+use tests::fake_vid_mem as vid_mem;
+
+#[cfg(not(nv_rs_edu_guest))]
+use vid_mem::PtWindow;
+#[cfg(nv_rs_edu_guest)]
+type PtWindow = ();
+
+/// The kernel-side video memory a tree's tables are in: the generation of the allocator they came from and the BAR1
+/// window the tree writes them through. Dropped, under `nv_rs_uvm_lock`, before that allocator goes
+/// ([`nv_rs_uvm_vid_area_lost`]).
+#[derive(Clone, Copy)]
+struct VidArea {
+    generation: u32,
+    window: PtWindow,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_alloc(gpu_id: u32) -> Option<(u64, u32, PtWindow)> {
+    if !rmapi_lock_held() {
+        return None;
+    }
+    vid_mem::uvm_pt_alloc(gpu_id, unsafe { !nv_rs_uvm_pt_location_vid() })
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_alloc(_gpu_id: u32) -> Option<(u64, u32, PtWindow)> {
+    None
+}
+
+/// The generation of `gpu_id`'s kernel-side video memory allocator now. The caller holds the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_generation(gpu_id: u32) -> Option<u32> {
+    vid_mem::uvm_pt_generation(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_generation(_gpu_id: u32) -> Option<u32> {
+    None
+}
+
+/// Set once a video memory table was left allocated ([`vid_pt_free`]).
+#[cfg(not(nv_rs_edu_guest))]
+static VID_PT_LEFT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Returns a table of [`vid_pt_alloc`], but only under the RM API lock and only to the allocator it came from: after
+/// the GPU's allocator was torn down and made again, the address belongs to the new one, so the table is left.
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_free(gpu_id: u32, pa: u64, generation: u32) {
+    let locked = rmapi_lock_held();
+    if locked && vid_generation(gpu_id) == Some(generation) {
+        vid_mem::uvm_pt_free(gpu_id, pa);
+    } else if !VID_PT_LEFT.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        crate::ga10x_gsp::error(
+            ptr::null_mut(),
+            b"UVM page table left in video memory (gpu, table, generation, RM API lock)\0",
+            u64::from(gpu_id),
+            pa,
+            u64::from(generation),
+            u64::from(locked),
+        );
+    }
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_free(_gpu_id: u32, _pa: u64, _generation: u32) {}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
+    vid_mem::uvm_pt_wr64(window, pa, v)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_wr64(_window: &PtWindow, _pa: u64, _v: u64) -> bool {
+    false
+}
+
+/// Page-table writes that did not reach their table; logged rate-limited ([`mmu_v2::rate_limited_note`]).
+static PT_WRITE_FAILURES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn pt_write_failed(gpu_id: u32, phys: u64, offset: u32) {
+    let failures = PT_WRITE_FAILURES.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+    #[cfg(not(nv_rs_edu_guest))]
+    if mmu_v2::rate_limited_note(failures) {
+        crate::ga10x_gsp::error(
+            ptr::null_mut(),
+            b"UVM page table write dropped (gpu, table, offset, failures)\0",
+            u64::from(gpu_id),
+            phys,
+            u64::from(offset),
+            u64::from(failures),
+        );
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, phys, offset, failures);
 }
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
@@ -115,6 +243,14 @@ struct SysmemPageTree {
     rm_space_id: u64,
     owner: usize,
     gpu_id: u32,
+    /// The GPU is run by GSP-RM ([`crate::gsp_route::ga10x_gpu`] when the tree was made): its leaf PTEs take
+    /// [`crate::gsp_route::ga10x_kind`].
+    ga10x_leaf: bool,
+    /// Where the tree's video memory tables are; `None`: it has none, or lost them.
+    vid: Option<VidArea>,
+    /// The GPU's kernel-side video memory went with tables of this tree in it ([`nv_rs_uvm_vid_area_lost`]): those
+    /// tables are neither written nor freed again, and the tree maps nothing more.
+    vid_lost: bool,
     dev: *mut c_void,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
@@ -135,6 +271,9 @@ impl SysmemPageTree {
             rm_space_id: 0,
             owner: 0,
             gpu_id: 0,
+            ga10x_leaf: false,
+            vid: None,
+            vid_lost: false,
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
@@ -160,38 +299,63 @@ impl SysmemPageTree {
             }
             children
         };
-        let mut phys = 0u64;
-        let mut cpu: *mut c_void = ptr::null_mut();
-        let mut coherent = false;
-        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent) }
-            != 0
+        let mut page = PtPage {
+            phys: 0,
+            cpu: ptr::null_mut(),
+            children,
+            level,
+            coherent: false,
+            vid_gen: 0,
+        };
+        if let Some((pa, generation, window)) = vid_pt_alloc(self.gpu_id) {
+            page.phys = pa;
+            page.vid_gen = generation;
+            self.vid = Some(VidArea { generation, window });
+        } else if unsafe {
+            nv_rs_uvm_alloc_pt_page_for_dev(
+                self.dev,
+                &mut page.phys,
+                &mut page.cpu,
+                &mut page.coherent,
+            )
+        } != 0
         {
             free_children(children);
             return None;
         }
-        let Some(idx) = self.pages.push(PtPage {
-            phys,
-            cpu,
-            children,
-            level,
-            coherent,
-        }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
+        let Some(idx) = self.pages.push(page) else {
+            self.free_table(&page);
             free_children(children);
             return None;
         };
         Some(idx)
     }
 
+    /// The memory of one table (not its child array).
+    fn free_table(&self, page: &PtPage) {
+        if page.vid() {
+            vid_pt_free(self.gpu_id, page.phys, page.vid_gen);
+        } else if !page.cpu.is_null() {
+            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, page.cpu, page.phys, page.coherent) };
+        }
+    }
+
+    fn root_vid(&self) -> bool {
+        self.pages.as_slice().first().is_some_and(PtPage::vid)
+    }
+
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
+        self.gpu_id = gpu_id;
+        self.ga10x_leaf = ga10x_leaf(gpu_id);
+        self.vid = None;
+        self.vid_lost = false;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
             self.gsp_backed = crate::ga10x::is_ga10x(gpu_id);
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-            self.gpu_id = gpu_id;
             self.root_phys = self.pages.as_slice()[root].phys;
             self.active = true;
             true
@@ -200,6 +364,7 @@ impl SysmemPageTree {
                 unsafe { nv_rs_uvm_dev_put(self.dev) };
                 self.dev = ptr::null_mut();
             }
+            self.gpu_id = 0;
             false
         }
     }
@@ -237,20 +402,30 @@ impl SysmemPageTree {
         (if self.v3 { i3 } else { i3 & 3 }, i2, i1, i0, ip)
     }
 
-    fn pde(&self, phys: u64) -> u64 {
+    fn pde(&self, phys: u64, vid: bool) -> u64 {
         if self.v3 {
-            mmu_v3::make_single_pde(Some((phys, false)), false)
+            mmu_v3::make_single_pde(Some((phys, vid)), false)
         } else {
-            mmu_v2::make_single_pde(phys, false)
+            mmu_v2::make_single_pde(phys, vid)
         }
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
         let dev = self.dev;
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.active {
+            let vid = self.pages.iter().filter(|page| page.vid()).count();
+            crate::ga10x_gsp::note(
+                ptr::null_mut(),
+                b"UVM page tables at teardown (gpu, root, video, system)\0",
+                u64::from(self.gpu_id),
+                self.root_phys,
+                vid as u64,
+                (self.pages.len() - vid) as u64,
+            );
+        }
         for page in self.pages.iter() {
-            if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
-            }
+            self.free_table(page);
         }
         for page in self.pages.iter() {
             free_children(page.children);
@@ -270,6 +445,9 @@ impl SysmemPageTree {
         self.rm_space_id = 0;
         self.gsp_backed = false;
         self.gpu_id = 0;
+        self.ga10x_leaf = false;
+        self.vid = None;
+        self.vid_lost = false;
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
@@ -329,7 +507,7 @@ impl SysmemPageTree {
         &mut self,
         st: NvStatus,
         pools: &mut SemaphorePoolTable,
-        root_in_use: impl FnOnce(u64, u32, u64) -> bool,
+        root_in_use: impl FnOnce(u64, u32, u64, bool) -> bool,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) {
         if st != status::OK {
@@ -339,7 +517,7 @@ impl SysmemPageTree {
         self.token = 0;
         if gpu_dma_retained(self.gpu_id) {
             self.hold = TreeHold::Kept;
-        } else if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys) {
+        } else if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) {
             self.hold = TreeHold::PendingRootRetirement;
         } else if invalidate(self.gpu_id, self.root_phys).is_err() {
             self.hold = TreeHold::PendingInvalidation;
@@ -353,7 +531,7 @@ impl SysmemPageTree {
         pools: &mut SemaphorePoolTable,
         current: impl FnOnce(u64) -> Option<(u64, Option<PageDir>)>,
         unset: impl FnOnce(u64) -> NvStatus,
-        root_in_use: impl FnOnce(u64, u32, u64) -> bool,
+        root_in_use: impl FnOnce(u64, u32, u64, bool) -> bool,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
         if self.hold == TreeHold::PendingUnset {
@@ -361,7 +539,7 @@ impl SysmemPageTree {
                 return Err(status::BUSY_RETRY);
             }
             if current(self.token).is_some_and(|(id, root)| {
-                id == self.rm_space_id && root.is_none_or(|root| root.sysmem && root.address == self.root_phys)
+                id == self.rm_space_id && root.is_none_or(|root| root.sysmem != self.root_vid() && root.address == self.root_phys)
             }) {
                 let result = unset(self.token);
                 if result != status::OK {
@@ -373,7 +551,7 @@ impl SysmemPageTree {
             }
         }
         if matches!(self.hold, TreeHold::PendingUnset | TreeHold::PendingRootRetirement) {
-            if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys) {
+            if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) {
                 return Err(status::BUSY_RETRY);
             }
             self.hold = TreeHold::PendingInvalidation;
@@ -446,12 +624,30 @@ impl SysmemPageTree {
         mmu_v2::dir_child(self.children(parent), slot, self.pages.len())
     }
 
-    fn write64(&self, page_idx: usize, offset: u32, val: u64) {
-        if let Some(page) = self.pages.as_slice().get(page_idx) {
-            unsafe {
-                nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
-            };
+    /// One entry of table `page_idx`. False: not written (no such table, an offset past it, or a video memory table
+    /// from another allocator than the tree's live [`VidArea`], or one its BAR1 window does not reach); logged,
+    /// rate-limited ([`pt_write_failed`]). Under the RM API lock the allocator's generation now is checked too.
+    fn write64(&self, page_idx: usize, offset: u32, val: u64) -> bool {
+        let Some(page) = self.pages.as_slice().get(page_idx) else {
+            pt_write_failed(self.gpu_id, 0, offset);
+            return false;
+        };
+        if page.vid() {
+            let written = offset <= 0x1000 - 8
+                && self.vid.is_some_and(|area| {
+                    area.generation == page.vid_gen
+                        && (!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen))
+                        && vid_pt_wr64(&area.window, page.phys + u64::from(offset), val)
+                });
+            if !written {
+                pt_write_failed(self.gpu_id, page.phys, offset);
+            }
+            return written;
         }
+        unsafe {
+            nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
+        };
+        true
     }
 
     fn find_or_alloc_child(&mut self, parent: usize, slot: u16, level: u8) -> Option<usize> {
@@ -470,27 +666,32 @@ impl SysmemPageTree {
         if !mmu_v2::set_dir_child(self.children_mut(parent), slot, child) {
             return None;
         }
-        let child_phys = self.pages.as_slice()[child].phys;
-        if level == 4 {
+        let index = child;
+        let child = self.pages.as_slice()[index];
+        let pde = self.pde(child.phys, child.vid());
+        let linked = if level == 4 {
             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
-            // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
-            // previously lived in this slot.
-            let pde = self.pde(child_phys); // the small half is laid out as a single PDE
+            // upper 8 B points to the 4K PTE table (the small half is laid out as a single PDE).
+            // Clear low 8 B in case a 2M PTE previously lived in this slot.
             let slot_off = u32::from(slot) * 16;
-            self.write64(parent, slot_off, 0);
-            self.write64(parent, slot_off + 8, pde);
+            self.write64(parent, slot_off, 0) && self.write64(parent, slot_off + 8, pde)
         } else {
-            let pde = self.pde(child_phys);
-            self.write64(parent, u32::from(slot) * 8, pde);
+            self.write64(parent, u32::from(slot) * 8, pde)
+        };
+        if !linked {
+            // Unlinked again, so the next walk does not take a table the GPU cannot reach; it stays in `pages`
+            // until `destroy`.
+            self.children_mut(parent)[usize::from(slot)] = 0;
+            return None;
         }
-        Some(child)
+        Some(index)
     }
 
     /// Writes a 2 MiB huge-page PTE directly into PDE0 (depth 3, 16-byte slot:
     /// low 64 bits = PTE with VALID=1/IS_PDE=0, high 64 bits = 0), matching
     /// `uvm_pascal_mmu.c` `page_table_depth_pascal(UVM_PAGE_SIZE_2M) == 3`.
     fn write_pte_2m(&mut self, va: u64, pte: u64) -> HugeMapResult {
-        if !self.active {
+        if !self.active || self.vid_lost {
             return HugeMapResult::NoMemory;
         }
         let (i3, i2, i1, i0, _) = self.indices(va);
@@ -511,14 +712,16 @@ impl SysmemPageTree {
         }
         let slot_off = u32::from(i0) * 16;
         #[cfg(not(nv_rs_edu_guest))]
-        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        self.write64(p0, slot_off, pte);
-        self.write64(p0, slot_off + 8, 0);
-        HugeMapResult::Mapped
+        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        if self.write64(p0, slot_off, pte) && self.write64(p0, slot_off + 8, 0) {
+            HugeMapResult::Mapped
+        } else {
+            HugeMapResult::NoMemory
+        }
     }
 
     fn write_pte_4k(&mut self, va: u64, pte: u64) -> bool {
-        if !self.active {
+        if !self.active || self.vid_lost {
             return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -538,9 +741,8 @@ impl SysmemPageTree {
             return false;
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        self.write64(pt, u32::from(ip) * 8, pte);
-        true
+        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        self.write64(pt, u32::from(ip) * 8, pte)
     }
 
     fn map_page_4k_kind(
@@ -620,6 +822,15 @@ impl SysmemPageTree {
             }
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_leaf(gpu_id: u32) -> bool {
+    crate::gsp_route::ga10x_gpu(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn ga10x_leaf(_gpu_id: u32) -> bool {
+    false
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -792,8 +1003,10 @@ fn alloc_tree(token: u64, gpu_id: u32) -> Result<(), NvStatus> {
     trees.as_mut_slice()[pos].init(token, gpu_id, rm_space_id).then_some(()).ok_or(status::NO_MEMORY)
 }
 
-fn rm_system_root_in_use(id: u64, gpu: u32, root: u64) -> bool {
-    unsafe { rmapi_node::uvm_system_root_in_use(id, gpu, root) }
+/// Whether RM still holds the root (`sysmem`: in system memory) as the page directory of a handle of space `id` or
+/// of a channel on `gpu`.
+fn rm_root_in_use(id: u64, gpu: u32, root: u64, sysmem: bool) -> bool {
+    unsafe { rmapi_node::uvm_root_in_use(id, gpu, root, sysmem) }
 }
 
 fn retry_tree_removal(tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable) -> Result<(), NvStatus> {
@@ -812,7 +1025,7 @@ fn retry_tree_removal(tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable)
         |token| unsafe {
             rmapi_node::set_vaspace_page_directory((token >> 32) as u32, token as u32, None, gsp_backed)
         },
-        rm_system_root_in_use,
+        rm_root_in_use,
         invalidate_semaphore_tlb,
     )
 }
@@ -1006,7 +1219,9 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys), false) })
+        Ok(unsafe {
+            rmapi_node::set_vaspace_page_directory_full(client, handle, Some(tree.root_phys), 512, !tree.root_vid())
+        })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -1017,7 +1232,7 @@ impl Backend for KernelUvmBackend {
         let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
         if let Some(tree) = tree {
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
-            tree.finish_va_space_removal(st, pools, rm_system_root_in_use, invalidate_semaphore_tlb);
+            tree.finish_va_space_removal(st, pools, rm_root_in_use, invalidate_semaphore_tlb);
             #[cfg(not(feature = "host"))]
             if tree.removal_pending() {
                 crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -2093,9 +2308,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        if let Some((summary, cancelled_gpu_id)) =
-            rmapi_node::service_replayable_faults(&mut mapper)
-        {
+        let serviced = with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper));
+        if let Some((summary, cancelled_gpu_id)) = serviced {
             if !pages_mapped_out.is_null() {
                 ptr::write(pages_mapped_out, summary.pages_mapped);
             }
@@ -2279,17 +2493,19 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
-        let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
-            &mut backend,
-            command,
-            slice,
-            mm_same,
-            other,
-        ) {
-            Ok(rc) => rc,
-            Err(_) => EOPNOTSUPP,
-        };
+        let rc = with_rmapi_lock(|| {
+            match (&mut *file).ioctl(
+                &Environment::PROPRIETARY_BUILD,
+                &mut backend,
+                command,
+                slice,
+                mm_same,
+                other,
+            ) {
+                Ok(rc) => rc,
+                Err(_) => EOPNOTSUPP,
+            }
+        });
         ptr::write(diagnostic, backend.diagnostic);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
@@ -2403,6 +2619,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         if !valid(file) {
             return;
         }
+        with_rmapi_lock(|| release_file(file));
+    }
+}
+
+/// [`nv_rs_uvm_file_release`] under [`with_rmapi_lock`].
+unsafe fn release_file(file: *mut UvmFile) {
+    unsafe {
         let owner = file as usize;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend {
@@ -2437,12 +2660,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
 /// Caller holds `nv_rs_rmapi_node_lock` followed by `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
-    drain_deferred_tlb_and_frees(true);
     unsafe {
-        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-        let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-        let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
-        retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
+        with_rmapi_lock(|| {
+            drain_deferred_tlb_and_frees(true);
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+            let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
+            retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
+        })
     }
 }
 
@@ -2480,6 +2705,36 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
     }
 }
 
+/// The kernel-side video memory of `gpu_id` goes (GA10x `end`): every tree with tables in it stops writing,
+/// freeing and mapping them, so no later write lands in a page a new allocator handed out, and maps fail. Stock does not
+/// move page tables on suspend because RM keeps video memory (580.178.04 uvm_global.c:272-408); here GSP-RM boots cold
+/// with a new allocator, so the tree takes stock's lost-GPU path: leave the tables in place (uvm_mmu.c:1205-1216) and
+/// fail what comes after.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock` (`nv_rs_uvm_vid_area_ending`), before the
+/// allocator and its BAR1 window go.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
+    unsafe { lose_vid_area((*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice(), gpu_id) }
+}
+
+fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
+    for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
+        tree.vid = None;
+        tree.vid_lost = true;
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_gsp::note(
+            ptr::null_mut(),
+            b"UVM page tables lost with the GPU's video memory (gpu, root)\0",
+            u64::from(gpu_id),
+            tree.root_phys,
+            0,
+            0,
+        );
+    }
+}
+
 /// Releases all dynamically allocated UVM kernel slabs on module unload.
 ///
 /// # Safety
@@ -2487,6 +2742,11 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
 /// in that order after joining PCI retirement and stopping UVM fault polling.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
+    unsafe { with_rmapi_lock(|| cleanup()) }
+}
+
+/// [`nv_rs_uvm_node_cleanup`] under [`with_rmapi_lock`].
+unsafe fn cleanup() {
     unsafe {
         crate::uvm_interface_ffi::clear_iface_storage();
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
@@ -2593,7 +2853,7 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             add_reference(&mut pools, index, &mut tree);
 
-            tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+            tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
             assert_eq!(tree.token, 0x100_0000_0001);
             assert_eq!(tree.hold, TreeHold::PendingUnset);
             assert!(!takes_owner_mappings(&tree, 1));
@@ -2617,8 +2877,8 @@ mod tests {
                         unsets += 1;
                         status::BUSY_RETRY
                     },
-                    |space, gpu, root| {
-                        assert_eq!((space, gpu, root), (9, 3, 0x8000));
+                    |space, gpu, root, sysmem| {
+                        assert_eq!((space, gpu, root, sysmem), (9, 3, 0x8000, true));
                         true
                     },
                     |_, _| unreachable!(),
@@ -2635,8 +2895,8 @@ mod tests {
                         unsets += 1;
                         status::OK
                     },
-                    |space, gpu, root| {
-                        assert_eq!((space, gpu, root), (9, 3, 0x8000));
+                    |space, gpu, root, sysmem| {
+                        assert_eq!((space, gpu, root, sysmem), (9, 3, 0x8000, true));
                         false
                     },
                     |gpu, root| {
@@ -2651,7 +2911,7 @@ mod tests {
             assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
             assert_eq!(
                 tree.retry_failed_removal(
-                    &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _| unreachable!(), |_, _| Ok(()),
+                    &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| Ok(()),
                 ),
                 Ok(()),
             );
@@ -2680,7 +2940,7 @@ mod tests {
             Err(TIMEOUT)
         };
 
-        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, invalidate);
+        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, invalidate);
         assert_eq!(tree.hold, TreeHold::PendingInvalidation);
         assert_eq!(tree.retry_detached_invalidation(&mut pools, invalidate), Err(TIMEOUT));
         assert!(tree.active);
@@ -2706,12 +2966,12 @@ mod tests {
         let root = tree.root_phys;
         tree.gsp_backed = true;
         let current = |_| Some((9, None));
-        tree.finish_va_space_removal(status::INVALID_STATE, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(status::INVALID_STATE, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
 
         for unrelated in [None, Some((10, None))] {
             assert_eq!(
                 tree.retry_failed_removal(
-                    &mut pools, |_| unrelated, |_| unreachable!(), |_, _, _| unreachable!(), |_, _| unreachable!(),
+                    &mut pools, |_| unrelated, |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
                 ),
                 Err(status::BUSY_RETRY),
             );
@@ -2723,7 +2983,7 @@ mod tests {
             &mut pools, current, |token| {
                 assert_eq!(token, 1);
                 status::INVALID_STATE
-            }, |_, _, _| unreachable!(), |_, _| unreachable!(),
+            }, |_, _, _, _| unreachable!(), |_, _| unreachable!(),
         ), Err(status::INVALID_STATE));
         assert_eq!(tree.hold, TreeHold::PendingUnset);
         assert!(tree.active);
@@ -2733,14 +2993,14 @@ mod tests {
             &mut pools, current, |token| {
                 assert_eq!(token, 1);
                 status::OK
-            }, |_, _, _| true, |_, _| unreachable!(),
+            }, |_, _, _, _| true, |_, _| unreachable!(),
         ), Err(status::BUSY_RETRY));
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
         assert!(tree.active);
         assert_eq!(tree.pages.len(), 1);
 
         assert_eq!(tree.retry_failed_removal(
-            &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _| false, |gpu, address| {
+            &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| false, |gpu, address| {
                 assert_eq!((gpu, address), (3, root));
                 Ok(())
             },
@@ -2761,8 +3021,8 @@ mod tests {
         tree.root_phys = 0x8000;
         assert_eq!(tree.alloc_page(0), Some(0));
 
-        let uses_root = |id, gpu, root| {
-            assert_eq!((id, gpu, root), (9, 3, 0x8000));
+        let uses_root = |id, gpu, root, sysmem| {
+            assert_eq!((id, gpu, root, sysmem), (9, 3, 0x8000, true));
             true
         };
         tree.finish_va_space_removal(status::OK, &mut pools, uses_root, |_, _| unreachable!());
@@ -2778,7 +3038,7 @@ mod tests {
         assert_eq!(tree.pages.len(), 1);
         assert_eq!(
             tree.retry_failed_removal(
-                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _| false, |gpu, root| {
+                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| false, |gpu, root| {
                     assert_eq!((gpu, root), (3, 0x8000));
                     Ok(())
                 },
@@ -2807,7 +3067,7 @@ mod tests {
         tree.root_phys = ROOT;
         assert_eq!(tree.alloc_page(0), Some(0));
         add_reference(&mut pools, index, &mut tree);
-        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
         assert!(tree.close_owner(&mut pools, |_, _| unreachable!()));
         assert_eq!(tree.owner, KEPT_OWNER);
         pools.release_file_pools(1);
@@ -2837,8 +3097,8 @@ mod tests {
                             unsets += 1;
                             status::OK
                         },
-                        |id, gpu, root| {
-                            assert_eq!((id, gpu, root), (9, 3, ROOT));
+                        |id, gpu, root, sysmem| {
+                            assert_eq!((id, gpu, root, sysmem), (9, 3, ROOT, true));
                             in_use
                         },
                         |gpu, root| {
@@ -2861,6 +3121,56 @@ mod tests {
     }
 
     #[test]
+    fn page_tables_fall_back_to_system_memory_without_ga10x_video_memory() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.gpu_id = 7;
+        let root = unsafe { with_rmapi_lock(|| tree.alloc_page(0)) };
+        assert_eq!(root, Some(0));
+        let page = tree.pages.as_slice()[0];
+        assert!(!page.vid() && !page.cpu.is_null());
+        assert!(!tree.root_vid());
+        assert_eq!(tree.pde(page.phys, page.vid()), mmu_v2::make_single_pde(page.phys, false));
+        tree.destroy(&mut pools);
+    }
+
+    #[test]
+    fn pending_unset_matches_the_root_aperture() {
+        const TOKEN: u64 = 0x100_0000_0001;
+        const ROOT: u64 = 0x8000;
+        for (root_vid, sysmem, unset) in [(true, false, 1), (true, true, 0), (false, true, 1), (false, false, 0)] {
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.token = TOKEN;
+            tree.rm_space_id = 9;
+            tree.gpu_id = 3;
+            tree.root_phys = ROOT;
+            tree.gsp_backed = true;
+            tree.hold = TreeHold::PendingUnset;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            tree.pages.as_mut_slice()[0].vid_gen = u32::from(root_vid);
+            let mut unsets = 0;
+            assert_eq!(
+                tree.retry_failed_removal(
+                    &mut pools,
+                    |_| Some((9, Some(PageDir { address: ROOT, entries: 512, sysmem }))),
+                    |_| {
+                        unsets += 1;
+                        status::OK
+                    },
+                    |_, _, _, _| true,
+                    |_, _| unreachable!(),
+                ),
+                Err(status::BUSY_RETRY)
+            );
+            assert_eq!(unsets, unset, "root_vid {root_vid} sysmem {sysmem}");
+            tree.pages.as_mut_slice()[0].vid_gen = 0;
+            tree.destroy(&mut pools);
+        }
+    }
+
+    #[test]
     fn confirmed_invalidation_retires_tree_during_va_space_removal() {
         let mut pools = SemaphorePoolTable::new();
         assert_eq!(pools.alloc(1, PAGE_4K, PAGE_4K), status::OK);
@@ -2871,7 +3181,7 @@ mod tests {
         assert_eq!(tree.alloc_page(0), Some(0));
         add_reference(&mut pools, index, &mut tree);
 
-        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Ok(()));
+        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Ok(()));
         assert!(!tree.active);
         assert_eq!(pools.pools.as_slice()[index].tree_refs, 0);
         assert_eq!(pools.release_pool(index, &mut [], |_, _| unreachable!()), Ok(()));
@@ -2894,7 +3204,7 @@ mod tests {
             tree.root_phys = 0x8000;
             assert_eq!(tree.alloc_page(0), Some(0));
             add_reference(&mut pools, index, &mut tree);
-            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Err(TIMEOUT));
+            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Err(TIMEOUT));
 
             assert_eq!(tree.close_owner(&mut pools, |gpu, root| {
                 assert_eq!((gpu, root), (3, 0x8000));
@@ -2931,7 +3241,7 @@ mod tests {
             tree.active = true;
             tree.root_phys = (index as u64 + 1) * PAGE_4K;
             add_reference(&mut pools, pool, &mut tree);
-            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Err(status::BUSY_RETRY));
+            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Err(status::BUSY_RETRY));
             tree
         });
         pools.release_file_pools(1);
@@ -2990,7 +3300,7 @@ mod tests {
                 Err(TIMEOUT),
             );
         }
-        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Err(TIMEOUT));
+        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Err(TIMEOUT));
         assert_eq!(tree.token, 0);
         assert!(!takes_owner_mappings(&tree, owner));
 
@@ -3071,5 +3381,394 @@ mod tests {
         assert!(!trees[0].active);
         assert!(live_pools(&pools).is_empty());
         pools.pools.clear_and_free();
+    }
+
+    /// The GA10x kernel-side video memory allocator ([`crate::gsp_route::uvm_pt_alloc`] and its siblings) over
+    /// `tables` 4 KiB tables at [`fake_vid_mem::BASE`], with the same half-area rule. Absent until
+    /// [`fake_vid_mem::install`], as on a GPU that has none.
+    pub(super) mod fake_vid_mem {
+        use std::cell::RefCell;
+        use std::vec::Vec;
+
+        pub(crate) const BASE: u64 = 0x17_b0a0_0000;
+        const WORDS: usize = 512;
+
+        pub(crate) struct Fake {
+            gpu: u32,
+            pub(crate) generation: u32,
+            pub(crate) used: Vec<bool>,
+            pub(crate) words: Vec<u64>,
+            pub(crate) frees: Vec<u64>,
+            pub(crate) fail_writes: bool,
+        }
+
+        std::thread_local! {
+            static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
+        }
+
+        /// The allocator; removed when dropped.
+        pub(crate) struct Installed;
+
+        impl Drop for Installed {
+            fn drop(&mut self) {
+                FAKE.with(|fake| *fake.borrow_mut() = None);
+            }
+        }
+
+        pub(crate) fn install(gpu: u32, generation: u32, tables: usize) -> Installed {
+            let fake = Fake {
+                gpu,
+                generation,
+                used: std::vec![false; tables],
+                words: std::vec![0; tables * WORDS],
+                frees: Vec::new(),
+                fail_writes: false,
+            };
+            FAKE.with(|slot| *slot.borrow_mut() = Some(fake));
+            Installed
+        }
+
+        pub(crate) fn with<T>(f: impl FnOnce(&mut Fake) -> T) -> T {
+            FAKE.with(|fake| f(fake.borrow_mut().as_mut().unwrap()))
+        }
+
+        /// The entry at FB address `pa`.
+        pub(crate) fn rd64(pa: u64) -> u64 {
+            with(|fake| fake.words[((pa - BASE) / 8) as usize])
+        }
+
+        fn on<T>(gpu: u32, f: impl FnOnce(&mut Fake) -> Option<T>) -> Option<T> {
+            FAKE.with(|fake| fake.borrow_mut().as_mut().filter(|fake| fake.gpu == gpu).and_then(f))
+        }
+
+        /// The BAR1 window of a tree: it reaches whatever fake memory is installed for `gpu` now, as the real one
+        /// would reach a new allocator's pages after a re-init.
+        #[derive(Clone, Copy)]
+        pub(crate) struct PtWindow {
+            gpu: u32,
+        }
+
+        pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
+            assert!(super::super::rmapi_lock_held(), "allocator read without the RM API lock");
+            on(gpu, |fake| {
+                let used = fake.used.iter().filter(|&&used| used).count() as u64 * 0x1000;
+                let area = fake.used.len() as u64 * 0x1000;
+                if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, true, used, area) {
+                    return None;
+                }
+                let index = fake.used.iter().position(|&used| !used)?;
+                fake.used[index] = true;
+                fake.words[index * WORDS..][..WORDS].fill(0);
+                Some((BASE + index as u64 * 0x1000, fake.generation, PtWindow { gpu }))
+            })
+        }
+
+        pub(crate) fn uvm_pt_generation(gpu: u32) -> Option<u32> {
+            assert!(super::super::rmapi_lock_held(), "allocator read without the RM API lock");
+            on(gpu, |fake| Some(fake.generation))
+        }
+
+        pub(crate) fn uvm_pt_free(gpu: u32, pa: u64) {
+            assert!(super::super::rmapi_lock_held(), "allocator read without the RM API lock");
+            on(gpu, |fake| {
+                fake.used[((pa - BASE) >> 12) as usize] = false;
+                fake.frees.push(pa);
+                Some(())
+            });
+        }
+
+        pub(crate) fn uvm_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
+            on(window.gpu, |fake| {
+                let word = usize::try_from(pa.checked_sub(BASE)? / 8).ok().filter(|&word| word < fake.words.len())?;
+                (!fake.fail_writes).then(|| fake.words[word] = v)
+            })
+            .is_some()
+        }
+    }
+
+    /// A tree of `gpu` with its root made under the RM API lock.
+    fn tree_with_root(gpu: u32) -> SysmemPageTree {
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.token = 1;
+        tree.gpu_id = gpu;
+        assert_eq!(unsafe { with_rmapi_lock(|| tree.alloc_page(0)) }, Some(0));
+        tree.root_phys = tree.pages.as_slice()[0].phys;
+        tree
+    }
+
+    /// The PDE under `slot` of directory `parent` (a PD0 slot keeps it in its upper 8 bytes).
+    fn pde_of(tree: &SysmemPageTree, parent: usize, slot: usize) -> u64 {
+        let page = tree.pages.as_slice()[parent];
+        let offset = if page.level == 3 { slot * 16 + 8 } else { slot * 8 };
+        if page.vid() {
+            fake_vid_mem::rd64(page.phys + offset as u64)
+        } else {
+            unsafe { *page.cpu.cast::<u64>().add(offset / 8) }
+        }
+    }
+
+    #[test]
+    fn video_memory_page_tables_fall_back_to_system_memory_at_half_the_area() {
+        const GPU: u32 = 7;
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        assert!(tree.root_vid());
+        let mapped = unsafe {
+            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+        };
+        assert!(mapped);
+        // Root and the next three tables fill half the area; the PTE table is the fallback.
+        let vid: std::vec::Vec<bool> = tree.pages.iter().map(PtPage::vid).collect();
+        assert_eq!(vid, [true, true, true, true, false]);
+        let mut links = 0;
+        for parent in 0..tree.pages.len() {
+            for (slot, &child) in tree.children(parent).iter().enumerate().filter(|(_, child)| **child != 0) {
+                let child = tree.pages.as_slice()[child as usize];
+                let pde = pde_of(&tree, parent, slot);
+                let aperture = if child.vid() {
+                    mmu_v2::PDE_APERTURE_VIDEO_MEMORY
+                } else {
+                    mmu_v2::PDE_APERTURE_SYSTEM_COHERENT_MEMORY
+                };
+                assert_eq!(pde & (3 << 1), aperture, "parent {parent} slot {slot}");
+                assert_eq!(pde, mmu_v2::make_single_pde(child.phys, child.vid()));
+                links += 1;
+            }
+        }
+        assert_eq!(links, 4);
+        let tables: std::vec::Vec<u64> = tree.pages.iter().filter(|page| page.vid()).map(|page| page.phys).collect();
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        fake_vid_mem::with(|fake| {
+            assert_eq!(fake.frees, tables);
+            assert!(fake.used.iter().all(|&used| !used));
+        });
+    }
+
+    const SENTINEL: u64 = 0x5e47_1e1a_5e47_1e1a;
+
+    #[test]
+    fn tables_lost_with_the_allocator_are_not_written_into_its_successor() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        const VA2: u64 = VA + (1 << 38);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = {
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut tree = tree_with_root(GPU);
+            let mapped = unsafe {
+                with_rmapi_lock(|| tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            };
+            assert!(mapped && tree.pages.iter().all(PtPage::vid));
+            // An `.mmap` mapping: its new tables are in system memory, under the video memory ones.
+            assert!(tree.map_page_4k(VA2, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+            // GA10x `end`, under the node lock and then the UVM lock, before `mem.fini`.
+            unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
+            tree
+        };
+        // Resume: a new allocator hands the same pages to someone else.
+        let _vid = fake_vid_mem::install(GPU, 2, 16);
+        fake_vid_mem::with(|fake| fake.words.fill(SENTINEL));
+        let map = |tree: &mut SysmemPageTree, va| tree.map_page_4k(va, 0x1234_6000, false, Protection::ReadWriteAtomic, false);
+        assert!(!map(&mut tree, VA + PAGE_4K));
+        // Its tables are all there in system memory, but the GPU walks a lost root.
+        assert!(!map(&mut tree, VA2 + PAGE_4K));
+        assert!(tree.write_pte_2m(VA2 + PAGE_2M, 1) == HugeMapResult::NoMemory);
+        assert!(!unsafe { with_rmapi_lock(|| map(&mut tree, VA + 2 * PAGE_4K)) });
+        tree.unmap_page_4k(VA);
+        tree.unmap_range(VA, PAGE_2M);
+        unsafe { with_rmapi_lock(|| tree.unmap_page_4k(VA)) };
+        assert!(!tree.write64(0, 0, 0));
+        fake_vid_mem::with(|fake| assert!(fake.words.iter().all(|&word| word == SENTINEL)));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        fake_vid_mem::with(|fake| {
+            assert!(fake.frees.is_empty());
+            assert!(fake.words.iter().all(|&word| word == SENTINEL));
+        });
+    }
+
+    #[test]
+    fn write_to_a_table_of_an_earlier_allocator_is_refused_under_the_lock() {
+        const GPU: u32 = 7;
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        fake_vid_mem::with(|fake| {
+            fake.generation = 2;
+            fake.words.fill(SENTINEL);
+        });
+        assert!(!unsafe { with_rmapi_lock(|| tree.write64(0, 0, 0)) });
+        // A table from the new allocator moves the tree's area on; the root stays refused without the lock too.
+        let mapped = unsafe {
+            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+        };
+        assert!(!mapped && tree.vid.is_some_and(|area| area.generation == 2));
+        assert!(!tree.write64(0, 0, 0));
+        fake_vid_mem::with(|fake| assert!(fake.words[..512].iter().all(|&word| word == SENTINEL)));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn mmap_path_maps_under_a_video_memory_root_without_the_rmapi_lock() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        // `.mmap` holds only the UVM lock: the fake asserts if GA10x allocator state is read.
+        assert!(tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+        let vid: std::vec::Vec<bool> = tree.pages.iter().map(PtPage::vid).collect();
+        assert_eq!(vid, [true, false, false, false, false]);
+        let (i3, ..) = tree.indices(VA);
+        let child = tree.pages.as_slice()[tree.find_child(0, i3).unwrap()];
+        assert_eq!(pde_of(&tree, 0, usize::from(i3)), mmu_v2::make_single_pde(child.phys, false));
+        assert_ne!(read_pte(&tree, VA), 0);
+        // `vm_ops->close`
+        tree.unmap_range(VA, PAGE_4K);
+        assert_eq!(read_pte(&tree, VA), 0);
+        let root = tree.root_phys;
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        fake_vid_mem::with(|fake| assert_eq!(fake.frees, [root]));
+    }
+
+    #[test]
+    fn video_memory_page_table_of_an_earlier_allocator_is_left_not_freed() {
+        const GPU: u32 = 7;
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        assert!(tree.root_vid());
+        // The GPU's allocator was torn down and made again: the table is not its.
+        fake_vid_mem::with(|fake| {
+            fake.generation = 2;
+            fake.used.fill(false);
+        });
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert!(!tree.active);
+        fake_vid_mem::with(|fake| assert!(fake.frees.is_empty()));
+    }
+
+    #[test]
+    fn video_memory_page_table_is_not_freed_without_the_rmapi_lock() {
+        const GPU: u32 = 7;
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        assert!(tree.root_vid());
+        tree.destroy(&mut pools);
+        assert!(!tree.active);
+        fake_vid_mem::with(|fake| assert!(fake.frees.is_empty() && fake.used[0]));
+    }
+
+    #[test]
+    fn dropped_video_memory_page_table_write_fails_the_mapping() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let failures = PT_WRITE_FAILURES.load(core::sync::atomic::Ordering::Relaxed);
+        assert!(!tree.write64(0, 0x1000, 1));
+        assert!(!tree.write64(9, 0, 1));
+        fake_vid_mem::with(|fake| fake.fail_writes = true);
+        let map = |tree: &mut SysmemPageTree| unsafe {
+            with_rmapi_lock(|| tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+        };
+        assert!(!map(&mut tree));
+        assert!(PT_WRITE_FAILURES.load(core::sync::atomic::Ordering::Relaxed) >= failures + 3);
+        // The table whose PDE did not land is unlinked, so the next walk links one again.
+        assert!(tree.children(0).iter().all(|&child| child == 0));
+        fake_vid_mem::with(|fake| fake.fail_writes = false);
+        assert!(map(&mut tree));
+        let (i3, ..) = tree.indices(VA);
+        let child = tree.find_child(0, i3).unwrap();
+        let child_phys = tree.pages.as_slice()[child].phys;
+        assert_eq!(pde_of(&tree, 0, usize::from(i3)), mmu_v2::make_single_pde(child_phys, true));
+        // Every table is there and in video memory: only the PTE write is left to fail.
+        assert!(tree.pages.iter().all(PtPage::vid));
+        fake_vid_mem::with(|fake| fake.fail_writes = true);
+        assert!(!map(&mut tree));
+        fake_vid_mem::with(|fake| fake.fail_writes = false);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn video_memory_root_another_handle_of_the_space_holds_is_not_freed() {
+        use nv_rs_abi::{CardInfo, Wire};
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            gpu::{Bound, GpuFacts},
+            memory::NoOs,
+            server::{Caller, ObjectRef, Objects, Scope},
+            system::Gpu,
+            vaspace::FLAG_EXTERNALLY_OWNED,
+        };
+        const GPU: u32 = 0x0300;
+        let (client, dev, vas, alias) = (1u32, 2u32, 3u32, 4u32);
+        let _engines = crate::rmapi_node::lock_test_engine_pool();
+        let rm = crate::rmapi_node::test_rmapi_node();
+        let space_id = {
+            let node = unsafe { &mut *rm.node };
+            let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
+            card.gpu_id = GPU;
+            let facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0));
+            node.gpus.add(Gpu { card, extra: 0, excluded: false, attached: None, facts, opens: 0 }).unwrap();
+            node.gpus.open(0).unwrap();
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut NoOs,
+                engine: &mut NoEngine,
+                nested: &mut [],
+            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let mut construct = |parent, handle, class, params: &mut [u8]| {
+                let object = ObjectRef { client, handle, parent, class, internal_class: class };
+                let resource = nv_rs_core::resources::lookup(class).unwrap();
+                assert_eq!(bound.construct(&object, resource, params, &scope), status::OK);
+            };
+            construct(client, dev, 0x80, &mut [0; 0x38]);
+            let mut params = [0; 0x38];
+            params[4..8].copy_from_slice(&FLAG_EXTERNALLY_OWNED.to_le_bytes());
+            construct(dev, vas, 0x90f1, &mut params);
+            assert_eq!(node.classes.dup_space(client, vas, client, alias), status::OK);
+            node.classes.space_id_of(client, vas)
+        };
+        assert_ne!(space_id, 0);
+
+        let _vid = fake_vid_mem::install(GPU, 1, 8);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        tree.rm_space_id = space_id;
+        assert!(tree.root_vid());
+        let root = PageDir { address: tree.root_phys, entries: 512, sysmem: false };
+        let set = |dir| unsafe { (*rm.node).classes.set_page_directory(client, alias, dir) };
+        assert_eq!(set(Some(root)), status::OK);
+
+        unsafe {
+            with_rmapi_lock(|| tree.finish_va_space_removal(status::OK, &mut pools, rm_root_in_use, |_, _| Ok(())))
+        };
+        assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
+        let retry = |tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable| unsafe {
+            with_rmapi_lock(|| {
+                tree.retry_failed_removal(pools, |_| unreachable!(), |_| unreachable!(), rm_root_in_use, |gpu, address| {
+                    assert_eq!((gpu, address), (GPU, root.address));
+                    Ok(())
+                })
+            })
+        };
+        assert_eq!(retry(&mut tree, &mut pools), Err(status::BUSY_RETRY));
+        assert!(tree.active);
+        assert_eq!(tree.pages.len(), 1);
+        fake_vid_mem::with(|fake| assert!(fake.frees.is_empty()));
+
+        assert_eq!(set(None), status::OK);
+        assert_eq!(retry(&mut tree, &mut pools), Ok(()));
+        assert!(!tree.active);
+        fake_vid_mem::with(|fake| assert_eq!(fake.frees, [root.address]));
     }
 }
