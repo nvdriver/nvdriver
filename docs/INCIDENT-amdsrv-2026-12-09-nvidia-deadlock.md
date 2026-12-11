@@ -40,9 +40,9 @@ INFO: task nv_queue:2466 blocked for more than 245 seconds.
   ? kthread+0xef/0x120
 ```
 
-**Lock-order inversion**: `nv_queue` acquires a raw spinlock
-(`_raw_spin_lock_irqsave`) and then blocks on a semaphore/mutex
-(`os_acquire_mutex` -> `down`). Meanwhile every other caller of the same mutex
+**Hypothesis: a lock-order inversion.** `nv_queue` is shown acquiring a raw
+spinlock (`_raw_spin_lock_irqsave`) and then blocking on a semaphore/mutex
+(`os_acquire_mutex` -> `down`), while every other caller of the same mutex
 blocks behind it:
 
 ```
@@ -55,6 +55,15 @@ INFO: task zonos3-server:488212 blocked for more than 122 seconds.
 Note the second stack: it is in `nvidia_close`, i.e. **closing** the device
 triggers the deadlock. The 470 driver cannot complete a close once the work
 queue is stuck.
+
+**What the stack does and does not establish.** It shows `nv_queue` blocked in
+`down` and shows other threads blocked behind the same mutex, and it shows a
+spinlock acquisition immediately above the block. It does **not** show that
+the blocked thread still *holds* that spinlock -- the spinlock frame is
+marked uncertain -- and it does not establish a reverse lock order from
+another thread. So the inversion is the most plausible reading of the trace,
+not a proven one: a definitive diagnosis needs evidence of lock ownership and
+of the acquisition order on both sides.
 
 State after the deadlock:
 
@@ -116,15 +125,30 @@ Options, in order of preference:
 2. **Probe the entry points and the feature bit, never the behaviour.** Check
    `VK_FEATURE_TIMELINE_SEMAPHORE` *and* the presence of the device-level entry
    points. No submit, no wait, no risk.
+   - **This is not sufficient on its own.** On the NVIDIA 470 driver both
+     checks *pass*: it advertises `VK_FEATURE_TIMELINE_SEMAPHORE` and it does
+     export the device-level entry points. A gate built only on those two
+     would therefore admit this very driver, and the next timeline submit
+     would reproduce the device loss and the close-path deadlock.
+   - The gate needs a **driver-identity exclusion ahead of the capability
+     checks**, so that this driver can never reach a timeline submit or wait
+     at all. The probes already select devices by PCI vendor and device id
+     (`0x10de` / `0x1184` for this card), so the same mechanism is
+     available: exclude the NVIDIA 470 driver by its PCI identity before
+     consulting the feature bit or the entry points.
 3. **Do the probe on a scratch queue with a fenced, bounded wait** so a
    mis-handled wait costs a timeout rather than a wedged GPU. Still risky: the
    submit itself is the poisoning step, and the driver deadlocks on *close*, not
    on the wait.
 
-**Conclusion: option 2 is the right fix.** The NVIDIA 470 Kepler driver must be
-treated as "timeline semaphores unusable" without ever issuing a timeline
-submit, which means the decision has to be made from capability information
-rather than from a behavioural test.
+**Conclusion: option 2, extended with a driver-identity exclusion, is the
+right fix.** The NVIDIA 470 Kepler driver must be treated as "timeline
+semaphores unusable" without ever issuing a timeline submit, which means the
+decision has to be made from capability information rather than from a
+behavioural test. On this driver the capability information alone is not
+enough -- it advertises the feature bit and exports the entry points -- so the
+driver must additionally be excluded by identity before those checks are
+consulted, and it must never reach a timeline submit or wait.
 
 Additional consideration for the NVIDIA case specifically: even with a correct
 gate, the 470 driver's `nvidia_close` path can deadlock, so any NVIDIA Vulkan

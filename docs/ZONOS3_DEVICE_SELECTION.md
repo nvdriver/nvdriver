@@ -12,11 +12,24 @@ runs the workload correctly and quickly:
 |---|---|---|---|
 | CPU baseline | RTF 2.26 | flat | yes |
 | **AMD Kaveri / RADV** | **RTF ~0.75 end-to-end, 1.71-2.09 s per warmup decode** | **flat** | **yes** |
-| GTX 770 / NVIDIA 470 | 5.11 s, 7.11 s, 9.11 s, 11.12 s | +2.00 s/iteration | no, segfaults |
+| GTX 770 / NVIDIA 470 | 5.11 s, 7.11 s, 9.11 s, 11.12 s | +2.00 s/iteration | no, segfaults (unexplained) |
 | GTX 770 / Mesa NVK | 31.7 s | flat | yes, but 15x slower than the Kaveri |
 
-The GTX 770's proprietary Vulkan path is **wrong**, not merely slow: it drops
-compute dispatches while reporting success (`KEPLER_VULKAN_ROOTCAUSE.md`).
+**Correction (2026-12-11).** An earlier version of this document said the
+GTX 770's proprietary Vulkan path is "**wrong**, not merely slow: it drops
+compute dispatches while reporting success". That was an artifact of the
+probes, which reused a signalled fence without resetting it, so the host
+readback raced the dispatch. With the fence reset and the submit and wait
+results checked, the proprietary driver's simple Vulkan compute path is
+**correct** — 10/10 in both probes (`KEPLER_VULKAN_ROOTCAUSE.md`).
+
+What is still observed is that the proprietary path **segfaults** the ZONOS3
+server during the ZAC decode, with a `dmesg` segfault in
+`libc`/`libGLX_nvidia`, and that the timeline-semaphore path can deadlock the
+host. The crash is in a different code path from the storage-buffer dispatch
+the probes exercise, so the corrected probes neither confirm nor refute it,
+and the mechanism is still open.
+
 NVK on the same card is correct but slow, because Kepler has 32-wide subgroups
 and 48 KiB of shared memory against the Kaveri's 64 and 64 KiB, which is what
 ggml's flash-attention tuning branches on.
@@ -83,10 +96,20 @@ size_t tmp;
 while (ss >> tmp) { ... }
 ```
 
-Passing a PCI id directly parses no integers, leaves the device list empty and
-silently falls back to the CPU backend. That was measured: `backend = CPU` and
-the decode slowed from 2.11 s to 7.09 s. Hence the id is resolved to an index
-before ggml sees it.
+Passing a PCI id directly does **not** parse no integers. `operator>>` for an
+unsigned type stops at the first character it cannot use, so on `"10de:1184"`
+it consumes the leading `10` and then fails on the colon: the device list
+ends up holding the single, non-existent **index 10**, not an empty list. No
+device matches, so the loader falls back to the CPU backend. That was
+measured: `backend = CPU` and the decode slowed from 2.11 s to 7.09 s. Hence
+the id is resolved to an index before ggml sees it.
+
+```cpp
+// "10de:1184" -> one parsed value: 10, then the stream fails on ':'.
+std::stringstream ss("10de:1184");
+size_t tmp;
+while (ss >> tmp) { /* tmp == 10 */ }
+```
 
 ### Verification
 
@@ -101,17 +124,35 @@ flat at 2.07, 2.07, 2.08, 2.12 s.
 
 ### Using the 770 deliberately
 
-`./run-remote.sh --gtx770` selects `10de:1184` (the NVIDIA proprietary path,
-which segfaults) and `--kav` selects `1002:1313`. The 770's Vulkan path is only
-usable through NVK, and only if the proprietary NVIDIA ICD is out of the way:
+`./run-remote.sh --gtx770` selects `10de:1184` and `--kav` selects
+`1002:1313`.
+
+Running the 770 through **NVK** needs two things, and both are required --
+disabling the proprietary ICD alone is not enough, because the proprietary
+kernel modules still own the card and the loader would still offer its ICD:
 
 ```sh
-sudo mv /usr/share/vulkan/icd.d/nvidia_icd.json /usr/share/vulkan/icd.d/nvidia_icd.json.disabled
-VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json ./run-remote.sh --gtx770
+# 1. Let nouveau own the card: the nvidia modules must not claim it.
+sudo modprobe -r nvidia_uvm nvidia_modeset nvidia_drm nvidia
+
+# 2. nouveau's dependencies must be loaded first on this kernel, or insmod
+#    nouveau fails with "Unknown symbol in module".
+sudo modprobe drm_gpuvm
+sudo modprobe mxm-wmi
+sudo insmod "$(modinfo -F filename nouveau)"   # modprobe nouveau fails on this host
+
+# 3. Use NVK rather than the proprietary ICD.
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json
+./run-remote.sh --gtx770
 ```
 
+`modprobe nouveau` fails on this host with
+`could not find module by name='off'`; that is a kmod alias-expansion quirk
+unrelated to nouveau, and `insmod` with the real path works.
+
 Note that nouveau takes over the console framebuffer, so it cannot be unloaded
-without a reboot.
+without a reboot. Plan the switch accordingly; the full procedure is in
+`KEPLER_NVK_SWITCH.md`.
 
 ## Final host state
 

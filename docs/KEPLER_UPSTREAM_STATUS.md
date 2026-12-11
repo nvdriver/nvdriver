@@ -99,9 +99,11 @@ Real interest, with **people offering test hardware**:
 - `spotuser`: older Apple iMacs (2011, self-upgraded MXM cards).
 
 This matches the argument in this investigation: **nouveau/NVK is correct but
-leaves performance on the table**, and the 470 proprietary driver is fast but
-wrong (it drops Vulkan compute dispatches — see
-`KEPLER_VULKAN_ROOTCAUSE.md`).
+leaves performance on the table** (31.7 s per decode against the Kaveri's
+1.71-2.09 s). The 470 proprietary driver is faster and its simple Vulkan
+compute path is correct, but its ZAC decode path degrades by 2 s per iteration
+and then segfaults, and its timeline-semaphore path can deadlock the host — see
+`KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require
 
@@ -150,8 +152,9 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    - a GTX 770 (`GK104`, `10de:1184`) on `192.168.4.5` as a live test card,
    - the 470.256.02 module extracted and REA-parsed,
    - a measured characterisation of the proprietary driver's defects
-     (dispatch drop, timeline-semaphore failure, 2 s timeout, close-path
-     deadlock) that a clean-room implementation must not inherit,
+     (ZAC decode segfault, timeline-semaphore failure, 2 s per-iteration
+     degradation, close-path deadlock) that a clean-room implementation must
+     not inherit,
    - a working AMD fallback (RADV Kaveri, Vulkan 1.3) so the card can stay in
      production use while the Kepler work proceeds.
 4. **Do not wait for Kepler to run ZONOS3.** The AMD Kaveri is faster and
