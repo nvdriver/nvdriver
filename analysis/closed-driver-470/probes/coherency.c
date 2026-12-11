@@ -108,6 +108,7 @@ int main(int argc, char **argv) {
   PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
   PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
   PFN_vkCreateFence ccf = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+  PFN_vkResetFences crf = (PFN_vkResetFences)gdpa(dev, "vkResetFences");
   PFN_vkWaitForFences wwf = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
   PFN_vkGetDeviceQueue gdq = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
   PFN_vkCmdBindPipeline cbp = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
@@ -182,6 +183,7 @@ int main(int argc, char **argv) {
 
   printf("\n=== %d cycles: classify each failure ===\n", iters);
   int ok = 0, dispatch_missing = 0, host_to_dev = 0, dev_to_host = 0;
+  int submit_failed = 0, wait_failed = 0;
   for (int it = 0; it < iters; it++) {
     host[0] = INPUT;
     host[1] = 0;
@@ -195,6 +197,12 @@ int main(int argc, char **argv) {
       fmmr(dev, 1, &range);
     }
 
+    /* The fence is reused across iterations, so it must be reset to the
+     * unsignaled state before every submit: Vulkan requires the fence passed
+     * to vkQueueSubmit to be unsignaled, and a wait on an already-signaled
+     * fence returns immediately, which would let the readback race the
+     * dispatch. */
+    crf(dev, 1, &fence);
     bcb(cb, &cbbi);
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
@@ -202,8 +210,8 @@ int main(int argc, char **argv) {
     ecb(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    qs(queue, 1, &si, fence);
-    wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+    VkResult res_qs = qs(queue, 1, &si, fence);
+    VkResult res_wait = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
 
     if (immr) {
       VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
@@ -212,7 +220,21 @@ int main(int argc, char **argv) {
     }
 
     const char *verdict;
-    if (host[2] != MARKER) {
+    if (res_qs != VK_SUCCESS) {
+      /* The submission itself failed: nothing was dispatched, and this is a
+       * different fault from the GPU silently ignoring the work. */
+      verdict = "SUBMIT FAILED";
+      submit_failed++;
+    } else if (res_wait != VK_SUCCESS) {
+      verdict = "WAIT FAILED";
+      wait_failed++;
+    } else if (host[1] == INPUT + 1 && host[2] != MARKER) {
+      /* The shader ran (it consumed the input) but the marker it wrote is not
+       * visible to the host: a device-to-host visibility failure, not a
+       * missing dispatch. */
+      verdict = "DEVICE->HOST broken (shader ran, marker not visible)";
+      dev_to_host++;
+    } else if (host[2] != MARKER) {
       verdict = "DISPATCH MISSING (GPU did not run the shader)";
       dispatch_missing++;
     } else if (host[1] != INPUT + 1) {
@@ -222,12 +244,13 @@ int main(int argc, char **argv) {
       verdict = "correct";
       ok++;
     }
-    printf("  iter %2d: v[0]=%08x v[1]=%08x v[2]=%08x -> %s\n",
-           it, host[0], host[1], host[2], verdict);
+    printf("  iter %2d: submit=0x%x wait=0x%x v[0]=%08x v[1]=%08x v[2]=%08x -> %s\n",
+           it, res_qs, res_wait, host[0], host[1], host[2], verdict);
     fflush(stdout);
   }
-  printf("\ncorrect=%d dispatch_missing=%d host_to_dev_broken=%d dev_to_host_broken=%d\n",
-         ok, dispatch_missing, host_to_dev, dev_to_host);
+  printf("\ncorrect=%d dispatch_missing=%d host_to_dev_broken=%d dev_to_host_broken=%d"
+         " submit_failed=%d wait_failed=%d\n",
+         ok, dispatch_missing, host_to_dev, dev_to_host, submit_failed, wait_failed);
   printf("DONE\n");
   return 0;
 }

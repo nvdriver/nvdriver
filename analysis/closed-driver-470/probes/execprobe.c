@@ -88,6 +88,7 @@ int main(int argc, char **argv) {
   PFN_vkEndCommandBuffer ecb = (PFN_vkEndCommandBuffer)gdpa(dev, "vkEndCommandBuffer");
   PFN_vkQueueSubmit qs = (PFN_vkQueueSubmit)gdpa(dev, "vkQueueSubmit");
   PFN_vkCreateFence ccf = (PFN_vkCreateFence)gdpa(dev, "vkCreateFence");
+  PFN_vkResetFences crf = (PFN_vkResetFences)gdpa(dev, "vkResetFences");
   PFN_vkWaitForFences wwf = (PFN_vkWaitForFences)gdpa(dev, "vkWaitForFences");
   PFN_vkGetDeviceQueue gdq = (PFN_vkGetDeviceQueue)gdpa(dev, "vkGetDeviceQueue");
   PFN_vkCmdBindPipeline cbp = (PFN_vkCmdBindPipeline)gdpa(dev, "vkCmdBindPipeline");
@@ -172,6 +173,11 @@ int main(int argc, char **argv) {
     host[0] = N; host[1] = N;
     for (uint32_t i = 0; i < N; i++) host[i] = 0xdeadbeef;
 
+    /* The fence is reused, so it must be reset to the unsignaled state before
+     * every submit: Vulkan requires the fence passed to vkQueueSubmit to be
+     * unsignaled, and a wait on an already-signaled fence returns
+     * immediately, which would let the readback race the dispatch. */
+    crf(dev, 1, &fence);
     bcb(cb, &cbbi);
     cbp(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     cbds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, (uint32_t *)0);
@@ -179,7 +185,7 @@ int main(int argc, char **argv) {
     ecb(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    qs(queue, 1, &si, fence);
+    VkResult res_qs = qs(queue, 1, &si, fence);
     VkResult r = wwf(dev, 1, &fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
     double t1 = now_ms();
 
@@ -188,7 +194,7 @@ int main(int argc, char **argv) {
       uint32_t want = i * 3u + 7u;
       if (host[i] != want) { wrong = 1; break; }
     }
-    printf("  iter %2d: %8.2f ms fence=%d  result=%s\n", it, t1 - t0, r,
+    printf("  iter %2d: %8.2f ms submit=0x%x fence=%d  result=%s\n", it, t1 - t0, res_qs, r,
            wrong ? "WRONG (GPU did not execute!)" : "correct");
     fflush(stdout);
     if (wrong) bad++;

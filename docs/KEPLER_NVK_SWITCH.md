@@ -8,14 +8,18 @@ Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30).
 
 | Stack on the GTX 770 | Vulkan device | Compute correctness | ZONOS3 ZAC decode | Growth |
 |---|---|---|---|---|
-| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **4/10 correct, 6 dispatches silently dropped** | 5.11 s, 7.11 s, 9.11 s, 11.12 s | **+2.00 s/iteration** |
+| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **10/10 correct** (corrected probe) | 5.11 s, 7.11 s, 9.11 s, 11.12 s | **+2.00 s/iteration**, then segfaults |
 | **Mesa NVK 25.2.8 + nouveau** | `GeForce GTX 770 (NVK GK104)` | **12/12 correct** | 31.73 s, 31.74 s, 31.80 s, 31.81 s | **flat** |
 | AMD Kaveri / RADV (control) | `AMD Radeon R7 Graphics (RADV KAVERI)` | 8/8 correct | 2.11 s, 2.11 s, 2.13 s, 2.18 s | flat |
 
-The proprietary driver is not just slow on this card, it is **wrong**: it drops
-compute dispatches while reporting success. NVK on the same card, same host,
-same workload, is **correct and stable**. The +2 s per iteration is a symptom
-of wrong results, not a driver wait.
+The proprietary driver's simple Vulkan compute path is **correct** (the earlier
+"4/10, 6 dispatches silently dropped" result was a probe artifact -- it
+reused a signalled fence without resetting it, so the readback raced the
+dispatch; see `KEPLER_VULKAN_ROOTCAUSE.md`). What is still wrong on it is the
+**ZAC decode path**, which degrades by 2 s per iteration and then segfaults,
+and the timeline-semaphore path, which can deadlock the host. NVK on the same
+card, same host, same workload, is **correct and stable**, but 15x slower than
+the Kaveri.
 
 ## How to switch the GTX 770 to NVK
 
@@ -91,28 +95,39 @@ the right device.
 
 ## What this says about the project
 
-The proprietary 470 driver's Vulkan compute path is broken on Kepler, while its
-CUDA and OpenCL compute paths on the same card are correct. That is a
-driver-specific defect in one API, on one architecture, in a driver that
-nobody maintains any more.
+**Correction (2026-12-11).** An earlier version of this document said the
+proprietary 470 driver's Vulkan compute path "drops work on Kepler". That was
+wrong: it was an artifact of the probes, which reused a signalled fence
+without resetting it, so the host readback raced the dispatch. With the fence
+reset and the submit and wait results checked, the 470 driver's simple Vulkan
+compute path is **correct** — 10/10 in both probes, 0.03-0.30 ms per dispatch.
+See `KEPLER_VULKAN_ROOTCAUSE.md` for the corrected measurement.
 
-It is also a precise, REA-able target: the Vulkan dispatch path in
-`libGLX_nvidia.so.0`/`libnvidia-glvkspirv.so.470.256.02` drops work on Kepler
-while the equivalent CUDA path in `libcuda.so.470.256.02` does not. The 470
-module itself is unstripped with 38,640 `_nv*rm` symbols and analyses cleanly,
-so the same workflow used for the rest of this repository applies.
+What is still observed is different and narrower: the ZONOS3 ZAC decode
+**segfaults** on the proprietary driver (with a `dmesg` segfault in
+`libc`/`libGLX_nvidia`), and the timeline-semaphore path can deadlock the
+host. The simple storage-buffer dispatch path the probes exercise is not
+affected.
 
-Two further points for the clean-room driver:
+That still makes the 470 line worth REA, for a different reason. The 470
+module is unstripped with 38,640 `_nv*rm` symbols and analyses cleanly, and
+the 470 `.run` ships the complete **UVM** source, including Kepler's page-table
+implementation and the `hwref/kepler/gk104/dev_mmu.h` bit layout, while the
+per-chip HAL is name-based rather than a vtable. So a Kepler HAL is a bounded
+REA target with a published oracle for half of it.
 
-1. **A driver that reports success while dropping work is worse than one that
-   errors.** The failure was invisible: `vkQueueSubmit` returned `VK_SUCCESS`,
-   `vkWaitForFences` returned `VK_SUCCESS`, and the output buffer was
-   untouched. A clean-room implementation must make that state observable.
-2. **The JIT ceiling and the dispatch bug are separate defects.** The embedded
-   JIT accepts PTX ISA up to 7.4 and rejects 7.5+; that is a *feature* limit.
-   The dispatch drop is a *correctness* bug. Both are worth fixing, and neither
-   is what caused the original ZONOS3 degradation (see the corrections in
-   `KEPLER_VULKAN_ROOTCAUSE.md`).
+Two points for the clean-room driver:
+
+1. **The PTX ISA ceiling is a real, separate limit.** The embedded JIT accepts
+   PTX ISA up to 7.4 and rejects 7.5+, and `ptxas` can target sm_30 only up
+   to the CUDA 10.2 toolkit, so sm_30 SASS generation is capped at 10.2
+   regardless of driver. A driver owning its own JIT lifts the first half of
+   that.
+2. **A segfault is not a silent failure, but it is still a failure.** The
+   ZAC decode crash is visible rather than silent, so it is a far smaller
+   correctness problem than the withdrawn dispatch-drop claim — but it still
+   makes the proprietary Vulkan path unusable for this workload, and the
+   timeline-semaphore deadlock remains a host-stability hazard.
 
 ## Files
 

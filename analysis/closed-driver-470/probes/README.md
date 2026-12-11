@@ -41,7 +41,8 @@ run the smallest test that answers the question, and prefer a bounded wait.
 | `pipeprobe.c` | Times repeated pipeline compile+destroy: shows pipeline compilation does not get slower. |
 | `clprobe.c` | OpenCL vector-add over every platform: verifies compute actually executes, not merely enumerates. |
 | `sm30driver.c` | CUDA Driver API: loads either a prebuilt `sm_30` cubin or PTX that the driver JITs at runtime, then executes and verifies. Establishes the CUDA support envelope without involving CUDA 10.2's frontend. |
-| `probe.comp` | GLSL source for the compute probe. Compile with `glslangValidator -V probe.comp -o probe.spv`; hand-written SPIR-V is easy to get malformed. |
+| `probe.comp` | GLSL source for the compute probe. Compile with `glslangValidator -V probe.comp -o /tmp/probe.spv`; hand-written SPIR-V is easy to get malformed. |
+| `marker.comp` | GLSL source for the coherency probe. Compile with `glslangValidator -V marker.comp -o /tmp/marker.spv`. |
 | `vadd.ptx` | Hand-written sm_30 PTX kernel, used to bracket the driver's PTX JIT acceptance ceiling. |
 
 ## Building
@@ -53,7 +54,9 @@ gcc -O2 -o sm30driver sm30driver.c \
     -I/usr/local/cuda-10.2/include \
     -I/usr/local/cuda-10.2/targets/x86_64-linux/include \
     -lcuda -L/usr/lib/x86_64-linux-gnu
-glslangValidator -V probe.comp -o probe.spv
+# The probes read the shaders from /tmp, at these exact paths.
+glslangValidator -V marker.comp -o /tmp/marker.spv
+glslangValidator -V probe.comp  -o /tmp/probe.spv
 ```
 
 `vkprobe`, `semtest`, `tlsprobe` and `tlscheck` resolve Vulkan entry points
@@ -68,8 +71,8 @@ pointer is an immediate segfault that looks like a driver crash).
 
 | Probe | NVIDIA 470 / GTX 770 | RADV / Kaveri |
 |---|---|---|
-| `coherency` 10 cycles | **4 correct, 6 DISPATCH MISSING** | 10/10 correct |
-| `execprobe` 8 cycles | **GPU COMPUTE IS BROKEN (5/8 wrong)** | 8/8 correct |
+| `coherency` 10 cycles | **10/10 correct** | 10/10 correct |
+| `execprobe` 10 cycles | **10/10 correct**, 0.03-0.30 ms/dispatch | 10/10 correct |
 | `vkprobe` compute | PASS (single cycle) | PASS |
 | `vkprobe` 8x submit+wait | flat, ~0.05 ms | flat |
 | `perfprobe` dispatch/copy | flat | flat |
@@ -82,6 +85,25 @@ pointer is an immediate segfault that looks like a driver crash).
 | `sm30driver` cubin | PASS | n/a |
 | `sm30driver` PTX JIT (ISA <= 7.4) | PASS | n/a |
 
-**Conclusion: the NVIDIA 470 Vulkan compute path on Kepler silently drops
-dispatches.** OpenCL and CUDA compute on the same card are correct, so the
-defect is specific to Vulkan. See `../../../docs/KEPLER_VULKAN_ROOTCAUSE.md`.
+**Correction (2026-12-11).** An earlier version of this table reported
+`coherency` as "4 correct, 6 DISPATCH MISSING" and `execprobe` as
+"GPU COMPUTE IS BROKEN (5/8 wrong)". That was an artifact of the probes:
+both reused **one fence** across iterations and never reset it, so after the
+first iteration the fence was permanently signalled, `vkWaitForFences`
+returned immediately, and the host readback raced the dispatch. `coherency.c`
+also ignored the submit and wait results and never incremented its
+`dev_to_host` counter, so an early readback looked exactly like a dropped
+dispatch.
+
+Both probes now reset the fence before every submit
+(`vkResetFences`), check the submit and wait results, and classify a
+device-to-host visibility failure separately. Re-measured on the same host,
+card and driver, the 470 driver's simple Vulkan compute path is **correct**:
+`coherency` 10/10, `execprobe` 10/10 at 0.03-0.30 ms per dispatch.
+
+**Conclusion: the 470 driver's simple Vulkan compute path is correct on
+Kepler**, as are its OpenCL and CUDA paths. What remains wrong on it is the
+**ZAC decode path** (which degrades by 2 s per iteration and then segfaults)
+and the **timeline-semaphore path** (which fails with `VK_ERROR_DEVICE_LOST`
+and can deadlock the host on close). See
+`../../../docs/KEPLER_VULKAN_ROOTCAUSE.md`.

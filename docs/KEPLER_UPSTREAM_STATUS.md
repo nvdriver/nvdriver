@@ -99,9 +99,11 @@ Real interest, with **people offering test hardware**:
 - `spotuser`: older Apple iMacs (2011, self-upgraded MXM cards).
 
 This matches the argument in this investigation: **nouveau/NVK is correct but
-leaves performance on the table**, and the 470 proprietary driver is fast but
-wrong (it drops Vulkan compute dispatches — see
-`KEPLER_VULKAN_ROOTCAUSE.md`).
+leaves performance on the table** (31.7 s per decode against the Kaveri's
+1.71-2.09 s). The 470 proprietary driver is faster and its simple Vulkan
+compute path is correct, but its ZAC decode path degrades by 2 s per iteration
+and then segfaults, and its timeline-semaphore path can deadlock the host — see
+`KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require
 
@@ -133,101 +135,6 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    is the difference between "a driver that needs the blob once to prime
    itself" and "a driver that owns the card".
 
-## What the 470 oracle has since established (2026-12-11)
-
-Points 1 and 3 above have now been measured rather than assumed. The 470 and
-580 drivers support **the same silicon** for Maxwell GM20x, Pascal GP10x and
-Volta GV10x, which makes the two drivers directly comparable: a controlled
-experiment on identical hardware.
-
-**The class-ID namespace is stable across driver generations.** An RM class ID
-is 16 bits: the low byte is the engine role (`0x6f` channel, `0x97` 3D,
-`0xb5` DMA copy, `0xc0` compute) and the high byte is the chip instance, not a
-driver-generation tag. The 470 kernel module's class IDs for the shared
-architectures are **identical** to the 580 table already in
-`src/nvidia/src/gpu/chip_arch.rs`:
-
-| Architecture | 470 kernel module | 580 (this repo) |
-|---|---|---|
-| Maxwell | `0xb0c0` / `0xb097` / `0xb06f` / `0xb0b5` | same |
-| Pascal | `0xc0c0` / `0xc097` / `0xc06f` / `0xc0b5` | same |
-| Volta | `0xc3c0` / `0xc397` / `0xc36f` / `0xc3b5` | same |
-
-That gives Kepler's class IDs, confirmed independently by the 470 kernel
-module, the 470 UVM module's `host_table`/`ce_table`, and the UVM's own symbol
-names:
-
-| Role | Kepler class ID | Independent sources |
-|---|---|---|
-| compute | `0xa0c0` | `_nv020953rm`, `_nv025566rm`, `_nv038176rm` |
-| 3D | `0xa097` | `_nv011384rm`, `_nv023851rm`, `_nv038176rm` |
-| channel | `0xa06f` (GPFIFO A), `0xa16f` (GPFIFO B) | UVM `host_table`, `uvm_hal_kepler_host_wait_for_idle_a06f` |
-| DMA copy | `0xa0b5` | UVM `ce_table`, `_nv008841rm`, `_nv020953rm` |
-| display | `0x9170` | `_nv028841rm`'s table at `0x1ed8664` |
-| NVDEC / NVENC | `0xa0b0` / `0xa0b7` | `_nv011384rm`, `_nv031254rm` |
-
-So #643's `KEPLER_CHANNEL_GPFIFO_B` (`0xa16f`) is confirmed as a **Kepler**
-class after all, not merely a Maxwell one that inherited it.
-
-**Kepler is decoded from `PMC_BOOT_0`, not `PMC_BOOT_42`.** The 470 module has
-no reference to `PMC_BOOT_42` at all. Its per-architecture HAL dispatch table
-(`_nv036857rm` stores one entry point per architecture at `base + 0x100`,
-`+0x110`, ... `+0x180`, with the displacement *being* the architecture value)
-gives the driver's own ladder:
-
-| `PMC_BOOT_0` architecture | HAL entry point |
-|---|---|
-| **`0x100`** (Kepler) | **`_nv036406rm`** |
-| `0x110` (Maxwell1) | `_nv036356rm` |
-| `0x120` (Maxwell2) | `_nv036427rm` |
-| `0x130` (Pascal) | `_nv036383rm` |
-| `0x140` / `0x150` (Volta) | `_nv036593rm` / `_nv036574rm` |
-| `0x160` (Turing) | `_nv036622rm` |
-| `0x170` (Ampere) | `_nv036481rm` |
-| `0x180` (Ada) | `_nv036522rm` |
-
-That matters because the repository's admission gate
-(`hardware::chip_dispatch`) selects a chip tuple with `boot42 != 0`, so a
-Kepler card **cannot be admitted by the current code** and needs a boot0-based
-admission path before anything else can work. The `CHIPS` table is a
-hash-pinned fixture recovered from the 580 original, so this is a deliberate
-change to the gate rather than an extra row.
-
-**Kepler's MMU is its own format**, not Maxwell's MMU v1: 8-byte entries,
-1 level, 64 KiB and 128 KiB big pages (10 and 14 index bits), and a 40-bit VA
-(`num_va_bits_kepler` = 0x28). It is carried in the code as
-`MmuFormat::Ver0`.
-
-**The 470 HAL is name-based.** The 42 per-chip HAL bodies are named with
-*string literals* (`busCreateFbSegment_GK104`), not ELF symbols — the module
-has 40,085 text symbols and none of them carries a `GK104` suffix. The
-generic RM code matches the names at runtime. That is a structural difference
-from the 580 driver, where a chip's HAL is a vtable, and it changes how a
-Kepler HAL has to be built.
-
-**The 580 firmware route does not exist in the 470 line.** In the 580 driver
-the falcon microcode travels inside the kernel object, and this repository
-recovers it with `tools/extract_gv100_firmware.py` and loads it with
-`request_firmware`. Measured on the 470 line:
-
-- the 470 module's `.modinfo` declares exactly one firmware,
-  `nvidia/470.256.02/gsp.bin`, and **no** per-chip `.fw` entries;
-- the firmware directory on the target holds **only** `gsp.bin`;
-- `gsp.bin` is an ELF64 RISC-V GSP-RP0 image whose per-chip sections cover
-  Turing and Ampere only — **there is no Kepler section**;
-- the 470 kernel module carries **no** firmware payload at all (no zlib
-  stream decodes in its data, and there is no 580-style descriptor table);
-- instead it exports the userspace interface `nv_put_firmware` /
-  `nv_get_firmware` / `nv_firmware_path`.
-
-So a Kepler target's falcon microcode has to come from the **userspace**
-driver package, not from the kernel object. That is the same "the driver
-needs NVIDIA's blob to prime itself" dependency that #1125's GTX 750 Ti
-result shows on Maxwell, arriving through a different channel.
-
-The full derivation, with the Ghidra scripts and the raw evidence, is in
-`analysis/closed-driver-470/KEPLER_FACTS.md`.
-
 ## Recommendation
 
 1. **Ask the maintainer first, on issue #5.** The issue explicitly says the
@@ -245,8 +152,9 @@ The full derivation, with the Ghidra scripts and the raw evidence, is in
    - a GTX 770 (`GK104`, `10de:1184`) on `192.168.4.5` as a live test card,
    - the 470.256.02 module extracted and REA-parsed,
    - a measured characterisation of the proprietary driver's defects
-     (dispatch drop, timeline-semaphore failure, 2 s timeout, close-path
-     deadlock) that a clean-room implementation must not inherit,
+     (ZAC decode segfault, timeline-semaphore failure, 2 s per-iteration
+     degradation, close-path deadlock) that a clean-room implementation must
+     not inherit,
    - a working AMD fallback (RADV Kaveri, Vulkan 1.3) so the card can stay in
      production use while the Kepler work proceeds.
 4. **Do not wait for Kepler to run ZONOS3.** The AMD Kaveri is faster and
@@ -254,12 +162,9 @@ The full derivation, with the Ghidra scripts and the raw evidence, is in
 
 ## What was checked and found empty
 
-- **`gh search issues` works; it only fails with the repository's former name.**
-  The repository was renamed `QuixiAI/nvdriver` -> `nvdriver/nvdriver`, and
-  `gh search issues --repo QuixiAI/nvdriver` reports "resources do not exist or
-  you do not have permission" because the old name no longer resolves. The
-  same query with `--repo nvdriver/nvdriver` works and returns the same
-  issues. Use the canonical name.
+- `gh search issues` fails on this account ("resources do not exist or you do
+  not have permission"), but `gh issue list` works; all 251 issues/PRs were
+  fetched and filtered locally.
 - **No PR or branch mentions Kepler.** All 100 open/recent PRs are Maxwell,
   Volta, Pascal, Turing, Ampere, Ada, Blackwell, Tegra or tooling.
 - No branch exists for Kepler. New remote branches since the last fetch:
