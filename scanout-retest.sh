@@ -58,9 +58,12 @@ WORK_DIR=${NV_RS_SCANOUT_WORK:-}
 
 # Published copies of the text evidence: nothing executable and nothing that
 # stays writable after the run.
-ARTIFACTS=(report.txt verdict.txt stage1.log connectors.txt probe-mask.txt
+# verdict.txt comes last: while the copies are being made, a missing verdict is
+# a report that says nothing, whereas a verdict without logs reads as a pass.
+ARTIFACTS=(report.txt stage1.log connectors.txt probe-mask.txt
            build.log probe-build.log
-           dmesg.txt dmesg-before.txt dmesg-after.txt drm-state.txt)
+           dmesg.txt dmesg-before.txt dmesg-after.txt drm-state.txt
+           verdict.txt)
 
 usage() {
     cat <<EOF
@@ -292,9 +295,13 @@ init_report_dir() {
         # Artifacts of an earlier run are refused instead of being overwritten
         # one file at a time: a run that fails before it writes anything would
         # otherwise leave the previous verdict in place, and the directory would
-        # read as a pass this run never produced.
-        [[ ! -e $REPORT_DIR/verdict.txt ]] ||
-            die "$REPORT_DIR already holds a verdict.txt from an earlier run; use a fresh --report directory" 5
+        # read as a pass this run never produced. Any artifact counts, not just
+        # the verdict, because a retry that inherits a stale log would publish a
+        # report assembled from two runs.
+        for artifact in "${ARTIFACTS[@]}"; do
+            [[ ! -e $REPORT_DIR/$artifact ]] ||
+                die "$REPORT_DIR already holds $artifact from an earlier run; use a fresh --report directory" 5
+        done
     else
         mkdir -p -- "$REPORT_DIR" || die "cannot create $REPORT_DIR" 1
     fi
@@ -304,6 +311,18 @@ init_report_dir() {
     # each publication.
     REPORT_ID=$(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) ||
         die "cannot identify $REPORT_DIR" 1
+    # Two runs may name the same explicit --report directory and both pass the
+    # checks above before either writes anything; the directory is therefore
+    # claimed with mkdir, which is atomic. A leftover claim after a killed run is
+    # reported with the path to remove.
+    mkdir -- "$REPORT_DIR/.lock" 2>/dev/null ||
+        die "$REPORT_DIR is claimed by another run (remove $REPORT_DIR/.lock if no run is publishing into it)" 5
+    # The claim is the only thing this script creates in the caller's directory,
+    # so releasing it on every exit path cannot undo anything else: a run that
+    # dies before it publishes must not leave the directory unusable. This trap
+    # covers the window before the run installs its own exit trap, which releases
+    # the claim through publish_all().
+    trap release_report EXIT
 }
 
 # Copy a log into the user-visible report directory without ever writing through
@@ -323,6 +342,29 @@ publish() {
     mv -fT -- "$staged" "$dst" || return 1
 }
 
+# Release the claim taken in init_report_dir(), including when publication
+# failed: the directory is left with whatever landed in it, and the next run
+# refuses it because those artifacts are still there.
+release_report() {
+    [[ -n $REPORT_DIR ]] && rmdir -- "$REPORT_DIR/.lock" 2>/dev/null
+    return 0
+}
+
+# What landed has to be what this run produced: every artifact that exists in the
+# log directory is present in the report with the same size. A copy that went
+# through a path replaced after the identity check would fail this.
+report_complete() {
+    local f
+
+    [[ $(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) == "$REPORT_ID" ]] || return 1
+    for f in "${ARTIFACTS[@]}"; do
+        [[ -e $LOG_DIR/$f ]] || continue
+        [[ -e $REPORT_DIR/$f ]] || return 1
+        [[ $(stat -c '%s' -- "$REPORT_DIR/$f" 2>/dev/null) == \
+           $(stat -c '%s' -- "$LOG_DIR/$f" 2>/dev/null) ]] || return 1
+    done
+}
+
 # The copies are the evidence, so a publication failure is a failed run even when
 # the gate itself passed: the caller turns the count into an exit status.
 publish_all() {
@@ -340,6 +382,7 @@ publish_all() {
     if [[ $(stat -c '%d:%i' -- "$REPORT_DIR" 2>/dev/null) != "$REPORT_ID" ]]; then
         printf '%s could not be published: %s is no longer the directory this run approved\n' \
             "every report file" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        release_report
         return 1
     fi
     for f in "${ARTIFACTS[@]}"; do
@@ -350,8 +393,19 @@ publish_all() {
         # land in the work directory; the caller turns the count into an exit code.
         printf '%s report file(s) could not be published into %s\n' \
             "$failed" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        release_report
         return 1
     fi
+    # The last move is the one that could still have gone through a replaced
+    # path, so the directory and its contents are checked once more before the
+    # run is allowed to call the publication a success.
+    if ! report_complete; then
+        printf '%s could not be published: %s no longer holds what this run produced\n' \
+            "every report file" "$REPORT_DIR" >"$WORK_DIR/last-publish-error" 2>/dev/null || true
+        release_report
+        return 1
+    fi
+    release_report
     return 0
 }
 
@@ -440,10 +494,12 @@ say "  card: $CARD (virtual_display=$(cat /sys/module/nvidia_rs_modeset/paramete
 if (( ! PROBE_ONLY )); then
     drm_clients=/sys/kernel/debug/dri/${CARD##*/card}/clients
     if [[ -r $drm_clients ]]; then
-        # The listing prints a header line even when nothing is attached, so only
-        # rows whose pid column is a number are clients; counting every line made
-        # a free card look busy and refused an otherwise valid run.
-        holders=$(awk 'NR > 1 && $2 ~ /^[0-9]+$/ { n++ } END { print n + 0 }' \
+        # The listing prints a header line even when nothing is attached, and
+        # its columns are padded, so a command name may hold a space of its own.
+        # Rows are therefore counted by dropping the header on its first word and
+        # keeping every non-empty line that follows, rather than by the position
+        # of the pid field.
+        holders=$(awk 'NR == 1 && $1 == "command" { next } NF { n++ } END { print n + 0 }' \
                       "$drm_clients" 2>/dev/null) || holders=""
         if [[ -z $holders ]]; then
             say "  note: cannot count the clients of $CARD, assuming the display is free"
