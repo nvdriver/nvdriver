@@ -405,11 +405,14 @@ fn adjust_prom_ptr(raw_ptr: u32, image0_end: u32, expansion_delta: u32) -> Optio
 
 /// Clock (kHz) of virtual P-state `0x400` from the VBIOS Virtual P-state Table **1.0**
 /// (`0x10`), which Maxwell ships instead of the 2.0 table. Table 1.0 has its own header
-/// and entries, so it cannot share the 2.0 decoder in the caller. Layout: NVIDIA open-gpu-doc
-/// "Virtual P-state Table Specification"; header byte 16 (reserved there) indexes the entry
-/// stock uses for vP-state `0x400`: Nouveau's `boost_id` (`bios/vpstate.c`), stock's 1.0 parser
-/// `_nv000272rm`, and a GTX 750 Ti whose bytes 16 and 17 differ (#1279). Stock `0x2080a026` returns that entry's MHz as GPC2CLK for vP-state `0x400`
-/// (1803000 kHz on a GTX 850M) and CUDA scales it 50 %, so this returns half.
+/// and entries, so it cannot share the 2.0 decoder in the caller. Static REA of NVIDIA
+/// 580.178.04 (`reports/vpstate10-rea/byte16-to-0x400.md`) shows `_nv000272rm` routes header
+/// byte 16 through `_nv013015rm` into internal slot `0x12`; `_nv058431rm` reads slot `0x12`
+/// for virtual P-state `0x400`. The stock parser resolves this byte as a state key before
+/// storing its internal index. This decoder currently accepts only key 0, for which the 850M,
+/// M10 and GTX 750 Ti evidence resolves to Table 1.0 entry 0; other keys need the stock lookup
+/// mapping before treating them as direct PROM row indices. On the 850M, stock
+/// `0x2080a026` returns 1803000 kHz as GPC2CLK and CUDA scales it 50 %, so this returns half.
 ///
 /// Returns `None` for any other version, on a header that is not exactly the 1.0 layout,
 /// when the selected entry is the `0xff` placeholder, falls outside the PROM, or its clock
@@ -422,8 +425,8 @@ fn prom_vpstate_v10_boost_khz(
     expansion_delta: u32,
 ) -> Option<u32> {
     const HEADER_BYTES: u32 = 0x17;
-    /// Header byte holding the entry index of virtual P-state `0x400`.
-    const BOOST_INDEX_BYTE: u32 = 16;
+    /// Header byte holding the vP-state selector for internal slot `0x12` (`0x400`).
+    const BOOST_KEY_BYTE: u32 = 16;
     const ENTRY_STRIDE: u32 = 7;
 
     let vptr = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta)?;
@@ -433,20 +436,23 @@ fn prom_vpstate_v10_boost_khz(
         return None;
     }
     let entry_count = u32::from(prom_u8(rd32, vptr + 5));
-    let boost_idx = u32::from(prom_u8(rd32, vptr + BOOST_INDEX_BYTE));
+    let boost_key = u32::from(prom_u8(rd32, vptr + BOOST_KEY_BYTE));
     if u32::from(prom_u8(rd32, vptr + 1)) != HEADER_BYTES
         || u32::from(prom_u8(rd32, vptr + 2)) != 5
         || u32::from(prom_u8(rd32, vptr + 3)) != 2
         || u32::from(prom_u8(rd32, vptr + 4)) != 1
         || entry_count > 64
-        || boost_idx == 0xff
-        || boost_idx >= entry_count
+        // The stock parser resolves this key through its parsed vP-state object table. Until
+        // that lookup is reproduced here, only key 0 is supported; it selects row 0 on the
+        // measured GM107 ROMs. Do not mistake an arbitrary key for a row index.
+        || boost_key != 0
+        || entry_count == 0
     {
         return None;
     }
     let entry = vptr
         .checked_add(HEADER_BYTES)?
-        .checked_add(boost_idx.checked_mul(ENTRY_STRIDE)?)?;
+        .checked_add(boost_key.checked_mul(ENTRY_STRIDE)?)?;
     if entry.checked_add(ENTRY_STRIDE)? > PROM_BYTES || prom_u8(rd32, entry) == 0xff {
         return None;
     }
@@ -3545,8 +3551,9 @@ mod tests {
             Some(901_500)
         );
 
-        // Byte 16 selects the entry: a GTX 750 Ti header (bytes 15/16/17 = 02 00 01) reads
-        // entry 0 (stock CLOCK_RATE 1084500), not the byte-17 base entry.
+        // On the measured GTX 750 Ti (bytes 15/16/17 = 02 00 01), byte-16 key 0 resolves to
+        // entry 0 (stock CLOCK_RATE 1084500), not the byte-17 BASE entry. Nonzero key mapping
+        // is deliberately unsupported until the stock key-to-index lookup is reproduced.
         let mut second = VPSTATE_V10_HEADER;
         second[15] = 2;
         second[17] = 1;
@@ -3563,17 +3570,29 @@ mod tests {
         );
     }
 
-    /// A placeholder index, an index past the entry count, and a clock outside the GPU range
-    /// all leave the table unusable instead of reporting another entry's clock.
+    /// An absent/unsupported key and a clock outside the GPU range leave the table unusable
+    /// instead of treating an unverified key as a PROM row index.
     #[test]
     fn read_prom_vbios_p0_clocks_rejects_unusable_maxwell_vpstate_v10() {
-        // Byte 16 = 0xff (no entry for 0x400).
+        // Byte 16 = 0xff (no key for 0x400).
         let mut no_index = VPSTATE_V10_HEADER;
         no_index[16] = 0xff;
         let prom = prom_with_vpstate_v10(&no_index, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07]]);
         assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
 
-        // Index 5 with only one entry.
+        // A nonzero key is not assumed to be a row index, even when it is in range.
+        let mut unverified_key = VPSTATE_V10_HEADER;
+        unverified_key[16] = 1;
+        let prom = prom_with_vpstate_v10(
+            &unverified_key,
+            &[
+                [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x07],
+                [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x01],
+            ],
+        );
+        assert_eq!(read_prom_vbios_clocks(prom_reader(&prom)), None);
+
+        // A key outside the available row count is also rejected.
         let mut out_of_range = VPSTATE_V10_HEADER;
         out_of_range[5] = 1;
         out_of_range[16] = 5;
