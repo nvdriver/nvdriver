@@ -22578,3 +22578,40 @@ fn gm107_graphics_caps_match_stock() {
     );
     assert_eq!(params[0x28], 1);
 }
+
+/// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
+/// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
+/// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.
+#[test]
+fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
+    let caps = crate::gpu::cpu_rm_info::LinkCaps {
+        gpu: 0x0045_4103,              // Device Max Gen 3 x16
+        root: 0x0041_2083,             // Host Max Gen 3 x8
+        gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
+        root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
+    };
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    sub.facts().pcie_link_caps = Some(caps);
+
+    let indices: [(u32, u32); 10] = [
+        (0x03, caps.gpu),
+        (0x04, caps.root),
+        (0x05, caps.gpu),
+        (0x06, caps.root),
+        (0x07, caps.gpu_ctrl_status),
+        (0x08, caps.root_ctrl_status),
+        (0x09, caps.gpu_ctrl_status),
+        (0x0a, caps.root_ctrl_status),
+        (0x16, caps.gpu),
+        (0x17, caps.gpu_ctrl_status),
+    ];
+    let mut p = std::vec![0u8; 420];
+    p[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (i, &(idx, _)) in indices.iter().enumerate() {
+        p[4 + 8 * i..8 + 8 * i].copy_from_slice(&idx.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut p), 0);
+    for (i, &(idx, want)) in indices.iter().enumerate() {
+        assert_eq!(word(&p, 8 + 8 * i), want, "bus_info_v2 idx {idx:#x}");
+    }
+}
