@@ -7345,9 +7345,12 @@ fn free_client(
                 err(r),
                 0,
             );
-            if r == Ok(0) {
+            if rm_free_confirmed(r) {
                 objs::client_free(g, client);
-                // GSP-RM accepted the free: the root mirror is dead state now.
+                // GSP-RM confirmed the free: the root mirror is dead state now. Confirmation
+                // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
+                // finds the object already gone -- the same status the reclaimer and the KMS
+                // teardown accept as a release.
                 drop_client(gpu, client);
                 if ncleared < cleared.len() {
                     cleared[ncleared] = gpu;
@@ -8570,6 +8573,18 @@ fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
     }
 }
 
+/// Whether this GPU already has backing for the client's memory object. The client and memory
+/// numbers only identify an allocation inside one GSP-RM session, so a record made for another GPU
+/// says nothing about this one: allocation uses this predicate to decide whether it must register
+/// the backing, and bind resolves the record through the same three fields.
+fn has_modeset_mem(gpu: u32, client: u32, h_mem: u32) -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(MODESET_MEMS))
+            .iter()
+            .any(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
+    }
+}
+
 fn record_modeset_mem(
     gpu: u32,
     client: u32,
@@ -8965,11 +8980,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if !has_modeset_ctx_capacity(gpu_id, h_client, h_ctxdma) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
-    let mut has_mem = unsafe {
-        (*core::ptr::addr_of!(MODESET_MEMS))
-            .iter()
-            .any(|m| m.used && m.client == h_client && m.h_mem == h_memory)
-    };
+    let mut has_mem = has_modeset_mem(gpu_id, h_client, h_memory);
     if !has_mem {
         let mut info = crate::modeset_ffi::NvRsModesetVramAlloc::default();
         if unsafe { crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut info) } == 0
