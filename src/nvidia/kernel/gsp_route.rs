@@ -8294,6 +8294,226 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
+/// Q156: `bNeedWarBug999673` for the mailbox setup/destroy controls. Stock computes it
+/// (`kbusNeedWarForBug999673_GM200`, `kern_bus_gm200.c:582`) from the CL property
+/// `PDB_PROP_CL_BUG_999673_P2P_ARBITRARY_SPLIT_WAR` plus a common-downstream-PCIe-bridge
+/// search (`clFindCommonDownstreamBR`) over the two GPUs' PCIe topology. Neither input
+/// exists in nvdriver's kernel side (no CL property store, no PCIe topology walk), so
+/// the candidate starts from `false` — stock's value whenever the property is clear —
+/// and the guest battery judges it. Recorded decision, Q156 build record.
+const GA10X_P2P_NEED_WAR_BUG999673: bool = false;
+
+/// Q156: issues one GSP-RM control on GPU `gpu` through its internal client/subdevice
+/// (the `(hInternalClient, hInternalSubdevice)` pair stock uses for the INTERNAL bus
+/// controls), returning the RM status, or `None` when the GPU is not GA10x-live or the
+/// RPC itself failed. Statuses are NOT swallowed: callers fail the setup on any
+/// non-`NV_OK`, so a GSP-RM refusal leaves no peer_id programmed for an unprogrammed
+/// pair (the control-acceptance residual unknown stays testable from the trace).
+fn ga10x_p2p_ctrl(gpu: u32, cmd: u32, params: &mut [u8]) -> Option<u32> {
+    let g = ga10x::get(gpu)?;
+    let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
+    if c == 0 || s == 0 {
+        return None;
+    }
+    match g.rm_control(c, s, cmd, params) {
+        Ok(st) => Some(st),
+        Err(_) => None,
+    }
+}
+
+/// Q156: one direction of stock's mailbox setup (`kbusSetupMailboxes_GM200`,
+/// `kern_bus_gm200.c:53-165`): the LOCAL control on the local GPU (with copyback —
+/// `p2pWmbTag` is an OUT field), the REMOTE control on the remote GPU, then the tag
+/// written host-side into the remote GPU's `NV_P2P_WREQMB_L/H` registers through its
+/// BAR0 mapping (`kbusWriteP2PWmbTag_GM200`, `kern_bus_gm200.c:167-180`). Address
+/// computation exactly as stock: the P2P domain addresses are each GPU's BAR0 phys +
+/// `NV_P2P` base (0x139000); `remoteWMBoxLocalAddr` (LOCAL control) is the remote
+/// GPU's BAR1 phys + mailbox offset + 64 KiB x `remote2local`; `remoteWMBoxAddrU64`
+/// (REMOTE control) is the mailbox offset + 64 KiB x `remote2local` — a BAR1 OFFSET,
+/// not a physical address. The mailbox offset is the fixed slice from
+/// [`fw::p2p_mailbox_offset`] (top 512 KiB of the OWNER's window; the owner here is
+/// the remote GPU, whose BAR1 hosts the mailbox). Any non-`NV_OK` control status
+/// fails the direction (returns `false`); the tag registers are read back through the
+/// same BAR0 path and the comparison is traced, so host-writability of `NV_P2P`
+/// under GSP-RM stays testable in the guest window.
+#[inline(never)]
+fn ga10x_setup_p2p_mailbox_one_way(
+    local: u32,
+    bar0_local: u64,
+    remote: u32,
+    bar0_remote: u64,
+    local2remote: u8,
+    remote2local: u8,
+) -> bool {
+    let (r_bar1_phys, r_mapped) = match ga10x::get(remote) {
+        Some(g) => (g.mem.bar1_phys, g.mem.bar1_mapped),
+        None => return false,
+    };
+    let Some(mbox_off) = fw::p2p_mailbox_offset(r_mapped) else {
+        return false;
+    };
+    let slot = fw::P2P_WMB_SIZE * u64::from(remote2local);
+    let Some(remote_wmbox_local_addr) = r_bar1_phys
+        .checked_add(mbox_off)
+        .and_then(|a| a.checked_add(slot))
+    else {
+        return false;
+    };
+    let local_dom = bar0_local.wrapping_add(fw::NV_P2P_BASE);
+    let remote_dom = bar0_remote.wrapping_add(fw::NV_P2P_BASE);
+
+    let mut p = [0u8; fw::LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL];
+    if fw::encode_p2p_mailbox_local(
+        &mut p,
+        u32::from(local2remote),
+        u32::from(remote2local),
+        local_dom,
+        remote_dom,
+        remote_wmbox_local_addr,
+        0,
+        GA10X_P2P_NEED_WAR_BUG999673,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    match ga10x_p2p_ctrl(local, fw::CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL, &mut p) {
+        Some(0) => {}
+        other => {
+            trace(
+                b"Q156 P2P mailbox LOCAL control failed (local gpu, remote gpu, status, issued)\0",
+                local,
+                remote,
+                other.unwrap_or(0xffff_ffff),
+                u32::from(other.is_some()),
+            );
+            return false;
+        }
+    }
+    let tag = fw::p2p_wmb_tag_of(&p).unwrap_or(0);
+
+    let mut q = [0u8; fw::LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE];
+    if fw::encode_p2p_mailbox_remote(
+        &mut q,
+        u32::from(local2remote),
+        u32::from(remote2local),
+        local_dom,
+        remote_dom,
+        mbox_off + slot,
+        tag,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    match ga10x_p2p_ctrl(remote, fw::CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE, &mut q) {
+        Some(0) => {}
+        other => {
+            trace(
+                b"Q156 P2P mailbox REMOTE control failed (local gpu, remote gpu, status, issued)\0",
+                local,
+                remote,
+                other.unwrap_or(0xffff_ffff),
+                u32::from(other.is_some()),
+            );
+            return false;
+        }
+    }
+
+    // `kbusWriteP2PWmbTag_GM200`: a dummy read of WREQMB_L first (bug 3558208), then
+    // the tag's low and high halves, through the remote GPU's host BAR0 mapping.
+    let Some(g) = ga10x::get(remote) else {
+        return false;
+    };
+    let off = fw::NV_P2P_WREQMB_STRIDE * u32::from(remote2local);
+    let _ = g.mem.regs.rd(fw::NV_P2P_WREQMB_L + off);
+    g.mem.regs.wr(fw::NV_P2P_WREQMB_L + off, tag as u32);
+    g.mem.regs.wr(fw::NV_P2P_WREQMB_H + off, (tag >> 32) as u32);
+    let back = (u64::from(g.mem.regs.rd(fw::NV_P2P_WREQMB_H + off)) << 32)
+        | u64::from(g.mem.regs.rd(fw::NV_P2P_WREQMB_L + off));
+    trace(
+        b"Q156 P2P WMB tag write (remote gpu, peer, tag lo, readback matches)\0",
+        remote,
+        u32::from(remote2local),
+        tag as u32,
+        u32::from(back == tag),
+    );
+    true
+}
+
+/// Q156: programs the PCIe P2P mailbox between two GA10x GPUs run by GSP-RM, mirroring
+/// stock's `kbusCreateP2PMappingForMailbox_GM200` (`kern_bus_gm200.c:345` ff.):
+/// `HSHUB_PEER_CONN_CONFIG` with `programPciePeerMask = 1 << peer_id` (all other
+/// fields 0) on BOTH GPUs, then [`ga10x_setup_p2p_mailbox_one_way`] in both
+/// directions. Returns `true` only when every control returned `NV_OK`; on any
+/// failure the pair is torn back down (best effort) and `false` is returned, so the
+/// caller never hands out a peer_id for an unprogrammed pair.
+#[inline(never)]
+pub(crate) fn ga10x_setup_p2p_mailbox(
+    local: u32,
+    bar0_local: u64,
+    remote: u32,
+    bar0_remote: u64,
+    peer_local: u8,
+    peer_remote: u8,
+) -> bool {
+    for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
+        let mut p = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
+        if fw::encode_hshub_peer_conn_config(&mut p, 0, 0, 1u32 << peer).is_err() {
+            return false;
+        }
+        match ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut p) {
+            Some(0) => {}
+            other => {
+                trace(
+                    b"Q156 P2P HSHUB_PEER_CONN_CONFIG failed (gpu, peer, status, issued)\0",
+                    gpu,
+                    u32::from(peer),
+                    other.unwrap_or(0xffff_ffff),
+                    u32::from(other.is_some()),
+                );
+                return false;
+            }
+        }
+    }
+    if ga10x_setup_p2p_mailbox_one_way(local, bar0_local, remote, bar0_remote, peer_local, peer_remote)
+        && ga10x_setup_p2p_mailbox_one_way(remote, bar0_remote, local, bar0_local, peer_remote, peer_local)
+    {
+        return true;
+    }
+    ga10x_teardown_p2p_mailbox(local, peer_local, remote, peer_remote);
+    false
+}
+
+/// Q156: tears one GA10x P2P pair down, mirroring stock's `kbusDestroyMailbox`
+/// (`kern_bus.c:613` ff.) per GPU: the DESTROY control (`peerIdx` = that GPU's peer
+/// id for the pair), then `HSHUB_PEER_CONN_CONFIG` with
+/// `invalidatePeerMask = 1 << peer`. Best effort, like the LiveEngine teardown it
+/// parallels: statuses are traced, not propagated (the pair state is freed by the
+/// caller regardless).
+#[inline(never)]
+pub(crate) fn ga10x_teardown_p2p_mailbox(local: u32, peer_local: u8, remote: u32, peer_remote: u8) {
+    for (gpu, peer) in [(local, peer_local), (remote, peer_remote)] {
+        let mut p = [0u8; fw::LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX];
+        if fw::encode_p2p_mailbox_destroy(&mut p, u32::from(peer), GA10X_P2P_NEED_WAR_BUG999673)
+            .is_ok()
+        {
+            let st = ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_BUS_DESTROY_P2P_MAILBOX, &mut p);
+            trace(
+                b"Q156 P2P mailbox DESTROY control (gpu, peer, status, issued)\0",
+                gpu,
+                u32::from(peer),
+                st.unwrap_or(0xffff_ffff),
+                u32::from(st.is_some()),
+            );
+        }
+        let mut h = [0u8; fw::LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG];
+        if fw::encode_hshub_peer_conn_config(&mut h, 0, 1u32 << peer, 0).is_ok() {
+            let _ = ga10x_p2p_ctrl(gpu, fw::CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, &mut h);
+        }
+    }
+}
+
 /// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
 /// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
 /// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
@@ -8306,6 +8526,13 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
     let end = vram_off.checked_add(len)?;
     if let Some(g) = ga10x::get(owner) {
         if end > g.mem.bar1_mapped {
+            return None;
+        }
+        // Q156: the top 512 KiB of the owner's window is the fixed P2P write-mailbox
+        // slice (nvdriver's translation of stock's BAR1-VA reservation in
+        // `kbusAllocP2PMailboxBar1_GM200`); segments intersecting it are not served
+        // through the identity window — they take the peer-aperture branch instead.
+        if fw::p2p_segment_hits_mailbox(g.mem.bar1_mapped, vram_off, len) {
             return None;
         }
         return Some(g.mem.bar1_phys + vram_off);

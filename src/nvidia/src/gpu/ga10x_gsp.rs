@@ -3018,6 +3018,179 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
     }
 }
 
+
+/// Q156: `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL` (`ctrl2080internal.h:1198`,
+/// stock `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS`, 48 B):
+/// `local2Remote @ 0`, `remote2Local @ 4`, `localP2PDomainRemoteAddr @ 8`,
+/// `remoteP2PDomainLocalAddr @ 16`, `remoteWMBoxLocalAddr @ 24`, `p2pWmbTag @ 32` (OUT),
+/// `bNeedWarBug999673 @ 40` (NvBool, tail-padded to 48).
+pub const CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL: u32 = 0x2080_0a71;
+pub const LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL: usize = 48;
+/// Q156: `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE` (`ctrl2080internal.h:1239`,
+/// stock params, 40 B): `local2Remote @ 0`, `remote2Local @ 4`,
+/// `localP2PDomainRemoteAddr @ 8`, `remoteP2PDomainLocalAddr @ 16`,
+/// `remoteWMBoxAddrU64 @ 24` (a BAR1 *offset* on the remote GPU, not a physical address),
+/// `p2pWmbTag @ 32` (IN, the tag the LOCAL control returned).
+pub const CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE: u32 = 0x2080_0a72;
+pub const LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE: usize = 40;
+/// Q156: `NV2080_CTRL_CMD_INTERNAL_BUS_DESTROY_P2P_MAILBOX` (`ctrl2080internal.h:1267`,
+/// stock params, 8 B): `peerIdx @ 0`, `bNeedWarBug999673 @ 4` (NvBool, tail-padded to 8).
+pub const CMD_INTERNAL_BUS_DESTROY_P2P_MAILBOX: u32 = 0x2080_0a73;
+pub const LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX: usize = 8;
+/// Q156: `NV2080_CTRL_CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG` (`ctrl2080internal.h:2206`,
+/// stock params, 12 B): `programPeerMask @ 0`, `invalidatePeerMask @ 4`,
+/// `programPciePeerMask @ 8`.
+pub const CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG: u32 = 0x2080_0a88;
+pub const LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG: usize = 12;
+/// Q156: one PCIe P2P write-mailbox slot (`PCIE_P2P_WRITE_MAILBOX_SIZE`, 64 KiB) and the
+/// total write-mailbox reservation: 8 peers x 64 KiB = 512 KiB (stock
+/// `kbusAllocP2PMailboxBar1_GM200`, `kern_bus_gm200.c:896-897`).
+pub const P2P_WMB_SIZE: u64 = 0x1_0000;
+pub const P2P_MAX_PEERS: u32 = 8;
+pub const P2P_MAILBOX_BYTES: u64 = P2P_WMB_SIZE * P2P_MAX_PEERS as u64;
+/// Q156: `NV_P2P` BAR0 aperture base (`dev_nv_p2p.h:26`: `0x0013AFFF:0x00139000`) and the
+/// write-mailbox tag registers (`NV_P2P_WREQMB_L(i) = 0x139068 + i*0x40`,
+/// `NV_P2P_WREQMB_H(i) = 0x13906c + i*0x40`).
+pub const NV_P2P_BASE: u64 = 0x13_9000;
+pub const NV_P2P_WREQMB_L: u32 = 0x0013_9068;
+pub const NV_P2P_WREQMB_H: u32 = 0x0013_906c;
+pub const NV_P2P_WREQMB_STRIDE: u32 = 0x40;
+
+/// Q156: the fixed write-mailbox slice inside a GA10x BAR1 identity window of
+/// `bar1_mapped` bytes: the TOP 512 KiB, `[bar1_mapped - 512 KiB, bar1_mapped)`.
+/// Returns the slice's BAR1 offset (== the VRAM offset it shadows), or `None` when the
+/// window is smaller than the reservation. This is nvdriver's translation of stock's
+/// BAR1-VA reservation (`kbusAllocP2PMailboxBar1_GM200`): no separate allocator exists
+/// here, so the offset is fixed by construction and `ga10x_peer_bar1` refuses segments
+/// intersecting it (those take the peer-aperture branch instead).
+pub const fn p2p_mailbox_offset(bar1_mapped: u64) -> Option<u64> {
+    if bar1_mapped >= P2P_MAILBOX_BYTES {
+        Some(bar1_mapped - P2P_MAILBOX_BYTES)
+    } else {
+        None
+    }
+}
+
+/// Q156: true when the VRAM segment `[off, off + len)` intersects the fixed write-mailbox
+/// slice at the top of a BAR1 identity window of `bar1_mapped` bytes.
+pub const fn p2p_segment_hits_mailbox(bar1_mapped: u64, off: u64, len: u64) -> bool {
+    match p2p_mailbox_offset(bar1_mapped) {
+        Some(base) => off < bar1_mapped && off.saturating_add(len) > base,
+        None => false,
+    }
+}
+
+/// Q156: encodes `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS` (48 B,
+/// stock layout above) into `out`. `p2p_wmb_tag` is the IN value (0 at setup; GSP-RM
+/// returns the real tag in the same field — read it back with [`p2p_wmb_tag_of`]).
+/// Returns `NV_ERR_INVALID_ARGUMENT` (`0x1f`) when `out` is short or a peer id is >= 8.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_p2p_mailbox_local(
+    out: &mut [u8],
+    local2remote: u32,
+    remote2local: u32,
+    local_p2p_domain_remote_addr: u64,
+    remote_p2p_domain_local_addr: u64,
+    remote_wmbox_local_addr: u64,
+    p2p_wmb_tag: u64,
+    need_war_bug999673: bool,
+) -> core::result::Result<(), u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if out.len() < LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL
+        || local2remote >= P2P_MAX_PEERS
+        || remote2local >= P2P_MAX_PEERS
+    {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    for b in &mut out[..LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL] {
+        *b = 0;
+    }
+    wr32(out, 0, local2remote).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr32(out, 4, remote2local).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 8, local_p2p_domain_remote_addr).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 16, remote_p2p_domain_local_addr).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 24, remote_wmbox_local_addr).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 32, p2p_wmb_tag).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    out[40] = u8::from(need_war_bug999673);
+    Ok(())
+}
+
+/// Q156: the `p2pWmbTag` OUT field (@ 32) of a LOCAL setup reply buffer.
+pub fn p2p_wmb_tag_of(params: &[u8]) -> core::result::Result<u64, u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    rd64(params, 32).map_err(|_| NV_ERR_INVALID_ARGUMENT)
+}
+
+/// Q156: encodes `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE_PARAMS` (40 B,
+/// stock layout above) into `out`. `remote_wmbox_addr` is the remote GPU's write-mailbox
+/// BAR1 *offset* (`mailbox offset + 64 KiB * remote2Local`), not a physical address.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_p2p_mailbox_remote(
+    out: &mut [u8],
+    local2remote: u32,
+    remote2local: u32,
+    local_p2p_domain_remote_addr: u64,
+    remote_p2p_domain_local_addr: u64,
+    remote_wmbox_addr: u64,
+    p2p_wmb_tag: u64,
+) -> core::result::Result<(), u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if out.len() < LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE
+        || local2remote >= P2P_MAX_PEERS
+        || remote2local >= P2P_MAX_PEERS
+    {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    for b in &mut out[..LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE] {
+        *b = 0;
+    }
+    wr32(out, 0, local2remote).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr32(out, 4, remote2local).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 8, local_p2p_domain_remote_addr).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 16, remote_p2p_domain_local_addr).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 24, remote_wmbox_addr).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr64(out, 32, p2p_wmb_tag).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    Ok(())
+}
+
+/// Q156: encodes `NV2080_CTRL_INTERNAL_BUS_DESTROY_P2P_MAILBOX_PARAMS` (8 B) into `out`.
+pub fn encode_p2p_mailbox_destroy(
+    out: &mut [u8],
+    peer_idx: u32,
+    need_war_bug999673: bool,
+) -> core::result::Result<(), u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if out.len() < LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX || peer_idx >= P2P_MAX_PEERS {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    for b in &mut out[..LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX] {
+        *b = 0;
+    }
+    wr32(out, 0, peer_idx).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    out[4] = u8::from(need_war_bug999673);
+    Ok(())
+}
+
+/// Q156: encodes `NV2080_CTRL_INTERNAL_HSHUB_PEER_CONN_CONFIG_PARAMS` (12 B) into `out`.
+pub fn encode_hshub_peer_conn_config(
+    out: &mut [u8],
+    program_peer_mask: u32,
+    invalidate_peer_mask: u32,
+    program_pcie_peer_mask: u32,
+) -> core::result::Result<(), u32> {
+    const NV_ERR_INVALID_ARGUMENT: u32 = 0x1f;
+    if out.len() < LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    for b in &mut out[..LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG] {
+        *b = 0;
+    }
+    wr32(out, 0, program_peer_mask).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr32(out, 4, invalidate_peer_mask).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    wr32(out, 8, program_pcie_peer_mask).map_err(|_| NV_ERR_INVALID_ARGUMENT)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6844,5 +7017,82 @@ mod tests {
         let events_src = include_str!("../../kernel/ga10x_events.rs");
         assert!(events_src.contains("fw::intr_kernel_table_param_size("));
         assert!(events_src.contains("fw::resolve_disp_stall_vector("));
+    }
+}
+
+#[cfg(test)]
+mod q156_p2p_tests {
+    use super::*;
+
+    #[test]
+    fn q156_p2p_param_layouts_match_stock_sizes_and_offsets() {
+        // Stock sizes (ctrl2080internal.h; control_table.rs:825-827, 847): 48/40/8/12.
+        assert_eq!(LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL, 48);
+        assert_eq!(LEN_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE, 40);
+        assert_eq!(LEN_INTERNAL_BUS_DESTROY_P2P_MAILBOX, 8);
+        assert_eq!(LEN_INTERNAL_HSHUB_PEER_CONN_CONFIG, 12);
+        assert_eq!(CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL, 0x2080_0a71);
+        assert_eq!(CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_REMOTE, 0x2080_0a72);
+        assert_eq!(CMD_INTERNAL_BUS_DESTROY_P2P_MAILBOX, 0x2080_0a73);
+        assert_eq!(CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, 0x2080_0a88);
+
+        let mut p = [0xffu8; 48];
+        encode_p2p_mailbox_local(&mut p, 3, 5, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0, true).unwrap();
+        assert_eq!(rd32(&p, 0).unwrap(), 3);
+        assert_eq!(rd32(&p, 4).unwrap(), 5);
+        assert_eq!(rd64(&p, 8).unwrap(), 0x1111_2222_3333_4444);
+        assert_eq!(rd64(&p, 16).unwrap(), 0x5555_6666_7777_8888);
+        assert_eq!(rd64(&p, 24).unwrap(), 0x9999_aaaa_bbbb_cccc);
+        assert_eq!(p2p_wmb_tag_of(&p).unwrap(), 0);
+        assert_eq!(p[40], 1);
+        assert!(p[41..].iter().all(|&b| b == 0));
+        // The tag is an OUT field at the same offset.
+        wr64(&mut p, 32, 0xdead_beef_cafe_f00d).unwrap();
+        assert_eq!(p2p_wmb_tag_of(&p).unwrap(), 0xdead_beef_cafe_f00d);
+        // Peer ids are 3-bit: 8 is invalid.
+        assert!(encode_p2p_mailbox_local(&mut p, 8, 0, 0, 0, 0, 0, false).is_err());
+
+        let mut r = [0xffu8; 40];
+        encode_p2p_mailbox_remote(&mut r, 5, 3, 0x10, 0x20, 0x30, 0x40).unwrap();
+        assert_eq!(rd32(&r, 0).unwrap(), 5);
+        assert_eq!(rd32(&r, 4).unwrap(), 3);
+        assert_eq!(rd64(&r, 8).unwrap(), 0x10);
+        assert_eq!(rd64(&r, 16).unwrap(), 0x20);
+        assert_eq!(rd64(&r, 24).unwrap(), 0x30);
+        assert_eq!(rd64(&r, 32).unwrap(), 0x40);
+    }
+
+    #[test]
+    fn q156_hshub_and_destroy_encoders() {
+        let mut h = [0xffu8; 12];
+        encode_hshub_peer_conn_config(&mut h, 0, 0, 1 << 6).unwrap();
+        assert_eq!(rd32(&h, 0).unwrap(), 0);
+        assert_eq!(rd32(&h, 4).unwrap(), 0);
+        assert_eq!(rd32(&h, 8).unwrap(), 1 << 6);
+        encode_hshub_peer_conn_config(&mut h, 0, 1 << 6, 0).unwrap();
+        assert_eq!(rd32(&h, 4).unwrap(), 1 << 6);
+        assert_eq!(rd32(&h, 8).unwrap(), 0);
+
+        let mut d = [0xffu8; 8];
+        encode_p2p_mailbox_destroy(&mut d, 7, false).unwrap();
+        assert_eq!(rd32(&d, 0).unwrap(), 7);
+        assert_eq!(d[4], 0);
+        assert!(d[5..].iter().all(|&b| b == 0));
+        assert!(encode_p2p_mailbox_destroy(&mut d, 8, false).is_err());
+    }
+
+    #[test]
+    fn q156_mailbox_slice_is_the_top_512kib_of_the_window() {
+        let win = 256 * 1024 * 1024u64; // TU104 BAR1 identity window
+        assert_eq!(P2P_MAILBOX_BYTES, 512 * 1024);
+        assert_eq!(p2p_mailbox_offset(win), Some(win - 512 * 1024));
+        // A segment fully below the slice does not hit it; one crossing into it does.
+        assert!(!p2p_segment_hits_mailbox(win, 0, 16 * 1024 * 1024));
+        assert!(!p2p_segment_hits_mailbox(win, win - 512 * 1024 - 0x1000, 0x1000));
+        assert!(p2p_segment_hits_mailbox(win, win - 512 * 1024 - 0x1000, 0x2000));
+        assert!(p2p_segment_hits_mailbox(win, win - 0x1000, 0x1000));
+        // A window smaller than the reservation has no slice.
+        assert_eq!(p2p_mailbox_offset(256 * 1024), None);
+        assert!(!p2p_segment_hits_mailbox(256 * 1024, 0, 256 * 1024));
     }
 }

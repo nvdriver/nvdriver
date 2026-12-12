@@ -645,9 +645,207 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar1_a = gpus.bar1_phys(local_gpu)?;
         let bar0_b = gpus.bar0_phys(remote_gpu)?;
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
-        engines
-            .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
-            .map(|(peer_a, _)| peer_a)
+        if let Some((peer_a, _)) =
+            engines.setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
+        {
+            return Some(peer_a);
+        }
+        // Q156: the GA10x/GSP-RM arm. When the LiveEngine path has no engines for
+        // this pair (the TU104 route never activates one) and both GPUs are
+        // ga10x-live, the pair state lives in the GA10x peer table below and the
+        // mailbox is programmed through GSP-RM controls
+        // (`gsp_route::ga10x_setup_p2p_mailbox`). A failed setup returns `None`:
+        // no peer_id is handed out for an unprogrammed pair.
+        if crate::gsp_route::ga10x_gpu(local_gpu) && crate::gsp_route::ga10x_gpu(remote_gpu) {
+            if let Some(peer_a) = ga10x_p2p_peer_id_for(local_gpu, remote_gpu) {
+                return Some(peer_a);
+            }
+            return ga10x_p2p_setup(local_gpu, remote_gpu).map(|(peer_a, _)| peer_a);
+        }
+        None
+    }
+}
+
+/// Q156: one slot of the GA10x per-pair P2P peer table — the slot's index IS the
+/// GPU's peer_id for the pair (8 slots per GPU, mirroring `LiveEnginePool`'s
+/// `p2p_peers` slot semantics in `rmapi_engine.rs`).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct Ga10xP2pSlot {
+    remote_gpu_id: u32,
+    remote_peer_id: u8,
+    refcount: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Ga10xP2pSlot {
+    const EMPTY: Self = Self {
+        remote_gpu_id: 0,
+        remote_peer_id: 0,
+        refcount: 0,
+    };
+}
+
+/// Q156: the 8 peer slots of one GA10x GPU.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct Ga10xP2pGpu {
+    gpu_id: u32,
+    slots: [Ga10xP2pSlot; 8],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Ga10xP2pGpu {
+    const EMPTY: Self = Self {
+        gpu_id: 0,
+        slots: [Ga10xP2pSlot::EMPTY; 8],
+    };
+}
+
+/// Q156: the GA10x per-pair peer table — the ONE owner of GA10x P2P pair state
+/// (Q156 site 1). Construct-time setup (`Node::p2p_object` through the `Engine`
+/// trait's kernel implementation) and the lazy `ensure_p2p_peer_id` path share this
+/// table and its refcounts, mirroring stock's ownership (the P2P-object construct
+/// calls `kbusCreateP2PMapping_HAL` once per pair). Serialized by the RM API node
+/// lock, like `LIVE_ENGINES`.
+#[cfg(not(nv_rs_edu_guest))]
+static mut GA10X_P2P_PEERS: [Ga10xP2pGpu; crate::rmapi_engine::MAX_LIVE_GPUS] =
+    [Ga10xP2pGpu::EMPTY; crate::rmapi_engine::MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_table() -> &'static mut [Ga10xP2pGpu; crate::rmapi_engine::MAX_LIVE_GPUS] {
+    unsafe { &mut *ptr::addr_of_mut!(GA10X_P2P_PEERS) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_entry(gpu: u32) -> Option<&'static mut Ga10xP2pGpu> {
+    ga10x_p2p_table().iter_mut().find(|e| e.gpu_id == gpu)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_p2p_entry_or_new(gpu: u32) -> Option<&'static mut Ga10xP2pGpu> {
+    let t = ga10x_p2p_table();
+    let idx = match t.iter().position(|e| e.gpu_id == gpu) {
+        Some(i) => i,
+        None => {
+            let i = t.iter().position(|e| e.gpu_id == 0)?;
+            t[i].gpu_id = gpu;
+            i
+        }
+    };
+    Some(&mut t[idx])
+}
+
+/// Q156: `local`'s peer_id for the GA10x pair (`local`, `remote`), if the pair is
+/// programmed and held (refcount > 0). Does not allocate or refcount — the read
+/// side of the table, mirroring `LiveEnginePool::peer_id_for`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_p2p_peer_id_for(local: u32, remote: u32) -> Option<u8> {
+    let e = ga10x_p2p_entry(local)?;
+    e.slots
+        .iter()
+        .position(|s| s.remote_gpu_id == remote && s.refcount > 0)
+        .map(|idx| idx as u8)
+}
+
+/// Q156: allocates (or refcounts) the GA10x pair (`local`, `remote`) and programs
+/// its mailbox through GSP-RM (`gsp_route::ga10x_setup_p2p_mailbox`), returning
+/// `(peer_local, peer_remote)`. Mirrors `LiveEnginePool::setup_p2p_mailbox`'s
+/// contract: an already-programmed pair is refcounted and returned as-is; a fresh
+/// pair takes the first free slot on each GPU with refcount 1. The slots are
+/// committed to the table only AFTER the hardware setup succeeds — a failed
+/// control leaves no pair state behind, and `None` is returned.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_p2p_setup(local: u32, remote: u32) -> Option<(u8, u8)> {
+    unsafe {
+        if local == 0 || remote == 0 || local == remote {
+            return None;
+        }
+        if !crate::gsp_route::ga10x_gpu(local) || !crate::gsp_route::ga10x_gpu(remote) {
+            return None;
+        }
+        if let Some(pa) = ga10x_p2p_peer_id_for(local, remote) {
+            let pb = ga10x_p2p_peer_id_for(remote, local)?;
+            let ea = ga10x_p2p_entry(local)?;
+            ea.slots[pa as usize].refcount = ea.slots[pa as usize].refcount.saturating_add(1);
+            let eb = ga10x_p2p_entry(remote)?;
+            eb.slots[pb as usize].refcount = eb.slots[pb as usize].refcount.saturating_add(1);
+            return Some((pa, pb));
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let gpus = &(&*ptr).gpus;
+        let bar0_l = gpus.bar0_phys(local)?;
+        let bar0_r = gpus.bar0_phys(remote)?;
+        let pa = {
+            let e = ga10x_p2p_entry_or_new(local)?;
+            e.slots.iter().position(|s| s.remote_gpu_id == 0)? as u8
+        };
+        let pb = {
+            let e = ga10x_p2p_entry_or_new(remote)?;
+            e.slots.iter().position(|s| s.remote_gpu_id == 0)? as u8
+        };
+        if !crate::gsp_route::ga10x_setup_p2p_mailbox(local, bar0_l, remote, bar0_r, pa, pb) {
+            return None;
+        }
+        let ea = ga10x_p2p_entry(local)?;
+        ea.slots[pa as usize] = Ga10xP2pSlot {
+            remote_gpu_id: remote,
+            remote_peer_id: pb,
+            refcount: 1,
+        };
+        let eb = ga10x_p2p_entry(remote)?;
+        eb.slots[pb as usize] = Ga10xP2pSlot {
+            remote_gpu_id: local,
+            remote_peer_id: pa,
+            refcount: 1,
+        };
+        Some((pa, pb))
+    }
+}
+
+/// Q156: releases one reference on the GA10x pair (`local`, `remote`); when the
+/// refcount reaches 0 the mailbox is destroyed through GSP-RM
+/// (`gsp_route::ga10x_teardown_p2p_mailbox`, issuing the DESTROY control per GPU)
+/// and both slots are freed. A pair that is not in the table is a no-op (the
+/// LiveEngine path owns it, or it was never set up).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_p2p_release(local: u32, remote: u32) {
+    let (pa, pb, last) = {
+        let Some(ea) = ga10x_p2p_entry(local) else {
+            return;
+        };
+        let Some(pa) = ea
+            .slots
+            .iter()
+            .position(|s| s.remote_gpu_id == remote && s.refcount > 0)
+        else {
+            return;
+        };
+        let pb = ea.slots[pa].remote_peer_id as usize;
+        let new_rc = ea.slots[pa].refcount.saturating_sub(1);
+        ea.slots[pa].refcount = new_rc;
+        if pb < 8 {
+            if let Some(eb) = ga10x_p2p_entry(remote) {
+                if eb.slots[pb].remote_gpu_id == local {
+                    eb.slots[pb].refcount = new_rc;
+                }
+            }
+        }
+        (pa as u8, pb as u8, new_rc == 0)
+    };
+    if last {
+        crate::gsp_route::ga10x_teardown_p2p_mailbox(local, pa, remote, pb);
+        if let Some(ea) = ga10x_p2p_entry(local) {
+            ea.slots[pa as usize] = Ga10xP2pSlot::EMPTY;
+        }
+        if let Some(eb) = ga10x_p2p_entry(remote) {
+            if eb.slots[pb as usize].remote_gpu_id == local {
+                eb.slots[pb as usize] = Ga10xP2pSlot::EMPTY;
+            }
+        }
     }
 }
 
@@ -660,9 +858,21 @@ pub(crate) unsafe fn p2p_peer_ids(gpu_a: u32, gpu_b: u32) -> Option<(u8, u8)> {
             return None;
         }
         let engines = &*ptr::addr_of!(LIVE_ENGINES);
-        let pa = engines.peer_id_for(gpu_a, gpu_b)?;
-        let pb = engines.peer_id_for(gpu_b, gpu_a)?;
-        Some((pa, pb))
+        if let (Some(pa), Some(pb)) = (
+            engines.peer_id_for(gpu_a, gpu_b),
+            engines.peer_id_for(gpu_b, gpu_a),
+        ) {
+            return Some((pa, pb));
+        }
+        // Q156: GA10x pairs programmed through GSP-RM live in the peer table below
+        // (site 1 owns all GA10x pair state; every reader consults the same table).
+        match (
+            ga10x_p2p_peer_id_for(gpu_a, gpu_b),
+            ga10x_p2p_peer_id_for(gpu_b, gpu_a),
+        ) {
+            (Some(pa), Some(pb)) => Some((pa, pb)),
+            _ => None,
+        }
     }
 }
 
