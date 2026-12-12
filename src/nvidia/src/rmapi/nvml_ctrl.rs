@@ -808,14 +808,14 @@ pub fn bios_info_v1_with_version(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let count = get(params, 0) as usize;
-    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 32 || nested.len() < 8 * count {
-        return status::INVALID_ARGUMENT;
-    }
+    let count = match crate::rmapi::gpu::v1_info_list_nonzero_count(
+        params,
+        nested,
+        crate::rmapi::gpu::BIOS_INFO_MAX_SIZE,
+    ) {
+        Ok(n) => n,
+        Err(st) => return st,
+    };
     for i in 0..count {
         let idx = get(nested, 8 * i);
         let val = match idx {

@@ -262,6 +262,12 @@ pub const CMD_PCI_BAR_INFO: u32 = 0x2080_1803;
 pub const CMD_BUS_INFO: u32 = 0x2080_1802;
 pub const CMD_BUS_INFO_V2: u32 = 0x2080_1823;
 pub const CMD_BIOS_INFO: u32 = 0x2080_0802;
+/// `NV2080_CTRL_BIOS_INFO_MAX_SIZE` (580.178.04 & 620.73.04 `ctrl2080bios.h:42`).
+pub const BIOS_INFO_MAX_SIZE: usize = 0x0f;
+/// `NV2080_CTRL_BUS_INFO_MAX_LIST_SIZE` (580.178.04 `ctrl2080bus.h:341`, 620.73.04 `:390`).
+pub const BUS_INFO_MAX_LIST_SIZE: usize = 0x34;
+/// `NV2080_CTRL_FB_INFO_MAX_LIST_SIZE` (580.178.04 `ctrl2080fb.h:372`, 620.73.04 `:397`).
+pub const FB_INFO_MAX_LIST_SIZE: usize = 0x80;
 pub const CMD_GPU_QUERY_ECC_CONFIGURATION: u32 = 0x2080_0133;
 pub const CMD_GPU_GET_OEM_BOARD_INFO: u32 = 0x2080_013f;
 pub const CMD_GPU_GET_INFOROM_OBJECT_VERSION: u32 = 0x2080_014b;
@@ -3735,6 +3741,46 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Validates the `{ NvU32 listSize; NvP64 listPtr; }` header (16 bytes) and `nested` buffer of
+/// a deprecated v1 `{ index, data }` info-list control matching stock `CONVERT_TO_V2_EX` /
+/// `ctrlparamAcquire` (`rmapi_deprecated_control.c:236-265` in 580.178.04 & 620.73.04) and
+/// `rmapiParamsCopyIn` (`param_copy.c:207-216`):
+/// - `params.len() < 16` -> `INVALID_PARAM_STRUCT`;
+/// - `count == 0` -> `Ok(0)` without inspecting `listPtr` (passes on to V2's zero-count rule);
+/// - `count > max` -> `OUT_OF_RANGE` (`0x5b`, checked before `listPtr`);
+/// - `listPtr == 0` or `nested.len() < 8 * count` -> `INVALID_ARGUMENT` (`0x1f`).
+pub fn v1_info_list_count(params: &[u8], nested: &[u8], max: usize) -> Result<usize, NvStatus> {
+    if params.len() < 16 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let count = get(params, 0) as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    if count > max {
+        return Err(status::OUT_OF_RANGE);
+    }
+    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+    let needed = count.checked_mul(8);
+    if list_ptr == 0 || needed.is_none_or(|n| nested.len() < n) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok(count)
+}
+
+/// Like [`v1_info_list_count`], but rejects `count == 0` with `NV_ERR_INVALID_ARGUMENT`
+/// for info-list controls whose V2 path requires a non-empty list.
+pub fn v1_info_list_nonzero_count(
+    params: &[u8],
+    nested: &[u8],
+    max: usize,
+) -> Result<usize, NvStatus> {
+    match v1_info_list_count(params, nested, max)? {
+        0 => Err(status::INVALID_ARGUMENT),
+        n => Ok(n),
+    }
+}
+
 fn bus_info_lookup(gpu_id: u32, family: Option<ArchFamily>, idx: u32) -> Option<u32> {
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
@@ -3764,7 +3810,7 @@ pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
 
 fn bus_info_v2_for_family(gpu_id: u32, family: Option<ArchFamily>, params: &mut [u8]) -> NvStatus {
     let count = get(params, 0) as usize;
-    if count == 0 || count > 0x33 {
+    if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
@@ -3799,14 +3845,10 @@ fn bus_info_v1_for_family(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let count = get(params, 0) as usize;
-    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 0x33 || nested.len() < 8 * count {
-        return status::INVALID_ARGUMENT;
-    }
+    let count = match v1_info_list_nonzero_count(params, nested, BUS_INFO_MAX_LIST_SIZE) {
+        Ok(n) => n,
+        Err(st) => return st,
+    };
     for i in 0..count {
         let idx = get(nested, 8 * i);
         let Some(val) = bus_info_lookup(gpu_id, family, idx) else {
@@ -4220,13 +4262,10 @@ fn fb_info_v1_with_stats(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let count = get(params, 0) as usize;
-    if count == 0 || count > 128 || nested.len() < 8 * count {
-        return status::INVALID_ARGUMENT;
-    }
+    let count = match v1_info_list_nonzero_count(params, nested, FB_INFO_MAX_LIST_SIZE) {
+        Ok(n) => n,
+        Err(st) => return st,
+    };
     let ram_kib = if usable_vram_bytes >= (1u64 << 20) {
         (usable_vram_bytes >> 10).min(u64::from(u32::MAX)) as u32
     } else if bars.bar1_size >= (1u64 << 30) {
