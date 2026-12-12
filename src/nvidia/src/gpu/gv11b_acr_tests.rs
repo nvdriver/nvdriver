@@ -205,10 +205,6 @@ fn gv11b_wpr1_bounds_decode_and_validate() {
     assert_eq!(m.writes_to(FB_MMU_WPR_INFO), [2, 2, 2, 3]);
     assert_eq!(wpr.start, 0x2_0000_0000);
 
-    // Persistent stale index exhausts retry bound and fails.
-    m.regs.insert(0xdead_0002, 0x0200_0000);
-    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
-
     let mut m = wpr_mock(0x0300_0002, 0x0200_0003);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
 
@@ -217,6 +213,29 @@ fn gv11b_wpr1_bounds_decode_and_validate() {
 
     let mut m = wpr_mock(0x0100_0002, 0xffff_ff03);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::DmaOutOfRange));
+}
+
+#[test]
+fn gv11b_wpr1_read_timeout_is_distinct_from_invalid_bounds() {
+    // The index never echoes back: polling stops after the bound with a timeout.
+    let mut m = wpr_mock(0x0200_0000, 0x0203_fe03);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::WprReadTimeout));
+    assert_eq!(
+        m.writes_to(FB_MMU_WPR_INFO),
+        vec![WPR_INFO_WPR1_LO; WPR_INFO_POLLS as usize]
+    );
+
+    // A stale echo on the hi index also times out, after lo was read.
+    let mut m = wpr_mock(0x0200_0002, 0x0203_fe00);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::WprReadTimeout));
+    assert_eq!(
+        m.writes_to(FB_MMU_WPR_INFO).len(),
+        1 + WPR_INFO_POLLS as usize
+    );
+
+    // Both indexes echo, but the decoded region is unaligned: invalid, not a timeout.
+    let mut m = wpr_mock(0x0200_0012, 0x0203_fe03);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::InvalidWpr));
 }
 
 #[test]
