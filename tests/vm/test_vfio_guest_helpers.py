@@ -210,6 +210,26 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     )
 
 
+class GuestVmlinuzTests(unittest.TestCase):
+    def test_overlapping_stagings_each_publish_the_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_sh(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+                calls.append(cmd)
+                if len(calls) == 1:
+                    vfio.guest_vmlinuz("6.0-test")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-test")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(staged.read_bytes(), b"kernel")
+            self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
 
@@ -631,7 +651,7 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("-kernel /repo/target/vm/vmlinuz", joined)
         self.assertIn("-initrd /repo/target/vm-vfio/initramfs.cpio.gz", joined)
         self.assertIn("console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc", joined)
-        self.assertIn("local,path=/repo,mount_tag=repo", joined)
+        self.assertIn("local,path=/repo,mount_tag=repo,security_model=none,readonly=on", joined)
         self.assertIn("local,path=/usr,mount_tag=hostusr", joined)
 
     def test_extra_args_are_appended_before_kernel(self) -> None:

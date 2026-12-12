@@ -10,6 +10,15 @@
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
+struct nv_rs_pci;
+
+void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b)
+{
+    (void)pci;
+    (void)stage;
+    (void)a;
+    (void)b;
+}
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -263,6 +272,11 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_is_disconnected, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_channel_online, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_lock, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_unlock, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_pramin_zero, void *, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
@@ -290,10 +304,23 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
-// The GSP queue fixture only rings the command doorbell.
+int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+bool fixture_mmio_active(void);
+
+// Interrupt-safe BAR0 accesses reach the programmed MMIO model like process-context ones.
+int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
+{
+    if (!pci || !fixture_mmio_active())
+        abort();
+    return nv_rs_pci_read32(pci, offset, value);
+}
+
+// Outside the MMIO model, the GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (pci && fixture_mmio_active())
+        return nv_rs_pci_write32(pci, offset, value);
     if (pci || offset != 0x110c00 || value)
         abort();
     return 0;

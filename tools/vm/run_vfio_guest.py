@@ -32,7 +32,6 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
-VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
@@ -120,6 +119,33 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def privileged_exists(path: Path) -> bool:
+    """Whether `path` exists, looked up as root: /boot may be searchable only by root."""
+    cmd = ["test", "-e", str(path)] if os.geteuid() == 0 else ["sudo", "-n", "test", "-e", str(path)]
+    return subprocess.run(cmd, check=False).returncode == 0
+
+
+def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` and `exists` are injectable for tests."""
+    images = (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+    image = next((image for image in images if exists(image)), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
+def guest_vmlinuz(kver: str) -> Path:
+    """The host kernel's image staged for the guest, one per release, so a host kernel change stages its own."""
+    staged = ROOT / f"target/vm/vmlinuz-{kver}"
+    if not staged.exists():
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+            partial = Path(tmp) / staged.name
+            sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
+            partial.replace(staged)
+    return staged
 
 
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
@@ -712,10 +738,6 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
-        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
-
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
@@ -809,7 +831,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -1020,7 +1042,7 @@ def build_qemu_cmd(
                 "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
             ]
     qemu_cmd += [
-        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         *extra_args,
         "-kernel", str(vmlinuz),
@@ -1144,6 +1166,32 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. The guest boots the host's kernel image, wherever the distribution installs it.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            host_kernel_image("6.1.0-1", root, Path.exists)
+            _check(False, "a missing kernel image must be reported")
+        except FileNotFoundError:
+            pass
+        (root / "boot").mkdir()
+        (root / "boot/vmlinuz-6.1.0-1").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "boot/vmlinuz-6.1.0-1",
+            "kernel image in /boot",
+        )
+        (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+        (root / "lib/modules/6.1.0-1/vmlinuz").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "lib/modules/6.1.0-1/vmlinuz",
+            "kernel image by module dir",
+        )
+        hidden = root / "boot/vmlinuz-6.1.0-2"
+        _check(
+            host_kernel_image("6.1.0-2", root, lambda p: p == hidden) == hidden,
+            "kernel image found by a privileged lookup",
+        )
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
@@ -1467,6 +1515,7 @@ def main() -> int:
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
+    vmlinuz = guest_vmlinuz(os.uname().release)
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
@@ -1476,7 +1525,7 @@ def main() -> int:
         hole64_gb=hole64_gb,
         root=ROOT,
         extra_args=extra_args,
-        vmlinuz=VMLINUZ,
+        vmlinuz=vmlinuz,
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
