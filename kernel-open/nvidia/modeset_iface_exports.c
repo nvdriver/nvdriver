@@ -54,6 +54,11 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
                                                  u32 *out_page_count,
                                                  u64 *out_size,
                                                  u64 *out_pin_token);
+extern int nv_rs_modeset_semsurf_read(u32 h_client, u32 h_semsurf, u64 index,
+                                      u64 *out_value);
+extern int nv_rs_modeset_semsurf_import_dup(u32 gpu_id, u32 dst_client,
+                                            u32 dst_parent, u32 dst_handle,
+                                            u32 src_client, u32 src_handle);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
                                           u32 h_device, u32 h_memory,
                                           u32 h_class, u64 phys_addr,
@@ -286,6 +291,22 @@ extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 ind
                                                      u64 event_ptr, u64 event_size);
 extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
                                                      u8 target_present, u32 ctx_type);
+extern int nv_rs_drm_validate_semsurf_export_to_syncobj_point(u8 modeset_enabled, u32 ctx_type,
+                                                              u8 syncobj_found);
+extern int nv_rs_drm_validate_syncobj_get_syncfd(u8 modeset_enabled, u8 syncobj_found);
+extern int nv_rs_drm_validate_color_mgmt(u64 degamma_bytes, u64 ctm_bytes, u64 gamma_bytes);
+extern int nv_rs_drm_ctm_to_csc(const u64 *ctm_matrix_9, s32 *out_csc_12);
+extern u8 nv_rs_drm_parse_edid_vrr(u32 conn_type, const u8 *edid, u32 edid_len,
+                                   u8 dp_msa_timing_par_ignored,
+                                   u16 *out_min_hz, u16 *out_max_hz);
+extern int nv_rs_drm_pack_olut_direct10(const void *entries, u32 entry_count,
+                                        u8 *out_buf, u32 out_len);
+extern int nv_rs_drm_pack_ilut_direct10(const void *entries, u32 entry_count,
+                                        u8 *out_buf, u32 out_len);
+extern u8 nv_rs_drm_csc_is_identity(const s32 *csc_12);
+extern u32 nv_rs_drm_vrr_stall_lock_word(u8 enable);
+extern u32 nv_rs_drm_vrr_display_rate_word(u8 enable, u16 min_hz);
+extern u32 nv_rs_drm_vrr_max_vblank_ext_lines(u32 pclk_khz, u32 htotal, u32 vtotal, u16 min_hz);
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
@@ -378,6 +399,8 @@ EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
+EXPORT_SYMBOL(nv_rs_modeset_semsurf_read);
+EXPORT_SYMBOL(nv_rs_modeset_semsurf_import_dup);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
@@ -515,3 +538,14 @@ EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_nvkms);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_dmabuf);
 EXPORT_SYMBOL(nv_rs_drm_validate_prime_fence_ctx_create);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_prime_fence_attach);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_export_to_syncobj_point);
+EXPORT_SYMBOL(nv_rs_drm_validate_syncobj_get_syncfd);
+EXPORT_SYMBOL(nv_rs_drm_validate_color_mgmt);
+EXPORT_SYMBOL(nv_rs_drm_ctm_to_csc);
+EXPORT_SYMBOL(nv_rs_drm_parse_edid_vrr);
+EXPORT_SYMBOL(nv_rs_drm_pack_olut_direct10);
+EXPORT_SYMBOL(nv_rs_drm_pack_ilut_direct10);
+EXPORT_SYMBOL(nv_rs_drm_csc_is_identity);
+EXPORT_SYMBOL(nv_rs_drm_vrr_stall_lock_word);
+EXPORT_SYMBOL(nv_rs_drm_vrr_display_rate_word);
+EXPORT_SYMBOL(nv_rs_drm_vrr_max_vblank_ext_lines);

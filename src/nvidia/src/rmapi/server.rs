@@ -140,6 +140,11 @@ pub trait Objects {
     fn client_control(&mut self, _client: u32, _cmd: u32, _params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Current process instance start time (`nv_rs_current_process_start_time`),
+    /// bound to newly created clients inside [`Server::alloc`].
+    fn current_process_start_time(&self) -> u64 {
+        0
+    }
 }
 
 /// No class other than the client is available: constructors and controls answer
@@ -225,6 +230,9 @@ struct Client {
     handle: u32,
     owner: u64,
     pid: u32,
+    /// Monotonic boot start time of the allocating process (`nv_rs_current_start_time`),
+    /// distinguishing process instances across TGID reuse.
+    pid_start_time: u64,
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
@@ -255,6 +263,8 @@ struct Resource {
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
     shared_all: bool,
     shared_pid: u32,
+    /// Monotonic boot start time of the `RS_SHARE_TYPE_PID` grantee process instance.
+    shared_pid_start_time: u64,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -719,6 +729,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// The `(pid, pid_start_time)` process-instance identity that allocated `handle`.
+    pub fn client_pid_identity(&self, handle: u32) -> Option<(u32, u64)> {
+        let slot = self.client_slot(handle)?;
+        self.clients[slot].map(|client| (client.pid, client.pid_start_time))
+    }
+    /// Binds a newly allocated client handle to the allocating process's monotonic start time
+    /// so later PID checks cannot match a different process after TGID reuse.
+    pub fn set_client_pid_start_time(&mut self, handle: u32, pid_start_time: u64) {
+        if let Some(slot) = self.client_slot(handle) {
+            if let Some(client) = self.clients[slot].as_mut() {
+                client.pid_start_time = pid_start_time;
+            }
+        }
+    }
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_slot(handle)
@@ -758,17 +782,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .as_ref()
             .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
     }
+    #[inline]
+    fn pid_instance_matches(
+        grant_pid: u32,
+        grant_start_time: u64,
+        caller_pid: u32,
+        caller_start_time: u64,
+    ) -> bool {
+        grant_pid != 0
+            && caller_pid != 0
+            && grant_pid == caller_pid
+            && grant_start_time == caller_start_time
+    }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
-    /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
-    /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
-    /// source object when this table holds it; without it only the client-level rules apply.
-    fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
-        let src_pid = self.client_pid(src_client).unwrap_or(0);
+    /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero process
+    /// instance `(pid, pid_start_time)`, admin, or explicitly shared via `NV_ESC_RM_SHARE`
+    /// (`_nv000663rm`). `src` is the source object when this table holds it; without it
+    /// only the client-level rules apply.
+    fn may_share_from(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        src_client: u32,
+        src: Option<&Resource>,
+    ) -> bool {
+        let (src_pid, src_start_time) = self.client_pid_identity(src_client).unwrap_or((0, 0));
         self.client_owned_by(src_client, caller)
             || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
+            || Self::pid_instance_matches(src_pid, src_start_time, caller.pid, caller_start_time)
             || src.is_some_and(|r| {
-                r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+                r.shared_all
+                    || Self::pid_instance_matches(
+                        r.shared_pid,
+                        r.shared_pid_start_time,
+                        caller.pid,
+                        caller_start_time,
+                    )
             })
     }
     /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
@@ -778,17 +827,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .and_then(|slot| self.resources[slot])
             .is_some_and(|r| is_non_copyable_class(r.class))
     }
-    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
-    /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
-    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+    /// `may_share_from` for `(src_client, src_handle)`, bound to `caller_start_time`, using
+    /// the object's share flags when this table holds it. Declines non-copyable host-side
+    /// classes (`0xc639`/`0xc640`) so GSP forwarding falls through to
+    /// `ControlNode::dup_object` / `validate_dup`.
+    pub fn may_dup_from_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
         if src.is_some_and(|r| is_non_copyable_class(r.class)) {
             return false;
         }
-        self.may_share_from(caller, src_client, src.as_ref())
+        self.may_share_from(caller, caller_start_time, src_client, src.as_ref())
+    }
+    /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
+    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
+    /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
+    pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+        self.may_dup_from_with_start_time(caller, 0, src_client, src_handle)
     }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
@@ -811,26 +873,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.clients[slot].as_ref().map(|entry| &entry.share)
     }
 
-    /// Whether `caller` may take a reference to `(client, handle)` under the share policy in
-    /// [`Self::may_share_from`], after checking the object exists. Returns the resource slot.
-    fn share_check(&self, caller: &Caller, client: u32, handle: u32) -> Result<usize, NvStatus> {
+    /// Whether `caller` (at `caller_start_time`) may take a reference to `(client, handle)`
+    /// under [`Self::may_share_from`], after checking the object exists.
+    fn share_check(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        client: u32,
+        handle: u32,
+    ) -> Result<usize, NvStatus> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if !self.may_share_from(caller, client, Some(&res)) {
+        if !self.may_share_from(caller, caller_start_time, client, Some(&res)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(slot)
+    }
+
+    /// The share policy of [`Self::dup_resource`] bound to the caller's process start time,
+    /// preventing PID-reuse authorization bypass across DRM/UVM/RM imports.
+    pub fn may_share_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        client: u32,
+        handle: u32,
+    ) -> Result<(), NvStatus> {
+        self.share_check(caller, caller_start_time, client, handle)
+            .map(|_| ())
     }
 
     /// The share policy of [`Self::dup_resource`] for kernel paths that take a reference to
     /// a user's object without an RM dup of their own (the integrated UVM node's
     /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
     pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
-        self.share_check(caller, client, handle).map(|_| ())
+        self.may_share_with_start_time(caller, 0, client, handle)
     }
 
     /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
@@ -838,10 +919,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
     /// `dst_parent_in_classes` lets the host preflight recognize a live GSP-forwarded parent
     /// recorded only in `GpuClasses` so non-copyable SMC sources return `INVALID_ARGUMENT`
-    /// rather than `INVALID_OBJECT_PARENT`.
+    /// rather than `INVALID_OBJECT_PARENT`. PID-based share grants are matched against
+    /// `caller_start_time` so a reused TGID cannot inherit another process's grant.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_dup(
         &self,
         caller: &Caller,
+        caller_start_time: u64,
         dst_client: u32,
         dst_parent: u32,
         dst_parent_in_classes: bool,
@@ -874,7 +958,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !parent_in_server {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        if !self.may_share_from(caller, src_client, Some(&src)) {
+        if !self.may_share_from(caller, caller_start_time, src_client, Some(&src)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(ValidatedDup {
@@ -922,10 +1006,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            shared_pid_start_time: 0,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
+    /// into `(dst_client, dst_parent, *dst_handle)`, validating PID-based grants against
+    /// `caller_start_time`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dup_resource_with_start_time(
+        &mut self,
+        caller: &Caller,
+        caller_start_time: u64,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        let validated = self.validate_dup(
+            caller,
+            caller_start_time,
+            dst_client,
+            dst_parent,
+            false,
+            src_client,
+            src_handle,
+        )?;
+        self.commit_dup(validated, dst_handle)
     }
 
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
@@ -939,10 +1050,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
-        let validated = self.validate_dup(
-            caller, dst_client, dst_parent, false, src_client, src_handle,
-        )?;
-        self.commit_dup(validated, dst_handle)
+        self.dup_resource_with_start_time(
+            caller, 0, dst_client, dst_parent, dst_handle, src_client, src_handle,
+        )
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
@@ -989,6 +1099,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            shared_pid_start_time: 0,
             child_count: 0,
         };
         self.insert_resource_at(slot, res);
@@ -1003,13 +1114,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
-    pub fn share_resource(
+    /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`,
+    /// binding `RS_SHARE_TYPE_PID` grants to `target_start_time` (`None` when the named
+    /// target process does not exist).
+    #[allow(clippy::too_many_arguments)]
+    pub fn share_resource_with_start_time(
         &mut self,
         caller: &Caller,
         client: u32,
         handle: u32,
         target: u32,
+        target_start_time: Option<u64>,
         share_type: u16,
         action: u16,
     ) -> NvStatus {
@@ -1034,24 +1149,55 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if action & 0x6 != 0 {
             return status::NOT_SUPPORTED;
         }
-        match share_type {
-            1 => {}
+        let resolved_start_time = match share_type {
+            1 => 0,
             4 => {
-                if action == 0 && target == 0 {
-                    return status::INVALID_ARGUMENT;
+                if (action & 0x1) == 0 {
+                    if target == 0 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    let Some(st) = target_start_time else {
+                        return status::INVALID_ARGUMENT;
+                    };
+                    st
+                } else {
+                    0
                 }
             }
             _ => return status::NOT_SUPPORTED,
-        }
+        };
         if action & 0x1 != 0 {
             res.shared_all = false;
             res.shared_pid = 0;
+            res.shared_pid_start_time = 0;
         } else if share_type == 4 {
             res.shared_pid = target;
+            res.shared_pid_start_time = resolved_start_time;
         } else {
             res.shared_all = true;
         }
         status::OK
+    }
+
+    /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
+    pub fn share_resource(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+        target: u32,
+        share_type: u16,
+        action: u16,
+    ) -> NvStatus {
+        self.share_resource_with_start_time(
+            caller,
+            client,
+            handle,
+            target,
+            Some(0),
+            share_type,
+            action,
+        )
     }
 
     /// Returns `(class, internal_class, high_priority)` for a live resource handle.
@@ -1111,6 +1257,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            shared_pid_start_time: 0,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -1232,6 +1379,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         caller: &Caller,
         request: &mut Alloc,
         params: &mut [u8],
+        caller_start_time: u64,
     ) -> NvStatus {
         let Some(slot) = self.clients.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
@@ -1257,6 +1405,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             handle,
             owner: caller.owner,
             pid: caller.pid,
+            pid_start_time: caller_start_time,
             generator: 0,
             share: ShareList::new(),
             gpus: [0; MAX_CLIENT_GPUS],
@@ -1323,7 +1472,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::LIB_RM_VERSION_MISMATCH;
         }
         if escape::is_client_class(request.class) {
-            return self.alloc_client(caller, request, params);
+            return self.alloc_client(
+                caller,
+                request,
+                params,
+                objects.current_process_start_time(),
+            );
         }
         let Some(descriptor) = resources::lookup(request.class) else {
             return status::INVALID_CLASS;
@@ -1408,6 +1562,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
+            shared_pid_start_time: 0,
             child_count: 0,
         };
         let clients = &self.clients;
@@ -1511,6 +1666,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         invalidated: false,
                         shared_all: false,
                         shared_pid: 0,
+                        shared_pid_start_time: 0,
                         child_count: 0,
                     },
                 );
@@ -1572,6 +1728,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 invalidated: false,
                 shared_all: false,
                 shared_pid: 0,
+                shared_pid_start_time: 0,
                 child_count: 0,
             },
         );
@@ -2272,6 +2429,7 @@ mod dependant_order_tests {
                 invalidated: i % 13 == 0,
                 shared_all: false,
                 shared_pid: 0,
+                shared_pid_start_time: 0,
                 child_count: 0,
             };
             if i % 17 == 0 {

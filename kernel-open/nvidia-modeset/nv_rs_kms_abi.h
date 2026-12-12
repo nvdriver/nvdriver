@@ -18,6 +18,12 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
+#define NV_RS_KMS_OPS_ABI_VERSION 2U
+
+/* Bitmask returned by nv_rs_kms_ops::get_head_features(). */
+#define NV_RS_KMS_HEAD_FEAT_COLOR_MGMT (1U << 0)
+#define NV_RS_KMS_HEAD_FEAT_VRR        (1U << 1)
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -98,7 +104,9 @@ struct nv_rs_kms_connector_info {
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
 	u32 sor_index;
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
-	u32 type;             /* enum nv_rs_kms_connector_type */
+	u8  type;             /* enum nv_rs_kms_connector_type */
+	u8  dp_msa_timing_par_ignored; /* DPCD 0x00007 bit 6 (MSA_TIMING_PAR_IGNORED) */
+	u8  reserved[2];
 	u8  connected;
 	u8  is_dp_mst;
 	u8  internal;
@@ -174,7 +182,11 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	u8  pad[2];
+	u8  vrr_enabled;
+	u8  out_applied;          /* Set to 1 by commit_head iff HW Core/Window work submitted */
+	u8  out_scanout_applied;  /* Set to 1 by commit_head iff Window/scanout commit applied */
+	u8  pad2;
+	u16 vrr_min_hz;           /* Connector EDID VRR min refresh (Hz), 0 if unset */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -189,6 +201,27 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+};
+
+/* Layout-identical to Linux UAPI struct drm_color_lut (4 x u16 = 8 bytes). */
+struct nv_rs_kms_lut_entry {
+	u16 red;
+	u16 green;
+	u16 blue;
+	u16 reserved;
+};
+
+struct nv_rs_kms_color_state {
+	u32 head;
+	u8  degamma_enabled;
+	u8  gamma_enabled;
+	u8  ctm_enabled;
+	u8  pad;
+	u32 degamma_len;
+	u32 gamma_len;
+	const struct nv_rs_kms_lut_entry *degamma_lut;
+	const struct nv_rs_kms_lut_entry *gamma_lut;
+	s32 ctm_csc[3][4];    /* S15.16 3x4 CSC matrix (column 3 zeroed) */
 };
 
 struct nv_rs_kms_device;
@@ -207,6 +240,9 @@ struct nv_rs_kms_drm_callbacks {
 };
 
 struct nv_rs_kms_ops {
+	u32 abi_version;
+	u32 ops_size;
+
 	u32 (*enumerate_gpus)(u32 *gpu_ids, u32 max_gpus);
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
 
@@ -246,7 +282,7 @@ struct nv_rs_kms_ops {
 			    struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
-			   const struct nv_rs_kms_head_commit *commit);
+			   struct nv_rs_kms_head_commit *commit);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
@@ -277,8 +313,12 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+
+	u32 (*get_head_features)(struct nv_rs_kms_device *dev, u32 head);
+	int (*set_lut)(struct nv_rs_kms_device *dev,
+		       const struct nv_rs_kms_color_state *color);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, size_t ops_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

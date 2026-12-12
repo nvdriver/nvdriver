@@ -824,7 +824,12 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             gpu_access: 0,
             pinned: false,
         };
-        match (&*ptr).server.may_share(&caller, client, handle) {
+        match (&*ptr).server.may_share_with_start_time(
+            &caller,
+            current_process_start_time(),
+            client,
+            handle,
+        ) {
             Ok(()) => nv_rs_core::rmapi::status::OK,
             Err(st) => st,
         }
@@ -966,12 +971,35 @@ pub(crate) unsafe fn visit_video_range(
 unsafe extern "C" {
     fn nv_rs_current_tgid() -> u32;
     fn nv_rs_current_start_time() -> u64;
+    fn nv_rs_pid_start_time(init_pid: u32) -> u64;
     fn nv_rs_current_nice() -> i32;
     fn nv_rs_current_uid() -> u32;
     fn nv_rs_current_comm(out: *mut u8, len: usize);
     fn nv_rs_current_has_desktop_cap() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
+}
+
+pub(crate) fn current_process_start_time() -> u64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        nv_rs_current_start_time()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    0
+}
+
+pub(crate) fn pid_start_time(pid: u32) -> Option<u64> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let st = unsafe { nv_rs_pid_start_time(pid) };
+        (st != 0).then_some(st)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = pid;
+        Some(0)
+    }
 }
 
 /// Records a newly allocated `0xa06c` TSG in `gpu_nice` using the caller's active `Node` borrow
@@ -5196,6 +5224,118 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
     }
 }
 
+/// Reads slot `index` of an `NV_SEMAPHORE_SURFACE` (`0x00da`) handle owned by `h_client`
+/// directly from its GPU-shared system-memory backing pages (`_semsurfGetValue`).
+/// Returns `0` on success, `-2` (`-ENOENT`) if the handle is unknown, `-11` (`-EAGAIN`)
+/// on transient pending-DMA-unmap refusal, `-19` (`-ENODEV`) if RM is inactive, or
+/// `-22` (`-EINVAL`) / `-34` (`-ERANGE`) on invalid handle/slot.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn modeset_semsurf_read(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    out_value: &mut u64,
+) -> i32 {
+    unsafe {
+        *out_value = 0;
+        if h_client == 0 || h_semsurf == 0 {
+            return EINVAL;
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        let node = &mut *node_ptr;
+        let Some(entry) = node.classes.find(h_client, h_semsurf) else {
+            return -2; // -ENOENT
+        };
+        if entry.kind != nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface {
+            return EINVAL;
+        }
+        let Some(rec) = node.classes.find_semsurf(entry.instance) else {
+            return -2; // -ENOENT
+        };
+        let Some(slots) = node.classes.semsurf_slot_count(&rec) else {
+            return -2; // -ENOENT
+        };
+        if index >= slots {
+            return -34; // -ERANGE
+        }
+        match node.classes.read_semsurf_value(&rec, index, &mut KernelOs) {
+            Ok(v) => {
+                *out_value = v;
+                0
+            }
+            Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => -11, // -EAGAIN
+            Err(_) => -5,                                                  // -EIO
+        }
+    }
+}
+
+/// Authorizes the calling userspace process against RM's ownership/sharing policy
+/// (`Server::may_share`) and atomically duplicates a `Kind::SemaphoreSurface` (`0x00da`)
+/// handle `(src_client, src_handle)` into `(dst_client, dst_parent, dst_handle)` under
+/// `nv_rs_rmapi_lock` (zero TOCTOU between share check and dup).
+///
+/// Returns `0` on success, `-1` (`-EPERM`) on `INSUFFICIENT_PERMISSIONS`, `-2` (`-ENOENT`)
+/// on `OBJECT_NOT_FOUND`, `-12` (`-ENOMEM`) on resource exhaustion, `-19` (`-ENODEV`) if RM
+/// is inactive, or `-22` (`-EINVAL`) on invalid handle/class/GPU mismatch.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn modeset_semsurf_import_dup(
+    gpu_id: u32,
+    dst_client: u32,
+    dst_parent: u32,
+    dst_handle: u32,
+    src_client: u32,
+    src_handle: u32,
+) -> i32 {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        // Evaluate the requesting userspace process (tgid / CAP_SYS_ADMIN / NV_ESC_RM_SHARE),
+        // never matching kernel-internal clients (owner = u64::MAX).
+        let req_caller = Caller {
+            owner: u64::MAX,
+            pid: nv_rs_current_tgid(),
+            admin: nv_rs_os_capable_admin(),
+            gpu_access: 0,
+            pinned: false,
+        };
+        let st = (&mut *node_ptr).dup_semsurf_for_modeset(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            &req_caller,
+            gpu_id,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_handle,
+        );
+        if st == nv_rs_core::rmapi::status::OK {
+            0
+        } else if st == nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS {
+            -1 // -EPERM
+        } else if st == nv_rs_core::rmapi::status::OBJECT_NOT_FOUND {
+            -2 // -ENOENT
+        } else if st == nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES {
+            -12 // -ENOMEM
+        } else {
+            EINVAL
+        }
+    }
+}
+
 /// Resolves the CPU-accessible BAR1 physical address for `[vram_offset, vram_offset + size)`
 /// on `gpu_id`, returning `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown,
 /// `-22` (`-EINVAL`) on invalid range, or `-34` (`-ERANGE`) if outside the BAR1 window.
@@ -5736,7 +5876,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     // Only the caller's own clients are forwarded; anything else falls through
                     // to `execute_full`, which applies the client and share checks.
                     if crate::gsp_bringup::has_session_for(target_gpu)
-                        && (&*node).gsp_forward_allowed(&caller, escape, top)
+                        && (&*node).gsp_forward_allowed_with_start_time(
+                            &caller,
+                            current_process_start_time(),
+                            escape,
+                            top,
+                        )
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params_slice)
                             .is_some()
                     {

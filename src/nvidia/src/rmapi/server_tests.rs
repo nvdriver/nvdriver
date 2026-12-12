@@ -789,10 +789,58 @@ fn may_share_follows_the_dup_share_policy() {
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
-    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all.
+    // Process-instance binding across TGID reuse (allocator + RS_SHARE_TYPE_PID):
+    server.set_client_pid_start_time(root, 1_000_000);
+    assert_eq!(
+        server.may_share_with_start_time(&same_pid, 1_000_000, root, 0x200),
+        Ok(())
+    );
+    // Different start time with the same numeric TGID (reused after allocator exited) is denied.
+    assert_eq!(
+        server.may_share_with_start_time(&same_pid, 2_000_000, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Sharing to a non-existent/dead PID (start_time = None) is rejected.
+    assert_eq!(
+        server.share_resource_with_start_time(&CALLER, root, 0x200, 99, None, 4, 0),
+        status::INVALID_ARGUMENT
+    );
+    // Sharing to a live PID binds the grant to its start_time; TGID reuse is denied.
+    assert_eq!(
+        server.share_resource_with_start_time(&CALLER, root, 0x200, 99, Some(3_000_000), 4, 0),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share_with_start_time(&stranger, 3_000_000, root, 0x200),
+        Ok(())
+    );
+    assert_eq!(
+        server.may_share_with_start_time(&stranger, 4_000_000, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share_with_start_time(&stranger, 3_000_000, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Restore default start_time=0 for remaining legacy checks below.
+    server.set_client_pid_start_time(root, 0);
+    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all
+    // or install a PID grant with a zero start_time.
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 1, 8),
         status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.share_resource_with_start_time(&CALLER, root, 0x200, 99, None, 4, 8),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
     );
     assert_eq!(
         server.share_resource(&CALLER, root, 0x200, 0, 4, 0),

@@ -8232,6 +8232,18 @@ u64 nv_rs_current_start_time(void)
     return start_time;
 }
 
+/* Resolves an init-namespace TGID's monotonic boot start time for PID-reuse-safe
+ * RM share grants (NV_ESC_RM_SHARE / RS_SHARE_TYPE_PID). Returns 0 if dead/absent. */
+u64 nv_rs_pid_start_time(u32 init_pid);
+u64 nv_rs_pid_start_time(u32 init_pid)
+{
+    u64 start_time = 0;
+
+    if (nv_rs_pid_info(init_pid, &start_time, NULL, NULL, NULL, NULL, 0, NULL) != 0)
+        return 0;
+    return start_time;
+}
+
 bool nv_rs_os_capable_nice(void);
 bool nv_rs_os_capable_nice(void)
 {

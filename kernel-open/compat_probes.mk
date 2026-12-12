@@ -131,6 +131,26 @@ ifeq ($(shell grep -q 'dma_fence_init64' $(NV_RS_DMA_FENCE_H) 2>/dev/null && ech
 ccflags-y += -DNV_RS_HAVE_DMA_FENCE_INIT64
 endif
 
+NV_RS_DMA_FENCE_CHAIN_H := $(srctree)/include/linux/dma-fence-chain.h
+ifeq ($(shell grep -q 'dma_fence_chain_alloc' $(NV_RS_DMA_FENCE_CHAIN_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_FENCE_CHAIN_ALLOC
+endif
+
+NV_RS_DRM_SYNCOBJ_H := $(srctree)/include/drm/drm_syncobj.h
+ifeq ($(shell grep -q 'drm_syncobj_add_point' $(NV_RS_DRM_SYNCOBJ_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_SYNCOBJ_TIMELINE
+endif
+
+NV_RS_DRM_CONNECTOR_H := $(srctree)/include/drm/drm_connector.h
+ifeq ($(shell grep -q 'drm_connector_attach_vrr_capable_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_VRR_CAPABLE_PROP
+endif
+
+NV_RS_DRM_ATOMIC_HELPER_H := $(srctree)/include/drm/drm_atomic_helper.h
+ifeq ($(shell grep -q 'drm_atomic_helper_legacy_gamma_set' $(NV_RS_DRM_ATOMIC_HELPER_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_ATOMIC_HELPER_LEGACY_GAMMA_SET
+endif
+
 NV_RS_LINUX_FS_H := $(srctree)/include/linux/fs.h
 ifeq ($(shell grep -Eq 'file_ref_t[[:space:]]+f_ref;' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_FILE_REF

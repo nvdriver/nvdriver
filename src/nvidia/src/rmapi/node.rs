@@ -514,7 +514,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// first: the caller must own `hClient` (word 0), and for `NV_ESC_RM_DUP_OBJECT` the
     /// source client must pass the share policy of `Server::dup_resource`. A refused escape
     /// goes through `execute_full`, which returns the status for it.
-    pub fn gsp_forward_allowed(&self, caller: &Caller, escape: u32, top: &[u8]) -> bool {
+    /// Same as [`Self::gsp_forward_allowed`], verifying PID-scoped share grants against
+    /// the calling process's monotonic start time.
+    pub fn gsp_forward_allowed_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        escape: u32,
+        top: &[u8],
+    ) -> bool {
         if top.len() < 4 || !self.server.client_owned_by(word(top, 0), caller) {
             return false;
         }
@@ -526,12 +534,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             0x34 => {
                 top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 12), word(top, 16))
+                    && self.server.may_dup_from_with_start_time(
+                        caller,
+                        caller_start_time,
+                        word(top, 12),
+                        word(top, 16),
+                    )
             }
             _ => true,
         }
+    }
+
+    pub fn gsp_forward_allowed(&self, caller: &Caller, escape: u32, top: &[u8]) -> bool {
+        self.gsp_forward_allowed_with_start_time(caller, 0, escape, top)
     }
 
     /// The driver's active version store: the isolated one of a unit test, else the global one.
@@ -1157,6 +1172,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
         let validated = match self.server.validate_dup(
             caller,
+            os.current_process_start_time(),
             dst_client,
             dst_parent,
             dst_parent_in_classes,
@@ -1252,8 +1268,72 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Authorizes `req_caller` (the requesting userspace process) against RM's
+    /// ownership/sharing policy (`Server::may_share`) and atomically duplicates a
+    /// `Kind::SemaphoreSurface` (`0x00da`) handle `(src_client, src_handle)` into
+    /// the kernel modeset client `(dst_client, dst_parent, dst_handle)`.
+    ///
+    /// Evaluating `req_caller` before invoking `dup_object` as `KERNEL_MODESET_OWNER`
+    /// prevents render-node callers from aliasing another process's live semaphore
+    /// surface by guessing numeric `(hClient, hObject)` handles, and eliminates any
+    /// TOCTOU gap between authorization and duplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dup_semsurf_for_modeset(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        req_caller: &Caller,
+        gpu_id: u32,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> NvStatus {
+        if dst_client == 0
+            || dst_parent == 0
+            || dst_handle == 0
+            || src_client == 0
+            || src_handle == 0
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        let req_start_time = os.current_process_start_time();
+        if let Err(st) = self.server.may_share_with_start_time(
+            req_caller,
+            req_start_time,
+            src_client,
+            src_handle,
+        ) {
+            return st;
+        }
+        let Some(src_entry) = self.classes.find(src_client, src_handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if src_entry.kind != Kind::SemaphoreSurface {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        if gpu_id != 0 && src_entry.gpu_id != 0 && src_entry.gpu_id != gpu_id {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        let mut top = [0u8; 28];
+        set_word(&mut top, 0, dst_client);
+        set_word(&mut top, 4, dst_parent);
+        set_word(&mut top, 8, dst_handle);
+        set_word(&mut top, 12, src_client);
+        set_word(&mut top, 16, src_handle);
+        let modeset_caller = Caller {
+            owner: super::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        self.dup_object(os, engine, &modeset_caller, &mut top)
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
-    fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn share_object(&mut self, os: &dyn OsMemory, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         let handle = word(top, 4);
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
@@ -1262,8 +1342,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+        let target_start_time = if share_type == 4 && (action & 0x1) == 0 && target != 0 {
+            os.pid_start_time(target)
+        } else {
+            Some(0)
+        };
+        self.server.share_resource_with_start_time(
+            caller,
+            client,
+            handle,
+            target,
+            target_start_time,
+            share_type,
+            action,
+        )
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -4634,7 +4726,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             escape::RM_DUP_OBJECT => self.dup_object(os, engine, caller, top),
-            escape::RM_SHARE => self.share_object(caller, top),
+            escape::RM_SHARE => self.share_object(os, caller, top),
             escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
             escape::RM_UNMAP_MEMORY => self.unmap_memory(os, caller, top),
             0x57 => self.map_memory_dma(os, engine, caller, top),

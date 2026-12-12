@@ -34,6 +34,10 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
+| `dma_fence_chain_alloc` | declaration in `linux/dma-fence-chain.h` (**5.15**) | `nvidia-drm/nvidia_rs_drm.c` ×2 (via `NV_RS_HAVE_DMA_FENCE_CHAIN_ALLOC` from `kernel-open/compat_probes.mk`) |
+| `drm_syncobj_add_point` | declaration in `drm/drm_syncobj.h` (**5.2**) | `nvidia-drm/nvidia_rs_drm.c` ×2 (via `NV_RS_HAVE_DRM_SYNCOBJ_TIMELINE` from `kernel-open/compat_probes.mk`) |
+| `drm_connector_attach_vrr_capable_property` | declaration in `drm/drm_connector.h` (**5.0**) | `nvidia-drm/nvidia_rs_drm.c` ×3 (via `NV_RS_HAVE_DRM_VRR_CAPABLE_PROP` from `kernel-open/compat_probes.mk`) |
+| `drm_atomic_helper_legacy_gamma_set` | declaration in `drm/drm_atomic_helper.h` (**4.6**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_ATOMIC_HELPER_LEGACY_GAMMA_SET` from `kernel-open/compat_probes.mk`) |
 | `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
 | `platform_driver.remove` (`int` → `void`) | **6.11** | `nvidia/platform_driver.c` |
 | `CONFIG_FW_LOADER_COMPRESS` (XZ only) → `CONFIG_FW_LOADER_COMPRESS_XZ` / `_ZSTD` | **5.19** | `ga10x_adapter.c` (`nv_rs_firmware_installed`: which compressed firmware suffixes `ga10x_gsp_rm=auto` accepts) |

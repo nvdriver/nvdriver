@@ -10,31 +10,70 @@ DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidi
 MOCK = r"""
 #include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define NV_RS_KMS_EDID_MAX_BYTES 256
+#define NV_RS_KMS_HEAD_FEAT_VRR (1U << 1)
 #define GFP_KERNEL 0
-struct nv_rs_drm_device { void *kms_dev; };
-struct drm_connector { struct nv_rs_drm_device *dev; int blob; };
-struct nv_rs_drm_connector { struct drm_connector base; struct { u32 dpy_id; } info; };
+struct nv_rs_drm_device { void *kms_dev; u32 num_heads; };
+struct drm_connector { struct nv_rs_drm_device *dev; int blob; int vrr_prop; };
+struct drm_encoder { u32 possible_crtcs; };
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    struct drm_encoder encoder;
+    struct { u32 dpy_id; u32 type; u8 dp_msa_timing_par_ignored; } info;
+    bool vrr_prop_attached;
+    bool vrr_capable;
+    u16 vrr_min_hz;
+    u16 vrr_max_hz;
+};
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
 
-static int marker = 42, mode_count = 3, read_error, alloc_fails, preferred_fallback;
+static int marker = 42, mode_count = 3, read_error, alloc_fails, preferred_fallback, mock_vrr = 1;
+static u32 mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
 static u32 length = 128;
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
 #define kfree free
+static u8 nv_rs_drm_parse_edid_vrr(u32 conn_type, const u8 *edid, u32 edid_len,
+                                   u8 dp_msa_timing_par_ignored,
+                                   u16 *out_min, u16 *out_max)
+{
+    (void)conn_type;
+    (void)edid;
+    (void)dp_msa_timing_par_ignored;
+    if (edid_len >= 128 && mock_vrr) {
+        if (out_min) *out_min = 48;
+        if (out_max) *out_max = 144;
+        return 1;
+    }
+    if (out_min) *out_min = 0;
+    if (out_max) *out_max = 0;
+    return 0;
+}
+#define drm_connector_set_vrr_capable_property(c, cap) ((c)->vrr_prop = (cap) ? 1 : 0)
 static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
 {
     *len = length;
     buf[0] = marker;
     return read_error;
 }
-static struct { int (*get_edid)(void *, u32, u8 *, u32, u32 *); } nv_kms = { get_edid };
+static u32 get_head_features(void *dev, u32 head)
+{
+    (void)dev;
+    (void)head;
+    return mock_head_feats;
+}
+static struct {
+    int (*get_edid)(void *, u32, u8 *, u32, u32 *);
+    u32 (*get_head_features)(void *, u32);
+} nv_kms = { get_edid, get_head_features };
 
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
 struct drm_edid { u8 bytes[128]; };
@@ -57,38 +96,49 @@ struct edid { u8 bytes[128]; };
 """
 
 CASES = r"""
-static void check(struct drm_connector *c, int modes, int blob, int fallback)
+static void check(struct drm_connector *c, int modes, int blob, int fallback, int vrr)
 {
     preferred_fallback = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
     assert(c->blob == blob);
     assert(preferred_fallback == fallback);
+    assert(c->vrr_prop == vrr);
 }
 
 int main(void)
 {
-    struct nv_rs_drm_device dev = { .kms_dev = (void *)1 };
-    struct nv_rs_drm_connector out = { .base.dev = &dev };
+    struct nv_rs_drm_device dev = { .kms_dev = (void *)1, .num_heads = 1 };
+    struct nv_rs_drm_connector out = {
+        .base.dev = &dev,
+        .encoder.possible_crtcs = 1U,
+        .vrr_prop_attached = true,
+    };
     struct drm_connector *c = &out.base;
 
-    check(c, 3, 42, 0);
+    check(c, 3, 42, 0, 1);
     read_error = -EIO;
-    check(c, 2, 0, 1);
+    check(c, 2, 0, 1, 0);
     read_error = 0;
     marker = 43;
-    check(c, 3, 43, 0);
+    check(c, 3, 43, 0, 1);
     length = 64;
-    check(c, 2, 0, 1);
+    check(c, 2, 0, 1, 0);
     length = 128;
     mode_count = 0; /* A real EDID may have no usable modes. */
-    check(c, 2, 43, 1);
+    check(c, 2, 43, 1, 1);
     alloc_fails = 1;
-    check(c, 2, 0, 1);
+    check(c, 2, 0, 1, 0);
     alloc_fails = 0;
     mode_count = 3;
-    check(c, 3, 43, 0);
+    mock_vrr = 0;
+    check(c, 3, 43, 0, 0);
+    mock_vrr = 1;
+    mock_head_feats = 0; /* Backend without HW VRR never advertises vrr_capable=1. */
+    check(c, 3, 43, 0, 0);
+    mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
+    check(c, 3, 43, 0, 1);
     dev.kms_dev = NULL;
-    check(c, 2, 0, 1);
+    check(c, 2, 0, 1, 0);
     return 0;
 }
 """

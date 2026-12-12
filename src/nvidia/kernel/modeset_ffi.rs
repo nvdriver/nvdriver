@@ -1192,6 +1192,68 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     }
 }
 
+/// Reads slot `index` of a duplicated `NV_SEMAPHORE_SURFACE` (`0x00da`) handle directly from
+/// its GPU-shared backing memory pages so `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko` explicit-sync
+/// fences observe real GPU semaphore completions.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_semsurf_read(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    out_value: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_value.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::modeset_semsurf_read(h_client, h_semsurf, index, &mut *out_value)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_semsurf, index);
+            *out_value = 0;
+            -19
+        }
+    }
+}
+
+/// Authorizes the calling userspace process against RM's ownership/sharing policy and
+/// atomically duplicates a `Kind::SemaphoreSurface` (`0x00da`) handle into the kernel
+/// modeset client under one `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` critical section.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_semsurf_import_dup(
+    gpu_id: u32,
+    dst_client: u32,
+    dst_parent: u32,
+    dst_handle: u32,
+    src_client: u32,
+    src_handle: u32,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::modeset_semsurf_import_dup(
+            gpu_id, dst_client, dst_parent, dst_handle, src_client, src_handle,
+        )
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (
+            gpu_id, dst_client, dst_parent, dst_handle, src_client, src_handle,
+        );
+        -19
+    }
+}
+
 /// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
 /// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
 ///
@@ -2684,6 +2746,201 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
         Ok(()) => 0,
         Err(err) => err,
     }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates
+/// `DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT` (`0x1d`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_semsurf_export_to_syncobj_point(
+    modeset_enabled: u8,
+    ctx_type: u32,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_semsurf_export_to_syncobj_point(
+        modeset_enabled != 0,
+        gem_type_from_u32(ctx_type),
+        syncobj_found != 0,
+    ) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates
+/// `DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD` (`0x1e`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_syncobj_get_syncfd(
+    modeset_enabled: u8,
+    syncobj_found: u8,
+) -> i32 {
+    match nv_rs_core::drm::validate_syncobj_get_syncfd(modeset_enabled != 0, syncobj_found != 0) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: validates CRTC color management blob sizes
+/// (`DEGAMMA_LUT`, `CTM`, `GAMMA_LUT`) during `atomic_check`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_validate_color_mgmt(
+    degamma_bytes: u64,
+    ctm_bytes: u64,
+    gamma_bytes: u64,
+) -> i32 {
+    match nv_rs_core::drm::validate_color_mgmt(degamma_bytes, ctm_bytes, gamma_bytes) {
+        Ok(()) => 0,
+        Err(err) => err,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: converts a 3×3 S31.32 DRM CTM matrix
+/// into a 3×4 EVO3/EVO4 CSC11 matrix (`out_csc_12` has 12 `i32` elements),
+/// rejecting coefficients outside CSC11's signed 21-bit S4.16 range (`[-16, +16)`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_ctm_to_csc(
+    ctm_matrix_9: *const u64,
+    out_csc_12: *mut i32,
+) -> i32 {
+    if ctm_matrix_9.is_null() || out_csc_12.is_null() {
+        return nv_rs_core::drm::EINVAL;
+    }
+    let mut i = 0usize;
+    while i < 9 {
+        let val = unsafe { *ctm_matrix_9.add(i) };
+        if !nv_rs_core::drm::ctm_coeff_fits_csc11(val) {
+            return nv_rs_core::drm::EINVAL;
+        }
+        i += 1;
+    }
+    let mut row = 0usize;
+    while row < 3 {
+        let mut col = 0usize;
+        while col < 3 {
+            let val = unsafe { *ctm_matrix_9.add(row * 3 + col) };
+            unsafe {
+                *out_csc_12.add(row * 4 + col) = nv_rs_core::drm::ctm_s31_32_to_csc_s15_16(val);
+            }
+            col += 1;
+        }
+        unsafe {
+            *out_csc_12.add(row * 4 + 3) = 0;
+        }
+        row += 1;
+    }
+    0
+}
+
+/// FFI entry point for `nvidia_rs_drm.ko`: parses real EDID + connector VRR capabilities.
+/// Returns `1` when VRR-capable, `0` otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_drm_parse_edid_vrr(
+    conn_type: u32,
+    edid: *const u8,
+    edid_len: u32,
+    dp_msa_timing_par_ignored: u8,
+    out_min_hz: *mut u16,
+    out_max_hz: *mut u16,
+) -> u8 {
+    if edid.is_null() || edid_len == 0 || edid_len > 4096 {
+        if !out_min_hz.is_null() {
+            unsafe { *out_min_hz = 0 };
+        }
+        if !out_max_hz.is_null() {
+            unsafe { *out_max_hz = 0 };
+        }
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(edid, edid_len as usize) };
+    let caps =
+        nv_rs_core::drm::parse_edid_vrr_caps(conn_type, slice, dp_msa_timing_par_ignored != 0);
+    if !out_min_hz.is_null() {
+        unsafe { *out_min_hz = caps.min_vfreq };
+    }
+    if !out_max_hz.is_null() {
+        unsafe { *out_max_hz = caps.max_vfreq };
+    }
+    u8::from(caps.capable)
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_drm_pack_olut_direct10(
+    entries: *const nv_rs_core::drm::DrmColorLutEntry,
+    entry_count: u32,
+    out_buf: *mut u8,
+    out_len: u32,
+) -> i32 {
+    if out_buf.is_null() || (entry_count > 0 && entries.is_null()) {
+        return -22;
+    }
+    let in_slice = if entry_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(entries, entry_count as usize) }
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out_buf, out_len as usize) };
+    match nv_rs_core::drm::pack_olut_direct10(in_slice, out_slice) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_drm_pack_ilut_direct10(
+    entries: *const nv_rs_core::drm::DrmColorLutEntry,
+    entry_count: u32,
+    out_buf: *mut u8,
+    out_len: u32,
+) -> i32 {
+    if out_buf.is_null() || (entry_count > 0 && entries.is_null()) {
+        return -22;
+    }
+    let in_slice = if entry_count == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(entries, entry_count as usize) }
+    };
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(out_buf, out_len as usize) };
+    match nv_rs_core::drm::pack_ilut_direct10(in_slice, out_slice) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_drm_csc_is_identity(csc_12: *const i32) -> u8 {
+    if csc_12.is_null() {
+        return 1;
+    }
+    let s = unsafe { core::slice::from_raw_parts(csc_12, 12) };
+    let mat = [
+        [s[0], s[1], s[2], s[3]],
+        [s[4], s[5], s[6], s[7]],
+        [s[8], s[9], s[10], s[11]],
+    ];
+    u8::from(nv_rs_core::drm::csc_is_identity(&mat))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_vrr_stall_lock_word(enable: u8) -> u32 {
+    nv_rs_core::drm::vrr_stall_lock_word(enable != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_vrr_display_rate_word(enable: u8, min_hz: u16) -> u32 {
+    nv_rs_core::drm::vrr_display_rate_word(enable != 0, min_hz)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_drm_vrr_max_vblank_ext_lines(
+    pclk_khz: u32,
+    htotal: u32,
+    vtotal: u32,
+    min_hz: u16,
+) -> u32 {
+    nv_rs_core::drm::vrr_max_vblank_ext_lines(pclk_khz, htotal, vtotal, min_hz)
 }
 
 // =========================================================================

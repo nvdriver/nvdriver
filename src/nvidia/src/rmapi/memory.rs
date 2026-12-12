@@ -2003,6 +2003,18 @@ pub trait OsMemory {
     fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
         None
     }
+    /// Monotonic boot start time of the calling process (`nv_rs_current_start_time`),
+    /// binding PID-scoped RM grants and allocator checks to a specific process instance
+    /// across Linux TGID reuse. Returns `0` in unit tests that do not supply start times.
+    fn current_process_start_time(&self) -> u64 {
+        0
+    }
+    /// Monotonic boot start time of the live process with init-namespace TGID `pid`
+    /// (`nv_rs_pid_start_time`), or `None` if no live process currently owns `pid`.
+    /// Returns `Some(0)` in unit tests that do not supply start times.
+    fn pid_start_time(&self, _pid: u32) -> Option<u64> {
+        Some(0)
+    }
 
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).

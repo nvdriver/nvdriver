@@ -272,6 +272,12 @@ impl OsMemory for KernelOs {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
     }
+    fn current_process_start_time(&self) -> u64 {
+        super::current_process_start_time()
+    }
+    fn pid_start_time(&self, pid: u32) -> Option<u64> {
+        super::pid_start_time(pid)
+    }
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).

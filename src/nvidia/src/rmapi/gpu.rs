@@ -10757,6 +10757,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
     }
 
+    fn current_process_start_time(&self) -> u64 {
+        self.os.current_process_start_time()
+    }
+
     fn may_have_dependants(&self, object: &ObjectRef) -> bool {
         if matches!(
             object.class,

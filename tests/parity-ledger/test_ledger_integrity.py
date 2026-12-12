@@ -258,7 +258,14 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
             "NVIDIA_GRANT_PERMISSIONS": "nv_drm_grant_permission_ioctl",
             "NVIDIA_REVOKE_PERMISSIONS": "nv_drm_revoke_permission_ioctl",
         }
+        # R620 explicit-sync DRM ioctl extensions (0x1d/0x1e) do not exist in 580.178.04.
+        r620_extensions = {
+            "NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+            "NVIDIA_SYNCOBJ_GET_SYNCFD",
+        }
         for macro in re.findall(r"DRM_IOCTL_DEF_DRV\((NVIDIA_[A-Z0-9_]+)\s*,", drm_c):
+            if macro in r620_extensions:
+                continue
             sym = aliases.get(macro, f"nv_drm_{macro[len('NVIDIA_'):].lower()}_ioctl")
             self.assertIn(
                 sym,
