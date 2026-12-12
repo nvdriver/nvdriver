@@ -300,6 +300,15 @@ def main(argv=None):
         print("ok  HAL layout        142 common slots, shared layout, "
               "slot numbering does not carry over")
 
+    # 9c. The scheduler bodies: software state, not registers.
+    bodies = read("Kepler470SchedulerBodies.txt")
+    if "scheduler bodies do not use that path" not in bodies:
+        failures.append("the scheduler-body finding is missing from the evidence")
+    if "0x20" not in bodies:
+        failures.append("the architecture comparison is missing from the evidence")
+    if not failures:
+        print("ok  scheduler       the bodies work on software state, not registers")
+
     # 10. The plan: the memory domain's decision is the first the evidence
     #     supports, and the upstream checker must accept the plan.
     plan_path = ROOT.parents[1] / "analysis/generation-review/kepler-gk208-plan.json"

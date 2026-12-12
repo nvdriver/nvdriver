@@ -241,12 +241,18 @@ DOMAIN_EVIDENCE = {
         "the same operation lands on the same slot in every family that "
         "installs it -- and all nine of Kepler's fifo slots are slots the "
         "common map does not cover, so the scheduler is per-chip in the 470: "
-        "no generation shares an implementation for it. The decision stays "
-        "unknown. The recovered surface is Kepler's and the scheduler is "
-        "per-chip, but equivalence with the Maxwell1 reference is not "
-        "established, and the 580's HAL slot numbering cannot be carried "
-        "over: the 470's slots 0x160 and 0x168 are RM-control-message "
-        "senders where the 580 has the PRI-FIFO wait and trigger.",
+        "no generation shares an implementation for it. The decision is "
+        "changed: the interface shape -- the scheduler operations the "
+        "repository already declares -- is unchanged, so the interface "
+        "version stays [1, 0], but the implementations are per-chip and have "
+        "to be written against the 470's bodies. The 580's HAL slot "
+        "numbering cannot be carried over: the 470's slots 0x160 and 0x168 "
+        "are RM-control-message senders where the 580 has the PRI-FIFO wait "
+        "and trigger. The register sequences themselves are not recovered: "
+        "the 470 reaches the device's registers through a generic dispatcher "
+        "that takes the register offset as an argument, the dispatcher is "
+        "several calls away, and Kepler's scheduler bodies work on software "
+        "state with the hardware programmed later, at commit time.",
         [
             "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",

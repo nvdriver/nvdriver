@@ -583,6 +583,19 @@ shares an implementation for them and each installs its own.  That is the
 quantitative reason a Kepler scheduler is not Maxwell1's scheduler with
 different values.
 
+**The scheduler bodies manipulate software state; the hardware is
+programmed later.**  The 470 reaches the device's registers through a generic
+dispatcher that takes the register offset as an argument -- a function that
+reads `0x100c80` (`PRI_FIFO_SPACE`) passes it as `mov $0x100c80,%ecx` -- but
+Kepler's scheduler bodies do not use that path.  `fifoChannelSetInterleaveLevel_GK104`
+(`_nv020248rm`) reads a per-device field at `+0xd04` and compares it with
+`0x20`, then works on the channel's own state (`+0x120`, `+0x124`, `+0x138`,
+`+0x140`, `+0x148`, `+0x1a0`) and the per-GPU block (`+0xcf4`, `+0xd04`,
+`+0xf90`, `+0x21b0`).  The register sequence lives in the commit path,
+not in the setter, which is why the port's unit of work is the *sequence*
+and not the call
+(`evidence/Kepler470SchedulerBodies.txt`).
+
 **The 580's HAL slot numbering does not carry over.**  The repository's
 580-derived legacy HAL names two slots: `0x160` is `_nv040639rm`, which
 waits for `PRI_FIFO_SPACE` (`0x100c80`) to become nonzero, and `0x168` is

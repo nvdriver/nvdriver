@@ -1,18 +1,35 @@
 #!/usr/bin/env python3
-"""The MMIO registers a 470 per-chip HAL body touches.
+"""What a 470 per-chip HAL body touches: state offsets, not registers.
 
-The repository implements the pre-GSP HAL at the *hardware* level -- the
-register sequences -- so the port's unit of work is the register sequence, not
-the resource manager's HAL call.  This script therefore reports, for a named
-per-chip HAL body, the MMIO registers it reads and writes and the values it
-writes, taken from the module's own instruction stream.
+The 470 reaches the device's registers through a generic dispatcher that takes
+the register offset as an argument, loaded into an argument register
+immediately before the call.  A function that reads `0x100c80`
+(PRI_FIFO_SPACE) does exactly that:
 
-The module is disassembled with objdump; the memory operands are read from its
-output, so the result is the disassembly's, not a guess.
+    mov  $0x100c80,%ecx
+    xor  %edx,%edx
+    xor  %esi,%esi
+    mov  %rbx,%rdi
+    call <the dispatcher>
+
+But Kepler's scheduler bodies do not use that path.  They read and write the
+device's **software state** -- the per-GPU block and the channel's fields --
+and compare a per-device field against an architecture value before acting.
+The hardware programming happens later, when the context is committed.
+
+This script therefore reports, for a named body:
+
+  * the state offsets it accesses, by base register and displacement;
+  * the immediate values it compares against, which is where the
+    architecture or feature check appears;
+  * the functions it calls.
+
+What it does **not** establish is the register sequence: that needs the
+callee decomposition, which is not done here.
 
 Usage:
     hal_body_registers.py <nvidia.ko> <body> [<body> ...]
-                          [--out evidence/Kepler470SchedulerRegisters.txt]
+                          [--out evidence/Kepler470SchedulerBodies.txt]
 """
 
 import argparse
@@ -27,10 +44,11 @@ from find_kepler_hal_bodies import Elf  # noqa: E402
 
 # A memory operand with a 32-bit displacement: `0x1234(%reg)`.
 OPERAND = re.compile(r"(0x[0-9a-f]+)\(%(\w+)\)")
-# An instruction and its operands.
-INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2} )+\s*(\S+)\s*(.*)$")
-# An immediate source: `mov %reg, $0x1234`.
-IMMEDIATE = re.compile(r"^mov\w*\s+%\w+,\$?(0x[0-9a-f]+)$")
+# An instruction and its operands.  objdump separates the fields with tabs,
+# so the operands are the last non-empty tab-separated field.
+INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
+# `cmp $0x20,%edi` and `test $0x20,%edi`.
+COMPARE = re.compile(r"^(?:cmp|test)\s+\$(0x[0-9a-f]+),")
 
 
 def body_range(elf, name):
@@ -38,6 +56,23 @@ def body_range(elf, name):
         if sname == name:
             return value, size
     return None, None
+
+
+def call_sites(elf, start, size):
+    """The call sites in a function, with the symbol each call targets."""
+    sites = []
+    for target, entries in elf.relocations().items():
+        if elf.sections[target][0] != ".text":
+            continue
+        for offset, (rtype, sym_index, addend) in entries.items():
+            if sym_index >= len(elf.symbols):
+                continue
+            sname, stype, sshndx, svalue, ssize = elf.symbols[sym_index]
+            if stype != 2 or not sname:
+                continue
+            if start <= offset < start + size:
+                sites.append((offset, sname))
+    return sorted(sites)
 
 
 def disassemble(module, start, size):
@@ -57,27 +92,26 @@ def main(argv=None):
 
     elf = Elf(args.module)
     out = []
-    out.append("The MMIO registers the 470's Kepler scheduler bodies touch")
+    out.append("What the 470's Kepler scheduler bodies touch")
     out.append("")
     out.append(f"module: {args.module}")
     out.append(f"  size:   {len(elf.data)}")
     out.append("")
-    out.append("  The repository implements the pre-GSP HAL at the hardware level,")
-    out.append("  so the port's unit of work is the register sequence, and these")
-    out.append("  are the bodies that carry Kepler's scheduler operations.")
+    out.append("  The 470 reaches the device's registers through a generic")
+    out.append("  dispatcher that takes the register offset as an argument, loaded")
+    out.append("  into an argument register immediately before the call.  Kepler's")
+    out.append("  scheduler bodies do not use that path: they read and write the")
+    out.append("  device's software state and compare a per-device field against")
+    out.append("  an architecture value before acting.  The hardware programming")
+    out.append("  happens later, when the context is committed.")
     out.append("")
     out.append("  What this establishes, and what it does not:")
     out.append("")
-    out.append("  * It establishes which memory the body touches and how often, and")
-    out.append("    which values it writes.")
-    out.append("  * It does **not** establish which of those accesses are MMIO.  The")
-    out.append("    470 reaches the device's registers through a generic helper")
-    out.append("    that takes the register offset as an argument -- a function")
-    out.append("    that reads 0x100c80 (PRI_FIFO_SPACE) passes it as")
-    out.append("    `mov $0x100c80,%ecx` -- so the offsets are in the callees, and")
-    out.append("    the small displacements here are the per-GPU block, not")
-    out.append("    registers.  Separating them needs the callee decomposition,")
-    out.append("    which is the next step and is not done here.")
+    out.append("  * It establishes which state the body touches and which")
+    out.append("    architecture value it checks against.")
+    out.append("  * It does **not** establish the register sequence.  That needs")
+    out.append("    the callee decomposition, which is the next step and is not")
+    out.append("    done here.")
     out.append("")
 
     for name in args.bodies:
@@ -87,37 +121,37 @@ def main(argv=None):
             out.append("")
             continue
         lines = disassemble(args.module, start, size)
-        writes = collections.Counter()
-        reads = collections.Counter()
-        values = collections.defaultdict(collections.Counter)
+        accesses = collections.Counter()
+        compares = collections.Counter()
         for line in lines:
             match = INSTRUCTION.match(line)
             if not match:
                 continue
-            address, mnemonic, operands = match.groups()
-            targets = OPERAND.findall(operands)
-            if not targets:
+            address, rest = match.groups()
+            fields = [field.strip() for field in rest.split("\t") if field.strip()]
+            if not fields:
                 continue
-            displacement, base = targets[0]
-            key = (base, displacement)
-            if mnemonic.startswith("mov") and operands.startswith(displacement):
-                writes[key] += 1
-                value = IMMEDIATE.match(operands)
-                if value:
-                    values[key][value.group(1)] += 1
-            else:
-                reads[key] += 1
+            mnemonic = fields[0].split()[0]
+            operands = " ".join(fields[1:]) if len(fields) > 1 else ""
+            for displacement, base in OPERAND.findall(operands):
+                accesses[(base, displacement)] += 1
+            compare = COMPARE.match(operands)
+            if compare:
+                compares[compare.group(1)] += 1
+        callees = collections.Counter(name for _, name in call_sites(elf, start, size))
         out.append(f"=== {name} @ 0x{start:x}, {size} bytes ===")
-        out.append("  memory accesses, by base register and displacement:")
-        for base, displacement in sorted(set(writes) | set(reads)):
-            w = writes.get((base, displacement), 0)
-            r = reads.get((base, displacement), 0)
-            written = ""
-            if values.get((base, displacement)):
-                written = "  writes " + ", ".join(
-                    f"{value} x{count}"
-                    for value, count in values[(base, displacement)].most_common())
-            out.append(f"    {base:8s}+{displacement:10s} writes={w} reads={r}{written}")
+        out.append("  state accessed, by base register and displacement:")
+        for base, displacement in sorted(accesses, key=lambda k: (k[0], int(k[1], 16))):
+            out.append(f"    {base:8s}+{displacement:10s} x{accesses[(base, displacement)]}")
+        out.append("  immediate comparisons:")
+        if compares:
+            for value, count in sorted(compares.items(), key=lambda kv: -kv[1]):
+                out.append(f"    {value:12s} x{count}")
+        else:
+            out.append("    (none)")
+        out.append("  functions called:")
+        out.append("    " + ", ".join(f"{name} ({count})"
+                                      for name, count in callees.most_common()))
         out.append("")
 
     text = "\n".join(out) + "\n"
