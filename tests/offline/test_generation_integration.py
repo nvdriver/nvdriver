@@ -197,6 +197,40 @@ class GenerationPlanTests(unittest.TestCase):
         self.assertTrue(out["passed"])
         self.assertIn("12 generated contracts", out["verification"])
 
+    def test_rank_references_preserves_ties_duplicates_and_unknowns(self):
+        import json
+        target = [["X", 1, "ENG_GPU", None], ["X", 1, "ENG_GPU", None],
+                  ["Y", 2, "ENG_FUTURE", 0]]
+        data = {"source_version": "fixture", "chip_ids":
+                {"GA102": 0x172, "AD102": 0x192, "AD103": 0x193,
+                 "FX101": 0x3f1, "FX102": 0x3f2},
+                "chips": {"GA102": target[:1], "AD102": target[:2],
+                          "AD103": target[:2], "FX101": target, "FX102": target},
+                "unknown_engine_kinds": [["FX101", "ENG_FUTURE"]]}
+        with tempfile.TemporaryDirectory(dir=ROOT) as d:
+            db = Path(d) / "class-db.json"
+            db.write_text(json.dumps(data))
+            report = g.rank_references(ROOT, self.base, "3f:1", db)
+            rows = report["references"]
+            self.assertEqual([x["name"] for x in rows], ["AD102", "AD103", "GA102"])
+            self.assertEqual([x["added_rows"] for x in rows], [1, 1, 2])
+            self.assertEqual([x["shared_rows"] for x in rows], [2, 2, 1])
+            self.assertEqual(report["target_unknown_engine_kinds"], ["ENG_FUTURE"])
+            self.assertNotIn("FX102", [x["name"] for x in rows])
+            self.assertEqual(g.check(ROOT, self.plan)["decisions"]["unknown"], 11)
+            # Order and JSON types remain meaningful.
+            data["chips"]["AD102"] = target[::-1]
+            data["chips"]["AD103"] = target
+            db.write_text(json.dumps(data))
+            rows = g.rank_references(ROOT, self.base, "3f:1", db)["references"]
+            self.assertEqual(rows[0]["name"], "AD103")
+            self.assertTrue(rows[0]["same_ordered_metadata"])
+            self.assertFalse(rows[1]["same_ordered_metadata"])
+            data["chip_ids"]["AD103"] = 0x194
+            db.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "historical chip identity"):
+                g.rank_references(ROOT, self.base, "3f:1", db)
+
     def test_baseline_cannot_be_silently_replaced(self):
         self.plan["baseline_sha256"]["abi/hardware/chip-tuples.json"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "baseline digest"):
