@@ -524,6 +524,10 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// True when `pmu_vbios_capture` failed on a GV100 (`Err(e)` with `e != 2`), distinct from
+    /// an intentional skip (non-GV100 or PMU already running).
+    #[cfg(not(nv_rs_edu_guest))]
+    pmu_vbios_capture_failed: bool,
 }
 
 impl Persist {
@@ -562,6 +566,7 @@ impl Persist {
             {
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).pmu_vbios_capture_failed).write(false);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -2090,6 +2095,7 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
             // GV100, which is expected and not logged.
             if let Err(e) = captured.as_ref() {
                 if *e != 2 {
+                    *field!(io, pmu_vbios_capture_failed) = true;
                     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
                     unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
                 }
@@ -4560,6 +4566,7 @@ fn publish_vbios_limits_and_vf(
         let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
         crate::rmapi_node::clear_gpu_vbios_power_limits(pwr_gpu_id, [0x140, 0, 0], xve_id);
     }
+    publish_vbios_fan_tables(io, pwr_gpu_id);
     parsed_vf
 }
 
@@ -4805,6 +4812,202 @@ fn teardown_gv100_p0_and_volt(
     };
     if p0_restored && pmu_volt_restored {
         io.registers.release_clean_gv100_recovery_slot();
+    }
+}
+
+/// Initializes a stack `VbiosFanConfig` field-by-field so LLVM never lowers `VbiosFanConfig::EMPTY`
+/// into a `.rodata` `memcpy` libcall in the `-mno-sse` kernel object (`AGENTS.md` §4).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn init_empty_vbios_fan_config(
+    dst: &mut core::mem::MaybeUninit<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>,
+) -> &mut nv_rs_core::gpu::fan_cooler::VbiosFanConfig {
+    use nv_rs_core::gpu::fan_cooler::{
+        COOLER_IDX_SLOTS, MAX_FAN_SLOTS, PolicyControlParams, VbiosCoolerEntry, VbiosPolicyEntry,
+    };
+
+    #[inline(never)]
+    unsafe fn write_empty_cooler(p: *mut VbiosCoolerEntry) {
+        let VbiosCoolerEntry {
+            active,
+            cooler_type,
+            flags,
+            pwm_min_pct,
+            pwm_max_pct,
+            tach_supported,
+            tach_gpio_pin,
+            tach_rate,
+            scaling,
+            offset,
+            gpio_pin,
+            gpio_sci_fan_eligible,
+            pwm_source,
+            pwm_source_resolved,
+            pwm_inverted,
+            freq_hz,
+            rpm_min,
+            rpm_max,
+            prop_gain,
+            max_fan_min_hold_time_ms,
+            pwm_floor_offset_pct,
+            max_fan_pwm_pct,
+        } = VbiosCoolerEntry::EMPTY;
+        unsafe {
+            core::ptr::addr_of_mut!((*p).active).write(active);
+            core::ptr::addr_of_mut!((*p).cooler_type).write(cooler_type);
+            core::ptr::addr_of_mut!((*p).flags).write(flags);
+            core::ptr::addr_of_mut!((*p).pwm_min_pct).write(pwm_min_pct);
+            core::ptr::addr_of_mut!((*p).pwm_max_pct).write(pwm_max_pct);
+            core::ptr::addr_of_mut!((*p).tach_supported).write(tach_supported);
+            core::ptr::addr_of_mut!((*p).tach_gpio_pin).write(tach_gpio_pin);
+            core::ptr::addr_of_mut!((*p).tach_rate).write(tach_rate);
+            core::ptr::addr_of_mut!((*p).scaling).write(scaling);
+            core::ptr::addr_of_mut!((*p).offset).write(offset);
+            core::ptr::addr_of_mut!((*p).gpio_pin).write(gpio_pin);
+            core::ptr::addr_of_mut!((*p).gpio_sci_fan_eligible).write(gpio_sci_fan_eligible);
+            core::ptr::addr_of_mut!((*p).pwm_source).write(pwm_source);
+            core::ptr::addr_of_mut!((*p).pwm_source_resolved).write(pwm_source_resolved);
+            core::ptr::addr_of_mut!((*p).pwm_inverted).write(pwm_inverted);
+            core::ptr::addr_of_mut!((*p).freq_hz).write(freq_hz);
+            core::ptr::addr_of_mut!((*p).rpm_min).write(rpm_min);
+            core::ptr::addr_of_mut!((*p).rpm_max).write(rpm_max);
+            core::ptr::addr_of_mut!((*p).prop_gain).write(prop_gain);
+            core::ptr::addr_of_mut!((*p).max_fan_min_hold_time_ms).write(max_fan_min_hold_time_ms);
+            core::ptr::addr_of_mut!((*p).pwm_floor_offset_pct).write(pwm_floor_offset_pct);
+            core::ptr::addr_of_mut!((*p).max_fan_pwm_pct).write(max_fan_pwm_pct);
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn write_empty_policy(p: *mut VbiosPolicyEntry) {
+        let VbiosPolicyEntry {
+            active,
+            policy_type,
+            cooler_idx,
+            sampling_period_ms,
+            use_pwm,
+            fan_stop_supported,
+            fan_stop_power_min_hold_time_ms,
+            fan_stop_pwr_topology_idx,
+            therm_ch_idx,
+            ctrl:
+                PolicyControlParams {
+                    iir_gain_min,
+                    iir_gain_max,
+                    iir_gain_short_term,
+                    iir_filter_power,
+                    iir_long_term_sampling_ratio,
+                    iir_filter_lower_hysteresis,
+                    iir_filter_upper_hysteresis,
+                    curve_tj,
+                    curve_pwm,
+                    curve_rpm,
+                    fan_stop_enable,
+                    fan_stop_lower_limit,
+                    fan_stop_upper_limit,
+                    fan_stop_lower_hysteresis,
+                    fan_stop_upper_hysteresis,
+                    fan_stop_iir_gain_power,
+                },
+        } = VbiosPolicyEntry::EMPTY;
+        unsafe {
+            core::ptr::addr_of_mut!((*p).active).write(active);
+            core::ptr::addr_of_mut!((*p).policy_type).write(policy_type);
+            core::ptr::addr_of_mut!((*p).cooler_idx).write(cooler_idx);
+            core::ptr::addr_of_mut!((*p).sampling_period_ms).write(sampling_period_ms);
+            core::ptr::addr_of_mut!((*p).use_pwm).write(use_pwm);
+            core::ptr::addr_of_mut!((*p).fan_stop_supported).write(fan_stop_supported);
+            core::ptr::addr_of_mut!((*p).fan_stop_power_min_hold_time_ms)
+                .write(fan_stop_power_min_hold_time_ms);
+            core::ptr::addr_of_mut!((*p).fan_stop_pwr_topology_idx)
+                .write(fan_stop_pwr_topology_idx);
+            core::ptr::addr_of_mut!((*p).therm_ch_idx).write(therm_ch_idx);
+            let ctrl = core::ptr::addr_of_mut!((*p).ctrl);
+            core::ptr::addr_of_mut!((*ctrl).iir_gain_min).write(iir_gain_min);
+            core::ptr::addr_of_mut!((*ctrl).iir_gain_max).write(iir_gain_max);
+            core::ptr::addr_of_mut!((*ctrl).iir_gain_short_term).write(iir_gain_short_term);
+            core::ptr::addr_of_mut!((*ctrl).iir_filter_power).write(iir_filter_power);
+            core::ptr::addr_of_mut!((*ctrl).iir_long_term_sampling_ratio)
+                .write(iir_long_term_sampling_ratio);
+            core::ptr::addr_of_mut!((*ctrl).iir_filter_lower_hysteresis)
+                .write(iir_filter_lower_hysteresis);
+            core::ptr::addr_of_mut!((*ctrl).iir_filter_upper_hysteresis)
+                .write(iir_filter_upper_hysteresis);
+            core::ptr::addr_of_mut!((*ctrl).curve_tj).write(curve_tj);
+            core::ptr::addr_of_mut!((*ctrl).curve_pwm).write(curve_pwm);
+            core::ptr::addr_of_mut!((*ctrl).curve_rpm).write(curve_rpm);
+            core::ptr::addr_of_mut!((*ctrl).fan_stop_enable).write(fan_stop_enable);
+            core::ptr::addr_of_mut!((*ctrl).fan_stop_lower_limit).write(fan_stop_lower_limit);
+            core::ptr::addr_of_mut!((*ctrl).fan_stop_upper_limit).write(fan_stop_upper_limit);
+            core::ptr::addr_of_mut!((*ctrl).fan_stop_lower_hysteresis)
+                .write(fan_stop_lower_hysteresis);
+            core::ptr::addr_of_mut!((*ctrl).fan_stop_upper_hysteresis)
+                .write(fan_stop_upper_hysteresis);
+            core::ptr::addr_of_mut!((*ctrl).fan_stop_iir_gain_power).write(fan_stop_iir_gain_power);
+        }
+    }
+
+    let base = dst.as_mut_ptr();
+    // SAFETY: exhaustive destructuring above ensures every field is written before `assume_init_mut`.
+    unsafe {
+        core::ptr::addr_of_mut!((*base).cooler_idx).write([0xff; COOLER_IDX_SLOTS]);
+        let coolers = core::ptr::addr_of_mut!((*base).coolers).cast::<VbiosCoolerEntry>();
+        let policies = core::ptr::addr_of_mut!((*base).policies).cast::<VbiosPolicyEntry>();
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            write_empty_cooler(coolers.add(i));
+            write_empty_policy(policies.add(i));
+            i += 1;
+        }
+        core::ptr::addr_of_mut!((*base).acoustic_policy_idx).write(0xff);
+        core::ptr::addr_of_mut!((*base).memory_policy_idx).write(0xff);
+        dst.assume_init_mut()
+    }
+}
+
+/// Extracts VBIOS Fan Cooler/Policy tables (`0x58`/`0x5c`) into `rmapi_node` in an isolated
+/// stack frame so `Start::run` stays well within the 1,024 B budget.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_vbios_fan_tables(io: &mut PmuIo<'_, '_>, pwr_gpu_id: u32) {
+    let mut fan_cfg_slot =
+        core::mem::MaybeUninit::<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>::uninit();
+    let fan_cfg = init_empty_vbios_fan_config(&mut fan_cfg_slot);
+    let parsed = match field!(io, pmu_vbios).as_ref() {
+        Some(cap) => Some(
+            match gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion) {
+                Some(vb) => gv100_pmu_tables::parse_fan_tables_into(&vb, fan_cfg),
+                None => gv100_pmu_tables::VbiosFanParseResult::ParseFailed,
+            },
+        ),
+        // Capture failed on a GV100 (distinct from intentional non-GV100 / running-PMU skip):
+        // disable polling on any retained prior-binding fan mapping while preserving recovery.
+        None if *field!(io, pmu_vbios_capture_failed) => {
+            Some(gv100_pmu_tables::VbiosFanParseResult::ParseFailed)
+        }
+        None => None,
+    };
+    match parsed {
+        Some(gv100_pmu_tables::VbiosFanParseResult::Active) => {
+            fan_cfg.resolve_pwm_sources_from_gpio(io.registers);
+            crate::rmapi_node::set_gpu_vbios_fan_config(
+                pwr_gpu_id,
+                crate::rmapi_node::VbiosFanUpdate::Active(fan_cfg),
+            );
+        }
+        Some(gv100_pmu_tables::VbiosFanParseResult::ConfirmedPassive) => {
+            crate::rmapi_node::set_gpu_vbios_fan_config(
+                pwr_gpu_id,
+                crate::rmapi_node::VbiosFanUpdate::ConfirmedPassive,
+            );
+        }
+        Some(gv100_pmu_tables::VbiosFanParseResult::ParseFailed) => {
+            crate::rmapi_node::set_gpu_vbios_fan_config(
+                pwr_gpu_id,
+                crate::rmapi_node::VbiosFanUpdate::ParseFailed,
+            );
+        }
+        None => {}
     }
 }
 
@@ -5197,6 +5400,7 @@ fn cleanup(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>, pmu_stoppe
     unsafe {
         let persist = parts.persist.as_ptr();
         drop((*persist).pmu_vbios.take());
+        (*persist).pmu_vbios_capture_failed = false;
         (*persist).status_shape = None;
     }
     let mut io = PmuIo { registers, parts };
@@ -5488,6 +5692,11 @@ impl PmuVbios {
 #[inline(never)]
 fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
     let boot0 = io.registers.read32(0).map_err(|_| 1u32)?;
+    // Reject PCIe bus-loss (0xffffffff) and PRI fault words (0xbad0xxxx..0xbadfxxxx) as
+    // capture failure (Err(1)), not as a non-GV100 intentional skip (Err(2)).
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(boot0) {
+        return Err(1);
+    }
     // GV100 only (PMC_BOOT_0 chip id 0x140): the group layouts and super-surface
     // offsets in `gv100_pmu_tables` are GV100's. Other chips are left untouched.
     if (boot0 >> 20) & 0x1ff != 0x140 {

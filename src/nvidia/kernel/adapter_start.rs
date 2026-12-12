@@ -2722,7 +2722,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            let retired = crate::rmapi_node::deactivate_runtime(pci);
+            let out = crate::rmapi_node::deactivate_runtime(pci);
+            let retired = if out.engine_retired && out.fan_restored {
+                Ok(())
+            } else {
+                Err(-5)
+            };
             return restore_err.or(park_err).map_or(retired, Err);
         }
     }

@@ -2152,6 +2152,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
+        // Privileged fan cooler/policy write controls (`flags = 0x44` in stock 580.178.04
+        // `control_table.rs`: `_nv057640rm` / `_nv057646rm`) require admin or kernel privilege.
+        if matches!(request.cmd, 0x2080_c531 | 0x2080_c535) && !caller.admin && !caller.is_kernel()
+        {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
         }

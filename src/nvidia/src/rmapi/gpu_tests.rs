@@ -22393,6 +22393,248 @@ mod pr10_tests {
             }
         }
     }
+
+    #[test]
+    fn gv100_active_fan_controls_differentiate_workstation_from_passive_tesla_v100() {
+        use crate::gpu::fan_cooler::{
+            pct_to_fxp16_16, LiveCoolerSample, COOLER_TYPE_ACTIVE_PWM_TACH_CORR, FXP16_16_ONE,
+        };
+
+        let make_node_subdev = |pci_dev: u32, admin: bool| {
+            let mut node = Box::new(Node::new());
+            let mut g = v100(0);
+            let gpu_id = g.card.gpu_id;
+            g.facts = Some(GpuFacts::new(0x1400_00a1, pci_dev, 0x121a_10de, 0xa1));
+            node.gpus.add(g).unwrap();
+            node.gpu_open(0).unwrap();
+            let who = caller(0, admin, 1);
+            let client = root(&mut node, &who);
+            let block = device_block(client);
+            let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+            assert_eq!(st, 0);
+            let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(st, 0);
+            (node, gpu_id, who, client, subdev)
+        };
+
+        let run = |node: &mut Node,
+                   who: Caller,
+                   client: u32,
+                   subdev: u32,
+                   cmd: u32,
+                   params: &mut [u8]|
+         -> u32 {
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&subdev.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut buf = params.to_vec();
+            let (rc, top) = escape_call(node, &call, &req, &mut buf);
+            params.copy_from_slice(&buf);
+            assert_eq!(rc, 0);
+            word(&top, 28)
+        };
+
+        // 1) Passive Tesla V100 (0x1db5): 852e/8532 zero dirty buffers & return OK; other 6 -> 0x56.
+        let (mut node, _gpu_id, who, client, subdev) = make_node_subdev(0x1db5_10de, true);
+        let mut p528 = [0xaa; 528];
+        let mut p776 = [0u8; 776];
+        let mut p912 = [0u8; 912];
+        let mut p336 = [0xaa; 336];
+        let mut p584 = [0u8; 584];
+        let mut p1488 = std::vec![0u8; 1_488];
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_852e, &mut p528),
+            0
+        );
+        assert!(p528.iter().all(|&b| b == 0));
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_852f, &mut p776),
+            0x56
+        );
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_8530, &mut p912),
+            0x56
+        );
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_c531, &mut p912),
+            0x56
+        );
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_8532, &mut p336),
+            0
+        );
+        assert!(p336.iter().all(|&b| b == 0));
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_8533, &mut p584),
+            0x56
+        );
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_8534, &mut p1488),
+            0x56
+        );
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_c535, &mut p1488),
+            0x56
+        );
+
+        // 2) Active Quadro GV100 (0x1dba) & TITAN V (0x1d81): all 8 controls live + R620 sizes.
+        for pci_dev in [0x1dba_10de, 0x1d81_10de] {
+            let (mut node, gpu_id, who, client, subdev) = make_node_subdev(pci_dev, true);
+            {
+                let f = node.gpus.facts_mut(gpu_id).unwrap();
+                f.temp_celsius = 48;
+                f.live_power_mw = 62_000;
+                node.gpus.fan_mut(gpu_id).unwrap().coolers[0].apply_live_sample(LiveCoolerSample {
+                    rpm_curr: 1850,
+                    rpm_valid: true,
+                    level_current: pct_to_fxp16_16(40),
+                    pwm_valid: true,
+                    pwm_update_pending: false,
+                    max_fan_active: false,
+                });
+            }
+
+            let mut info580 = [0u8; 528];
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_852e, &mut info580),
+                0
+            );
+            assert_eq!(word(&info580, 0x08), 1);
+            assert_eq!(info580[0x10], COOLER_TYPE_ACTIVE_PWM_TACH_CORR);
+
+            let mut info620 = std::vec![0u8; 1_432];
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_852e, &mut info620),
+                0
+            );
+            assert_eq!(word(&info620, 0x0c), 1);
+            assert_eq!(word(&info620, 0x14), 1);
+
+            let mut st580 = [0u8; 776];
+            st580[4..8].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_852f, &mut st580),
+                0
+            );
+            assert_eq!(word(&st580, 0x08 + 0x04), 1850);
+            assert_eq!(
+                word(&st580, 0x08 + 0x08),
+                crate::gpu::fan_cooler::rpm_ratio_fxp16_16(1000, 4800)
+            );
+            assert_eq!(word(&st580, 0x08 + 0x0c), FXP16_16_ONE);
+            assert_eq!(
+                word(&st580, 0x08 + 0x10),
+                crate::gpu::fan_cooler::rpm_ratio_fxp16_16(1850, 4800)
+            );
+            assert_eq!(word(&st580, 0x08 + 0x18), pct_to_fxp16_16(40));
+
+            let mut st620 = [0u8; 844];
+            st620[4..8].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_852f, &mut st620),
+                0
+            );
+            assert_eq!(word(&st620, 0x0c + 0x08), 1850);
+
+            // NVML manual fan speed set/get/reset flow using coolerMask (+0x08).
+            let mut ctrl = [0u8; 912];
+            ctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_8530, &mut ctrl),
+                0
+            );
+            assert_eq!(ctrl[0x10 + 0x0c], 0);
+            // Modifying an unapplied PMU parameter (e.g. max_fan_pwm at +0x24) in AUTO must fail
+            // with NOT_SUPPORTED and leave GET_CONTROL unchanged.
+            let orig_max_fan_pwm = word(&ctrl, 0x10 + 0x24);
+            let mut bad_ctrl = ctrl;
+            bad_ctrl[0x10 + 0x24..0x10 + 0x28].copy_from_slice(&pct_to_fxp16_16(75).to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c531, &mut bad_ctrl),
+                status::NOT_SUPPORTED.0
+            );
+            let mut verify_auto = [0u8; 912];
+            verify_auto[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(
+                    &mut node,
+                    who,
+                    client,
+                    subdev,
+                    0x2080_8530,
+                    &mut verify_auto
+                ),
+                0
+            );
+            assert_eq!(word(&verify_auto, 0x10 + 0x24), orig_max_fan_pwm);
+            ctrl[4..8].fill(0);
+            ctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
+            ctrl[0x10 + 0x0c] = 1;
+            ctrl[0x10 + 0x10..0x10 + 0x14].copy_from_slice(&pct_to_fxp16_16(65).to_le_bytes());
+            // Probe-time default has unresolved PWM source -> manual write refused with NOT_SUPPORTED.
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c531, &mut ctrl),
+                status::NOT_SUPPORTED.0
+            );
+            // Once VBIOS/GPIO resolves the PWM source, manual SET_CONTROL succeeds.
+            node.gpus.fan_mut(gpu_id).unwrap().coolers[0].pwm_source_resolved = true;
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c531, &mut ctrl),
+                0
+            );
+            let mut check_ctrl = [0u8; 912];
+            check_ctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_8530, &mut check_ctrl),
+                0
+            );
+            assert_eq!(check_ctrl[0x10 + 0x0c], 1);
+            assert_eq!(word(&check_ctrl, 0x10 + 0x10), pct_to_fxp16_16(65));
+
+            // 0x2080_c535 (FAN_POLICY_SET_CONTROL) returns NOT_SUPPORTED while runtime does not upload policies.
+            let mut pctrl = [0u8; 1488];
+            pctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_8534, &mut pctrl),
+                0
+            );
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_c535, &mut pctrl),
+                status::NOT_SUPPORTED.0
+            );
+
+            // Policy info & status reflect live temp (S24.8) and board power.
+            let mut pstat = [0u8; 584];
+            pstat[4..8].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                run(&mut node, who, client, subdev, 0x2080_8533, &mut pstat),
+                0
+            );
+            assert_eq!(word(&pstat, 0x08 + 0x08), 48 << 8);
+            assert_eq!(word(&pstat, 0x08 + 0x1c), 62_000);
+        }
+
+        // 3) Unprivileged caller is refused 0x2080_c531 (flags 0x44 -> INSUFFICIENT_PERMISSIONS 0x1b).
+        let (mut node, _gpu_id, who, client, subdev) = make_node_subdev(0x1dba_10de, false);
+        let mut ctrl = [0u8; 912];
+        ctrl[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_8530, &mut ctrl),
+            0
+        );
+        assert_eq!(
+            run(&mut node, who, client, subdev, 0x2080_c531, &mut ctrl),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
