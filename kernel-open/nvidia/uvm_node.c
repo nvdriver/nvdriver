@@ -24,6 +24,7 @@
 #include "dmabuf_p2p.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#include "workqueue_compat.h"
 
 #define NV_RS_UVM_MAP_EXTERNAL_ALLOCATION 0x21
 struct nv_rs_external_map_diagnostic {
@@ -171,13 +172,13 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         }
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
-        queue_delayed_work(system_unbound_wq, &nv_rs_uvm_fault_work, 1);
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 void nv_rs_uvm_fault_poll_start(void)
 {
     atomic_set(&nv_rs_uvm_fault_poll_active, 1);
-    queue_delayed_work(system_unbound_wq, &nv_rs_uvm_fault_work, 1);
+    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
 
 void nv_rs_uvm_fault_poll_stop(void)

@@ -73,6 +73,7 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
+#include "workqueue_compat.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
 #if __has_include(<generated/compile.h>)
@@ -385,7 +386,7 @@ static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
         return;
     spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
     if (!atomic_read(&nv_rs_gpu_nice_stopping))
-        queue_delayed_work(system_unbound_wq, &nv_rs_gpu_nice_work, msecs_to_jiffies(250));
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_gpu_nice_work, msecs_to_jiffies(250));
     spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
 }
 
@@ -2016,18 +2017,6 @@ static void nv_rs_proc_exit(void)
 #else
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
-#endif
-
-#ifdef NV_RS_HAVE_SYSTEM_DFL_WQ
-#define NV_RS_SYSTEM_DFL_WQ system_dfl_wq
-#else
-#define NV_RS_SYSTEM_DFL_WQ system_unbound_wq
-#endif
-
-#ifdef NV_RS_HAVE_SYSTEM_PERCPU_WQ
-#define NV_RS_SYSTEM_PERCPU_WQ system_percpu_wq
-#else
-#define NV_RS_SYSTEM_PERCPU_WQ system_wq
 #endif
 
 static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
