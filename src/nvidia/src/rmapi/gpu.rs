@@ -3503,10 +3503,9 @@ pub struct GpuProps {
     pub inforom_serial: [u8; 16],
     pub inforom_part: [u8; 20],
     /// Per-GPU L2 persisting way reservation (`l2_cache`), CILP/GFXP preemption (`cilp_preempt`),
-    /// Fan 2.0/3.0 PWM cooler (`fan_cooler`), and PCIe BIF/ASPM (`pcie_bif`).
+    /// and PCIe BIF/ASPM (`pcie_bif`). Fan cooler state lives on `GpuTable::fans` to keep `GpuFacts` compact.
     pub l2_cache: crate::gpu::l2_cache::L2CachePartition,
     pub preempt: crate::gpu::cilp_preempt::PreemptController,
-    pub fan: crate::gpu::fan_cooler::FanCoolerState,
     pub pcie_bif: crate::gpu::pcie_bif::PcieBifState,
     /// Per-GPU RC watchdog (`rc_watchdog`) and eDP panel power sequencer (`edp_power`).
     pub rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog,
@@ -3547,7 +3546,6 @@ impl GpuProps {
             inforom_part: [0; 20],
             l2_cache: crate::gpu::l2_cache::L2CachePartition::gv100(),
             preempt: crate::gpu::cilp_preempt::PreemptController::gv100(),
-            fan: crate::gpu::fan_cooler::FanCoolerState::new(),
             pcie_bif: crate::gpu::pcie_bif::PcieBifState::new(
                 crate::gpu::pcie_bif::PcieSpeed::Gen3,
             ),
@@ -13019,6 +13017,54 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
             }
+            // Fan 2.0/3.0 cooler & policy controls (`580.178.04` `_nv057637rm`..`_nv057646rm`).
+            // Passive GPUs (Tesla V100, `!fan.is_active()`) keep stock passive behavior:
+            // `852e` / `8532` zero `params` and return `OK`; the other 6 return `NOT_SUPPORTED` (`0x56`).
+            ctrl_ext4::CMD_THERM_852E if !gpu.uses_gsp_rm() => self
+                .gpus
+                .fan(entry.gpu_id)
+                .unwrap_or(&crate::gpu::fan_cooler::FanCoolerState::PASSIVE)
+                .encode_cooler_info(params),
+            ctrl_ext2::CMD_THERM_852F if !gpu.uses_gsp_rm() => self
+                .gpus
+                .fan(entry.gpu_id)
+                .map_or(status::NOT_SUPPORTED, |fan| {
+                    fan.encode_cooler_status(params)
+                }),
+            ctrl_ext4::CMD_THERM_8530 if !gpu.uses_gsp_rm() => self
+                .gpus
+                .fan(entry.gpu_id)
+                .map_or(status::NOT_SUPPORTED, |fan| {
+                    fan.encode_cooler_control(params)
+                }),
+            ctrl_ext4::CMD_THERM_C5_C531 if !gpu.uses_gsp_rm() => self
+                .gpus
+                .fan_mut(entry.gpu_id)
+                .map_or(status::NOT_SUPPORTED, |fan| {
+                    fan.apply_cooler_control(params)
+                }),
+            ctrl_ext4::CMD_THERM_8532 if !gpu.uses_gsp_rm() => self
+                .gpus
+                .fan(entry.gpu_id)
+                .unwrap_or(&crate::gpu::fan_cooler::FanCoolerState::PASSIVE)
+                .encode_policy_info(params),
+            ctrl_ext2::CMD_THERM_8533 if !gpu.uses_gsp_rm() => {
+                let (temp_c, pwr_mw) = (gpu.temp_celsius, gpu.live_power_mw);
+                self.gpus
+                    .fan(entry.gpu_id)
+                    .map_or(status::NOT_SUPPORTED, |fan| {
+                        fan.encode_policy_status(temp_c, pwr_mw, params)
+                    })
+            }
+            ctrl_ext4::CMD_THERM_8534 if !gpu.uses_gsp_rm() => self
+                .gpus
+                .fan(entry.gpu_id)
+                .map_or(status::NOT_SUPPORTED, |fan| {
+                    fan.encode_policy_control(params)
+                }),
+            // `0x2080_c535` (`FAN_POLICY_SET_CONTROL`): reject until PMU policy upload is wired
+            // so RM never reports success for a software-only policy cache edit.
+            ctrl_ext4::CMD_THERM_C5_C535 if !gpu.uses_gsp_rm() => status::NOT_SUPPORTED,
             ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
                 let Some(entries) = gr_info_list(params, self.nested) else {
                     return status::INVALID_ARGUMENT;
