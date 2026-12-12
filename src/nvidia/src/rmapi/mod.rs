@@ -39,6 +39,7 @@ pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
+pub mod nvpcf;
 pub mod pid_info;
 pub mod providers;
 pub mod r620_translate;

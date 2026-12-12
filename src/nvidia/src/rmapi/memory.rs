@@ -2004,6 +2004,19 @@ pub trait OsMemory {
         None
     }
 
+    /// `nv_acpi_dsm_method` on `\_SB.NPCF._DSM` with the NVPCF GUID
+    /// ([`crate::rmapi::nvpcf::Acpi::nvpcf_dsm`]). A provider without ACPI answers NOT_SUPPORTED
+    /// (the default), as stock's ACPI layer does where it cannot call the firmware.
+    fn nvpcf_dsm(
+        &mut self,
+        _rev: u32,
+        _subfunc: u32,
+        _data: &mut [u8],
+        _size: &mut u16,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(

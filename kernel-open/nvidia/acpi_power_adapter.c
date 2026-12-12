@@ -3,6 +3,9 @@
  * matching OpenRM 580.178.04 nv-acpi.c / osapi.c / osinit.c / kern_perf_pwr.c. */
 #include <linux/acpi.h>
 #include <linux/atomic.h>
+#include <linux/interrupt.h>
+#include <linux/preempt.h>
+#include <linux/string.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -767,9 +770,112 @@ void nv_rs_acpi_request_dnotifier(struct nv_rs_pci *pci)
                                   0, NULL);
 }
 
+/* nv_acpi_dsm_method's NVPCF leg (OpenRM 580.178.04 and 615.71.09 nv-acpi.c, the same in both):
+ * _DSM of \_SB.NPCF with the NVPCF GUID, argument 3 data[0..*size) as a buffer; the reply is
+ * flattened into data[0..*size) as nv_acpi_extract_object does and *size set to its length.
+ * Returns an NV_STATUS. */
+static const guid_t nv_rs_nvpcf_guid = GUID_INIT(
+    0x36B49710u, 0x2483u, 0x11E7u,
+    0x95u, 0x98u, 0x08u, 0x00u, 0x20u, 0x0Cu, 0x9Au, 0x66u);
+
+#define NV_RS_ST_OK                0x00u
+#define NV_RS_ST_BUFFER_TOO_SMALL  0x02u
+#define NV_RS_ST_INVALID_ARGUMENT  0x1fu
+#define NV_RS_ST_NO_MEMORY         0x51u
+#define NV_RS_ST_NOT_SUPPORTED     0x56u
+#define NV_RS_ST_OPERATING_SYSTEM  0x59u
+#define NV_RS_ACPI_DSM_PARAM_MAX   1024u
+
+static u32 nv_rs_acpi_extract(const union acpi_object *obj, u8 *buf, u32 cap, u32 *len)
+{
+    u32 i, element = 0, st = NV_RS_ST_OK;
+
+    switch (obj->type) {
+    case ACPI_TYPE_INTEGER:
+        *len = (obj->integer.value & ~0xffffffffULL) ? 8u : 4u;
+        if (cap < 4u || (cap < 8u && (obj->integer.value & ~0xffffffffULL)))
+            return NV_RS_ST_BUFFER_TOO_SMALL;
+        memcpy(buf, &obj->integer.value, *len);
+        return NV_RS_ST_OK;
+    case ACPI_TYPE_BUFFER:
+        *len = obj->buffer.length;
+        if (cap < obj->buffer.length)
+            return NV_RS_ST_BUFFER_TOO_SMALL;
+        memcpy(buf, obj->buffer.pointer, *len);
+        return NV_RS_ST_OK;
+    case ACPI_TYPE_PACKAGE:
+        /* Stock's nv_acpi_extract_package, bounded: each element reports the bytes it wrote, and
+         * the cursor never passes the end of the buffer. */
+        *len = 0;
+        for (i = 0; i < obj->package.count; i++) {
+            if (element > cap)
+                return NV_RS_ST_BUFFER_TOO_SMALL;
+            buf += element;
+            cap -= element;
+            element = 0;
+            st = nv_rs_acpi_extract(&obj->package.elements[i], buf, cap, &element);
+            if (st != NV_RS_ST_OK)
+                break;
+            *len += element;
+        }
+        return st;
+    case ACPI_TYPE_ANY:
+        /* An uninitialized object, as ACPICA reports an empty package slot: no error, no data. */
+        *len = 0;
+        return NV_RS_ST_OK;
+    default:
+        return NV_RS_ST_NOT_SUPPORTED;
+    }
+}
+
+u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, u8 *data, u16 *size)
+{
+    struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object args[4];
+    struct acpi_object_list input = { 4, args };
+    acpi_status status;
+    u32 st = NV_RS_ST_OK, len = 0;
+    u8 *arg3;
+
+    if (!data || !size || *size == 0 || *size > NV_RS_ACPI_DSM_PARAM_MAX)
+        return NV_RS_ST_INVALID_ARGUMENT;
+    if (in_interrupt() || irqs_disabled() || in_atomic())
+        return NV_RS_ST_NOT_SUPPORTED;
+    arg3 = kmemdup(data, *size, GFP_KERNEL);
+    if (!arg3)
+        return NV_RS_ST_NO_MEMORY;
+    args[0].buffer.type = ACPI_TYPE_BUFFER;
+    args[0].buffer.length = sizeof(nv_rs_nvpcf_guid);
+    args[0].buffer.pointer = (u8 *)&nv_rs_nvpcf_guid;
+    args[1].integer.type = ACPI_TYPE_INTEGER;
+    args[1].integer.value = rev;
+    args[2].integer.type = ACPI_TYPE_INTEGER;
+    args[2].integer.value = subfunc;
+    args[3].buffer.type = ACPI_TYPE_BUFFER;
+    args[3].buffer.length = *size;
+    args[3].buffer.pointer = arg3;
+    status = acpi_evaluate_object(NULL, "\\_SB.NPCF._DSM", &input, &output);
+    kfree(arg3);
+    if (ACPI_FAILURE(status))
+        return NV_RS_ST_OPERATING_SYSTEM;
+    if (output.pointer) {
+        st = nv_rs_acpi_extract(output.pointer, data, *size, &len);
+        *size = (u16)len;
+    } else {
+        *size = 0;
+    }
+    kfree(output.pointer);
+    return st;
+}
+
 #else
 
 int nv_rs_acpi_power_init(void) { return 0; }
+u32 nv_rs_acpi_nvpcf_dsm(u32 rev, u32 subfunc, u8 *data, u16 *size)
+{
+    (void)rev; (void)subfunc; (void)data; (void)size;
+    return 0x56u; /* NV_ERR_NOT_SUPPORTED */
+}
 void nv_rs_acpi_power_exit(void) {}
 int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
