@@ -20,6 +20,7 @@ use crate::uvm::interface_abi::{
 };
 use core::num::NonZeroU64;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const NV_ERR_IN_USE: NvStatus = NvStatus(0x17);
@@ -97,20 +98,22 @@ impl UvmGpuDescriptor {
         Self::tesla_v100(uuid, 0x1db5 << 16, 32 * 1024 * 1024 * 1024)
     }
 
-    /// Helper for any GV100 Tesla V100 SKU (16 GiB or 32 GiB, SXM2/PCIe/SXM3).
+    /// Helper for any GV100 SKU (Tesla V100 / V100S / Quadro GV100 / TITAN V).
     pub const fn tesla_v100(uuid: [u8; 16], pci_device_id: u32, fb_size_bytes: u64) -> Self {
-        // Keep every branch 20 bytes (NUL-padded) so LLVM constant-folds the copy length
+        // Keep every branch 24 bytes (NUL-padded) so LLVM constant-folds the copy length
         // and never emits memcpy/memset calls in the kernel staticlib.
-        let src: &[u8; 20] = match pci_device_id >> 16 {
-            0x1d81 => b"NVIDIA TITAN V\0\0\0\0\0\0",
-            0x1db1 => b"Tesla V100-SXM2-16GB",
-            0x1db4 => b"Tesla V100-PCIE-16GB",
-            0x1db5 => b"Tesla V100-SXM2-32GB",
-            0x1db6 => b"Tesla V100-PCIE-32GB",
-            0x1db8 => b"Tesla V100-SXM3-32GB",
-            0x1dba => b"Quadro GV100\0\0\0\0\0\0\0\0",
-            _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
-            _ => b"Tesla V100-SXM2-32GB",
+        let dev = pci_device_id >> 16;
+        let src: &[u8; 24] = match dev {
+            0x1d81 => b"NVIDIA TITAN V\0\0\0\0\0\0\0\0\0\0",
+            0x1db1 => b"Tesla V100-SXM2-16GB\0\0\0\0",
+            0x1db4 => b"Tesla V100-PCIE-16GB\0\0\0\0",
+            0x1db5 => b"Tesla V100-SXM2-32GB\0\0\0\0",
+            0x1db6 => b"Tesla V100-PCIE-32GB\0\0\0\0",
+            0x1db8 => b"Tesla V100-SXM3-32GB\0\0\0\0",
+            0x1dba => b"Quadro GV100\0\0\0\0\0\0\0\0\0\0\0\0",
+            0x1df6 => b"Tesla V100S-PCIE-32GB\0\0\0",
+            _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB\0\0\0\0",
+            _ => b"Tesla V100-SXM2-32GB\0\0\0\0",
         };
         let name = copy_gpu_name(src);
         let fb_size = if fb_size_bytes > 0 {
@@ -135,7 +138,8 @@ impl UvmGpuDescriptor {
             max_tpc_per_gpc_count: 7,
             fb_size_bytes: fb_size,
             reserved_fb_bytes,
-            ecc_enabled: true,
+            // TITAN V (`0x1d81`) has no hardware ECC; live registration overrides with `0x9a050c`.
+            ecc_enabled: dev != 0x1d81,
             nvlink_recovery_enabled: false,
             numa_enabled: false,
             numa_node_id: 0,
@@ -146,6 +150,57 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+        }
+    }
+
+    /// Sets the NUL-terminated ASCII GPU name from `src` (truncating to
+    /// `UVM_GPU_NAME_LENGTH - 1` bytes) via `le::idx` so the kernel object never emits
+    /// `memcpy`/`memset`.
+    pub fn set_name_bytes(&mut self, src: &[u8]) {
+        crate::le::idx::zero(&mut self.name);
+        let n = src.len().min(UVM_GPU_NAME_LENGTH - 1);
+        crate::le::idx::copy(&mut self.name[..n], &src[..n]);
+    }
+
+    /// Updates `name` from the packaged PCI product table (`hardware::product_for_pci_words`)
+    /// when matched (e.g. distinguishing `"NVIDIA TITAN V JHH Special Edition"` on
+    /// `0x1dba:0x12eb` from `"Quadro GV100"` on `0x1dba:0x121a`).
+    pub fn apply_pci_product_name(&mut self, pci_device_id: u32, pci_subsystem_id: u32) {
+        if let Some(prod) = crate::hardware::product_for_pci_words(pci_device_id, pci_subsystem_id)
+        {
+            self.set_name_bytes(prod.name.as_bytes());
+        }
+    }
+
+    /// Extracts `(gpc_count, tpc_count, max_tpc_per_gpc)` from live hardware floorsweeping
+    /// masks, returning `None` if either active GPC or TPC count is zero.
+    pub(crate) fn gr_counts_from_floorsweeping(
+        fs: &crate::rmapi::gpu::GrFloorsweeping,
+    ) -> Option<(u32, u32, u32)> {
+        fs.active_counts()
+    }
+
+    /// Applies validated `(gpc_count, tpc_count, max_tpc_per_gpc)` counts in place.
+    pub(crate) fn apply_gr_counts(&mut self, gpc_count: u32, tpc_count: u32, max_tpc_per_gpc: u32) {
+        if gpc_count == 0 || tpc_count == 0 {
+            return;
+        }
+        self.gpc_count = gpc_count;
+        self.tpc_count = tpc_count;
+        if gpc_count > self.max_gpc_count {
+            self.max_gpc_count = gpc_count;
+        }
+        if max_tpc_per_gpc > self.max_tpc_per_gpc_count {
+            self.max_tpc_per_gpc_count = max_tpc_per_gpc;
+        }
+    }
+
+    /// Updates GPC/TPC counts from live hardware floorsweeping masks (`GrFloorsweeping`).
+    pub fn apply_gr_floorsweeping(&mut self, fs: &crate::rmapi::gpu::GrFloorsweeping) {
+        if let Some((gpc_count, tpc_count, max_tpc_per_gpc)) =
+            Self::gr_counts_from_floorsweeping(fs)
+        {
+            self.apply_gr_counts(gpc_count, tpc_count, max_tpc_per_gpc);
         }
     }
 
@@ -876,6 +931,260 @@ struct CslContextSlot {
     bytes_encrypted: u64,
 }
 
+/// Shared lock-free per-GPU `u64` slot table (low 32 bits = `gpu_id`, high 32 bits = payload,
+/// `EMPTY` = unused sentinel) used to hand runtime/attach discoveries to UVM without acquiring
+/// Leaf-locked per-GPU pending `u64` slot table (independent of `nv_rs_rm_api_lock`, never
+/// nesting any other lock or I/O) so concurrent producers from the runtime worker and attach
+/// paths always update the same slot in place and can never insert duplicate entries for one
+/// `gpu_id`.
+struct PendingGpuU64Slots<const EMPTY: u64> {
+    lock: core::sync::atomic::AtomicBool,
+    any_pending: core::sync::atomic::AtomicBool,
+    entries: [AtomicU64; MAX_UVM_GPUS],
+}
+
+impl<const EMPTY: u64> PendingGpuU64Slots<EMPTY> {
+    const GPU_MASK: u64 = u32::MAX as u64;
+
+    const fn new() -> Self {
+        Self {
+            lock: core::sync::atomic::AtomicBool::new(false),
+            any_pending: core::sync::atomic::AtomicBool::new(false),
+            entries: [const { AtomicU64::new(EMPTY) }; MAX_UVM_GPUS],
+        }
+    }
+
+    #[inline]
+    fn acquire(&self) {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn release(&self) {
+        self.lock.store(false, Ordering::Release);
+    }
+
+    fn queue_raw(&self, gpu_id: u32, want: u64) {
+        if gpu_id == u32::MAX || want == EMPTY {
+            return;
+        }
+        self.acquire();
+        let mut empty_idx = None;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let cur = self.entries[i].load(Ordering::Relaxed);
+            if cur != EMPTY && (cur & Self::GPU_MASK) as u32 == gpu_id {
+                self.entries[i].store(want, Ordering::Relaxed);
+                self.any_pending.store(true, Ordering::Release);
+                self.release();
+                return;
+            }
+            if empty_idx.is_none() && cur == EMPTY {
+                empty_idx = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(pos) = empty_idx {
+            self.entries[pos].store(want, Ordering::Relaxed);
+            self.any_pending.store(true, Ordering::Release);
+        }
+        self.release();
+    }
+
+    fn clear(&self, gpu_id: u32) {
+        if gpu_id == u32::MAX {
+            return;
+        }
+        self.acquire();
+        let mut any = false;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let cur = self.entries[i].load(Ordering::Relaxed);
+            if cur != EMPTY {
+                if (cur & Self::GPU_MASK) as u32 == gpu_id {
+                    self.entries[i].store(EMPTY, Ordering::Relaxed);
+                } else {
+                    any = true;
+                }
+            }
+            i += 1;
+        }
+        self.any_pending.store(any, Ordering::Release);
+        self.release();
+    }
+
+    fn clear_all(&self) {
+        self.acquire();
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            self.entries[i].store(EMPTY, Ordering::Relaxed);
+            i += 1;
+        }
+        self.any_pending.store(false, Ordering::Release);
+        self.release();
+    }
+
+    fn pop_one(&self) -> Option<u64> {
+        if !self.any_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        self.acquire();
+        let mut popped = None;
+        let mut any_remaining = false;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let cur = self.entries[i].load(Ordering::Relaxed);
+            if cur != EMPTY {
+                if popped.is_none() {
+                    self.entries[i].store(EMPTY, Ordering::Relaxed);
+                    popped = Some(cur);
+                } else {
+                    any_remaining = true;
+                }
+            }
+            i += 1;
+        }
+        self.any_pending.store(any_remaining, Ordering::Release);
+        self.release();
+        popped
+    }
+
+    fn drain_each(&self, mut apply: impl FnMut(u64)) {
+        while let Some(raw) = self.pop_one() {
+            apply(raw);
+        }
+    }
+}
+
+/// Lock-free per-GPU queue handing confirmed ECC state transitions to UVM without acquiring
+/// `nv_rs_rm_api_lock` from the runtime worker or attach paths (preventing ABBA lock-order
+/// inversion with UVM NVLink peer HSHUB updates that hold `nv_rs_rm_api_lock` while
+/// waiting synchronously on the runtime worker).
+///
+/// Entries are drained under `nv_rs_rm_api_lock` by [`PendingLiveEccSlots::flush_into`]
+/// before UVM reads `ecc_enabled` (and on UVM register/unregister so a still-resident
+/// descriptor never loses a queued confirmation), and cleared on runtime teardown, fresh
+/// RM descriptor replacement, and driver unload so stale state cannot leak across GPU
+/// lifecycles.
+pub struct PendingLiveEccSlots {
+    slots: PendingGpuU64Slots<{ u64::MAX }>,
+}
+
+impl Default for PendingLiveEccSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingLiveEccSlots {
+    const ENABLED_BIT: u64 = 1u64 << 32;
+
+    const fn encode(gpu_id: u32, enabled: bool) -> u64 {
+        (gpu_id as u64) | if enabled { Self::ENABLED_BIT } else { 0 }
+    }
+
+    pub const fn new() -> Self {
+        Self {
+            slots: PendingGpuU64Slots::new(),
+        }
+    }
+
+    /// Records a confirmed ECC state (`enabled`) for `gpu_id` lock-free (idempotent,
+    /// updating any queued entry for `gpu_id` in place). Ignores the invalid `u32::MAX` sentinel.
+    pub fn queue(&self, gpu_id: u32, enabled: bool) {
+        self.slots.queue_raw(gpu_id, Self::encode(gpu_id, enabled));
+    }
+
+    /// Clears any pending entry for `gpu_id` (called on runtime teardown or fresh RM
+    /// descriptor replacement so stale state never leaks across GPU lifecycles).
+    pub fn clear(&self, gpu_id: u32) {
+        self.slots.clear(gpu_id);
+    }
+
+    /// Clears all pending slots (called on driver storage teardown).
+    pub fn clear_all(&self) {
+        self.slots.clear_all();
+    }
+
+    /// Drains all queued `(gpu_id, enabled)` entries and applies `set_gpu_ecc_enabled` to `iface`.
+    /// Must be called under `nv_rs_rm_api_lock`.
+    pub fn flush_into<P: PmaStorage>(&self, iface: &mut UvmInterfaceRegistry<P>) {
+        self.slots.drain_each(|raw| {
+            let gpu_id = (raw & PendingGpuU64Slots::<{ u64::MAX }>::GPU_MASK) as u32;
+            let enabled = (raw & Self::ENABLED_BIT) != 0;
+            let _ = iface.set_gpu_ecc_enabled(gpu_id, enabled);
+        });
+    }
+}
+
+/// Lock-free per-GPU queue handing recovered GR floorsweeping counts (`GrFloorsweeping`)
+/// from first-open attach (which holds `nv_rs_rmapi_lock`, NOT `nv_rs_rm_api_lock`) to the
+/// registered UVM descriptor in place without replacing its backing or registration state.
+///
+/// Packs `(gpu_id: u32, gpc_count: u8, tpc_count: u16, max_tpc_per_gpc: u8)` into a single
+/// non-zero `u64` (`0` = empty sentinel, valid entries always have `gpc_count >= 1`).
+pub struct PendingLiveGrFsSlots {
+    slots: PendingGpuU64Slots<0>,
+}
+
+impl Default for PendingLiveGrFsSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingLiveGrFsSlots {
+    pub const fn new() -> Self {
+        Self {
+            slots: PendingGpuU64Slots::new(),
+        }
+    }
+
+    /// Queues recovered GPC/TPC floorsweeping counts for `gpu_id` lock-free.
+    pub fn queue(&self, gpu_id: u32, fs: &crate::rmapi::gpu::GrFloorsweeping) {
+        let Some((gpc, tpc, max_tpc)) = UvmGpuDescriptor::gr_counts_from_floorsweeping(fs) else {
+            return;
+        };
+        if gpc > u32::from(u8::MAX) || tpc > u32::from(u16::MAX) || max_tpc > u32::from(u8::MAX) {
+            return;
+        }
+        let encoded = (gpu_id as u64)
+            | ((gpc as u64) << 32)
+            | ((tpc as u64) << 40)
+            | ((max_tpc as u64) << 56);
+        self.slots.queue_raw(gpu_id, encoded);
+    }
+
+    /// Clears any pending GR floorsweeping update for `gpu_id`.
+    pub fn clear(&self, gpu_id: u32) {
+        self.slots.clear(gpu_id);
+    }
+
+    /// Clears all pending GR floorsweeping updates.
+    pub fn clear_all(&self) {
+        self.slots.clear_all();
+    }
+
+    /// Drains all queued GR topology updates and applies them in place to matching
+    /// registered descriptors without changing backing or registration state.
+    /// Must be called under `nv_rs_rm_api_lock`.
+    pub fn flush_into<P: PmaStorage>(&self, iface: &mut UvmInterfaceRegistry<P>) {
+        self.slots.drain_each(|raw| {
+            let gpu_id = (raw & PendingGpuU64Slots::<0>::GPU_MASK) as u32;
+            let gpc_count = ((raw >> 32) & 0xff) as u32;
+            let tpc_count = ((raw >> 40) & 0xffff) as u32;
+            let max_tpc_per_gpc = ((raw >> 56) & 0xff) as u32;
+            let _ = iface.apply_gpu_gr_counts(gpu_id, gpc_count, tpc_count, max_tpc_per_gpc);
+        });
+    }
+}
+
 /// RM-side state backing all `nvUvmInterface*` exports.
 pub struct UvmInterfaceRegistry<S: PmaStorage> {
     gpus: [Option<RegisteredGpu>; MAX_UVM_GPUS],
@@ -968,6 +1277,57 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             }
         }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Updates the ECC-enabled flag on the registered GPU matching `gpu_id` (for example
+    /// when a runtime worker retry confirms hardware `ECC_CONTROL == 1` after an
+    /// inconclusive attach/activation read). Returns `true` if a matching GPU was updated.
+    pub fn set_gpu_ecc_enabled(&mut self, gpu_id: u32, ecc_enabled: bool) -> bool {
+        for slot in self.gpus.iter_mut().flatten() {
+            if slot.desc.gpu_id == gpu_id {
+                slot.desc.ecc_enabled = ecc_enabled;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Updates GPC/TPC counts on the registered GPU matching `gpu_id` in place without
+    /// replacing its backing or changing its registration state. Returns `true` if a
+    /// matching GPU was updated.
+    pub fn apply_gpu_gr_counts(
+        &mut self,
+        gpu_id: u32,
+        gpc_count: u32,
+        tpc_count: u32,
+        max_tpc_per_gpc: u32,
+    ) -> bool {
+        if gpc_count == 0 || tpc_count == 0 {
+            return false;
+        }
+        for slot in self.gpus.iter_mut().flatten() {
+            if slot.desc.gpu_id == gpu_id {
+                slot.desc
+                    .apply_gr_counts(gpc_count, tpc_count, max_tpc_per_gpc);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Updates GPC/TPC counts from `GrFloorsweeping` on the registered GPU matching `gpu_id`
+    /// in place without replacing its backing or changing its registration state.
+    pub fn apply_gpu_gr_floorsweeping(
+        &mut self,
+        gpu_id: u32,
+        fs: &crate::rmapi::gpu::GrFloorsweeping,
+    ) -> bool {
+        let Some((gpc_count, tpc_count, max_tpc_per_gpc)) =
+            UvmGpuDescriptor::gr_counts_from_floorsweeping(fs)
+        else {
+            return false;
+        };
+        self.apply_gpu_gr_counts(gpu_id, gpc_count, tpc_count, max_tpc_per_gpc)
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -4479,6 +4839,292 @@ mod tests {
         assert_eq!(reg.register_uvm_events(0x1234), NvStatus::OK);
         reg.deregister_uvm_events();
         assert!(!reg.uvm_callbacks_registered());
+    }
+
+    #[test]
+    fn gv100_workstation_and_titan_v_uvm_descriptors() {
+        let uuid_tv = [0x81u8; 16];
+        let mut d_tv = UvmGpuDescriptor::tesla_v100(uuid_tv, 0x1d81_10de, 12 * 1024 * 1024 * 1024);
+        assert!(!d_tv.ecc_enabled);
+        assert!(d_tv.name.starts_with(b"NVIDIA TITAN V\0"));
+        assert_eq!(d_tv.fb_size_bytes, 12 * 1024 * 1024 * 1024);
+        d_tv.bar0_vaddr = 0xdead_beef;
+
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        reg.add_probed_gpu(d_tv).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let h_tv = reg.device_create(sess, &uuid_tv).unwrap();
+        let ecc_tv = reg.get_ecc_info(h_tv).unwrap();
+        assert_eq!(ecc_tv.b_ecc_enabled, 0);
+        assert!(ecc_tv.ecc_read_location.is_null());
+
+        // Quadro GV100 vs TITAN V JHH Special Edition share 0x1dba and differ by subsystem ID.
+        let mut d_q =
+            UvmGpuDescriptor::tesla_v100([0xbau8; 16], 0x1dba_10de, 32 * 1024 * 1024 * 1024);
+        assert!(d_q.ecc_enabled);
+        d_q.apply_pci_product_name(0x1dba_10de, 0x121a_10de);
+        assert!(d_q.name.starts_with(b"Quadro GV100\0"));
+
+        d_q.apply_pci_product_name(0x1dba_10de, 0x12eb_10de);
+        assert!(d_q
+            .name
+            .starts_with(b"NVIDIA TITAN V JHH Special Edition\0"));
+
+        // Tesla V100S PCIe 32GB (0x1df6).
+        let d_v100s =
+            UvmGpuDescriptor::tesla_v100([0xf6u8; 16], 0x1df6_10de, 32 * 1024 * 1024 * 1024);
+        assert!(d_v100s.ecc_enabled);
+        assert!(d_v100s.name.starts_with(b"Tesla V100S-PCIE-32GB\0"));
+
+        // Live GrFloorsweeping updates GPC/TPC counts, ignores trailing entries past gpc_count,
+        // and ignores empty masks.
+        let fs = crate::rmapi::gpu::GrFloorsweeping {
+            gpc_mask: 0x1f,                                        // 5 active GPCs
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x7f, 0, 0], // slot 5 past gpc_count ignored
+        };
+        d_q.apply_gr_floorsweeping(&fs);
+        assert_eq!(
+            (d_q.gpc_count, d_q.tpc_count, d_q.max_tpc_per_gpc_count),
+            (5, 34, 7)
+        );
+
+        let empty_fs = crate::rmapi::gpu::GrFloorsweeping {
+            gpc_mask: 0,
+            tpc_masks: [0; 8],
+        };
+        d_q.apply_gr_floorsweeping(&empty_fs);
+        assert_eq!((d_q.gpc_count, d_q.tpc_count), (5, 34));
+
+        // Worker retry recovery: a GV100 initially registered with `ecc_enabled = false`
+        // (e.g. failed attach + activation reads) queues its `gpu_id` lock-free into
+        // `PendingLiveEccSlots`; flushing under `nv_rs_rm_api_lock` updates `get_ecc_info`
+        // to report enabled with valid ECC pointers, and clearing on unregister prevents
+        // stale state from leaking into a subsequent fresh registration.
+        let pending = PendingLiveEccSlots::new();
+        let uuid_rec = [0x99u8; 16];
+        let mut d_rec =
+            UvmGpuDescriptor::tesla_v100(uuid_rec, 0x1db5_10de, 32 * 1024 * 1024 * 1024);
+        d_rec.gpu_id = 0x0000_b300;
+        d_rec.bar0_vaddr = 0x1234_0000;
+        d_rec.ecc_enabled = false;
+        reg.add_probed_gpu(d_rec).unwrap();
+        let h_rec = reg.device_create(sess, &uuid_rec).unwrap();
+        let before = reg.get_ecc_info(h_rec).unwrap();
+        assert_eq!(before.b_ecc_enabled, 0);
+        assert!(before.ecc_read_location.is_null());
+        assert!(before.ecc_error_notifier.is_null());
+
+        // Lock-free queue is idempotent, ignores u32::MAX, and flushes both confirmed
+        // enablement and confirmed disablement cleanly into `reg`.
+        pending.queue(u32::MAX, true);
+        pending.queue(0x0000_b300, true);
+        pending.queue(0x0000_b300, true);
+        pending.flush_into(&mut reg);
+        let after = reg.get_ecc_info(h_rec).unwrap();
+        assert_eq!(after.b_ecc_enabled, 1);
+        assert_eq!(after.ecc_mask, 0x0200_3000);
+        assert_eq!(after.ecc_offset, 0x100);
+        assert_eq!(after.ecc_read_location as usize, 0x1234_0000);
+        assert!(!after.ecc_error_notifier.is_null());
+
+        // Confirmed worker disable (`false`) overwrites an active descriptor to disabled.
+        pending.queue(0x0000_b300, true);
+        pending.queue(0x0000_b300, false);
+        pending.flush_into(&mut reg);
+        let disabled = reg.get_ecc_info(h_rec).unwrap();
+        assert_eq!(disabled.b_ecc_enabled, 0);
+        assert!(disabled.ecc_read_location.is_null());
+
+        // Teardown / fresh RM descriptor replacement: clearing a queued pending entry prevents
+        // stale enablement from leaking into a fresh disabled registration.
+        pending.queue(0x0000_b300, true);
+        pending.clear(0x0000_b300);
+        reg.add_probed_gpu(d_rec).unwrap(); // re-registers with `ecc_enabled = false`
+        pending.flush_into(&mut reg);
+        let fresh = reg.get_ecc_info(h_rec).unwrap();
+        assert_eq!(fresh.b_ecc_enabled, 0);
+        assert!(fresh.ecc_read_location.is_null());
+
+        // UVM last-ref unregister while RM descriptor remains resident: flushing on unregister
+        // preserves the confirmed ECC state across a subsequent UVM register + `get_ecc_info`.
+        reg.register_gpu(&uuid_rec).unwrap();
+        pending.queue(0x0000_b300, true);
+        pending.flush_into(&mut reg);
+        reg.unregister_gpu(&uuid_rec);
+        assert_eq!(reg.gpu_refcount(&uuid_rec), 0);
+        reg.register_gpu(&uuid_rec).unwrap();
+        let reattached = reg.get_ecc_info(h_rec).unwrap();
+        assert_eq!(reattached.b_ecc_enabled, 1);
+        assert_eq!(reattached.ecc_mask, 0x0200_3000);
+        assert_eq!(reattached.ecc_offset, 0x100);
+        assert_eq!(reattached.ecc_read_location as usize, 0x1234_0000);
+        assert!(!reattached.ecc_error_notifier.is_null());
+
+        // `clear_all` wipes all pending entries.
+        reg.add_probed_gpu(d_rec).unwrap();
+        pending.queue(0x0000_b300, true);
+        pending.clear_all();
+        pending.flush_into(&mut reg);
+        assert_eq!(reg.get_ecc_info(h_rec).unwrap().b_ecc_enabled, 0);
+        assert!(!reg.set_gpu_ecc_enabled(0xdead_beef, true));
+
+        // Inconclusive attach + activation (`confirmed_ecc_state() == None`) preserves V100's
+        // enabled default on UVM registration so UVM keeps ECC monitoring active, while explicit
+        // hardware/VBIOS/parameter disable (`Some(false)`) still registers ECC disabled.
+        let mut f_unknown =
+            crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+        assert_eq!(f_unknown.confirmed_ecc_state(), None);
+        let mut d_unknown =
+            UvmGpuDescriptor::tesla_v100([0x77; 16], 0x1db5_10de, 32 * 1024 * 1024 * 1024);
+        if let Some(ecc) = f_unknown.confirmed_ecc_state() {
+            d_unknown.ecc_enabled = ecc;
+        }
+        assert!(d_unknown.ecc_enabled);
+
+        f_unknown.set_confirmed_ecc_enabled(false);
+        assert_eq!(f_unknown.confirmed_ecc_state(), Some(false));
+        if let Some(ecc) = f_unknown.confirmed_ecc_state() {
+            d_unknown.ecc_enabled = ecc;
+        }
+        assert!(!d_unknown.ecc_enabled);
+
+        // First-open attach confirming ECC disabled after an inconclusive activation
+        // publishes `Some(false)` through `PendingLiveEccSlots` so UVM stops reporting
+        // V100's enabled default on `get_ecc_info`.
+        let uuid_att = [0x88u8; 16];
+        let mut d_att =
+            UvmGpuDescriptor::tesla_v100(uuid_att, 0x1db5_10de, 32 * 1024 * 1024 * 1024);
+        d_att.gpu_id = 0x0000_b301;
+        d_att.bar0_vaddr = 0x1234_0000;
+        reg.add_probed_gpu(d_att).unwrap();
+        let h_att = reg.device_create(sess, &uuid_att).unwrap();
+        assert_eq!(reg.get_ecc_info(h_att).unwrap().b_ecc_enabled, 1);
+        let mut f_att =
+            crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+        f_att.set_confirmed_ecc_enabled(false);
+        if let Some(ecc) = f_att.confirmed_ecc_state() {
+            pending.queue(0x0000_b301, ecc);
+        }
+        pending.flush_into(&mut reg);
+        assert_eq!(reg.get_ecc_info(h_att).unwrap().b_ecc_enabled, 0);
+
+        // Hold teardown resets hold-scoped ECC confirmation so a subsequent hold with
+        // inconclusive startup reads does not publish a stale prior-hold disablement
+        // (e.g. from a cleared `disable_ecc` parameter) to UVM.
+        f_att.reset_hold_ecc_state();
+        assert_eq!(f_att.confirmed_ecc_state(), None);
+        let mut d_next_hold =
+            UvmGpuDescriptor::tesla_v100([0x66; 16], 0x1db5_10de, 32 * 1024 * 1024 * 1024);
+        if let Some(ecc) = f_att.confirmed_ecc_state() {
+            d_next_hold.ecc_enabled = ecc;
+        }
+        assert!(d_next_hold.ecc_enabled);
+
+        // First-open attach recovering GR floorsweeping after a failed activation read
+        // updates the registered UVM descriptor's GPC/TPC counts in place while preserving
+        // its backing (`bar0_vaddr`), registration refcount, and ECC state.
+        let pending_gr = PendingLiveGrFsSlots::new();
+        let client_info = UvmGpuClientInfo {
+            h_client: 0xc1d0_0001,
+            h_smc_part_ref: 0,
+        };
+        reg.register_gpu(&uuid_att).unwrap();
+        assert_eq!(reg.gpu_refcount(&uuid_att), 1);
+        let before_info = reg.get_gpu_info(&uuid_att, client_info).unwrap();
+        assert_eq!((before_info.gpc_count, before_info.tpc_count), (6, 40));
+        let recovered_fs = crate::rmapi::gpu::GrFloorsweeping {
+            gpc_mask: 0x1f,                                     // 5 GPCs
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0, 0, 0], // 34 TPCs
+        };
+        pending_gr.queue(0x0000_b301, &recovered_fs);
+        pending_gr.flush_into(&mut reg);
+        let after_info = reg.get_gpu_info(&uuid_att, client_info).unwrap();
+        assert_eq!((after_info.gpc_count, after_info.tpc_count), (5, 34));
+        assert_eq!(reg.gpu_refcount(&uuid_att), 1);
+        assert_eq!(reg.get_ecc_info(h_att).unwrap().b_ecc_enabled, 0);
+        let (_, as_info) = reg
+            .address_space_create(h_att, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        assert_eq!(as_info.smc_gpc_count, 5);
+        // `clear` and `clear_all` prevent stale topology updates from leaking into a fresh GPU.
+        pending_gr.queue(0x0000_b301, &fs);
+        pending_gr.clear(0x0000_b301);
+        reg.add_probed_gpu(d_att).unwrap();
+        pending_gr.flush_into(&mut reg);
+        let reset_info = reg.get_gpu_info(&uuid_att, client_info).unwrap();
+        assert_eq!((reset_info.gpc_count, reset_info.tpc_count), (6, 40));
+        assert!(!reg.apply_gpu_gr_counts(0x0000_b301, 0, 34, 7));
+        assert!(!reg.apply_gpu_gr_counts(0x0000_b301, 5, 0, 7));
+    }
+
+    #[test]
+    fn legacy_pascal_p100_registration_preserves_ecc_default_on_unconfirmed_control() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let (sess, _) = reg.session_create().unwrap();
+
+        // Failed activation `ECC_CONTROL` read on an ECC-enabled P100 leaves
+        // `confirmed_ecc_state() == None`, so UVM registration keeps the enabled default.
+        let mut p100_facts =
+            crate::rmapi::gpu::GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        assert_eq!(p100_facts.confirmed_ecc_state(), None);
+        let uuid_unknown = [0x31u8; 16];
+        let mut d_unknown = UvmGpuDescriptor::tesla_v100(
+            uuid_unknown,
+            p100_facts.pci_device_id,
+            16 * 1024 * 1024 * 1024,
+        );
+        if let Some(ecc) = p100_facts.confirmed_ecc_state() {
+            d_unknown.ecc_enabled = ecc;
+        }
+        reg.add_probed_gpu(d_unknown).unwrap();
+        let h_unknown = reg.device_create(sess, &uuid_unknown).unwrap();
+        assert_eq!(reg.get_ecc_info(h_unknown).unwrap().b_ecc_enabled, 1);
+
+        // Confirmed hardware/parameter disable overrides the descriptor to disabled.
+        p100_facts.set_confirmed_ecc_enabled(false);
+        assert_eq!(p100_facts.confirmed_ecc_state(), Some(false));
+        let uuid_disabled = [0x32u8; 16];
+        let mut d_disabled = UvmGpuDescriptor::tesla_v100(
+            uuid_disabled,
+            p100_facts.pci_device_id,
+            16 * 1024 * 1024 * 1024,
+        );
+        if let Some(ecc) = p100_facts.confirmed_ecc_state() {
+            d_disabled.ecc_enabled = ecc;
+        }
+        reg.add_probed_gpu(d_disabled).unwrap();
+        let h_disabled = reg.device_create(sess, &uuid_disabled).unwrap();
+        assert_eq!(reg.get_ecc_info(h_disabled).unwrap().b_ecc_enabled, 0);
+
+        // Confirmed VBIOS disable overrides even when `ECC_CONTROL` itself is unreadable.
+        p100_facts.reset_hold_ecc_state();
+        p100_facts.vbios_ecc_capable = Some(false);
+        assert_eq!(p100_facts.confirmed_ecc_state(), Some(false));
+    }
+
+    #[test]
+    fn pending_live_ecc_concurrent_producers_never_create_duplicate_slots() {
+        let pending = PendingLiveEccSlots::new();
+        let gpu_id = 0x0000_b300;
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let pending = &pending;
+                s.spawn(move || {
+                    for iter in 0..200usize {
+                        pending.queue(gpu_id, ((t + iter) & 1) == 0);
+                    }
+                });
+            }
+        });
+        let mut drained_count = 0usize;
+        pending.slots.drain_each(|raw| {
+            assert_eq!((raw & u32::MAX as u64) as u32, gpu_id);
+            drained_count += 1;
+        });
+        assert_eq!(
+            drained_count, 1,
+            "concurrent producers must share a single slot per gpu_id"
+        );
     }
 
     #[test]

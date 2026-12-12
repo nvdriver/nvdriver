@@ -15,6 +15,9 @@
 //!
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
+use crate::gpu::{pmu_pmgr, pmu_volt, rom_dcb};
+use crate::le;
+use nv_rs_abi::NvStatus;
 
 /// One group as stock sends it: board-object class, super-surface offset of the group,
 /// and the length of the region stock's command covers (zero-filled before writing).
@@ -148,9 +151,66 @@ impl<'a> Vbios<'a> {
         }
         self.remap(self.u32(self.p + slot)?)
     }
+    /// Same as [`Self::table`], treating a raw `0` pointer as absent rather than ROM byte 0.
+    fn table_nonzero(&self, slot: usize) -> Option<usize> {
+        if slot.checked_add(4)? > self.p_len {
+            return None;
+        }
+        let ptr = self.u32(self.p + slot)?;
+        if ptr == 0 {
+            return None;
+        }
+        self.remap(ptr)
+    }
+    /// Returns `true` iff the full declared table extent `t + hs + n * es` fits inside `self.rom`.
+    fn table_fits(&self, t: usize, hs: usize, es: usize, n: usize) -> bool {
+        crate::gpu::rom_bit::table_extent_fits(self.rom.len(), t, hs, es, n)
+    }
+    /// BIT 'P' table pointer at `slot`:
+    /// - `Ok(None)` when `slot >= self.p_len` (absent in a valid shorter BIT 'P' token) or when
+    ///   a complete 4-byte pointer is explicitly zero (`FanCoolerTablePtr == 0` on passive V100);
+    /// - `Ok(Some(off))` when a non-zero pointer maps inside `self.rom`;
+    /// - `Err(())` when `slot` starts inside `self.p_len` but extends past `self.p_len` (truncated
+    ///   pointer), when `self.rom` is truncated, or when a non-zero pointer maps past ROM end.
+    fn table_ptr_status(&self, slot: usize) -> Result<Option<usize>, ()> {
+        if slot >= self.p_len {
+            return Ok(None);
+        }
+        if slot.checked_add(4).is_none_or(|end| end > self.p_len) {
+            return Err(());
+        }
+        let Some(ptr) = self.u32(self.p + slot) else {
+            return Err(());
+        };
+        if ptr == 0 {
+            return Ok(None);
+        }
+        self.remap(ptr).map(Some).ok_or(())
+    }
     fn dcb_i2c_devices(&self) -> Option<usize> {
         let dcb = usize::from(self.u16(0x36)?);
         Some(usize::from(self.u16(dcb + 0x12)?))
+    }
+    /// Looks up a GPIO entry by ROM function ID in the DCB 4.0/4.1 GPIO assignment table
+    /// (`dcb + 0x0a`, verified against `_nv059910rm` / `rom_dcb::DcbGpioEntry`).
+    /// Returns `(entry, table_version)` (`0x40` or `0x41`) only when the full DCB GPIO table
+    /// parses cleanly and the matched physical pin is within GV100's 32-pin limit
+    /// ([`pmu_pmgr::GV100_GPIO_PIN_COUNT`]); DCB 4.1 `skipEntry` (`w0 & 0x40`) decodes as
+    /// `pin == 0xff` and is skipped here to match `_nv059910rm:2b6e40`.
+    fn dcb_gpio_lookup(&self, func_id: u8) -> Option<(crate::gpu::rom_dcb::DcbGpioEntry, u8)> {
+        if func_id == 0xff {
+            return None;
+        }
+        let mut found = None;
+        for_each_dcb_gpio(self, |entry, ver| {
+            if found.is_none()
+                && entry.function == func_id
+                && entry.pin < pmu_pmgr::GV100_GPIO_PIN_COUNT
+            {
+                found = Some((entry, ver));
+            }
+        })?;
+        found
     }
 }
 
@@ -191,6 +251,15 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
         let mut i = 0;
         while i < n {
             self.u8(at + i, vb.b(from + i)?)?;
+            i += 1;
+        }
+        Some(())
+    }
+    /// Write a slice byte-by-byte at `at`.
+    fn slice(&mut self, at: usize, bytes: &[u8]) -> Option<()> {
+        let mut i = 0;
+        while i < bytes.len() {
+            self.u8(at + i, bytes[i])?;
             i += 1;
         }
         Some(())
@@ -1086,10 +1155,7 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
         return None;
     }
     let tgp_idx = usize::from(vb.b(t + 0x0a)?);
-    if tgp_idx >= n {
-        return None;
-    }
-    let v = t + hs + tgp_idx * es;
+    let v = crate::gpu::rom_bit::table_entry_offset(vb.rom.len(), t, hs, es, n, tgp_idx)?;
     let min_mw = vb.u32(v + 2)?;
     let rated_mw = vb.u32(v + 6)?;
     let max_mw = vb.u32(v + 10)?;
@@ -1239,88 +1305,682 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     })
 }
 
+/// Returns `true` iff a `PWR_POLICY` VBIOS entry (`vb_type = b0 & 0x0f`) is emitted into
+/// PMU sub-group 0 (`TOTAL_GPU`, `PROP_LIMIT`, `HW_THRESHOLD`, `BALANCE`, `WORKLOAD_SINGLE_1X`).
+const fn is_emitted_pwr_policy(vb_type: u8) -> bool {
+    matches!(vb_type, 0x01 | 0x04 | 0x05 | 0x08 | 0x0a)
+}
+
+/// Returns `true` iff a `PWR_POLICY_RELATIONSHIP` VBIOS entry `(rty, rel_es)` is emitted
+/// into PMU sub-group 1 (`WEIGHT` `0x01` or `BALANCE` `0x02` with `rel_es >= 10`).
+const fn is_emitted_pwr_policy_rel(rty: u8, rel_es: usize) -> bool {
+    rty == 0x01 || (rty == 0x02 && rel_es >= 10)
+}
+
+/// Returns `true` iff a `PWR_POLICY_TOTAL_GPU` entry enables static relationship slots
+/// (`bEnable` at `b0[5]` or `bDyn` at `p2[11]`).
+const fn total_gpu_has_static(b0: u8, p2: u32) -> bool {
+    ((b0 >> 5) & 1) != 0 || ((p2 >> 11) & 1) != 0
+}
+
+/// Validates a single optional `PWR_POLICY_RELATIONSHIP` index (`0xff` = unused) against
+/// the exact `emitted_rel_mask` produced for sub-group 1.
+const fn validate_rel_slot(idx: u8, emitted_rel_mask: u32) -> Option<Option<usize>> {
+    if idx == 0xff {
+        return Some(None);
+    }
+    let u = idx as usize;
+    if u < 32 && (emitted_rel_mask & (1u32 << u)) != 0 {
+        Some(Some(u))
+    } else {
+        None
+    }
+}
+
+/// Decodes and validates a `PWR_POLICY_PROP_LIMIT` / `BALANCE` relationship index range `[first..=last]`
+/// against the exact `emitted_rel_mask` produced for sub-group 1.
+/// - Returns `Some(None)` when either endpoint is `0xff` or `first > last` (no relationships).
+/// - Returns `Some(Some((first, count)))` when every slot in `[first..=last]` (including
+///   `0..=0` -> count 1) is present in `emitted_rel_mask`.
+/// - Returns `None` when the decoded range references a missing or unemitted relationship slot.
+const fn validate_prop_limit_range(
+    first: u8,
+    last: u8,
+    emitted_rel_mask: u32,
+) -> Option<Option<(u8, u8)>> {
+    if first == 0xff || last == 0xff || first > last {
+        return Some(None);
+    }
+    let cnt = last - first + 1;
+    let mut offset = 0u8;
+    while offset < cnt {
+        let ru = (first as usize) + (offset as usize);
+        if ru >= 32 || (emitted_rel_mask & (1u32 << ru)) == 0 {
+            return None;
+        }
+        offset += 1;
+    }
+    Some(Some((first, cnt)))
+}
+
+/// Outcome of parsing VBIOS BIT `'P'` Fan Cooler (`0x58`) and Fan Policy (`0x5c`) tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VbiosFanParseResult {
+    /// Valid active Fan Cooler and Fan Policy tables were decoded into `cfg`.
+    Active,
+    /// Well-formed VBIOS explicitly declares no active coolers or policies (e.g. passive Tesla
+    /// V100 with zero table pointers or disabled entries).
+    ConfirmedPassive,
+    /// Malformed, truncated, out-of-bounds, or unsupported-version VBIOS fan tables.
+    /// Callers must disable fan controls WITHOUT treating the board as confirmed passive or
+    /// discarding any pending hardware override recovery record.
+    ParseFailed,
+}
+
+fn parse_fan_table_slice<'a>(
+    vb: &Vbios<'a>,
+    offset: usize,
+    min_es: usize,
+) -> Option<(&'a [u8], usize, usize, usize)> {
+    let (ver, hs, es, n) = (
+        vb.b(offset)?,
+        usize::from(vb.b(offset + 1)?),
+        usize::from(vb.b(offset + 2)?),
+        usize::from(vb.b(offset + 3)?),
+    );
+    if (ver & 0xf0) != 0x10 || hs < 4 || es < min_es || n > 32 {
+        return None;
+    }
+    let slice = crate::gpu::rom_bit::table_slice(vb.rom, offset, hs, es, n)?;
+    Some((slice, hs, es, n))
+}
+
+/// Parses VBIOS Fan Cooler Table 1.0 (BIT `'P'` slot `0x58`, `_nv013029rm`) and
+/// optional Fan Policy Table 1.0 (BIT `'P'` slot `0x5c`, `_nv013030rm`) into `cfg` in place.
+///
+/// Distinguishes [`VbiosFanParseResult::ConfirmedPassive`] (well-formed VBIOS with absent/zero
+/// tables or disabled cooler entries) from [`VbiosFanParseResult::ParseFailed`] (malformed or
+/// truncated headers/tables) so a parse failure never clears pending fan-override recovery.
+#[inline(never)]
+pub fn parse_fan_tables_into(
+    vb: &Vbios<'_>,
+    cfg: &mut crate::gpu::fan_cooler::VbiosFanConfig,
+) -> VbiosFanParseResult {
+    use crate::gpu::fan_cooler::{
+        pct_to_fxp16_16, PwmSource, COOLER_IDX_SLOTS, COOLER_TYPE_ACTIVE_PWM,
+        COOLER_TYPE_ACTIVE_PWM_TACH_CORR, FXP4_12_ONE, MAX_FAN_SLOTS,
+        POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM,
+    };
+
+    cfg.reset_in_place();
+    let cooler_ptr = match vb.table_ptr_status(0x58) {
+        Ok(ptr) => ptr,
+        Err(()) => return VbiosFanParseResult::ParseFailed,
+    };
+    let policy_table = match vb.table_ptr_status(0x5c) {
+        Ok(Some(pt)) => match parse_fan_table_slice(vb, pt, 33) {
+            Some(parsed) => Some(parsed),
+            None => return VbiosFanParseResult::ParseFailed,
+        },
+        Ok(None) => None,
+        Err(()) => return VbiosFanParseResult::ParseFailed,
+    };
+    let Some(t) = cooler_ptr else {
+        return VbiosFanParseResult::ConfirmedPassive;
+    };
+    let Some((cooler_tbl, hs, es, n)) = parse_fan_table_slice(vb, t, 22) else {
+        return VbiosFanParseResult::ParseFailed;
+    };
+
+    if hs >= 8 {
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            cfg.cooler_idx[k] = cooler_tbl[4 + k];
+            k += 1;
+        }
+    }
+
+    let mut any_unrecognized_cooler = false;
+    let mut i = 0;
+    while i < n {
+        let off = hs + i * es;
+        let ty = cooler_tbl[off];
+        let flags = cooler_tbl[off + 1];
+        let param0 = crate::le::idx::u32(cooler_tbl, off + 2);
+        let param1 = crate::le::idx::u32(cooler_tbl, off + 6);
+        let param2 = crate::le::idx::u32(cooler_tbl, off + 10);
+        let param3 = crate::le::idx::u32(cooler_tbl, off + 14);
+        let param4 = crate::le::idx::u32(cooler_tbl, off + 18);
+        let param5 = (es >= 26).then(|| crate::le::idx::u32(cooler_tbl, off + 22));
+
+        if i < MAX_FAN_SLOTS
+            && (ty == COOLER_TYPE_ACTIVE_PWM || ty == COOLER_TYPE_ACTIVE_PWM_TACH_CORR)
+        {
+            let pwm_min_pct = ((param0 & 0xff) as u8).min(100);
+            let pwm_max_pct = (((param0 >> 8) & 0xff) as u8).min(100);
+            let tach_gpio_func = ((param0 >> 16) & 0xff) as u8;
+            let tach_rate = ((param0 >> 24) & 0xff) as u8;
+            let raw_scaling = (param1 & 0xffff) as u16;
+            let scaling = if raw_scaling == 0 {
+                FXP4_12_ONE
+            } else {
+                raw_scaling
+            };
+            let offset = ((param1 >> 16) & 0xffff) as u16;
+            let pwm_gpio_func = (param2 & 0xff) as u8;
+            let freq_hz = (param2 >> 8) & 0x00ff_ffff;
+            let rpm_min = (param3 & 0xffff) as u16;
+            let rpm_max = ((param3 >> 16) & 0xffff) as u16;
+            let max_fan_min_hold_time_ms = ((param4 >> 16) & 0xffff) as u16;
+            // Stock `_nv013029rm` (`0x2b4224`/`0x2b4390`): absent `param5` (`es < 26`) leaves `maxFanPwm = 0`.
+            let max_fan_pwm_pct = param5.map_or(0u8, |p5| (((p5 >> 8) & 0xff) as u8).min(100));
+            // Stock `_nv013029rm` (`0x2b4258..0x2b4293`): `propGain` (`SFXP16.16` low 16 bits,
+            // `param4[15:0]`) and unsigned `pwmFloorLimitOffset` (`param5[7:0]`) are decoded only
+            // for `ACTIVE_PWM_TACH_CORR` (2).
+            let (prop_gain, pwm_floor_offset_pct) = if ty == COOLER_TYPE_ACTIVE_PWM_TACH_CORR {
+                let floor = param5.map_or(0u8, |p5| ((p5 & 0xff) as u8).min(100));
+                ((param4 & 0xffff) as u16, floor)
+            } else {
+                (0u16, 0u8)
+            };
+
+            let pwm_gpio = vb.dcb_gpio_lookup(pwm_gpio_func);
+            let (gpio_pin, gpio_sci_fan_eligible, pwm_source, pwm_source_resolved, pwm_inverted) =
+                match pwm_gpio {
+                    Some((g, gpio_ver)) => {
+                        // On DCB 4.0, `g.mode` is a 2-bit mode field (not 8-bit `outHwEnum`).
+                        let src = if gpio_ver == 0x41 {
+                            PwmSource::from_out_hw_enum(g.mode)
+                        } else {
+                            None
+                        };
+                        let sci_fan_eligible = g.pin == crate::gpu::fan_cooler::SCI_FAN_GPIO_PIN
+                            && g.off_enable != 0
+                            && g.on_enable != 0;
+                        (
+                            g.pin,
+                            sci_fan_eligible,
+                            src.unwrap_or(PwmSource::ThermPwm),
+                            src.is_some(),
+                            // Stock `_nv030016rm` (`gpioIsActiveLow`): `on_data == 0` only (handles
+                            // active-low open-drain pins where `off_data == 0` as well).
+                            g.on_data == 0,
+                        )
+                    }
+                    None => (0xff, false, PwmSource::ThermPwm, false, false),
+                };
+            let tach_gpio_pin = vb
+                .dcb_gpio_lookup(tach_gpio_func)
+                .map_or(0xff, |(g, _)| g.pin);
+            // Stock `_nv027034rm` (`0x464bb9..0x464be0`): clear `bTachSupported` if DCB pin lookup fails.
+            let tach_supported = tach_gpio_func != 0xff && tach_gpio_pin != 0xff && tach_rate > 0;
+
+            let c = &mut cfg.coolers[i];
+            c.active = true;
+            c.cooler_type = ty;
+            c.flags = flags;
+            c.pwm_min_pct = pwm_min_pct;
+            c.pwm_max_pct = pwm_max_pct;
+            c.tach_supported = tach_supported;
+            c.tach_gpio_pin = tach_gpio_pin;
+            c.tach_rate = tach_rate;
+            c.scaling = scaling;
+            c.offset = offset;
+            c.gpio_pin = gpio_pin;
+            c.gpio_sci_fan_eligible = gpio_sci_fan_eligible;
+            c.pwm_source = pwm_source;
+            c.pwm_source_resolved = pwm_source_resolved;
+            c.pwm_inverted = pwm_inverted;
+            c.freq_hz = freq_hz;
+            c.rpm_min = rpm_min;
+            c.rpm_max = rpm_max;
+            c.prop_gain = prop_gain;
+            c.max_fan_min_hold_time_ms = max_fan_min_hold_time_ms;
+            c.pwm_floor_offset_pct = pwm_floor_offset_pct;
+            c.max_fan_pwm_pct = max_fan_pwm_pct;
+        } else if ty != 0 {
+            any_unrecognized_cooler = true;
+        }
+        i += 1;
+    }
+
+    let cooler_mask = cfg.cooler_mask();
+    if cooler_mask == 0 {
+        cfg.reset_in_place();
+        return if any_unrecognized_cooler {
+            VbiosFanParseResult::ParseFailed
+        } else {
+            VbiosFanParseResult::ConfirmedPassive
+        };
+    }
+    if hs < 8 {
+        let mut first = 0;
+        while first < MAX_FAN_SLOTS {
+            if cfg.coolers[first].active {
+                cfg.cooler_idx[0] = first as u8;
+                break;
+            }
+            first += 1;
+        }
+    } else {
+        // Sanitize header `coolerIdx[4]` against tracked `cooler_mask` (`_nv027043rm`).
+        let mut k = 0;
+        while k < COOLER_IDX_SLOTS {
+            let idx = cfg.cooler_idx[k];
+            if idx != 0xff
+                && (usize::from(idx) >= MAX_FAN_SLOTS || (cooler_mask & (1u32 << idx)) == 0)
+            {
+                cfg.cooler_idx[k] = 0xff;
+            }
+            k += 1;
+        }
+    }
+
+    // Stock `_nv027163rm` (`0x46ddff..0x46de87`) + `_nv013030rm` (`0x2b46b0..0x2b4989`):
+    // Fan Policy Table 1.0 (`0x5c`) is mandatory for OBJFAN activation; missing/empty table
+    // disables Fan 2.0/3.0 completely.
+    let Some((policy_tbl, phs, pes, pn)) = policy_table else {
+        cfg.reset_in_place();
+        return VbiosFanParseResult::ConfirmedPassive;
+    };
+    if phs >= 5 {
+        cfg.acoustic_policy_idx = policy_tbl[4];
+    }
+    if phs >= 6 {
+        cfg.memory_policy_idx = policy_tbl[5];
+    }
+
+    let mut j = 0;
+    while j < pn {
+        let off = phs + j * pes;
+        let pty = policy_tbl[off];
+        let pflags = policy_tbl[off + 1];
+        let cooler_idx = policy_tbl[off + 2];
+        let sampling_period_ms = crate::le::idx::u16(policy_tbl, off + 3);
+        let d0 = crate::le::idx::u32(policy_tbl, off + 5);
+        let d1 = crate::le::idx::u32(policy_tbl, off + 9);
+        let d2 = crate::le::idx::u32(policy_tbl, off + 13);
+        let d3 = crate::le::idx::u32(policy_tbl, off + 17);
+        let d4 = crate::le::idx::u32(policy_tbl, off + 21);
+        let d5 = crate::le::idx::u32(policy_tbl, off + 25);
+        let d6 = crate::le::idx::u32(policy_tbl, off + 29);
+        if j < MAX_FAN_SLOTS
+            && pty == POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM
+            && usize::from(cooler_idx) < MAX_FAN_SLOTS
+            && (cooler_mask & (1u32 << cooler_idx)) != 0
+        {
+            let p = &mut cfg.policies[j];
+            p.active = true;
+            p.policy_type = pty;
+            p.cooler_idx = cooler_idx;
+            p.sampling_period_ms = sampling_period_ms;
+            p.use_pwm = (pflags & 1) == 0;
+            p.fan_stop_supported = (pflags & 2) != 0;
+            p.ctrl.iir_gain_min = d0 & 0xffff;
+            p.ctrl.iir_gain_max = d0 >> 16;
+            p.ctrl.iir_gain_short_term = d1 & 0xffff;
+            p.ctrl.iir_filter_power = ((d1 >> 16) & 0xff) as u8;
+            p.ctrl.iir_long_term_sampling_ratio = ((d1 >> 24) & 0xff) as u8;
+            p.ctrl.iir_filter_lower_hysteresis = (d2 >> 16) << 3;
+            p.ctrl.iir_filter_upper_hysteresis = (d2 & 0xffff) << 3;
+            p.ctrl.curve_pwm[0] = pct_to_fxp16_16((d3 & 0xff) as u8);
+            p.ctrl.curve_pwm[1] = pct_to_fxp16_16(((d3 >> 8) & 0xff) as u8);
+            p.ctrl.curve_pwm[2] = pct_to_fxp16_16(((d3 >> 16) & 0xff) as u8);
+            p.ctrl.curve_tj[0] = (d4 & 0xffff) << 3;
+            p.ctrl.curve_rpm[0] = d4 >> 16;
+            p.ctrl.curve_tj[1] = (d5 & 0xffff) << 3;
+            p.ctrl.curve_rpm[1] = d5 >> 16;
+            p.ctrl.curve_tj[2] = (d6 & 0xffff) << 3;
+            p.ctrl.curve_rpm[2] = d6 >> 16;
+            p.ctrl.fan_stop_enable = p.fan_stop_supported && (pflags & 4) != 0;
+            if pes >= 53 {
+                let d7 = crate::le::idx::u32(policy_tbl, off + 33);
+                let d8 = crate::le::idx::u32(policy_tbl, off + 37);
+                let d9 = crate::le::idx::u32(policy_tbl, off + 41);
+                let d10 = crate::le::idx::u32(policy_tbl, off + 45);
+                let d11 = crate::le::idx::u32(policy_tbl, off + 49);
+                p.ctrl.fan_stop_lower_limit = (d7 & 0xffff) << 3;
+                p.ctrl.fan_stop_upper_limit = (d7 >> 16) << 3;
+                p.ctrl.fan_stop_lower_hysteresis = d8;
+                p.ctrl.fan_stop_upper_hysteresis = d9;
+                p.ctrl.fan_stop_iir_gain_power = d10 & 0xffff;
+                p.fan_stop_power_min_hold_time_ms = (d10 >> 16) as u16;
+                p.fan_stop_pwr_topology_idx = (d11 & 0xff) as u8;
+            } else {
+                p.fan_stop_power_min_hold_time_ms = 0;
+                p.fan_stop_pwr_topology_idx = 0xff;
+            }
+            p.therm_ch_idx = if pes > 53 { policy_tbl[off + 53] } else { 0xff };
+        }
+        j += 1;
+    }
+
+    let policy_mask = cfg.policy_mask();
+    if policy_mask == 0 {
+        cfg.reset_in_place();
+        return if pn == 0 {
+            VbiosFanParseResult::ConfirmedPassive
+        } else {
+            VbiosFanParseResult::ParseFailed
+        };
+    }
+    if cfg.acoustic_policy_idx != 0xff
+        && (usize::from(cfg.acoustic_policy_idx) >= MAX_FAN_SLOTS
+            || (policy_mask & (1u32 << cfg.acoustic_policy_idx)) == 0)
+    {
+        cfg.acoustic_policy_idx = 0xff;
+    }
+    if cfg.memory_policy_idx != 0xff
+        && (usize::from(cfg.memory_policy_idx) >= MAX_FAN_SLOTS
+            || (policy_mask & (1u32 << cfg.memory_policy_idx)) == 0)
+    {
+        cfg.memory_policy_idx = 0xff;
+    }
+
+    VbiosFanParseResult::Active
+}
+
+/// Convenience wrapper around [`parse_fan_tables_into`] returning an owned [`VbiosFanConfig`].
+#[cfg(test)]
+pub fn parse_fan_tables(vb: &Vbios<'_>) -> Option<crate::gpu::fan_cooler::VbiosFanConfig> {
+    let mut cfg = crate::gpu::fan_cooler::VbiosFanConfig::EMPTY;
+    (parse_fan_tables_into(vb, &mut cfg) == VbiosFanParseResult::Active).then_some(cfg)
+}
+
+#[inline(never)]
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    // Exact R580 `PWR_POLICY` v3x (`_nv013039rm`, `_nv053492rm`, `_nv053499rm`, `_nv053539rm`,
+    // `_nv053620rm`, `_nv015717rm`, `_nv053706rm`, `_nv015866rm`): all three sub-groups
+    // (`PWR_POLICY`, `PWR_POLICY_RELATIONSHIP`, `PWR_VIOLATION`) are packed consecutively in
+    // `BIT 'P' +0x2c`.
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if es < 42 || n > 32 {
+    if hs < 0x1f || es < 42 || n > 32 {
         return None;
     }
-    let mut mask = 0u32;
-    let mut i = 0;
+    let rel_es = usize::from(vb.b(t + 8)?);
+    let rel_n = usize::from(vb.b(t + 9)?);
+    if rel_n > 32 || (rel_n > 0 && rel_es < 4) {
+        return None;
+    }
+    if !vb.table_fits(t, hs, es, n) {
+        return None;
+    }
+    let rel_base = t + hs + n * es;
+    if !vb.table_fits(rel_base, 0, rel_es, rel_n) {
+        return None;
+    }
+
+    // Precompute the emitted `PWR_POLICY` slot mask so embedded relationships can validate
+    // their target policy indices before counting `numLimitInputs` or serializing sub-group 1.
+    let mut emitted_pol_mask = 0u32;
+    let mut p = 0usize;
+    while p < n {
+        let v = t + hs + p * es;
+        if is_emitted_pwr_policy(vb.b(v)? & 0x0f) {
+            emitted_pol_mask |= 1u32 << p;
+        }
+        p += 1;
+    }
+
+    // Map serializable embedded relationship indices -> target policy index (`_nv015721rm`),
+    // using the exact same slot and target-policy predicate as sub-group 1 so neither
+    // `numLimitInputs` nor policy references can point to skipped or unemitted slots.
+    let mut rel_pol = [0xffu8; 32];
+    let mut emitted_rel_mask = 0u32;
+    let mut r = 0usize;
+    while r < rel_n {
+        let ra = rel_base + r * rel_es;
+        let rty = vb.b(ra)? & 0x0f;
+        let target_pol = vb.b(ra + 1)?;
+        let target_ok =
+            usize::from(target_pol) < 32 && (emitted_pol_mask & (1u32 << target_pol)) != 0;
+        let sec_ok = if rty == 0x02 && rel_es >= 10 {
+            let sec_pol = vb.b(ra + 2)?;
+            sec_pol == 0xff
+                || (usize::from(sec_pol) < 32 && (emitted_pol_mask & (1u32 << sec_pol)) != 0)
+        } else {
+            true
+        };
+        if is_emitted_pwr_policy_rel(rty, rel_es) && target_ok && sec_ok {
+            emitted_rel_mask |= 1u32 << r;
+            rel_pol[r] = target_pol;
+        }
+        r += 1;
+    }
+
+    // Compute per-policy `numLimitInputs` (`_nv053485rm`, `_nv015721rm`):
+    // every active policy starts at 1 (self), plus +1 on `rel[r].policyIdx` for `TOTAL_GPU`'s
+    // `coreRelIdx` (`v[15]`) and each relationship in `PROP_LIMIT`'s valid `[v[14]..=v[15]]`.
+    let mut num_inputs = [1u8; 32];
+    let mut i = 0usize;
     while i < n {
-        let v = t + hs + i * es;
-        let ty = vb.b(v)?;
-        let (pmu_type, b5) = match ty {
-            0x0a => (0x0b, 3),
-            0x04 => (0x03, 1),
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        let b0 = vb.b(v)?;
+        let vb_type = b0 & 0x0f;
+        if vb_type == 0x01 {
+            validate_rel_slot(vb.b(v + 14)?, emitted_rel_mask)?;
+            if let Some(core_rel) = validate_rel_slot(vb.b(v + 15)?, emitted_rel_mask)? {
+                let target = usize::from(rel_pol[core_rel]);
+                if target < 32 {
+                    num_inputs[target] = num_inputs[target].checked_add(1)?;
+                }
+            }
+            if total_gpu_has_static(b0, vb.u32(v + 22)?) {
+                validate_rel_slot(vb.b(v + 16)?, emitted_rel_mask)?;
+                validate_rel_slot(vb.b(v + 17)?, emitted_rel_mask)?;
+            }
+        } else if vb_type == 0x04 {
+            if let Some((first, cnt)) =
+                validate_prop_limit_range(vb.b(v + 14)?, vb.b(v + 15)?, emitted_rel_mask)?
+            {
+                let mut offset = 0u8;
+                while offset < cnt {
+                    let ru = usize::from(first + offset);
+                    let target = usize::from(rel_pol[ru]);
+                    if target < 32 {
+                        num_inputs[target] = num_inputs[target].checked_add(1)?;
+                    }
+                    offset += 1;
+                }
+            }
+        } else if vb_type == 0x08 {
+            validate_prop_limit_range(vb.b(v + 14)?, vb.b(v + 15)?, emitted_rel_mask)?;
+        }
+        i += 1;
+    }
+
+    // Sub-group 0: `PWR_POLICY` (`0xa0 + i * 0x1e0`).
+    let mut mask = 0u32;
+    let mut dom_grp_mask = 0u32;
+    let mut limit_mask = 0u32;
+    let mut balance_mask = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        let b0 = vb.b(v)?;
+        let vb_type = b0 & 0x0f;
+        let pmu_type = match vb_type {
+            0x01 => 0x00u32, // TOTAL_GPU
+            0x04 => 0x03u32, // PROP_LIMIT
+            0x05 => 0x04u32, // HW_THRESHOLD
+            0x08 => 0x09u32, // BALANCE
+            0x0a => 0x0bu32, // WORKLOAD_SINGLE_1X
             _ => {
                 i += 1;
                 continue;
             }
         };
-        mask |= 1 << i;
+        let bit = 1u32 << i;
+        mask |= bit;
+        let ch_idx = vb.b(v + 1)?;
+        let d0 = vb.u32(v + 2)?; // limitMin
+        let d1 = vb.u32(v + 6)?; // limitRated
+        let d2 = vb.u32(v + 10)?; // limitMax
+        let p0 = vb.u32(v + 14)?;
+        let p1 = vb.u32(v + 18)?;
+        let p2 = vb.u32(v + 22)?;
+        let p3 = vb.u32(v + 26)?;
+        let d7 = vb.u32(v + 30)?; // limitBatt
+        let b34 = vb.b(v + 34)?;
+        let sample_mult = match vb.b(v + 41)? {
+            0 => 1,
+            s => s,
+        };
+        let limit_batt = if d7 == 0 { u32::MAX } else { d7 };
+
         let e = 0xa0 + i * 0x1e0;
         o.u32(e, pmu_type)?;
-        o.u8(e + 4, vb.b(v + 1)?)?;
-        o.u8(e + 5, b5)?;
-        o.u8(e + 7, vb.b(v + 41)?)?;
-        o.copy(e + 8, vb, v + 2, 12)?; // min / rated / max limit (mW)
-        o.u32(e + 0x14, 0xffff_ffff)?;
-        o.u32(e + 0x18, 0xffff_ffff)?;
+        o.u8(e + 4, ch_idx)?;
+        o.u8(e + 5, num_inputs[i])?;
+        o.u8(e + 6, (b0 >> 4) & 1)?; // limitUnit (0=mW, 1=mA)
+        o.u8(e + 7, sample_mult)?;
+        // Exact `_nv053570rm` / `_nv053533rm`: +0x08=min, +0x0c=max, +0x10=rated.
+        o.u32(e + 0x08, d0)?;
+        o.u32(e + 0x0c, d2)?;
+        o.u32(e + 0x10, d1)?;
+        o.u32(e + 0x14, limit_batt)?;
+        o.u32(e + 0x18, limit_batt)?;
+        // `limitArbCurr` (`_nv053495rm` / `_nv053570rm`): initialized & cascaded from `limitRated` (`d1`).
         o.u32(e + 0x1c, 0x100)?;
-        o.u32(e + 0x20, vb.u32(v + 6)?)?;
-        o.u32(e + 0x24, vb.u32(v + 10)?)?;
+        o.u32(e + 0x20, d1)?;
+        o.u32(e + 0x24, d1)?;
         o.u32(e + 0x28, 0xfe)?;
-        o.u32(e + 0x2c, vb.u32(v + 10)?)?;
+        o.u32(e + 0x2c, d1)?;
+        // `limitArbOutput` (`_nv053495rm` / `_nv053570rm`): cascaded from `limitBatt`.
         o.u32(e + 0x68, 0x100)?;
-        o.u32(e + 0x6c, 0xffff_ffff)?;
+        o.u32(e + 0x6c, limit_batt)?;
+        o.u32(e + 0x70, d7)?;
         o.u32(e + 0x74, 0xfe)?;
-        o.u32(e + 0x78, 0xffff_ffff)?;
-        if ty == 0x0a {
-            o.u8(e + 0xd2, vb.b(v + 21)?)?;
-            o.u8(e + 0xd5, vb.b(v + 18)?)?;
-            o.u8(e + 0xd7, vb.b(v + 15)?)?;
-            o.copy(e + 0xd8, vb, v + 16, 2)?;
-            o.u32(e + 0xe4, 0x94)?; // [O]
-            o.u16(e + 0xe8, 1)?;
-            o.u16(e + 0xea, 0xffff)?;
-        } else {
-            o.u8(e + 0xc9, 1)?;
-            o.u8(e + 0xca, vb.b(v + 16)?)?;
+        o.u32(e + 0x78, limit_batt)?;
+        // Integral control block (`+0xb4..+0xb9`, `_nv013039rm` / `_nv053570rm`).
+        if (b34 & 0x02) != 0 {
+            o.copy(e + 0xb4, vb, v + 35, 6)?;
         }
-        i += 1;
-    }
-    o.e32_header(0x29, 16, mask, 0)?;
-    // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
-    // type-0x0a policies, split by entry byte 34 into +0x2c (0) / +0x30 (1); +0x34 mask
-    // of type-0x04 policies. [O] AMBIGUOUS on one card: +0x0c (= hdr[0]), +0x0d/+0x0e
-    // = 1, +0x10 (= hdr[0x1e]), the 0xff array +0x11..+0x23 with +0x12 = hdr[0x0a] and
-    // +0x15 = hdr[9] (0x0f is also hdr[0x1f]), +0x4c / +0x88 = 0xff, +0x58 = 1.
-    if hs < 0x1f {
-        return None;
-    }
-    let (mut m0a, mut m0a0, mut m0a1, mut m04) = (0u32, 0u32, 0u32, 0u32);
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
-        match vb.b(v)? {
-            0x0a => {
-                m0a |= 1 << i;
-                if vb.b(v + 34)? != 0 {
-                    m0a1 |= 1 << i;
+        let filter_type = (b34 >> 2) & 0x0f;
+        if filter_type != 0 && es >= 43 {
+            o.u8(e + 0xba, filter_type)?;
+            o.u8(e + 0xbb, vb.b(v + 42)?)?;
+        }
+
+        match vb_type {
+            0x01 => {
+                // TOTAL_GPU (`_nv015634rm`, `_nv053579rm`, `_nv053576rm`, `_nv053561rm`).
+                limit_mask |= bit;
+                let b_use_inflection = (b0 >> 6) & 1;
+                o.u8(e + 0xf1, (p0 & 0xff) as u8)?; // fbRelIdx
+                o.u8(e + 0xf2, ((p0 >> 8) & 0xff) as u8)?; // coreRelIdx
+                o.u8(e + 0xf3, b_use_inflection)?;
+                o.u32(e + 0xf4, if b_use_inflection != 0 { p2 & 0xff } else { p1 })?;
+                o.u32(e + 0xf8, p3)?;
+                let b_enable = (b0 >> 5) & 1;
+                let b_dyn = ((p2 >> 11) & 1) as u8;
+                let has_static = total_gpu_has_static(b0, p2);
+                let rel0 = if has_static {
+                    ((p0 >> 16) & 0xff) as u16
                 } else {
-                    m0a0 |= 1 << i;
-                }
+                    0xffff
+                };
+                let rel1 = if has_static {
+                    ((p0 >> 24) & 0xff) as u16
+                } else {
+                    0xffff
+                };
+                let rmin = if b_dyn != 0 {
+                    ((p2 >> 12) & 0xffff) as u16
+                } else {
+                    0x1000
+                };
+                let rmax = 0x1000u16;
+                o.u8(e + 0x10d, b_enable)?;
+                o.u8(e + 0x10e, if b_enable != 0 { b0 >> 7 } else { 0 })?;
+                o.u16(e + 0x110, rel0)?;
+                o.u16(e + 0x112, rel1)?;
+                o.u8(e + 0x114, b_dyn)?;
+                o.u16(e + 0x116, rmin)?;
+                o.u16(e + 0x118, rmax)?;
+                o.u32(e + 0x138, u32::from(rmin))?;
+                o.u32(e + 0x13c, u32::from(rmin))?;
+                o.u32(e + 0x184, u32::from(rmax))?;
+                o.u32(e + 0x188, u32::from(rmax))?;
             }
-            0x04 => m04 |= 1 << i,
+            0x04 => {
+                // PROP_LIMIT (`_nv015632rm`).
+                limit_mask |= bit;
+                let first = (p0 & 0xff) as u8;
+                let last = ((p0 >> 8) & 0xff) as u8;
+                let cnt =
+                    validate_prop_limit_range(first, last, emitted_rel_mask)?.map_or(0, |(_, c)| c);
+                o.u8(e + 0xc8, first)?;
+                o.u8(e + 0xc9, cnt)?;
+                o.u8(e + 0xca, ((p0 >> 16) & 1) as u8)?;
+            }
+            0x05 => {
+                // HW_THRESHOLD (`_nv053536rm`).
+                limit_mask |= bit;
+                let use_low = ((p0 >> 16) & 1) as u8;
+                let use_pcie = ((p0 >> 17) & 1) as u8;
+                o.u8(e + 0xc8, (p0 & 0xff) as u8)?;
+                o.u8(
+                    e + 0xc9,
+                    if use_low != 0 {
+                        ((p0 >> 8) & 0xff) as u8
+                    } else {
+                        0
+                    },
+                )?;
+                o.u8(e + 0xca, use_low)?;
+                o.u16(
+                    e + 0xcc,
+                    if use_low != 0 {
+                        (p1 & 0xffff) as u16
+                    } else {
+                        0
+                    },
+                )?;
+                o.u8(e + 0xce, use_pcie)?;
+                o.u8(
+                    e + 0xcf,
+                    if use_pcie != 0 {
+                        ((p0 >> 24) & 0xff) as u8
+                    } else {
+                        0xff
+                    },
+                )?;
+            }
+            0x08 => {
+                // BALANCE (`_nv015622rm`).
+                balance_mask |= bit;
+                o.u8(e + 0xc8, (p0 & 0xff) as u8)?;
+                o.u8(e + 0xc9, ((p0 >> 8) & 0xff) as u8)?;
+            }
+            0x0a => {
+                // WORKLOAD_SINGLE_1X (`_nv015640rm`, `_nv053534rm`, `_nv053580rm`).
+                dom_grp_mask |= bit;
+                o.u8(e + 0xc8, (b0 >> 5) & 1)?;
+                o.u32(e + 0xcc, p3)?;
+                o.u8(e + 0xd2, 0xff)?;
+                o.u8(e + 0xd4, (b34 >> 6) & 1)?;
+                o.u8(e + 0xd5, (p1 & 0xff) as u8)?;
+                o.u16(e + 0xd6, (p0 & 0xffff) as u16)?;
+                o.u16(e + 0xd8, ((p0 >> 16) & 0xffff) as u16)?;
+                o.u8(e + 0xdd, b0 >> 7)?;
+                o.u32(e + 0xe4, 0x94)?;
+                o.u8(e + 0xe8, ch_idx)?;
+                o.u8(e + 0xe9, ((p1 >> 8) & 0xff) as u8)?;
+                o.u16(e + 0xea, (p2 & 0xffff) as u16)?;
+            }
             _ => {}
         }
         i += 1;
     }
+
+    // Group header (`0xa0` B, `_nv053499rm`).
+    o.e32_header(0x29, pwr_device_slots(mask), mask, 0)?;
     o.u8(0x0c, vb.b(t)?)?;
     o.u8(0x0d, 1)?;
     o.u8(0x0e, 1)?;
@@ -1330,42 +1990,168 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         o.u8(k, 0xff)?;
         k += 1;
     }
-    o.u8(0x12, vb.b(t + 0x0a)?)?;
-    o.u8(0x15, vb.b(t + 9)?)?;
+    let sem0 = vb.b(t + 0x0b)?;
+    let sem1 = vb.b(t + 0x0a)?;
+    let sem2 = vb.b(t + 0x0c)?;
+    let sem3 = vb.b(t + 0x0d)?;
+    let sem4 = if hs >= 33 { vb.b(t + 0x1f)? } else { 0xff };
+    let sem5 = if hs >= 33 { vb.b(t + 0x20)? } else { 0xff };
+    let sem6 = if hs >= 34 { vb.b(t + 0x21)? } else { 0xff };
+    let sem7 = if hs >= 37 { vb.b(t + 0x24)? } else { 0xff };
+    let sem8 = if hs >= 39 { vb.b(t + 0x26)? } else { 0xff };
+    o.u8(0x11, sem0)?;
+    o.u8(0x12, sem1)?;
+    o.u8(0x13, sem2)?;
+    o.u8(0x14, sem3)?;
+    o.u8(0x15, sem4)?;
+    o.u8(0x16, sem5)?;
+    o.u8(0x17, sem6)?;
+    o.u8(0x18, sem7)?;
+    o.u8(0x19, sem8)?;
+    let mut ceil_mask = 0u32;
+    if sem4 < 32 {
+        ceil_mask |= 1u32 << sem4;
+    }
+    if sem5 < 32 {
+        ceil_mask |= 1u32 << sem5;
+    }
     o.copy(0x24, vb, t + 4, 4)?;
-    o.u32(0x28, m0a)?;
-    o.u32(0x2c, m0a0)?;
-    o.u32(0x30, m0a1)?;
-    o.u32(0x34, m04)?;
+    o.u32(0x28, dom_grp_mask)?;
+    o.u32(0x2c, dom_grp_mask & !ceil_mask)?;
+    o.u32(0x30, dom_grp_mask & ceil_mask)?;
+    o.u32(0x34, limit_mask)?;
+    o.u32(0x38, balance_mask)?;
     o.u8(0x4c, 0xff)?;
     o.u8(0x58, 1)?;
     o.u8(0x88, 0xff)?;
-    // Sub-group 1 after the 32 slots: BIT 'P' slot 0x4c (5-byte entries: type, u16
-    // weight FXP8.8 -> FXP4.12). Sub-group 2: slot 0x44 (count only; empty here). [O]
+
+    // Sub-group 1 (`0x3ca0`, stride `0x30`): embedded `PWR_POLICY_RELATIONSHIP`
+    // (`_nv053617rm`, `_nv053620rm`, `_nv015717rm`).
     let sub = 0xa0 + 32 * 0x1e0;
-    let rel = vb.table(0x4c)?;
-    let (rhs, res, rn) = (
-        usize::from(vb.b(rel + 1)?),
-        usize::from(vb.b(rel + 2)?),
-        usize::from(vb.b(rel + 3)?),
-    );
-    if res < 3 || rn > 32 {
-        return None;
-    }
-    let mut i = 0;
-    while i < rn {
-        let r = rel + rhs + i * res;
-        o.u32(sub + 0x10 + i * 0x30 + 4, u32::from(vb.b(r)?))?;
-        o.u32(sub + 0x10 + i * 0x30 + 8, u32::from(vb.u16(r + 1)?) << 4)?;
+    let mut rel_mask = 0u32;
+    let mut i = 0usize;
+    while i < rel_n {
+        if (emitted_rel_mask & (1u32 << i)) == 0 {
+            i += 1;
+            continue;
+        }
+        let ra = rel_base + i * rel_es;
+        let rty = vb.b(ra)? & 0x0f;
+        let pol_idx = vb.b(ra + 1)?;
+        let re = sub + 0x10 + i * 0x30;
+        match rty {
+            0x01 => {
+                // WEIGHT -> PMU type 0x00.
+                rel_mask |= 1u32 << i;
+                o.u8(re, 0x00)?;
+                o.u8(re + 4, pol_idx)?;
+                o.u16(re + 8, vb.u16(ra + 2)?)?;
+            }
+            0x02 if rel_es >= 10 => {
+                // BALANCE -> PMU type 0x01 (`_nv013039rm`, `_nv015717rm`).
+                let p0 = vb.u32(ra + 2)?;
+                let p1 = vb.u32(ra + 6)?;
+                let gpio_func = ((p0 >> 8) & 0xff) as u8;
+                // `_nv051592rm`: DCB 4.1 `outHwEnum` -> `RM_PMU_PMGR_PWM_SOURCE_*`
+                // (`0x59` = PMGR_FAN 1, `0x5c` = PMGR_PWM 2, `0x5e` = THERM_PWM 3).
+                let pwm_src = vb
+                    .dcb_gpio_lookup(gpio_func)
+                    .and_then(|(g, ver)| {
+                        if ver == 0x41 {
+                            match g.output_hw_enum {
+                                0x59 => Some(1u32),
+                                0x5c => Some(2u32),
+                                0x5e => Some(3u32),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(2u32);
+                let clk_hz = if pwm_src == 3 {
+                    pmu_volt::UTILSCLK_HZ
+                } else {
+                    13_500_000u32 // XTAL / 2 (`_nv051649rm`)
+                };
+                let freq_hz = p1 & 0x00ff_ffff;
+                let raw_period = clk_hz.checked_div(freq_hz).unwrap_or(0);
+                let pct_ufxp16_16 = |pct: u8| -> u32 {
+                    let c = if pct > 100 { 100u32 } else { u32::from(pct) };
+                    ((c * 0x1_0000 + 50) / 100).min(0x1_0000)
+                };
+                let duty_init = pct_ufxp16_16(((p0 >> 16) & 0xff) as u8);
+                let duty_step = pct_ufxp16_16(((p0 >> 24) & 0xff) as u8);
+                let phase_est_ch = if rel_es >= 14 {
+                    (vb.u32(ra + 10)? & 0xff) as u8
+                } else {
+                    1
+                };
+                rel_mask |= 1u32 << i;
+                o.u8(re, 0x01)?;
+                o.u8(re + 4, pol_idx)?;
+                o.u32(re + 0x08, raw_period)?;
+                o.u32(re + 0x0c, duty_init)?;
+                o.u32(re + 0x10, duty_step)?;
+                o.u32(re + 0x14, pwm_src)?;
+                o.u8(re + 0x18, (p0 & 0xff) as u8)?; // secPolicyIdx
+                o.u8(re + 0x19, ((p1 >> 24) & 0xff) as u8)?; // phaseCount
+                o.u8(re + 0x1b, phase_est_ch)?;
+            }
+            _ => {}
+        }
         i += 1;
     }
     o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub + 4, rn as u16)?;
-    o.u32(sub + 8, if rn == 32 { u32::MAX } else { (1u32 << rn) - 1 })?;
+    o.u16(sub + 4, pwr_device_slots(rel_mask))?;
+    o.u32(sub + 8, rel_mask)?;
+
+    // Sub-group 2 (`0x42b0`, stride `0x20`): embedded `PWR_VIOLATION` (`_nv053706rm`, `_nv015866rm`).
     let sub2 = sub + 0x10 + 32 * 0x30;
-    let empty = vb.table(0x44)?;
+    let mut viol_mask = 0u32;
+    if hs >= 0x24 {
+        let viol_es = usize::from(vb.b(t + 0x22)?);
+        let viol_n = usize::from(vb.b(t + 0x23)?);
+        if viol_n > 32 || (viol_n > 0 && viol_es == 0) {
+            return None;
+        }
+        let viol_base = rel_base.checked_add(rel_n.checked_mul(rel_es)?)?;
+        if !vb.table_fits(viol_base, 0, viol_es, viol_n) {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < viol_n {
+            let va = viol_base + i * viol_es;
+            let b0 = vb.b(va)?;
+            if (b0 & 0x07) == 0x01 {
+                if viol_es < 13 {
+                    return None;
+                }
+                // PROPGAIN -> PMU type 0x00. Validate `(policyRelIdxFirst, policyRelIdxLast)`
+                // against the final `emitted_rel_mask`: accept `(0xff, 0xff)` as unused, and
+                // reject half-`0xff`, inverted, or unemitted/dropped relationship ranges.
+                let rel_first = vb.b(va + 9)?;
+                let rel_last = vb.b(va + 10)?;
+                if (rel_first, rel_last) != (0xff, 0xff) {
+                    validate_prop_limit_range(rel_first, rel_last, emitted_rel_mask)??;
+                }
+                viol_mask |= 1u32 << i;
+                let ve = sub2 + 0x10 + i * 0x20;
+                o.u8(ve, 0x00)?;
+                o.u8(ve + 5, (b0 >> 3) & 1)?; // thrmIdxType
+                o.u8(ve + 6, vb.b(va + 1)?)?; // thrmIdx
+                o.u8(ve + 7, vb.b(va + 2)?)?; // sampleMult
+                o.u16(ve + 8, vb.u16(va + 3)?)?; // violTarget
+                o.u32(ve + 0x0c, vb.u32(va + 5)?)?; // propGain
+                o.u8(ve + 0x10, rel_first)?; // policyRelIdxFirst
+                o.u8(ve + 0x11, rel_last)?; // policyRelIdxLast
+            }
+            i += 1;
+        }
+    }
     o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub2 + 4, u16::from(vb.b(empty + 3)?)) // [O] count only
+    o.u16(sub2 + 4, pwr_device_slots(viol_mask))?;
+    o.u32(sub2 + 8, viol_mask)
 }
 
 /// The PWR_DEVICE status region stock rewrites before each power copy-out: an E32 header
@@ -1423,12 +2209,22 @@ pub fn pwr_device_slots(mask: u32) -> u16 {
     (32 - mask.leading_zeros()) as u16
 }
 
-/// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type
-/// 1 or 2) and the sub-group count (highest input index of a type-2 device + 1), the same
-/// values the SET group (command 8) carries. `None` if the table is not understood.
+/// What the copy-out region needs from the VBIOS: the emitted `PWR_CHANNEL` mask from the
+/// Power Topology Table 2.0 (BIT `'P'` slot `0x3c`, `GROUPS[7]` class `0x28` `PWR_MONITOR`,
+/// channels of type 1 SENSOR or 2 SUMMATION) and its `PWR_CHRELATIONSHIP` sub-group count.
+/// `None` if the table is not understood.
 pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
     let d = pwr_devices(vb)?;
     Some((d.mask, d.top))
+}
+
+/// Returns the emitted `PWR_CHANNEL` slot bitmask uploaded by `GROUPS[7]` (`class 0x28`,
+/// BIT `'P'` slot `0x3c` Power Topology Table 2.0), or `None` if absent/malformed.
+///
+/// Separate from `GROUPS[6]` (`class 0x27`, BIT `'P'` slot `0x28` Power Sensors / `PWR_DEVICE`
+/// table): `FAN_POLICY`'s `fanStopPwrTopologyIdx` indexes this `PWR_CHANNEL` topology set.
+pub fn pwr_channel_mask(vb: &Vbios<'_>) -> Option<u32> {
+    Some(pwr_devices(vb)?.mask)
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
@@ -1446,6 +2242,804 @@ pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
         8..=11 => m[i - 8],
         _ if i == SUB + 1 || i == SUB + 2 => 0xff,
         _ if i == SUB + 4 || i == SUB + 5 => c[i - SUB - 4],
+        _ => 0,
+    }
+}
+
+// ------------------------------------------------ VFE_LOAD + DCB GPIO + VOLT (R580 [A])
+
+/// `RM_PMU_UNIT_PERF` (`0x13`) / `RM_PMU_RPC_ID_PERF_VFE_LOAD` (`func = 2`, `_nv050805rm`).
+pub const UNIT_PERF: u8 = 0x13;
+pub const FUNC_VFE_LOAD: u8 = 0x02;
+pub const RPC_SIZE_VFE_LOAD: usize = 0x14;
+
+/// Builds a `RM_PMU_RPC_ID_PERF_VFE_LOAD` RPC (`_nv050805rm`, `unit=0x13`, `func=0x02`,
+/// `0x14` bytes, `scratch_bytes=0`, `[0x10] = bLoad`).
+pub fn build_vfe_load_rpc(load: bool) -> [u8; RPC_SIZE_VFE_LOAD] {
+    let mut rpc = [0u8; RPC_SIZE_VFE_LOAD];
+    rpc[1] = UNIT_PERF;
+    rpc[2] = FUNC_VFE_LOAD;
+    rpc[0x10] = u8::from(load);
+    rpc
+}
+
+fn dcb_gpio_table_offset(vb: &Vbios<'_>) -> Option<usize> {
+    let dcb = u32::from(vb.u16(0x36)?);
+    if dcb == 0 {
+        return None;
+    }
+    let mut hdr = [0u8; 60];
+    let status = rom_dcb::parse_header(vb.rom, dcb, &mut hdr).ok()?;
+    if status != NvStatus::OK || le::idx::u32(&hdr, 12) != 0x4edc_bdcb {
+        return None;
+    }
+    let raw_gpio = le::idx::u32(&hdr, 16);
+    if raw_gpio == 0 {
+        return None;
+    }
+    vb.remap(raw_gpio)
+}
+
+fn for_each_dcb_gpio(
+    vb: &Vbios<'_>,
+    mut visit: impl FnMut(rom_dcb::DcbGpioEntry, u8),
+) -> Option<()> {
+    let t = dcb_gpio_table_offset(vb)?;
+    let ver = vb.b(t)?;
+    let hs = usize::from(vb.b(t + 1)?);
+    let ecnt = usize::from(vb.b(t + 2)?);
+    let esz = usize::from(vb.b(t + 3)?);
+    if ecnt > 64 {
+        return None;
+    }
+    let (min_hs, min_esz) = match ver {
+        0x40 => (4usize, 4usize),
+        0x41 => (6usize, 5usize),
+        _ => return None,
+    };
+    if hs < min_hs || esz < min_esz {
+        return None;
+    }
+    // Validate that the full declared table (`hs + ecnt * esz`) fits inside `vb.rom` before
+    // yielding any entry, even when `esz` exceeds the bytes we decode (e.g. 7-byte DCB 4.1).
+    if !vb.table_fits(t, hs, esz, ecnt) {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < ecnt {
+        let off = t + hs + i * esz;
+        let entry = if ver == 0x40 {
+            rom_dcb::DcbGpioEntry::decode_v40(vb.u32(off)?)
+        } else {
+            let word0 = vb.u32(off)?;
+            let word1 = if esz >= 6 {
+                vb.u16(off + 4)?
+            } else {
+                u16::from(vb.b(off + 4)?)
+            };
+            rom_dcb::DcbGpioEntry::decode_v41(word0, word1)
+        };
+        if let Some(entry) = entry {
+            visit(entry, ver);
+        }
+        i += 1;
+    }
+    Some(())
+}
+
+/// Resolves a logical DCB GPIO function byte (`0xff` -> `0xff`) to its physical GPIO pin
+/// number using the card's DCB 4.0/4.1 GPIO table.
+pub fn dcb_gpio_lookup_pin(vb: &Vbios<'_>, func: u8) -> u8 {
+    vb.dcb_gpio_lookup(func).map_or(0xff, |(e, _)| e.pin)
+}
+
+/// Populates a `RM_PMU_RPC_ID_PMGR_GPIO_INIT_CFG` (`0xd4` bytes, `_nv030067rm` / `_nv030071rm`)
+/// RPC directly in `rpc` from the VBIOS DCB GPIO table, capped to GV100's 32 physical GPIO
+/// pins (`_nv029906rm` `0x20`). Returns `false` if no valid DCB GPIO table is present.
+#[inline(never)]
+pub fn build_pmgr_gpio_init_cfg(
+    vb: &Vbios<'_>,
+    rpc: &mut [u8; pmu_pmgr::RPC_SIZE_PMGR_GPIO_INIT_CFG],
+) -> bool {
+    pmu_pmgr::begin_pmgr_gpio_init_cfg_rpc(rpc, pmu_pmgr::GV100_GPIO_PIN_COUNT);
+    let max_pins = usize::from(pmu_pmgr::GV100_GPIO_PIN_COUNT);
+    let ok = for_each_dcb_gpio(vb, |entry, _| {
+        let p = usize::from(entry.pin);
+        if p < max_pins {
+            pmu_pmgr::merge_pmgr_gpio_pin_cfg(
+                rpc,
+                p,
+                pmu_pmgr::PmuGpioPinCfg {
+                    flags: entry.pmu_init_flags(),
+                    input_hw_enum: entry.input_hw_enum,
+                    output_hw_enum: entry.output_hw_enum,
+                },
+            );
+        }
+    })
+    .is_some();
+    if !ok {
+        return false;
+    }
+    rpc[0x10] = pmu_pmgr::GV100_GPIO_PIN_COUNT;
+    true
+}
+
+/// Parsed GV100 VBIOS `BIT 'P'` VOLT configuration (`+0x68` RAIL, `+0x6c` DEVICE, `+0x70` POLICY).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltConfig {
+    pub volt_domain_hal: u8,
+    pub logic_rail_idx: u8,
+    pub default_pwm_dev_idx: u8,
+    pub raw_period: u32,
+    pub volt_base_uv: i32,
+    pub volt_offset_scale_uv: i32,
+    pub volt_min_uv: u32,
+    pub volt_max_uv: u32,
+    pub boot_uv: u32,
+    pub volt_step_uv: u32,
+    pub perf_core_vf_seq_policy_idx: u8,
+}
+
+impl VbiosVoltConfig {
+    /// Returns the device's configured PWM quantum in microvolts when calibrated (`!= 0`),
+    /// falling back to [`pmu_volt::VOLT_STEP_UV`] only when no calibrated step is present.
+    #[inline]
+    pub const fn pwm_quantum_uv(&self) -> u32 {
+        if self.volt_step_uv != 0 {
+            self.volt_step_uv
+        } else {
+            pmu_volt::VOLT_STEP_UV
+        }
+    }
+}
+
+/// Parses the `VOLT_RAIL` v1.x (`ver & 0xf0 == 0x10`, `es >= 7`, `_nv000915rm` `0x2a5290`, used on
+/// Tesla V100-PCIE `es = 12` and Quadro GV100 `es = 13`) or v2.x (`ver & 0xf0 == 0x20`,
+/// `es >= 17`) table header at `BIT 'P'` `+0x68`.
+/// Returns `(table_off, hs, es, count, volt_domain_hal, is_v1)`.
+fn volt_rail_header(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize, u8, bool)> {
+    let t = vb.table_nonzero(0x68)?;
+    let ver = vb.b(t)?;
+    let hs = usize::from(vb.b(t + 1)?);
+    let es = usize::from(vb.b(t + 2)?);
+    let n = usize::from(vb.b(t + 3)?);
+    let is_v1 = (ver & 0xf0) == 0x10;
+    let is_v2 = (ver & 0xf0) == 0x20;
+    if (!is_v1 && !is_v2)
+        || hs < 5
+        || n == 0
+        || n > 32
+        || (is_v1 && es < 7)
+        || (is_v2 && es < 17)
+        || !vb.table_fits(t, hs, es, n)
+    {
+        return None;
+    }
+    let hal = match (is_v1, vb.b(t + 4)?) {
+        (_, 0) => pmu_volt::VOLT_DOMAIN_HAL_SINGLE_RAIL,
+        (true, 1) => pmu_volt::VOLT_DOMAIN_HAL_SPLIT_RAIL_V1X,
+        (false, 1) => pmu_volt::VOLT_DOMAIN_HAL_SPLIT_RAIL,
+        _ => return None,
+    };
+    Some((t, hs, es, n, hal, is_v1))
+}
+
+/// Parses the `VOLT_DEVICE` v1.x (`ver & 0xf0 == 0x10`, `_nv000275rm`) header at `BIT 'P'` `+0x6c`,
+/// validating that the full declared table extent (`hs + n * es`) fits inside `vb.rom`.
+fn volt_device_header(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
+    let t = vb.table_nonzero(0x6c)?;
+    if (vb.b(t)? & 0xf0) != 0x10 {
+        return None;
+    }
+    let hs = usize::from(vb.b(t + 1)?);
+    let es = usize::from(vb.b(t + 2)?);
+    let n = usize::from(vb.b(t + 3)?);
+    if hs < 4 || es < 24 || n == 0 || n > 32 || !vb.table_fits(t, hs, es, n) {
+        return None;
+    }
+    Some((t, hs, es, n))
+}
+
+/// Parses the `VOLT_POLICY` v1.x/v2.x (`_nv000276rm`) header at `BIT 'P'` `+0x70`,
+/// validating that the full declared table extent (`hs + n * es`) fits inside `vb.rom`.
+fn volt_policy_header(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize, bool, u8)> {
+    let t = vb.table_nonzero(0x70)?;
+    let ver = vb.b(t)?;
+    let hs = usize::from(vb.b(t + 1)?);
+    let es = usize::from(vb.b(t + 2)?);
+    let n = usize::from(vb.b(t + 3)?);
+    let is_v1 = (ver & 0xf0) == 0x10;
+    let is_v2 = (ver & 0xf0) == 0x20;
+    if (!is_v1 && !is_v2)
+        || hs < 4
+        || n == 0
+        || n > 32
+        || (is_v1 && es < 9)
+        || (is_v2 && es < 5)
+        || !vb.table_fits(t, hs, es, n)
+    {
+        return None;
+    }
+    let perf_idx = if is_v1 && hs >= 5 { vb.b(t + 4)? } else { 0 };
+    Some((t, hs, es, n, is_v1, perf_idx))
+}
+
+fn parse_volt_device_at(
+    vb: &Vbios<'_>,
+    v: usize,
+    es: usize,
+    hal: u8,
+    hw_pwm0: u32,
+) -> Option<pmu_volt::VoltDevicePwmParams> {
+    if !vb.table_fits(v, 0, es, 1) || vb.b(v)? != 0x02 {
+        return None;
+    }
+    let domain_idx = vb.b(v + 1)?;
+    let volt_domain = pmu_volt::volt_domain_from_idx(hal, domain_idx);
+    if volt_domain == 0 {
+        return None;
+    }
+    let switch_delay_us = u32::from(vb.u16(v + 2)?);
+    if switch_delay_us == 0 {
+        return None;
+    }
+    let param0 = vb.u32(v + 4)?;
+    let param1 = vb.u32(v + 8)?;
+    let param2 = vb.u32(v + 12)?;
+    let param3 = vb.u32(v + 16)?;
+    let param4 = vb.u32(v + 20)?;
+
+    let pwm_freq_hz = param0 & 0x00ff_ffff;
+    let min_uv = param1 & 0x00ff_ffff;
+    // `_nv000275rm` (`2a948c`): rejects `param1 > 0x03ff_ffff` (raw_op > 3).
+    let raw_op = (param1 >> 24) as u8;
+    if raw_op > 3 {
+        return None;
+    }
+    let op_type = raw_op + 1;
+    let max_uv = param2 & 0x00ff_ffff;
+    if min_uv == 0 || max_uv == 0 || min_uv > max_uv {
+        return None;
+    }
+    let b_hi_offset = if op_type == pmu_volt::VOLT_DEV_OP_DEFAULT {
+        ((param2 >> 24) & 1) as u8
+    } else {
+        0
+    };
+    let volt_base_uv = pmu_volt::decode_signed_22_24(param3);
+    let volt_offset_scale_uv = pmu_volt::decode_signed_22_24(param4);
+    if volt_offset_scale_uv == 0 {
+        return None;
+    }
+    // `_nv000275rm` (`2a93b8`, `2a999e`): reads `param5` only when `es >= 32` (`> 0x1f`);
+    // otherwise uses `gpio_pin = 0xff` and `hi_offset = 0xffff_ffff`.
+    let (gpio_pin, hi_offset) = if es >= 32 {
+        let param5 = vb.u32(v + 24)?;
+        let func = (param5 & 0xff) as u8;
+        (dcb_gpio_lookup_pin(vb, func), param5 >> 8)
+    } else {
+        (0xff, 0xffff_ffff)
+    };
+    let raw_period = pmu_volt::pwm_raw_period_from_freq_hz(pwm_freq_hz, hw_pwm0);
+    let volt_step_uv = pmu_volt::pwm_step_uv(volt_offset_scale_uv, raw_period);
+    let source = pmu_volt::pwm_source_for_op(op_type, volt_domain)?;
+    let (source_hi, source_hi2) = if b_hi_offset != 0 {
+        (u32::from(source) + 0x18, u32::from(source) + 0x1e)
+    } else {
+        (0, 0)
+    };
+    Some(pmu_volt::VoltDevicePwmParams {
+        switch_delay_us,
+        min_uv,
+        max_uv,
+        volt_step_uv,
+        raw_period,
+        volt_base_uv,
+        volt_offset_scale_uv,
+        source,
+        gpio_pin,
+        hi_offset,
+        source_hi,
+        b_hi_offset,
+        source_hi2,
+    })
+}
+
+/// Registers emitted `VOLT_DEVICE` entries onto a `VOLT_RAIL` matching R580 `_nv016645rm`
+/// (`voltRailVoltDevRegister` `[A]`):
+/// - `op == 1` (`DEFAULT`): sets `volt_dev_idx_default` (`+0x11`) and bit in `volt_dev_mask` (`+0x18`)
+/// - `op == 4` (`DEFAULT_THERM`): sets `volt_dev_idx_ipc_vmin` (`+0x12`)
+/// - `op == 2` (`LPWR_SLEEP_STATE`): sets bit in `volt_dev_mask` (`+0x18`)
+/// - `op == 3` (`IPC_VMIN`): does not modify `volt_dev_mask`
+fn volt_rail_dev_registration(
+    vb: &Vbios<'_>,
+    hal: u8,
+    domain: u8,
+    dev_mask_filter: u32,
+) -> Option<(u8, u8, u32)> {
+    let (d_off, dhs, des, dn) = volt_device_header(vb)?;
+    let mut dev_idx_default = 0xffu8;
+    let mut dev_idx_ipc_vmin = 0xffu8;
+    let mut volt_dev_mask = 0u32;
+    let mut d = 0usize;
+    while d < dn {
+        if (dev_mask_filter & (1u32 << d)) != 0 {
+            let dv = d_off.checked_add(dhs)?.checked_add(d.checked_mul(des)?)?;
+            if vb.b(dv)? == 0x02 {
+                let d_dom = pmu_volt::volt_domain_from_idx(hal, vb.b(dv + 1)?);
+                if d_dom == domain {
+                    let raw_op = (vb.u32(dv + 8)? >> 24) as u8;
+                    if raw_op <= 3 {
+                        let op = raw_op + 1;
+                        match op {
+                            pmu_volt::VOLT_DEV_OP_DEFAULT => {
+                                if dev_idx_default == 0xff {
+                                    dev_idx_default = d as u8;
+                                }
+                                volt_dev_mask |= 1u32 << d;
+                            }
+                            pmu_volt::VOLT_DEV_OP_DEFAULT_THERM => {
+                                if dev_idx_ipc_vmin == 0xff {
+                                    dev_idx_ipc_vmin = d as u8;
+                                }
+                            }
+                            pmu_volt::VOLT_DEV_OP_LPWR_SLEEP_STATE => {
+                                volt_dev_mask |= 1u32 << d;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        d += 1;
+    }
+    Some((dev_idx_default, dev_idx_ipc_vmin, volt_dev_mask))
+}
+
+/// Parses the primary GV100 LOGIC rail and default PWM device configuration from VBIOS
+/// `BIT 'P'` `+0x68/+0x6c/+0x70` (`_nv000915rm` / `_nv000275rm` / `_nv000276rm`).
+pub fn parse_volt_config(vb: &Vbios<'_>, hw_pwm0: u32) -> Option<VbiosVoltConfig> {
+    let (rt, rhs, res, rn, hal, _) = volt_rail_header(vb)?;
+    let (dt, dhs, des, dn) = volt_device_header(vb)?;
+    let mut logic_rail_idx = None;
+    let mut boot_uv = 0u32;
+    let mut i = 0usize;
+    while i < rn {
+        let rv = rt.checked_add(rhs)?.checked_add(i.checked_mul(res)?)?;
+        vb.b(rv.checked_add(res - 1)?)?;
+        if pmu_volt::volt_domain_from_idx(hal, i as u8) == pmu_volt::VOLT_DOMAIN_LOGIC {
+            boot_uv = vb.u32(rv)?;
+            logic_rail_idx = Some(i as u8);
+            break;
+        }
+        i += 1;
+    }
+    let logic_rail_idx = logic_rail_idx?;
+    // Filter to device slots that actually parse via `parse_volt_device_at` (matching
+    // `emit_volt_device` / `emit_volt_rail`) so a malformed slot 0 does not mask a valid slot 1.
+    let mut valid_dev_mask = 0u32;
+    let mut d = 0usize;
+    while d < dn && d < 32 {
+        let dv = dt.checked_add(dhs)?.checked_add(d.checked_mul(des)?)?;
+        if parse_volt_device_at(vb, dv, des, hal, hw_pwm0).is_some() {
+            valid_dev_mask |= 1u32 << d;
+        }
+        d += 1;
+    }
+    let (default_dev_idx, _, _) =
+        volt_rail_dev_registration(vb, hal, pmu_volt::VOLT_DOMAIN_LOGIC, valid_dev_mask)?;
+    if usize::from(default_dev_idx) >= dn {
+        return None;
+    }
+    let dv = dt
+        .checked_add(dhs)?
+        .checked_add(usize::from(default_dev_idx).checked_mul(des)?)?;
+    let dev = parse_volt_device_at(vb, dv, des, hal, hw_pwm0)?;
+
+    let perf_core_vf_seq_policy_idx =
+        volt_policy_header(vb).map_or(0, |(_, _, _, _, _, perf_idx)| perf_idx);
+
+    Some(VbiosVoltConfig {
+        volt_domain_hal: hal,
+        logic_rail_idx,
+        default_pwm_dev_idx: default_dev_idx,
+        raw_period: dev.raw_period,
+        volt_base_uv: dev.volt_base_uv,
+        volt_offset_scale_uv: dev.volt_offset_scale_uv,
+        volt_min_uv: dev.min_uv,
+        volt_max_uv: dev.max_uv,
+        boot_uv,
+        volt_step_uv: dev.volt_step_uv,
+        perf_core_vf_seq_policy_idx,
+    })
+}
+
+/// Emits the GV100 `VOLT_DEVICE` (`0x13`, `0x1e4b50`, `0x810` B) super-surface group from
+/// VBIOS `BIT 'P'` `+0x6c`. Caller zero-fills the full `0x810`-byte region first.
+/// Returns the active object bitmask (`!= 0`) on success.
+pub fn emit_volt_device<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    hw_pwm0: u32,
+    sink: &mut S,
+) -> Option<u32> {
+    let (_, _, _, _, hal, _) = volt_rail_header(vb)?;
+    let (t, hs, es, n) = volt_device_header(vb)?;
+    let mut o = Out {
+        sink,
+        len: pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
+    };
+    let mut mask = 0u32;
+    let mut ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
+    let mut i = 0usize;
+    while i < n {
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        if let Some(params) = parse_volt_device_at(vb, v, es, hal, hw_pwm0) {
+            pmu_volt::write_volt_device_pwm_entry_params(&mut ent, &params);
+            o.slice(
+                pmu_volt::VOLT_DEVICE_HDR_BYTES + i * pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
+                &ent,
+            )?;
+            mask |= 1u32 << i;
+        }
+        i += 1;
+    }
+    if mask == 0 {
+        return None;
+    }
+    let mut hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
+    pmu_volt::write_volt_device_grp_hdr(&mut hdr, mask);
+    o.slice(0, &hdr)?;
+    Some(mask)
+}
+
+/// Emits the GV100 `VOLT_RAIL` (`0x12`, `0x1e5770`, `0xa20` B) super-surface group from
+/// VBIOS `BIT 'P'` `+0x68` (`_nv000915rm` v1x / v2x -> `VOLT_RAIL_3X` type `0x02`).
+/// Caller zero-fills the full `0xa20`-byte region first.
+pub fn emit_volt_rail<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    emitted_dev_mask: u32,
+    sink: &mut S,
+) -> Option<u32> {
+    let (t, hs, es, n, hal, is_v1) = volt_rail_header(vb)?;
+    let mut o = Out {
+        sink,
+        len: pmu_volt::SS_SIZE_VOLT_RAIL_SET,
+    };
+    let mut mask = 0u32;
+    let mut ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];
+    let mut i = 0usize;
+    while i < n {
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        vb.b(v.checked_add(es - 1)?)?;
+        let domain = pmu_volt::volt_domain_from_idx(hal, i as u8);
+        if domain == 0 {
+            i += 1;
+            continue;
+        }
+        let (dev_idx_dft, dev_idx_ipc_vmin, volt_dev_mask) =
+            volt_rail_dev_registration(vb, hal, domain, emitted_dev_mask)?;
+        // Skip rails with no emitted DEFAULT device (PMU `VOLT_LOAD` `0x24d34` requires a valid
+        // `voltDevIdxDefault` at `+0x11`).
+        if dev_idx_dft == 0xff {
+            i += 1;
+            continue;
+        }
+        let expand_vfe = |lo: u8| if lo == 0xff { 0xffffu16 } else { u16::from(lo) };
+        let boot_uv = vb.u32(v)?;
+        let leakage_pwr = if is_v1 {
+            if es >= 8 {
+                vb.b(v + 0x07)?
+            } else {
+                0xff
+            }
+        } else {
+            vb.b(v + 0x09)?
+        };
+        let (
+            rel_limit,
+            alt_rel_limit,
+            ov_limit,
+            volt_margin,
+            boot_volt_vfe,
+            dyn_pwr,
+            clk_domains_prog_mask,
+            adc_dev_mask,
+            adc_vfe0,
+            adc_vfe1,
+            ba_vmin_dev_idx,
+        ) = if is_v1 {
+            // Exact `_nv000915rm` v1x progressive field ladder (`es >= 7`, `0x2a53f0..0x2a57a5`):
+            // `+0x04..+0x06` always present; `+0x07` (`es >= 8`), `+0x09` (`es >= 10`),
+            // `+0x0a` (`es >= 11`), `+0x0b` (`es >= 12`, Tesla V100-PCIE), `+0x0d` (`es >= 14`).
+            let volt_margin = if es >= 10 {
+                expand_vfe(vb.b(v + 0x09)?)
+            } else {
+                0xffff
+            };
+            let boot_volt_vfe = if es >= 11 {
+                expand_vfe(vb.b(v + 0x0a)?)
+            } else {
+                0xffff
+            };
+            let dyn_pwr = if es >= 12 { vb.b(v + 0x0b)? } else { 0xff };
+            let clk_mask = if es >= 14 {
+                let idx = vb.b(v + 0x0d)?;
+                if idx < 32 {
+                    1u32 << idx
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (
+                expand_vfe(vb.b(v + 0x04)?),
+                expand_vfe(vb.b(v + 0x05)?),
+                expand_vfe(vb.b(v + 0x06)?),
+                volt_margin,
+                boot_volt_vfe,
+                dyn_pwr,
+                clk_mask,
+                0u8,
+                0xffffu16,
+                0xffffu16,
+                0xffu8,
+            )
+        } else {
+            // Exact `_nv000915rm` v2x layout (`es >= 17`).
+            let vfe_u16 = |lo_off: usize, hi_off: usize| -> Option<u16> {
+                let lo = vb.b(v + lo_off)?;
+                if es > hi_off {
+                    let hi = vb.b(v + hi_off)?;
+                    Some(u16::from(lo) | (u16::from(hi) << 8))
+                } else {
+                    Some(expand_vfe(lo))
+                }
+            };
+            let (adc_mask, vfe0, vfe1) = if es >= 20 {
+                (vb.b(v + 0x11)?, vfe_u16(0x12, 0x1d)?, vfe_u16(0x13, 0x1e)?)
+            } else {
+                (0, 0xffff, 0xffff)
+            };
+            let raw_ba_vmin = if es >= 23 { vb.b(v + 0x14)? } else { 0xff };
+            let ba_vmin = if usize::from(raw_ba_vmin) < 32
+                && (emitted_dev_mask & (1u32 << raw_ba_vmin)) != 0
+            {
+                raw_ba_vmin
+            } else {
+                0xff
+            };
+            (
+                vfe_u16(0x04, 0x17)?,
+                vfe_u16(0x05, 0x18)?,
+                vfe_u16(0x06, 0x19)?,
+                vfe_u16(0x07, 0x1a)?,
+                vfe_u16(0x08, 0x1b)?,
+                vb.b(v + 0x0a)?,
+                vb.u32(v + 0x0d)?,
+                adc_mask,
+                vfe0,
+                vfe1,
+                ba_vmin,
+            )
+        };
+
+        let params = pmu_volt::VoltRail3xParams {
+            rel_limit_vfe_idx: rel_limit,
+            alt_rel_limit_vfe_idx: alt_rel_limit,
+            ov_limit_vfe_idx: ov_limit,
+            volt_margin_limit_vfe_idx: volt_margin,
+            boot_volt_vfe_idx: boot_volt_vfe,
+            leakage_pwr_equ_idx: leakage_pwr,
+            volt_dev_idx_default: dev_idx_dft,
+            volt_dev_idx_ipc_vmin: dev_idx_ipc_vmin,
+            dynamic_pwr_equ_idx: dyn_pwr,
+            clk_domains_prog_mask,
+            volt_dev_mask,
+            volt_dev_mask_sleep: 0,
+            vbios_boot_uv: boot_uv,
+            ba_vmin_volt_dev_idx: ba_vmin_dev_idx,
+            volt_domain: domain,
+            adc_dev_mask,
+            adc_vfe_idx0: adc_vfe0,
+            adc_vfe_idx1: adc_vfe1,
+        };
+        pmu_volt::write_volt_rail_3x_entry(&mut ent, &params);
+        o.slice(
+            pmu_volt::VOLT_RAIL_HDR_BYTES + i * pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+            &ent,
+        )?;
+        mask |= 1u32 << i;
+        i += 1;
+    }
+    if mask == 0 {
+        return None;
+    }
+    let mut hdr = [0u8; pmu_volt::VOLT_RAIL_HDR_BYTES];
+    pmu_volt::write_volt_rail_grp_hdr(&mut hdr, mask, hal);
+    o.slice(0, &hdr)?;
+    Some(mask)
+}
+
+/// Emits the GV100 `VOLT_POLICY` (`0x14`, `0x1e5360`, `0x410` B) super-surface group from
+/// VBIOS `BIT 'P'` `+0x70` (`_nv000276rm` v1x/v2x), validating every rail reference against
+/// `emitted_rail_mask` and `perfCoreVFSeqPolicyIdx` against the emitted policy mask.
+/// Caller zero-fills the full `0x410` B first.
+pub fn emit_volt_policy<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    emitted_rail_mask: u32,
+    sink: &mut S,
+) -> Option<u32> {
+    let (t, hs, es, n, is_v1, perf_idx) = volt_policy_header(vb)?;
+    let mut o = Out {
+        sink,
+        len: pmu_volt::SS_SIZE_VOLT_POLICY_SET,
+    };
+    let mut mask = 0u32;
+    let mut ent = [0u8; pmu_volt::VOLT_POLICY_ENTRY_BYTES];
+    let expand_vfe = |b: u8| if b == 0xff { 0xffffu16 } else { u16::from(b) };
+    let has_rail = |r: u8| usize::from(r) < 32 && (emitted_rail_mask & (1u32 << r)) != 0;
+    let mut i = 0usize;
+    while i < n {
+        let v = t.checked_add(hs)?.checked_add(i.checked_mul(es)?)?;
+        let raw_ty = vb.b(v)?;
+        let policy_type = if is_v1 {
+            if !(1..=5).contains(&raw_ty) {
+                i += 1;
+                continue;
+            }
+            raw_ty
+        } else {
+            // `_nv000276rm` `.rodata+0x4c4c250 = [0x07, 0x05, 0x08, 0x01]` `[D]`.
+            match raw_ty {
+                0 => pmu_volt::VOLT_POLICY_TYPE_MULTI_RAIL_SINGLE_STEP,
+                1 => pmu_volt::VOLT_POLICY_TYPE_MULTI_RAIL,
+                2 => pmu_volt::VOLT_POLICY_TYPE_MULTI_RAIL_MULTI_STEP,
+                3 => pmu_volt::VOLT_POLICY_TYPE_SINGLE_RAIL,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        };
+        let param0 = vb.u32(v + 1)?;
+        let params = match policy_type {
+            pmu_volt::VOLT_POLICY_TYPE_SINGLE_RAIL => {
+                let rail_idx = (param0 & 0xff) as u8;
+                if !has_rail(rail_idx) {
+                    i += 1;
+                    continue;
+                }
+                pmu_volt::VoltPolicyParams::single_rail(rail_idx)
+            }
+            pmu_volt::VOLT_POLICY_TYPE_SINGLE_RAIL_MULTI_STEP => {
+                let rail_idx = (param0 & 0xff) as u8;
+                if !has_rail(rail_idx) {
+                    i += 1;
+                    continue;
+                }
+                let inter_switch_delay_us = if is_v1 && es >= 9 {
+                    (vb.u32(v + 5)? & 0xffff) as u16
+                } else {
+                    0
+                };
+                let (ramp_up_step_uv, ramp_down_step_uv) = if is_v1 && es >= 17 {
+                    (vb.u32(v + 9)?, vb.u32(v + 13)?)
+                } else {
+                    (0, 0)
+                };
+                pmu_volt::VoltPolicyParams {
+                    policy_type,
+                    rail_idx_or_mask: u32::from(rail_idx),
+                    rail_idx_slave: 0xff,
+                    delta_min_vfe_idx: 0xffff,
+                    delta_max_vfe_idx: 0xffff,
+                    inter_switch_delay_us,
+                    ramp_up_step_uv,
+                    ramp_down_step_uv,
+                }
+            }
+            pmu_volt::VOLT_POLICY_TYPE_SPLIT_RAIL_MULTI_STEP
+            | pmu_volt::VOLT_POLICY_TYPE_SPLIT_RAIL_SINGLE_STEP => {
+                let master = (param0 & 0xff) as u8;
+                let slave = ((param0 >> 8) & 0xff) as u8;
+                if !has_rail(master) || !has_rail(slave) {
+                    i += 1;
+                    continue;
+                }
+                let inter_switch_delay_us = if policy_type
+                    == pmu_volt::VOLT_POLICY_TYPE_SPLIT_RAIL_MULTI_STEP
+                    && is_v1
+                    && es >= 9
+                {
+                    (vb.u32(v + 5)? & 0xffff) as u16
+                } else {
+                    0
+                };
+                let (dmin, dmax) = if is_v1 && es >= 19 {
+                    let hi = vb.u16(v + 17)?;
+                    (
+                        u16::from(((param0 >> 16) & 0xff) as u8) | ((hi & 0xff) << 8),
+                        u16::from(((param0 >> 24) & 0xff) as u8) | (hi & 0xff00),
+                    )
+                } else {
+                    (
+                        expand_vfe(((param0 >> 16) & 0xff) as u8),
+                        expand_vfe(((param0 >> 24) & 0xff) as u8),
+                    )
+                };
+                pmu_volt::VoltPolicyParams {
+                    policy_type,
+                    rail_idx_or_mask: u32::from(master),
+                    rail_idx_slave: slave,
+                    delta_min_vfe_idx: dmin,
+                    delta_max_vfe_idx: dmax,
+                    inter_switch_delay_us,
+                    ramp_up_step_uv: 0,
+                    ramp_down_step_uv: 0,
+                }
+            }
+            _ => {
+                if param0 == 0 || (param0 & !emitted_rail_mask) != 0 {
+                    i += 1;
+                    continue;
+                }
+                pmu_volt::VoltPolicyParams {
+                    policy_type,
+                    rail_idx_or_mask: param0,
+                    rail_idx_slave: 0xff,
+                    delta_min_vfe_idx: 0xffff,
+                    delta_max_vfe_idx: 0xffff,
+                    inter_switch_delay_us: 0,
+                    ramp_up_step_uv: 0,
+                    ramp_down_step_uv: 0,
+                }
+            }
+        };
+        pmu_volt::write_volt_policy_entry(&mut ent, &params);
+        o.slice(
+            pmu_volt::VOLT_POLICY_HDR_BYTES + i * pmu_volt::VOLT_POLICY_ENTRY_BYTES,
+            &ent,
+        )?;
+        mask |= 1u32 << i;
+        i += 1;
+    }
+    if mask == 0 || usize::from(perf_idx) >= 32 || (mask & (1u32 << perf_idx)) == 0 {
+        return None;
+    }
+    let mut hdr = [0u8; pmu_volt::VOLT_POLICY_HDR_BYTES];
+    pmu_volt::write_volt_policy_grp_hdr(&mut hdr, mask, perf_idx);
+    o.slice(0, &hdr)?;
+    Some(mask)
+}
+
+/// Returns the on-die GPU thermal sensor provider index (`0..=9`) for `THERM_CHANNEL[0]`
+/// from BIT 'P' slot `0x48` (`THERM_CHANNEL` table v1.0, entry 0), falling back to `0`
+/// (`TSENSE`) if the table is absent or entry 0 does not reference `THERM_DEVICE[0]`.
+pub fn therm_channel0_gpu_provider(vb: &Vbios<'_>) -> u8 {
+    let Some(t) = vb.table_nonzero(0x48) else {
+        return 0;
+    };
+    let (Some(ver), Some(hs), Some(es), Some(n)) = (
+        vb.b(t),
+        vb.b(t + 1).map(usize::from),
+        vb.b(t + 2).map(usize::from),
+        vb.b(t + 3).map(usize::from),
+    ) else {
+        return 0;
+    };
+    if ver != 0x10 || hs < 4 || es < 5 || n == 0 || !vb.table_fits(t, hs, es, n) {
+        return 0;
+    }
+    let e0 = t + hs;
+    match (vb.b(e0), vb.b(e0 + 1), vb.b(e0 + 2)) {
+        (Some(pmu_volt::THERM_CHANNEL_TYPE_DEVICE), Some(0), Some(prov))
+            if prov <= pmu_volt::THERM_GPU_PROV_MAX =>
+        {
+            prov
+        }
         _ => 0,
     }
 }

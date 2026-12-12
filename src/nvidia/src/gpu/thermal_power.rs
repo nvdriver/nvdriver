@@ -430,15 +430,45 @@ impl PowerPolicyState {
     }
 }
 
+/// Live board-power sample fed into [`PowerCapGovernor::tick_sample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerSample {
+    /// Valid live sensor reading in milliwatts.
+    Valid(u32),
+    /// Sensor is present and answered, but the sample failed range validation; hold the
+    /// governor's current `closed_loop_cap` unchanged for that tick rather than falling
+    /// back to the open-loop missing-sensor path.
+    Rejected,
+    /// No live power sensor is present (use the open-loop fallback).
+    Absent,
+}
+
+impl PowerSample {
+    /// Returns `Some(mw)` only for [`Self::Valid`], excluding rejected and absent samples
+    /// from telemetry publication.
+    #[inline]
+    pub const fn valid_mw(self) -> Option<u32> {
+        match self {
+            Self::Valid(mw) => Some(mw),
+            Self::Rejected | Self::Absent => None,
+        }
+    }
+}
+
 /// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`, `#853`).
 ///
 /// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 5 Hz (`200 ms`)
 /// power-cap loop:
-/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down
+/// - When live board power (`PowerSample::Valid(mw)`) is available, steps GPC NAFLL down
 ///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
 ///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
 ///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
-/// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
+/// - When a live sample fails range validation (`PowerSample::Rejected`), holds the active
+///   `closed_loop_cap` clamped to `target_ndiv` for up to
+///   [`PowerCapGovernor::MAX_CONSECUTIVE_REJECTED_TICKS`] consecutive ticks (`1 s` at 5 Hz),
+///   then clamps conservatively to the open-loop cap for `limit_mw` so a lowered power limit
+///   cannot be bypassed indefinitely by persistent out-of-range readings.
+/// - When no live power sensor is present (`PowerSample::Absent`, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,44 +476,26 @@ pub struct PowerCapGovernor {
     max_tdp_mw: u32,
     floor_ndiv: u16,
     closed_loop_cap: u16,
+    consecutive_rejected: u8,
 }
 
 impl PowerCapGovernor {
+    /// Consecutive `PowerSample::Rejected` ticks (`5` ticks = `1 s` at 5 Hz) tolerated while
+    /// holding `closed_loop_cap` before enforcing the conservative limit-derived cap.
+    pub const MAX_CONSECUTIVE_REJECTED_TICKS: u8 = 5;
+
     pub const fn new(max_tdp_mw: u32, floor_ndiv: u16, initial_ndiv: u16) -> Self {
         Self {
             max_tdp_mw,
             floor_ndiv,
             closed_loop_cap: initial_ndiv,
+            consecutive_rejected: 0,
         }
     }
 
-    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
-    pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
-        if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
-            self.closed_loop_cap = target_ndiv;
-            return target_ndiv;
-        }
-        if let Some(mw) = hw_power_mw {
-            if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
-                self.closed_loop_cap = target_ndiv;
-            }
-            if mw > limit_mw {
-                let overshoot_mw = mw - limit_mw;
-                let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
-                self.closed_loop_cap = self
-                    .closed_loop_cap
-                    .saturating_sub(step)
-                    .max(self.floor_ndiv);
-            } else if mw.saturating_add(10_000) < limit_mw {
-                let headroom_mw = limit_mw - mw;
-                let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
-                self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
-            }
-            return self.closed_loop_cap;
-        }
-        // Open-loop fallback when no live I2C/PMU power sensor is present.
+    /// Proportional open-loop NDIV cap for `limit_mw` between `floor_ndiv` and `target_ndiv`.
+    fn open_loop_cap(&self, limit_mw: u32, target_ndiv: u16) -> u16 {
         if limit_mw >= self.max_tdp_mw {
-            self.closed_loop_cap = target_ndiv;
             return target_ndiv;
         }
         const IDLE_BASE_MW: u32 = 100_000;
@@ -493,8 +505,67 @@ impl PowerCapGovernor {
         let cap = self
             .floor_ndiv
             .saturating_add(((ndiv_span * avail_mw) / span_mw) as u16);
-        self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
-        self.closed_loop_cap
+        cap.clamp(self.floor_ndiv, target_ndiv)
+    }
+
+    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz),
+    /// distinguishing a rejected out-of-range sample (bounded hold on `closed_loop_cap`,
+    /// transitioning to a conservative cap after [`Self::MAX_CONSECUTIVE_REJECTED_TICKS`])
+    /// from a genuinely absent sensor (open-loop fallback).
+    pub fn tick_sample(&mut self, limit_mw: u32, target_ndiv: u16, sample: PowerSample) -> u16 {
+        if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
+            self.consecutive_rejected = 0;
+            self.closed_loop_cap = target_ndiv;
+            return target_ndiv;
+        }
+        match sample {
+            PowerSample::Valid(mw) => {
+                self.consecutive_rejected = 0;
+                if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
+                    self.closed_loop_cap = target_ndiv;
+                }
+                if mw > limit_mw {
+                    let overshoot_mw = mw - limit_mw;
+                    let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
+                    self.closed_loop_cap = self
+                        .closed_loop_cap
+                        .saturating_sub(step)
+                        .max(self.floor_ndiv);
+                } else if mw.saturating_add(10_000) < limit_mw {
+                    let headroom_mw = limit_mw - mw;
+                    let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
+                    self.closed_loop_cap =
+                        self.closed_loop_cap.saturating_add(step).min(target_ndiv);
+                }
+                self.closed_loop_cap
+            }
+            PowerSample::Rejected => {
+                self.consecutive_rejected = self.consecutive_rejected.saturating_add(1);
+                if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
+                    self.closed_loop_cap = target_ndiv;
+                }
+                if self.consecutive_rejected >= Self::MAX_CONSECUTIVE_REJECTED_TICKS {
+                    let conservative = self.open_loop_cap(limit_mw, target_ndiv);
+                    self.closed_loop_cap = self.closed_loop_cap.min(conservative);
+                }
+                self.closed_loop_cap
+            }
+            PowerSample::Absent => {
+                // Open-loop fallback when no live I2C/PMU power sensor is present.
+                self.consecutive_rejected = 0;
+                self.closed_loop_cap = self.open_loop_cap(limit_mw, target_ndiv);
+                self.closed_loop_cap
+            }
+        }
+    }
+
+    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
+    pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        let sample = match hw_power_mw {
+            Some(mw) => PowerSample::Valid(mw),
+            None => PowerSample::Absent,
+        };
+        self.tick_sample(limit_mw, target_ndiv, sample)
     }
 
     /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
@@ -897,6 +968,78 @@ mod tests {
         assert!(
             (175_000..=185_000).contains(&steady_mw),
             "expected steady power in [175, 185] W, got {steady_mw} mW"
+        );
+    }
+
+    #[test]
+    fn power_cap_governor_holds_cap_on_rejected_sample_and_falls_back_only_when_absent() {
+        let mut gov = PowerCapGovernor::new(300_000, 74, 184);
+        // Step down via valid overshoot sample under default 300 W TDP.
+        let stepped = gov.tick_sample(300_000, 184, PowerSample::Valid(348_000));
+        assert!(stepped < 184);
+        // A rejected out-of-range sample must hold the active closed-loop cap unchanged
+        // instead of resetting to target_ndiv (184) via the missing-sensor open-loop path.
+        assert_eq!(
+            gov.tick_sample(300_000, 184, PowerSample::Rejected),
+            stepped
+        );
+        // Lowering target_ndiv still clamps the held cap down.
+        assert_eq!(
+            gov.tick_sample(300_000, stepped - 4, PowerSample::Rejected),
+            stepped - 4
+        );
+        // A genuinely absent sensor still uses the open-loop fallback (target_ndiv at TDP).
+        assert_eq!(gov.tick_sample(300_000, 184, PowerSample::Absent), 184);
+    }
+
+    #[test]
+    fn power_cap_governor_enforces_conservative_cap_after_persistent_rejected_samples() {
+        let mut gov = PowerCapGovernor::new(300_000, 74, 184);
+        let lowered_limit = 150_000;
+        let expected_conservative = PowerCapGovernor::new(300_000, 74, 184).tick_sample(
+            lowered_limit,
+            184,
+            PowerSample::Absent,
+        );
+        assert!(expected_conservative < 184);
+
+        // Ticks 1..4 of consecutive rejected samples hold the active cap unchanged.
+        for _ in 1..PowerCapGovernor::MAX_CONSECUTIVE_REJECTED_TICKS {
+            assert_eq!(
+                gov.tick_sample(lowered_limit, 184, PowerSample::Rejected),
+                184
+            );
+        }
+        // Tick 5 (>= MAX_CONSECUTIVE_REJECTED_TICKS) clamps down conservatively to enforce
+        // the lowered power limit even though PMU readings remain out of range.
+        assert_eq!(
+            gov.tick_sample(lowered_limit, 184, PowerSample::Rejected),
+            expected_conservative
+        );
+        // Raising the limit while readings remain rejected must NOT boost clocks upward.
+        assert_eq!(
+            gov.tick_sample(300_000, 184, PowerSample::Rejected),
+            expected_conservative
+        );
+        // Lowering the limit further continues clamping down conservatively.
+        let tighter_limit = 120_000;
+        let tighter_cap = PowerCapGovernor::new(300_000, 74, 184).tick_sample(
+            tighter_limit,
+            184,
+            PowerSample::Absent,
+        );
+        assert!(tighter_cap < expected_conservative);
+        assert_eq!(
+            gov.tick_sample(tighter_limit, 184, PowerSample::Rejected),
+            tighter_cap
+        );
+        // A valid sample resets the consecutive rejected counter so a single later transient
+        // rejection holds the active cap again.
+        let after_valid = gov.tick_sample(300_000, 184, PowerSample::Valid(120_000));
+        assert!(after_valid > tighter_cap);
+        assert_eq!(
+            gov.tick_sample(lowered_limit, 184, PowerSample::Rejected),
+            after_valid
         );
     }
 }

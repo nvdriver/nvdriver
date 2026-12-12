@@ -15,14 +15,20 @@
 //!   - `NV_PPWR_PMU_IDLE_MASK(i)  = 0x10a504 + i * 0x10`
 //!   - `NV_PPWR_PMU_IDLE_COUNT(i) = 0x10a508 + i * 0x10` (read `& 0x7fff_ffff`, write `0x8000_0000` to reset)
 //!   - `NV_PPWR_PMU_IDLE_CTRL(i)  = 0x10a50c + i * 0x10` (`1` = busy, `3` = always)
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registers::RegisterIo;
+use crate::le;
 
 /// `RM_PMU_UNIT_PMGR` (`0x18`).
 pub const UNIT_PMGR: u8 = 0x18;
 /// `RM_PMU_RPC_ID_PMGR_BOARD_OBJ_GRP_CMD`.
 pub const FUNC_BOARDOBJ_GRP_CMD: u8 = 0x00;
-/// `RM_PMU_RPC_ID_PMGR_LOAD` (`_nv051627rm` `0x6abe2a0`).
+/// `RM_PMU_RPC_ID_PMGR_LOAD` (`_nv051627rm` `0x6abe2a0`, legacy `0x14`-byte form).
 pub const FUNC_PMGR_LOAD: u8 = 0x02;
+/// `RM_PMU_RPC_ID_PMGR_LOAD` bare `0x10`-byte form (`_nv051637rm` `func = 3`, GV100 cmd #15).
+pub const FUNC_PMGR_LOAD_BARE: u8 = 0x03;
+/// `RM_PMU_RPC_ID_PMGR_GPIO_INIT_CFG` (`_nv030067rm` / `_nv030071rm`, `0xd4` bytes, GV100 cmd #16).
+pub const FUNC_PMGR_GPIO_INIT_CFG: u8 = 0x04;
 /// `RM_PMU_RPC_ID_PMGR_PWR_MONITOR_GET_STATUS` (`_nv051622rm` `0x6abe7e0`).
 pub const FUNC_PWR_MONITOR_GET_STATUS: u8 = 0x08;
 
@@ -43,12 +49,29 @@ pub const SS_SIZE_PWR_CHANNEL_SET: u32 = 0x46c0;
 pub const PWR_CHANNEL_HDR_BYTES: usize = 0xa0;
 pub const PWR_CHANNEL_ENTRY_BYTES: usize = 0x1e0;
 
-/// Exact RPC buffer sizes (`_nv051627rm` = `0x14`, `_nv051622rm` = `0x294`).
+/// Exact RPC buffer sizes (`_nv051627rm` = `0x14`, `_nv051637rm` = `0x10`,
+/// `_nv030067rm` = `0xd4`, `_nv051622rm` = `0x294`).
 pub const RPC_SIZE_BOARDOBJGRP_CMD: usize = 0x14;
 pub const RPC_SIZE_PMGR_LOAD: usize = 0x14;
+pub const RPC_SIZE_PMGR_LOAD_BARE: usize = 0x10;
+pub const RPC_SIZE_PMGR_GPIO_INIT_CFG: usize = 0xd4;
 pub const RPC_SIZE_PWR_MONITOR_GET_STATUS: usize = 0x294;
+pub const PMGR_GPIO_MAX_PINS: usize = 64;
+/// GV100 physical GPIO pin count (`_nv029906rm` HAL `gpioGetPinCount` = `0x20`).
+pub const GV100_GPIO_PIN_COUNT: u8 = 32;
 pub const PWR_MONITOR_MAX_CHANNELS: usize = 32;
 pub const PWR_CHANNEL_STATUS_BYTES: usize = 20;
+
+/// One 3-byte `PMGR_GPIO_INIT_CFG` pin record (`_nv030071rm` / `_nv030067rm`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PmuGpioPinCfg {
+    /// Bit 0 = `off_data`, bit 1 = `off_enable`, bit 2 = `on_data`, bit 3 = `on_enable`.
+    pub flags: u8,
+    /// `OBJGPIO+0x764` (`input_hw_enum` on DCB 4.1: `(word0 >> 24) & 0x1f`).
+    pub input_hw_enum: u8,
+    /// `OBJGPIO+0x763` (`output_hw_enum` on DCB 4.1: `(word0 >> 16) & 0xff`).
+    pub output_hw_enum: u8,
+}
 
 /// Hardware PMU idle counter registers (`_nv050960rm` `0x6a5c670`, `_nv050374rm` `0x6a5c190`).
 pub const PMU_IDLE_STATUS: u32 = 0x0010_a500;
@@ -429,7 +452,7 @@ impl Default for IdlePstateGovernor {
     }
 }
 
-/// Writes the 12-byte `RM_PMU_BOARDOBJGRP_E32` super-header (`_nv017941rm` / `_nv017939rm`).
+/// Writes the 12-byte `RM_PMU_BOARDOBJGRP_E32` super-header (`_nv017941rm`).
 /// Stock 580.178.04 writes `[0x01, 0xff, class_id, 0x00]` at `+0..+4` (verified in
 /// `gv100_pmu_tables::e32_header`; writing `32` at `+1` caused PMU `EXCI 0x11` halt `#353`).
 pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8, obj_mask: u32) {
@@ -440,27 +463,30 @@ pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8,
     buf[1] = 0xff; // NV2080_CTRL_BOARDOBJGRP_CLASS_ID_INVALID (stock 580.178.04)
     buf[2] = class_id;
     buf[3] = 0x00;
-    let slots16 = u16::from(obj_slots).to_le_bytes();
-    buf[4] = slots16[0];
-    buf[5] = slots16[1];
+    le::idx::put_u16(buf, 4, u16::from(obj_slots));
     buf[6] = 0x00; // flags (0 = full CMD_SET)
     buf[7] = 0x00;
-    let mask = obj_mask.to_le_bytes();
-    buf[8] = mask[0];
-    buf[9] = mask[1];
-    buf[10] = mask[2];
-    buf[11] = mask[3];
+    le::idx::put_u32(buf, 8, obj_mask);
+}
+
+/// Builds a generic `BOARDOBJ_GRP_CMD` RPC (`0x14` bytes) for `unit_id` (`RM_PMU_UNIT_*`).
+pub fn build_unit_boardobjgrp_cmd_rpc(
+    unit_id: u8,
+    class_id: u8,
+    copy_out: bool,
+) -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
+    let mut rpc = [0u8; RPC_SIZE_BOARDOBJGRP_CMD];
+    rpc[0] = 0x00;
+    rpc[1] = unit_id;
+    rpc[2] = FUNC_BOARDOBJ_GRP_CMD;
+    rpc[0x10] = class_id;
+    rpc[0x11] = u8::from(copy_out);
+    rpc
 }
 
 /// Builds a `RM_PMU_UNIT_PMGR` `BOARDOBJ_GRP_CMD` RPC (`_nv012207rm`, `0x14` bytes).
 pub fn build_boardobjgrp_set_rpc(class_id: u8) -> [u8; RPC_SIZE_BOARDOBJGRP_CMD] {
-    let mut rpc = [0u8; RPC_SIZE_BOARDOBJGRP_CMD];
-    rpc[0] = 0x00;
-    rpc[1] = UNIT_PMGR;
-    rpc[2] = FUNC_BOARDOBJ_GRP_CMD;
-    rpc[0x10] = class_id;
-    rpc[0x11] = 0x00; // bCopyOut = false (CMD_SET)
-    rpc
+    build_unit_boardobjgrp_cmd_rpc(UNIT_PMGR, class_id, false)
 }
 
 /// Builds a `RM_PMU_RPC_ID_PMGR_LOAD` RPC (`_nv051627rm` `0x6abe2a0`, `0x14` bytes).
@@ -469,9 +495,51 @@ pub fn build_pmgr_load_rpc(patch_mask: u32) -> [u8; RPC_SIZE_PMGR_LOAD] {
     rpc[0] = 0x00;
     rpc[1] = UNIT_PMGR;
     rpc[2] = FUNC_PMGR_LOAD;
-    let b = patch_mask.to_le_bytes();
-    rpc[0x10..0x14].copy_from_slice(&b);
+    le::idx::put_u32(&mut rpc, 0x10, patch_mask);
     rpc
+}
+
+/// Builds the GV100 bare `RM_PMU_RPC_ID_PMGR_LOAD` RPC (`_nv051637rm`, `unit=0x18`,
+/// `func=0x03`, `0x10` bytes, `scratch_bytes=0`).
+pub fn build_pmgr_load_bare_rpc() -> [u8; RPC_SIZE_PMGR_LOAD_BARE] {
+    let mut rpc = [0u8; RPC_SIZE_PMGR_LOAD_BARE];
+    rpc[0] = 0x00;
+    rpc[1] = UNIT_PMGR;
+    rpc[2] = FUNC_PMGR_LOAD_BARE;
+    rpc
+}
+
+/// Zeroes a `RM_PMU_RPC_ID_PMGR_GPIO_INIT_CFG` buffer (`0xd4` bytes) and writes its header.
+pub fn begin_pmgr_gpio_init_cfg_rpc(rpc: &mut [u8; RPC_SIZE_PMGR_GPIO_INIT_CFG], pin_count: u8) {
+    le::idx::zero(rpc);
+    rpc[1] = UNIT_PMGR;
+    rpc[2] = FUNC_PMGR_GPIO_INIT_CFG;
+    rpc[0x10] = (usize::from(pin_count).min(PMGR_GPIO_MAX_PINS)) as u8;
+}
+
+/// Merges one pin record into an initialized `PMGR_GPIO_INIT_CFG` RPC buffer (`_nv030071rm`).
+///
+/// When multiple DCB logical functions map to the same physical pin (e.g. separate input
+/// and output entries), preserves any non-zero `input_hw_enum` / `output_hw_enum` written
+/// by an earlier entry rather than overwriting it with `0`.
+pub fn merge_pmgr_gpio_pin_cfg(
+    rpc: &mut [u8; RPC_SIZE_PMGR_GPIO_INIT_CFG],
+    pin: usize,
+    cfg: PmuGpioPinCfg,
+) {
+    if pin >= PMGR_GPIO_MAX_PINS {
+        return;
+    }
+    let base = 0x11 + pin * 3;
+    if cfg.flags != 0 || (rpc[base] == 0 && rpc[base + 1] == 0 && rpc[base + 2] == 0) {
+        rpc[base] = cfg.flags;
+    }
+    if cfg.input_hw_enum != 0 {
+        rpc[base + 1] = cfg.input_hw_enum;
+    }
+    if cfg.output_hw_enum != 0 {
+        rpc[base + 2] = cfg.output_hw_enum;
+    }
 }
 
 /// Initializes a `PWR_MONITOR_GET_STATUS` RPC buffer (`_nv051622rm` `0x6abe7e0`, `0x294` bytes).
@@ -540,11 +608,6 @@ pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     );
 }
 
-#[inline]
-const fn is_bad_read(val: u32) -> bool {
-    val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
-}
-
 /// Samples GV100 hardware PMU idle counters and resets them for the next interval.
 ///
 /// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
@@ -555,7 +618,7 @@ pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u
     let raw_fb = regs
         .read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)
         .ok()?;
-    if is_bad_read(raw_total) || is_bad_read(raw_gr) || is_bad_read(raw_fb) {
+    if is_pri_fault_word(raw_total) || is_pri_fault_word(raw_gr) || is_pri_fault_word(raw_fb) {
         return None;
     }
 
@@ -581,22 +644,7 @@ pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u
 mod tests {
     extern crate std;
     use super::*;
-    use nv_rs_abi::NvStatus;
-    use std::collections::BTreeMap;
-
-    struct MockRegs {
-        map: BTreeMap<u32, u32>,
-    }
-
-    impl RegisterIo for MockRegs {
-        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            Ok(*self.map.get(&offset).unwrap_or(&0))
-        }
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            self.map.insert(offset, value);
-            Ok(())
-        }
-    }
+    use crate::gpu::test_mmio::MockBar0;
 
     #[test]
     fn parses_live_v100_sxm2_pwr_devices_fixture() {
@@ -648,38 +696,31 @@ mod tests {
 
     #[test]
     fn hw_idle_counters_compute_exact_gpu_and_mem_pct() {
-        let mut regs = MockRegs {
-            map: BTreeMap::new(),
-        };
+        let mut regs = MockBar0::new();
         init_hw_idle_counters(&mut regs);
-        assert_eq!(regs.map[&PMU_IDLE_CTRL_BASE], PMU_IDLE_CTRL_ALWAYS);
+        assert_eq!(regs.get(PMU_IDLE_CTRL_BASE), PMU_IDLE_CTRL_ALWAYS);
+        assert_eq!(regs.get(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE), IDLE_MASK_GR);
         assert_eq!(
-            regs.map[&(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE)],
-            IDLE_MASK_GR
-        );
-        assert_eq!(
-            regs.map[&(PMU_IDLE_MASK_BASE + 2 * PMU_IDLE_STRIDE)],
+            regs.get(PMU_IDLE_MASK_BASE + 2 * PMU_IDLE_STRIDE),
             IDLE_MASK_FB
         );
 
         // Simulate 1,000,000 total cycles, 870,000 GR busy, 620,000 FB busy.
-        regs.map.insert(PMU_IDLE_COUNT_BASE, 1_000_000);
-        regs.map
-            .insert(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, 870_000);
-        regs.map
-            .insert(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE, 620_000);
+        regs.set(PMU_IDLE_COUNT_BASE, 1_000_000)
+            .set(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, 870_000)
+            .set(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE, 620_000);
 
         let (gpu, mem) = sample_hw_idle_utilization(&mut regs).unwrap();
         assert_eq!(gpu, 87);
         assert_eq!(mem, 62);
         // Verify all three counters were reset with bit 31.
-        assert_eq!(regs.map[&PMU_IDLE_COUNT_BASE], PMU_IDLE_COUNT_RESET);
+        assert_eq!(regs.get(PMU_IDLE_COUNT_BASE), PMU_IDLE_COUNT_RESET);
         assert_eq!(
-            regs.map[&(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE)],
+            regs.get(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE),
             PMU_IDLE_COUNT_RESET
         );
         assert_eq!(
-            regs.map[&(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)],
+            regs.get(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE),
             PMU_IDLE_COUNT_RESET
         );
     }
@@ -796,5 +837,52 @@ mod tests {
         assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
         // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
         assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
+    }
+
+    #[test]
+    fn boardobjgrp_e32_header_and_pmgr_load_gpio_rpcs_match_580_rea() {
+        let mut hdr = [0u8; 16];
+        write_boardobjgrp_e32_header(&mut hdr, 0x12, 1, 0x0000_0001);
+        assert_eq!(
+            &hdr[..12],
+            &[0x01, 0xff, 0x12, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+        );
+
+        let bare = build_pmgr_load_bare_rpc();
+        assert_eq!(bare.len(), 0x10);
+        assert_eq!(bare[0], 0x00);
+        assert_eq!(bare[1], UNIT_PMGR);
+        assert_eq!(bare[2], FUNC_PMGR_LOAD_BARE);
+        assert!(bare[3..].iter().all(|&b| b == 0));
+
+        let mut gpio_rpc = [0xaau8; RPC_SIZE_PMGR_GPIO_INIT_CFG];
+        begin_pmgr_gpio_init_cfg_rpc(&mut gpio_rpc, GV100_GPIO_PIN_COUNT);
+        merge_pmgr_gpio_pin_cfg(
+            &mut gpio_rpc,
+            2,
+            PmuGpioPinCfg {
+                flags: 0x0d,
+                input_hw_enum: 0x1f,
+                output_hw_enum: 0x00,
+            },
+        );
+        // A second logical entry on the same physical pin preserves input_hw_enum while setting output_hw_enum.
+        merge_pmgr_gpio_pin_cfg(
+            &mut gpio_rpc,
+            2,
+            PmuGpioPinCfg {
+                flags: 0x0d,
+                input_hw_enum: 0x00,
+                output_hw_enum: 0x5b,
+            },
+        );
+        assert_eq!(gpio_rpc[0], 0x00);
+        assert_eq!(gpio_rpc[1], UNIT_PMGR);
+        assert_eq!(gpio_rpc[2], FUNC_PMGR_GPIO_INIT_CFG);
+        assert_eq!(gpio_rpc[0x10], 32);
+        // Pin 2 sits at 0x11 + 2 * 3 = 0x17: [flags, input_hw_enum, output_hw_enum].
+        assert_eq!(&gpio_rpc[0x17..0x1a], &[0x0d, 0x1f, 0x5b]);
+        // Unused pins stay zeroed.
+        assert_eq!(&gpio_rpc[0x11..0x17], &[0u8; 6]);
     }
 }

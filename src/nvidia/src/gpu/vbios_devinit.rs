@@ -1153,10 +1153,13 @@ impl BoardSkuQuirks {
                 | 0x15f8
                 | 0x15f9
                 | 0x1db1
+                | 0x1db3
                 | 0x1db4
                 | 0x1db5
                 | 0x1db6
+                | 0x1db7
                 | 0x1db8
+                | 0x1df6
                 | 0x1e09
                 | 0x1eb8
                 | 0x1f0b
@@ -1172,6 +1175,9 @@ impl BoardSkuQuirks {
                 | 0x2900
                 | 0x2901
         );
+        // Display-capable workstation SKUs that carry ECC-enabled InfoROM (e.g. Quadro GV100
+        // 10de:1dba; TITAN V 10de:1d81 is non-ECC and stays false).
+        let workstation_ecc_sku = matches!(pci_device_id, 0x1dba);
         Self {
             requires_pmu_devinit: is_pre_gsp,
             gsp_rm_default: boot42_arch > 0x15 && !is_gb20b,
@@ -1179,7 +1185,7 @@ impl BoardSkuQuirks {
             confidential_compute_capable: is_hopper_or_newer,
             headless_compute_sku,
             power_capping_supported: boot42_arch >= 0x11,
-            ecc_inforom_expected: headless_compute_sku,
+            ecc_inforom_expected: headless_compute_sku || workstation_ecc_sku,
         }
     }
 }
@@ -1475,7 +1481,18 @@ mod tests {
 
         // Board SKU quirks
         let v100 = BoardSkuQuirks::for_sku(0x14, 0x0, 0x1db5);
-        assert!(v100.requires_pmu_devinit && !v100.gsp_rm_default && v100.headless_compute_sku);
+        assert!(
+            v100.requires_pmu_devinit
+                && !v100.gsp_rm_default
+                && v100.headless_compute_sku
+                && v100.ecc_inforom_expected
+        );
+        let v100s = BoardSkuQuirks::for_sku(0x14, 0x0, 0x1df6);
+        assert!(v100s.headless_compute_sku && v100s.ecc_inforom_expected);
+        let quadro_gv100 = BoardSkuQuirks::for_sku(0x14, 0x0, 0x1dba);
+        assert!(!quadro_gv100.headless_compute_sku && quadro_gv100.ecc_inforom_expected);
+        let titan_v = BoardSkuQuirks::for_sku(0x14, 0x0, 0x1d81);
+        assert!(!titan_v.headless_compute_sku && !titan_v.ecc_inforom_expected);
         let h100 = BoardSkuQuirks::for_sku(0x18, 0x0, 0x2330);
         assert!(
             h100.gsp_rm_default && h100.confidential_compute_capable && h100.row_remapper_supported

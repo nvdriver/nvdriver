@@ -55,6 +55,8 @@ pub struct GpuTable {
     order: [u8; MAX_GPUS],
     /// Short GPU name populated from GSP-RM static config (stored outside `Gpu` to keep `GpuFacts` compact).
     short_names: [[u8; 64]; MAX_GPUS],
+    /// Per-GPU Fan 2.0/3.0 cooler and policy state (stored outside `Gpu` to keep `GpuFacts` compact).
+    fans: [crate::gpu::fan_cooler::FanCoolerState; MAX_GPUS],
     /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
     /// the surviving handles' union mask without needing heap/slab allocation.
     rusd_poll_dirty: [bool; MAX_GPUS],
@@ -78,6 +80,7 @@ impl GpuTable {
             gpus: [None; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
             short_names: [[0; 64]; MAX_GPUS],
+            fans: [crate::gpu::fan_cooler::FanCoolerState::new(); MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
@@ -93,12 +96,19 @@ impl GpuTable {
         }
         let slot = self.gpus.iter().position(Option::is_none).ok_or(ENOSPC)?;
         let position = self.len();
+        let is_active_gv100_fan = gpu.facts.as_ref().is_some_and(|f| {
+            crate::gpu::fan_cooler::FanCoolerState::is_active_gv100_pci_id(f.boot0, f.pci_device_id)
+        });
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
         let mut i = 0usize;
         while i < 64 {
             self.short_names[slot][i] = core::hint::black_box(0);
             i += 1;
+        }
+        self.fans[slot].clear();
+        if is_active_gv100_fan {
+            self.fans[slot].init_gv100_workstation_default();
         }
         self.rusd_poll_dirty[slot] = false;
         Ok(position)
@@ -121,6 +131,7 @@ impl GpuTable {
             self.short_names[slot][i] = core::hint::black_box(0);
             i += 1;
         }
+        self.fans[slot].clear();
         self.rusd_poll_dirty[slot] = false;
         let position = self
             .order
@@ -353,13 +364,34 @@ impl GpuTable {
             if facts.ce != super::gpu::CeState::Invalidated {
                 continue;
             }
-            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
-                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                    facts.arch(),
-                    &words,
-                )
-            }) {
-                facts.ce = super::gpu::CeState::Loaded(mapping);
+            if let Some(words) = read_words(gpu_id) {
+                let arch = facts.arch();
+                if let Some(mapping) =
+                    super::providers::kernel_ce::CeMapping::from_hardware_registers_for_arch(
+                        arch, &words,
+                    )
+                {
+                    facts.ce = super::gpu::CeState::Loaded(mapping);
+                    let observed =
+                        super::providers::kernel_ce::CeMapping::observed_word_mask_for_arch(
+                            arch, &words,
+                        );
+                    facts.ce_partial_mask =
+                        if super::providers::kernel_ce::CeMapping::observed_mask_complete_for_arch(
+                            arch, observed,
+                        ) {
+                            None
+                        } else {
+                            Some(observed)
+                        };
+                } else if let Some(fallback) =
+                    super::providers::kernel_ce::CeMapping::from_registers_for_arch(arch, &words)
+                {
+                    facts.ce = super::gpu::CeState::Loaded(fallback);
+                    facts.ce_partial_mask = Some(0);
+                } else {
+                    any_remaining = true;
+                }
             } else {
                 any_remaining = true;
             }
@@ -371,6 +403,7 @@ impl GpuTable {
     pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
         if let Some(facts) = self.facts_mut(gpu_id) {
             facts.ce = super::gpu::CeState::Invalidated;
+            facts.ce_partial_mask = None;
         }
     }
     /// Returns `true` if any registered GPU (active or parked) currently has
@@ -473,6 +506,22 @@ impl GpuTable {
             }
         }
         out
+    }
+
+    pub fn fan(&self, gpu_id: u32) -> Option<&crate::gpu::fan_cooler::FanCoolerState> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))?;
+        Some(&self.fans[slot])
+    }
+
+    pub fn fan_mut(&mut self, gpu_id: u32) -> Option<&mut crate::gpu::fan_cooler::FanCoolerState> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))?;
+        Some(&mut self.fans[slot])
     }
 
     pub fn rusd_poll_dirty(&self, gpu_id: u32) -> bool {

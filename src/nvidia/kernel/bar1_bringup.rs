@@ -1273,10 +1273,14 @@ pub(crate) fn run_runtime_hold(
         (false, Err(-5))
     };
     let mut io = Bar1Io { pages: None, ..io };
-    let retirement = if started {
-        unsafe { crate::rmapi_node::deactivate_runtime(pci) }
+    let (retirement, fan_err) = if started {
+        let out = unsafe { crate::rmapi_node::deactivate_runtime(pci) };
+        (
+            if out.engine_retired { Ok(()) } else { Err(-5) },
+            if out.fan_restored { Ok(()) } else { Err(-5) },
+        )
     } else {
-        Ok(())
+        (Ok(()), Ok(()))
     };
     let cleanup = retirement.and_then(|()| {
         release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io).map_err(|_| -5)
@@ -1288,7 +1292,7 @@ pub(crate) fn run_runtime_hold(
         state.pool.used[i] = io.pool.used[i];
     }
     let result = compose_runtime_hold_result(
-        startup,
+        startup.and(fan_err),
         cleanup,
         slots,
         slot,
