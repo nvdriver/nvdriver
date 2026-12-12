@@ -3018,7 +3018,6 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
     }
 }
 
-
 /// Q156: `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL` (`ctrl2080internal.h:1198`,
 /// stock `NV2080_CTRL_CMD_INTERNAL_BUS_SETUP_P2P_MAILBOX_LOCAL_PARAMS`, 48 B):
 /// `local2Remote @ 0`, `remote2Local @ 4`, `localP2PDomainRemoteAddr @ 8`,
@@ -7037,7 +7036,17 @@ mod q156_p2p_tests {
         assert_eq!(CMD_INTERNAL_HSHUB_PEER_CONN_CONFIG, 0x2080_0a88);
 
         let mut p = [0xffu8; 48];
-        encode_p2p_mailbox_local(&mut p, 3, 5, 0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc, 0, true).unwrap();
+        encode_p2p_mailbox_local(
+                        &mut p,
+                        3,
+                        5,
+                        0x1111_2222_3333_4444,
+                        0x5555_6666_7777_8888,
+                        0x9999_aaaa_bbbb_cccc,
+                        0,
+                        true,
+                    )
+                .unwrap();
         assert_eq!(rd32(&p, 0).unwrap(), 3);
         assert_eq!(rd32(&p, 4).unwrap(), 5);
         assert_eq!(rd64(&p, 8).unwrap(), 0x1111_2222_3333_4444);
@@ -7088,8 +7097,16 @@ mod q156_p2p_tests {
         assert_eq!(p2p_mailbox_offset(win), Some(win - 512 * 1024));
         // A segment fully below the slice does not hit it; one crossing into it does.
         assert!(!p2p_segment_hits_mailbox(win, 0, 16 * 1024 * 1024));
-        assert!(!p2p_segment_hits_mailbox(win, win - 512 * 1024 - 0x1000, 0x1000));
-        assert!(p2p_segment_hits_mailbox(win, win - 512 * 1024 - 0x1000, 0x2000));
+        assert!(!p2p_segment_hits_mailbox(
+                        win,
+                        win - 512 * 1024 - 0x1000,
+                        0x1000
+                    ));
+                assert!(p2p_segment_hits_mailbox(
+                                win,
+                                win - 512 * 1024 - 0x1000,
+                                0x2000
+                            ));
         assert!(p2p_segment_hits_mailbox(win, win - 0x1000, 0x1000));
         // A window smaller than the reservation has no slice.
         assert_eq!(p2p_mailbox_offset(256 * 1024), None);
