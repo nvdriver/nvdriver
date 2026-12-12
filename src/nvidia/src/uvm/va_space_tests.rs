@@ -196,6 +196,40 @@ impl Backend for Mock {
         }
         Ok(result)
     }
+    fn prepare_unmap_external_split(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let key = format!("prepare_unmap_external_split {token:x} {base:x} {length:x}");
+        match self.fail {
+            Some((failing, result))
+                if failing == "prepare_unmap_external_split" || failing == key =>
+            {
+                self.log.push(key);
+                Ok(result)
+            }
+            _ => Ok(status::OK),
+        }
+    }
+    fn prepare_external_replace_tables(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let key = format!("prepare_external_replace_tables {token:x} {base:x} {length:x}");
+        match self.fail {
+            Some((failing, result))
+                if failing == "prepare_external_replace_tables" || failing == key =>
+            {
+                self.log.push(key);
+                Ok(result)
+            }
+            _ => Ok(status::OK),
+        }
+    }
     fn unmap_external(
         &mut self,
         token: u64,
@@ -206,7 +240,11 @@ impl Backend for Mock {
             "unmap_external",
             format!("unmap_external {token:x} {base:x} {length:x}"),
         );
-        if let Some(tree) = self.tree(token) {
+        // NO_MEMORY: a boundary split had no memory and nothing was unmapped; any other status:
+        // the PTEs went, only the TLB invalidate was not confirmed
+        if result != status::NO_MEMORY
+            && let Some(tree) = self.tree(token)
+        {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
         }
@@ -386,8 +424,30 @@ impl Backend for Mock {
         ))
     }
     fn managed_unmap_gpu(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
-        self.log
-            .push(format!("managed_unmap_gpu {token:x} {base:x} {length:x}"));
+        let st = self.step(
+            "managed_unmap_gpu",
+            format!("managed_unmap_gpu {token:x} {base:x} {length:x}"),
+        );
+        if st != status::OK {
+            return Err(Unavailable("mock managed_unmap_gpu failure"));
+        }
+        if let Some(tree) = self.tree(token) {
+            let unmap_end = base.saturating_add(length);
+            let mut next = Vec::with_capacity(tree.mapped.len());
+            for &(start, end) in &tree.mapped {
+                if end <= base || start >= unmap_end {
+                    next.push((start, end));
+                } else {
+                    if start < base {
+                        next.push((start, base));
+                    }
+                    if end > unmap_end {
+                        next.push((unmap_end, end));
+                    }
+                }
+            }
+            tree.mapped = next;
+        }
         Ok(())
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -4194,6 +4254,55 @@ fn set_range_group_matches_580_layout_and_non_migratable_migration() {
     );
     assert_eq!(rg_at(&file, 0x5000_0000), 0);
     assert_eq!(rg_at(&file, 0x5002_0000), 0);
+
+    // 7. If migrating/unmapping for a non-migratable range group fails (e.g., managed_unmap_gpu
+    //    split OOM or managed_prefetch_gpu failure), membership is NOT committed and a retry
+    //    succeeds cleanly.
+    mock.fail = Some(("managed_unmap_gpu", status::NO_MEMORY));
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5002_0000);
+    put64(&mut set_rg, 16, 0x2_0000);
+    assert!(file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg,
+            MmTarget::NotUvm
+        )
+        .is_err());
+    assert_eq!(rg_at(&file, 0x5002_0000), 0);
+
+    mock.fail = Some(("managed_prefetch_gpu", status::NO_MEMORY));
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5000_0000);
+    put64(&mut set_rg, 16, 0x2_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(rg_at(&file, 0x5000_0000), 0);
+
+    mock.fail = None;
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, 0x5000_0000);
+    put64(&mut set_rg, 16, 0x4_0000);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg
+        ),
+        0
+    );
+    assert_eq!(rg_at(&file, 0x5000_0000), rg_id);
+    assert_eq!(rg_at(&file, 0x5002_0000), rg_id);
 }
 
 #[test]
@@ -4555,6 +4664,176 @@ fn a_partial_unmap_trims_and_splits_only_this_gpus_mappings() {
     );
     assert_eq!(mock.taken().len(), 4);
     assert!(checked_maps(&file).is_empty());
+}
+
+/// On split OOM during a partial unmap or overlapping external map, `NO_MEMORY` propagates
+/// through `Backend::unmap_external` and the ioctl status path while existing translations
+/// and `ExternalMap` bookkeeping remain untouched.
+#[test]
+fn partial_unmap_split_oom_returns_no_memory_and_keeps_bookkeeping() {
+    let (mut file, mut mock) = ready();
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    let map_len = 512 * PAGE_SIZE; // 2 MiB
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            map_len
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, map_len, &attrs, 1), 0);
+    mock.taken();
+
+    mock.fail = Some(("unmap_external", status::NO_MEMORY));
+    for (unmap_base, unmap_len) in [
+        (base + 5 * PAGE_SIZE, PAGE_SIZE),       // hole in middle
+        (base + map_len - PAGE_SIZE, PAGE_SIZE), // trim right tail
+        (base, PAGE_SIZE),                       // trim left head
+    ] {
+        assert_eq!(
+            unmap_external(&mut file, &mut mock, unmap_base, unmap_len, &UUID_A),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(checked_maps(&file), [(0, base, base + map_len - 1, 0)]);
+        assert_eq!(mock.mapped(0x101), [(base, base + map_len)]);
+    }
+
+    // Overlapping map_external_allocation also propagates NO_MEMORY without falsely claiming
+    // bookkeeping table exhaustion.
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base + 5 * PAGE_SIZE,
+            PAGE_SIZE,
+            &attrs,
+            1
+        ),
+        status::NO_MEMORY.0
+    );
+    assert!(!mock.taken().iter().any(|msg| msg.contains("table full")));
+    assert_eq!(checked_maps(&file), [(0, base, base + map_len - 1, 0)]);
+    assert_eq!(mock.mapped(0x101), [(base, base + map_len)]);
+
+    // Once allocation succeeds again, the partial unmap splits the bookkeeping cleanly.
+    mock.fail = None;
+    assert_eq!(
+        unmap_external(
+            &mut file,
+            &mut mock,
+            base + 5 * PAGE_SIZE,
+            PAGE_SIZE,
+            &UUID_A
+        ),
+        0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + 5 * PAGE_SIZE - 1, 0),
+            (0, base + 6 * PAGE_SIZE, base + map_len - 1, 6 * PAGE_SIZE),
+        ]
+    );
+}
+
+/// An external replacement spanning multiple existing mappings prepares all boundary splits
+/// before unmapping any earlier mapping, so a later split OOM leaves all old mappings intact.
+#[test]
+fn external_replacement_spanning_multiple_maps_split_oom_preserves_all_old_maps() {
+    let (mut file, mut mock) = ready();
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    let page_2m = 512 * PAGE_SIZE;
+    let total = 4 * page_2m;
+    let first_end = base + page_2m - 1;
+    let second_base = base + page_2m;
+    let third_base = base + 2 * page_2m;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            total
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, page_2m, &attrs, 1), 0);
+    assert_eq!(
+        map(&mut file, &mut mock, second_base, page_2m, &attrs, 1),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, third_base, page_2m, &attrs, 1), 0);
+    mock.taken();
+
+    // Replacement overlaps the tail of the 1st, all of the 2nd, and the head of the 3rd mapping.
+    let rep_base = base + PAGE_SIZE;
+    let rep_len = 2 * page_2m;
+    // Inject split OOM on the 3rd (tail) mapping: earlier mappings must NOT be unmapped/dropped.
+    mock.fail = Some((
+        "prepare_unmap_external_split 101 200400000 1000",
+        status::NO_MEMORY,
+    ));
+    assert_eq!(
+        map(&mut file, &mut mock, rep_base, rep_len, &attrs, 1),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, first_end, 0),
+            (0, second_base, third_base - 1, 0),
+            (0, third_base, third_base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(
+        mock.mapped(0x101),
+        [
+            (base, second_base),
+            (second_base, third_base),
+            (third_base, third_base + page_2m),
+        ]
+    );
+    assert!(!mock
+        .taken()
+        .iter()
+        .any(|msg| msg.starts_with("unmap_external")));
+
+    // Once split succeeds, the spanning replacement installs cleanly.
+    mock.fail = None;
+    assert_eq!(map(&mut file, &mut mock, rep_base, rep_len, &attrs, 1), 0);
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, rep_base - 1, 0),
+            (0, rep_base, rep_base + rep_len - 1, 0),
+            (0, rep_base + rep_len, third_base + page_2m - 1, PAGE_SIZE),
+        ]
+    );
+
+    // Replacing a whole mapping when small-table preflight OOMs must keep the old mapping intact.
+    mock.taken();
+    mock.fail = Some(("prepare_external_replace_tables", status::NO_MEMORY));
+    assert_eq!(
+        map(&mut file, &mut mock, rep_base, rep_len, &attrs, 1),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, rep_base - 1, 0),
+            (0, rep_base, rep_base + rep_len - 1, 0),
+            (0, rep_base + rep_len, third_base + page_2m - 1, PAGE_SIZE),
+        ]
+    );
+    assert!(!mock
+        .taken()
+        .iter()
+        .any(|msg| msg.starts_with("unmap_external")));
 }
 
 /// Neighbours that end at `base - 1` or start at `end + 1` are not touched, a one-page
@@ -5659,4 +5938,860 @@ fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error(
     );
     let log_free = mock.taken();
     assert!(log_free.iter().any(|e| e == "quarantine_va_space 101 true"));
+}
+
+mod policy_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct PolicySpy {
+        changes: Vec<(u64, u64, ManagedPolicy)>,
+        prefetches: Vec<(u64, u64)>,
+    }
+
+    impl Backend for PolicySpy {
+        fn retain_gpu(
+            &mut self,
+            _uuid: &[u8; 16],
+            _rm: &RmUserObject,
+        ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
+            Ok(Ok(GpuProperties {
+                id: 0,
+                uuid: UUID_A,
+                numa_enabled: false,
+                numa_node_id: -1,
+                va_bits: 49,
+                max_channel_va: 1u64 << 48,
+                plc_supported: false,
+                page_sizes: 0x20_1000,
+                scoped_atomics_supported: true,
+                replayable_faults_supported: true,
+            }))
+        }
+        fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn create_gpu_va_space(
+            &mut self,
+            _gpu: u8,
+            _rm: &RmUserObject,
+        ) -> Result<Result<u64, NvStatus>, Unavailable> {
+            Ok(Ok(1))
+        }
+        fn set_page_directory(&mut self, _gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn destroy_gpu_va_space(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn hold_gpu_va_space(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn keep_gpu_va_space(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn map_external(
+            &mut self,
+            _gpu_va_space: u64,
+            _memory: &RmUserObject,
+            _base: u64,
+            _length: u64,
+            _offset: u64,
+            _attributes: &MappingAttributes,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn unmap_external(
+            &mut self,
+            _gpu_va_space: u64,
+            _base: u64,
+            _length: u64,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn retain_channel(
+            &mut self,
+            _gpu_va_space: u64,
+            _channel: &RmUserObject,
+        ) -> Result<Result<ChannelInfo, NvStatus>, Unavailable> {
+            Err(Unavailable("unused"))
+        }
+        fn map_channel_resource(
+            &mut self,
+            _gpu_va_space: u64,
+            _resource: &ChannelResource,
+            _va: u64,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn unmap_channel_resource(
+            &mut self,
+            _gpu_va_space: u64,
+            _va: u64,
+            _size: u64,
+        ) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn bind_channel(
+            &mut self,
+            _channel: u64,
+            _bindings: &[(u32, u64)],
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn stop_channel(
+            &mut self,
+            _channel: u64,
+            _immediate: bool,
+        ) -> Result<ChannelStop, Unavailable> {
+            Ok(ChannelStop::Stopped)
+        }
+        fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn semaphore_pool_alloc(
+            &mut self,
+            _base: u64,
+            _length: u64,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn semaphore_pool_map_kernel(
+            &mut self,
+            _base: u64,
+            _gpu: u8,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn semaphore_pool_map_user(
+            &mut self,
+            _base: u64,
+            _gpu_va_space: u64,
+            _protection: Protection,
+            _cacheable: bool,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn semaphore_pool_unmap_user(
+            &mut self,
+            _base: u64,
+            _gpu_va_space: u64,
+        ) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn semaphore_pool_map_cpu(&mut self, _base: u64) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn semaphore_pool_free(&mut self, _base: u64) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn map_sked_reflected(
+            &mut self,
+            _gpu_va_space: u64,
+            _base: u64,
+            _length: u64,
+        ) -> Result<NvStatus, Unavailable> {
+            Ok(status::OK)
+        }
+        fn unmap_sked_reflected(
+            &mut self,
+            _gpu_va_space: u64,
+            _base: u64,
+            _length: u64,
+        ) -> Result<(), Unavailable> {
+            Ok(())
+        }
+        fn managed_prefetch_gpu(
+            &mut self,
+            _gpu_va_space: u64,
+            base: u64,
+            length: u64,
+        ) -> Result<NvStatus, Unavailable> {
+            self.prefetches.push((base, length));
+            Ok(status::OK)
+        }
+        fn managed_policy_changed(&mut self, base: u64, length: u64, policy: &ManagedPolicy) {
+            self.changes.push((base, length, *policy));
+        }
+    }
+
+    fn run_policy_ioctl(
+        file: &mut File<16, 4>,
+        spy: &mut PolicySpy,
+        cmd: u32,
+        block: &mut [u8],
+    ) -> u32 {
+        assert_eq!(
+            file.ioctl(&ENV, spy, cmd, block, MmTarget::NotUvm).unwrap(),
+            0
+        );
+        let off = ioctl::route_of(cmd).unwrap().status;
+        u32::from_le_bytes(block[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn noop_policy_ioctls_skip_backend_notification_while_real_transitions_notify() {
+        let mut spy = PolicySpy::default();
+        let mut file = File::<16, 4>::open();
+
+        let mut init = vec![0u8; 0x10];
+        assert_eq!(
+            run_policy_ioctl(&mut file, &mut spy, ioctl::UVM_INITIALIZE, &mut init),
+            0
+        );
+
+        let mut reg_gpu = vec![0u8; 0x28];
+        reg_gpu[..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_policy_ioctl(&mut file, &mut spy, ioctl::UVM_REGISTER_GPU, &mut reg_gpu),
+            0
+        );
+
+        let mut reg_va = vec![0u8; 0x20];
+        reg_va[..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_REGISTER_GPU_VASPACE,
+                &mut reg_va
+            ),
+            0
+        );
+
+        // Create three separate managed ranges; middle range [0x2_0000_0000, +128K) is tested.
+        for base in [0x1_0000_0000u64, 0x2_0000_0000, 0x3_0000_0000] {
+            let vma = Vma {
+                start: base,
+                end: base + 0x2_0000,
+                offset: base,
+                shared_rw: true,
+                same_mm: true,
+            };
+            assert_eq!(file.mmap(&ENV, &mut spy, &vma).unwrap(), 0);
+        }
+        spy.changes.clear();
+
+        let base = 0x2_0000_0000u64;
+        let len = 0x2_0000u64;
+
+        // 1. UVM_UNSET_PREFERRED_LOCATION (0x2b) on default range is a no-op -> 0 notifications.
+        let mut unset_pref = vec![0u8; 0x18];
+        put64(&mut unset_pref, 0, base);
+        put64(&mut unset_pref, 8, len);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_UNSET_PREFERRED_LOCATION,
+                &mut unset_pref
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+
+        // 2. UVM_UNSET_ACCESSED_BY (0x2f) for GPU/CPU when bit is clear is a no-op -> 0 notifications.
+        let mut accessed = vec![0u8; 0x28];
+        put64(&mut accessed, 0, base);
+        put64(&mut accessed, 8, len);
+        accessed[16..32].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_UNSET_ACCESSED_BY,
+                &mut accessed
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+        assert!(spy.prefetches.is_empty());
+
+        // 3. UVM_DISABLE_READ_DUPLICATION (0x2d): Unset -> Disabled notifies once; repeat is a no-op!
+        let mut read_dup = vec![0u8; 0x18];
+        put64(&mut read_dup, 0, base);
+        put64(&mut read_dup, 8, len);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_DISABLE_READ_DUPLICATION,
+                &mut read_dup
+            ),
+            0
+        );
+        assert_eq!(spy.changes.len(), 1);
+        assert_eq!(spy.changes[0].0, base);
+        assert_eq!(spy.changes[0].1, len);
+        assert_eq!(
+            spy.changes[0].2.read_duplication,
+            ReadDuplicationPolicy::Disabled
+        );
+
+        spy.changes.clear();
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_DISABLE_READ_DUPLICATION,
+                &mut read_dup
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+
+        // Enable (Disabled -> Enabled) notifies once; repeat Enable is a no-op.
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_ENABLE_READ_DUPLICATION,
+                &mut read_dup
+            ),
+            0
+        );
+        assert_eq!(spy.changes.len(), 1);
+        assert_eq!(
+            spy.changes[0].2.read_duplication,
+            ReadDuplicationPolicy::Enabled
+        );
+        spy.changes.clear();
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_ENABLE_READ_DUPLICATION,
+                &mut read_dup
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+
+        // 4. Real 0x2a -> 0x2b transition on sub-range [+0, +64K) notifies once per transition, then no-op.
+        let mut set_pref = vec![0u8; 0x28];
+        put64(&mut set_pref, 0, base);
+        put64(&mut set_pref, 8, 0x1_0000);
+        set_pref[16..32].copy_from_slice(&UUID_A);
+        put32(&mut set_pref, 32, (-1i32) as u32);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_SET_PREFERRED_LOCATION,
+                &mut set_pref
+            ),
+            0
+        );
+        assert_eq!(spy.changes.len(), 1);
+        assert_eq!(spy.changes[0].0, base);
+        assert_eq!(spy.changes[0].1, 0x1_0000);
+        assert_eq!(
+            spy.changes[0].2.preferred_location,
+            Some(ProcessorId::Gpu(0))
+        );
+        spy.changes.clear();
+
+        // Repeat identical 0x2a -> no notification.
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_SET_PREFERRED_LOCATION,
+                &mut set_pref
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+
+        // Unset over whole 128K -> only the 64K sub-range with preferred_location=Some notifies!
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_UNSET_PREFERRED_LOCATION,
+                &mut unset_pref
+            ),
+            0
+        );
+        assert_eq!(spy.changes.len(), 1);
+        assert_eq!(spy.changes[0].0, base);
+        assert_eq!(spy.changes[0].1, 0x1_0000);
+        assert_eq!(spy.changes[0].2.preferred_location, None);
+        assert_eq!(spy.changes[0].2.preferred_nid, -1);
+
+        // 5. Real 0x2e -> 0x2f transition on whole 128K (two split 64K sub-ranges) notifies once per change.
+        spy.changes.clear();
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_SET_ACCESSED_BY,
+                &mut accessed
+            ),
+            0
+        );
+        assert_eq!(spy.changes.len(), 2);
+        assert!(spy
+            .changes
+            .iter()
+            .all(|(_, _, p)| p.is_accessed_by(ProcessorId::Gpu(0))));
+        spy.changes.clear();
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_UNSET_ACCESSED_BY,
+                &mut accessed
+            ),
+            0
+        );
+        assert_eq!(spy.changes.len(), 2);
+        assert!(spy
+            .changes
+            .iter()
+            .all(|(_, _, p)| !p.is_accessed_by(ProcessorId::Gpu(0))));
+        spy.changes.clear();
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_UNSET_ACCESSED_BY,
+                &mut accessed
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+
+        // 6. Repeat 4 KiB UVM_SET_ACCESSED_BY inside a larger already-accessed range (read_duplication
+        // Disabled or Unset) must NOT prefetch/remap the enclosing range past the requested `end`.
+        let mut disable_dup = vec![0u8; 0x18];
+        put64(&mut disable_dup, 0, base);
+        put64(&mut disable_dup, 8, len);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_DISABLE_READ_DUPLICATION,
+                &mut disable_dup
+            ),
+            0
+        );
+        spy.prefetches.clear();
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_SET_ACCESSED_BY,
+                &mut accessed
+            ),
+            0
+        );
+        assert_eq!(spy.prefetches.len(), 2);
+        spy.prefetches.clear();
+        spy.changes.clear();
+
+        // Now repeat SET_ACCESSED_BY for only the first 4 KiB of the 64 KiB sub-range [base, base + 0x1_0000).
+        let mut accessed_4k = vec![0u8; 0x28];
+        put64(&mut accessed_4k, 0, base);
+        put64(&mut accessed_4k, 8, PAGE_SIZE);
+        accessed_4k[16..32].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_policy_ioctl(
+                &mut file,
+                &mut spy,
+                ioctl::UVM_SET_ACCESSED_BY,
+                &mut accessed_4k
+            ),
+            0
+        );
+        assert!(spy.changes.is_empty());
+        assert!(spy.prefetches.is_empty());
+    }
+}
+
+fn run_uvm_ioctl<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    cmd: u32,
+    block: &mut [u8],
+) -> u32 {
+    assert_eq!(
+        file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm)
+            .unwrap(),
+        0
+    );
+    let off = ioctl::route_of(cmd).unwrap().status;
+    u32::from_le_bytes(block[off..off + 4].try_into().unwrap())
+}
+
+/// Multi-GPU `UVM_DISCARD` with `UVM_DISCARD_FLAGS_UNMAP=1` (and CPU-preferred non-migratable
+/// `UVM_SET_RANGE_GROUP`) must continue revoking translations across all remaining GPUs when an
+/// earlier GPU's partial 2 MiB managed-unmap split fails, and then return the first revocation
+/// error cleanly.
+#[test]
+fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+    let base = 0x5000_0000u64;
+    let len_2m = 0x20_0000u64;
+    let vma = Vma {
+        start: base,
+        end: base + len_2m,
+        offset: base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    assert_eq!(mock.mapped(0x101), vec![(base, base + len_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + len_2m)]);
+    mock.taken();
+
+    // 1. UVM_DISCARD(flags=1) on the first 4 KiB: GPU 0 (0x101) fails partial 2 MiB split,
+    //    but GPU 1 (0x102) must still have its 4 KiB translation revoked while returning Err.
+    mock.fail = Some(("managed_unmap_gpu 101 50000000 1000", status::NO_MEMORY));
+    let mut discard = vec![0u8; 0x20];
+    put64(&mut discard, 0, base);
+    put64(&mut discard, 8, PAGE_SIZE);
+    put64(&mut discard, 16, 1); // UVM_DISCARD_FLAGS_UNMAP
+    assert!(file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_DISCARD,
+            &mut discard,
+            MmTarget::NotUvm
+        )
+        .is_err());
+    assert_eq!(
+        mock.taken(),
+        vec![
+            "managed_unmap_gpu 101 50000000 1000",
+            "managed_unmap_gpu 102 50000000 1000",
+        ]
+    );
+    // GPU 0 retained its unsplit 2 MiB range; GPU 1's [base, base + 4K) is revoked.
+    assert_eq!(mock.mapped(0x101), vec![(base, base + len_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base + PAGE_SIZE, base + len_2m)]);
+
+    // 2. Non-migratable CPU-preferred UVM_SET_RANGE_GROUP over the second 4 KiB page:
+    //    GPU 0 fails split, GPU 1 is still revoked, and range_group_id stays uncommitted (0).
+    mock.fail = None;
+    let mut create_rg = vec![0u8; 0x10];
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_RANGE_GROUP,
+            &mut create_rg
+        ),
+        0
+    );
+    let rg_id = u64::from_le_bytes(create_rg[0..8].try_into().unwrap());
+    let mut prevent = vec![0u8; 0x110];
+    put64(&mut prevent, 0, rg_id);
+    put64(&mut prevent, 0x100, 1);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS,
+            &mut prevent
+        ),
+        0
+    );
+    let page1 = base + PAGE_SIZE;
+    let mut set_pref = vec![0u8; 0x28];
+    put64(&mut set_pref, 0, page1);
+    put64(&mut set_pref, 8, PAGE_SIZE);
+    set_pref[16..32].copy_from_slice(&CPU_UUID);
+    put32(&mut set_pref, 32, (-1i32) as u32);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut set_pref
+        ),
+        0
+    );
+    mock.taken();
+
+    mock.fail = Some(("managed_unmap_gpu 101 50001000 1000", status::NO_MEMORY));
+    let mut set_rg = vec![0u8; 0x20];
+    put64(&mut set_rg, 0, rg_id);
+    put64(&mut set_rg, 8, page1);
+    put64(&mut set_rg, 16, PAGE_SIZE);
+    assert!(file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_SET_RANGE_GROUP,
+            &mut set_rg,
+            MmTarget::NotUvm
+        )
+        .is_err());
+    assert_eq!(
+        mock.taken(),
+        vec![
+            "managed_unmap_gpu 101 50001000 1000",
+            "managed_unmap_gpu 102 50001000 1000",
+        ]
+    );
+    assert_eq!(
+        mock.mapped(0x102),
+        vec![(base + 2 * PAGE_SIZE, base + len_2m)]
+    );
+    let committed_rg = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .find(|r| r.start == page1)
+        .map(|r| match r.kind {
+            RangeKind::Managed { policy, .. } => policy.range_group_id,
+            _ => u64::MAX,
+        });
+    assert_eq!(committed_rg, Some(0));
+}
+
+/// Multi-GPU external replacement must prepare required splits and small tables across ALL
+/// target GPUs before unmapping or replacing ANY GPU's existing mapping. If GPU 1 fails
+/// preparation with `NO_MEMORY`, GPU 0's existing translation stays completely intact.
+#[test]
+fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+    let base = 0x2_0000_0000u64;
+    let page_2m = 0x20_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            page_2m
+        ),
+        0
+    );
+    let both = [attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, page_2m, &both, 2), 0);
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+    mock.taken();
+
+    // 1. Whole-range replacement: GPU 1 (0x102) fails prepare_external_replace_tables with
+    //    NO_MEMORY -> ZERO unmap_external / map_external calls on GPU 0 or GPU 1!
+    mock.fail = Some((
+        "prepare_external_replace_tables 102 200000000 200000",
+        status::NO_MEMORY,
+    ));
+    assert_eq!(
+        map(&mut file, &mut mock, base, page_2m, &both, 2),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+    let log = mock.taken();
+    assert!(
+        !log.iter()
+            .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+        "unexpected mutation on multi-GPU preflight failure: {log:?}"
+    );
+
+    // 2. Interior hole-punch replacement: GPU 1 (0x102) fails prepare_unmap_external_split
+    //    with NO_MEMORY -> GPU 0's existing mapping remains completely untouched!
+    let hole_base = base + PAGE_SIZE;
+    let hole_len = PAGE_SIZE;
+    mock.fail = Some((
+        "prepare_unmap_external_split 102 200001000 1000",
+        status::NO_MEMORY,
+    ));
+    assert_eq!(
+        map(&mut file, &mut mock, hole_base, hole_len, &both, 2),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+    let log = mock.taken();
+    assert!(
+        !log.iter()
+            .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+        "unexpected mutation on hole-punch preflight failure: {log:?}"
+    );
+
+    // 3. Once OOM clears, retrying the multi-GPU replacement succeeds on both GPUs.
+    mock.fail = None;
+    assert_eq!(map(&mut file, &mut mock, base, page_2m, &both, 2), 0);
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+
+    // 4. Repeated GPU entry in a multi-GPU call (`[A, B, B]` where B starts unmapped): Phase 2
+    //    must NOT re-run `prepare_external_replace_tables` on the repeated entry (which maps the
+    //    exact same `(base, length, offset, memory)` into tables already installed by B's first
+    //    entry), so an injected OOM on `prepare_external_replace_tables` for B cannot tear down A.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base, page_2m, &UUID_B),
+        0
+    );
+    mock.taken();
+    let repeated = [
+        attributes(&UUID_A, [0; 5]),
+        attributes(&UUID_B, [0; 5]),
+        attributes(&UUID_B, [1, 0, 0, 0, 0]),
+    ];
+    mock.fail = Some((
+        "prepare_external_replace_tables 102 200000000 200000",
+        status::NO_MEMORY,
+    ));
+    assert_eq!(map(&mut file, &mut mock, base, page_2m, &repeated, 3), 0);
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+}
+
+/// Verifies that every opcode in `nv_rs_uvm_cmd_needs_rm_lock == false`
+/// (`0x2a`, `0x2b`, `0x2c`, `0x2d`, `0x2f`, `0x48`) is strictly host VA-space metadata and
+/// invokes zero RM, GPU, or page-table backend methods (only `managed_policy_changed`, which is
+/// a no-op on `KernelUvmBackend`).
+#[test]
+fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
+    let (mut file, mut mock) = ready();
+    let base = 0x6000_0000u64;
+    let len = 0x2_0000u64;
+    let vma = Vma {
+        start: base,
+        end: base + len,
+        offset: base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    mock.taken();
+
+    // 0x2a UVM_SET_PREFERRED_LOCATION
+    let mut set_pref = vec![0u8; 0x28];
+    put64(&mut set_pref, 0, base);
+    put64(&mut set_pref, 8, len);
+    set_pref[16..32].copy_from_slice(&UUID_A);
+    put32(&mut set_pref, 32, (-1i32) as u32);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut set_pref
+        ),
+        0
+    );
+
+    // 0x2b UVM_UNSET_PREFERRED_LOCATION
+    let mut unset_pref = vec![0u8; 0x18];
+    put64(&mut unset_pref, 0, base);
+    put64(&mut unset_pref, 8, len);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &mut unset_pref
+        ),
+        0
+    );
+
+    // 0x2c UVM_ENABLE_READ_DUPLICATION
+    let mut rd = vec![0u8; 0x18];
+    put64(&mut rd, 0, base);
+    put64(&mut rd, 8, len);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut rd
+        ),
+        0
+    );
+
+    // 0x2d UVM_DISABLE_READ_DUPLICATION
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_DISABLE_READ_DUPLICATION,
+            &mut rd
+        ),
+        0
+    );
+
+    // 0x2f UVM_UNSET_ACCESSED_BY
+    let mut unset_acc = vec![0u8; 0x28];
+    put64(&mut unset_acc, 0, base);
+    put64(&mut unset_acc, 8, len);
+    unset_acc[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNSET_ACCESSED_BY,
+            &mut unset_acc
+        ),
+        0
+    );
+
+    // 0x48 UVM_VALIDATE_VA_RANGE
+    let mut validate = vec![0u8; 0x18];
+    put64(&mut validate, 0, base);
+    put64(&mut validate, 8, len);
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_VALIDATE_VA_RANGE,
+            &mut validate
+        ),
+        0
+    );
+
+    // None of the 6 RM-lock-free opcodes may touch ANY Backend RM/GPU/PT operation!
+    assert!(
+        mock.taken().is_empty(),
+        "RM-lock-free UVM opcodes must never invoke RM/GPU backend methods"
+    );
 }

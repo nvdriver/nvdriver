@@ -299,8 +299,35 @@ pub trait Backend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable>;
+    /// Pre-splits any huge/large page-table entries covering the partial boundaries of the exact
+    /// interval `[base, base + length)` so an immediate `unmap_external` of that exact interval
+    /// (with no intervening mapping changes) cannot fail on split OOM. Preparing a larger aligned
+    /// span does not split interior huge PTEs; callers removing multiple subranges must prepare
+    /// each exact subrange before removing any mappings.
+    fn prepare_unmap_external_split(
+        &mut self,
+        _gpu_va_space: u64,
+        _base: u64,
+        _length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+    /// Pre-allocates 4 KiB small tables for existing large/huge page-table entries covering
+    /// `[base, base + length)` before an external mapping replacement clears the old translations,
+    /// so installing non-promotable 4 KiB replacement PTEs cannot fail on small-table OOM after
+    /// removing the old mapping.
+    fn prepare_external_replace_tables(
+        &mut self,
+        _gpu_va_space: u64,
+        _base: u64,
+        _length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
-    /// Returns a non-OK status when PTE removal ran but its TLB invalidate was not confirmed.
+    /// Returns [`status::NO_MEMORY`], with nothing of `[base, base + length)` unmapped, when a
+    /// page-table split for a partial boundary had no memory; any other non-OK status means
+    /// PTE removal ran but its TLB invalidate was not confirmed.
     fn unmap_external(
         &mut self,
         gpu_va_space: u64,
@@ -445,6 +472,8 @@ pub trait Backend {
     ) -> Result<QuarantineOutcome, Unavailable> {
         Ok(QuarantineOutcome::Confirmed)
     }
+    /// Notifies the backend when a managed range's policy actually changes.
+    fn managed_policy_changed(&mut self, _base: u64, _length: u64, _policy: &ManagedPolicy) {}
 }
 
 /// Outcome of [`Backend::quarantine_uninvalidated_va_space`].
@@ -792,6 +821,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// Unmaps through `token` (none: forget only) and drops `gpu`'s mappings inside
     /// `[base, end]`, in address order. Returns the first non-OK unmap status when any
     /// mapping's TLB invalidate could not be confirmed, after clearing remaining entries.
+    /// A [`status::NO_MEMORY`] from [`Backend::unmap_external`] (a boundary split had no memory
+    /// and nothing of that mapping was unmapped) stops the walk instead: the entries already
+    /// unmapped are dropped, the rest stay, and `NO_MEMORY` is returned after quarantining the
+    /// GPU VA space if an earlier mapping's TLB invalidate was not confirmed.
     fn unmap_maps_within(
         &mut self,
         backend: &mut impl Backend,
@@ -812,6 +845,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         return Err(error);
                     }
                 };
+                if st == status::NO_MEMORY {
+                    self.remove_maps(first, index);
+                    if unconfirmed != status::OK {
+                        self.quarantine_gpu_va_space(backend, gpu, Some(token))?;
+                    }
+                    return Ok(st);
+                }
                 if st != status::OK && unconfirmed == status::OK {
                     unconfirmed = st;
                 }
@@ -1089,15 +1129,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Ok(st);
         }
-        for range in self.ranges[..self.range_count].iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.range_group_id = group_id;
-                }
-            }
-        }
         // Non-migratable range group: migrate overlapping managed ranges to their preferred
-        // location (`uvm_range_group.c:359-367`).
+        // location (`uvm_range_group.c:359-367`) before committing membership so a migration
+        // or split-unmap failure never leaves `range_group_id` updated.
         if !migratable {
             for i in 0..self.range_count {
                 let Some(range) = self.ranges[i] else {
@@ -1133,11 +1167,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         }
                     }
                     ProcessorId::Cpu => {
-                        for gpu in self.gpus.iter().flatten() {
-                            if let Some(token) = gpu.va_space {
-                                backend.managed_unmap_gpu(token, start, len)?;
-                            }
-                        }
+                        Self::managed_unmap_all_gpus(&self.gpus, backend, start, len)?;
                         true
                     }
                 };
@@ -1147,6 +1177,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             policy.last_prefetch = Some(pref);
                         }
                     }
+                }
+            }
+        }
+        for range in self.ranges[..self.range_count].iter_mut().flatten() {
+            if range.start >= base && range.end <= end {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    policy.range_group_id = group_id;
                 }
             }
         }
@@ -1460,7 +1497,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index, keep)?;
             }
         }
-        let _ = self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?;
+        // NO_MEMORY: a boundary split had no memory and the remaining mappings stay; any other
+        // non-OK status is an unconfirmed invalidate of a tree that teardown retires anyway.
+        if self.unmap_maps_within(backend, gpu, (!keep).then_some(token), 0, u64::MAX)?
+            == status::NO_MEMORY
+        {
+            return Err(Unavailable(
+                "failed to unmap external mappings during GPU VA space teardown",
+            ));
+        }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
@@ -1544,6 +1589,41 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if !covered {
             return Ok(status::INVALID_ADDRESS);
         }
+        // Phase 1 (multi-GPU only; single-GPU prepares inside `unmap_external_in_range` without an
+        // extra `map_lower` lookup): preflight boundary splits and small-table allocations for any
+        // existing overlapping mappings across ALL target GPUs before mutating any GPU's mappings,
+        // so a split/table NO_MEMORY on a later GPU leaves every earlier GPU's existing mapping
+        // intact.
+        if count > 1 {
+            let mut prepared_gpus = 0u32;
+            for index in 0..count as usize {
+                let attributes =
+                    MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+                if mapping_type_invalid(attributes.mapping_type)
+                    || caching_type_invalid(attributes.caching_type)
+                    || kind_type_invalid(&attributes)
+                {
+                    break;
+                }
+                let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                    break;
+                };
+                if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
+                    break;
+                }
+                if !can_address(environment, &gpu, base, length) {
+                    break;
+                }
+                if (prepared_gpus >> gpu.id) & 1 == 0 {
+                    let st =
+                        self.prepare_external_replace_for_gpu(backend, gpu.id, token, base, end)?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    prepared_gpus |= 1 << gpu.id;
+                }
+            }
+        }
         let mut mapped = 0u32;
         let mut result = status::OK;
         for index in 0..count as usize {
@@ -1568,13 +1648,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::OUT_OF_RANGE;
                 break;
             }
+            // For multi-GPU calls, Phase 1 already prepared boundary splits and replacement small
+            // tables for every target GPU. A repeated entry for the same GPU overwrites the exact
+            // same `(base, length, offset, memory)` window and reuses the tables just installed by
+            // its first entry, so it never needs another replacement-table preflight mid-request.
+            let already_prepared = count > 1;
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
-            let split_status = self.unmap_external_in_range(backend, gpu.id, token, base, end)?;
+            let split_status = self.unmap_external_in_range(
+                backend,
+                gpu.id,
+                token,
+                base,
+                end,
+                !already_prepared,
+                already_prepared,
+            )?;
             if split_status != status::OK {
-                if split_status == status::NO_MEMORY {
-                    backend.external_map_table_full(gpu.id);
-                }
                 result = split_status;
                 break;
             }
@@ -1610,7 +1700,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    if self.unmap_maps_within(backend, gpu, token, base, end)? != status::OK {
+                    let st = self.unmap_maps_within(backend, gpu, token, base, end)?;
+                    if st != status::OK && st != status::NO_MEMORY {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
                 }
@@ -1660,9 +1751,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
                     let token = self.gpu_va_space(gpu);
-                    if self.unmap_maps_within(backend, gpu, token, range.start, range.end)?
-                        != status::OK
-                    {
+                    let st = self.unmap_maps_within(backend, gpu, token, range.start, range.end)?;
+                    if st == status::NO_MEMORY {
+                        return Ok(st);
+                    }
+                    if st != status::OK {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
                 }
@@ -1709,11 +1802,65 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(result)
     }
 
-    /// `uvm_unmap_external_in_range` + `uvm_ext_gpu_map_split` (`uvm_map_external.c`):
-    /// unmaps `[base, end]` (inclusive) for `gpu_id`, trimming or splitting any existing
-    /// external mapping that partially overlaps `[base, end]`.
-    fn unmap_external_in_range(
-        &mut self,
+    /// Prepares any boundary page-table splits (and, when `for_replace` is set, small-table
+    /// pre-allocations for existing overlapping mappings) across `self.maps[first..last]`
+    /// overlapping `[base, end]` before any `unmap_external` or `maps` mutation runs.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_unmap_external_in_range(
+        &self,
+        backend: &mut impl Backend,
+        token: u64,
+        first: usize,
+        last: usize,
+        base: u64,
+        end: u64,
+        for_replace: bool,
+    ) -> Result<NvStatus, Unavailable> {
+        let mut prepare_subrange = |sub_base: u64, sub_len: u64| -> Result<NvStatus, Unavailable> {
+            let st = backend.prepare_unmap_external_split(token, sub_base, sub_len)?;
+            if st != status::OK {
+                return Ok(st);
+            }
+            if for_replace {
+                let st = backend.prepare_external_replace_tables(token, sub_base, sub_len)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+            }
+            Ok(status::OK)
+        };
+        let head = self.maps[first];
+        let mut whole = first;
+        if head.start < base {
+            let st = prepare_subrange(base, head.end - base + 1)?;
+            if st != status::OK {
+                return Ok(st);
+            }
+            whole += 1;
+        }
+        let tail = self.maps[last - 1];
+        let trim_tail = tail.end > end && last > whole;
+        let whole_end = if trim_tail { last - 1 } else { last };
+        for map in &self.maps[whole..whole_end] {
+            let st = prepare_subrange(map.start, map.end - map.start + 1)?;
+            if st != status::OK {
+                return Ok(st);
+            }
+        }
+        if trim_tail {
+            let st = prepare_subrange(tail.start, end - tail.start + 1)?;
+            if st != status::OK {
+                return Ok(st);
+            }
+        }
+        Ok(status::OK)
+    }
+
+    /// Prepares boundary page-table splits and small-table pre-allocations for any existing
+    /// external mappings of `gpu_id` overlapping `[base, end]` without mutating `self.maps`
+    /// or clearing any existing translations.
+    fn prepare_external_replace_for_gpu(
+        &self,
         backend: &mut impl Backend,
         gpu_id: u8,
         token: u64,
@@ -1731,11 +1878,56 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         let head = self.maps[first];
         if head.start < base && head.end > end {
+            let sub_len = end - base + 1;
+            let st = backend.prepare_unmap_external_split(token, base, sub_len)?;
+            if st != status::OK {
+                return Ok(st);
+            }
+            return backend.prepare_external_replace_tables(token, base, sub_len);
+        }
+        self.prepare_unmap_external_in_range(backend, token, first, last, base, end, true)
+    }
+
+    /// `uvm_unmap_external_in_range` + `uvm_ext_gpu_map_split` (`uvm_map_external.c`):
+    /// unmaps `[base, end]` (inclusive) for `gpu_id`, trimming or splitting any existing
+    /// external mapping that partially overlaps `[base, end]`.
+    #[allow(clippy::too_many_arguments)]
+    fn unmap_external_in_range(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu_id: u8,
+        token: u64,
+        base: u64,
+        end: u64,
+        for_replace: bool,
+        already_prepared: bool,
+    ) -> Result<NvStatus, Unavailable> {
+        let first = self.map_lower(gpu_id, base);
+        let mut last = first;
+        while last < self.map_count && self.maps[last].gpu == gpu_id && self.maps[last].start <= end
+        {
+            last += 1;
+        }
+        if first == last {
+            return Ok(status::OK);
+        }
+        let head = self.maps[first];
+        if head.start < base && head.end > end {
             // Hole punched in the middle: keep [head.start, base - 1] and [end + 1, head.end].
             if self.map_count == R {
+                backend.external_map_table_full(gpu_id);
                 return Ok(status::NO_MEMORY);
             }
+            if for_replace && !already_prepared {
+                let st = backend.prepare_external_replace_tables(token, base, end - base + 1)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+            }
             let st = backend.unmap_external(token, base, end - base + 1)?;
+            if st == status::NO_MEMORY {
+                return Ok(st);
+            }
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,
@@ -1751,14 +1943,29 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             return Ok(st);
         }
+        if !already_prepared {
+            let st = self.prepare_unmap_external_in_range(
+                backend,
+                token,
+                first,
+                last,
+                base,
+                end,
+                for_replace,
+            )?;
+            if st != status::OK {
+                return Ok(st);
+            }
+        }
         let mut whole = first;
         let mut unconfirmed = status::OK;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
             let st = backend.unmap_external(token, base, head.end - base + 1)?;
-            if st != status::OK && unconfirmed == status::OK {
-                unconfirmed = st;
+            if st == status::NO_MEMORY {
+                return Ok(st);
             }
+            unconfirmed = st;
             self.maps[first].end = base - 1;
             whole += 1;
         }
@@ -1766,12 +1973,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
         let st = self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
+        if st == status::NO_MEMORY {
+            // `unmap_maps_within` quarantined for its own unconfirmed invalidates; this covers the head trim's
+            if unconfirmed != status::OK {
+                self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+            }
+            return Ok(st);
+        }
         if st != status::OK && unconfirmed == status::OK {
             unconfirmed = st;
         }
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
             let st = backend.unmap_external(token, tail.start, end - tail.start + 1)?;
+            if st == status::NO_MEMORY {
+                if unconfirmed != status::OK {
+                    self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+                }
+                return Ok(st);
+            }
             if st != status::OK && unconfirmed == status::OK {
                 unconfirmed = st;
             }
@@ -1811,7 +2031,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
             return Ok(status::INVALID_DEVICE);
         };
-        self.unmap_external_in_range(backend, gpu.id, token, base, end)
+        self.unmap_external_in_range(backend, gpu.id, token, base, end, false, false)
     }
 
     /// `uvm_api_validate_va_range`.
@@ -2461,9 +2681,42 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(())
     }
 
+    /// Walks sorted `RangeKind::Managed` entries inside `[base, end]` starting at `range_lower(base)`,
+    /// notifying `backend.managed_policy_changed` only for ranges whose policy actually changed.
+    fn update_managed_policy_span(
+        &mut self,
+        backend: &mut impl Backend,
+        base: u64,
+        end: u64,
+        mut mutate: impl FnMut(&mut ManagedPolicy) -> bool,
+    ) {
+        let first = self.range_lower(base);
+        for range in self.ranges[first..self.range_count].iter_mut().flatten() {
+            if range.start > end {
+                break;
+            }
+            if range.start >= base {
+                if let RangeKind::Managed { policy, .. } = &mut range.kind {
+                    if mutate(policy) {
+                        backend.managed_policy_changed(
+                            range.start,
+                            range.end - range.start + 1,
+                            policy,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// `uvm_api_set_preferred_location` (`uvm_policy.c:322-454`).
     #[inline(never)]
-    fn set_preferred_location(&mut self, environment: &Environment, block: &[u8]) -> NvStatus {
+    fn set_preferred_location(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
@@ -2491,43 +2744,50 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }) {
             return st;
         }
-        for range in self.ranges[..self.range_count].iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.preferred_location = Some(loc);
-                    policy.preferred_nid = pref_nid;
-                }
+        self.update_managed_policy_span(backend, base, end, |policy| {
+            if policy.preferred_location == Some(loc) && policy.preferred_nid == pref_nid {
+                return false;
             }
-        }
+            policy.preferred_location = Some(loc);
+            policy.preferred_nid = pref_nid;
+            true
+        });
         status::OK
     }
 
     /// `uvm_api_unset_preferred_location` (`uvm_policy.c:456-501`).
     #[inline(never)]
-    fn unset_preferred_location(&mut self, block: &[u8]) -> NvStatus {
+    fn unset_preferred_location(&mut self, backend: &mut impl Backend, block: &[u8]) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         if !self.is_managed_range(base, length) {
             return status::INVALID_ADDRESS;
         }
         let end = base + length - 1;
-        if let Err(st) = self.split_managed_span(base, end, |p| p.preferred_location.is_some()) {
+        if let Err(st) = self.split_managed_span(base, end, |p| {
+            p.preferred_location.is_some() || p.preferred_nid != -1
+        }) {
             return st;
         }
-        for range in self.ranges[..self.range_count].iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.preferred_location = None;
-                    policy.preferred_nid = -1;
-                }
+        self.update_managed_policy_span(backend, base, end, |policy| {
+            if policy.preferred_location.is_none() && policy.preferred_nid == -1 {
+                return false;
             }
-        }
+            policy.preferred_location = None;
+            policy.preferred_nid = -1;
+            true
+        });
         status::OK
     }
 
     /// `uvm_api_enable_read_duplication` / `uvm_api_disable_read_duplication` (`uvm_policy.c:863-961`).
     #[inline(never)]
-    fn set_read_duplication(&mut self, block: &[u8], enable: bool) -> NvStatus {
+    fn set_read_duplication(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+        enable: bool,
+    ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         if !self.is_managed_range(base, length) {
@@ -2542,13 +2802,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Err(st) = self.split_managed_span(base, end, |p| p.read_duplication != new_policy) {
             return st;
         }
-        for range in self.ranges[..self.range_count].iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.read_duplication = new_policy;
-                }
+        self.update_managed_policy_span(backend, base, end, |policy| {
+            if policy.read_duplication == new_policy {
+                return false;
             }
-        }
+            policy.read_duplication = new_policy;
+            true
+        });
         status::OK
     }
 
@@ -2583,14 +2843,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Ok(st);
         }
-        for range in self.ranges[..self.range_count].iter_mut().flatten() {
+        let first = self.range_lower(base);
+        for range in self.ranges[first..self.range_count].iter_mut().flatten() {
+            if range.start > end {
+                break;
+            }
             if range.start < base || range.end > end {
                 continue;
             }
             let RangeKind::Managed { policy, .. } = &mut range.kind else {
                 continue;
             };
-            policy.set_accessed_by(target, set_bit);
+            if policy.is_accessed_by(target) != set_bit {
+                policy.set_accessed_by(target, set_bit);
+                backend.managed_policy_changed(range.start, range.end - range.start + 1, policy);
+            }
             let read_dup = policy.read_duplication == ReadDuplicationPolicy::Enabled;
             // uvm_va_block_set_accessed_by: read duplication takes precedence over SetAccessedBy.
             if set_bit && !read_dup {
@@ -2607,6 +2874,32 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         Ok(status::OK)
+    }
+
+    /// Unmaps managed range `[base, base + length)` across every GPU with a registered VA space,
+    /// continuing through all remaining GPUs if an earlier GPU fails (for example, on a partial
+    /// huge-PTE split OOM) so later GPUs do not retain stale 4 KiB translations, and returns the
+    /// first revocation error encountered.
+    fn managed_unmap_all_gpus(
+        gpus: &[Option<Gpu>],
+        backend: &mut impl Backend,
+        base: u64,
+        length: u64,
+    ) -> Result<(), Unavailable> {
+        let mut first_err: Option<Unavailable> = None;
+        for gpu in gpus.iter().flatten() {
+            if let Some(token) = gpu.va_space {
+                if let Err(err) = backend.managed_unmap_gpu(token, base, length) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// `uvm_api_migrate` (`uvm_migrate.c:878-1101`).
@@ -2673,11 +2966,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(st);
                 }
             } else {
-                for gpu in self.gpus.iter().flatten() {
-                    if let Some(token) = gpu.va_space {
-                        backend.managed_unmap_gpu(token, base, length)?;
-                    }
-                }
+                Self::managed_unmap_all_gpus(&self.gpus, backend, base, length)?;
             }
             for range in self.ranges[..self.range_count].iter_mut().flatten() {
                 if range.start <= end && base <= range.end {
@@ -2736,11 +3025,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(st);
                 }
             } else {
-                for gpu in self.gpus.iter().flatten() {
-                    if let Some(token) = gpu.va_space {
-                        backend.managed_unmap_gpu(token, range.start, length)?;
-                    }
-                }
+                Self::managed_unmap_all_gpus(&self.gpus, backend, range.start, length)?;
             }
             policy.last_prefetch = Some(dest_proc);
         }
@@ -3419,10 +3704,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
             ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
-            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(block, true),
-            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(block, false),
-            ioctl::UVM_SET_PREFERRED_LOCATION => self.set_preferred_location(environment, block),
-            ioctl::UVM_UNSET_PREFERRED_LOCATION => self.unset_preferred_location(block),
+            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, true),
+            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, false),
+            ioctl::UVM_SET_PREFERRED_LOCATION => {
+                self.set_preferred_location(environment, backend, block)
+            }
+            ioctl::UVM_UNSET_PREFERRED_LOCATION => self.unset_preferred_location(backend, block),
             ioctl::UVM_SET_ACCESSED_BY => {
                 self.set_accessed_by(environment, backend, block, true)?
             }
@@ -3438,11 +3725,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     status::INVALID_ARGUMENT
                 } else if self.is_managed_range(base, length) {
                     if flags == 1 {
-                        for gpu in self.gpus.iter().flatten() {
-                            if let Some(token) = gpu.va_space {
-                                backend.managed_unmap_gpu(token, base, length)?;
-                            }
-                        }
+                        Self::managed_unmap_all_gpus(&self.gpus, backend, base, length)?;
                     }
                     status::OK
                 } else {
