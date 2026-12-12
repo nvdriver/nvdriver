@@ -25,6 +25,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
+    fn nv_rs_acpi_nvpcf_dsm(rev: u32, subfunc: u32, data: *mut u8, size: *mut u16) -> u32;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -271,6 +272,16 @@ impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
+    }
+
+    /// `acpi_power_adapter.c`: `\_SB.NPCF._DSM`, argument 3 and the reply in `data[..*size]`.
+    fn nvpcf_dsm(&mut self, rev: u32, subfunc: u32, data: &mut [u8], size: &mut u16) -> NvStatus {
+        if usize::from(*size) > data.len() {
+            return status::INVALID_ARGUMENT;
+        }
+        // SAFETY: `data` holds `*size` writable bytes for the call; the adapter writes at most
+        // `*size` bytes back and stores the reply's length in `*size`.
+        NvStatus(unsafe { nv_rs_acpi_nvpcf_dsm(rev, subfunc, data.as_mut_ptr(), size) })
     }
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of

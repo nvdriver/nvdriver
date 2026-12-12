@@ -2779,6 +2779,8 @@ pub struct GpuFacts {
     /// `PDB_PROP_GPU_IS_MOBILE` (GPU+0x94c, the MOBILE bit of `NV0000_CTRL_GPU_ID_INFO`): `bIsMobile` of the GSP-RM
     /// static config (`kgspInitRm`).
     pub mobile: bool,
+    /// `pGpu->acpi.dsm[]` of the two NVPCF functions: what `0x13b` may ask the firmware.
+    pub nvpcf_dsm: crate::rmapi::nvpcf::DsmCache,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -3052,6 +3054,7 @@ impl GpuFacts {
             live_ecc_base_sbe: [core::hint::black_box(0); 16],
             live_ecc_base_dbe: [core::hint::black_box(0); 16],
             props: GpuProps::new(),
+            nvpcf_dsm: crate::rmapi::nvpcf::DsmCache::new(),
         }
     }
     /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register

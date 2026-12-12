@@ -18,6 +18,7 @@ use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
 use crate::rmapi::gpu::{Bound, CeState, DmaMapRecord, GpuClasses, Kind};
 use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
+use crate::rmapi::nvpcf;
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
@@ -310,6 +311,8 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
     pending_post_dma_record: Option<crate::rmapi::gpu::DmaMapRecord>,
     /// Saved transactional VA-table slot for `pending_post_dma_record`.
     pending_post_dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
+    /// The firmware tables of `0x13b` (`nvpcf`), here so none is built on the stack.
+    nvpcf_scratch: [u8; nvpcf::SCRATCH_SIZE],
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -436,6 +439,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_nice: GpuNiceTable::new(),
             pending_post_dma_record: None,
             pending_post_dma_va_slot: None,
+            nvpcf_scratch: [0; nvpcf::SCRATCH_SIZE],
         }
     }
 
@@ -4886,6 +4890,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        // Before `store` borrows the node: the NVPCF `_DSM` cache `0x13b` answers from.
+        let nvpcf_cache =
+            if request.object == request.client && request.cmd == nvpcf::CMD_GET_POWER_MODE_INFO {
+                self.nvpcf_cache(os, caller, request, params)
+            } else {
+                None
+            };
         #[cfg(test)]
         let store = self
             .test_version_store
@@ -4907,6 +4918,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     | CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD
             ) {
                 return self.handle_os_unix_fd_control(os, engine, caller, request, params);
+            }
+            // `0x13b` asks the system firmware through ACPI: the client objects get the node's OS services and
+            // the NVPCF `_DSM` cache of the GPU `gpuId` names.
+            if request.cmd == nvpcf::CMD_GET_POWER_MODE_INFO {
+                return self.server.control_with_version(
+                    caller,
+                    request,
+                    params,
+                    &self.gpus,
+                    &mut nvpcf::Client {
+                        acpi: os,
+                        cache: nvpcf_cache,
+                        with_1x: crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc,
+                        scratch: &mut self.nvpcf_scratch,
+                    },
+                    writes,
+                    store,
+                    neg_slice,
+                );
             }
             // Commands of the client object read the GPU table and no object state; the id info's IN_USE bit
             // (`gpuIsInUse`, the same in 580 and 615) of the GPU asked for (`gpuId`, +0 in both) comes from the
@@ -4958,6 +4988,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 caller, request, params, &NoSystem, &mut bound, writes, store, neg_slice,
             )
         }
+    }
+
+    /// The NVPCF `_DSM` cache of the attached GPU that `gpuId` (+4) names, probed at its first use
+    /// (stock probes at GPU load, `_acpiDsmSupportedFuncCacheInit`); `None` when no attached GPU has
+    /// that id (`gpumgrGetGpuFromId` fails) or the server will refuse the request anyway.
+    #[inline(never)]
+    fn nvpcf_cache(
+        &mut self,
+        os: &mut dyn OsMemory,
+        caller: &Caller,
+        request: &Control,
+        params: &[u8],
+    ) -> Option<nvpcf::DsmCache> {
+        if !matches!(
+            self.server.control_plan(caller, request),
+            ControlPlan::Copy(_)
+        ) || params.len() != nvpcf::PARAMS_SIZE
+        {
+            return None;
+        }
+        let gpu_id = nvpcf::gpu_id(params);
+        if !(0..client::MAX_GPUS)
+            .map_while(|index| self.gpus.attached(index))
+            .any(|gpu| gpu.gpu_id == gpu_id)
+        {
+            return None;
+        }
+        if let Some(facts) = self.gpus.facts_mut(gpu_id) {
+            facts.nvpcf_dsm.probe(os);
+            return Some(facts.nvpcf_dsm);
+        }
+        // An attached GPU without its facts yet: the same answers, probed for this call alone.
+        let mut cache = nvpcf::DsmCache::new();
+        cache.probe(os);
+        Some(cache)
     }
 
     /// `NV2080_CTRL_CMD_GPU_GET_PIDS` (`0x2080_018d`) and `NV2080_CTRL_CMD_GPU_GET_PID_INFO`
