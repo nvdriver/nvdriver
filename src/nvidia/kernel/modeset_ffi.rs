@@ -675,6 +675,8 @@ pub unsafe extern "C" fn nv_rs_modeset_retire_gpu(gpu_id: u32) -> bool {
         if reg_mut().in_use(gpu_id) {
             return false;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::evo_display::unregister_pre_gsp_display(gpu_id);
         reg_mut().unregister_gpu(gpu_id);
         true
     }
@@ -1096,6 +1098,10 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(status) = crate::evo_display::try_handle_nv0073_ctrl(cmd, buf) {
+            return Some(status);
+        }
         disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
     }
 }

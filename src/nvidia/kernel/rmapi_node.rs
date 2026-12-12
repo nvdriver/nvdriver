@@ -4813,7 +4813,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
         let mut power_limits = None;
+        let mut legacy_boot0 = 0u32;
+        let mut legacy_opt_display = 1u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            legacy_boot0 = facts.boot0;
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
@@ -4822,6 +4825,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let _ = nv_rs_pci_read32(pci, off, &mut v);
                 v
             };
+            legacy_opt_display = facts.display_fuse.map_or_else(|| rd(0x21c04), |d| d.fuse);
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
                 if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -5131,6 +5135,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_pdev_cookie,
             legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
+        );
+        crate::modeset_ffi::configure_live_display(legacy_boot0, legacy_opt_display);
+        crate::evo_display::configure_pre_gsp_display(
+            gpu_id,
+            pci,
+            legacy_boot0,
+            legacy_opt_display,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
