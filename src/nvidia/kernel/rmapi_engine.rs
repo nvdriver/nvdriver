@@ -10438,15 +10438,15 @@ impl LiveEnginePool {
     #[inline(never)]
     pub(crate) fn retire_removed_pci(
         &mut self,
-        gpu_id: u32,
-        mut drain_dma: impl FnMut(*mut c_void) -> bool,
+        pci: *mut c_void,
+        mut drain_dma: impl FnMut(u32, *mut c_void) -> bool,
     ) -> bool {
         let mut drained = true;
         for engine in &mut self.engines {
-            if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
+            if engine.removing_pci != pci {
                 continue;
             }
-            if !drain_dma(engine.removing_pci) {
+            if !drain_dma(engine.gpu_id, pci) {
                 drained = false;
                 continue;
             }
@@ -13359,9 +13359,9 @@ mod tests {
 
         assert!(!pool.defer_pci_removal(gpu, 2, mock.pci()));
         assert!(pool.defer_pci_removal(gpu, 1, mock.pci()));
-        assert!(!pool.retire_removed_pci(gpu, |_| false));
+        assert!(!pool.retire_removed_pci(mock.pci(), |_, _| false));
         assert!(pool.engines[0].deferred_bar1.is_some());
-        assert!(pool.retire_removed_pci(gpu, |pci| pci == mock.pci()));
+        assert!(pool.retire_removed_pci(mock.pci(), |gpu_id, pci| gpu_id == gpu && pci == mock.pci()));
         assert!(pool.engines[0].deferred_bar1.is_none());
         assert!(!pool.has_retained_recovery(gpu));
         assert!(mock.with(|m| m.vram.is_empty() && m.tlb_commands.is_empty() && m.bus_flushes == 0));
@@ -16086,7 +16086,8 @@ mod tests {
         assert!(pool.engines[0].has_pascal_userd_bar1());
         assert!(!pool.defer_pci_removal(gpu_id, 2, original.pci()));
         assert!(pool.defer_pci_removal(gpu_id, 1, original.pci()));
-        assert!(!pool.retire_removed_pci(gpu_id, |pci| {
+        assert!(!pool.retire_removed_pci(original.pci(), |id, pci| {
+            assert_eq!(id, gpu_id);
             assert_eq!(pci, original.pci());
             false
         }));
@@ -16097,7 +16098,7 @@ mod tests {
         let replacement = MockPraminGuard::install();
         assert_eq!(replacement.pci(), old_pci);
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Err(-16));
-        assert!(pool.retire_removed_pci(gpu_id, |pci| pci == old_pci));
+        assert!(pool.retire_removed_pci(old_pci, |id, pci| id == gpu_id && pci == old_pci));
         assert!(pool.uvm_lifetime_retired(lifetime));
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
@@ -22637,7 +22638,7 @@ mod tests {
         assert!(!pool.deactivate_gpu(GPU_A));
         assert!(pool.has_retained_recovery(GPU_A));
         assert!(pool.defer_pci_removal(GPU_A, 1, mock.pci()));
-        assert!(pool.retire_removed_pci(GPU_A, |_| true));
+        assert!(pool.retire_removed_pci(mock.pci(), |id, pci| id == GPU_A && pci == mock.pci()));
         assert_eq!(
             pool.activate(
                 GPU_B,

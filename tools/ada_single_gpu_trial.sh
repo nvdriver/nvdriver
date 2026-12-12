@@ -78,6 +78,7 @@ export LC_ALL
 
 SELF=$(readlink -f "$0")
 REPO=$(cd "$(dirname "$SELF")/.." && pwd)
+. "$REPO/tools/dma_retention_module.sh"
 
 NV_VER=580.178.04
 RUN_NAME=NVIDIA-Linux-x86_64-$NV_VER.run
@@ -99,7 +100,7 @@ GSP_FW_DST=$FW_ROOT/nvidia/$NV_VER/gsp_ga10x.bin
 BOOT_FW_DIR=$FW_ROOT/nvidia/ad102/gsp
 USER_LIBS="libcuda libnvidia-ml libnvidia-ptxjitcompiler libnvidia-nvvm libnvidia-gpucomp"
 BLACKLIST_REQUIRED="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau"
-CONFLICTING_MODULES="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau nvidia_rs"
+CONFLICTING_MODULES="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau nvidia_rs nvidia_rs_dma_retention"
 TAINT_STOP_MASK=$(( 16 | 128 | 16384 ))   # M (machine check), D (oops/die), L (soft lockup)
 INSMOD_ARGS="runtime_engines=1 enable_resizable_bar=0 ga10x_gsp=1 gsp_abi=580"
 GSP_RM=${GSP_RM:-580}
@@ -488,10 +489,11 @@ prepare() {
     offline_gate
     # a build that was cut off (crash, power loss, OOM) leaves half-written objects make takes as up to date:
     # always start from a clean tree, and never reuse the module copy of an earlier run
-    rm -f "$PREP/nvidia_rs.ko"
+    rm -f "$PREP/nvidia_rs.ko" "$PREP/nvidia_rs_dma_retention.ko"
     (cd "$REPO" && make clean) >> "$PREP/build.log" 2>&1 || log "WARN: make clean failed (see $PREP/build.log); building anyway"
     (cd "$REPO" && make modules) >> "$PREP/build.log" 2>&1 || die "build failed, see $PREP/build.log"
-    cp -f "$REPO/kernel-open/nvidia_rs.ko" "$PREP/nvidia_rs.ko" || die "copy of nvidia_rs.ko failed"
+    cp -f "$REPO/kernel-open/nvidia_rs.ko" "$REPO/kernel-open/nvidia_rs_dma_retention.ko" "$PREP/" \
+        || die "copy of nvidia_rs modules failed"
     [ "$(modinfo -F vermagic "$PREP/nvidia_rs.ko" | cut -d' ' -f1)" = "$krel" ] \
         || die "nvidia_rs.ko was not built for the running kernel $krel"
 
@@ -612,6 +614,7 @@ prepare() {
         echo "BDF=$bdf"
         echo "DEVID=$devid"
         echo "KO_SHA256=$(sha_of "$PREP/nvidia_rs.ko")"
+        echo "RETENTION_KO_SHA256=$(sha_of "$PREP/nvidia_rs_dma_retention.ko")"
         echo "GIT_REV=$(git -C "$REPO" describe --always --dirty --abbrev=12)"
         echo "PREPARED=$(date -Iseconds)"
         # the driver the reference results were recorded on: a run is compared only with its own release's
@@ -944,7 +947,7 @@ run() {
     # sysrq restart clears /run anyway. The path is fixed now, so the trap does not depend on the local's scope.
     # shellcheck disable=SC2064
     trap "rm -rf -- '$stage'" EXIT
-    cp "$CONF" "$stage/config" && cp "$PREP/nvidia_rs.ko" "$stage/nvidia_rs.ko" \
+    cp "$CONF" "$stage/config" && cp "$PREP/nvidia_rs.ko" "$PREP/nvidia_rs_dma_retention.ko" "$stage/" \
         || die "cannot copy the prepared config and module into $stage"
     CONF=$stage/config
     KO=$stage/nvidia_rs.ko
@@ -952,6 +955,8 @@ run() {
     krel=$(cfg KREL); BDF=$(cfg BDF); ko_sha=$(cfg KO_SHA256)
     [ "$(uname -r)" = "$krel" ] || die "running kernel $(uname -r), prepared for $krel"
     sha_ok "$KO" "$ko_sha" || die "$PREP/nvidia_rs.ko does not match the prepared config (changed since prepare?)"
+    sha_ok "$stage/nvidia_rs_dma_retention.ko" "$(cfg RETENTION_KO_SHA256)" \
+        || die "$PREP/nvidia_rs_dma_retention.ko does not match the prepared config"
     # AGENTS.md 1.4: no hardware work without a passed offline gate for the revision the module was built from
     case "$(cfg OFFLINE_GATE)" in
         "passed $(cfg GATE_KEY)") ;;
@@ -1065,6 +1070,8 @@ EOF
     command -v lspci > /dev/null && timeout -k 10 30 lspci -vv -s "$BDF" > "$RUN/lspci-before.txt" 2>&1
     dmesg > "$RUN/dmesg-before.txt" 2>&1
 
+    acquire_dma_retention_lock || die_disarmed "nvdriver activation is busy; not starting"
+
     # From here on the screen is dark, so any interrupt ends in the restart path.
     trap 'finish "interrupted"' INT TERM
     # The firmware console draws into BAR1 of this GPU; stop it before the driver owns BAR1.
@@ -1085,7 +1092,13 @@ EOF
     sync
 
     # shellcheck disable=SC2086
-    step insmod "$B_INSMOD" insmod "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
+    step insmod "$B_INSMOD" bash -c '
+        retention=$1
+        shift
+        insmod "$retention" && insmod "$@"
+    ' bash "$stage/nvidia_rs_dma_retention.ko" \
+        "$KO" "${EXTRA_ARGS[@]}" $INSMOD_ARGS "pci_target=$BDF"
+    exec 8<&-
     gate "insmod"
     [ "$STEP_RC" -eq 0 ] || finish "insmod failed (rc $STEP_RC)"
     for f in /sys/module/nvidia_rs/parameters/*; do echo "${f##*/}=$(cat "$f" 2>/dev/null)"; done > "$RUN/params.txt"

@@ -1881,13 +1881,17 @@ pub mod hs_regs {
 pub trait HsFalconIo {
     fn rd(&mut self, addr: u32) -> u32;
     fn wr(&mut self, addr: u32, value: u32);
+    fn wr_dma_cmd(&mut self, addr: u32, value: u32) -> core::result::Result<(), u32> {
+        self.wr(addr, value);
+        Ok(())
+    }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> core::result::Result<(), u32>;
     /// `kgspWaitForProcessorSuspend_HAL(..., NV_FALSE)`: `MAILBOX0 & 0x80000000` without processing RPCs.
     fn wait_processor_suspend(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnReset_HAL`
     fn falcon_reset(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnStartCpu_HAL`
-    fn start_cpu(&mut self);
+    fn start_cpu(&mut self) -> core::result::Result<(), u32>;
     /// `kflcnWaitForHalt_HAL(GPU_TIMEOUT_DEFAULT, 0)`
     fn wait_for_halt(&mut self) -> core::result::Result<(), u32>;
     /// `kgspExecuteCoreResume_HAL` (`kgspExecuteCoreResume_TU102`)
@@ -1920,7 +1924,7 @@ fn hs_dma_transfer(
         io.poll(DMATRFCMD, DMATRFCMD_FULL, 0)?;
         io.wr(DMATRFMOFFS, dest & 0x00ff_ffff);
         io.wr(DMATRFFBOFFS, mem_off);
-        io.wr(DMATRFCMD, cmd);
+        io.wr_dma_cmd(DMATRFCMD, cmd)?;
         done += BLK;
         dest = dest.wrapping_add(BLK);
         mem_off = mem_off.wrapping_add(BLK);
@@ -1985,7 +1989,7 @@ pub fn exec_hs_binary(
     io.wr(MOD_SEL, 1); // ALGO RSA3K
     io.wr(MAILBOX0, ERR_BINARY_NOT_STARTED);
     io.wr(BOOTVEC, p.ucode_imem_va);
-    io.start_cpu();
+    io.start_cpu()?;
     io.wait_for_halt()?;
     io.core_resume()
 }

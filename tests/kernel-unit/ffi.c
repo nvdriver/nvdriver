@@ -7,11 +7,15 @@
 #include <unistd.h>
 
 #include "linux/types.h"
+#include <string.h>
 
 struct nv_rs_irq_ops;
+struct nv_rs_pci;
+struct nv_rs_ga10x_pci_info;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local u64 clock_offset_ns;
 
 size_t nv_rs_gpu_registry_lock(void)
 {
@@ -31,8 +35,10 @@ u64 nv_rs_clock_monotonic_ns(void)
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
-    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec + clock_offset_ns;
 }
+
+void fixture_set_clock_offset_ns(u64 offset) { clock_offset_ns = offset; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
@@ -67,10 +73,19 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
-void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
+static u64 ga100_hbm_skip_count;
+u64 fixture_ga100_hbm_skip_count(void) { return ga100_hbm_skip_count; }
+void nv_rs_ga10x_note(void *pci, const uint8_t *text, u64 a, u64 b, u64 c, u64 d)
+{
+    (void)pci; (void)a; (void)b; (void)c; (void)d;
+    if (strcmp((const char *)text, "GA100 HBM tuning skipped: recovery record unavailable (gpu, NDIV)") == 0)
+        ga100_hbm_skip_count++;
+}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
+void nv_rs_gsp_radix3_abandon_pci(void *) {}
+void nv_rs_gsp_radix3_free(void *) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
@@ -78,6 +93,14 @@ void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
+static u32 display_retry_delay;
+void nv_rs_rmapi_display_clears_later(u32 delay_ms) { display_retry_delay = delay_ms; }
+u32 fixture_take_display_retry_delay(void)
+{
+    u32 delay = display_retry_delay;
+    display_retry_delay = 0;
+    return delay;
+}
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 
 struct nv_rs_fast_nonstall_entry {
@@ -264,11 +287,18 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
+int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out)
+{
+    (void)pci;
+    (void)out;
+    return -ENODEV;
+}
+UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_fill_acpi_sysinfo, struct nv_rs_pci *, uint8_t *, u32)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_disable_ecc, void)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_dyn_bar1_p2p, void)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_unpriv_profiling, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_link_caps, void *, u32 *, u32 *, u32 *, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
@@ -344,8 +374,12 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_semsurf_event_post, u64, u32, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_semsurf_event_release, u64)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_semsurf_event_reserve, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_node_trylock, void)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)

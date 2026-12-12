@@ -97,7 +97,7 @@ mokutil --sb-state
 > **Important:** Require a working `mokutil --sb-state` before running `./install.sh`. If `mokutil` is missing or fails, **stop and install `mokutil` first** — `./install.sh` relies on `mokutil` to detect Secure Boot and treats a failed check as Secure Boot disabled (skipping signing, so the kernel will reject the unsigned modules).
 
 - **If Secure Boot is disabled:** skip to Step 4.
-- **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs `nvidia_rs.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
+- **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs both `nvidia_rs.ko` and `nvidia_rs_dma_retention.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
   - **Ubuntu / Debian:**
     ```sh
     sudo update-secureboot-policy --new-key
@@ -123,6 +123,12 @@ mokutil --sb-state
 
   Reboot, choose **Enroll MOK** in the blue MokManager screen, and then continue to Step 4.
 
+For a manual load on a kernel that requires signatures, sign both built modules with your enrolled MOK before running the quick loader.
+
+```sh
+sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko kernel-open/nvidia_rs_dma_retention.ko
+```
+
 ---
 
 ## Step 4 — Build & Install
@@ -134,7 +140,7 @@ mokutil --sb-state
 ```
 
 What `./install.sh` does automatically:
-1. Builds `nvidia_rs.ko` (plus `nvidia_rs_drm.ko`, `nvidia_rs_modeset.ko`, `nvidia_rs_peermem.ko`, and the optional UVM/modeset compatibility bridges) and runs the static kernel-hygiene audit (`tools/check_kernel_module.py`).
+1. Builds `nvidia_rs.ko` (plus `nvidia_rs_dma_retention.ko`, `nvidia_rs_drm.ko`, `nvidia_rs_modeset.ko`, `nvidia_rs_peermem.ko`, and the optional UVM/modeset compatibility bridges) and runs the static kernel-hygiene audit (`tools/check_kernel_module.py`).
 2. Signs the modules if Secure Boot is enabled.
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
@@ -145,8 +151,83 @@ What `./install.sh` does automatically:
 |---|---|---|
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
-| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
+| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `nvidia_rs` load. Explicit values override saved module options. With the default `CONFIGURE_MODPROBE=1`, the installer also writes these values to `/etc/modprobe.d/nvdriver.conf` for later boots. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
+| `ALLOW_MODPROBE_INSTALL_BYPASS=1` | `CONFIGURE_MODPROBE=0 ALLOW_MODPROBE_INSTALL_BYPASS=1 ./install.sh` | Bypass a saved `modprobe install` rule for the immediate `nvidia_rs` load. A matching site rule stops the installer unless you set this option. With `CONFIGURE_MODPROBE=0`, immediate activation follows the installer's saved rule in `nvdriver.conf` unless you opt into the bypass. |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
+
+The installer refuses site `softdep` rules that match `nvidia_rs` or `nvidia_rs_dma_retention`
+before teardown, including with `CONFIGURE_MODPROBE=0`.
+
+The DMA retention module releases a translated-DMA claim after confirmed PCI disconnect,
+verified DMA drain on reprobe, or verified PCIe function-level reset, while its original DMA
+configuration is available. The root-only `retained_dma_flr` parameter accepts the PCI address
+of the function that may reset during reprobe if DMA drain fails. After FLR, the driver checks
+configuration space and BAR0 and verifies DMA drain. An empty value disables resets. To persist
+the setting across loads, add an option in a dedicated file under `/etc/modprobe.d/`.
+
+```conf
+options nvidia_rs_dma_retention retained_dma_flr=0000:01:00.0
+```
+
+Use the address of the function you intend to allow to reset. Rollback restores the captured
+policy while it restores the module pair.
+
+If Linux cannot restore the original DMA operations, IOMMU domain, or DMA range map, the
+retention module refuses cleanup and keeps the DMA backing, PCI reference, BAR0 reservation,
+and module pinned. Reboot the host to release the claim in that case. A confirmed disconnect
+or reset establishes DMA quiescence. Freeing the allocations also requires their original
+DMA configuration.
+
+#### Interrupted rollback
+
+A core built before `activation_id` may already be loaded if the installer stopped while restoring
+it. A failed teardown can also leave the old core loaded without its saved bindings. If the
+installer reports either condition, stop GPU clients and run the following from the checkout.
+These steps unload the core while keeping the module files, staging directory, and rollback journal
+available for the same boot.
+
+```sh
+(
+    set -e
+    if systemctl is-active --quiet nvidia-persistenced; then
+        sudo systemctl stop nvidia-persistenced
+    fi
+    aliases=$(sudo bash tools/bind_dev_nodes.sh --list-bound)
+    if [ -n "$aliases" ]; then
+        sudo bash tools/bind_dev_nodes.sh --unbind --only $aliases
+    fi
+    for device in /sys/bus/pci/drivers/nvidia_rs/????:*:*.*; do
+        [ -e "$device" ] || continue
+        printf '%s\n' "${device##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
+    done
+    for module in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge nvidia_rs; do
+        if grep -q "^$module " /proc/modules; then
+            sudo rmmod "$module"
+        fi
+    done
+)
+```
+
+Pause services that manage the same device aliases before starting recovery.
+If the ownership check fails, identify the unrelated mount before continuing.
+
+Rerun the installer with the same options in the current boot to restore the saved module pair,
+bindings, device aliases, and persistence service. New journals verify that each saved address still
+identifies the original registered PCI function before replay. The restored driver must bind the
+saved function through its normal PCI probe before aliases and persistence are restored. A journal
+created by an earlier installer can replay only the addresses it recorded. Confirm those addresses
+still hold the original GPUs before resuming an earlier journal.
+
+Disk rollback restores the previous modules, dependency metadata, and configuration before
+checking PCI identities for device replay. If the original PCI function is permanently gone,
+run `./install.sh --recover-disk-only` to finish recovery and discard the saved device replay.
+This leaves the currently loaded modules, bindings, and services in their current state.
+
+If a development reload was interrupted after `pci_target` moved the binding to another GPU,
+rerun `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF` set to the replacement GPU named in the
+recovery message. If the replacement owns several GPUs, also set
+`NV_RS_DEV_RELOAD_RECOVERY_BDFS` to the comma-separated list of all replacement GPUs you authorize
+rollback to unbind. Rollback checks the list before unbinding any GPU.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
@@ -176,7 +257,7 @@ KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 # KERNEL_SOURCES="$KDEV/lib/modules/$KVER/build" make modules
 ```
 
-For quick non-persistent testing, load `kernel-open/nvidia_rs.ko` interactively with `sudo insmod` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module.
+For quick non-persistent testing, run `sudo sh tools/load_nvdriver_module.sh kernel-open/nvidia_rs.ko` — make sure `KVER` matches your currently running kernel (`uname -r`), or reboot into the configured kernel first before loading the module.
 
 Because `./install.sh` assumes writable FHS paths, persist the modules on NixOS by packaging them into a derivation and adding it to `boot.extraModulePackages` and `boot.kernelModules` (required because `nvidia_rs` omits a PCI modalias table). Because Nix builds run in a network-isolated sandbox (so `rustup` cannot download toolchains at build time), add `oxalica/rust-overlay` to `nixpkgs.overlays` (e.g. via your flake's `rust-overlay` input) and supply the pinned Rust toolchain from `rust-toolchain.toml` (`1.100.0` with `x86_64-unknown-none`, or `aarch64-unknown-none` on ARM64) in `nativeBuildInputs`.
 
@@ -256,6 +337,25 @@ If your distribution embeds `nvidia.ko` (or `nouveau`) in the initramfs, **rebui
   sudo mkinitcpio -P
   # (Or `sudo dracut-rebuild` / `sudo booster build` if your install uses dracut or booster.)
   ```
+
+For early activation with the managed modprobe rule, include both modules
+(`nvidia_rs.ko` and `nvidia_rs_dma_retention.ko`), their `dma-retention-pair.sha256`
+record, and both helper scripts (`load_nvdriver_module.sh` and
+`dma_retention_module.sh`) in the same module directory in the image. Include
+`dma-retention-install.paired` in `updates/nvdriver` for the target kernel. If
+DKMS put the pair in `updates/dkms`, also preserve the loader symlink from
+`updates/nvdriver`. Check the rebuilt image's contents before rebooting, and run
+`sha256sum -c dma-retention-pair.sha256` in the extracted pair's directory. The
+image must provide `find`, `sha256sum`, `mktemp`, `cp`, `modinfo`,
+`objcopy`, `modprobe`, `insmod`, `awk`, `grep`, `cat`, `tee`, `stat`, `cmp`,
+`dirname`, `rm`, `rmmod`, and `sleep`, plus `readlink -f` for a split DKMS install and the matching decompressor
+for each compressed module (`gzip` for `.ko.gz`, `xz` for `.ko.xz`,
+and `zstd` for `.ko.zst`). The loader also needs `flock`, `chmod`, a writable
+temporary directory, and a writable `/run` carried over to the root filesystem
+for the shared activation lock.
+If the image cannot include this complete set, leave both modules out of it and
+let the root filesystem activate the driver after it is mounted. The managed
+rule refuses to load a paired driver without its helper.
 
 If stock `nvidia.ko` previously initialized your GPU during the current boot, **reboot once** after rebuilding the initramfs so `nvidia_rs.ko` claims the GPU cleanly from cold boot (stock `nvidia.ko` leaves some GPUs in a state that prevents clean handoff without a reboot).
 

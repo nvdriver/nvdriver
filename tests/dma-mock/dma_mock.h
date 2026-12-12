@@ -14,11 +14,6 @@
 #define U64_MAX UINT64_MAX
 #define S64_MAX INT64_MAX
 typedef struct { atomic_llong value; } atomic64_t;
-typedef struct { atomic_int value; } atomic_t;
-#define ATOMIC_INIT(i) { (i) }
-static inline int atomic_read(const atomic_t *a){return atomic_load(&((atomic_t *)a)->value);}
-static inline int atomic_inc_return(atomic_t *a){return atomic_fetch_add(&a->value,1)+1;}
-static inline void atomic_dec(atomic_t *a){(void)atomic_fetch_sub(&a->value,1);}
 #define ATOMIC64_INIT(v) {ATOMIC_VAR_INIT(v)}
 static inline s64 atomic64_read(atomic64_t *a){return atomic_load(&a->value);}
 static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long long expected=old;atomic_compare_exchange_strong(&a->value,&expected,new_value);return (s64)expected;}
@@ -28,6 +23,7 @@ static inline s64 atomic64_cmpxchg(atomic64_t *a,s64 old,s64 new_value){long lon
 #define is_power_of_2(n) ((n)!=0 && (((n)&((n)-1))==0))
 typedef u64 dma_addr_t;
 struct mutex {pthread_mutex_t value;};
+#define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
 static inline void mutex_init(struct mutex *m){assert(!pthread_mutex_init(&m->value,0));}
 static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->value));}
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}
@@ -36,13 +32,27 @@ static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;unsigned refs;};
 static inline struct device *get_device(struct device *d){if(d)d->refs++;return d;}
 static inline void put_device(struct device *d){if(d){assert(d->refs);d->refs--;}}
-struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed,bus_master;};
+struct nv_rs_pci {
+    atomic_bool aer_recovering;
+    struct device dev;
+    u64 mask, dsn;
+    unsigned refs, dma_users, bits;
+    bool removed, bus_master;
+    struct nv_rs_dma_context *abandoned_dma;
+};
 static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
 static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
 static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}
 static inline bool nv_rs_pci_is_removed(struct nv_rs_pci *p){return p->removed;}
 static inline int nv_rs_pci_dma_acquire(struct nv_rs_pci *p,unsigned bits){if(bits<32||bits>64)return -EINVAL;if(p->removed)return -ENODEV;if(p->dma_users&&p->bits!=bits)return -EBUSY;p->bits=bits;p->mask=DMA_BIT_MASK(bits);p->dev.coherent_dma_mask=p->mask;p->dma_users++;return 0;}
 static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_users);p->dma_users--;}
+static inline void nv_rs_pci_abandon_dma_context(struct nv_rs_pci *p, struct nv_rs_dma_context *ctx,
+                                                  struct nv_rs_dma_context **next)
+{
+    *next = p->abandoned_dma;
+    p->abandoned_dma = ctx;
+    nv_rs_pci_dma_release(p);
+}
 static int mock_quiesce_error;
 #define dev_warn_ratelimited dev_warn
 static inline int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p){if(!p)return -EINVAL;if(p->removed)return -ENODEV;return mock_quiesce_error;}

@@ -11,7 +11,13 @@
 pub(crate) mod memory_os;
 
 #[cfg(not(nv_rs_edu_guest))]
-use crate::rmapi_engine::LiveEnginePool;
+use crate::{
+    ga10x_gsp::EIO,
+    pci::{nv_rs_pci_call_while_operational, nv_rs_pci_is_aer_recovering},
+    rmapi_engine::LiveEnginePool,
+};
+#[cfg(not(nv_rs_edu_guest))]
+use core::ffi::c_void;
 use core::{mem, ptr, slice};
 use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
@@ -207,30 +213,180 @@ pub(crate) unsafe fn with_live_engines_locked<T>(run: impl FnOnce(&mut LiveEngin
 #[cfg(not(nv_rs_edu_guest))]
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 
-/// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
-/// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_facts(
+    pci: *mut c_void,
     gpu_id: u32,
     base: u64,
     last: u64,
     uuid: Option<[u8; 16]>,
     mobile: bool,
-) {
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
-            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
-            facts.mobile = mobile;
-            if let Some(uuid) = uuid {
+) -> Result<bool, i32> {
+    ga10x_facts_with(
+        pci, gpu_id, base, last, uuid, mobile,
+        #[cfg(test)]
+        |_| {},
+        |pci, callback, context| unsafe { nv_rs_pci_call_while_operational(pci, Some(callback), context) },
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_facts_with(
+    pci: *mut c_void,
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    uuid: Option<[u8; 16]>,
+    mobile: bool,
+    #[cfg(test)] before_commit: fn(*mut c_void),
+    guard: impl FnOnce(*mut c_void, unsafe extern "C" fn(*mut c_void), *mut c_void) -> i32,
+) -> Result<bool, i32> {
+    struct Facts {
+        pci: *mut c_void,
+        gpu_id: u32,
+        base: u64,
+        last: u64,
+        uuid: Option<[u8; 16]>,
+        mobile: bool,
+        result: Result<bool, i32>,
+        #[cfg(test)]
+        before_commit: fn(*mut c_void),
+    }
+
+    unsafe extern "C" fn publish(context: *mut c_void) {
+        unsafe {
+            let input = &mut *context.cast::<Facts>();
+            let Some(node) = RMAPI_NODE_PTR.as_mut() else { return };
+            let Some((facts, attached_mobile)) = node.gpus.facts_and_attached_mobile_mut(input.gpu_id) else {
+                return;
+            };
+            let previous = (facts.video, facts.mobile, facts.uuid);
+            if nv_rs_pci_is_aer_recovering(input.pci) {
+                input.result = Err(EIO);
+                return;
+            }
+            facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base: input.base, last: input.last });
+            facts.mobile = input.mobile;
+            if let Some(uuid) = input.uuid {
                 facts.uuid = uuid;
             }
+            let previous_mobile = attached_mobile.map(|mobile| {
+                let previous = mem::replace(mobile, input.mobile);
+                (mobile, previous)
+            });
+            #[cfg(test)]
+            (input.before_commit)(input.pci);
+            if nv_rs_pci_is_aer_recovering(input.pci) {
+                (facts.video, facts.mobile, facts.uuid) = previous;
+                if let Some((mobile, previous)) = previous_mobile {
+                    *mobile = previous;
+                }
+                input.result = Err(EIO);
+                return;
+            }
+            input.result = Ok(true);
         }
-        (*node_ptr).gpus.set_mobile(gpu_id, mobile);
     }
+
+    let mut facts = Facts {
+        pci, gpu_id, base, last, uuid, mobile, result: Ok(false),
+        #[cfg(test)]
+        before_commit,
+    };
+    match guard(pci, publish, ptr::from_mut(&mut facts).cast()) {
+        0 => facts.result,
+        rc => Err(rc),
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn ga10x_facts_are_published_inside_the_pci_guard() {
+    use nv_rs_core::rmapi::client::SystemView;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_set_aer_recovering(pci: *mut c_void, recovering: bool);
+    }
+
+    let _fixture_guard = crate::gsp_bringup::test_quarantine_lock();
+    let _engine_guard = lock_test_engine_pool();
+    let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    let storage = test_rmapi_node();
+    let node = storage.node;
+    let gpu_id = 1;
+    let base = 0x1000;
+    let last = 0x1fff;
+    let uuid = [42; 16];
+    let mut gpu: RmapiGpu = unsafe { mem::zeroed() };
+    gpu.slot = gpu_id as u8;
+    let read_facts = || unsafe {
+        let gpus = &(*node).gpus;
+        let facts = gpus.facts(gpu_id).unwrap();
+        let attached_mobile = gpus.attached(0).unwrap().flags.mobile;
+        (facts.video.map(|range| (range.base, range.last)), facts.uuid, facts.mobile, attached_mobile)
+    };
+    unsafe {
+        assert_eq!(nv_rs_rmapi_gpu_add(node, &gpu), 0);
+        assert_eq!((*node).gpus.open(0), Ok(()));
+    }
+    let initial = read_facts();
+    let pci = unsafe { fixture_pci_create() };
+    unsafe { fixture_pci_set_aer_recovering(pci, true) };
+    assert!(!crate::gsp_bringup::pci_is_suspend_dma_revoked(pci));
+    assert_eq!(unsafe { ga10x_facts(pci, gpu_id, base, last, Some(uuid), true) }, Err(-5));
+    assert_eq!(read_facts(), initial);
+
+    unsafe { fixture_pci_set_aer_recovering(pci, false) };
+    assert_eq!(
+        ga10x_facts_with(pci, gpu_id, base, last, Some(uuid), true, |_| {}, |pci, callback, ctx| unsafe {
+            assert!(!nv_rs_pci_is_aer_recovering(pci));
+            fixture_pci_set_aer_recovering(pci, true);
+            callback(ctx);
+            0
+        }),
+        Err(-5)
+    );
+    assert_eq!(read_facts(), initial);
+    unsafe { fixture_pci_set_aer_recovering(pci, false) };
+    assert_eq!(
+        ga10x_facts_with(
+            pci, gpu_id, base, last, Some(uuid), true,
+            |pci| unsafe {
+                assert!(!nv_rs_pci_is_aer_recovering(pci));
+                fixture_pci_set_aer_recovering(pci, true);
+            },
+            |pci, callback, ctx| unsafe { nv_rs_pci_call_while_operational(pci, Some(callback), ctx) },
+        ),
+        Err(EIO)
+    );
+    assert_eq!(read_facts(), initial);
+    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+
+    assert_eq!(
+        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_| {}, |_, _, _| -5),
+        Err(-5)
+    );
+    assert_eq!(read_facts(), initial);
+
+    assert_eq!(
+        ga10x_facts_with(ptr::null_mut(), gpu_id, base, last, Some(uuid), true, |_| {}, |_, callback, ctx| {
+            assert_eq!(read_facts(), initial);
+            unsafe { callback(ctx) };
+            assert_eq!(read_facts(), (Some((base, last)), uuid, true, true));
+            0
+        }),
+        Ok(true)
+    );
+    assert_eq!(
+        ga10x_facts_with(ptr::null_mut(), gpu_id + 1, base, last, Some(uuid), true, |_| {}, |_, callback, ctx| {
+            unsafe { callback(ctx) };
+            0
+        }),
+        Ok(false)
+    );
+    assert_eq!(read_facts(), (Some((base, last)), uuid, true, true));
 }
 
 /// The GPU's RUSD buffer, linked to the GSP-RM just booted (`gsp_route::rusd_link`). The caller holds the RM API
@@ -2082,14 +2238,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
+pub(crate) fn retire_removed_pci_engine(pci: *mut core::ffi::c_void) -> bool {
     unsafe extern "C" {
         fn nv_rs_pci_drain_removed_dma(pci: *mut core::ffi::c_void) -> i32;
         fn nv_rs_rmapi_retire_pci_dma(pci: *mut core::ffi::c_void);
         fn nv_rs_pci_put(pci: *mut core::ffi::c_void);
     }
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.retire_removed_pci(gpu_id, |pci| {
+    engines.retire_removed_pci(pci, |gpu_id, pci| {
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
             return false;
         }
@@ -2245,20 +2401,21 @@ mod recovery_tests {
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         crate::gsp_bringup::reset_native_quarantine_for_test();
         let mut engines = LiveEnginePool::new();
+        let pci = core::ptr::null_mut();
 
         // Both native GSP and LIVE_ENGINES clean -> Ok/true.
-        assert!(deactivate_runtime_gpu(GPU_GSP, &mut engines));
+        assert!(deactivate_runtime_gpu(GPU_GSP, pci, &mut engines));
 
         // Persistent native GSP quarantine (even with no active session and no LIVE_ENGINES work)
         // must fail runtime deactivation.
         crate::gsp_bringup::mark_native_quarantine_for_test(GPU_GSP);
-        assert!(!deactivate_runtime_gpu(GPU_GSP, &mut engines));
-        assert!(deactivate_runtime_gpu(GPU_ENG, &mut engines));
+        assert!(!deactivate_runtime_gpu(GPU_GSP, pci, &mut engines));
+        assert!(deactivate_runtime_gpu(GPU_ENG, pci, &mut engines));
 
         // Active engine recovery debt on GPU_ENG fails even when native GSP is clean,
         // and both paths are attempted without skipping either.
         engines.with_test_unmap_recovery(GPU_ENG, |engines| {
-            assert!(!deactivate_runtime_gpu(GPU_ENG, engines));
+            assert!(!deactivate_runtime_gpu(GPU_ENG, pci, engines));
         });
         crate::gsp_bringup::reset_native_quarantine_for_test();
     }
@@ -2839,8 +2996,8 @@ pub(crate) unsafe fn confirm_runtime_bar2_disabled(slot: usize) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
-    let gsp_retired = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+fn deactivate_runtime_gpu(gpu_id: u32, pci: *mut core::ffi::c_void, engines: &mut LiveEnginePool) -> bool {
+    let gsp_retired = crate::gsp_bringup::teardown_gsp_rm(gpu_id) && !crate::gsp_bringup::gsp_stop_refused(gpu_id, pci);
     let engines_retired = engines.deactivate_gpu(gpu_id);
     gsp_retired && engines_retired
 }
@@ -2885,7 +3042,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
-            let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
+            let retired = deactivate_runtime_gpu(
+                gpu_id,
+                pci,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            );
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
@@ -6233,6 +6394,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 crate::gsp_route::invalidate_fast_nonstall_table();
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
+                crate::gsp_bringup::release_gsp_quarantine_storage();
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
                 build_versions::clear();
                 RMAPI_NODE_PTR = ptr::null_mut();

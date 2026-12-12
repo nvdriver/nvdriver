@@ -6,7 +6,277 @@ static unsigned int checks;
 #define CHECK(v) do{assert(v);checks++;}while(0)
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
+struct nv_rs_gpu_owner {
+    struct nv_rs_pci *pci;
+    struct mutex operation;
+    struct nv_rs_gpu_owner *gpu;
+    bool registered;
+    unsigned int key;
+    bool removed, open, base_released;
+};
+#define pr_err(...) ((void)0)
+static void nv_rs_gpu_mark_removed(struct nv_rs_gpu_owner *owner) { owner->removed = true; }
+static void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *owner) { owner->open = false; }
+static int nv_rs_gpu_registry_retire(struct nv_rs_gpu_owner *owner, unsigned int *key)
+{
+    CHECK(owner->removed && !owner->open && key == &owner->key);
+    return 0;
+}
+static void wait_operation(struct nv_rs_gpu_owner *owner) { mutex_lock(&owner->operation); }
+static void unlock_operation(struct nv_rs_gpu_owner *owner) { mutex_unlock(&owner->operation); }
+static int nv_rs_gpu_retry_gp100_hbm_restore(struct nv_rs_gpu_owner *owner)
+{
+    CHECK(owner->operation.held);
+    return 0;
+}
+static int nv_rs_gpu_retry_gv100_p0_restore(struct nv_rs_gpu_owner *owner)
+{
+    CHECK(owner->operation.held);
+    return 0;
+}
+static void nv_rs_gpu_release_driver(struct nv_rs_gpu_owner *owner)
+{
+    CHECK(owner->removed && !owner->operation.held && !owner->base_released);
+    owner->base_released = true;
+    nv_rs_pci_put(owner->pci);
+}
+#include "owner_remove.inc"
+
+static void abandon_gsp_dma(struct pci_dev *p, struct nv_rs_pci *lease)
+{
+    struct nv_rs_dma_context *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+
+    CHECK(ctx && nvdriver_pci_dma_reserve_slot());
+    ctx->retention_slot = true;
+    ctx->device = &p->dev;
+    ctx->pci_abandoned = true;
+    ctx->slots[0].cpu = kzalloc(32, GFP_KERNEL);
+    CHECK(ctx->slots[0].cpu);
+    ctx->slots[0].dma = p->dev.dma_ops || p->dev.iommu ? 4096 : 0;
+    CHECK(!nv_rs_pci_dma_acquire(lease, 32));
+    CHECK(!nv_rs_pci_quiesce_retained_dma(lease));
+    nv_rs_pci_abandon_dma_context(lease, ctx, &ctx->next_abandoned);
+    CHECK(!ctx->next_abandoned && !fixture_pci_module_refs);
+}
+
+static void reclaim_iommu_dma_during_unbind(void)
+{
+    struct pci_dev p = initial();
+    struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
+    unsigned int master_clears;
+
+    p.pcie = true;
+    p.dev.dma_ops = &p;
+    CHECK(!nv_rs_pci_open(&p, &owner.pci));
+    abandon_gsp_dma(&p, owner.pci);
+    CHECK(nv_rs_pci_get(owner.pci));
+    p.dev.dma_pending = true;
+    p.pending_timeouts = 1;
+    p.dev.locked = true;
+    master_clears = p.master_clears;
+    nv_rs_gpu_owner_remove(&owner);
+    CHECK(p.master_clears == master_clears + 2);
+    CHECK(owner.base_released && allocations == 2 && !owner.pci->claim->dma);
+    p.driver = NULL;
+    p.dev.dma_ops = NULL;
+    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
+    nv_rs_pci_put(owner.pci);
+    CHECK(!retained_pci && !retained_claims && !fixture_pci_claim_refs);
+    CHECK(!nvdriver_pci_dma_reserved_count());
+    clean(&p);
+}
+
+enum translated_claim_trigger { DISCONNECT, REOPEN_DRAIN, VERIFIED_FLR };
+
+static void recover_translated_claim(enum translated_claim_trigger trigger)
+{
+    struct pci_dev p = initial();
+    struct nv_rs_pci *replacement;
+    struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
+    unsigned int master_clears;
+    int warnings;
+
+    p.pcie = true;
+    p.dev.iommu = true;
+    CHECK(!nv_rs_pci_open(&p, &owner.pci));
+    abandon_gsp_dma(&p, owner.pci);
+    p.dev.dma_pending = true;
+    p.pending_timeout = true;
+    p.dev.locked = true;
+    master_clears = p.master_clears;
+    nv_rs_gpu_owner_remove(&owner);
+    CHECK(p.master_clears == master_clears + 2 && p.dev.dma_pending);
+    CHECK(owner.base_released && allocations == 3 && fixture_pci_claim_refs == 1);
+
+    p.driver = NULL;
+    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
+    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+    CHECK(p.master_clears == master_clears + 2 && retained_claims && retained_claims->dma);
+
+    p.driver = &own;
+    p.dev.iommu = false;
+    warnings = dev_warns;
+    CHECK(nv_rs_pci_open(&p, &replacement) == -EBUSY && !replacement);
+    CHECK(dev_warns == warnings + 1);
+    p.dev.iommu = true;
+    CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+    CHECK(nvdriver_pci_dma_reserved_count() == 1);
+
+    switch (trigger) {
+    case DISCONNECT:
+        p.driver = NULL;
+        p.disconnected = true;
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        break;
+    case REOPEN_DRAIN:
+        p.pending_timeout = false;
+        CHECK(!nv_rs_pci_open(&p, &replacement));
+        nv_rs_pci_put(replacement);
+        break;
+    case VERIFIED_FLR:
+        p.devcap = PCI_EXP_DEVCAP_FLR;
+        mmio[0] = 0x17000000;
+        p.name = "0000:01:00.0";
+        strcpy(retained_dma_flr, "0000:02:00.0");
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(!p.flrs && retained_claims && fixture_pci_claim_refs == 1);
+        strcpy(retained_dma_flr, p.name);
+        p.save_corrupts_command = true;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+        CHECK(!p.flrs && !p.state_saved && retained_claims && fixture_pci_claim_refs == 1);
+        p.save_corrupts_command = false;
+        p.flr_error = -ETIMEDOUT;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(p.flrs == 1 && retained_claims && fixture_pci_claim_refs == 1);
+        p.flr_error = 0;
+        p.flr_write_refused = true;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(p.flrs == 2 && retained_claims && fixture_pci_claim_refs == 1);
+        p.flr_write_refused = false;
+        p.flr_config_bad = true;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+        CHECK(p.flrs == 3 && retained_claims && fixture_pci_claim_refs == 1);
+        p.flr_config_bad = false;
+        const u32 invalid_boot[] = { U32_MAX, 0, 0xbadf0000 };
+        for (unsigned int i = 0; i < sizeof(invalid_boot) / sizeof(invalid_boot[0]); i++) {
+            p.pending_timeout = true;
+            mmio[0] = invalid_boot[i];
+            CHECK(nv_rs_pci_open(&p, &replacement) == -EIO && !replacement);
+            CHECK(p.flrs == 4 + i && retained_claims && fixture_pci_claim_refs == 1);
+        }
+        p.pending_timeout = true;
+        mmio[0] = 0x17000000;
+        CHECK(!nv_rs_pci_open(&p, &replacement));
+        CHECK(p.flrs == 7 && !p.master);
+        nv_rs_pci_put(replacement);
+        retained_dma_flr[0] = 0;
+        mmio[0] = 0;
+        break;
+    }
+    CHECK(!retained_pci && !retained_claims && !fixture_pci_claim_refs);
+    CHECK(!nvdriver_pci_dma_reserved_count());
+    clean(&p);
+}
+
+static void retain_gsp_dma_through_failed_removal(bool disconnect, bool exiting)
+{
+    struct nv_rs_pci *replacement;
+    struct pci_dev p = initial(), other = initial();
+    struct nv_rs_gpu_owner owner = { .gpu = &owner, .registered = true, .open = true };
+    unsigned int master_clears;
+
+    p.pcie = true;
+    CHECK(!nv_rs_pci_open(&p, &owner.pci));
+    abandon_gsp_dma(&p, owner.pci);
+
+    fixture_pci_module_going = exiting;
+    p.pending_timeout = true;
+    p.dev.locked = true;
+    master_clears = p.master_clears;
+    nv_rs_gpu_owner_remove(&owner);
+    CHECK(p.master_clears == master_clears + 2);
+    CHECK(owner.base_released && !retained_pci && !fixture_pci_module_refs);
+    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+    p.driver = NULL;
+    nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_UNBOUND_DRIVER);
+    CHECK(p.master_clears == master_clears + 3);
+    CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+
+    p.driver = &own;
+    master_clears = p.master_clears;
+    fixture_pci_module_going = true;
+    CHECK(nv_rs_pci_open(&p, &replacement) == -ENODEV && !replacement);
+    CHECK(p.master_clears == master_clears);
+    CHECK(!nvdriver_pci_recover_claim(&other) && p.master_clears == master_clears);
+    if (disconnect) {
+        p.driver = NULL;
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        CHECK(p.region && p.mappings && allocations == 3);
+        p.disconnected = true;
+        p.dev.iommu = true;
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+        p.dev.iommu = false;
+        nv_rs_pci_claim_bus_event(&p, BUS_NOTIFY_DEL_DEVICE);
+        CHECK(p.master_clears == master_clears);
+    } else {
+        fixture_pci_module_going = false;
+        CHECK(nv_rs_pci_open(&p, &replacement) == -ETIMEDOUT && !replacement);
+        CHECK(p.region && p.mappings && allocations == 3 && fixture_pci_claim_refs == 1);
+        p.pending_timeout = false;
+        CHECK(!nv_rs_pci_open(&p, &replacement));
+        CHECK(!retained_claims && !fixture_pci_claim_refs && allocations == 2);
+        nv_rs_pci_mark_removed(replacement);
+        nv_rs_pci_put(replacement);
+    }
+    CHECK(!nvdriver_pci_dma_reserved_count());
+    clean(&p);
+    fixture_pci_module_going = false;
+    CHECK(!p.master && !fixture_pci_module_refs && !fixture_pci_claim_refs);
+}
+
 static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
+struct before_write_ctx {
+    struct nv_rs_pci *lease;
+    unsigned int *calls;
+};
+static void record_operational(void *raw)
+{
+    struct before_write_ctx *ctx = raw;
+    assert(ctx->lease->access.held);
+    record_call_unless_revoked(ctx->calls);
+}
+
+static void record_aer_publication(void *raw)
+{
+    struct before_write_ctx *ctx = raw;
+    assert(ctx->lease->aer_publish_lock.held);
+    record_operational(raw);
+}
+
+static void record_before_write(void *raw)
+{
+    assert(mmio[1] == 0);
+    record_operational(raw);
+}
+static struct nv_rs_pci *aer_lease;
+static void expect_early_aer_stop(struct pci_dev *pdev)
+{
+    assert(nv_rs_pci_is_aer_recovering(aer_lease));
+    assert(!aer_lease->aer_publish_lock.held);
+    assert(!aer_lease->access.held);
+    unsigned int calls = 0;
+    struct before_write_ctx ctx = { aer_lease, &calls };
+    u32 cursor = 1;
+    u32 head = mmio[1];
+    u32 tail = mmio[2];
+    assert(nv_rs_pci_store_queue_word(aer_lease, &cursor, 2, true) == -EIO && cursor == 1);
+    assert(nv_rs_pci_write32_boot(aer_lease, 4, 2, record_aer_publication, &ctx, U64_MAX) == -EAGAIN);
+    assert(nv_rs_pci_write32_pair_boot(aer_lease, 4, 2, 8, 2) == -EAGAIN);
+    assert(!calls && mmio[1] == head && mmio[2] == tail);
+    pdev->master_clear_hook = NULL;
+}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
@@ -29,7 +299,7 @@ int main(void){
  nv_rs_pci_timer_irq_unlock(second_lease,second_flags);
  CHECK(!second_lease->timer_irq.held);
  nv_rs_pci_put(second_lease);
- CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==1);
+ CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==2);
  u64 mapped=1,physical=2,extent=3;
  CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
@@ -87,6 +357,43 @@ int main(void){
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 1);
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease) && p.master);
  CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE && p.master);
+ aer_lease = lease;
+ p.master_clear_hook = expect_early_aer_stop;
+ nv_rs_pci_set_aer_recovering(lease, true);
+ CHECK(!p.master_clear_hook && nv_rs_pci_is_aer_recovering(lease) && !p.master);
+ unsigned int operational_calls = 0;
+ struct before_write_ctx operational_ctx = { lease, &operational_calls };
+ CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
+ CHECK(nv_rs_pci_call_while_operational(lease, record_aer_publication, &operational_ctx) == -EIO && operational_calls == 0);
+ CHECK(nv_rs_pci_call_while_operational(lease, NULL, NULL) == -EIO);
+ CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, NULL, NULL));
+ u32 boot_slot = 1;
+ CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &boot_slot, 2, nv_rs_pci_suspend_dma_gen(lease)) == -EIO && boot_slot == 1);
+ CHECK(nv_rs_pci_store_queue_word(lease, &boot_slot, 2, true) == -EIO && boot_slot == 1);
+ CHECK(nv_rs_pci_write32_boot(lease, 4, 0xdeadbeef, record_aer_publication, &operational_ctx, U64_MAX) == -EAGAIN &&
+       operational_calls == 0);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES && !p.master);
+ CHECK(nv_rs_pci_write32_boot(lease, 4, 0xdeadbeef, NULL, NULL, U64_MAX) == -EAGAIN);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 0xdeadbeef, 4, 0x87654321) == -EAGAIN);
+ CHECK(!nv_rs_pci_read32(lease, 8, &v) && v == 0);
+ CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
+ CHECK(!nv_rs_pci_aer_restore_bus_master(lease) && p.master);
+ nv_rs_pci_set_aer_recovering(lease, false);
+ CHECK(!nv_rs_pci_is_aer_recovering(lease) && p.master);
+ CHECK(!nv_rs_pci_call_while_operational(lease, record_aer_publication, &operational_ctx) && operational_calls == 1);
+ CHECK(!nv_rs_pci_call_while_operational(lease, NULL, NULL));
+ CHECK(!nv_rs_pci_write32_boot(lease, 4, 0x12345678, record_aer_publication, &operational_ctx, U64_MAX) &&
+       operational_calls == 2);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 0xdeadbeef, sizeof mmio, 0x87654321) == -ERANGE);
+ CHECK(!nv_rs_pci_read32(lease, 8, &v) && v == 0);
+ CHECK(nv_rs_pci_write32_pair_boot(NULL, 8, 1, 12, 2) == -EINVAL);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 9, 1, 12, 2) == -EINVAL);
+ CHECK(nv_rs_pci_write32_pair_boot(lease, 8, 1, 13, 2) == -EINVAL);
+ CHECK(!nv_rs_pci_write32_pair_boot(lease, 8, 0x12345678, 12, 0x87654321));
+ CHECK(!nv_rs_pci_read32(lease, 8, &v) && v == 0x12345678);
+ CHECK(!nv_rs_pci_read32(lease, 12, &v) && v == 0x87654321);
+ CHECK(!nv_rs_pci_store_u32_release_for_gen(lease, &boot_slot, 2, nv_rs_pci_suspend_dma_gen(lease)) && boot_slot == 2);
+ CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  generation++;
  nv_rs_pci_revoke_bus_master_for_suspend(lease);
  CHECK(nv_rs_pci_is_suspend_dma_revoked(lease) && !p.master);
@@ -98,12 +405,14 @@ int main(void){
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0xdeadbeef) == -EIO);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
  unsigned int ready_calls = 0;
+ struct before_write_ctx write_ctx = { lease, &ready_calls };
  u32 shared_wptr = 0x11223344u;
  CHECK(nv_rs_pci_call_unless_suspend_revoked(NULL, record_call_unless_revoked, &ready_calls) == -EINVAL && ready_calls == 0);
  CHECK(nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) == -EIO && ready_calls == 0);
- CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(NULL, &shared_wptr, 7) == -EINVAL && shared_wptr == 0x11223344u);
- CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, NULL, 7) == -EINVAL);
- CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, &shared_wptr, 7) == -EIO && shared_wptr == 0x11223344u);
+ CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 1, record_before_write, &write_ctx, U64_MAX) == -EIO && ready_calls == 0);
+ CHECK(nv_rs_pci_store_queue_word(NULL, &shared_wptr, 7, false) == -EINVAL && shared_wptr == 0x11223344u);
+ CHECK(nv_rs_pci_store_queue_word(lease, NULL, 7, false) == -EINVAL);
+ CHECK(nv_rs_pci_store_queue_word(lease, &shared_wptr, 7, false) == -EIO && shared_wptr == 0x11223344u);
  u32 slot_state = 1;
  CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation + 1) == -EIO && slot_state == 1);
  CHECK(!nv_rs_pci_clear_suspend_dma_revoked(NULL));
@@ -120,7 +429,7 @@ int main(void){
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) && ready_calls == 1);
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, NULL, NULL));
- CHECK(!nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, &shared_wptr, 9) && shared_wptr == 9u);
+ CHECK(!nv_rs_pci_store_queue_word(lease, &shared_wptr, 9, false) && shared_wptr == 9u);
  /* Runtime-PM disabled branch decision matrix: intentional disable takes noresume;
   * in-flight recovery retries once then returns -EAGAIN rather than noresume; stopping returns -ENODEV. */
  CHECK(nv_rs_pci_pm_runtime_disabled_action(false, false, false) == NV_RS_PM_DISABLED_NORESUME);
@@ -130,7 +439,16 @@ int main(void){
  CHECK(nv_rs_pci_pm_runtime_disabled_action(false, false, true) == NV_RS_PM_DISABLED_ENODEV);
  CHECK(nv_rs_pci_pm_runtime_disabled_action(true, true, true) == NV_RS_PM_DISABLED_EAGAIN);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef) == -ERANGE);
- CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0x55aa1234));
+ CHECK(nv_rs_pci_write32_after_unless_suspend_revoked(lease, sizeof mmio, 0xdeadbeef, record_before_write, &write_ctx, U64_MAX) == -ERANGE && ready_calls == 1);
+ CHECK(!nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0));
+ CHECK(!nv_rs_pci_write32_after_unless_suspend_revoked(lease, 4, 0x55aa1234, record_before_write, &write_ctx, U64_MAX) && ready_calls == 2);
+ mock_now_ns = 10;
+ mock_lock_ticks = 1;
+ CHECK(nv_rs_pci_write32_boot(lease, 4, 0xdeadbeef, record_before_write, &write_ctx, 10) == -ETIMEDOUT &&
+       ready_calls == 2 && mmio[1] == 0x55aa1234);
+ CHECK(!nv_rs_pci_write32_boot(lease, 4, 0x55aa1234, record_aer_publication, &write_ctx, 12) &&
+       ready_calls == 3);
+ mock_lock_ticks = 0;
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x55aa1234);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  CHECK(nv_rs_pci_save_state_master_disabled(&p)==-EIO&&!p.state_saved&&p.saves==0);
@@ -167,7 +485,7 @@ int main(void){
  p.disconnected = true;
  CHECK(nv_rs_pci_quiesce_dma(lease) == 0);
  p.disconnected = false;
- CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==1);CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease,&shared_wptr,13)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
+ CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==3);CHECK(nv_rs_pci_store_queue_word(lease,&shared_wptr,13, false)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
  queries=lookup_calls;present=true;CHECK(nv_rs_pci_function_present(lease,0,0,0,0,&present)==-ENODEV&&!present&&lookup_calls==queries);
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
@@ -231,7 +549,7 @@ int main(void){
  p.driver=NULL;
  CHECK(!nv_rs_pci_quiesce_retained_dma(lease)&&!p.master);
  nv_rs_pci_put(lease);
- clean(&p);
+ clean(&p);CHECK(fixture_pci_module_refs==0);
 
  /* The DMA owner blocks unload from activation through drain or disconnect. */
  for (unsigned int recover = 0; recover < 2; recover++) {
@@ -274,5 +592,13 @@ int main(void){
  p.disconnected=true;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ reclaim_iommu_dma_during_unbind();
+ retain_gsp_dma_through_failed_removal(true, true);
+ retain_gsp_dma_through_failed_removal(false, true);
+ retain_gsp_dma_through_failed_removal(false, false);
+ retain_gsp_dma_through_failed_removal(true, false);
+ recover_translated_claim(DISCONNECT);
+ recover_translated_claim(REOPEN_DRAIN);
+ recover_translated_claim(VERIFIED_FLR);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

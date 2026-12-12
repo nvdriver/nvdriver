@@ -14,51 +14,56 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KVER="$(uname -r)"
 DEST_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
+BOOT_LOADER=/usr/local/sbin/nvidia-rs-boot.sh
+. "${REPO_ROOT}/tools/dma_retention_module.sh"
 
+acquire_dma_retention_lock
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 desktop_modules=(
-    "${KERNEL_OPEN}/nvidia_rs.ko"
     "${KERNEL_OPEN}/nvidia_rs_modeset.ko"
     "${KERNEL_OPEN}/nvidia_rs_drm.ko"
     "${KERNEL_OPEN}/nvidia_rs_peermem.ko"
     "${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
 )
-for module in "${desktop_modules[@]}"; do
+for bridge in "${DEST_DIR}"/nvidia_rs_uvm_bridge.ko{,.gz,.xz,.zst}; do
+    if [[ -f "$bridge" ]]; then
+        desktop_modules+=("${KERNEL_OPEN}/uvm_bridge/nvidia_rs_uvm_bridge.ko")
+        break
+    fi
+done
+signed_modules=(
+    "${KERNEL_OPEN}/nvidia_rs.ko"
+    "${KERNEL_OPEN}/nvidia_rs_dma_retention.ko"
+    "${desktop_modules[@]}"
+)
+for module in "${signed_modules[@]}"; do
     if [[ ! -f "$module" || ! -r "$module" ]]; then
-        echo "error: missing or unreadable desktop module: $module (run 'make modeset-bridge' first)" >&2
+        echo "error: missing or unreadable desktop module: $module" >&2
         exit 1
     fi
 done
 
-echo "=== 1. MOK-signing all 5 nvidia_rs modules ==="
-bash "${REPO_ROOT}/tools/sign_modules.sh" "${desktop_modules[@]}"
+echo "=== 1. MOK-signing nvidia_rs modules ==="
+bash "${REPO_ROOT}/tools/sign_modules.sh" "${signed_modules[@]}"
 
-echo "=== 2. Installing signed modules to ${DEST_DIR} (stock kernel/nvidia-580-open untouched) ==="
-install -d -m 0755 "${DEST_DIR}"
-install -m 0644 "${desktop_modules[@]}" "${DEST_DIR}/"
-depmod -a "${KVER}"
+echo "=== 2. Publishing the desktop modules and boot loader to ${DEST_DIR} ==="
+install -d -m 0755 "${DEST_DIR%/*}"
+stage_dir=$(mktemp -d "${DEST_DIR%/*}/.nvidia-rs-boot.XXXXXX")
+staged_identity=$(stat -c '%d:%i' -- "$stage_dir")
+launcher=
+clean_desktop_stage() {
+    if [ "$(stat -c '%d:%i' -- "$stage_dir" 2>/dev/null)" = "$staged_identity" ]; then
+        rm -rf -- "$stage_dir"
+    fi
+    if [ -n "$launcher" ]; then rm -f -- "$launcher"; fi
+}
+trap clean_desktop_stage EXIT
+chmod 0755 "$stage_dir"
+stage_dma_retention_pair "${KERNEL_OPEN}" "$stage_dir"
+stage_nvdriver_companions "$stage_dir" "${desktop_modules[@]}" "${REPO_ROOT}/tools/dma_retention_module.sh"
+verify_dma_retention_pair "$stage_dir"
 
-echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
-cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
-# nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
-# Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
-KERNEL=="nvidiactl", MODE="0666"
-KERNEL=="nvidia[0-9]*", MODE="0666"
-KERNEL=="nvidia-modeset", MODE="0666"
-KERNEL=="nvidia-uvm", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
-KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
-KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
-KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-EOF
-chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
-udevadm control --reload-rules
-
-echo "=== 4. Installing early boot loader (/usr/local/sbin/nvidia-rs-boot.sh & systemd service) ==="
-cat > /usr/local/sbin/nvidia-rs-boot.sh <<EOF
+cat > "$stage_dir/nvidia-rs-boot.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -79,6 +84,19 @@ esac
 
 KVER="\$(uname -r)"
 MOD_DIR="/lib/modules/\${KVER}/updates/nvidia-rs"
+. "\${MOD_DIR}/dma_retention_module.sh"
+acquire_dma_retention_lock
+stock_mask="/run/modprobe.d/nvidia-rs-mask.conf"
+pair_dir="\$(mktemp -d /run/nvidia-rs-pair.XXXXXX)"
+cleanup() {
+    rm -rf "\$pair_dir"
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        rm -f "\$stock_mask"
+    fi
+}
+trap cleanup EXIT
+copy_verified_dma_retention_pair "\$MOD_DIR" "\$pair_dir"
+
 STOCK_DIR="/lib/modules/\${KVER}/kernel/nvidia-580-open"
 PCI_BDF="${PCI_BDF}"
 stock_module() {
@@ -98,14 +116,14 @@ DRIVER_VER="\$(modinfo -F version "\$STOCK_MODESET" 2>/dev/null || echo 580.178.
 # Prevent nvidia-modprobe / udev from triggering stock nvidia*.ko during desktop startup.
 mkdir -p /run/modprobe.d
 if [ "\$STAGE" = "stage2" ]; then
-    cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+    cat > "\$stock_mask" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 install nvidia_modeset /bin/true
 install nvidia_drm /bin/true
 MASK
 else
-    cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
+    cat > "\$stock_mask" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
@@ -114,38 +132,42 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-if [ ! -d /sys/module/nvidia_rs ]; then
-    insmod "\${MOD_DIR}/nvidia_rs.ko" \\
-        compat_chardev_major=1 \\
-        pci_target="\${PCI_BDF}" \\
-        runtime_engines=1 \\
-        gsp_abi=580 \\
-        driver_version="\${DRIVER_VER}"
-else
-    check_nvidia_rs_param() {
-        local param="\$1" expected="\$2" pfile="/sys/module/nvidia_rs/parameters/\$1" actual
-        if [ ! -r "\${pfile}" ]; then
-            echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '\${param}' (\${pfile})" >&2
-            exit 1
-        fi
-        actual="\$(cat "\${pfile}")"
-        if [ "\${expected}" = "__BOOL_TRUE__" ]; then
-            case "\${actual}" in
-                Y|1) return 0 ;;
-            esac
-            echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected enabled (Y/1)" >&2
-            exit 1
-        elif [ "\${actual}" != "\${expected}" ]; then
-            echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected '\${expected}'" >&2
-            exit 1
-        fi
-    }
+check_nvidia_rs_param() {
+    local param="\$1" expected="\$2" pfile="/sys/module/nvidia_rs/parameters/\$1" actual
+    if [ ! -r "\${pfile}" ]; then
+        echo "nvidia-rs-boot: cannot read loaded nvidia_rs parameter '\${param}' (\${pfile})" >&2
+        exit 1
+    fi
+    actual="\$(cat "\${pfile}")"
+    if [ "\${expected}" = "__BOOL_TRUE__" ]; then
+        case "\${actual}" in
+            Y|1) return 0 ;;
+        esac
+        echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected enabled (Y/1)" >&2
+        exit 1
+    elif [ "\${actual}" != "\${expected}" ]; then
+        echo "nvidia-rs-boot: loaded nvidia_rs parameter \${param}='\${actual}' does not match expected '\${expected}'" >&2
+        exit 1
+    fi
+}
+
+load_desktop_core() {
+    if [ ! -d /sys/module/nvidia_rs ]; then
+        insmod "\${pair_dir}/nvidia_rs.ko" \\
+            compat_chardev_major=1 \\
+            pci_target="\${PCI_BDF}" \\
+            runtime_engines=1 \\
+            gsp_abi=580 \\
+            driver_version="\${DRIVER_VER}"
+        return
+    fi
     check_nvidia_rs_param compat_chardev_major __BOOL_TRUE__
     check_nvidia_rs_param pci_target "\${PCI_BDF}"
     check_nvidia_rs_param runtime_engines __BOOL_TRUE__
     check_nvidia_rs_param gsp_abi 580
     check_nvidia_rs_param driver_version "\${DRIVER_VER}"
-fi
+}
+activate_dma_retention_pair "\${pair_dir}/nvidia_rs_dma_retention.ko" load_desktop_core
 
 if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/\${PCI_BDF}" ]; then
     echo "\${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
@@ -181,12 +203,69 @@ else
     exit 1
 fi
 
+exec 8<&-
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm trigger --subsystem-match=misc --action=add || true
 udevadm settle --timeout=10 || true
 EOF
-chmod 0755 /usr/local/sbin/nvidia-rs-boot.sh
+chmod 0755 "$stage_dir/nvidia-rs-boot.sh"
 
+if ! desktop_boot_uses_module_payload "$BOOT_LOADER"; then
+    if [ -f "$BOOT_LOADER" ]; then
+        install -m 0755 "$BOOT_LOADER" "$BOOT_LOADER.previous"
+    fi
+    launcher=$(mktemp "${BOOT_LOADER}.XXXXXX")
+    cat > "$launcher" <<EOF
+#!/bin/sh
+# nvdriver desktop boot payload v1
+loader=/lib/modules/\$(uname -r)/updates/nvidia-rs/nvidia-rs-boot.sh
+if [ -x "\$loader" ]; then
+    exec "\$loader"
+fi
+exec "$BOOT_LOADER.previous"
+EOF
+    chmod 0755 "$launcher"
+    mv -fT -- "$launcher" "$BOOT_LOADER"
+fi
+
+exchange_module_directories "$stage_dir" "$DEST_DIR"
+trap - EXIT
+depmod_status=0
+depmod -a "$KVER" || depmod_status=$?
+if [ "$depmod_status" -ne 0 ]; then
+    if ! exchange_module_directories "$DEST_DIR" "$stage_dir"; then
+        echo "ABORT: could not restore the previous desktop installation at $stage_dir." >&2
+        exit "$depmod_status"
+    fi
+    if ! depmod -a "$KVER"; then
+        echo "ABORT: could not refresh module dependencies after restoring $DEST_DIR." >&2
+    fi
+    rm -rf -- "$stage_dir"
+    exit "$depmod_status"
+fi
+rm -rf -- "$stage_dir"
+exec 8<&-
+
+echo "=== 3. Installing udev rules (/etc/udev/rules.d/72-nvidia-rs.rules) ==="
+cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
+# nvidia_rs desktop device permissions, symlinks, and logind/switcheroo seat tags.
+# Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
+KERNEL=="nvidiactl", MODE="0666"
+KERNEL=="nvidia[0-9]*", MODE="0666"
+KERNEL=="nvidia-modeset", MODE="0666"
+KERNEL=="nvidia-uvm", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666"
+KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
+KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="nvidia-uvm"
+KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="nvidia-modeset"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+EOF
+chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
+udevadm control --reload-rules
+
+echo "=== 4. Installing early boot service ==="
 cat > /etc/systemd/system/nvidia-rs-boot.service <<'EOF'
 [Unit]
 Description=Load nvidia_rs desktop driver stack (conditioned on nv_rs_desktop kernel cmdline)

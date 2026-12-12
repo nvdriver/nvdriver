@@ -10,12 +10,11 @@ from test_uninstall_unbind_order import sandbox_works
 ROOT = Path(__file__).resolve().parents[2]
 
 DESKTOP_MODULES = (
-    "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko", "nvidia_rs_peermem.ko",
+    "nvidia_rs_dma_retention.ko", "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko", "nvidia_rs_peermem.ko",
     "modeset_bridge/nvidia_rs_modeset_bridge.ko",
 )
 
 HOOKS = r'''
-install() { :; }
 depmod() { :; }
 udevadm() { :; }
 systemctl() { :; }
@@ -32,6 +31,10 @@ findmnt() {
 '''
 
 
+def desktop_fixture_script(script):
+    return script.replace("/lib/modules/", "/work/modules/").replace("/usr/local/sbin/", "/work/sbin/")
+
+
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopBootGrubTests(unittest.TestCase):
     def install(self, defaults, dropin=""):
@@ -39,15 +42,16 @@ class DesktopBootGrubTests(unittest.TestCase):
             work = Path(tmp)
             for directory in (
                 "tools", "etc/default/grub.d", "etc/grub.d", "etc/udev/rules.d",
-                "etc/systemd/system", "sbin", "boot/grub",
+                "etc/systemd/system", "sbin", "boot/grub", "modules",
             ):
                 (work / directory).mkdir(parents=True)
             for relative in DESKTOP_MODULES:
                 module = work / "kernel-open" / relative
                 module.parent.mkdir(parents=True, exist_ok=True)
                 module.touch()
-            shutil.copyfile(ROOT / "tools/install_desktop_boot.sh",
-                            work / "tools/install_desktop_boot.sh")
+            script = "install_desktop_boot.sh"
+            (work / "tools" / script).write_text(desktop_fixture_script((ROOT / "tools" / script).read_text()))
+            shutil.copyfile(ROOT / "tools/dma_retention_module.sh", work / "tools/dma_retention_module.sh")
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
             (work / "etc/default/grub").write_text(defaults)
             (work / "etc/default/grub.d/60-local.cfg").write_text(dropin)
@@ -58,9 +62,8 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--die-with-parent", "--cap-drop", "ALL",
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                 "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
-                 "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--ro-bind", str(work / "boot"), "/boot",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
@@ -68,7 +71,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.boot_loader = (work / "sbin/nvidia-rs-boot.sh").read_text()
+            self.boot_loader = next((work / "modules").glob("*/updates/nvidia-rs/nvidia-rs-boot.sh")).read_text()
             entries = (work / "etc/grub.d/42_nvidia_rs").read_text()
             linux_lines = [line for line in entries.splitlines() if line.startswith("\tlinux\t")]
             self.assertEqual(len(linux_lines), 2, entries)

@@ -276,7 +276,7 @@ static void __exit nvidia_rs_exit(void)
     /* Read after teardown: healthy contexts have closed and returned their
      * tokens, so a non-zero count is exactly what no longer has an owner. */
     {
-        unsigned int retained = nv_rs_dma_retained_count();
+        unsigned int retained = nvdriver_pci_dma_reserved_count();
         if (retained)
             pr_warn("nvidia_rs: unloading leaves %u retained DMA token(s); their allocations are not reclaimed\n",
                     retained);

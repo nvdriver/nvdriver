@@ -1,5 +1,6 @@
 """Boot-loader module selection in a private filesystem with recording commands."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,7 +16,7 @@ class DesktopStockModulesTests(unittest.TestCase):
     def test_stage1_loads_stock_modules_in_their_installed_format(self):
         # Render the same here-document as the installer without installing its units or boot files.
         installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
-        template = installer.split("cat > /usr/local/sbin/nvidia-rs-boot.sh <<EOF\n", 1)[1]
+        template = installer.split('cat > "$stage_dir/nvidia-rs-boot.sh" <<EOF\n', 1)[1]
         template = template.split("\nEOF\n", 1)[0]
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -25,6 +26,14 @@ class DesktopStockModulesTests(unittest.TestCase):
             (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
             stock = work / "modules/test-kernel/kernel/nvidia-580-open"
             stock.mkdir(parents=True)
+            desktop = work / "modules/test-kernel/updates/nvidia-rs"
+            desktop.mkdir(parents=True)
+            pair = ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko")
+            for module in pair:
+                (desktop / module).touch()
+            with (desktop / "dma-retention-pair.sha256").open("w") as record:
+                subprocess.run(["sha256sum", *pair], cwd=desktop, stdout=record, check=True)
+            shutil.copyfile(ROOT / "tools/dma_retention_module.sh", desktop / "dma_retention_module.sh")
             (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\nmodprobe() { :; }\nmodinfo() { echo 580; }\n"

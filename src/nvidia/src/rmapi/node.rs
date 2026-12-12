@@ -1061,6 +1061,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     pub fn drop_failed_alloc(
         &mut self,
         os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
         owner: u64,
         client: u32,
         object: u32,
@@ -1072,12 +1073,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             pid: 0,
             pinned: false,
         };
-        let mut engine = NoEngine;
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
             os,
-            engine: &mut engine,
+            engine,
             nested: &mut [],
         };
         let _ = self.server.free(&caller, client, object, &mut bound);
@@ -1562,19 +1562,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 offset: base,
                 write_only,
                 bar1,
-                compat_window,
+                admin_only,
                 ..
             } => {
-                // A non-admin class-0x3f client may allocate the register object for
-                // GL compatibility, but may only map the 64 KiB compatibility window;
-                // anything else would hand it the whole BAR0 read aperture.
-                if compat_window && !caller.admin {
-                    let Some(end) = offset.checked_add(length) else {
-                        return status::INVALID_BASE;
-                    };
-                    if end > memory::LOCAL_PRIVILEGED_COMPAT_BYTES {
-                        return status::INSUFFICIENT_PERMISSIONS;
-                    }
+                if admin_only && !caller.admin {
+                    return status::PROTECTION_FAULT;
                 }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
@@ -4459,7 +4451,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .events
                     .free_os_event(caller.owner, caller.admin, top)
                 {
-                    Ok(()) => 0,
+                    Ok(Some(event)) => {
+                        self.classes
+                            .release_semsurf_event_reservations(event.serial, os);
+                        0
+                    }
+                    Ok(None) => 0,
                     Err(_) => EINVAL,
                 };
             }
@@ -4585,7 +4582,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // A freed client's OS events are purged (`_nv054153rm`).
                 if freed.client && freed.status == status::OK {
                     self.gpu_nice.remove_client(client_h);
-                    self.classes.events.purge_client(client_h);
+                    self.classes
+                        .purge_os_events(os, |event| event.belongs_to_client(client_h));
                 }
                 freed.status
             }
@@ -5289,7 +5287,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             .os
                             .iter()
                             .flatten()
-                            .find(|o| o.client == request.client && o.fd == fd)
+                            .find(|o| o.belongs_to_client(request.client) && o.fd == fd)
                         else {
                             return status::OBJECT_NOT_FOUND;
                         };
@@ -5328,6 +5326,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     callback_fn,
                     callback_arg,
                     os_record,
+                    event_reservation: 0,
                     order: 0,
                     threshold_pending: false,
                 };
@@ -5367,6 +5366,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     index,
                     wait_val,
                     notify_handle,
+                    os,
                 ) {
                     self.classes.update_semsurf_threshold(&rec, index, os);
                     status::OK
@@ -6272,19 +6272,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         owner: u64,
     ) -> usize {
-        let mut purged_client_os = false;
-        for index in 0..self.classes.events.os.len() {
-            if self.classes.events.os[index]
-                .is_some_and(|record| self.server.client_owner(record.client) == Some(owner))
-            {
-                let _ = self.classes.events.os.clear_slot(index);
-                purged_client_os = true;
-            }
-        }
-        if purged_client_os {
-            self.classes.events.generation = self.classes.events.generation.wrapping_add(1);
-        }
-        self.classes.events.purge_file(owner);
+        self.classes.purge_os_events(os, |event| {
+            event.belongs_to_file(owner, |client| self.server.client_owner(client))
+        });
         // Unpin any exported memory backings held by this closing FD owner; release any
         // orphaned backing whose source handle was already freed before import.
         let total_slots = self.exports.slots.len();
@@ -6333,7 +6323,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
     ) -> bool {
         self.gpu_nice.remove_client(client);
-        self.classes.events.purge_client(client);
+        self.classes
+            .purge_os_events(os, |event| event.belongs_to_client(client));
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
@@ -8978,7 +8969,7 @@ mod version_negotiation_tests {
                 .iter()
                 .flatten()
                 .copied()
-                .find(|r| r.client == client && r.fd == fd)
+                .find(|r| r.belongs_to_client(client) && r.fd == fd)
         };
 
         // Closing `owner_closing` purges its cross-file OS-event record and non-stall event,

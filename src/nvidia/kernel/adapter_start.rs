@@ -2028,25 +2028,14 @@ fn boot_maxwell_pascal_pre_gsp(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
-        return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+        return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, None);
     }
     let mut guard = unsafe { lease.lock_register_io()? };
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
-    PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
-    let page = match PascalFlushPage::allocate(owner_slot, &mut guard) {
-        Ok(page) => page,
-        Err(error) => {
-            PascalFlushOwnerStore::cancel(owner_slot, guard.pci_token());
-            return Err(error);
-        }
-    };
-    let configured = page.program(&mut guard);
-    if let Err(error) = configured {
-        return retire_pascal_flush_page(page, &mut guard).and(Err(error));
-    }
+    let (page, baseline) = prepare_gp100_runtime_flush(owner_slot, &mut guard)?;
     drop(guard);
 
-    let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+    let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, baseline);
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(guard) => guard,
         Err(error) => {
@@ -2062,6 +2051,26 @@ fn boot_maxwell_pascal_pre_gsp(
     };
     let retired = retire_pascal_flush_page(page, &mut guard);
     result.and(retired)
+}
+
+#[inline(never)]
+fn prepare_gp100_runtime_flush(
+    owner_slot: usize,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(PascalFlushPage, Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>), i32> {
+    let baseline = guard.refresh_gp100_hbm_baseline()?;
+    PascalFlushOwnerStore::prepare(owner_slot, guard)?;
+    let page = match PascalFlushPage::allocate(owner_slot, guard) {
+        Ok(verified) => verified,
+        Err(error) => {
+            PascalFlushOwnerStore::cancel(owner_slot, guard.pci_token());
+            return Err(error);
+        }
+    };
+    if let Err(error) = page.program(guard) {
+        return retire_pascal_flush_page(page, guard).and(Err(error));
+    }
+    Ok((page, baseline))
 }
 
 fn retire_pascal_flush_page(
@@ -2369,6 +2378,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     level: u32,
     runtime: bool,
+    gp100_baseline: Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
@@ -2414,6 +2424,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+    let gp100_baseline = if profile.id == ChipId::Gp100 && !runtime {
+        guard.refresh_gp100_hbm_baseline()?
+    } else {
+        gp100_baseline
+    };
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -2463,7 +2478,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // restore so repeated failed opens cannot leave it dangling.
             // Tuning and initialization stay refused.
             if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-                if let Some(pending) = lease.gp100_hbm_baseline() {
+                if let Some(pending) = gp100_baseline {
                     if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
                         lease.clear_gp100_hbm_baseline();
                     }
@@ -2496,16 +2511,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        if let Some(pending) = lease.gp100_hbm_baseline() {
+        if let Some(pending) = gp100_baseline {
             if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
                 lease.clear_gp100_hbm_baseline();
             } else {
                 return Err(-5);
             }
         }
-        if !lease.reserve_gp100_hbm_slot() {
-            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
-        } else {
+        if guard.reserve_gp100_hbm_slot() {
             match apply_opt_in_gp100_hbm(pci, &mut guard) {
                 Gp100HbmTuneOutcome::Unchanged => {
                     lease.release_unused_gp100_hbm_slot();
@@ -3349,5 +3362,90 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp100_runtime_flush_requires_verified_baseline_before_register_access() {
+        use core::{ffi::c_void, mem::MaybeUninit};
+        use crate::gpu::{self, GpuLease, KernelGpu, ProbeInfo};
+        use crate::gsp_bringup::test_quarantine_lock;
+        use nv_rs_core::gpu::hbm_clock::HbmCoeff;
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_pci_set_dsn(pci: *mut c_void, dsn: u64);
+            fn fixture_register_accesses() -> u32;
+            fn fixture_live_dma() -> u32;
+        }
+        unsafe extern "C" fn lock(_: *mut c_void) -> i32 { 0 }
+        unsafe extern "C" fn done(_: *mut c_void) {}
+
+        let _guard = test_quarantine_lock();
+        let info = ProbeInfo {
+            vendor: 0x10de, device: 0x15f0, subvendor: 0x10de, subdevice: 0,
+            boot0: 0x1300_00a1, boot1: 0, boot42: 0x1300_0000,
+        };
+        let pci = unsafe { fixture_pci_create() };
+        let dsn = 0x1234_5678_9abc_def0;
+        let baseline = HbmCoeff(0x0001_3502);
+        let mut storage = std::boxed::Box::<KernelGpu>::new_uninit();
+        let raw = MaybeUninit::as_mut_ptr(&mut storage);
+        let prepare = || unsafe {
+            assert_eq!(
+                gpu::nv_rs_gpu_prepare_owned(pci, &info, raw, pci, Some(done), Some(done), Some(lock), Some(done)),
+                0
+            );
+            assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw, 5, 26, 3, 0, 0), 0);
+            GpuLease::acquire_pinned(raw).unwrap()
+        };
+
+        unsafe { fixture_pci_set_dsn(pci, dsn) };
+        let lease = prepare();
+        let guard = unsafe { lease.lock_register_io() }.unwrap();
+        assert!(guard.reserve_gp100_hbm_slot());
+        lease.record_gp100_hbm_baseline(baseline);
+        drop(guard);
+        drop(lease);
+        unsafe { gpu::nv_rs_gpu_release_driver(raw) };
+
+        unsafe { fixture_pci_set_dsn(pci, 0) };
+        let lease = prepare();
+        let mut guard = unsafe { lease.lock_register_io() }.unwrap();
+        let before = unsafe { fixture_register_accesses() };
+        assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_register_accesses() }, before);
+
+        super::PascalFlushOwnerStore::prepare(0, &mut guard).unwrap();
+        let page = super::PascalFlushPage::allocate(0, &mut guard).unwrap();
+        assert!(super::PascalFlushOwnerStore::retain_reserved(page).is_ok());
+        let before = unsafe { fixture_register_accesses() };
+        let allocations = unsafe { fixture_live_dma() };
+        assert_eq!(allocations, 1);
+        assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
+        assert_eq!(unsafe { fixture_register_accesses() }, before);
+        assert_eq!(unsafe { fixture_live_dma() }, allocations);
+
+        let mut page = {
+            let flags = super::PascalFlushOwnerStore::lock();
+            let owners = unsafe { &mut *super::PASCAL_FLUSH_OWNERS.0.get() };
+            let retained = owners[0].take();
+            super::PascalFlushOwnerStore::unlock(flags);
+            let Some(super::PascalFlushOwnerState::Retained(page)) = retained else {
+                panic!("same-owner flush page must remain retained");
+            };
+            assert_eq!(page.pci, pci);
+            page
+        };
+        unsafe { page.dma.force_close() }.unwrap();
+        unsafe { fixture_pci_set_dsn(pci, dsn) };
+        assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
+        lease.clear_gp100_hbm_baseline();
+        drop(guard);
+        drop(lease);
+        unsafe { gpu::nv_rs_gpu_release_driver(raw) };
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 }

@@ -614,7 +614,7 @@ impl VfTlbInvalidate {
     pub fn issue<E>(
         self,
         wait: impl Fn() -> core::result::Result<(), E>,
-        mut write: impl FnMut(u32, u32),
+        mut write: impl FnMut(u32, u32) -> core::result::Result<(), E>,
     ) -> core::result::Result<(), E> {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
@@ -629,10 +629,10 @@ impl VfTlbInvalidate {
         wait()?;
         if let Some(pdb) = pdb {
             // ADDR starts at bit 4, with VRAM aperture (bit 1) clear.
-            write(PDB, ((pdb >> 12) as u32) << 4);
-            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff);
+            write(PDB, ((pdb >> 12) as u32) << 4)?;
+            write(UPPER_PDB, ((pdb >> 40) as u32) & 0xf_ffff)?;
         }
-        write(VF_MMU_INVALIDATE, command);
+        write(VF_MMU_INVALIDATE, command)?;
         wait()
     }
 }
@@ -1856,7 +1856,9 @@ pub enum LargeReply {
 pub enum LargeRpcErr {
     /// More records than RPC_LARGE_MAX_RECORDS.
     TooLarge,
-    /// The send of a record failed: errno, and whether an earlier record is on the queue.
+    /// The send of a record failed: errno, and whether any record was published,
+    /// including the failed record itself (callers must not fall back to another
+    /// implementation in either case when the flag is `true`).
     Push(i32, bool),
     /// The wait for a reply record failed.
     Wait(i32),
@@ -1900,13 +1902,13 @@ pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
     fn take_seq(&mut self) -> u32;
-    /// Sends one record.
+    /// Sends one record. Errors indicate whether its write pointer was published.
     fn push_record(
         &mut self,
         function: u32,
         payload: &[u8],
         seq: u32,
-    ) -> core::result::Result<(), i32>;
+    ) -> core::result::Result<(), (i32, bool)>;
     /// Waits for the reply record and copies up to rx.len() payload bytes to rx.
     /// Returns (rpc_result, payload bytes of the record). On an error it has marked (function, seq) stale.
     fn wait_record(
@@ -1985,14 +1987,14 @@ pub fn rpc_large_for<T: LargeRpcIo>(
         if k == 0 {
             first = seq;
         }
-        if let Err(e) = io.push_record(f, &buf[span], seq) {
-            for j in rpc_large_dropped(records, k, false) {
+        if let Err((e, published)) = io.push_record(f, &buf[span], seq) {
+            for j in 0..k + usize::from(published) {
                 io.mark_stale_record(
                     rpc_record_function(function, j),
                     first.wrapping_add(j as u32),
                 );
             }
-            return Err(LargeRpcErr::Push(e, k > 0));
+            return Err(LargeRpcErr::Push(e, k > 0 || published));
         }
     }
 
@@ -4269,7 +4271,10 @@ mod tests {
                     trace.borrow_mut().push((0xb8_30b0, None));
                     Ok::<(), ()>(())
                 },
-                |reg, value| trace.borrow_mut().push((reg, Some(value))),
+                |reg, value| {
+                    trace.borrow_mut().push((reg, Some(value)));
+                    Ok(())
+                },
             )
             .unwrap();
         assert_eq!(
@@ -4290,7 +4295,13 @@ mod tests {
 
         let mut writes = std::vec::Vec::new();
         VfTlbInvalidate::AllPdbs
-            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .issue(
+                || Ok::<(), ()>(()),
+                |reg, value| {
+                    writes.push((reg, value));
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
@@ -4306,10 +4317,25 @@ mod tests {
                         Err(-110)
                     }
                 },
-                |reg, value| writes.push((reg, value)),
+                |reg, value| {
+                    writes.push((reg, value));
+                    Ok(())
+                },
             ),
             Err(-110)
         );
+        let mut refused = std::vec::Vec::new();
+        assert_eq!(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+                || Ok(()),
+                |reg, _| {
+                    refused.push(reg);
+                    Err(-5)
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!(refused, [0xb8_30a0]);
         assert_eq!(
             writes,
             [
@@ -5487,6 +5513,7 @@ mod tests {
     struct Fake {
         seq: u32,
         push_fail_at: Option<usize>,
+        push_failure_published: bool,
         replies: Vec<(u32, usize)>,
         pushes: Vec<(u32, u32, usize)>,
         waits: Vec<(u32, u32)>,
@@ -5500,6 +5527,7 @@ mod tests {
             Self {
                 seq,
                 push_fail_at,
+                push_failure_published: false,
                 replies,
                 pushes: Vec::new(),
                 waits: Vec::new(),
@@ -5522,10 +5550,10 @@ mod tests {
             function: u32,
             payload: &[u8],
             seq: u32,
-        ) -> core::result::Result<(), i32> {
+        ) -> core::result::Result<(), (i32, bool)> {
             let call = self.pushes.len();
             if self.push_fail_at == Some(call) {
-                return Err(-11);
+                return Err((-11, self.push_failure_published));
             }
             self.pushes.push((function, seq, payload.len()));
             Ok(())
@@ -5642,6 +5670,25 @@ mod tests {
         assert!(fake.wait_stale.is_empty());
         assert!(buf[..max].iter().all(|&b| b == 1));
         assert!(buf[max..tx_len].iter().all(|&b| b == 2));
+    }
+
+    #[test]
+    fn ga10x_large_rpc_marks_the_failed_record_stale_if_its_pointer_was_published() {
+        const F: u32 = 0x2080_0001;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let tx_len = max_rpc_payload(abi) + 1;
+        let mut buf = vec![0u8; tx_len];
+        for (failed, stale) in [(0, vec![(F, 10)]), (1, vec![(F, 10), (C, 11)])] {
+            let mut fake = Fake::new(10, Some(failed), vec![]);
+            fake.push_failure_published = true;
+            assert_eq!(
+                rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+                Err(LargeRpcErr::Push(-11, true))
+            );
+            assert_eq!(fake.stale, stale);
+            assert!(fake.waits.is_empty());
+        }
     }
 
     #[test]
@@ -6116,8 +6163,15 @@ mod tests {
             fn read(&mut self, reg: u32) -> u32 {
                 self.0[reg as usize]
             }
-            fn write(&mut self, reg: u32, val: u32) {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                val: u32,
+                before_write: impl FnOnce(),
+            ) -> core::result::Result<(), i32> {
+                before_write();
                 self.0[reg as usize] = val;
+                Ok(())
             }
         }
         struct SimMem {
@@ -6403,7 +6457,7 @@ mod tests {
                 function: u32,
                 payload: &[u8],
                 seq: u32,
-            ) -> core::result::Result<(), i32> {
+            ) -> core::result::Result<(), (i32, bool)> {
                 let msg = &mut self.elem[ELEM_PAY..ELEM_PAY + MAX_RPC];
                 msg.fill(0);
                 let hdr = if function == func::CONTINUATION_RECORD {
@@ -6422,7 +6476,7 @@ mod tests {
                     (RPC_HEADER_BYTES + payload.len()) as u32,
                     || false,
                 )
-                .map_err(|_| -5)
+                .map_err(|_| (-5, false))
             }
             fn wait_record(
                 &mut self,

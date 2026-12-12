@@ -204,8 +204,11 @@ pub fn can_send(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus
         && io.read32(MSGQ_HEAD)? == io.read32(MSGQ_TAIL)?)
 }
 
-/// `kfspSendPacket_GH100`: writes one packet into the FSP's EMEM and rings the queue.
-pub fn send(io: &mut impl RegisterIo, packet: &[u8]) -> core::result::Result<(), NvStatus> {
+/// Stages the EMEM writes of `kfspSendPacket_GH100` before publishing the queue cursors.
+pub fn stage_send(
+    io: &mut impl RegisterIo,
+    packet: &[u8],
+) -> core::result::Result<StagedSend, NvStatus> {
     if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
         return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
     }
@@ -213,9 +216,22 @@ pub fn send(io: &mut impl RegisterIo, packet: &[u8]) -> core::result::Result<(),
     for w in packet.as_chunks::<4>().0 {
         io.write32(EMEMD, u32::from_le_bytes(*w))?;
     }
-    // TAIL is the last word written; HEAD goes last because it interrupts the FSP
-    io.write32(QUEUE_TAIL, packet.len() as u32 - 4)?;
-    io.write32(QUEUE_HEAD, 0)
+    Ok(StagedSend {
+        last_word: packet.len() as u32 - 4,
+    })
+}
+
+pub struct StagedSend {
+    last_word: u32,
+}
+
+impl StagedSend {
+    pub fn publish(
+        self,
+        write_tail_then_head: impl FnOnce((u32, u32), (u32, u32)) -> core::result::Result<(), NvStatus>,
+    ) -> core::result::Result<(), NvStatus> {
+        write_tail_then_head((QUEUE_TAIL, self.last_word), (QUEUE_HEAD, 0))
+    }
 }
 
 /// `NVDM_PAYLOAD_COMMAND_RESPONSE`.
@@ -227,32 +243,63 @@ pub struct Reply {
     pub error: u32,
 }
 
-/// Takes the FSP's reply out of the message queue; `None` while there is none.
-pub fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply>, NvStatus> {
+pub struct PendingReply {
+    head: u32,
+    tail: u32,
+}
+
+pub fn poll_reply(
+    io: &mut impl RegisterIo,
+) -> core::result::Result<Option<PendingReply>, NvStatus> {
     let head = io.read32(MSGQ_HEAD)?;
     let tail = io.read32(MSGQ_TAIL)?;
-    if head == tail {
-        return Ok(None);
+    Ok((head != tail).then_some(PendingReply { head, tail }))
+}
+
+impl PendingReply {
+    pub fn take(self, io: &mut impl RegisterIo) -> core::result::Result<Reply, NvStatus> {
+        let reply = self.read(io)?;
+        reply.take(|tail, head, cursor| {
+            io.write32(tail, cursor)?;
+            io.write32(head, cursor)
+        })
     }
-    let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
-    let mut w = [0u32; 5];
-    if (20..=CHANNEL_BYTES).contains(&bytes) {
-        io.write32(EMEMC, EMEMC_AINCR)?;
-        for v in w.iter_mut() {
-            *v = io.read32(EMEMD)?;
+
+    pub fn read(self, io: &mut impl RegisterIo) -> core::result::Result<ReadReply, NvStatus> {
+        let Self { head, tail } = self;
+        let bytes = tail.wrapping_sub(head).wrapping_add(4) as usize;
+        let mut w = [0u32; 5];
+        if (20..=CHANNEL_BYTES).contains(&bytes) {
+            io.write32(EMEMC, EMEMC_AINCR)?;
+            for v in w.iter_mut() {
+                *v = io.read32(EMEMD)?;
+            }
         }
+        Ok(ReadReply { head, words: w })
     }
-    // TAIL = HEAD: the packet was received
-    io.write32(MSGQ_TAIL, head)?;
-    io.write32(MSGQ_HEAD, head)?;
-    if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
-        return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+}
+
+pub struct ReadReply {
+    head: u32,
+    words: [u32; 5],
+}
+
+impl ReadReply {
+    pub fn take(
+        self,
+        acknowledge: impl FnOnce(u32, u32, u32) -> core::result::Result<(), NvStatus>,
+    ) -> core::result::Result<Reply, NvStatus> {
+        acknowledge(MSGQ_TAIL, MSGQ_HEAD, self.head)?;
+        let w = self.words;
+        if w[1] != mctp_create_nvdm_header(NVDM_TYPE_FSP_RESPONSE) {
+            return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
+        }
+        Ok(Reply {
+            task_id: w[2],
+            command: w[3],
+            error: w[4],
+        })
     }
-    Ok(Some(Reply {
-        task_id: w[2],
-        command: w[3],
-        error: w[4],
-    }))
 }
 
 /// `_kfspIsGspTargetMaskReleased`: the GSP's registers answer the CPU again (`0xbadf41xx` or 0 while they are
@@ -270,6 +317,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::vec;
     use std::vec::Vec;
+
+    fn take_reply(io: &mut impl RegisterIo) -> core::result::Result<Option<Reply>, NvStatus> {
+        poll_reply(io)?.map(|reply| reply.take(io)).transpose()
+    }
 
     fn fmc_elf(parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut names = vec![0u8];
@@ -420,14 +471,20 @@ mod tests {
         assert_eq!(can_send(&mut io), Ok(true));
         assert_eq!(take_reply(&mut io), Ok(None));
         let packet: Vec<u8> = (0..COT_PACKET_BYTES as u32).map(|b| b as u8).collect();
-        send(&mut io, &packet).unwrap();
+        let staged = stage_send(&mut io, &packet).unwrap();
+        staged
+            .publish(|(tail, last_word), (head, zero)| {
+                io.write32(tail, last_word)?;
+                io.write32(head, zero)
+            })
+            .unwrap();
         assert_eq!(io.emem.len(), COT_PACKET_BYTES / 4);
         assert_eq!(io.emem[0], 0x0302_0100);
         assert_eq!(io.regs[&QUEUE_TAIL], COT_PACKET_BYTES as u32 - 4);
         assert_eq!(io.order[io.order.len() - 2..], [QUEUE_TAIL, QUEUE_HEAD]);
         assert_eq!(can_send(&mut io), Ok(false));
-        assert!(send(&mut io, &[0u8; 1028]).is_err());
-        assert!(send(&mut io, &[0u8; 6]).is_err());
+        assert!(stage_send(&mut io, &[0u8; 1028]).is_err());
+        assert!(stage_send(&mut io, &[0u8; 6]).is_err());
 
         // a refusal (0xa1, invalid data) is returned, and TAIL = HEAD empties the queue
         io.emem = vec![0xc000_0000, 0x1510_de7e, 2, 0x14, 0xa1];

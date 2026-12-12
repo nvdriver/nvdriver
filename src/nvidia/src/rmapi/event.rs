@@ -17,6 +17,7 @@
 //! event record).
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
+use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 
 pub const ESC_ALLOC_OS_EVENT: u32 = 0xce;
@@ -47,14 +48,27 @@ pub const EVENTS: usize = 512;
 /// One record of the open layer's event list (`nv_event_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OsEvent {
-    /// `hParent`: the client handle of the request (not validated by the original).
-    pub client: u32,
+    client: Option<NonZeroU32>,
     /// The descriptor number the caller named (not checked against the calling file).
     pub fd: u32,
     /// The file the escape came through (`nvfp`).
     pub file: u64,
     /// Identity of this record; what a class 0x79 allocation returns in `data`.
     pub serial: u64,
+}
+
+impl OsEvent {
+    pub(crate) fn belongs_to_client(&self, client: u32) -> bool {
+        self.client.is_some_and(|handle| handle.get() == client)
+    }
+
+    pub(crate) fn belongs_to_file(
+        &self,
+        file: u64,
+        client_owner: impl FnOnce(u32) -> Option<u64>,
+    ) -> bool {
+        self.file == file || self.client.and_then(|client| client_owner(client.get())) == Some(file)
+    }
 }
 
 /// What an event is registered on.
@@ -188,7 +202,7 @@ impl<A: RmAlloc> Table<A> {
         self.os
             .iter()
             .flatten()
-            .find(|record| record.client == client && record.fd == fd)
+            .find(|record| record.client == NonZeroU32::new(client) && record.fd == fd)
             .copied()
     }
     pub fn os_event_count(&self) -> usize {
@@ -231,7 +245,7 @@ impl<A: RmAlloc> Table<A> {
                 self.serial = serial;
                 self.generation = self.generation.wrapping_add(1);
                 *slot = Some(OsEvent {
-                    client,
+                    client: NonZeroU32::new(client),
                     fd,
                     file,
                     serial,
@@ -253,26 +267,27 @@ impl<A: RmAlloc> Table<A> {
         file: u64,
         admin: bool,
         top: &mut [u8],
-    ) -> Result<(), NvStatus> {
+    ) -> Result<Option<OsEvent>, NvStatus> {
         if top.len() != ESCAPE_BYTES {
             return Err(status::INVALID_ARGUMENT);
         }
         let (client, fd) = (word(top, 0), word(top, 8));
         let idx = self.os.iter().position(|slot| {
             slot.is_some_and(|record| {
-                record.client == client && record.fd == fd && (admin || record.file == file)
+                record.client == NonZeroU32::new(client)
+                    && record.fd == fd
+                    && (admin || record.file == file)
             })
         });
-        let result = match idx {
-            Some(i) => {
-                let _ = self.os.clear_slot(i);
-                self.generation = self.generation.wrapping_add(1);
-                status::OK
-            }
-            None => status::INVALID_EVENT,
+        let removed = idx.and_then(|i| self.os.clear_slot(i));
+        let result = if removed.is_some() {
+            self.generation = self.generation.wrapping_add(1);
+            status::OK
+        } else {
+            status::INVALID_EVENT
         };
         put(top, 12, result.0);
-        Ok(())
+        Ok(removed)
     }
 
     /// `rm_client_free_os_events`: a root client was freed.
@@ -280,24 +295,7 @@ impl<A: RmAlloc> Table<A> {
         let mut purged = 0;
         let len = self.os.len();
         for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.client == client) {
-                let _ = self.os.clear_slot(idx);
-                purged += 1;
-            }
-        }
-        if purged != 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        purged
-    }
-
-    /// `free_os_events(nvfp, 0)` of `rm_cleanup_file_private`: a file was closed. The
-    /// original's test also matches records whose client handle is 0.
-    pub fn purge_file(&mut self, file: u64) -> usize {
-        let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
+            if self.os[idx].is_some_and(|record| record.belongs_to_client(client)) {
                 let _ = self.os.clear_slot(idx);
                 purged += 1;
             }

@@ -2,6 +2,7 @@
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/completion.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/pm.h>
@@ -14,6 +15,7 @@
 #include <linux/workqueue.h>
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "pci_aer.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
@@ -38,8 +40,7 @@ extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
-extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
-extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
+extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id, struct nv_rs_pci *lease);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -47,9 +48,6 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #define NV_RS_PM_ACTION_STANDBY   1u
 #define NV_RS_PM_RESUME_RESTART_RUNTIME (1u << 1)
 #define NV_RS_PM_RESUME_FROM_SYSTEM     (1u << 2)
-#define NV_RS_PM_QUARANTINE_NONE             0u
-#define NV_RS_PM_QUARANTINE_PERMANENT        2u
-#define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
 #else
@@ -57,6 +55,9 @@ static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
+static char *activation_id = "";
+module_param(activation_id, charp, 0400);
+MODULE_PARM_DESC(activation_id, "Installer activation that loaded this module, so recovery acts only on its own load; unused by the driver");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -226,6 +227,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
+    nv_rs_pci_finish_remove(lease);
     nv_rs_pci_put(lease);
     return error;
 }
@@ -281,6 +283,16 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
            (u32)PCI_SLOT(pdev->devfn);
 }
 
+static u32 nv_rs_owner_quarantine_state(struct nv_rs_gpu_owner *owner, u32 gpu_id, bool nonblocking)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+    u32 state = nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, lease, nonblocking);
+
+    if (lease)
+        nv_rs_pci_put(lease);
+    return state;
+}
+
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
@@ -322,6 +334,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
     nv_rs_gpu_owner_unregister_open(owner);
+    nv_rs_gpu_owner_aer_teardown_join(owner);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
 #ifdef CONFIG_PM
@@ -413,6 +426,15 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 #endif
 
 #ifdef CONFIG_PM
+static void nv_rs_owner_retry_retained_cleanup(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+
+    nv_rs_gpu_pm_retry_retained_cleanup(gpu_id, lease);
+    if (lease)
+        nv_rs_pci_put(lease);
+}
+
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner;
@@ -420,11 +442,9 @@ static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 
     if (!pdev)
         return false;
-    if (nv_rs_gpu_pm_quarantine_state(nv_rs_pdev_gpu_id(pdev)) ==
-        NV_RS_PM_QUARANTINE_PERMANENT)
-        return false;
     owner = pci_get_drvdata(pdev);
-    if (!owner)
+    if (!owner || nv_rs_owner_quarantine_state(owner, nv_rs_pdev_gpu_id(pdev), false) ==
+                  NV_RS_PM_QUARANTINE_PERMANENT)
         return false;
     gpu = nv_rs_gpu_owner_state(owner);
     return nv_rs_gpu_pm_is_runtime_suspended(gpu) ||
@@ -467,7 +487,7 @@ static void nv_rs_pm_schedule_runtime_err_recovery(struct nv_rs_gpu_owner *owner
     struct nv_rs_pci *lease;
 
     if (!owner ||
-        nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
+        nv_rs_owner_quarantine_state(owner, gpu_id, false) == NV_RS_PM_QUARANTINE_PERMANENT)
         return;
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease)
@@ -479,9 +499,10 @@ static void nv_rs_pm_schedule_runtime_err_recovery(struct nv_rs_gpu_owner *owner
 static void nv_rs_pm_mark_runtime_suspended_for_retry(struct device *dev,
                                                       u32 gpu_id)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(to_pci_dev(dev));
     int err;
 
-    if (nv_rs_gpu_pm_quarantine_state(gpu_id) == NV_RS_PM_QUARANTINE_PERMANENT)
+    if (nv_rs_owner_quarantine_state(owner, gpu_id, false) == NV_RS_PM_QUARANTINE_PERMANENT)
         return;
 
     /* System resume runs with runtime PM disabled by the PM core
@@ -649,13 +670,6 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
-    if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
-        dev_err(dev,
-                "PM resume quarantine verification failed (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
-                gpu_id);
-        nv_rs_pm_return_to_d3hot(pdev, true);
-        return -EIO;
-    }
     lease = nv_rs_gpu_owner_pci_get(owner);
     if (!lease) {
         dev_err(dev,
@@ -664,16 +678,15 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
-    if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
-        if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
-            nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
-            nv_rs_pci_put(lease);
-            dev_err(dev,
-                    "PM resume cannot clear suspend DMA revocation (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
-                    gpu_id);
-            nv_rs_pm_return_to_d3hot(pdev, true);
-            return -EIO;
-        }
+    if ((nv_rs_pci_is_suspend_dma_revoked(lease) &&
+         !nv_rs_gpu_owner_runtime_stop_bounded(owner, 0)) ||
+        nv_rs_gpu_pm_quarantine_state_for_pci(gpu_id, lease, false) != NV_RS_PM_QUARANTINE_NONE) {
+        nv_rs_pci_put(lease);
+        dev_err(dev,
+                "PM resume cannot restore Bus Master (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
+                gpu_id);
+        nv_rs_pm_return_to_d3hot(pdev, true);
+        return -EIO;
     }
     was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
     error = nv_rs_pci_bus_master(lease, true);
@@ -714,9 +727,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (decision == 0)
         return 0;
 
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id, false);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+        nv_rs_owner_retry_retained_cleanup(owner, gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
         nv_rs_gpu_pm_resume_fail(gpu);
         dev_err(dev,
@@ -742,9 +755,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
                 nv_rs_pm_mark_runtime_suspended_for_retry(dev, gpu_id);
                 return -EIO;
             }
-            quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+            quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id, false);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-                nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+                nv_rs_owner_retry_retained_cleanup(owner, gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
                 nv_rs_gpu_pm_resume_fail(gpu);
                 dev_err(dev,
@@ -903,9 +916,9 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
     if (!owner)
         return 0;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id, false);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+        nv_rs_owner_retry_retained_cleanup(owner, gpu_id);
         nv_rs_pm_return_to_d3hot(pdev, false);
         dev_err(dev,
                 "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
@@ -926,9 +939,9 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
                 return -EIO;
             }
-            quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+            quarantine_state = nv_rs_owner_quarantine_state(owner, gpu_id, false);
             if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-                nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+                nv_rs_owner_retry_retained_cleanup(owner, gpu_id);
                 nv_rs_pm_return_to_d3hot(pdev, false);
                 dev_err(dev,
                         "refusing runtime PM resume for permanently DMA-quarantined GSP session (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
@@ -1016,24 +1029,39 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                                                  pci_channel_state_t state)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
     bool worker_stopped = true;
+    int quiesce_error = 0;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    /* Contain DMA immediately before waiting on the runtime worker, bound the
-     * wait so PCIe AER receives the recovery decision promptly, and reassert
-     * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
-    pci_clear_master(pdev);
-    if (owner) {
+    /* Contain DMA before waiting for runtime and RMAPI teardown. */
+    if (owner)
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
-            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-        } else {
+    else
+        pci_clear_master(pdev);
+    if (owner) {
+        bool diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
+        long remaining;
+
+        if (!diagnostic_locked || state != pci_channel_io_normal) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
             nv_rs_pci_revoke_bus_master_for_suspend(lease);
             nv_rs_pci_put(lease);
-            nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pdev_gpu_id(pdev));
         }
-        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+        if (!diagnostic_locked)
+            quiesce_error = nv_rs_gpu_owner_aer_teardown(owner, nv_rs_pdev_gpu_id(pdev), deadline, true);
+        remaining = deadline - jiffies;
+        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(
+            owner, remaining > 0 ? jiffies_to_msecs(remaining) : 0);
+        if (diagnostic_locked) {
+            if (worker_stopped && !nv_rs_gpu_owner_runtime_active(owner)) {
+                u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+
+                quiesce_error = nv_rs_gpu_owner_aer_teardown(owner, gpu_id, deadline,
+                                                            state != pci_channel_io_normal);
+            }
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        }
     }
     pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
@@ -1046,6 +1074,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
                 "nvidia_rs: runtime worker did not retire during AER; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
     }
+    if (quiesce_error == -ETIMEDOUT) {
+        dev_err(&pdev->dev, "nvidia_rs: GSP teardown timed out during AER; disconnecting device\n");
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     return PCI_ERS_RESULT_NEED_RESET;
 }
 
@@ -1056,127 +1088,95 @@ void nv_rs_pci_notify_boot_ended(void)
     wake_up_all(&nv_rs_aer_boot_wait);
 }
 
+static u32 nv_rs_aer_quarantine_state(u32 gpu_id, struct nv_rs_pci *lease, unsigned long deadline)
+{
+    return nv_rs_aer_wait_quarantine(gpu_id, lease, deadline, &nv_rs_aer_boot_wait,
+                                     &nv_rs_rmapi_unlock_wait);
+}
+
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    unsigned long deadline = jiffies + msecs_to_jiffies(10000);
+    struct nv_rs_pci *lease;
+    bool revoked, was_revoked = false;
     u32 quarantine_state;
+    int bm_err;
 
+    pci_clear_master(pdev);
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
-        pci_clear_master(pdev);
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
     }
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
-    if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
-        pci_clear_master(pdev);
-        if (!wait_event_timeout(nv_rs_aer_boot_wait,
-                                (quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id)) !=
-                                    NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS,
-                                msecs_to_jiffies(10000))) {
-            dev_err(&pdev->dev,
-                    "nvidia_rs: GA10x boot did not retire during AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
-                    gpu_id);
-            return PCI_ERS_RESULT_DISCONNECT;
-        }
-    }
-
-    if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        u16 cmd;
-
-        pci_clear_master(pdev);
-        if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
-            cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER)) {
-            dev_err(&pdev->dev,
-                    "nvidia_rs: could not confirm Bus Master disabled on AER slot_reset; disconnecting device\n");
-            return PCI_ERS_RESULT_DISCONNECT;
-        }
-        nv_rs_gpu_pm_retry_retained_cleanup(gpu_id);
+    lease = nv_rs_gpu_owner_pci_get(owner);
+    if (!lease) {
         dev_err(&pdev->dev,
-                "nvidia_rs: refusing AER slot_reset for permanently DMA-quarantined GSP session (gpu_id=0x%08x); disconnecting device\n",
+                "nvidia_rs: PCI lease unavailable on AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
                 gpu_id);
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
+    quarantine_state = nv_rs_aer_quarantine_state(gpu_id, lease, deadline);
+    if (quarantine_state != NV_RS_PM_QUARANTINE_NONE) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: AER slot_reset refused DMA quarantine state (gpu_id=0x%08x, state=%u); disconnecting device\n",
+                gpu_id, quarantine_state);
+        goto disconnect;
+    }
+
     if (pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);
-        return PCI_ERS_RESULT_DISCONNECT;
+        goto disconnect;
     }
-
     pci_clear_master(pdev);
 
-    quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
+    quarantine_state = nv_rs_aer_quarantine_state(gpu_id, lease, deadline);
     if (quarantine_state != NV_RS_PM_QUARANTINE_NONE) {
-        pci_disable_device(pdev);
         dev_err(&pdev->dev,
-                "nvidia_rs: AER slot_reset found DMA quarantine (gpu_id=0x%08x, state=%u); disconnecting device\n",
+                "nvidia_rs: AER slot_reset refused DMA quarantine state (gpu_id=0x%08x, state=%u); disconnecting device\n",
                 gpu_id, quarantine_state);
-        return PCI_ERS_RESULT_DISCONNECT;
+        goto disable;
     }
 
-    {
-        void *gpu = nv_rs_gpu_owner_state(owner);
-        struct nv_rs_pci *lease;
-
-        if (nv_rs_gpu_pm_verify_alive(gpu) != 0) {
-            pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
-            dev_err(&pdev->dev,
-                    "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
-                    gpu_id);
-            return PCI_ERS_RESULT_DISCONNECT;
-        }
-
-        lease = nv_rs_gpu_owner_pci_get(owner);
-        if (!lease) {
-            pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
-            dev_err(&pdev->dev,
-                    "nvidia_rs: PCI lease unavailable on AER slot_reset (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
-                    gpu_id);
-            return PCI_ERS_RESULT_DISCONNECT;
-        }
-        {
-            bool was_revoked = false;
-            int bm_err;
-
-            if (nv_rs_pci_is_suspend_dma_revoked(lease)) {
-                if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
-                    nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
-                    nv_rs_pci_put(lease);
-                    pci_clear_master(pdev);
-                    if (pci_is_enabled(pdev))
-                        pci_disable_device(pdev);
-                    dev_err(&pdev->dev,
-                            "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
-                            gpu_id);
-                    return PCI_ERS_RESULT_DISCONNECT;
-                }
-                was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
-            }
-            bm_err = nv_rs_pci_bus_master(lease, true);
-            if (bm_err) {
-                if (was_revoked)
-                    nv_rs_pci_revoke_bus_master_for_suspend(lease);
-                nv_rs_pci_put(lease);
-                pci_clear_master(pdev);
-                if (pci_is_enabled(pdev))
-                    pci_disable_device(pdev);
-                dev_err(&pdev->dev,
-                        "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
-                        gpu_id, bm_err);
-                return PCI_ERS_RESULT_DISCONNECT;
-            }
-            nv_rs_pci_put(lease);
-            if (was_revoked)
-                nv_rs_rmapi_engine_events_later();
-        }
+    if (nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) != 0) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
+                gpu_id);
+        goto disable;
     }
 
+    revoked = nv_rs_pci_is_suspend_dma_revoked(lease);
+    if ((revoked && !nv_rs_gpu_owner_runtime_stop_bounded(owner, 0)) ||
+        nv_rs_aer_quarantine_state(gpu_id, lease, deadline) != NV_RS_PM_QUARANTINE_NONE) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: AER slot_reset cannot restore Bus Master (gpu_id=0x%08x); disconnecting device\n",
+                gpu_id);
+        goto disable;
+    }
+    if (revoked)
+        was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+    bm_err = nv_rs_pci_aer_restore_bus_master(lease);
+    if (bm_err) {
+        if (was_revoked)
+            nv_rs_pci_revoke_bus_master_for_suspend(lease);
+        dev_err(&pdev->dev,
+                "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
+                gpu_id, bm_err);
+        goto disable;
+    }
+    nv_rs_pci_put(lease);
+    if (was_revoked)
+        nv_rs_rmapi_engine_events_later();
     return PCI_ERS_RESULT_RECOVERED;
+
+disable:
+    pci_clear_master(pdev);
+    pci_disable_device(pdev);
+disconnect:
+    nv_rs_pci_put(lease);
+    return PCI_ERS_RESULT_DISCONNECT;
 }
 
 static void nv_rs_aer_resume(struct pci_dev *pdev)
@@ -1187,6 +1187,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
          * and retired while the PCIe slot was being reset. */
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        nv_rs_rmapi_engine_events_later();
     }
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
@@ -1231,26 +1232,26 @@ int nv_rs_pci_driver_register(void)
 #endif
         return error;
     }
+    error = nv_rs_pci_retained_dma_register();
+    if (error)
+        goto fail_owner_queue;
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
-    if (error) {
-        nv_rs_acpi_power_exit();
-#ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
-#endif
-        nv_rs_gpu_owner_queue_destroy();
-        return error;
-    }
+    if (error)
+        goto fail_retained_dma;
     error = nv_rs_platform_driver_register();
-    if (error) {
-        nv_rs_rmapi_stop_backing_reclaim();
-        pci_unregister_driver(&nv_rs_driver);
-        nv_rs_acpi_power_exit();
+    if (!error)
+        return 0;
+    nv_rs_rmapi_stop_backing_reclaim();
+    pci_unregister_driver(&nv_rs_driver);
+fail_retained_dma:
+    nv_rs_acpi_power_exit();
+    nv_rs_pci_retained_dma_unregister();
+fail_owner_queue:
 #ifdef CONFIG_PCI_IOV
-        nv_rs_sriov_drain_and_destroy_wq();
+    nv_rs_sriov_drain_and_destroy_wq();
 #endif
-        nv_rs_gpu_owner_queue_destroy();
-    }
+    nv_rs_gpu_owner_queue_destroy();
     return error;
 }
 void nv_rs_pci_driver_unregister(void)
@@ -1258,6 +1259,7 @@ void nv_rs_pci_driver_unregister(void)
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+    nv_rs_pci_retained_dma_unregister();
     nv_rs_acpi_power_exit();
 #ifdef CONFIG_PCI_IOV
     nv_rs_sriov_drain_and_destroy_wq();

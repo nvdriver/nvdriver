@@ -220,7 +220,7 @@ pub(crate) struct Objects {
     /// Quarantined `(root, space_id)` VA spaces whose `vas_release` TLB invalidation failed:
     /// dynamically backed so every unretired root retains an owned recovery record until a
     /// subsequent flush + TLB invalidate confirms retirement and frees its page tables.
-    unretired_vas: KernelVec<(u64, u64)>,
+    pub(crate) unretired_vas: KernelVec<(u64, u64)>,
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
@@ -1059,7 +1059,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.mem.publish_va_edits(root).is_ok() {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -2845,16 +2845,6 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
             vas_release(g, i);
         }
     }
-    let unretired_n = g.objs.unretired_vas.len();
-    for i in 0..unretired_n {
-        let r = g.objs.unretired_vas.as_slice()[i].0;
-        if r != 0 {
-            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
-            free_space(g, r);
-        }
-    }
-    g.objs.unretired_vas.clear_and_free();
-    g.objs.unretired_vas_oom = false;
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;

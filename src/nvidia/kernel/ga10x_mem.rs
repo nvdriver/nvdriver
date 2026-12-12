@@ -277,13 +277,22 @@ impl Ga10xMem {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        self.regs.wr(0x7_0000, 1);
+        self.regs.wr_while_operational(0x7_0000, 1)?;
         for _ in 0..1000 {
-            if self.regs.rd(0x7_0000) & 3 == 0 {
+            let status = self.regs.rd(0x7_0000);
+            if nv_rs_core::gpu::gr_golden::is_pri_error(status) {
+                return Err(EIO);
+            }
+            if status & 3 == 0 {
                 return Ok(());
             }
         }
         Err(ETIMEDOUT)
+    }
+
+    pub fn publish_va_edits(&self, root: u64) -> Result<(), i32> {
+        self.fb_flush()?;
+        self.tlb_invalidate(root)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -619,7 +628,7 @@ impl Ga10xMem {
         };
         command.issue(
             || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
+            |reg, value| self.regs.wr_while_operational(reg, value),
         )
     }
 
@@ -636,7 +645,7 @@ impl Ga10xMem {
         }
         VfTlbInvalidate::TuringBar1(root).issue(
             || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
+            |reg, value| self.regs.wr_while_operational(reg, value),
         )
     }
 
