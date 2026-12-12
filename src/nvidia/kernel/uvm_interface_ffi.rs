@@ -32,10 +32,9 @@ use nv_rs_core::uvm::interface_abi::{
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::uvm::interface_dispatch::UvmSysmemReclaim;
 use nv_rs_core::uvm::interface_dispatch::{
-    PmaRange, PmaStorage, UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor,
-    UvmGpuPlatformInfo, UvmPageDirectoryRoot,
-    UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES,
-    NV_ERR_NOT_SUPPORTED,
+    PendingLiveEccSlots, PendingLiveGrFsSlots, PmaRange, PmaStorage, UvmChannelScope,
+    UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmPageDirectoryRoot, UvmSysmemBacking,
+    MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_NOT_SUPPORTED,
 };
 
 unsafe extern "C" {
@@ -52,6 +51,8 @@ pub(crate) const UVM_INST_SCRATCH_LEN: usize =
 pub(crate) type UvmInterfaceRegistry =
     nv_rs_core::uvm::interface_dispatch::UvmInterfaceRegistry<KernelPmaStorage>;
 static mut UVM_IFACE: UvmInterfaceRegistry = new_iface_registry();
+static PENDING_LIVE_ECC: PendingLiveEccSlots = PendingLiveEccSlots::new();
+static PENDING_LIVE_GR_FS: PendingLiveGrFsSlots = PendingLiveGrFsSlots::new();
 
 pub(crate) struct KernelPmaStorage {
     entries: AutoKernelVec<PmaRange>,
@@ -104,6 +105,8 @@ impl PmaStorage for KernelPmaStorage {
 }
 
 pub(crate) unsafe fn clear_iface_storage() {
+    PENDING_LIVE_ECC.clear_all();
+    PENDING_LIVE_GR_FS.clear_all();
     unsafe { iface_mut().clear_storage() };
 }
 #[cfg(not(nv_rs_edu_guest))]
@@ -674,7 +677,26 @@ mod test_locks {
     extern "C" fn nv_rs_rm_api_unlock() {}
 }
 
-/// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
+/// Live runtime facts passed from RM activation into UVM GPU registration.
+pub(crate) struct LiveUvmGpuRegistration<'a> {
+    pub gpu_id: u32,
+    pub uuid: &'a [u8; 16],
+    pub pci_device_id: u32,
+    pub pci_subsystem_id: u32,
+    pub fb_size_bytes: u64,
+    /// Confirmed ECC enablement (`Some(true)`/`Some(false)`), or `None` when neither attach nor
+    /// activation confirmed hardware `ECC_CONTROL` (preserving `UvmGpuDescriptor::tesla_v100`'s
+    /// architecture default so UVM keeps ECC monitoring active on ECC-capable V100s).
+    pub ecc_enabled: Option<bool>,
+    pub gr_fs: Option<&'a nv_rs_core::rmapi::gpu::GrFloorsweeping>,
+    pub pci_dev_cookie: usize,
+    pub bar0_vaddr: usize,
+    pub fault_ring_cpu: usize,
+    pub fault_ring_size: u32,
+}
+
+/// Registers a live pre-GSP GPU UUID (Volta GV100 / legacy Pascal-Maxwell) in the RM↔UVM
+/// interface table using live ECC, PCI subsystem product name, and GPC/TPC floorsweeping facts.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
 /// (`nv_rs_rmapi_gpu_dma_bits`), not a fixed 47 bits.
@@ -684,32 +706,65 @@ mod test_locks {
 /// on `nvidia_rs_rt` while the opener thread holds `nv_rs_rm_api_lock`). Re-acquiring the
 /// lock here would self-deadlock.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn register_live_gv100(
-    gpu_id: u32,
-    uuid: [u8; 16],
-    pci_device_id: u32,
-    fb_size_bytes: u64,
-    pci_dev_cookie: usize,
-    bar0_vaddr: usize,
-    fault_ring_cpu: usize,
-    fault_ring_size: u32,
-) {
+pub(crate) unsafe fn register_live_gv100(reg: &LiveUvmGpuRegistration<'_>) {
     unsafe {
-        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        desc.gpu_id = gpu_id;
-        desc.pci_dev_cookie = pci_dev_cookie;
-        desc.bar0_vaddr = bar0_vaddr;
-        desc.fault_ring_cpu = fault_ring_cpu;
-        desc.fault_ring_size = fault_ring_size;
-        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
+        let mut desc =
+            UvmGpuDescriptor::tesla_v100(*reg.uuid, reg.pci_device_id, reg.fb_size_bytes);
+        desc.apply_pci_product_name(reg.pci_device_id, reg.pci_subsystem_id);
+        if let Some(ecc) = reg.ecc_enabled {
+            desc.ecc_enabled = ecc;
+        }
+        if let Some(fs) = reg.gr_fs {
+            desc.apply_gr_floorsweeping(fs);
+        }
+        desc.gpu_id = reg.gpu_id;
+        desc.pci_dev_cookie = reg.pci_dev_cookie;
+        desc.bar0_vaddr = reg.bar0_vaddr;
+        desc.fault_ring_cpu = reg.fault_ring_cpu;
+        desc.fault_ring_size = reg.fault_ring_size;
+        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(reg.gpu_id)) {
             desc.dma_addressable_limit = limit;
         }
         let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
+        PENDING_LIVE_ECC.clear(reg.gpu_id);
+        PENDING_LIVE_GR_FS.clear(reg.gpu_id);
         let iface = iface_mut();
         let _ = iface.add_probed_gpu(desc);
-        iface.set_gpu_pma_base(&uuid, pma_base);
+        iface.set_gpu_pma_base(reg.uuid, pma_base);
     }
+}
+
+/// Records a worker- or attach-confirmed ECC state (`enabled`) for `gpu_id` lock-free without
+/// acquiring `nv_rs_rm_api_lock` (avoiding ABBA lock-order inversion with UVM NVLink peer
+/// HSHUB updates or RM attach paths holding `nv_rs_rmapi_lock`). Drained under
+/// `nv_rs_rm_api_lock` by `PENDING_LIVE_ECC.flush_into(iface)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn queue_live_gpu_ecc_state(gpu_id: u32, enabled: bool) {
+    PENDING_LIVE_ECC.queue(gpu_id, enabled);
+}
+
+/// Records attach-recovered GR floorsweeping topology for `gpu_id` lock-free without
+/// acquiring `nv_rs_rm_api_lock` (updating the registered UVM descriptor's GPC/TPC counts
+/// in place on the next UVM call without changing backing or registration state).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn queue_live_gpu_gr_fs(
+    gpu_id: u32,
+    fs: &nv_rs_core::rmapi::gpu::GrFloorsweeping,
+) {
+    PENDING_LIVE_GR_FS.queue(gpu_id, fs);
+}
+
+/// Clears pending lock-free ECC and GR topology updates for `gpu_id` on runtime teardown or
+/// fresh RM descriptor replacement so stale state cannot leak across GPU lifecycles.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn clear_pending_live_gpu_updates(gpu_id: u32) {
+    PENDING_LIVE_ECC.clear(gpu_id);
+    PENDING_LIVE_GR_FS.clear(gpu_id);
+}
+
+fn flush_pending_live_gpu_updates(iface: &mut UvmInterfaceRegistry) {
+    PENDING_LIVE_ECC.flush_into(iface);
+    PENDING_LIVE_GR_FS.flush_into(iface);
 }
 
 /// Highest bus address a GPU with a `bits`-wide DMA mask reaches, or `None` for a
@@ -753,7 +808,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_register_gpu(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().register_gpu(&*uuid) {
+        let iface = iface_mut();
+        flush_pending_live_gpu_updates(iface);
+        match iface.register_gpu(&*uuid) {
             Ok(info) => {
                 *out_info = info;
                 NvStatus::OK.0
@@ -771,7 +828,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
             return;
         }
         let _guard = LockGuard::acquire();
-        iface_mut().unregister_gpu(&*uuid);
+        let iface = iface_mut();
+        flush_pending_live_gpu_updates(iface);
+        iface.unregister_gpu(&*uuid);
     }
 }
 
@@ -887,7 +946,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_gpu_info(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().get_gpu_info(&*uuid, *client_info) {
+        let iface = iface_mut();
+        PENDING_LIVE_GR_FS.flush_into(iface);
+        match iface.get_gpu_info(&*uuid, *client_info) {
             Ok(info) => {
                 *out_info = info;
                 NvStatus::OK.0
@@ -929,7 +990,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().get_ecc_info(device) {
+        let iface = iface_mut();
+        PENDING_LIVE_ECC.flush_into(iface);
+        match iface.get_ecc_info(device) {
             Ok(info) => {
                 #[cfg(not(test))]
                 let info = {
@@ -1212,6 +1275,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
+        PENDING_LIVE_GR_FS.flush_into(iface);
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
@@ -1996,7 +2060,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_address_space(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().dup_address_space(device, user_client, user_va_space) {
+        let iface = iface_mut();
+        PENDING_LIVE_GR_FS.flush_into(iface);
+        match iface.dup_address_space(device, user_client, user_va_space) {
             Ok((h, info)) => {
                 *va_space_out = h;
                 *info_out = info;

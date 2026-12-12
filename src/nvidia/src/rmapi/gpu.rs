@@ -2426,6 +2426,590 @@ pub struct PciBars {
     pub bar2_size: u64,
 }
 
+/// Atomic backing for one [`crate::gpu::hbm_clock::FbpaEccSnapshot`] inside
+/// [`StagedLiveEccTable`] so the table is 100% safe `Sync` (`#![forbid(unsafe_code)]`) and
+/// never lowers to `memcpy`/`memset` in `nvidia_rs.ko`.
+struct StagedLiveEccSnap {
+    total_sbe: core::sync::atomic::AtomicU64,
+    total_dbe: core::sync::atomic::AtomicU64,
+    subp_sbe: [core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    subp_dbe: [core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    valid_partitions: core::sync::atomic::AtomicU32,
+    valid_subp_sbe_mask: core::sync::atomic::AtomicU32,
+    valid_subp_dbe_mask: core::sync::atomic::AtomicU32,
+    enabled_mask: core::sync::atomic::AtomicU16,
+    valid_sbe_mask: core::sync::atomic::AtomicU16,
+    valid_dbe_mask: core::sync::atomic::AtomicU16,
+}
+
+impl StagedLiveEccSnap {
+    const fn zero() -> Self {
+        use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64};
+        Self {
+            total_sbe: AtomicU64::new(0),
+            total_dbe: AtomicU64::new(0),
+            subp_sbe: [const { AtomicU16::new(0) }; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            subp_dbe: [const { AtomicU16::new(0) }; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            valid_partitions: AtomicU32::new(0),
+            valid_subp_sbe_mask: AtomicU32::new(0),
+            valid_subp_dbe_mask: AtomicU32::new(0),
+            enabled_mask: AtomicU16::new(0),
+            valid_sbe_mask: AtomicU16::new(0),
+            valid_dbe_mask: AtomicU16::new(0),
+        }
+    }
+
+    fn store_from(&self, src: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.total_sbe.store(src.total_sbe, Relaxed);
+        self.total_dbe.store(src.total_dbe, Relaxed);
+        let mut i = 0usize;
+        while i < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+            self.subp_sbe[i].store(src.subp_sbe[i], Relaxed);
+            self.subp_dbe[i].store(src.subp_dbe[i], Relaxed);
+            i += 1;
+        }
+        self.valid_partitions.store(src.valid_partitions, Relaxed);
+        self.valid_subp_sbe_mask
+            .store(src.valid_subp_sbe_mask, Relaxed);
+        self.valid_subp_dbe_mask
+            .store(src.valid_subp_dbe_mask, Relaxed);
+        self.enabled_mask.store(src.enabled_mask, Relaxed);
+        self.valid_sbe_mask.store(src.valid_sbe_mask, Relaxed);
+        self.valid_dbe_mask.store(src.valid_dbe_mask, Relaxed);
+    }
+
+    fn load_into(&self, dst: &mut crate::gpu::hbm_clock::FbpaEccSnapshot) {
+        use core::sync::atomic::Ordering::Relaxed;
+        dst.total_sbe = self.total_sbe.load(Relaxed);
+        dst.total_dbe = self.total_dbe.load(Relaxed);
+        let mut i = 0usize;
+        while i < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+            dst.subp_sbe[i] = core::hint::black_box(self.subp_sbe[i].load(Relaxed));
+            dst.subp_dbe[i] = core::hint::black_box(self.subp_dbe[i].load(Relaxed));
+            i += 1;
+        }
+        dst.valid_partitions = self.valid_partitions.load(Relaxed);
+        dst.valid_subp_sbe_mask = self.valid_subp_sbe_mask.load(Relaxed);
+        dst.valid_subp_dbe_mask = self.valid_subp_dbe_mask.load(Relaxed);
+        dst.enabled_mask = self.enabled_mask.load(Relaxed);
+        dst.valid_sbe_mask = self.valid_sbe_mask.load(Relaxed);
+        dst.valid_dbe_mask = self.valid_dbe_mask.load(Relaxed);
+    }
+}
+
+/// Per-subpartition runtime baseline (`min == 0`) and reset (`raw < prev_raw`) observations
+/// accumulated across coalesced worker ECC polls before RM drains them (bit `fbpa * 2 + subp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoalescedEccObs {
+    pub seen_sbe_mask: u32,
+    pub seen_dbe_mask: u32,
+    pub reset_sbe_mask: u32,
+    pub reset_dbe_mask: u32,
+    pub min_sbe: [u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    pub min_dbe: [u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+}
+
+impl CoalescedEccObs {
+    pub const fn zero() -> Self {
+        Self {
+            seen_sbe_mask: 0,
+            seen_dbe_mask: 0,
+            reset_sbe_mask: 0,
+            reset_dbe_mask: 0,
+            min_sbe: [0; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            min_dbe: [0; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        (self.seen_sbe_mask | self.seen_dbe_mask | self.reset_sbe_mask | self.reset_dbe_mask) == 0
+    }
+}
+
+/// One per-GPU slot inside [`StagedLiveEccTable`], serialized by the table's leaf spinlock.
+struct StagedLiveEccSlot {
+    gpu_id: core::sync::atomic::AtomicU32,
+    has_pending: core::sync::atomic::AtomicBool,
+    /// Set to `true` by [`StagedLiveEccTable::begin_session`] before the runtime worker polls
+    /// the new hold's startup baseline and cleared by [`StagedLiveEccTable::drain_gpu`] during
+    /// `activate_runtime` after `reset_hold_ecc_state()`. While `true`, all-GPU ioctl drains
+    /// (`drain_one`) skip this slot so another GPU's ioctl cannot consume and lose this GPU's
+    /// startup baseline before activation commits it.
+    pending_activation: core::sync::atomic::AtomicBool,
+    /// `0` = None, `1` = Some(false), `2` = Some(true).
+    control: core::sync::atomic::AtomicU8,
+    first_poll_recorded: core::sync::atomic::AtomicBool,
+    first_poll_pending: core::sync::atomic::AtomicBool,
+    first_poll_has_snap: core::sync::atomic::AtomicBool,
+    first_poll_snap: StagedLiveEccSnap,
+    obs_sbe_seen_mask: core::sync::atomic::AtomicU32,
+    obs_dbe_seen_mask: core::sync::atomic::AtomicU32,
+    obs_sbe_reset_mask: core::sync::atomic::AtomicU32,
+    obs_dbe_reset_mask: core::sync::atomic::AtomicU32,
+    obs_sbe_min: [core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    obs_dbe_min: [core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    /// Most recently observed raw per-subpartition values across the active session (persists
+    /// across drains and is cleared in `reset()`) so a counter decrease on any single
+    /// subpartition between consecutive polls is always recorded independently of its sibling.
+    last_seen_sbe_mask: core::sync::atomic::AtomicU32,
+    last_seen_dbe_mask: core::sync::atomic::AtomicU32,
+    last_seen_sbe: [core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    last_seen_dbe: [core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    latest_pending: core::sync::atomic::AtomicBool,
+    latest_has_snap: core::sync::atomic::AtomicBool,
+    latest_snap: StagedLiveEccSnap,
+}
+
+impl StagedLiveEccSlot {
+    const fn empty() -> Self {
+        use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8};
+        Self {
+            gpu_id: AtomicU32::new(0),
+            has_pending: AtomicBool::new(false),
+            pending_activation: AtomicBool::new(false),
+            control: AtomicU8::new(0),
+            first_poll_recorded: AtomicBool::new(false),
+            first_poll_pending: AtomicBool::new(false),
+            first_poll_has_snap: AtomicBool::new(false),
+            first_poll_snap: StagedLiveEccSnap::zero(),
+            obs_sbe_seen_mask: AtomicU32::new(0),
+            obs_dbe_seen_mask: AtomicU32::new(0),
+            obs_sbe_reset_mask: AtomicU32::new(0),
+            obs_dbe_reset_mask: AtomicU32::new(0),
+            obs_sbe_min: [const { AtomicU16::new(0) };
+                crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            obs_dbe_min: [const { AtomicU16::new(0) };
+                crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            last_seen_sbe_mask: AtomicU32::new(0),
+            last_seen_dbe_mask: AtomicU32::new(0),
+            last_seen_sbe: [const { AtomicU16::new(0) };
+                crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            last_seen_dbe: [const { AtomicU16::new(0) };
+                crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            latest_pending: AtomicBool::new(false),
+            latest_has_snap: AtomicBool::new(false),
+            latest_snap: StagedLiveEccSnap::zero(),
+        }
+    }
+
+    fn reset(&self) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.gpu_id.store(0, Relaxed);
+        self.has_pending.store(false, Relaxed);
+        self.pending_activation.store(false, Relaxed);
+        self.control.store(0, Relaxed);
+        self.first_poll_recorded.store(false, Relaxed);
+        self.first_poll_pending.store(false, Relaxed);
+        self.first_poll_has_snap.store(false, Relaxed);
+        self.obs_sbe_seen_mask.store(0, Relaxed);
+        self.obs_dbe_seen_mask.store(0, Relaxed);
+        self.obs_sbe_reset_mask.store(0, Relaxed);
+        self.obs_dbe_reset_mask.store(0, Relaxed);
+        self.last_seen_sbe_mask.store(0, Relaxed);
+        self.last_seen_dbe_mask.store(0, Relaxed);
+        self.latest_pending.store(false, Relaxed);
+        self.latest_has_snap.store(false, Relaxed);
+    }
+
+    fn effective_subp_masks(src: &crate::gpu::hbm_clock::FbpaEccSnapshot) -> (u32, u32) {
+        if src.enabled_mask != 0 {
+            let en = crate::gpu::hbm_clock::fbpa_mask_to_subp_mask(src.enabled_mask);
+            (src.valid_subp_sbe_mask & en, src.valid_subp_dbe_mask & en)
+        } else {
+            (src.valid_subp_sbe_mask, src.valid_subp_dbe_mask)
+        }
+    }
+
+    fn seed_channel_last_seen(
+        vals: &[u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        valid_mask: u32,
+        last_seen_mask: &core::sync::atomic::AtomicU32,
+        last_seen: &[core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    ) {
+        use core::sync::atomic::Ordering::Relaxed;
+        if valid_mask == 0 {
+            return;
+        }
+        let mut i = 0usize;
+        while i < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+            if (valid_mask & (1u32 << i)) != 0 {
+                last_seen[i].store(vals[i], Relaxed);
+            }
+            i += 1;
+        }
+        last_seen_mask.store(valid_mask, Relaxed);
+    }
+
+    fn record_channel_obs(
+        vals: &[u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        valid_mask: u32,
+        obs_seen: &core::sync::atomic::AtomicU32,
+        obs_reset: &core::sync::atomic::AtomicU32,
+        obs_min: &[core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        last_seen_mask: &core::sync::atomic::AtomicU32,
+        last_seen: &[core::sync::atomic::AtomicU16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    ) {
+        use core::sync::atomic::Ordering::Relaxed;
+        if valid_mask == 0 {
+            return;
+        }
+        let mut seen = obs_seen.load(Relaxed);
+        let mut reset = obs_reset.load(Relaxed);
+        let mut last_m = last_seen_mask.load(Relaxed);
+        let mut i = 0usize;
+        while i < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+            let bit = 1u32 << i;
+            if (valid_mask & bit) != 0 {
+                let v = vals[i];
+                if (last_m & bit) != 0 && v < last_seen[i].load(Relaxed) {
+                    reset |= bit;
+                }
+                last_seen[i].store(v, Relaxed);
+                last_m |= bit;
+                if (seen & bit) == 0 || v < obs_min[i].load(Relaxed) {
+                    obs_min[i].store(v, Relaxed);
+                    seen |= bit;
+                }
+            }
+            i += 1;
+        }
+        obs_seen.store(seen, Relaxed);
+        obs_reset.store(reset, Relaxed);
+        last_seen_mask.store(last_m, Relaxed);
+    }
+
+    fn drain_obs_into(&self, dst: &mut CoalescedEccObs) {
+        use core::sync::atomic::Ordering::Relaxed;
+        let seen_sbe = self.obs_sbe_seen_mask.swap(0, Relaxed);
+        let seen_dbe = self.obs_dbe_seen_mask.swap(0, Relaxed);
+        let reset_sbe = self.obs_sbe_reset_mask.swap(0, Relaxed);
+        let reset_dbe = self.obs_dbe_reset_mask.swap(0, Relaxed);
+        dst.seen_sbe_mask = seen_sbe;
+        dst.seen_dbe_mask = seen_dbe;
+        dst.reset_sbe_mask = reset_sbe;
+        dst.reset_dbe_mask = reset_dbe;
+        if (seen_sbe | seen_dbe) != 0 {
+            let mut i = 0usize;
+            while i < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+                let bit = 1u32 << i;
+                dst.min_sbe[i] = core::hint::black_box(if (seen_sbe & bit) != 0 {
+                    self.obs_sbe_min[i].load(Relaxed)
+                } else {
+                    0
+                });
+                dst.min_dbe[i] = core::hint::black_box(if (seen_dbe & bit) != 0 {
+                    self.obs_dbe_min[i].load(Relaxed)
+                } else {
+                    0
+                });
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Leaf-locked per-GPU staging buffer handing live ECC control observations and counter
+/// snapshots from the GV100 runtime worker (which holds `LockedGpuRegisters` and MUST NOT
+/// acquire `nv_rs_rm_api_lock` or `nv_rs_rmapi_lock`) to RM paths running under
+/// `nv_rs_rmapi_lock`.
+///
+/// Lock order: strictly a leaf lock (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `lock`,
+/// or `LockedGpuRegisters` -> `lock`), never nesting any other lock, allocation, or I/O.
+/// Preserves the session's first poll snapshot separately from subsequent runtime polls,
+/// retains per-counter baseline (`0`) and reset (`raw < prev_raw`) observations across
+/// coalesced runtime polls, and never lets an unreadable `control == None` erase a pending
+/// `Some(true)`/`Some(false)` confirmation.
+pub struct StagedLiveEccTable {
+    lock: core::sync::atomic::AtomicBool,
+    any_pending: core::sync::atomic::AtomicBool,
+    slots: [StagedLiveEccSlot; 16],
+}
+
+impl Default for StagedLiveEccTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StagedLiveEccTable {
+    pub const fn new() -> Self {
+        Self {
+            lock: core::sync::atomic::AtomicBool::new(false),
+            any_pending: core::sync::atomic::AtomicBool::new(false),
+            slots: [const { StagedLiveEccSlot::empty() }; 16],
+        }
+    }
+
+    #[inline]
+    fn acquire(&self) {
+        while self
+            .lock
+            .compare_exchange_weak(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn release(&self) {
+        self.lock
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Lock-free fast-path check indicating whether any GPU has staged ECC data to flush.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.any_pending.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stages a worker ECC poll `(control, snap)` for `gpu_id` under the leaf spinlock.
+    #[inline(never)]
+    pub fn stage(
+        &self,
+        gpu_id: u32,
+        control: Option<bool>,
+        snap: Option<&crate::gpu::hbm_clock::FbpaEccSnapshot>,
+    ) {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        if gpu_id == 0 || gpu_id == u32::MAX {
+            return;
+        }
+        self.acquire();
+        let mut idx = None;
+        let mut empty_idx = None;
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            let slot_gpu = self.slots[i].gpu_id.load(Relaxed);
+            if slot_gpu == gpu_id {
+                idx = Some(i);
+                break;
+            }
+            if empty_idx.is_none() && slot_gpu == 0 {
+                empty_idx = Some(i);
+            }
+            i += 1;
+        }
+        let Some(pos) = idx.or(empty_idx) else {
+            self.release();
+            return;
+        };
+        let target = &self.slots[pos];
+        target.gpu_id.store(gpu_id, Relaxed);
+        if let Some(ctrl) = control {
+            target.control.store(if ctrl { 2 } else { 1 }, Relaxed);
+        }
+        if !target.first_poll_recorded.load(Relaxed) {
+            target.first_poll_recorded.store(true, Relaxed);
+            target.first_poll_pending.store(true, Relaxed);
+            target.first_poll_has_snap.store(snap.is_some(), Relaxed);
+            if let Some(s) = snap {
+                target.first_poll_snap.store_from(s);
+                let (sbe_mask, dbe_mask) = StagedLiveEccSlot::effective_subp_masks(s);
+                StagedLiveEccSlot::seed_channel_last_seen(
+                    &s.subp_sbe,
+                    sbe_mask,
+                    &target.last_seen_sbe_mask,
+                    &target.last_seen_sbe,
+                );
+                StagedLiveEccSlot::seed_channel_last_seen(
+                    &s.subp_dbe,
+                    dbe_mask,
+                    &target.last_seen_dbe_mask,
+                    &target.last_seen_dbe,
+                );
+            }
+        } else {
+            target.latest_pending.store(true, Relaxed);
+            target.latest_has_snap.store(snap.is_some(), Relaxed);
+            if let Some(s) = snap {
+                target.latest_snap.store_from(s);
+                let (sbe_mask, dbe_mask) = StagedLiveEccSlot::effective_subp_masks(s);
+                StagedLiveEccSlot::record_channel_obs(
+                    &s.subp_sbe,
+                    sbe_mask,
+                    &target.obs_sbe_seen_mask,
+                    &target.obs_sbe_reset_mask,
+                    &target.obs_sbe_min,
+                    &target.last_seen_sbe_mask,
+                    &target.last_seen_sbe,
+                );
+                StagedLiveEccSlot::record_channel_obs(
+                    &s.subp_dbe,
+                    dbe_mask,
+                    &target.obs_dbe_seen_mask,
+                    &target.obs_dbe_reset_mask,
+                    &target.obs_dbe_min,
+                    &target.last_seen_dbe_mask,
+                    &target.last_seen_dbe,
+                );
+            }
+        }
+        target.has_pending.store(true, Relaxed);
+        if !target.pending_activation.load(Relaxed) {
+            self.any_pending.store(true, Release);
+        }
+        self.release();
+    }
+
+    #[inline(never)]
+    fn reset_slot_for(&self, gpu_id: u32, mark_pending_activation: bool) {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        if gpu_id == 0 || gpu_id == u32::MAX {
+            return;
+        }
+        self.acquire();
+        let mut target_idx = None;
+        let mut empty_idx = None;
+        let mut any = false;
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            let slot_gpu = self.slots[i].gpu_id.load(Relaxed);
+            if slot_gpu == gpu_id {
+                self.slots[i].reset();
+                target_idx = Some(i);
+            } else {
+                if empty_idx.is_none() && slot_gpu == 0 {
+                    empty_idx = Some(i);
+                }
+                if self.slots[i].has_pending.load(Relaxed)
+                    && !self.slots[i].pending_activation.load(Relaxed)
+                {
+                    any = true;
+                }
+            }
+            i += 1;
+        }
+        if mark_pending_activation {
+            if let Some(pos) = target_idx.or(empty_idx) {
+                self.slots[pos].gpu_id.store(gpu_id, Relaxed);
+                self.slots[pos].pending_activation.store(true, Relaxed);
+            }
+        }
+        self.any_pending.store(any, Release);
+        self.release();
+    }
+
+    /// Starts a new runtime hold for `gpu_id`, clearing any stale staged state and holding
+    /// startup ECC samples out of all-GPU ioctl drains (`drain_one`) until `activate_runtime`
+    /// commits this GPU via [`Self::drain_gpu`].
+    #[inline(never)]
+    pub fn begin_session(&self, gpu_id: u32) {
+        self.reset_slot_for(gpu_id, true);
+    }
+
+    /// Clears all staged state for `gpu_id` (called on runtime teardown).
+    #[inline(never)]
+    pub fn clear(&self, gpu_id: u32) {
+        self.reset_slot_for(gpu_id, false);
+    }
+
+    #[inline(never)]
+    fn drain_matching(
+        &self,
+        filter_gpu_id: Option<u32>,
+        out_first: &mut crate::gpu::hbm_clock::FbpaEccSnapshot,
+        out_obs: &mut CoalescedEccObs,
+        out_latest: &mut crate::gpu::hbm_clock::FbpaEccSnapshot,
+    ) -> Option<(u32, Option<bool>, Option<bool>, Option<bool>)> {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        self.acquire();
+        let mut drained = None;
+        let mut any_remaining = false;
+        let mut i = 0usize;
+        while i < self.slots.len() {
+            let slot = &self.slots[i];
+            let slot_gpu = slot.gpu_id.load(Relaxed);
+            if filter_gpu_id == Some(slot_gpu) {
+                slot.pending_activation.store(false, Relaxed);
+            }
+            if slot.has_pending.load(Relaxed) {
+                let pending_act = slot.pending_activation.load(Relaxed);
+                let matches = match filter_gpu_id {
+                    Some(target) => slot_gpu == target,
+                    None => !pending_act,
+                };
+                if drained.is_none() && matches {
+                    let ctrl = match slot.control.swap(0, Relaxed) {
+                        1 => Some(false),
+                        2 => Some(true),
+                        _ => None,
+                    };
+                    let first = if slot.first_poll_pending.swap(false, Relaxed) {
+                        if slot.first_poll_has_snap.load(Relaxed) {
+                            slot.first_poll_snap.load_into(out_first);
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    } else {
+                        None
+                    };
+                    slot.drain_obs_into(out_obs);
+                    let latest = if slot.latest_pending.swap(false, Relaxed) {
+                        if slot.latest_has_snap.load(Relaxed) {
+                            slot.latest_snap.load_into(out_latest);
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    } else {
+                        None
+                    };
+                    slot.has_pending.store(false, Relaxed);
+                    drained = Some((slot_gpu, ctrl, first, latest));
+                } else if !pending_act {
+                    any_remaining = true;
+                }
+            }
+            i += 1;
+        }
+        self.any_pending.store(any_remaining, Release);
+        self.release();
+        drained
+    }
+
+    /// Drains one GPU slot with pending staged data into caller-owned snapshot buffers and
+    /// releases the leaf spinlock before returning `(gpu_id, control, first_poll, latest)`:
+    /// - `first_poll` / `latest`: `None` = nothing pending; `Some(true)` = snapshot copied into
+    ///   `out_first` / `out_latest`; `Some(false)` = explicit `None` poll pending.
+    /// - `out_obs`: per-counter runtime baseline/reset observations accumulated across coalesced
+    ///   polls since the previous drain.
+    #[inline(never)]
+    pub fn drain_one(
+        &self,
+        out_first: &mut crate::gpu::hbm_clock::FbpaEccSnapshot,
+        out_obs: &mut CoalescedEccObs,
+        out_latest: &mut crate::gpu::hbm_clock::FbpaEccSnapshot,
+    ) -> Option<(u32, Option<bool>, Option<bool>, Option<bool>)> {
+        self.drain_matching(None, out_first, out_obs, out_latest)
+    }
+
+    /// Drains pending staged ECC data for `gpu_id` only, leaving every other GPU's slot
+    /// untouched (used during single-GPU runtime activation so GPU B starting up never
+    /// mutates GPU A's staged data or RM facts).
+    #[inline(never)]
+    pub fn drain_gpu(
+        &self,
+        gpu_id: u32,
+        out_first: &mut crate::gpu::hbm_clock::FbpaEccSnapshot,
+        out_obs: &mut CoalescedEccObs,
+        out_latest: &mut crate::gpu::hbm_clock::FbpaEccSnapshot,
+    ) -> Option<(Option<bool>, Option<bool>, Option<bool>)> {
+        if gpu_id == 0 || gpu_id == u32::MAX {
+            return None;
+        }
+        self.drain_matching(Some(gpu_id), out_first, out_obs, out_latest)
+            .map(|(_, ctrl, first, latest)| (ctrl, first, latest))
+    }
+}
+
 /// Active GPC and per-GPC TPC masks derived from GV100 PTOP (`0x22430`, `0x22434`) and
 /// FUSE (`0x21c1c`, `0x21c38 + 4*gpc`) registers read at device open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2461,6 +3045,48 @@ impl GrFloorsweeping {
             gpc_mask,
             tpc_masks,
         }
+    }
+
+    /// Extracts `(gpc_count, tpc_count, max_tpc_per_gpc)` from the decoded floorsweeping
+    /// masks, returning `None` if either active GPC or active TPC count is zero.
+    /// Shared by both RM topology validation (`from_registers_validated`) and UVM descriptor
+    /// updates so snapshots with zero usable TPCs never mark GR discovery complete.
+    pub fn active_counts(&self) -> Option<(u32, u32, u32)> {
+        let gpc_count = self.gpc_mask.count_ones();
+        if gpc_count == 0 {
+            return None;
+        }
+        let active_gpcs = (gpc_count as usize).min(self.tpc_masks.len());
+        let mut tpc_count = 0u32;
+        let mut max_tpc_per_gpc = 0u32;
+        let mut i = 0usize;
+        while i < active_gpcs {
+            let tpcs = self.tpc_masks[i].count_ones();
+            tpc_count = tpc_count.saturating_add(tpcs);
+            if tpcs > max_tpc_per_gpc {
+                max_tpc_per_gpc = tpcs;
+            }
+            i += 1;
+        }
+        if tpc_count == 0 {
+            return None;
+        }
+        Some((gpc_count, tpc_count, max_tpc_per_gpc))
+    }
+
+    /// Validates `words` against PRI/bus-loss fault values before decoding floorsweeping
+    /// masks, returning `None` when any register word faulted or the decoded topology has
+    /// zero active GPCs or zero active TPCs.
+    pub fn from_registers_validated(words: &[u32; 9]) -> Option<Self> {
+        let mut i = 0usize;
+        while i < words.len() {
+            if crate::gpu::bar0_poll::is_pri_fault_word(words[i]) {
+                return None;
+            }
+            i += 1;
+        }
+        let fs = Self::from_registers(words);
+        fs.active_counts().is_some().then_some(fs)
     }
 
     /// TPC mask for a PHYSICAL GPC id, as the stock non-MIG path (`_nv041177rm`) reads it.
@@ -2685,6 +3311,11 @@ pub struct GpuFacts {
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
     pub ce: CeState,
+    /// Bitmask of `kernel_ce::REGISTERS` words observed from hardware for an incomplete
+    /// `CeState::Loaded` mapping, or `None` when the loaded mapping is confirmed complete
+    /// (including Maxwell fixed defaults, complete snapshots, and direct runtime/test loads).
+    /// `Some(0)` denotes a synthetic architecture fallback loaded while crossbar reads faulted.
+    pub ce_partial_mask: Option<u16>,
     /// GP104 copy engines discovered from the live P4 FIFO table.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
     /// The framebuffer range the physical memory allocator manages, once the memory
@@ -2705,6 +3336,10 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
+    /// True once hardware `ECC_CONTROL` (or an explicit `disable_ecc` module parameter) has
+    /// produced a confirmed enabled/disabled state, distinguishing confirmed disablement
+    /// (`ecc_control_known && !ecc_enabled`) from an inconclusive attach/activation read.
+    pub ecc_control_known: bool,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
     pub active_nvlink_mask: u32,
@@ -2767,11 +3402,23 @@ pub struct GpuFacts {
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
     pub live_ecc_dram_dbe: u64,
-    pub live_ecc_per_fbpa_sbe: [u16; 16],
-    pub live_ecc_per_fbpa_dbe: [u16; 16],
+    pub live_ecc_per_fbpa_sbe: [u32; 16],
+    pub live_ecc_per_fbpa_dbe: [u32; 16],
     pub live_ecc_baseline_set: bool,
-    pub live_ecc_base_sbe: [u16; 16],
-    pub live_ecc_base_dbe: [u16; 16],
+    /// Per-subpartition volatile baselines (`slot = fbpa * 2 + subp`, 32 SEC + 32 DED).
+    pub live_ecc_base_subp_sbe: [u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    pub live_ecc_base_subp_dbe: [u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    /// Bit `fbpa * 2 + subp` is set iff that subpartition has established its volatile baseline.
+    pub live_ecc_base_subp_sbe_mask: u32,
+    pub live_ecc_base_subp_dbe_mask: u32,
+    /// Bit `i` is set iff FBPA `i` had both subpartitions' SEC and DED counters read cleanly
+    /// on the latest poll.
+    pub live_ecc_valid_fbpa_mask: u16,
+    /// Enabled FBPA mask targeted by the latest poll (`0` until a live poll establishes it).
+    pub live_ecc_enabled_fbpa_mask: u16,
+    /// Set when live BAR0 FBPA DRAM ECC polling could not sample any complete partition
+    /// (or when polling is disabled / partition mask is unknown).
+    pub live_ecc_poll_unavailable: bool,
     pub props: GpuProps,
     /// `PDB_PROP_GPU_PRIMARY_DEVICE` (the BOOT_MASTER bit of `NV0000_CTRL_GPU_ID_INFO`): the boot VGA device or
     /// the GPU of a firmware framebuffer console, as the PCI adapter found it.
@@ -3003,6 +3650,7 @@ impl GpuFacts {
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
+            ce_partial_mask: None,
             gp104_topology: None,
             video: None,
             vram_total_bytes: 0,
@@ -3012,6 +3660,7 @@ impl GpuFacts {
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
             ecc_enabled: false,
+            ecc_control_known: false,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
@@ -3049,54 +3698,421 @@ impl GpuFacts {
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
             live_ecc_per_fbpa_dbe: [core::hint::black_box(0); 16],
             live_ecc_baseline_set: false,
-            live_ecc_base_sbe: [core::hint::black_box(0); 16],
-            live_ecc_base_dbe: [core::hint::black_box(0); 16],
+            live_ecc_base_subp_sbe: [core::hint::black_box(0);
+                crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            live_ecc_base_subp_dbe: [core::hint::black_box(0);
+                crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+            live_ecc_base_subp_sbe_mask: 0,
+            live_ecc_base_subp_dbe_mask: 0,
+            live_ecc_valid_fbpa_mask: 0,
+            live_ecc_enabled_fbpa_mask: 0,
+            live_ecc_poll_unavailable: false,
             props: GpuProps::new(),
         }
     }
-    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
-    /// snapshot. The first snapshot after driver load establishes the baseline so sticky
-    /// FBPA hardware latches from prior loads start at zero; if a hardware counter drops
-    /// below its baseline (external reset), that partition's baseline resets to zero.
-    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
-        if !self.live_ecc_baseline_set {
-            let mut i = 0usize;
-            while i < 16 {
-                // `black_box` prevents LLVM loop-idiom from turning these 16-element
-                // copies/zeroes into `memcpy`/`memset` GOT relocations in `nvidia_rs.ko`.
-                self.live_ecc_base_sbe[i] = core::hint::black_box(raw_sbe[i]);
-                self.live_ecc_base_dbe[i] = core::hint::black_box(raw_dbe[i]);
-                self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
-                self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
-                i += 1;
+    /// Updates one hardware subpartition's volatile SEC or DED counter (`slot = fbpa * 2 + subp`)
+    /// and returns `Some(delta)` when that subpartition's session delta is backed by an
+    /// established baseline.
+    ///
+    /// - During the initial startup poll (`!startup_poll_done`), the first readable value
+    ///   establishes that subpartition's baseline (`base[slot] = raw`, `delta = 0`).
+    /// - After the initial startup poll (`startup_poll_done`), a subpartition unread at startup
+    ///   has an unknown pre-load baseline: a `0` reading proves zero accumulated errors since
+    ///   load (`base[slot] = 0`, `delta = 0`), while a nonzero reading keeps that subpartition
+    ///   unbaselined (`None`) without affecting its sibling subpartition.
+    /// - A counter decrease (`raw < base[slot]`) resets only that subpartition's baseline to `0`,
+    ///   leaving the sibling subpartition's baseline untouched.
+    #[inline]
+    fn step_subp_counter(
+        base: &mut [u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        baselined_mask: &mut u32,
+        slot: usize,
+        raw: u16,
+        startup_poll_done: bool,
+    ) -> Option<u16> {
+        let bit = 1u32 << slot;
+        if (*baselined_mask & bit) == 0 {
+            if !startup_poll_done || raw == 0 {
+                *baselined_mask |= bit;
+                base[slot] = core::hint::black_box(raw);
+                return Some(0);
             }
-            self.live_ecc_dram_sbe = 0;
-            self.live_ecc_dram_dbe = 0;
-            self.live_ecc_baseline_set = true;
-            return;
+            return None;
         }
-        let mut total_sbe = 0u64;
-        let mut total_dbe = 0u64;
+        if raw < base[slot] {
+            base[slot] = core::hint::black_box(0);
+        }
+        Some(raw - base[slot])
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts from a raw hardware register
+    /// snapshot where all 16 partitions are valid. The first snapshot after driver load
+    /// establishes the baseline so sticky FBPA hardware latches from prior loads start at
+    /// zero; if a hardware counter drops below its baseline (external reset), that
+    /// counter's baseline resets to zero.
+    pub fn update_live_ecc_snapshot(&mut self, raw_sbe: &[u16; 16], raw_dbe: &[u16; 16]) {
+        let mut subp_sbe =
+            [core::hint::black_box(0u16); crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS];
+        let mut subp_dbe =
+            [core::hint::black_box(0u16); crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS];
         let mut i = 0usize;
         while i < 16 {
-            let s = core::hint::black_box(raw_sbe[i]);
-            let d = core::hint::black_box(raw_dbe[i]);
-            if s < self.live_ecc_base_sbe[i] {
-                self.live_ecc_base_sbe[i] = 0;
-            }
-            if d < self.live_ecc_base_dbe[i] {
-                self.live_ecc_base_dbe[i] = 0;
-            }
-            let ds = s - self.live_ecc_base_sbe[i];
-            let dd = d - self.live_ecc_base_dbe[i];
-            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(ds);
-            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(dd);
-            total_sbe = total_sbe.saturating_add(u64::from(ds));
-            total_dbe = total_dbe.saturating_add(u64::from(dd));
+            subp_sbe[i * 2] = core::hint::black_box(raw_sbe[i]);
+            subp_dbe[i * 2] = core::hint::black_box(raw_dbe[i]);
             i += 1;
+        }
+        self.update_live_ecc_subp_snapshot_masked(
+            &subp_sbe,
+            &subp_dbe,
+            u32::MAX,
+            u32::MAX,
+            u16::MAX,
+        );
+    }
+    /// Updates session-volatile BAR0 FBPA DRAM ECC counts per subpartition while keeping
+    /// public partition replies unavailable whenever either subpartition of that partition is
+    /// unread or lacks an established baseline. Partition deltas are summed only when both
+    /// subpartitions have trustworthy deltas.
+    fn update_live_ecc_subp_snapshot_masked(
+        &mut self,
+        raw_sbe: &[u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        raw_dbe: &[u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        valid_subp_sbe_mask: u32,
+        valid_subp_dbe_mask: u32,
+        enabled_mask: u16,
+    ) {
+        let startup_poll_done = self.live_ecc_baseline_set;
+        let en_subp = crate::gpu::hbm_clock::fbpa_mask_to_subp_mask(enabled_mask);
+        let valid_sbe = valid_subp_sbe_mask & en_subp;
+        let valid_dbe = valid_subp_dbe_mask & en_subp;
+        let mut complete_mask = 0u16;
+        let mut total_sbe = 0u64;
+        let mut total_dbe = 0u64;
+        let mut part = 0usize;
+        while part < 16 {
+            let pbit = 1u16 << part;
+            if (enabled_mask & pbit) == 0 {
+                self.live_ecc_per_fbpa_sbe[part] = core::hint::black_box(0);
+                self.live_ecc_per_fbpa_dbe[part] = core::hint::black_box(0);
+                part += 1;
+                continue;
+            }
+            let s0_slot = part * 2;
+            let s1_slot = s0_slot + 1;
+            let sbe0 = if (valid_sbe & (1u32 << s0_slot)) != 0 {
+                let v = core::hint::black_box(raw_sbe[s0_slot]);
+                Self::step_subp_counter(
+                    &mut self.live_ecc_base_subp_sbe,
+                    &mut self.live_ecc_base_subp_sbe_mask,
+                    s0_slot,
+                    v,
+                    startup_poll_done,
+                )
+            } else {
+                None
+            };
+            let sbe1 = if (valid_sbe & (1u32 << s1_slot)) != 0 {
+                let v = core::hint::black_box(raw_sbe[s1_slot]);
+                Self::step_subp_counter(
+                    &mut self.live_ecc_base_subp_sbe,
+                    &mut self.live_ecc_base_subp_sbe_mask,
+                    s1_slot,
+                    v,
+                    startup_poll_done,
+                )
+            } else {
+                None
+            };
+            let dbe0 = if (valid_dbe & (1u32 << s0_slot)) != 0 {
+                let v = core::hint::black_box(raw_dbe[s0_slot]);
+                Self::step_subp_counter(
+                    &mut self.live_ecc_base_subp_dbe,
+                    &mut self.live_ecc_base_subp_dbe_mask,
+                    s0_slot,
+                    v,
+                    startup_poll_done,
+                )
+            } else {
+                None
+            };
+            let dbe1 = if (valid_dbe & (1u32 << s1_slot)) != 0 {
+                let v = core::hint::black_box(raw_dbe[s1_slot]);
+                Self::step_subp_counter(
+                    &mut self.live_ecc_base_subp_dbe,
+                    &mut self.live_ecc_base_subp_dbe_mask,
+                    s1_slot,
+                    v,
+                    startup_poll_done,
+                )
+            } else {
+                None
+            };
+            let sbe_sum = match (sbe0, sbe1) {
+                (Some(a), Some(b)) => Some(u32::from(a) + u32::from(b)),
+                _ => None,
+            };
+            let dbe_sum = match (dbe0, dbe1) {
+                (Some(a), Some(b)) => Some(u32::from(a) + u32::from(b)),
+                _ => None,
+            };
+            if let (Some(s_delta), Some(d_delta)) = (sbe_sum, dbe_sum) {
+                self.live_ecc_per_fbpa_sbe[part] = core::hint::black_box(s_delta);
+                self.live_ecc_per_fbpa_dbe[part] = core::hint::black_box(d_delta);
+                complete_mask |= pbit;
+                total_sbe = total_sbe.saturating_add(u64::from(s_delta));
+                total_dbe = total_dbe.saturating_add(u64::from(d_delta));
+            } else {
+                self.live_ecc_per_fbpa_sbe[part] = core::hint::black_box(0);
+                self.live_ecc_per_fbpa_dbe[part] = core::hint::black_box(0);
+            }
+            part += 1;
         }
         self.live_ecc_dram_sbe = total_sbe;
         self.live_ecc_dram_dbe = total_dbe;
+        self.live_ecc_baseline_set = true;
+        self.live_ecc_valid_fbpa_mask = complete_mask;
+        self.live_ecc_enabled_fbpa_mask = enabled_mask;
+        self.live_ecc_poll_unavailable = complete_mask == 0 || enabled_mask == 0;
+    }
+    /// Records a confirmed hardware `ECC_CONTROL` (or `disable_ecc` parameter) state.
+    pub fn set_confirmed_ecc_enabled(&mut self, enabled: bool) {
+        self.ecc_enabled = enabled;
+        self.ecc_control_known = true;
+    }
+    /// Confirmed ECC enablement for UVM GPU registration:
+    /// - `Some(false)` when disabled by VBIOS (`vbios_ecc_capable == Some(false)`) or by a
+    ///   confirmed hardware/module-parameter disable (`ecc_control_known && !ecc_enabled`);
+    /// - `Some(true)` when confirmed enabled (`ecc_enabled && vbios_ecc_capable != Some(false)`);
+    /// - `None` when neither attach nor activation confirmed `ECC_CONTROL` and VBIOS did not
+    ///   disable ECC, letting UVM registration keep the descriptor's architecture default
+    ///   (e.g. `true` on ECC-capable V100, `false` on TITAN V `0x1d81`).
+    pub const fn confirmed_ecc_state(&self) -> Option<bool> {
+        if matches!(self.vbios_ecc_capable, Some(false)) {
+            return Some(false);
+        }
+        if self.ecc_enabled {
+            return Some(true);
+        }
+        if self.ecc_control_known {
+            return Some(false);
+        }
+        None
+    }
+    /// Publishes an explicit live hardware `ECC_CONTROL` observation (`Some(true)` = confirmed
+    /// enabled, `Some(false)` = confirmed disabled, `None` = unreadable control read) while
+    /// preserving the VBIOS ECC disable gate (`vbios_ecc_capable != Some(false)`).
+    ///
+    /// Returns `Some(effective)` when UVM should be updated to reflect a newly confirmed
+    /// enabled or disabled ECC state.
+    pub fn apply_live_ecc_control(&mut self, control: Option<bool>) -> Option<bool> {
+        match control {
+            Some(true) => {
+                self.ecc_control_known = true;
+                if self.vbios_ecc_capable != Some(false) {
+                    let changed = !self.ecc_enabled;
+                    self.ecc_enabled = true;
+                    changed.then_some(true)
+                } else {
+                    None
+                }
+            }
+            Some(false) => {
+                let was_known_disabled = self.ecc_control_known && !self.ecc_enabled;
+                self.ecc_control_known = true;
+                self.ecc_enabled = false;
+                (!was_known_disabled).then_some(false)
+            }
+            None => None,
+        }
+    }
+    /// Clears hold-scoped ECC confirmation and live DRAM ECC polling state on runtime
+    /// teardown and before probing a new runtime hold so a prior hold's applied disablement
+    /// (for example a cleared `disable_ecc` module parameter) or stale counter baselines
+    /// cannot leak into the next hold's UVM registration or RM telemetry.
+    pub fn reset_hold_ecc_state(&mut self) {
+        self.ecc_enabled = false;
+        self.ecc_control_known = false;
+        self.live_ecc_dram_sbe = 0;
+        self.live_ecc_dram_dbe = 0;
+        let mut s = 0usize;
+        while s < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+            self.live_ecc_base_subp_sbe[s] = core::hint::black_box(0);
+            self.live_ecc_base_subp_dbe[s] = core::hint::black_box(0);
+            s += 1;
+        }
+        let mut i = 0usize;
+        while i < 16 {
+            self.live_ecc_per_fbpa_sbe[i] = core::hint::black_box(0);
+            self.live_ecc_per_fbpa_dbe[i] = core::hint::black_box(0);
+            i += 1;
+        }
+        self.live_ecc_base_subp_sbe_mask = 0;
+        self.live_ecc_base_subp_dbe_mask = 0;
+        self.live_ecc_baseline_set = false;
+        self.live_ecc_valid_fbpa_mask = 0;
+        self.live_ecc_enabled_fbpa_mask = 0;
+        self.live_ecc_poll_unavailable = false;
+    }
+    /// Applies per-subpartition baseline (`min == 0`) and reset (`reset_mask` or `min < base`)
+    /// observations for one ECC channel (SEC or DED) without affecting sibling subpartitions
+    /// or exposing public telemetry.
+    fn apply_coalesced_subp_channel(
+        base: &mut [u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+        base_mask: &mut u32,
+        seen_mask: u32,
+        reset_mask: u32,
+        min_vals: &[u16; crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS],
+    ) {
+        let active = seen_mask | reset_mask;
+        if active == 0 {
+            return;
+        }
+        let mut slot = 0usize;
+        while slot < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+            let bit = 1u32 << slot;
+            if (active & bit) != 0 {
+                let seen = (seen_mask & bit) != 0;
+                let min_v = if seen {
+                    core::hint::black_box(min_vals[slot])
+                } else {
+                    u16::MAX
+                };
+                let saw_reset = (reset_mask & bit) != 0;
+                if (*base_mask & bit) == 0 {
+                    if min_v == 0 {
+                        *base_mask |= bit;
+                        base[slot] = core::hint::black_box(0);
+                    }
+                } else if saw_reset || (seen && min_v < base[slot]) {
+                    base[slot] = core::hint::black_box(0);
+                }
+            }
+            slot += 1;
+        }
+    }
+    /// Applies per-subpartition baseline and reset observations accumulated across coalesced
+    /// runtime polls before applying the latest snapshot for counts and availability.
+    pub fn apply_coalesced_ecc_observations(&mut self, obs: &CoalescedEccObs) {
+        if obs.is_empty() {
+            return;
+        }
+        Self::apply_coalesced_subp_channel(
+            &mut self.live_ecc_base_subp_sbe,
+            &mut self.live_ecc_base_subp_sbe_mask,
+            obs.seen_sbe_mask,
+            obs.reset_sbe_mask,
+            &obs.min_sbe,
+        );
+        Self::apply_coalesced_subp_channel(
+            &mut self.live_ecc_base_subp_dbe,
+            &mut self.live_ecc_base_subp_dbe_mask,
+            obs.seen_dbe_mask,
+            obs.reset_dbe_mask,
+            &obs.min_dbe,
+        );
+        self.live_ecc_baseline_set = true;
+    }
+    /// Updates live BAR0 GV100 FBPA DRAM ECC counts and availability from a poll result.
+    ///
+    /// Tracks baselines and resets independently for each hardware subpartition (`fbpa * 2 +
+    /// subp`): a readable startup subpartition establishes its own baseline even when its
+    /// sibling is unreadable, a subpartition reset resets only that subpartition's baseline,
+    /// and a partition's public ABI count is summed and marked valid only when both of its
+    /// subpartitions are readable and backed by established baselines.
+    ///
+    /// When `snap` carries a private unknown-mask observation (`enabled_mask == 0`, FBPA
+    /// fuse mask unreadable while subpartition counters were readable):
+    /// - on the initial startup poll (`!live_ecc_baseline_set`), retains readable
+    ///   per-subpartition baselines privately for partitions later confirmed enabled;
+    /// - on runtime polls (`live_ecc_baseline_set`), privately observes counter zeroes
+    ///   (establishing a baseline of 0) and counter drops below baseline (resetting only that
+    ///   subpartition's baseline to 0);
+    /// - in both cases, keeps public RM DRAM ECC telemetry unavailable until the enabled
+    ///   partition mask is confirmed.
+    ///
+    /// Passing `None` or a snapshot with no readable counters marks live DRAM ECC
+    /// unavailable while preserving existing baselines.
+    pub fn update_live_ecc_poll(&mut self, snap: Option<&crate::gpu::hbm_clock::FbpaEccSnapshot>) {
+        if let Some(s) = snap {
+            let en_subp = crate::gpu::hbm_clock::fbpa_mask_to_subp_mask(s.enabled_mask);
+            if s.enabled_mask != 0
+                && ((s.valid_subp_sbe_mask | s.valid_subp_dbe_mask) & en_subp) != 0
+            {
+                self.update_live_ecc_subp_snapshot_masked(
+                    &s.subp_sbe,
+                    &s.subp_dbe,
+                    s.valid_subp_sbe_mask,
+                    s.valid_subp_dbe_mask,
+                    s.enabled_mask,
+                );
+                return;
+            }
+            if s.enabled_mask == 0 && (s.valid_subp_sbe_mask | s.valid_subp_dbe_mask) != 0 {
+                if !self.live_ecc_baseline_set {
+                    let mut slot = 0usize;
+                    while slot < crate::gpu::hbm_clock::FBPA_ECC_COUNTER_SLOTS {
+                        let bit = 1u32 << slot;
+                        if (s.valid_subp_sbe_mask & bit) != 0 {
+                            self.live_ecc_base_subp_sbe[slot] =
+                                core::hint::black_box(s.subp_sbe[slot]);
+                            self.live_ecc_base_subp_sbe_mask |= bit;
+                        }
+                        if (s.valid_subp_dbe_mask & bit) != 0 {
+                            self.live_ecc_base_subp_dbe[slot] =
+                                core::hint::black_box(s.subp_dbe[slot]);
+                            self.live_ecc_base_subp_dbe_mask |= bit;
+                        }
+                        slot += 1;
+                    }
+                } else {
+                    Self::apply_coalesced_subp_channel(
+                        &mut self.live_ecc_base_subp_sbe,
+                        &mut self.live_ecc_base_subp_sbe_mask,
+                        s.valid_subp_sbe_mask,
+                        0,
+                        &s.subp_sbe,
+                    );
+                    Self::apply_coalesced_subp_channel(
+                        &mut self.live_ecc_base_subp_dbe,
+                        &mut self.live_ecc_base_subp_dbe_mask,
+                        s.valid_subp_dbe_mask,
+                        0,
+                        &s.subp_dbe,
+                    );
+                }
+            }
+        }
+        self.live_ecc_baseline_set = true;
+        self.live_ecc_valid_fbpa_mask = 0;
+        self.live_ecc_enabled_fbpa_mask = 0;
+        self.live_ecc_poll_unavailable = true;
+    }
+    /// Mask of FBPA partitions whose live DRAM ECC counts are currently valid for detailed
+    /// queries (`0x2080b402`).
+    ///
+    /// GV100 requires a live BAR0 FBPA poll to establish read validity; non-GV100 chips that
+    /// do not run the GV100 poller retain the compatibility default until polled.
+    pub fn live_ecc_detailed_valid_mask(&self) -> u16 {
+        if !self.effective_ecc_enabled() || self.live_ecc_poll_unavailable {
+            0
+        } else if !self.is_gv100() && !self.live_ecc_baseline_set {
+            u16::MAX
+        } else {
+            self.live_ecc_valid_fbpa_mask
+        }
+    }
+    /// True when live DRAM ECC totals (`0x2080b400`) and whole-FB counts (`0xc3e10101`) are
+    /// backed by a complete read of every enabled FBPA partition (or the non-GV100
+    /// compatibility default when the GV100 poller is not in use).
+    pub fn live_ecc_total_valid(&self) -> bool {
+        if !self.effective_ecc_enabled() || self.live_ecc_poll_unavailable {
+            return false;
+        }
+        if !self.is_gv100() && !self.live_ecc_baseline_set {
+            return true;
+        }
+        self.live_ecc_enabled_fbpa_mask != 0
+            && (self.live_ecc_valid_fbpa_mask & self.live_ecc_enabled_fbpa_mask)
+                == self.live_ecc_enabled_fbpa_mask
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -3144,6 +4160,28 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// Effective VBIOS P0 clocks for RM P-state / virtual P-state replies: excludes the
+    /// P-state Table 4.0 clock domain 3 MCLK rating on GM20x (`0x120`, established for GM10x
+    /// only, `#1251`) and substitutes GM20x's architecture-default MCLK (`1_752_000` kHz,
+    /// matching `0x2080a026`) even when `vbios_clocks` is `None`, so all four P-state replies
+    /// keep existing graphics fields without falling back to Tesla V100's 877 MHz template.
+    pub fn effective_vbios_clocks(&self) -> Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks> {
+        let [architecture, _, _] = self.arch();
+        if architecture == 0x120 {
+            let (_, _, default_mclk_khz) = Self::arch_clock_defaults(self.boot0);
+            let mut c = self
+                .vbios_clocks
+                .unwrap_or(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+                    base_gpc_khz: 0,
+                    boost_gpc_khz: 0,
+                    cuda_max_gpc_khz: 0,
+                    p0_mclk_khz: 0,
+                });
+            c.p0_mclk_khz = default_mclk_khz;
+            return Some(c);
+        }
+        self.vbios_clocks
+    }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then the larger of that rating (or the architecture default) and
     /// the live clock. On Maxwell the rating comes from P-state Table 4.0 clock domain 3, which
@@ -3177,6 +4215,11 @@ impl GpuFacts {
     ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
         self.gp100_inforom
             .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
+    }
+    /// True when hardware ECC is enabled and the VBIOS ECC gate has not marked the board
+    /// non-ECC (`vbios_ecc_capable != Some(false)`).
+    pub const fn effective_ecc_enabled(&self) -> bool {
+        self.ecc_enabled && !matches!(self.vbios_ecc_capable, Some(false))
     }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
@@ -3220,6 +4263,12 @@ impl GpuFacts {
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+    }
+    /// Whether `ATTACH_REGISTERS[22]` (`FBPA_ECC_CONTROL_REG`, `0x9a050c`) is a valid
+    /// hardware ECC-enable register on this GPU (Pascal `0x130` and discrete Volta `0x140`;
+    /// Maxwell uses a different FBPA register map and GV11B is unified zero-FB memory).
+    pub fn supports_ecc_attach_discovery(&self) -> bool {
+        matches!(self.arch()[0], 0x130 | 0x140)
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -3528,15 +4577,9 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         .iter()
         .position(|&b| b == 0)
         .unwrap_or(gpu.gpu_name.len());
-    let vendor = (gpu.pci_device_id & 0xffff) as u16;
-    let device = (gpu.pci_device_id >> 16) as u16;
-    let subvendor = (gpu.pci_subsystem_id & 0xffff) as u16;
-    let subdevice = (gpu.pci_subsystem_id >> 16) as u16;
-    let product_name = if device != 0 && (vendor == 0x10de || vendor == 0) {
-        crate::hardware::product(device, subvendor, subdevice).map(|p| p.name.as_bytes())
-    } else {
-        None
-    };
+    let product_name =
+        crate::hardware::product_for_pci_words(gpu.pci_device_id, gpu.pci_subsystem_id)
+            .map(|p| p.name.as_bytes());
     let name: &[u8] = if gsp_name_len > 0 {
         &gpu.gpu_name[..gsp_name_len]
     } else if let Some(name) = product_name {
@@ -11095,7 +12138,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.nested,
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
-                crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
+                crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(
+                    gpu.effective_ecc_enabled(),
+                    params,
+                )
             }
             // Tesla P100 PCIe 16 GB: board info, InfoROM image and object versions from the
             // InfoROM flash file system [O], which the flat-object scan below does not read.
@@ -11213,16 +12259,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_ECC_GET_AGGREGATE_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram(
-                    gpu.ecc_enabled,
+                crate::rmapi::nvml_ctrl::ecc_aggregate_error_counts_with_dram_availability(
+                    gpu.effective_ecc_enabled(),
+                    gpu.live_ecc_total_valid(),
                     gpu.live_ecc_dram_sbe,
                     gpu.live_ecc_dram_dbe,
                     params,
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                    gpu.ecc_enabled,
+                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram_mask(
+                    gpu.effective_ecc_enabled(),
+                    gpu.live_ecc_detailed_valid_mask(),
                     &gpu.live_ecc_per_fbpa_sbe,
                     &gpu.live_ecc_per_fbpa_dbe,
                     params,
@@ -11273,10 +12321,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
             }
-            CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
-            CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
-            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info(params),
-            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status(params),
+            CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info_with_clocks(
+                gpu.effective_vbios_clocks(),
+                params,
+            ),
+            CMD_PERF_VPSTATES_GET_CONTROL => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_control_with_clocks(
+                    gpu.effective_vbios_clocks(),
+                    params,
+                )
+            }
+            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info_with_clocks(
+                gpu.effective_vbios_clocks(),
+                params,
+            ),
+            CMD_PERF_PSTATES_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status_with_clocks(
+                    gpu.effective_vbios_clocks(),
+                    params,
+                )
+            }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
@@ -11328,12 +12392,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(params);
                 status::OK
             }
-            CMD_FB_ECC_GET_ERRORS => crate::rmapi::nvml_ctrl::fb_ecc_get_errors_with_dram(
-                gpu.ecc_enabled,
-                &gpu.live_ecc_per_fbpa_sbe,
-                &gpu.live_ecc_per_fbpa_dbe,
-                params,
-            ),
+            CMD_FB_ECC_GET_ERRORS => {
+                crate::rmapi::nvml_ctrl::fb_ecc_get_errors_with_dram_availability(
+                    gpu.effective_ecc_enabled(),
+                    gpu.live_ecc_total_valid(),
+                    &gpu.live_ecc_per_fbpa_sbe,
+                    &gpu.live_ecc_per_fbpa_dbe,
+                    params,
+                )
+            }
             CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info(
                 gpu,
                 &mut self.classes.memory,
@@ -11441,7 +12508,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if !gpu.props.is_virtual
                     && !gpu.props.simulation[3]
                     && !gpu.props.simulation[4]
-                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
+                    && !gpu.effective_ecc_enabled()
                 {
                     // No ECC unit record is enabled (or the VBIOS gate says the
                     // board is not ECC-capable): stock answers NOT_SUPPORTED
@@ -12355,7 +13422,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 2 {
                     return NvStatus(0x3a);
                 }
-                params[0] = 1; // V100 HBM2 ECC enabled
+                params[0] = u8::from(gpu.effective_ecc_enabled());
                 params[1] = 0; // ECC scrubbing inactive
                 status::OK
             }

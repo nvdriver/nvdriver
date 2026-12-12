@@ -404,6 +404,10 @@ impl Transport {
         self.failed
     }
 
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
+    }
+
     /// Returns whether the most recent `execute*` call completed its queue-head
     /// doorbell store (`Io::write32` returned `Ok(())`), so the PMU may have observed it.
     pub fn last_execute_published(&self) -> bool {
@@ -696,8 +700,23 @@ impl Transport {
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
         let waited = self.wait_reply(io, request, &mut timeout);
+        let completed = self.pending.is_some_and(|pending| pending.done);
         self.pending = None;
-        let status = waited?;
+        let status = match waited {
+            Ok(status) => status,
+            Err(err) => {
+                // Latch failed when the published request was never completed/reclaimed
+                // (so its DMEM heap block was leaked or the PMU halted before replying).
+                // If the current request's reply was already reclaimed (`completed == true`)
+                // and a trailing message errored without halting the PMU (`pmu_irq_service`
+                // latches `failed` separately on `BIT_HALT`), keep the queue usable so later
+                // rollback requests can still proceed.
+                if !completed {
+                    self.failed = true;
+                }
+                return Err(err);
+            }
+        };
         if status != NvStatus::OK {
             // The original cancels the sequence and keeps the PMU's memory.
             self.failed = true;
