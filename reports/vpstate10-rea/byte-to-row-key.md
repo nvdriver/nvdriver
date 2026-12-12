@@ -54,20 +54,23 @@ After the slot byte is resolved (section 2), `_nv058431rm` takes the object at t
 2. **Stage B1**, `_nv015114rm` (object method at `obj+0x40`) -> `_nv051007rm`: the same P-state table again, for each domain in the domain list.
 3. **Stage B2**, `_nv015114rm`: for domain-table index `j = 1` it calls the object method `_nv015117rm` (`obj+0x20`), which returns `*(u32 *)(obj + 0x9c + j*4)`, i.e. **`obj+0xa0`**, and writes it into every reply entry whose id equals that domain's id (`gpu+0x1bc4 + j*0x168`).
 
-`obj+0xa0` is the parser's sub-entry 0 clock, the row's u16 stored multiplied by 1000 (section 3). It is the only object field that becomes a reply clock; `obj+0x94/+0x98` (row `e1`/`e2`) are not read anywhere on this path. The domain table is built by `_nv050980rm` and has at most two type-2 entries, so the loop runs for `j = 1` only: **one domain, the first type-2 domain, gets the row's clock; every other domain keeps its P-state-table value.**
+`obj+0xa0` is the parser's sub-entry 0 clock, the row's u16 stored multiplied by 1000 (section 3). It is the only object field that becomes a reply clock; `obj+0x94/+0x98` (row `e1`/`e2`) are not read anywhere on this path. The domain table is built by `_nv050980rm` and has at most two class-2 entries (domain class `flags & 3 == 2`), so the loop runs for `j = 1` only: **one domain, the first class-2 domain, gets the row's clock; every other domain keeps its P-state-table value.**
 
 - `0x400` and `0x800` use the same function and the same object methods. They differ only in which object the slot names. `_nv051079rm` additionally clamps and quantises the clock of the **slot-`0x10` object** (`0x800`) at init through `_nv050414rm`; the other objects keep the raw `u16 * 1000`. Whether that adjustment changes any value on a real table is not verified.
-- On the GTX 850M all three states name row 0, so the observed `0x400` reply of 1,803,000 kHz is the row's `1803 * 1000`: the mechanism explains it. This holds provided the first type-2 domain is the GPC clock domain and the init clamp leaves 1,803,000 unchanged; neither is verified.
+- On the GTX 850M all three states name row 0, so the observed `0x400` reply of 1,803,000 kHz is the row's `1803 * 1000`: the mechanism explains it. This holds provided the first class-2 domain is the GPC clock domain and the init clamp leaves 1,803,000 unchanged; neither is verified.
 - `_nv054325rm` is a predicate on the chip identity pair (`id 0x1b` -> `(0x120, 4)`, a GM204-class check). Its only direct caller is `_nv000272rm`; it gates the `gpu+0x970` test and the `_nv050622rm` rewrite of `obj+0x94/+0x98`. For a chip other than `(0x120, 4)` the gate is false. That GM107 is such a chip is an assumption, not read from a name table. Because `obj+0x94/+0x98` do not reach the reply clock, it would not change the result either way.
-- `_nv051069rm` chooses the container source: with `byte [gpu+0x357]` non-zero it runs `_nv051079rm` (the Table 1.0 parser path above); with zero it runs `_nv051081rm`, which feeds `_nv013054rm` and `_nv013055rm` instead. Those two do not add objects to the container built by `_nv051079rm`. `_nv014886rm`, `_nv015146rm` and `_nv015092rm` also create type-2 objects; whether they run for GM107 Table 1.0 is not verified (their callers have no direct callers).
+- `_nv051069rm` chooses the container source: with `byte [gpu+0x357]` non-zero it runs `_nv051079rm` (the Table 1.0 parser path above); with zero it runs `_nv051081rm`, which feeds `_nv013054rm` and `_nv013055rm` instead. Those two do not add objects to the container built by `_nv051079rm`. `_nv014886rm`, `_nv015146rm` and `_nv015092rm` also create objects of descriptor type 2; they are registered only for other chips (see "Closed" below), so they cannot add to the GM107 container.
 
 Verified bytes for this section (`verify_claims.py`, 14 of 14 and the SHA-256) at file offsets `0xddc0`, `0x5d2c50`, `0x5d2c09`, `0x282023`, `0x28202c`, `0x28245c`, `0x891b6b`, `0x8918c5`, `0x89186a`, `0x891699`, `0x891623`, `0x85f603`, `0x85f66e` and `0x8916e2`. The rest of this section is a reading of disassembly and relocations, not covered by the verifier.
 
-## Not established
+## Closed, corrected, still open
 
-1. Which domain is the first type-2 entry of the domain table on GM107 (it depends on the runtime domain list), and what the init clamp (`_nv051016rm`, `_nv050418rm`) does to a real table value.
-2. The writers of the chip identity pair and of `gpu+0x357`, so the GM107 branches in section 5 are read, not confirmed.
-3. `_nv014886rm`, `_nv015146rm`, `_nv015092rm`: whether they run for GM107 Table 1.0.
-4. `nvml_ctrl.rs` rejects only a row whose byte 0 is `0xff`; stock also skips `e0 == 0` and `e0 > 0xf` rows. Not changed here.
+**Closed `[D]`:** GM107 is chip id `0x18` -> `(0x110, 7)` (`_nv031281rm`); on it `gpu+0x357 = 1` and `gpu+0x358 = 0` (`_nv005850rm`), so `_nv050980rm` takes path 1 and the Table 1.0 parser path is selected. `_nv050696rm`, `_nv050697rm` and `_nv050702rm` are registered (in `_nv006027rm`) only for other chips (family 1 impl 13/14, family 2 impl 5..9, family 0 impl 0x1f), so `_nv014886rm`, `_nv015146rm` and `_nv015092rm` cannot add objects to the GM107 container.
+
+**Correction:** the domain-table selector in `_nv050980rm` is the class field (`domain+0x38`, from the table entry's `flags & 3`), not the type field (`domain+0x34`); "type-2" in earlier drafts meant class 2.
+
+**Still open:** the domain table is read from the VBIOS (`vbios+0x3b4`, header dword `0x40`). Which domain is the first class-2 entry, and whether the init clamp (`_nv050414rm`, with table data at `vbios+0x404`, `_nv051015rm`/`_nv051016rm`) changes 1,803,000 / 2,039,000 / 2,169,000 kHz, both need those VBIOS bytes and the decode of the two quantiser functions.
+
+Also not changed here: `nvml_ctrl.rs` rejects only a row whose byte 0 is `0xff`; stock also skips `e0 == 0` and `e0 > 0xf` rows.
 
 No code or hardware was touched for this report.
