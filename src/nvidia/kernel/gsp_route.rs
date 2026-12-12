@@ -147,6 +147,9 @@ pub(crate) fn take_pre_unmapped_dma(
 const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
+/// Stock `control.h`: `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL` (0x40) - the control is sent by
+/// `rmresControl_Prologue_IMPL` to GSP-RM as a flat `NV_RM_RPC_CONTROL`.
+const RMCTRL_ROUTE_TO_PHYSICAL: u32 = 0x40;
 
 /// Synthetic owner token used by kernel-mode RMAPI callers (`nvidia_rs_modeset.ko`).
 pub(crate) use nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
@@ -1334,7 +1337,17 @@ fn validate(
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    // RMCTRL_FLAGS_PRIVILEGED gates the controls CPU-RM answers itself. ROUTE_TO_PHYSICAL
+    // controls go to GSP-RM (stock `rmresControl_Prologue_IMPL`: flat NV_RM_RPC_CONTROL) and
+    // the host privilege check does not apply to them - the firmware answers from its own
+    // state and knows no host uid. Gating them here breaks stock userspace: libcuda issues
+    // NV2080_CTRL_CMD_CE_2A0C (`subdeviceCtrlCmdCeGetLceShimInfo`, flags 0x145 =
+    // PRIVILEGED | ROUTE_TO_PHYSICAL | API_LOCK_READONLY) per GPU during cuInit for
+    // unprivileged callers as well, and a 0x1b there aborts that GPU: every non-root user
+    // then sees zero devices from cudaGetDeviceCount/cuDeviceGet. Stock 620.73.04 answers
+    // 0x0 (golden capture, RTX 4060 AD107); the field reports' CUDA trials ran under sudo,
+    // so the non-root path was never exercised on a GSP-RM GPU.
+    if m.flags & RMCTRL_PRIVILEGED != 0 && m.flags & RMCTRL_ROUTE_TO_PHYSICAL == 0 && !admin {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
