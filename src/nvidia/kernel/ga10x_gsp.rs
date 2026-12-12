@@ -155,7 +155,15 @@ const QUEUE_BYTES: u64 = 0x4_0000;
 /// GSP pages per radix3 level-2 table page.
 const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
-const RPC_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const RPC_TIMEOUT_MS: u64 = 10_000;
+
+/// Non-blocking poll outcome for an in-flight async `FREE` submitted by the background
+/// retained-root retry worker (never sleeps under `nv_rs_rmapi_lock`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncFreePoll {
+    Pending,
+    Ready(Result<u32, i32>),
+}
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
@@ -684,6 +692,13 @@ pub(crate) struct Ga10xGsp {
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
+    /// In-flight non-blocking `FREE` probe submitted by the background retained-root retry worker.
+    /// Plain zero-valid fields so `Heap::zeroed` leaves no pending probe.
+    async_free_active: bool,
+    async_free_seq: u32,
+    async_free_done_valid: bool,
+    async_free_done_err: i32,
+    async_free_done_status: u32,
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
@@ -2213,6 +2228,9 @@ impl Ga10xGsp {
                 }
             };
             let n = m.payload_len();
+            if self.try_capture_async_free_580(&m) {
+                continue;
+            }
             if m.function == function {
                 let event = function >= 0x1000;
                 // a reply with another sequence answers another request (one given up on, or sent without
@@ -2558,6 +2576,9 @@ impl Ga10xGsp {
                 Ok(Some(m)) => m,
                 Ok(None) | Err(_) => break,
             };
+            if self.try_capture_async_free_580(&m) {
+                continue;
+            }
             if self.take_stale(m.function, m.sequence) {
                 continue;
             }
@@ -2584,11 +2605,14 @@ impl Ga10xGsp {
             records += 1;
             let t = match self.recv_gmc() {
                 Ok(GmcRx::Record(t)) => t,
-                Ok(GmcRx::Empty | GmcRx::Incomplete) | Err(_) => break,
+                Ok(GmcRx::Empty | GmcRx::Incomplete | GmcRx::Deferred) | Err(_) => break,
             };
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), 0, u32::MAX) {
-                StatusRecord::RpcEvent { function, .. } => {
+                StatusRecord::RpcEvent { function, sequence } => {
+                    if self.try_capture_async_free_gmc(function, sequence) {
+                        continue;
+                    }
                     if self.rpc_event_gmc(function).is_err() {
                         break;
                     }
@@ -2901,6 +2925,257 @@ impl Ga10xGsp {
     #[allow(dead_code)]
     pub fn dma_closed(&self) -> bool {
         !self.dma_open
+    }
+
+    fn try_capture_async_free_580(&mut self, m: &fw::RpcReply) -> bool {
+        if !self.async_free_active || m.function != function::FREE || m.sequence != self.async_free_seq {
+            return false;
+        }
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+        let n = m.payload_len().min(16);
+        let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
+        self.async_free_active = false;
+        self.async_free_done_valid = true;
+        self.async_free_done_err = 0;
+        self.async_free_done_status = crate::ga10x::rm_free_reply_status(m.result, reply);
+        true
+    }
+
+    fn try_capture_async_free_gmc(&mut self, function: u32, sequence: u32) -> bool {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        if !self.async_free_active || function != function::FREE || sequence != self.async_free_seq {
+            return false;
+        }
+        let max =
+            (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+        let payload = status_payload(elem);
+        self.async_free_active = false;
+        self.async_free_done_valid = true;
+        match fw::RpcReply::parse(payload) {
+            Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => {
+                let n = m.payload_len().min(16);
+                let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
+                let reply = &elem[from..from + n];
+                self.async_free_done_err = 0;
+                self.async_free_done_status = crate::ga10x::rm_free_reply_status(m.result, reply);
+            }
+            _ => {
+                self.async_free_done_err = EIO;
+                self.async_free_done_status = 0;
+            }
+        }
+        true
+    }
+
+    /// Submits a 16-byte `FREE(client, parent, object)` RPC without waiting for the reply (and
+    /// without blocking if the 580 command queue is full, or bounded to <=1 ms on 615/GMC).
+    /// Returns the sequence number for subsequent [`Self::poll_async_rm_free`] calls.
+    #[inline(never)]
+    pub fn start_async_rm_free(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, i32> {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        if !self.running {
+            return Err(ENODEV);
+        }
+        if self.async_free_active {
+            let old = self.async_free_seq;
+            self.async_free_active = false;
+            self.mark_stale(function::FREE, old);
+        }
+        self.async_free_done_valid = false;
+        let mut payload = [0u8; 16];
+        for (o, v) in [(0usize, client), (4, parent), (8, object)] {
+            fw::wr32(&mut payload, o, v).map_err(|_| EINVAL)?;
+        }
+        if self.gmc {
+            let deadline = now_ns().saturating_add(1_000_000);
+            if self.gmc_rx_stalls >= GMC_RX_STALL_RETRIES {
+                // Bounded, non-sleeping recheck of a previously stalled GMC status head while
+                // respecting `POSTED_EVENT_RING` capacity so posted completions are never dropped.
+                let mut out = DrainOut::default();
+                let res = self.drain_gmc_inner(u32::MAX, 0, deadline, true, &mut out);
+                if self.posted_count > 0 {
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                }
+                if out.posted_full || out.deferred {
+                    return Err(EBUSY);
+                }
+                match res {
+                    Ok(_)
+                        if (out.records > 0 || out.empty)
+                            && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES
+                            && self.running => {}
+                    _ => return Err(ETIMEDOUT),
+                }
+                if now_ns() > deadline {
+                    return Err(EBUSY);
+                }
+            }
+            let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+            let Some(max_payload) = max.checked_sub(RPC_HEADER_BYTES).filter(|&m| m >= payload.len()) else {
+                return Err(E2BIG);
+            };
+            let _ = max_payload;
+            let seq = self.rpc_seq;
+            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            if let Err((e, published)) = self.push_gmc_record(
+                function::FREE,
+                &payload,
+                seq,
+                max,
+                Some(deadline),
+            ) {
+                if published {
+                    self.mark_stale(function::FREE, seq);
+                }
+                return Err(e);
+            }
+            self.async_free_active = true;
+            self.async_free_seq = seq;
+            return Ok(seq);
+        }
+        // 580: check for at least one free CMDQ page before `push` so it never sleeps on a full queue.
+        let q = self.queues;
+        let cnt = q.count;
+        let wptr = self.shm_rd32(q.cmdq_write_ptr());
+        if wptr >= cnt {
+            return Err(EIO);
+        }
+        let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
+        let mut free = rptr + cnt - wptr - 1;
+        if free >= cnt {
+            free -= cnt;
+        }
+        if free < 1 {
+            return Err(ETIMEDOUT);
+        }
+        let seq = self.rpc_seq;
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        self.push(function::FREE, &payload, seq)?;
+        self.async_free_active = true;
+        self.async_free_seq = seq;
+        Ok(seq)
+    }
+
+    /// Polls for the reply to an in-flight [`Self::start_async_rm_free`] without sleeping.
+    #[inline(never)]
+    pub fn poll_async_rm_free(&mut self, seq: u32) -> AsyncFreePoll {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
+        if self.async_free_done_valid && self.async_free_seq == seq {
+            self.async_free_done_valid = false;
+            self.async_free_active = false;
+            return if self.async_free_done_err != 0 {
+                AsyncFreePoll::Ready(Err(self.async_free_done_err))
+            } else {
+                AsyncFreePoll::Ready(Ok(self.async_free_done_status))
+            };
+        }
+        if !self.async_free_active || self.async_free_seq != seq {
+            return AsyncFreePoll::Ready(Err(ENODEV));
+        }
+        if !self.running {
+            self.async_free_active = false;
+            return AsyncFreePoll::Ready(Err(ENODEV));
+        }
+        if self.gmc {
+            let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+            let mut out = DrainOut::default();
+            let res = self.drain_gmc_inner(function::FREE, seq, now_ns() + 1_000_000, true, &mut out);
+            if self.posted_count > 0 {
+                unsafe { nv_rs_rmapi_engine_events_later() };
+            }
+            match res {
+                Ok(true) => {
+                    self.async_free_active = false;
+                    let elem =
+                        unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+                    let payload = status_payload(elem);
+                    let m = match fw::RpcReply::parse(payload) {
+                        Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => m,
+                        _ => return AsyncFreePoll::Ready(Err(EIO)),
+                    };
+                    let n = m.payload_len().min(16);
+                    let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
+                    let reply = &elem[from..from + n];
+                    return AsyncFreePoll::Ready(Ok(crate::ga10x::rm_free_reply_status(
+                        m.result, reply,
+                    )));
+                }
+                Ok(false) => return AsyncFreePoll::Pending,
+                Err(e) => {
+                    self.async_free_active = false;
+                    self.mark_stale(function::FREE, seq);
+                    return AsyncFreePoll::Ready(Err(e));
+                }
+            }
+        }
+        for _ in 0..64 {
+            if (self.posted_count as usize) >= POSTED_EVENT_RING {
+                unsafe { nv_rs_rmapi_engine_events_later() };
+                return AsyncFreePoll::Pending;
+            }
+            let m = match self.recv(0) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    if self.posted_count > 0 {
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                    }
+                    return AsyncFreePoll::Pending;
+                }
+                Err(e) => {
+                    self.async_free_active = false;
+                    self.mark_stale(function::FREE, seq);
+                    if self.posted_count > 0 {
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                    }
+                    return AsyncFreePoll::Ready(Err(e));
+                }
+            };
+            if m.function == function::FREE && m.sequence == seq {
+                self.async_free_active = false;
+                let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+                let n = m.payload_len().min(16);
+                let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
+                if self.posted_count > 0 {
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                }
+                return AsyncFreePoll::Ready(Ok(crate::ga10x::rm_free_reply_status(
+                    m.result, reply,
+                )));
+            }
+            if self.take_stale(m.function, m.sequence) {
+                continue;
+            }
+            if let Err(e) = self.event(&m) {
+                self.async_free_active = false;
+                self.mark_stale(function::FREE, seq);
+                if self.posted_count > 0 {
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                }
+                return AsyncFreePoll::Ready(Err(e));
+            }
+        }
+        if self.posted_count > 0 {
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+        AsyncFreePoll::Pending
+    }
+
+    /// Cancels an in-flight async `FREE` probe (e.g. on deadline expiry) and marks its sequence
+    /// stale so any late firmware reply is safely dropped.
+    pub fn cancel_async_rm_free(&mut self, seq: u32) {
+        if self.async_free_seq == seq {
+            if self.async_free_active {
+                self.mark_stale(function::FREE, seq);
+            }
+            self.async_free_active = false;
+            self.async_free_done_valid = false;
+        }
     }
 
     /// A request whose reply is not waited for (it is dropped when it comes).
@@ -4381,6 +4656,8 @@ enum GmcRx {
     Empty,
     /// The head record is not yet published whole: left queued.
     Incomplete,
+    /// The head record is a blocking GMCAPI request (e.g. `EXEC_HS_BINARY`) deferred by a non-blocking drain: left queued.
+    Deferred,
 }
 
 /// How a `drain_gmc` ended, for a caller that waits on a condition between drains.
@@ -4392,6 +4669,10 @@ struct DrainOut {
     empty: bool,
     /// The drain's error came from reading the queue head (`recv_gmc`), not from handling a record.
     rx_failed: bool,
+    /// Stopped early because `POSTED_EVENT_RING` reached capacity so unread firmware records stay intact.
+    posted_full: bool,
+    /// Stopped early because the head record was a blocking `EXEC_HS_BINARY` request left queued.
+    deferred: bool,
 }
 
 /// The payload of the status record `recv_gmc` left in `elem`: its logical length is the element header's
@@ -4602,6 +4883,11 @@ impl Ga10xGsp {
     /// retirement of a record's declared elements never passes ones it did not read).
     #[inline(never)]
     fn recv_gmc(&mut self) -> Result<GmcRx, i32> {
+        self.recv_gmc_with(false)
+    }
+
+    #[inline(never)]
+    fn recv_gmc_with(&mut self, defer_exec_hs_binary: bool) -> Result<GmcRx, i32> {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let mut mem = ShmMem {
@@ -4610,7 +4896,15 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        let defer_cmd =
+            defer_exec_hs_binary.then_some(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY);
+        let r = msgq_gmc::receive_status_whole_with_defer(
+            &mut self.mq,
+            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+            &mut mem,
+            elem,
+            defer_cmd,
+        );
         match r {
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
@@ -4619,6 +4913,12 @@ impl Ga10xGsp {
             Ok(msgq_gmc::Received::Empty) => {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Empty)
+            }
+            Ok(msgq_gmc::Received::Deferred) => {
+                // The head was read whole: it is not a stalled record, so the event worker keeps
+                // rescheduling until it consumes the deferred request.
+                self.gmc_rx_stalls = 0;
+                Ok(GmcRx::Deferred)
             }
             Ok(msgq_gmc::Received::Incomplete) => {
                 // counted against the deferred passes, so a record GSP never completes does not keep them going
@@ -4717,24 +5017,52 @@ impl Ga10xGsp {
         end: u64,
         out: &mut DrainOut,
     ) -> Result<bool, i32> {
+        self.drain_gmc_inner(expected, seq, end, false, out)
+    }
+
+    fn drain_gmc_inner(
+        &mut self,
+        expected: u32,
+        seq: u32,
+        end: u64,
+        non_blocking: bool,
+        out: &mut DrainOut,
+    ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
             if out.records > 0 && now_ns() > end {
                 return Ok(false);
             }
-            let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
+            if non_blocking && (self.posted_count as usize) >= POSTED_EVENT_RING {
+                out.posted_full = true;
+                unsafe { nv_rs_rmapi_engine_events_later() };
+                return Ok(false);
+            }
+            let t = match self.recv_gmc_with(non_blocking).inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
                 GmcRx::Empty => {
                     out.empty = true;
                     return Ok(false);
                 }
                 GmcRx::Incomplete => return Ok(false),
+                GmcRx::Deferred => {
+                    // Hand the queued EXEC_HS_BINARY to the event worker (the drain that services
+                    // GMCAPI requests on the stall interrupt) so it is processed even when no
+                    // posted event or stall interrupt would otherwise reschedule that worker.
+                    out.deferred = true;
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                    return Ok(false);
+                }
             };
             out.records = out.records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
-                StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
+                StatusRecord::RpcEvent { function, sequence } => {
+                    if !self.try_capture_async_free_gmc(function, sequence) {
+                        self.rpc_event_gmc(function)?;
+                    }
+                }
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
                     self.oversized_gmc_event(command, size)?

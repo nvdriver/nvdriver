@@ -6318,11 +6318,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.close_owner(owner, &mut bound)
     }
 
+    /// Detaches `client` from its closing file owner onto `retained_owner` using disjoint
+    /// `events` and `server` borrows so callers holding `&mut self.gpu_nice` do not alias `Node`.
+    pub fn retain_client_owner_parts(
+        events: &mut event::Table<A>,
+        server: &mut Server<C, R, A>,
+        client: u32,
+        retained_owner: u64,
+    ) -> bool {
+        events.purge_client(client);
+        let _ = server.mark_client_teardown_only(client);
+        server.set_client_owner(client, retained_owner)
+    }
+
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
     /// OS event records so memory objects and DMA mappings stay pinned across close.
     pub fn retain_client_owner(&mut self, client: u32, retained_owner: u64) -> bool {
-        self.classes.events.purge_client(client);
-        self.server.set_client_owner(client, retained_owner)
+        Self::retain_client_owner_parts(
+            &mut self.classes.events,
+            &mut self.server,
+            client,
+            retained_owner,
+        )
     }
 
     /// Frees a single client (and any remaining OS event records for it) using `os` and `engine`.

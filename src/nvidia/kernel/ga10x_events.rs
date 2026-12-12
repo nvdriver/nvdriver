@@ -1037,23 +1037,26 @@ pub(crate) fn retry(
                 post_now(e.gpu.load(Ordering::Relaxed), p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
-            let pm = e.take_pending_modeset();
-            if (pm.vblank_heads != 0
-                || pm.plug_mask != 0
-                || pm.unplug_mask != 0
-                || e.has_pending_kcb())
-                && modeset_n < modeset_out.len()
-            {
-                modeset_out[modeset_n] = pm;
-                modeset_n += 1;
-            }
-        } else if e.has_pending_kcb() && modeset_n < modeset_out.len() {
-            modeset_out[modeset_n] = PendingModeset {
-                gpu_id: g.gpu_id,
-                vblank_heads: 0,
-                plug_mask: 0,
-                unplug_mask: 0,
-            };
+        } else if g.has_pending_gsp_msgq()
+            || g.has_posted_events()
+            || crate::gsp_route::has_deferred_kcbs(g.gpu_id)
+        {
+            // Even when event IRQs are not armed (no event registrations or IRQ arming failed),
+            // service unread GSP status records (e.g. deferred GMCAPI `EXEC_HS_BINARY`), drain
+            // software-posted events, and deliver deferred kernel callbacks.
+            post_now(g.gpu_id, 1 << SLOT_GSP);
+        }
+        let mut pm = e.take_pending_modeset();
+        if pm.gpu_id == 0 {
+            pm.gpu_id = g.gpu_id;
+        }
+        if (pm.vblank_heads != 0
+            || pm.plug_mask != 0
+            || pm.unplug_mask != 0
+            || e.has_pending_kcb())
+            && modeset_n < modeset_out.len()
+        {
+            modeset_out[modeset_n] = pm;
             modeset_n += 1;
         }
     });

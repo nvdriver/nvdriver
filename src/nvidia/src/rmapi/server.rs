@@ -228,10 +228,14 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
-    /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
-    /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
+    /// Set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations, DMA mappings,
+    /// or GSP sessions. Survives ordinary `RM_FREE` and unconfirmed teardown, and entries are
+    /// cleared via `clear_gpu_dep_matching` once a GPU's firmware session is confirmed stopped.
     gpus: [u32; MAX_CLIENT_GPUS],
     gpus_overflow: bool,
+    /// Latched on the host client when firmware teardown failed/partially committed so ordinary
+    /// RMAPI operations and background mapper drain remain gated until host cleanup finishes.
+    teardown_only: bool,
 }
 
 impl Client {
@@ -270,6 +274,15 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+    /// Overflow `(client_handle, gpu_id)` dependency pairs when a live client simultaneously
+    /// depends on more than `MAX_CLIENT_GPUS` distinct GPUs, so confirmed stops can retire
+    /// individual GPU dependencies without latching `gpus_overflow` (reserved for OOM only).
+    gpu_dep_overflow: Slab<(u32, u32), 0, A>,
+    /// Number of occupied slots in `gpu_dep_overflow` so lookups and GPU retirement skip
+    /// scanning vacant slab slots when no overflow pairs remain.
+    gpu_dep_overflow_count: usize,
+    /// Number of live clients currently marked `teardown_only`.
+    teardown_only_clients: usize,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -678,6 +691,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client_index: 0,
             next_instance_id: 1,
             order: DynVec::new(),
+            gpu_dep_overflow: Slab::new(),
+            gpu_dep_overflow_count: 0,
+            teardown_only_clients: 0,
         }
     }
     pub fn client_count(&self) -> usize {
@@ -705,6 +721,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         count
+    }
+    /// Visits live clients starting at `start_slot`, invoking `f(slot, handle, owner)`.
+    /// Stops early and returns `Some(slot + 1)` as soon as `f` returns `false`, or `None`
+    /// once the slab is exhausted.
+    pub fn for_each_client_from(
+        &self,
+        start_slot: usize,
+        mut f: impl FnMut(usize, u32, u64) -> bool,
+    ) -> Option<usize> {
+        let slice = self.clients.as_slice();
+        if start_slot >= slice.len() {
+            return None;
+        }
+        for (offset, entry) in slice[start_slot..].iter().enumerate() {
+            if let Some(client) = entry {
+                let slot = start_slot + offset;
+                if !f(slot, client.handle, client.owner) {
+                    return Some(slot + 1);
+                }
+            }
+        }
+        None
     }
     /// Visits every client handle allocated through `owner`, without any fixed buffer cap.
     pub fn for_each_client_of_owner(&self, owner: u64, mut f: impl FnMut(u32)) {
@@ -739,14 +777,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if client.gpus_overflow || client.gpus.contains(&gpu_id) {
             return;
         }
+        if self.gpu_dep_overflow_count != 0
+            && self
+                .gpu_dep_overflow
+                .iter()
+                .flatten()
+                .any(|&(c, g)| c == handle && g == gpu_id)
+        {
+            return;
+        }
         if let Some(empty) = client.gpus.iter_mut().find(|g| **g == 0) {
             *empty = gpu_id;
+        } else if self.gpu_dep_overflow.insert((handle, gpu_id)).is_some() {
+            self.gpu_dep_overflow_count += 1;
         } else {
+            // Only latch fail-closed overflow if dynamic slab growth itself runs out of memory.
             client.gpus_overflow = true;
         }
     }
-    /// Returns `true` if `handle` has recorded a dependency on `gpu_id` (or exceeded
-    /// `MAX_CLIENT_GPUS`, falling back conservatively to all GPUs).
+    /// Returns `true` if `handle` has recorded a dependency on `gpu_id` (or latched OOM
+    /// `gpus_overflow`, falling back conservatively to all GPUs).
     pub fn client_has_gpu_dep(&self, handle: u32, gpu_id: u32) -> bool {
         if handle == 0 || gpu_id == 0 {
             return false;
@@ -754,9 +804,100 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.client_slot(handle) else {
             return false;
         };
-        self.clients[slot]
-            .as_ref()
-            .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
+        self.clients[slot].as_ref().is_some_and(|client| {
+            client.gpus_overflow
+                || client.gpus.contains(&gpu_id)
+                || (self.gpu_dep_overflow_count != 0
+                    && self
+                        .gpu_dep_overflow
+                        .iter()
+                        .flatten()
+                        .any(|&(c, g)| c == handle && g == gpu_id))
+        })
+    }
+    /// Returns `true` if `handle` depends on any GPU matching `pred` (conservatively `true`
+    /// when OOM `gpus_overflow` is set and `any_matching_gpu` is `true`).
+    pub fn client_has_any_gpu_dep(
+        &self,
+        handle: u32,
+        any_matching_gpu: bool,
+        mut pred: impl FnMut(u32) -> bool,
+    ) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let Some(slot) = self.client_slot(handle) else {
+            return false;
+        };
+        self.clients[slot].as_ref().is_some_and(|client| {
+            (client.gpus_overflow && any_matching_gpu)
+                || client.gpus.iter().any(|&g| g != 0 && pred(g))
+                || (self.gpu_dep_overflow_count != 0
+                    && self
+                        .gpu_dep_overflow
+                        .iter()
+                        .flatten()
+                        .any(|&(c, g)| c == handle && g != 0 && pred(g)))
+        })
+    }
+    /// Removes `gpu_id` from the recorded GPU dependency set of every live client that carries
+    /// an explicit `gpu_id` marker and matches `should_clear(handle, owner)`. Scans inline
+    /// client arrays once and the overflow slab at most once (skipped entirely when
+    /// `gpu_dep_overflow_count == 0`), invoking `should_clear` only for explicit matches.
+    pub fn clear_gpu_dep_matching(
+        &mut self,
+        gpu_id: u32,
+        mut should_clear: impl FnMut(u32, u64) -> bool,
+    ) {
+        if gpu_id == 0 {
+            return;
+        }
+        for client in self.clients.iter_mut().flatten() {
+            if !client.gpus.contains(&gpu_id) {
+                continue;
+            }
+            if !should_clear(client.handle, client.owner) {
+                continue;
+            }
+            for slot in client.gpus.iter_mut() {
+                if *slot == gpu_id {
+                    *slot = 0;
+                }
+            }
+        }
+        if self.gpu_dep_overflow_count != 0 {
+            for idx in 0..self.gpu_dep_overflow.len() {
+                let Some((client_handle, dep_gpu)) = self.gpu_dep_overflow[idx] else {
+                    continue;
+                };
+                if dep_gpu != gpu_id {
+                    continue;
+                }
+                let Some(slot) = self.client_slot(client_handle) else {
+                    self.gpu_dep_overflow.clear_slot(idx);
+                    self.gpu_dep_overflow_count = self.gpu_dep_overflow_count.saturating_sub(1);
+                    if self.gpu_dep_overflow_count == 0 {
+                        break;
+                    }
+                    continue;
+                };
+                let Some(client) = self.clients[slot].as_ref() else {
+                    self.gpu_dep_overflow.clear_slot(idx);
+                    self.gpu_dep_overflow_count = self.gpu_dep_overflow_count.saturating_sub(1);
+                    if self.gpu_dep_overflow_count == 0 {
+                        break;
+                    }
+                    continue;
+                };
+                if should_clear(client.handle, client.owner) {
+                    self.gpu_dep_overflow.clear_slot(idx);
+                    self.gpu_dep_overflow_count = self.gpu_dep_overflow_count.saturating_sub(1);
+                    if self.gpu_dep_overflow_count == 0 {
+                        break;
+                    }
+                }
+            }
+        }
     }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
@@ -1261,6 +1402,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share: ShareList::new(),
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
+            teardown_only: false,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
@@ -1861,6 +2003,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             class: ROOT_CLASS,
             internal_class: CLIENT_CLASS_ID,
         });
+        if self.gpu_dep_overflow_count != 0 {
+            for idx in 0..self.gpu_dep_overflow.len() {
+                if matches!(self.gpu_dep_overflow[idx], Some((c, _)) if c == client.handle) {
+                    self.gpu_dep_overflow.clear_slot(idx);
+                    self.gpu_dep_overflow_count = self.gpu_dep_overflow_count.saturating_sub(1);
+                    if self.gpu_dep_overflow_count == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if client.teardown_only {
+            self.teardown_only_clients = self.teardown_only_clients.saturating_sub(1);
+        }
         self.clients[client_slot] = None;
     }
 
@@ -1961,6 +2117,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         freed
+    }
+
+    /// Marks `client_handle` teardown-only until host cleanup removes the client.
+    pub fn mark_client_teardown_only(&mut self, client_handle: u32) -> bool {
+        let Some(slot) = self.client_slot(client_handle) else {
+            return false;
+        };
+        if let Some(client) = self.clients[slot].as_mut() {
+            if !client.teardown_only {
+                client.teardown_only = true;
+                self.teardown_only_clients += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `client_handle` has been latched teardown-only on the host server.
+    pub fn is_client_teardown_only(&self, client_handle: u32) -> bool {
+        self.client_slot(client_handle)
+            .and_then(|slot| self.clients[slot].as_ref())
+            .is_some_and(|client| client.teardown_only)
+    }
+
+    /// Returns `true` if any live client on this server is marked teardown-only.
+    pub fn has_any_teardown_only_client(&self) -> bool {
+        self.teardown_only_clients != 0
     }
 
     /// Reassigns `client_handle`'s owning file token (used when remote GSP teardown fails on

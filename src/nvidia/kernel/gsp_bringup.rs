@@ -1931,6 +1931,11 @@ impl LiveGspSession {
 
     #[inline(never)]
     fn teardown(&mut self) -> bool {
+        self.teardown_with_notify(true)
+    }
+
+    #[inline(never)]
+    fn teardown_with_notify(&mut self, notify_node: bool) -> bool {
         let was_active = self.is_active();
         if was_active && !self.pci.is_null() && !self.workspace.is_null() {
             let queue = match (
@@ -2025,7 +2030,7 @@ impl LiveGspSession {
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if was_active {
+            if was_active && notify_node {
                 unsafe { crate::rmapi_node::on_gsp_gpu_teardown(self.gpu_id) };
             }
             self.clear_subdevices();
@@ -2307,6 +2312,11 @@ impl DmaQuarantineSet {
             .any(|e| e.load(Ordering::Acquire) == key)
     }
 
+    fn any_quarantined(&self) -> bool {
+        self.overflow.load(Ordering::Acquire)
+            || self.entries.iter().any(|e| e.load(Ordering::Acquire) != 0)
+    }
+
     #[cfg(test)]
     fn reset_for_test(&self) {
         self.overflow.store(false, Ordering::Release);
@@ -2482,6 +2492,10 @@ fn next_gsp_session_gen() -> u64 {
 #[inline(never)]
 pub(crate) fn native_dma_quarantined(gpu_id: u32) -> bool {
     NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
+}
+
+pub(crate) fn any_native_dma_quarantined() -> bool {
+    NATIVE_DMA_QUARANTINE.any_quarantined()
 }
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
@@ -3051,19 +3065,42 @@ pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
 }
 
+#[inline(never)]
+fn teardown_gsp_rm_inner(gpu_id: u32, notify_node: bool) -> bool {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let mut tore_down = false;
+    if let Some(session) = pool.by_gpu_mut(gpu_id) {
+        tore_down = session.is_active();
+        if !session.teardown_with_notify(notify_node) {
+            NATIVE_DMA_QUARANTINE.record(gpu_id);
+            #[cfg(not(nv_rs_edu_guest))]
+            if notify_node {
+                unsafe { crate::rmapi_node::on_native_gsp_gpu_stopped(gpu_id, true) };
+            }
+            return false;
+        }
+    }
+    let quarantined = NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id);
+    #[cfg(not(nv_rs_edu_guest))]
+    if notify_node && tore_down && !quarantined {
+        unsafe { crate::rmapi_node::on_native_gsp_gpu_stopped(gpu_id, false) };
+    }
+    !quarantined
+}
+
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
 /// Returns `true` when GSP Falcon reset/stop was confirmed (or no session/quarantine exists),
 /// and `false` (recording permanent unresolved DMA quarantine) if teardown failed to confirm stop.
 #[inline(never)]
 pub fn teardown_gsp_rm(gpu_id: u32) -> bool {
-    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    if let Some(session) = pool.by_gpu_mut(gpu_id) {
-        if !session.teardown() {
-            NATIVE_DMA_QUARANTINE.record(gpu_id);
-            return false;
-        }
-    }
-    !NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id)
+    teardown_gsp_rm_inner(gpu_id, true)
+}
+
+/// Firmware-only variant of [`teardown_gsp_rm`] for callers that already hold `&mut Node` and
+/// preserve `Node::classes` device entries for local cleanup (`nv_rs_rmapi_gpu_release`).
+#[inline(never)]
+pub fn teardown_gsp_rm_firmware(gpu_id: u32) -> bool {
+    teardown_gsp_rm_inner(gpu_id, false)
 }
 
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
@@ -3112,6 +3149,10 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
         session.quarantine_skipped();
         NATIVE_DMA_QUARANTINE.record(gpu_id);
+        #[cfg(not(nv_rs_edu_guest))]
+        unsafe {
+            crate::rmapi_node::on_native_gsp_gpu_stopped(gpu_id, true);
+        }
     }
     #[cfg(not(nv_rs_edu_guest))]
     crate::ga10x::mark_suspend_teardown_skipped(gpu_id);

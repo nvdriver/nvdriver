@@ -37,6 +37,15 @@ const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
+/// Synthetic `owner` onto which clients with unconfirmed GSP-RM teardown are parked during
+/// `nv_rs_rmapi_close`, keeping their local DMA mappings and sysmem backings pinned until
+/// GSP-RM confirms teardown on retry or the GPU is cleanly removed.
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 1;
+/// Synthetic `owner` for clients whose GPU was removed with unresolved `dma_quarantined`:
+/// permanently skipped by reclamation so DMA pages are never freed while hardware may write them.
+#[cfg(not(nv_rs_edu_guest))]
+const QUARANTINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 2;
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
@@ -1451,6 +1460,9 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             if class == 0x0080 && (entry.kind != kind || entry.gpu_id != gpu_id) {
                 return Err(status::INVALID_OBJECT_HANDLE);
             }
+            if entry.gpu_id == gpu_id {
+                node.server.record_client_gpu(client, gpu_id);
+            }
             return Ok(false);
         }
         let instance = if class == 0x0080 || class == 0x2080 {
@@ -1491,6 +1503,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             ctxdma_limit: 0,
             is_notifier: false,
         })?;
+        node.server.record_client_gpu(client, gpu_id);
         Ok(true)
     }
 }
@@ -1609,6 +1622,72 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
     }
 }
 
+/// Runs after `gsp_route::forget_gpu(gpu_id, None)` on PM suspend / runtime stop: removes per-GPU
+/// tables, promotes quarantined clients when `dma_quarantined` is true, or immediately reclaims
+/// parked clients whose last firmware root just dropped on a verified clean stop (without waiting
+/// for unrelated file activity or issuing new RPCs).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_gpu_post_forget(gpu_id: u32, dma_quarantined: bool) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            if dma_quarantined {
+                promote_quarantined_retained_clients(&mut *ptr);
+                quarantine_gpu_clients(&mut *ptr, gpu_id);
+            } else if !crate::gsp_bringup::has_active_session(gpu_id)
+                && !crate::gsp_bringup::native_dma_quarantined(gpu_id)
+            {
+                clear_confirmed_gpu_deps(&mut *ptr, gpu_id);
+                // Defer RUSD reconciliation so stop-time reclamation never issues firmware RPCs
+                // to other GPUs; pending RUSD updates remain dirty for the next RPC-permitted path.
+                reclaim_confirmed_retained_clients(
+                    &mut *ptr,
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    false,
+                );
+            }
+        }
+        on_gsp_gpu_teardown(gpu_id);
+    }
+}
+
+/// Runs after native GSP-RM teardown completes outside `gpu_release_with_ops` (PM suspend,
+/// runtime deactivate, or lost-GPU suspend skip): quarantines clients depending on `gpu_id`
+/// when stop was unconfirmed, or clears stale `gpu_id` dependencies on confirmed stop.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_native_gsp_gpu_stopped(gpu_id: u32, dma_quarantined: bool) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        if dma_quarantined {
+            promote_quarantined_retained_clients(&mut *ptr);
+            quarantine_gpu_clients(&mut *ptr, gpu_id);
+        } else {
+            clear_confirmed_gpu_deps(&mut *ptr, gpu_id);
+        }
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn with_rmapi_node_ptr_for_test<R>(node: &mut Node, f: impl FnOnce() -> R) -> R {
+    struct Reset(*mut Node);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            unsafe { RMAPI_NODE_PTR = self.0 };
+        }
+    }
+    let prev = unsafe {
+        let p = RMAPI_NODE_PTR;
+        RMAPI_NODE_PTR = node as *mut Node;
+        p
+    };
+    let _reset = Reset(prev);
+    f()
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn drain_pending_gpu_nice_sync() {
@@ -1648,6 +1727,15 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
                 !timed_out_gpus[..timed_out_count].contains(&gid)
             })
     {
+        if crate::gsp_route::is_client_teardown_only(node, action.client) {
+            node.gpu_nice.finish_tsg_sync_result(
+                &action,
+                SchedSyncOutcome::UnchangedFailed,
+                PreemptSyncOutcome::Rejected,
+                true,
+            );
+            continue;
+        }
         let subdev_live = action.subdevice_handle != 0
             && (node
                 .classes
@@ -3998,6 +4086,7 @@ pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
 #[test]
 fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     const GPU_ID: u32 = 0xec00_0111;
+    let _mirror_lock = crate::gsp_route::lock_mirror_test();
     let _lock = lock_test_engine_pool();
     let node = test_rmapi_node();
     let engines = test_engine_pool();
@@ -4137,6 +4226,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
     }
 
+    let _mirror_lock = crate::gsp_route::lock_mirror_test();
     let _lock = lock_test_engine_pool();
     struct CleanupGuard;
     impl Drop for CleanupGuard {
@@ -4348,6 +4438,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
+    let _mirror_lock = crate::gsp_route::lock_mirror_test();
     let _lock = lock_test_engine_pool();
     unsafe { nv_rs_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();
@@ -4507,21 +4598,43 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         let _fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
-        {
+        let quarantined = {
             set_live_pstate_low_power(gpu_id, false);
             let _ = crate::ga10x::end(gpu_id, true);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
-        }
-        // Devices bound to the GPU go first, whoever owns them.
+            crate::ga10x::dma_quarantined(gpu_id)
+                || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+        };
+        // Devices bound to the GPU go first, whoever owns them (skipping quarantined clients so
+        // DMA pages are never freed while hardware stop is unconfirmed).
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+        {
+            promote_quarantined_retained_clients(&mut *node);
+            if quarantined {
+                quarantine_gpu_clients(&mut *node, gpu_id);
+            }
+            (&mut *node).detach_full_except(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu_id,
+                |_, owner| quarantined || owner == Some(QUARANTINED_UNCONFIRMED_OWNER),
+            );
+            if !quarantined {
+                clear_confirmed_gpu_deps(&mut *node, gpu_id);
+                // Reclaim any `RETAINED_UNCONFIRMED_OWNER` clients whose last unconfirmed GPU just
+                // stopped cleanly, freeing their client roots and any non-device pinned sysmem
+                // without probing other GPUs or issuing RUSD RPCs during removal.
+                reclaim_confirmed_retained_clients(
+                    &mut *node,
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    false,
+                );
+            }
+        }
         // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node).rusd_release(
-            &mut KernelOs,
-            gpu_id,
-            !crate::ga10x::dma_quarantined(gpu_id),
-        );
+        (&mut *node).rusd_release(&mut KernelOs, gpu_id, !quarantined);
         #[cfg(nv_rs_edu_guest)]
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
@@ -5444,7 +5557,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         #[cfg(not(nv_rs_edu_guest))]
         {
-            if crate::ga10x::any_active() {
+            if crate::ga10x::any_active()
+                || crate::gsp_route::has_any_unconfirmed_root()
+                || (&*node).server.has_any_teardown_only_client()
+                || any_gpu_dma_quarantined()
+            {
                 if crate::gsp_route::pre(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -5647,6 +5764,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
+            // Enforce teardown-only rejection before nice synchronization so rejected requests on
+            // unconfirmed/quarantined clients never trigger firmware scheduling RPCs.
+            if crate::gsp_route::reject_teardown_only(
+                &*node,
+                owner,
+                caller_pid,
+                control_node,
+                escape,
+                top,
+            ) {
+                return 0;
+            }
             // Lazily sync current process Linux nice on RM ioctls so renice takes effect immediately
             // even before the periodic 250ms scanner runs.
             if matches!(escape, 0x2a | 0x2b) {
@@ -5676,7 +5805,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         {
             let params_slice = block(params, params_length);
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
-            if crate::ga10x::any_active() {
+            if crate::ga10x::any_active()
+                || crate::gsp_route::has_any_unconfirmed_root()
+                || (&*node).server.has_any_teardown_only_client()
+                || any_gpu_dma_quarantined()
+            {
                 if let Some(v) = crate::gsp_route::pre(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -6214,6 +6347,227 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn is_gpu_dma_quarantined(gpu_id: u32) -> bool {
+    crate::ga10x::dma_quarantined(gpu_id) || crate::gsp_bringup::native_dma_quarantined(gpu_id)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn any_gpu_dma_quarantined() -> bool {
+    crate::ga10x::any_dma_quarantined() || crate::gsp_bringup::any_native_dma_quarantined()
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn is_client_dma_quarantined(node: &Node, client: u32) -> bool {
+    crate::gsp_route::has_quarantined_client_root(client)
+        || node.server.client_owner(client) == Some(QUARANTINED_UNCONFIRMED_OWNER)
+        || node.server.client_has_any_gpu_dep(
+            client,
+            any_gpu_dma_quarantined(),
+            is_gpu_dma_quarantined,
+        )
+}
+
+/// Clears stale `gpu_id` dependency markers from every non-quarantined client once `gpu_id`'s
+/// firmware session is confirmed stopped (neither DMA-quarantined nor active in GA10x/native
+/// GSP-RM, and with no remaining `gsp_route` client mirror for that client on `gpu_id`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn clear_confirmed_gpu_deps(node: &mut Node, gpu_id: u32) {
+    if is_gpu_dma_quarantined(gpu_id)
+        || crate::ga10x::has_active_slot(gpu_id)
+        || crate::gsp_bringup::has_active_session(gpu_id)
+    {
+        return;
+    }
+    node.server.clear_gpu_dep_matching(gpu_id, |client, owner| {
+        owner != QUARANTINED_UNCONFIRMED_OWNER
+            && !crate::gsp_route::has_client_root_on_gpu(gpu_id, client)
+    });
+}
+
+/// Moves every non-quarantined client matching `pred(node, client, owner)` onto
+/// `QUARANTINED_UNCONFIRMED_OWNER` in 32-entry stack batches, resuming each batch from the slot
+/// after the last collected client so the whole table is scanned once.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn quarantine_clients_matching(
+    node: &mut Node,
+    mut pred: impl FnMut(&Node, u32, u64) -> bool,
+) {
+    let mut next_slot = 0usize;
+    loop {
+        let mut batch = [0u32; 32];
+        let mut count = 0usize;
+        let resumed = node
+            .server
+            .for_each_client_from(next_slot, |_slot, client, owner| {
+                if owner != QUARANTINED_UNCONFIRMED_OWNER && pred(node, client, owner) {
+                    batch[count] = client;
+                    count += 1;
+                    if count == batch.len() {
+                        return false;
+                    }
+                }
+                true
+            });
+        if count == 0 {
+            break;
+        }
+        for &client in &batch[..count] {
+            let _ = node.retain_client_owner(client, QUARANTINED_UNCONFIRMED_OWNER);
+            crate::gsp_route::clear_quarantined_client_roots(client);
+        }
+        match resumed {
+            Some(slot) => next_slot = slot,
+            None => break,
+        }
+    }
+}
+
+/// Moves every client depending on DMA-quarantined `gpu_id` (including native GSP-RM session
+/// clients without a `gsp_route` `CLASS_ROOT` mirror) onto `QUARANTINED_UNCONFIRMED_OWNER` so
+/// neither `detach_full_except`, owner root `RM_FREE`, nor file close can free its DMA pages.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn quarantine_gpu_clients(node: &mut Node, gpu_id: u32) {
+    quarantine_clients_matching(node, |node, client, _| {
+        node.server.client_has_gpu_dep(client, gpu_id)
+            || node
+                .classes
+                .device_on_matching(gpu_id, |c| c == client)
+                .is_some()
+            || crate::gsp_route::is_client_unconfirmed_on_gpu(gpu_id, client)
+    });
+}
+
+/// Promotes any client of `owner` whose `CLASS_ROOT` mirror was preserved as `quarantined`
+/// (or whose GPU is DMA-quarantined) onto `QUARANTINED_UNCONFIRMED_OWNER`, then clears its
+/// quarantined mirror slots.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn promote_quarantined_clients_of_owner(node: &mut Node, owner: u64) {
+    if owner == QUARANTINED_UNCONFIRMED_OWNER {
+        return;
+    }
+    quarantine_clients_matching(node, |node, client, client_owner| {
+        client_owner == owner && is_client_dma_quarantined(node, client)
+    });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn promote_quarantined_retained_clients(node: &mut Node) {
+    promote_quarantined_clients_of_owner(node, RETAINED_UNCONFIRMED_OWNER);
+}
+
+/// Reclaims every non-quarantined `RETAINED_UNCONFIRMED_OWNER` client whose GSP-RM roots are
+/// already gone (freeing its client root, remaining devices, and non-device pinned sysmem)
+/// without issuing new GSP-RM teardown RPCs. Pass `reconcile_rusd = false` on stop-time paths
+/// that must not issue firmware RPCs to other GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_confirmed_retained_clients(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    reconcile_rusd: bool,
+) {
+    promote_quarantined_retained_clients(node);
+    let mut reclaimed_any = false;
+    loop {
+        let mut ready = [0u32; 32];
+        let mut count = 0usize;
+        node.server
+            .for_each_client_of_owner(RETAINED_UNCONFIRMED_OWNER, |client| {
+                if count < ready.len() && !crate::gsp_route::has_client_root(client) {
+                    ready[count] = client;
+                    count += 1;
+                }
+            });
+        if count == 0 {
+            break;
+        }
+        for &client in &ready[..count] {
+            crate::gsp_route::finish_reclaimed_client(&mut node.gpu_nice, client);
+            crate::gsp_bringup::remove_client_tracking(client);
+            let _ = node.close_client_full(os, engine, client);
+            reclaimed_any = true;
+        }
+    }
+    if reclaimed_any && reconcile_rusd {
+        crate::gsp_route::rusd_reconcile(node);
+    }
+}
+
+/// Schedules the delayed background retained-root retry worker whenever any non-quarantined
+/// `RETAINED_UNCONFIRMED_OWNER` mirror remains parked.
+#[cfg(not(nv_rs_edu_guest))]
+fn schedule_retained_retry_if_needed() {
+    #[cfg(not(feature = "host"))]
+    {
+        let ms = crate::gsp_route::next_retained_retry_delay_ms(RETAINED_UNCONFIRMED_OWNER);
+        if ms != 0 {
+            unsafe extern "C" {
+                fn nv_rs_retained_retry_schedule(ms: u32);
+            }
+            unsafe { nv_rs_retained_retry_schedule(ms) };
+        }
+    }
+}
+
+/// Retries GSP-RM `rm_free(client, 0, client)` for `RETAINED_UNCONFIRMED_OWNER` clients scoped
+/// to `gpu_id` (never probing unrelated GPUs) and reclaims any confirmed retained clients.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_retained_unconfirmed_clients_for_gpu(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    gpu_id: u32,
+) {
+    promote_quarantined_retained_clients(node);
+    crate::gsp_route::retry_retained_clients_on_gpu(
+        &mut node.gpu_nice,
+        RETAINED_UNCONFIRMED_OWNER,
+        gpu_id,
+    );
+    reclaim_confirmed_retained_clients(node, os, engine, false);
+}
+
+/// Delayed background worker pass for `RETAINED_UNCONFIRMED_OWNER` clients: advances
+/// non-blocking async `FREE` probes (zero firmware wait under `nv_rs_rmapi_lock`), reclaims
+/// every client whose firmware roots are confirmed gone, and returns the next delay in ms
+/// (`100` ms while a probe is in flight, remaining cooldown while waiting, or `0` when none remain).
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
+    unsafe {
+        if !valid(node) {
+            return 0;
+        }
+        let node = &mut *node;
+        promote_quarantined_retained_clients(node);
+        let next_ms = crate::gsp_route::step_retained_clients_async(
+            &mut node.gpu_nice,
+            RETAINED_UNCONFIRMED_OWNER,
+        );
+        // Leave RUSD reconciliation pending (`false`) so the background retained-root worker
+        // never sends a synchronous `SET_DATA_POLL` RPC to another GPU under `nv_rs_rmapi_lock`.
+        reclaim_confirmed_retained_clients(
+            node,
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            false,
+        );
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::notify_backing_retirement();
+        next_ms
+    }
+}
+
 /// The file identified by `owner` was released: its clients are freed.
 ///
 /// # Safety
@@ -6246,7 +6600,41 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // client routing or non-stall action masks, keeping IRQ-thread fallback active until
             // Rust teardown and snapshot rebuild complete under the caller's node mutex.
             let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
-            crate::gsp_route::close(&mut (*node).gpu_nice, owner);
+            // Close `owner`'s GSP-RM roots first (and retry `RETAINED_UNCONFIRMED_OWNER` roots
+            // only on GPUs where this close just received a confirmed `RM_FREE` reply, never
+            // blocking unrelated file closes on another hung GPU under the shared RMAPI mutex).
+            {
+                let node_ref = &mut *node;
+                let gpu_nice = &mut node_ref.gpu_nice;
+                let events = &mut node_ref.classes.events;
+                let server = &mut node_ref.server;
+                crate::gsp_route::close(
+                    gpu_nice,
+                    owner,
+                    RETAINED_UNCONFIRMED_OWNER,
+                    |client| {
+                        let target_owner = if crate::gsp_route::has_quarantined_client_root(client)
+                        {
+                            crate::gsp_route::clear_quarantined_client_roots(client);
+                            QUARANTINED_UNCONFIRMED_OWNER
+                        } else {
+                            RETAINED_UNCONFIRMED_OWNER
+                        };
+                        let _ = Node::retain_client_owner_parts(events, server, client, target_owner);
+                    },
+                );
+            }
+            // Reclaim any already-confirmed retained clients without issuing cross-GPU RPCs.
+            reclaim_confirmed_retained_clients(
+                &mut *node,
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                true,
+            );
+            schedule_retained_retry_if_needed();
+            if any_gpu_dma_quarantined() {
+                promote_quarantined_clients_of_owner(&mut *node, owner);
+            }
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
@@ -6782,6 +7170,70 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gpu_release_with_ops<D, T>(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    minor: u32,
+    mut detach_devices: D,
+    mut teardown_session: T,
+) -> i32
+where
+    D: FnMut(&mut Node, u32) -> bool,
+    T: FnMut(&Node, u32) -> bool,
+{
+    reclaim_confirmed_retained_clients(node, os, engine, false);
+    let detaching_gpu = node.gpus.last_open_gpu(minor);
+    let mut gsp_teardown_failed = false;
+    if let Some(gpu_id) = detaching_gpu {
+        if !is_gpu_dma_quarantined(gpu_id) {
+            // Probe eligible retained roots on `gpu_id` itself before the channel/device walks so
+            // a timeout on another client's device free cannot arm a fresh cooldown and skip an
+            // already-eligible retained root (never probing other GPUs).
+            reclaim_retained_unconfirmed_clients_for_gpu(node, os, engine, gpu_id);
+        }
+        crate::gsp_route::free_channel_groups_of_gpu(node, engine, gpu_id);
+        // Free GSP-RM device mirrors (preempting and disabling all active channels)
+        // BEFORE `gpu_release_full_except` unmaps GPU VA PTEs and IOMMU-unmaps / frees
+        // client sysmem allocations. Any client whose GSP-RM teardown was not confirmed
+        // is marked `unconfirmed` on its `CLASS_ROOT` mirror and stays pinned.
+        if !detach_devices(node, gpu_id) {
+            gsp_teardown_failed = true;
+        }
+        if !teardown_session(node, gpu_id) {
+            gsp_teardown_failed = true;
+        }
+        if gsp_teardown_failed {
+            // Quarantine every client depending on `gpu_id` (including native GSP-RM session
+            // clients without `CLASS_ROOT` mirrors) onto `QUARANTINED_UNCONFIRMED_OWNER` so
+            // neither `gpu_release_full_except`, owner root `RM_FREE`, nor `close_full` can free
+            // their DMA backing pages while firmware stop is unconfirmed.
+            quarantine_gpu_clients(node, gpu_id);
+        }
+    }
+    let freed = node.gpu_release_full_except(os, engine, minor, |client, owner| {
+        gsp_teardown_failed
+            || matches!(
+                owner,
+                Some(RETAINED_UNCONFIRMED_OWNER | QUARANTINED_UNCONFIRMED_OWNER)
+            )
+            || detaching_gpu.is_some_and(|gpu_id| {
+                crate::gsp_route::is_client_unconfirmed_on_gpu(gpu_id, client)
+            })
+    }) as i32;
+    if let Some(gpu_id) = detaching_gpu {
+        if !gsp_teardown_failed {
+            clear_confirmed_gpu_deps(node, gpu_id);
+        }
+        schedule_retained_retry_if_needed();
+        crate::gsp_route::rusd_reconcile(node);
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::notify_backing_retirement();
+    }
+    freed
+}
+
 /// A file of the device node `minor` was released; with the last one the GPU is detached
 /// and the devices bound to it are freed. Returns the number of devices freed.
 ///
@@ -6795,51 +7247,33 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         }
         // the last file: gpu_release_full frees every device of the GPU
         #[cfg(not(nv_rs_edu_guest))]
-        let last_open_gpu = (&*node).gpus.last_open_gpu(minor);
-        #[cfg(not(nv_rs_edu_guest))]
-        let fast_sync_guard =
-            last_open_gpu.map(|_| FastNonstallSyncGuard::enter_invalidated(node as *const Node));
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some(gpu_id) = last_open_gpu {
-            crate::gsp_route::free_channel_groups_of_gpu(
-                &mut *node,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                gpu_id,
-            );
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let freed = (&mut *node).gpu_release_full(
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            minor,
-        ) as i32;
-        #[cfg(nv_rs_edu_guest)]
-        let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
-        #[cfg(not(nv_rs_edu_guest))]
-        let retired_gpu = if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
-            if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
-                let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
-            }
-            // nvdriver's device trees of a GA10x GPU went: their GSP-RM mirrors go too
-            if freed > 0 {
-                crate::gsp_route::sync_gpu(&mut *node, gpu_id);
-                crate::gsp_route::rusd_reconcile(&mut *node);
-            }
-            freed > 0
-        } else {
-            false
-        };
-        #[cfg(not(nv_rs_edu_guest))]
         {
+            let fast_sync_guard = (&*node)
+                .gpus
+                .last_open_gpu(minor)
+                .map(|_| FastNonstallSyncGuard::enter_invalidated(node as *const Node));
+            let freed = gpu_release_with_ops(
+                &mut *node,
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                minor,
+                crate::gsp_route::detach_gpu_pre,
+                |node_ref, gpu_id| {
+                    !(crate::gsp_bringup::has_active_session(gpu_id)
+                        && node_ref
+                            .classes
+                            .device_on_matching(gpu_id, |_| true)
+                            .is_some()
+                        && !crate::gsp_bringup::teardown_gsp_rm_firmware(gpu_id))
+                },
+            );
             drop(fast_sync_guard);
-            #[cfg(not(feature = "host"))]
-            if retired_gpu {
-                crate::uvm_interface_ffi::notify_backing_retirement();
-            }
-            #[cfg(feature = "host")]
-            let _ = retired_gpu;
+            freed
         }
-        freed
+        #[cfg(nv_rs_edu_guest)]
+        {
+            (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32
+        }
     }
 }
 
@@ -7442,6 +7876,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
             admin || client_owner == owner || (control_owner != 0 && client_owner == control_owner);
         if !authorized {
             return status::INVALID_CLIENT.0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::is_client_teardown_only(&*node, h_client) {
+            return status::INVALID_STATE.0;
         }
         let Some(obj) = (&*node).classes.memory.find(h_client, h_memory) else {
             return status::OBJECT_NOT_FOUND.0;

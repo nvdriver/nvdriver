@@ -249,6 +249,7 @@ pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 pub(crate) struct DispInstBind {
     pub used: bool,
     pub client: u32,
+    pub device: u32,
     pub ctxdma: u32,
     pub chn_num: u32,
     pub hash_slot: u16,
@@ -893,7 +894,9 @@ impl Ga10xGpu {
         Ok(res)
     }
 
-    /// `FREE` (`rpc_free_v03_00`): the RM status.
+    /// `FREE` (`rpc_free_v03_00`): the RM status. Requires a complete 16-byte reply when the
+    /// RPC result is zero so a truncated/header-only reply never reads back the zeroed request
+    /// status as confirmation.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
         let b = self.scratch(FREE_PAYLOAD_BYTES)?;
@@ -908,7 +911,32 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(fw::rd32(b, 12).unwrap_or(0x40))
+        Ok(rm_free_reply_status(res, &b[..n.min(b.len())]))
+    }
+
+    pub fn start_async_rm_free(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, i32> {
+        if self.gsp.is_null() {
+            return Err(ENODEV);
+        }
+        unsafe { &mut *self.gsp }.start_async_rm_free(client, parent, object)
+    }
+
+    pub fn poll_async_rm_free(&mut self, seq: u32) -> crate::ga10x_gsp::AsyncFreePoll {
+        if self.gsp.is_null() {
+            return crate::ga10x_gsp::AsyncFreePoll::Ready(Err(ENODEV));
+        }
+        unsafe { &mut *self.gsp }.poll_async_rm_free(seq)
+    }
+
+    pub fn cancel_async_rm_free(&mut self, seq: u32) {
+        if !self.gsp.is_null() {
+            unsafe { &mut *self.gsp }.cancel_async_rm_free(seq);
+        }
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
@@ -2856,6 +2884,23 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
     quarantine_state(gpu_id) != crate::gsp_bringup::PM_QUARANTINE_NONE
 }
 
+/// Whether any GA10x slot is currently DMA-quarantined.
+pub(crate) fn any_dma_quarantined() -> bool {
+    SLOTS.iter().any(|s| {
+        let state = s.state.load(Ordering::Acquire);
+        state != FREE && (state == BOOTING_SUSPEND_LOST || s.dma_leaked.load(Ordering::Relaxed))
+    })
+}
+
+/// Whether `gpu_id` has an active or in-flight GA10x firmware slot (`BOOTING`/`ACTIVE`/`ENDING`/
+/// `BOOTING_SUSPEND_LOST`).
+pub(crate) fn has_active_slot(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        let state = s.state.load(Ordering::Acquire);
+        state != FREE && state != QUARANTINED && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+    })
+}
+
 /// Caller holds the RM API node lock.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
     let mut drained = true;
@@ -3280,5 +3325,36 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+}
+
+pub(crate) fn rm_free_reply_status(res: u32, reply: &[u8]) -> u32 {
+    if res != 0 {
+        res
+    } else {
+        fw::rd32(reply, 12).unwrap_or(0x40)
+    }
+}
+
+/// `FREE` (`rpc_free_v03_00`) reply validation tests.
+#[cfg(test)]
+mod free_reply_tests {
+    use super::rm_free_reply_status;
+
+    #[test]
+    fn short_zero_rpc_reply_is_unconfirmed_while_complete_reply_reads_status() {
+        let zeroed_scratch = [0u8; 16];
+        // Header-only or truncated reply (< 16 bytes) must not treat request zero as OK.
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..0]), 0x40);
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..12]), 0x40);
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..15]), 0x40);
+        // Complete 16-byte zero-status reply is confirmed OK.
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..16]), 0);
+        // Complete 16-byte error reply returns the firmware RM status.
+        let mut err_reply = [0u8; 16];
+        err_reply[12..16].copy_from_slice(&0x22u32.to_le_bytes());
+        assert_eq!(rm_free_reply_status(0, &err_reply), 0x22);
+        // Non-zero RPC envelope result takes precedence.
+        assert_eq!(rm_free_reply_status(0x65, &zeroed_scratch[..16]), 0x65);
     }
 }

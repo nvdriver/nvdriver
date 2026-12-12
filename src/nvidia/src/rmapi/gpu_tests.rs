@@ -22393,6 +22393,123 @@ mod pr10_tests {
             }
         }
     }
+    #[test]
+    fn last_open_gpu_and_gpu_release_except_enforce_gsp_teardown_order() {
+        let mut node = Box::new(Node::new());
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let gpu_id = 0x0000_0100;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+
+        // No opens yet -> last_open_gpu is None.
+        assert_eq!(node.gpus.last_open_gpu(0), None);
+
+        // Two open /dev/nvidia0 FDs -> opens == 2, so last_open_gpu is None.
+        node.gpu_open(0).unwrap();
+        assert_eq!(node.gpus.last_open_gpu(0), Some(gpu_id));
+        node.gpu_open(0).unwrap();
+        assert_eq!(node.gpus.last_open_gpu(0), None);
+
+        // Allocate two clients on distinct /dev/nvidiactl FDs holding a 0x0080 device and
+        // sysmem allocations (mirrors abrupt exit while NV_ESC_REGISTER_FD holds control FDs).
+        let who_ok = caller(101, true, 1);
+        let who_stuck = caller(102, true, 1);
+        let cl_ok = root(&mut node, &who_ok);
+        let cl_stuck = root(&mut node, &who_stuck);
+        let (st_ok, dev_ok) = alloc_for_client(
+            &mut node,
+            &who_ok,
+            cl_ok,
+            cl_ok,
+            CLASS_DEVICE,
+            &device_block(cl_ok),
+        );
+        assert_eq!(st_ok, 0);
+        let (st_stuck, dev_stuck) = alloc_for_client(
+            &mut node,
+            &who_stuck,
+            cl_stuck,
+            cl_stuck,
+            CLASS_DEVICE,
+            &device_block(cl_stuck),
+        );
+        assert_eq!(st_stuck, 0);
+
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_ok,
+                cl_ok,
+                dev_ok,
+                0x3e01,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_stuck,
+                cl_stuck,
+                dev_stuck,
+                0x3e02,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            0
+        );
+        let tok_ok = match node.classes.memory.find(cl_ok, 0x3e01).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            other => panic!("expected sysmem backing, got {other:?}"),
+        };
+        let tok_stuck = match node.classes.memory.find(cl_stuck, 0x3e02).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            other => panic!("expected sysmem backing, got {other:?}"),
+        };
+
+        // First /dev/nvidia0 FD closes: opens 2 -> 1, no device detached yet.
+        assert_eq!(
+            node.gpu_release_full_except(&mut os, &mut eng, 0, |_, _| false),
+            0
+        );
+        assert!(os.freed_pages.is_empty());
+        assert_eq!(node.gpus.last_open_gpu(0), Some(gpu_id));
+
+        // Last /dev/nvidia0 FD closes: unconfirmed client stays pinned while confirmed client's
+        // sysmem allocation is freed.
+        let freed =
+            node.gpu_release_full_except(&mut os, &mut eng, 0, |client, _| client == cl_stuck);
+        assert_eq!(freed, 1);
+        assert_eq!(node.gpus.last_open_gpu(0), None);
+        assert_eq!(os.freed_pages.len(), 1);
+        assert_eq!(os.freed_pages[0], tok_ok);
+        assert!(
+            !os.freed_pages.contains(&tok_stuck),
+            "unconfirmed client's sysmem DMA pages must stay pinned across gpu_release"
+        );
+
+        // Move cl_stuck to a retained owner (mirrors unconfirmed close), then verify clean
+        // GPU removal + close_client_full reclaims both the client root and its pinned sysmem.
+        let retained_owner = u64::MAX - 1;
+        assert!(node.retain_client_owner(cl_stuck, retained_owner));
+        assert_eq!(node.close_full(&mut os, &mut eng, who_stuck.owner), 0);
+        assert!(!os.freed_pages.contains(&tok_stuck));
+        assert_eq!(node.detach_full(&mut os, &mut eng, gpu_id), 1);
+        assert!(os.freed_pages.contains(&tok_stuck));
+        // Client root stays until reclaimed by close_client_full.
+        assert!(node.client_owned_by(cl_stuck, retained_owner));
+        assert!(node.close_client_full(&mut os, &mut eng, cl_stuck));
+        assert!(!node.client_owned_by(cl_stuck, retained_owner));
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with

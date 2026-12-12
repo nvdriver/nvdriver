@@ -5685,7 +5685,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
-        self.semsurf_waiters.iter().any(Option::is_some)
+        self.has_semsurf_waiters_matching(|_| true)
+    }
+
+    pub fn has_semsurf_waiters_matching(
+        &self,
+        mut include_client: impl FnMut(u32) -> bool,
+    ) -> bool {
+        self.semsurf_waiters
+            .iter()
+            .flatten()
+            .any(|w| include_client(w.client))
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -6143,6 +6153,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> usize {
+        self.poll_semsurf_waiters_matching(gpu_filter, os, out, |_| true)
+    }
+
+    #[inline(never)]
+    pub fn poll_semsurf_waiters_matching(
+        &mut self,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        out: &mut [FiredSemWaiter],
+        mut include_client: impl FnMut(u32) -> bool,
+    ) -> usize {
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
         loop {
@@ -6157,7 +6178,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Some(w) = *slot else {
                     continue;
                 };
-                if gpu_filter.is_some_and(|g| g != w.gpu) {
+                if gpu_filter.is_some_and(|g| g != w.gpu) || !include_client(w.client) {
                     continue;
                 }
                 let Some(rec) = self
