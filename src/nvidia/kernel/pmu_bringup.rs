@@ -1624,6 +1624,10 @@ pub(crate) struct Level<'a> {
     pub(crate) skip_reset: Option<bool>,
     /// The Graphics level completed its StateUnload after a Falcon start.
     pub(crate) falcons_started: bool,
+    /// `adapter_start` wrote a prebonded NVLink PCE2LCE map before engine reset.
+    pub(crate) ce_prebonded: bool,
+    /// CE map recovery failed leaving CEs held in reset; outer teardown must not re-enable CEs.
+    pub(crate) ce_map_unconfirmed: bool,
 }
 
 impl Between for Level<'_> {
@@ -1642,6 +1646,8 @@ impl Between for Level<'_> {
             result: None,
             runtime_retirement: None,
             falcons_started: false,
+            ce_prebonded: self.ce_prebonded,
+            ce_map_unconfirmed: false,
         };
         self.acr = Some(acr_bringup::run(
             self.lease,
@@ -1656,6 +1662,7 @@ impl Between for Level<'_> {
         self.result = inner.result;
         self.runtime_retirement = inner.runtime_retirement;
         self.falcons_started = inner.falcons_started;
+        self.ce_map_unconfirmed = inner.ce_map_unconfirmed;
         self.skip_reset = inner
             .fixed
             .as_ref()
@@ -1705,6 +1712,8 @@ struct Inner<'a> {
     result: Option<Result<(), i32>>,
     runtime_retirement: Option<RuntimeRetirement>,
     falcons_started: bool,
+    ce_prebonded: bool,
+    ce_map_unconfirmed: bool,
 }
 
 impl Inner<'_> {
@@ -1901,6 +1910,9 @@ impl WhileLoaded for Inner<'_> {
                 steps,
                 ran: false,
                 runtime_result: Ok(()),
+                #[cfg(not(nv_rs_edu_guest))]
+                ce_prebonded: self.ce_prebonded,
+                ce_map_unconfirmed: false,
             };
             // Without the fills the PMU has no memory to start in: the
             // Graphics level still runs, as level 7 does.
@@ -1910,6 +1922,7 @@ impl WhileLoaded for Inner<'_> {
             steps = start.steps;
             runtime_hold = start.runtime_result;
             self.falcons_started = start.ran;
+            self.ce_map_unconfirmed = start.ce_map_unconfirmed;
             notes.note(
                 NOTE_GRAPHICS,
                 match graphics {
@@ -1947,6 +1960,13 @@ impl WhileLoaded for Inner<'_> {
                     Err(_) => 0x8000_0000,
                 },
             );
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if pmu_stopped {
+            let pci = io.registers.pci_token();
+            unsafe {
+                crate::rmapi_node::confirm_runtime_pmu_quiesced(nv_rs_pci_gpu_id(pci), pci);
+            }
         }
         let cleaned = {
             let mut parts = Parts {
@@ -1987,19 +2007,114 @@ impl WhileLoaded for Inner<'_> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct Gv100CeSetupOutcome {
+    ready: bool,
+    cleanup_needed: bool,
+    map_unconfirmed: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn apply_gv100_ce_pce2lce_setup<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     topo: &nv_rs_core::gpu::nvlink_gv100::Gv100PceLceTopoEntry,
+    prebonded: bool,
     runtime_result: &mut Result<(), RuntimeHoldError>,
     delay_us: D,
+) -> Gv100CeSetupOutcome {
+    use nv_rs_core::gpu::nvlink_gv100::{
+        gv100_ce_probe_bonded_map, reset_and_configure_gv100_ce_pce2lce, Gv100CeMapProbe,
+        PMC_ENABLE, PMC_ENABLE_ALL_CE,
+    };
+    match reset_and_configure_gv100_ce_pce2lce(regs, topo, delay_us) {
+        Ok(_) => Gv100CeSetupOutcome {
+            ready: true,
+            cleanup_needed: true,
+            map_unconfirmed: false,
+        },
+        Err(_) => {
+            *runtime_result = Err(RuntimeHoldError::Startup(-5));
+            let ce_all_on = matches!(
+                regs.read32(PMC_ENABLE),
+                Ok(v) if v != u32::MAX && (v >> 20) != 0xbad && (v & PMC_ENABLE_ALL_CE) == PMC_ENABLE_ALL_CE
+            );
+            if ce_all_on {
+                // Failed before reset or during post-enable option writes while CEs remain on:
+                // probe the live map so teardown restores any bonded/partial/unreadable map.
+                let map = gv100_ce_probe_bonded_map(regs);
+                Gv100CeSetupOutcome {
+                    ready: false,
+                    cleanup_needed: prebonded || map.needs_default_restore(),
+                    map_unconfirmed: matches!(
+                        map,
+                        Gv100CeMapProbe::PartialOrUnknown | Gv100CeMapProbe::Unreadable
+                    ),
+                }
+            } else {
+                // CEs remain held in reset (or PMC_ENABLE is unreadable) with a potentially
+                // partial map: retain `cleanup_needed` so `finish_gv100_ce_cleanup` attempts
+                // checked 1:1 default-map recovery with `PreserveCurrent` (keeping CEs disabled
+                // in reset), preserving the startup error and `map_unconfirmed` if recovery fails.
+                Gv100CeSetupOutcome {
+                    ready: false,
+                    cleanup_needed: true,
+                    map_unconfirmed: true,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn apply_gv100_ce_pcie_fallback<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    prebonded: bool,
+    runtime_result: &mut Result<(), RuntimeHoldError>,
+    ce_map_unconfirmed: &mut bool,
+    delay_us: D,
 ) -> bool {
-    if nv_rs_core::gpu::nvlink_gv100::reset_and_configure_gv100_ce_pce2lce(regs, topo, delay_us)
-        .is_err()
-    {
+    use nv_rs_core::gpu::nvlink_gv100::{
+        gv100_ce_probe_bonded_map, reset_and_restore_gv100_ce_pce2lce_default, Gv100CeRestoreMode,
+    };
+    if !prebonded && !gv100_ce_probe_bonded_map(regs).needs_default_restore() {
+        return true;
+    }
+    if !reset_and_restore_gv100_ce_pce2lce_default(regs, Gv100CeRestoreMode::EnableAll, delay_us) {
+        *ce_map_unconfirmed = true;
         *runtime_result = Err(RuntimeHoldError::Startup(-5));
-        false
+        return false;
+    }
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn finish_gv100_ce_cleanup<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    cleanup_needed: bool,
+    runtime_result: &mut Result<(), RuntimeHoldError>,
+    ce_map_unconfirmed: &mut bool,
+    defer_restore: impl FnOnce(usize),
+    delay_us: D,
+) {
+    if !cleanup_needed {
+        return;
+    }
+    if let Err(RuntimeHoldError::Retirement(retirement)) = *runtime_result {
+        // Runtime engine quiescence was not confirmed (e.g. undrained runlist):
+        // defer CE reset and default map restore until deferred retirement confirms quiescence.
+        defer_restore(retirement.slot);
+        return;
+    }
+    if nv_rs_core::gpu::nvlink_gv100::reset_and_restore_gv100_ce_pce2lce_default(
+        regs,
+        nv_rs_core::gpu::nvlink_gv100::Gv100CeRestoreMode::PreserveCurrent,
+        delay_us,
+    ) {
+        *ce_map_unconfirmed = false;
     } else {
-        true
+        *ce_map_unconfirmed = true;
+        if runtime_result.is_ok() {
+            *runtime_result = Err(RuntimeHoldError::Startup(-5));
+        }
     }
 }
 
@@ -2038,7 +2153,9 @@ mod retirement_tests {
     #[test]
     fn ce_pce2lce_failure_records_runtime_startup_error() {
         use nv_rs_abi::NvStatus;
-        use nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+        use nv_rs_core::gpu::nvlink_gv100::{
+            GV100_PCE2LCE_TOPOLOGY_TABLE, GV100_TOPO_DEFAULT_NVLINK_IDX,
+        };
         use nv_rs_core::gpu::registers::RegisterIo;
 
         struct FailingRegs;
@@ -2054,15 +2171,394 @@ mod retirement_tests {
         let mut runtime_result = Ok(());
         assert!(matches!(level_status(STEPS_ALL, runtime_result), (Ok(()), None)));
         let mut regs = FailingRegs;
-        let ce_ready = super::apply_gv100_ce_pce2lce_setup(
+        let outcome = super::apply_gv100_ce_pce2lce_setup(
             &mut regs,
-            &GV100_PCE2LCE_TOPOLOGY_TABLE[4],
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX],
+            false,
             &mut runtime_result,
             |_| {},
         );
-        assert!(!ce_ready);
+        assert!(!outcome.ready);
+        // Unreadable PMC_ENABLE retains cleanup_needed; when cleanup also fails, map_unconfirmed
+        // stays set so outer teardown preserves CE reset.
+        assert!(outcome.cleanup_needed);
+        assert!(outcome.map_unconfirmed);
+        let mut unconfirmed = outcome.map_unconfirmed;
+        super::finish_gv100_ce_cleanup(
+            &mut regs,
+            outcome.cleanup_needed,
+            &mut runtime_result,
+            &mut unconfirmed,
+            |_| panic!("startup failure must not defer cleanup"),
+            |_| {},
+        );
+        assert!(unconfirmed);
         assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
         assert!(matches!(level_status(STEPS_ALL, runtime_result), (Err(-5), None)));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ce_rollback_and_pcie_fallback_preserve_cleanup_and_reset_discipline() {
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::gpu::nvlink_gv100::{
+            CE_GRCE_CONFIG_0, CE_GRCE_CONFIG_1, CE_PCE2LCE_CONFIG_BASE, CE_PCE_OPT,
+            GV100_PCE2LCE_TOPOLOGY_TABLE, GV100_TOPO_DEFAULT_NVLINK_IDX, GV100_TOPO_PCIE_IDX,
+            PMC_ENABLE, PMC_ENABLE_ALL_CE,
+        };
+        use nv_rs_core::gpu::registers::RegisterIo;
+
+        struct CeRegs {
+            pmc: u32,
+            pce2lce: [u32; 9],
+            grce: [u32; 2],
+            fail_first_pce3_write: bool,
+            fail_pce_opt_write: bool,
+            write_count: u32,
+            require_reset_on_map_write: bool,
+            out_of_reset_write: bool,
+            drop_pce8: bool,
+        }
+        impl RegisterIo for CeRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_ENABLE {
+                    return Ok(self.pmc);
+                }
+                if offset == CE_GRCE_CONFIG_0 {
+                    return Ok(self.grce[0]);
+                }
+                if offset == CE_GRCE_CONFIG_1 {
+                    return Ok(self.grce[1]);
+                }
+                if offset >= CE_PCE2LCE_CONFIG_BASE && offset < CE_PCE2LCE_CONFIG_BASE + 36 {
+                    return Ok(self.pce2lce[((offset - CE_PCE2LCE_CONFIG_BASE) / 4) as usize]);
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.write_count += 1;
+                if offset == PMC_ENABLE {
+                    self.pmc = value;
+                    return Ok(());
+                }
+                if offset == CE_PCE_OPT && self.fail_pce_opt_write {
+                    return Err(NvStatus(0x25));
+                }
+                let is_map = offset == CE_GRCE_CONFIG_0
+                    || offset == CE_GRCE_CONFIG_1
+                    || (offset >= CE_PCE2LCE_CONFIG_BASE && offset < CE_PCE2LCE_CONFIG_BASE + 36);
+                if is_map && self.require_reset_on_map_write && (self.pmc & PMC_ENABLE_ALL_CE) != 0 {
+                    self.out_of_reset_write = true;
+                }
+                if offset == CE_PCE2LCE_CONFIG_BASE + 12 && self.fail_first_pce3_write {
+                    self.fail_first_pce3_write = false;
+                    return Err(NvStatus(0x25));
+                }
+                if offset == CE_PCE2LCE_CONFIG_BASE + 32 && self.drop_pce8 {
+                    return Ok(());
+                }
+                if offset == CE_GRCE_CONFIG_0 {
+                    self.grce[0] = value;
+                } else if offset == CE_GRCE_CONFIG_1 {
+                    self.grce[1] = value;
+                } else if offset >= CE_PCE2LCE_CONFIG_BASE && offset < CE_PCE2LCE_CONFIG_BASE + 36 {
+                    self.pce2lce[((offset - CE_PCE2LCE_CONFIG_BASE) / 4) as usize] = value;
+                }
+                Ok(())
+            }
+        }
+
+        // 1. One-shot in-reset PCE3 write failure leaves CEs held in reset with a partial map;
+        //    retaining `cleanup_needed` lets `finish_gv100_ce_cleanup` restore and verify the
+        //    1:1 default map while CEs stay disabled in reset, preserving `Startup(-5)`.
+        let mut regs = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce,
+            grce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].grce_config,
+            fail_first_pce3_write: true,
+            fail_pce_opt_write: false,
+            write_count: 0,
+            require_reset_on_map_write: true,
+            out_of_reset_write: false,
+            drop_pce8: false,
+        };
+        let mut runtime_result = Ok(());
+        let outcome = super::apply_gv100_ce_pce2lce_setup(
+            &mut regs,
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX],
+            false,
+            &mut runtime_result,
+            |_| {},
+        );
+        assert!(!outcome.ready);
+        assert!(outcome.cleanup_needed);
+        assert!(outcome.map_unconfirmed);
+        assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert!(!regs.out_of_reset_write);
+        assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
+        let mut unconfirmed1 = outcome.map_unconfirmed;
+        super::finish_gv100_ce_cleanup(
+            &mut regs,
+            outcome.cleanup_needed,
+            &mut runtime_result,
+            &mut unconfirmed1,
+            |_| panic!("startup failure must not defer cleanup"),
+            |_| {},
+        );
+        assert!(!unconfirmed1);
+        assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert_eq!(regs.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(regs.grce, [0, 0]);
+        assert!(!regs.out_of_reset_write);
+        assert!(matches!(runtime_result, Err(RuntimeHoldError::Startup(-5))));
+
+        // 1b. Persistent in-reset map failure keeps `map_unconfirmed = true` and CEs in reset.
+        let mut regs_persist = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce,
+            grce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].grce_config,
+            fail_first_pce3_write: true,
+            fail_pce_opt_write: false,
+            write_count: 0,
+            require_reset_on_map_write: true,
+            out_of_reset_write: false,
+            drop_pce8: true,
+        };
+        let mut rt_persist = Ok(());
+        let outcome_p = super::apply_gv100_ce_pce2lce_setup(
+            &mut regs_persist,
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX],
+            false,
+            &mut rt_persist,
+            |_| {},
+        );
+        let mut unconfirmed_p = outcome_p.map_unconfirmed;
+        super::finish_gv100_ce_cleanup(
+            &mut regs_persist,
+            outcome_p.cleanup_needed,
+            &mut rt_persist,
+            &mut unconfirmed_p,
+            |_| panic!("startup failure must not defer cleanup"),
+            |_| {},
+        );
+        assert!(unconfirmed_p);
+        assert_eq!(regs_persist.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert!(matches!(rt_persist, Err(RuntimeHoldError::Startup(-5))));
+
+        // 2. Post-enable CE_PCE_OPT failure with verified bonded map keeps `cleanup_needed = true`
+        //    so teardown resets CEs and restores the 1:1 default map.
+        let mut opt_fail = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce,
+            grce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].grce_config,
+            fail_first_pce3_write: false,
+            fail_pce_opt_write: true,
+            write_count: 0,
+            require_reset_on_map_write: true,
+            out_of_reset_write: false,
+            drop_pce8: false,
+        };
+        let mut rt2 = Ok(());
+        let outcome2 = super::apply_gv100_ce_pce2lce_setup(
+            &mut opt_fail,
+            &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX],
+            false,
+            &mut rt2,
+            |_| {},
+        );
+        assert!(!outcome2.ready);
+        assert!(outcome2.cleanup_needed);
+        assert!(!outcome2.map_unconfirmed);
+        assert!(!opt_fail.out_of_reset_write);
+        assert!(matches!(rt2, Err(RuntimeHoldError::Startup(-5))));
+
+        // 3. PCIe fallback keeps confirmed PCIe boards write-free.
+        let mut pcie_clean = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].pce2lce,
+            grce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX].grce_config,
+            fail_first_pce3_write: false,
+            fail_pce_opt_write: false,
+            write_count: 0,
+            require_reset_on_map_write: true,
+            out_of_reset_write: false,
+            drop_pce8: false,
+        };
+        let mut rt3 = Ok(());
+        let mut unconfirmed3 = false;
+        assert!(super::apply_gv100_ce_pcie_fallback(
+            &mut pcie_clean,
+            false,
+            &mut rt3,
+            &mut unconfirmed3,
+            |_| {},
+        ));
+        assert_eq!(pcie_clean.write_count, 0);
+        assert!(!unconfirmed3);
+        assert!(rt3.is_ok());
+
+        // 3b. Partial/interrupted map ([0..7, 3], GRCE=[0, 0]) is NOT write-free on PCIe fallback
+        //     and must be repaired in reset.
+        let mut partial_warm = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: [0, 1, 2, 3, 4, 5, 6, 7, 3],
+            grce: [0, 0],
+            fail_first_pce3_write: false,
+            fail_pce_opt_write: false,
+            write_count: 0,
+            require_reset_on_map_write: true,
+            out_of_reset_write: false,
+            drop_pce8: false,
+        };
+        let mut rt_partial = Ok(());
+        let mut unconfirmed_partial = false;
+        assert!(super::apply_gv100_ce_pcie_fallback(
+            &mut partial_warm,
+            false,
+            &mut rt_partial,
+            &mut unconfirmed_partial,
+            |_| {},
+        ));
+        assert!(partial_warm.write_count > 0);
+        assert!(!partial_warm.out_of_reset_write);
+        assert!(!unconfirmed_partial);
+        assert_eq!(partial_warm.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(rt_partial.is_ok());
+
+        // 4. PCIe fallback on a warm bonded board resets CEs before writing default map and
+        //    releases reset only after readback passes; failed readback blocks runtime hold
+        //    and propagates `ce_map_unconfirmed = true` so outer teardown preserves CE reset.
+        let mut warm_bonded = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].pce2lce,
+            grce: GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].grce_config,
+            fail_first_pce3_write: false,
+            fail_pce_opt_write: false,
+            write_count: 0,
+            require_reset_on_map_write: true,
+            out_of_reset_write: false,
+            drop_pce8: false,
+        };
+        let mut rt4 = Ok(());
+        let mut unconfirmed4 = false;
+        assert!(super::apply_gv100_ce_pcie_fallback(
+            &mut warm_bonded,
+            false,
+            &mut rt4,
+            &mut unconfirmed4,
+            |_| {},
+        ));
+        assert!(!warm_bonded.out_of_reset_write);
+        assert!(!unconfirmed4);
+        assert_eq!(warm_bonded.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
+        assert_eq!(warm_bonded.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(rt4.is_ok());
+
+        warm_bonded.pce2lce = GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].pce2lce;
+        warm_bonded.grce = GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].grce_config;
+        warm_bonded.drop_pce8 = true;
+        let mut rt5 = Ok(());
+        let mut unconfirmed5 = false;
+        assert!(!super::apply_gv100_ce_pcie_fallback(
+            &mut warm_bonded,
+            false,
+            &mut rt5,
+            &mut unconfirmed5,
+            |_| {},
+        ));
+        assert!(!warm_bonded.out_of_reset_write);
+        assert!(unconfirmed5);
+        assert_eq!(warm_bonded.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert!(matches!(rt5, Err(RuntimeHoldError::Startup(-5))));
+        // On PCIe fallback failure (`!ready`), requesting checked cleanup (`cleanup_needed = true`)
+        // recovers the 1:1 default map once BAR0 writes succeed, keeps CEs disabled in reset, and
+        // preserves `Startup(-5)`.
+        warm_bonded.drop_pce8 = false;
+        let mut deferred_fb = None;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            true,
+            &mut rt5,
+            &mut unconfirmed5,
+            |slot| deferred_fb = Some(slot),
+            |_| {},
+        );
+        assert_eq!(deferred_fb, None);
+        assert!(!unconfirmed5);
+        assert_eq!(warm_bonded.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert_eq!(warm_bonded.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(matches!(rt5, Err(RuntimeHoldError::Startup(-5))));
+        // When fallback succeeded (`cleanup_needed = false`), cleanup performs zero writes.
+        let before_writes = warm_bonded.write_count;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            false,
+            &mut rt4,
+            &mut unconfirmed4,
+            |_| panic!("must not defer when cleanup_needed == false"),
+            |_| {},
+        );
+        assert_eq!(warm_bonded.write_count, before_writes);
+
+        // 5. Teardown cleanup defers CE reset/restore when runtime retirement did not confirm
+        //    quiescence (zero register writes, invokes defer callback), and restores immediately
+        //    on a clean stop or pre-runtime startup error (propagating `ce_map_unconfirmed` on failure).
+        warm_bonded.pmc = 0x1fec_dff1;
+        warm_bonded.pce2lce = GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].pce2lce;
+        warm_bonded.grce = GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].grce_config;
+        warm_bonded.drop_pce8 = false;
+        warm_bonded.write_count = 0;
+        let mut rt_ret = Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+            startup: Ok(()),
+            error: -16,
+            slot: 3,
+        }));
+        let mut unconfirmed_ret = false;
+        let mut deferred_slot = None;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            true,
+            &mut rt_ret,
+            &mut unconfirmed_ret,
+            |slot| deferred_slot = Some(slot),
+            |_| {},
+        );
+        assert_eq!(deferred_slot, Some(3));
+        assert_eq!(warm_bonded.write_count, 0);
+        assert_eq!(warm_bonded.pmc, 0x1fec_dff1);
+        assert!(!unconfirmed_ret);
+
+        let mut rt_clean = Ok(());
+        let mut unconfirmed_clean = true;
+        let mut deferred_clean = None;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            true,
+            &mut rt_clean,
+            &mut unconfirmed_clean,
+            |slot| deferred_clean = Some(slot),
+            |_| {},
+        );
+        assert_eq!(deferred_clean, None);
+        assert!(!unconfirmed_clean);
+        assert!(rt_clean.is_ok());
+        assert_eq!(warm_bonded.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+        warm_bonded.pce2lce = GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX].pce2lce;
+        warm_bonded.drop_pce8 = true;
+        let mut rt_fail_clean = Ok(());
+        let mut unconfirmed_fail_clean = false;
+        super::finish_gv100_ce_cleanup(
+            &mut warm_bonded,
+            true,
+            &mut rt_fail_clean,
+            &mut unconfirmed_fail_clean,
+            |_| panic!("must not defer on clean runtime stop"),
+            |_| {},
+        );
+        assert!(unconfirmed_fail_clean);
+        assert_eq!(warm_bonded.pmc & PMC_ENABLE_ALL_CE, 0);
+        assert!(matches!(rt_fail_clean, Err(RuntimeHoldError::Startup(-5))));
     }
 }
 
@@ -2154,6 +2650,9 @@ struct Start<'a, 'b> {
     /// A Falcon start was attempted.
     ran: bool,
     runtime_result: Result<(), RuntimeHoldError>,
+    #[cfg(not(nv_rs_edu_guest))]
+    ce_prebonded: bool,
+    ce_map_unconfirmed: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2363,33 +2862,41 @@ fn runtime_nvenc_boot_one(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> bool {
+fn runtime_nvlink_boot(
+    regs: &mut LockedGpuRegisters,
+    firmware: &LoadedPack,
+) -> Option<nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks> {
     use nv_rs_core::gpu::nvlink_gv100;
     if !unsafe { nv_rs_nvlink_enabled() } {
-        return false;
+        return None;
     }
-    if !nvlink_gv100::has_nvlink_ioctrl(regs) {
-        return false;
+    let discovered = nvlink_gv100::gv100_try_discovered_nvlink_mask_with_retry(regs)?;
+    let discovered_only = nvlink_gv100::Gv100NvlinkBootMasks {
+        discovered_mask: discovered & nvlink_gv100::GV100_LINK_MASK,
+        enabled_mask: 0,
+    };
+    if discovered_only.discovered_mask == 0 {
+        return Some(discovered_only);
     }
     let Ok(pack) = firmware.pack() else {
-        return false;
+        return Some(discovered_only);
     };
     let (Some(hdr_rec), Some(img_rec)) = (
         pack.descriptor(nvlink_gv100::MINION_HEADER_DESC),
         pack.descriptor(nvlink_gv100::MINION_UCODE_DESC),
     ) else {
-        return false;
+        return Some(discovered_only);
     };
     let Some(ws_store) =
         Storage::zeroed(core::mem::size_of::<Workspace>()).filter(|s| s.aligned_for::<Workspace>())
     else {
-        return false;
+        return Some(discovered_only);
     };
     let workspace = unsafe { &mut *ws_store.pointer.cast::<Workspace>().as_ptr() };
     let hdr_len = hdr_rec.header.decoded_size as usize;
     let img_len = img_rec.header.decoded_size as usize;
     let Some(hdr_store) = Storage::zeroed(hdr_len.max(64)) else {
-        return false;
+        return Some(discovered_only);
     };
     let hdr_buf = unsafe {
         core::slice::from_raw_parts_mut(hdr_store.pointer.cast::<u8>().as_ptr(), hdr_len)
@@ -2408,10 +2915,10 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
     .is_err()
         || hdr_len < 44
     {
-        return false;
+        return Some(discovered_only);
     }
     let Some(img_store) = Storage::zeroed(img_len.max(4096)) else {
-        return false;
+        return Some(discovered_only);
     };
     let img_buf = unsafe {
         core::slice::from_raw_parts_mut(img_store.pointer.cast::<u8>().as_ptr(), img_len)
@@ -2429,7 +2936,7 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
     )
     .is_err()
     {
-        return false;
+        return Some(discovered_only);
     }
     let rep = nvlink_gv100::boot_minion_and_init_links(regs, hdr_buf, img_buf, |us| unsafe {
         nv_rs_os_busy_us(us);
@@ -2446,7 +2953,10 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
             rep.diag_cmd0_phy,
         );
     }
-    rep.minion_booted
+    Some(nvlink_gv100::resolve_nvlink_boot_masks(
+        discovered_only.discovered_mask,
+        &rep,
+    ))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2725,6 +3235,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     self.firmware,
                                     loaded,
                                     reload,
+                                    self.ce_prebonded,
+                                    &mut self.ce_map_unconfirmed,
                                     &mut self.runtime_result,
                                 );
                             }
@@ -2756,12 +3268,16 @@ fn run_runtime_engines(
     firmware: Option<&LoadedPack>,
     loaded: &gr_bringup::Loaded<'_>,
     reload: &mut gr_bringup::GrReloadState<'_>,
+    ce_prebonded: bool,
+    ce_map_unconfirmed: &mut bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) {
                                 if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
                                     runtime_nvdec_boot(io, nvdec_wpr_addr);
                                 }
-                                let mut nvlink_ready = false;
+                                let mut nvlink_boot_masks: Option<
+                                    nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks,
+                                > = None;
                                 if let Some(firmware) = firmware {
                                     runtime_nvenc_boot_all(
                                         io.registers,
@@ -2769,8 +3285,13 @@ fn run_runtime_engines(
                                         io.parts.computed.usable,
                                         io.parts.records,
                                     );
-                                    nvlink_ready = runtime_nvlink_boot(io.registers, firmware);
+                                    nvlink_boot_masks =
+                                        runtime_nvlink_boot(io.registers, firmware);
                                 }
+                                let nvlink_enabled_mask = nvlink_boot_masks
+                                    .map(|m| m.enabled_mask & m.discovered_mask)
+                                    .filter(|&m| m != 0);
+                                let nvlink_ready = nvlink_enabled_mask.is_some();
                                 let main_ctx_size = u64::from(field!(io, sizes).sizes[0]);
                                 let plan = io.parts.plan;
                                 let computed = io.parts.computed;
@@ -4410,46 +4931,44 @@ fn run_runtime_engines(
                                     *field!(tmp_io, budget) = saved_budget;
                                     hshub_ok && seq_ok
                                 };
-                                let mut ce_ready = true;
-                                if nvlink_ready {
-                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
-                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
-                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
-                                    let fused_off =
-                                        nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
+                                let (ce_ready, ce_cleanup_needed) =
+                                    if let Some(enabled_nvlink_mask) = nvlink_enabled_mask {
+                                        // Program the upfront NVLink PCE2LCE map matching the boot-time
+                                        // verified link count before PFIFO/CE bringup (0 links -> Table[0],
+                                        // 1..=2 links Quadro GV100 -> Table[5], 3..=6 links SXM2 ->
+                                        // Table[13]) so newly bonded PCEs latch cleanly in reset (#134).
+                                        let topo =
+                                            nv_rs_core::gpu::nvlink_gv100::initial_gv100_pce2lce_topology(
+                                                enabled_nvlink_mask,
+                                            );
+                                        // Hold the CEs in reset if the map changes: a GPU handed over
+                                        // warm from stock nvidia.ko has PCE 8 unassigned, and it only
+                                        // joins LCE 3 if bonded while its CE is in reset (#134).
+                                        let outcome = apply_gv100_ce_pce2lce_setup(
                                             io.registers,
+                                            topo,
+                                            ce_prebonded,
+                                            runtime_result,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
                                         );
-                                    let topo = if fused_off {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
-                                            [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_PCIE_IDX]
+                                        *ce_map_unconfirmed = outcome.map_unconfirmed;
+                                        (outcome.ready, outcome.cleanup_needed)
                                     } else {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
-                                            [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_DEFAULT_NVLINK_IDX]
+                                        // Clear any prebonded, warm-handoff bonded, partial, or
+                                        // unreadable CE map while holding CE0..CE8 in reset before
+                                        // entering PCIe runtime hold; confirmed PCIe/1:1 maps stay write-free.
+                                        let ready = apply_gv100_ce_pcie_fallback(
+                                            io.registers,
+                                            ce_prebonded,
+                                            runtime_result,
+                                            ce_map_unconfirmed,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        );
+                                        // Request checked cleanup when fallback failed so a
+                                        // partial default-map restore is recovered while CEs stay
+                                        // in reset; skip cleanup when fallback already succeeded.
+                                        (ready, !ready)
                                     };
-                                    // Hold the CEs in reset if the map changes: a GPU handed over
-                                    // warm from stock nvidia.ko has PCE 8 unassigned, and it only
-                                    // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if !apply_gv100_ce_pce2lce_setup(
-                                        io.registers,
-                                        topo,
-                                        runtime_result,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
-                                        // Do not enter runtime hold with CE0..CE8 left disabled;
-                                        // fall through to normal teardown so clocks/SEC2 unwind.
-                                        ce_ready = false;
-                                    }
-                                } else if unsafe { nv_rs_nvlink_enabled() }
-                                    && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                        io.registers,
-                                    )
-                                {
-                                    // Clear any prebonded entry-4 map when NVLink boot did not
-                                    // succeed so LCE0/LCE1 keep valid PCE mappings.
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
-                                }
                                 if ce_ready {
                                     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
                                     // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
@@ -4476,18 +4995,23 @@ fn run_runtime_engines(
                                         computed,
                                         default_us,
                                         main_ctx_size,
-                                        nvlink_ready,
+                                        nvlink_boot_masks,
                                         &loaded.golden,
                                         &mut on_gr_reset,
                                         &mut on_tick,
                                         &mut on_hshub_update,
                                     );
                                 }
-                                if nvlink_ready {
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
-                                }
+                                finish_gv100_ce_cleanup(
+                                    io.registers,
+                                    ce_cleanup_needed,
+                                    runtime_result,
+                                    ce_map_unconfirmed,
+                                    |slot| unsafe {
+                                        crate::rmapi_node::mark_runtime_ce_restore_pending(slot);
+                                    },
+                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                );
                                 if nvlink_ready
                                     && io.registers.read32(0x001f_bc00).unwrap_or(
                                         nv_rs_core::gpu::nvlink_gv100::HSHUB_CONFIG0_ALL_PCIE,

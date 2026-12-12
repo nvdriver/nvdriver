@@ -1154,7 +1154,7 @@ pub(crate) fn run_runtime_hold(
     computed: &placement::Placement,
     default_us: u32,
     main_ctx_size: u64,
-    nvlink_ready: bool,
+    nvlink_boot_masks: Option<nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks>,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
@@ -1241,7 +1241,7 @@ pub(crate) fn run_runtime_hold(
                 if mapped.is_some() { map_bytes } else { 0 },
                 use_dynamic,
                 computed.usable,
-                nvlink_ready,
+                nvlink_boot_masks,
                 golden,
                 plan,
             )

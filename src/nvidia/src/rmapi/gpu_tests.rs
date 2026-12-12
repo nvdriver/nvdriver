@@ -11098,6 +11098,650 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     assert_eq!(word(&v100, 0), 0x3f);
 }
 
+/// GV100 per-link NVLink discovery (`discovered_nvlink_mask`, populated by R580 PTOP/IOCTRL
+/// discovery at `activate_runtime`) gates `0x20803001` (`CMD_NVLINK_CAPS`), `0x20803002`
+/// (`CMD_NVLINK_STATUS`: 580, R595, R620), per-link NVLink power controls
+/// (`0x2080300c`/`0x2080300e`/`0x20803023`), `active_nvlink_mask`, `CMD_CE_ALL_CAPS`,
+/// `CMD_ENGINES`, and `CMD_CE_2A02` across 0-link TITAN V / PCIe V100, 2-link NV2, `nvlink=0`,
+/// and 6-link Tesla V100-SXM2 / Quadro GV100, while keeping unprobed fixtures at `0x3f` and
+/// never letting post-activation `gpu_attach_registers` fail-open.
+#[test]
+fn gv100_nvlink_discovered_mask_controls_caps_status_and_ce_all_caps() {
+    use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+    use crate::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+    use crate::rmapi::ctrl_ext3::CMD_CE_2A02;
+    use crate::rmapi::r620_translate::{SIZE_595_NVLINK_STATUS, SIZE_620_NVLINK_STATUS};
+
+    const GV100_BOOT0: u32 = 0x1400_00a1;
+    const BAD: u32 = 0xbadf_5040;
+
+    let make_node = |pci_dev_id: u32, discovered: Option<u8>, link_states: [u32; 6]| {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        let gpu_id = gpu.card.gpu_id;
+        gpu.card.pci_info.device_id = (pci_dev_id >> 16) as u16;
+        let mut facts = GpuFacts::new(GV100_BOOT0, pci_dev_id, 0x121a_10de, 0xa1);
+        facts.ce = CeState::Unknown;
+        facts.discovered_nvlink_mask = discovered;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        for (i, &st) in link_states.iter().enumerate() {
+            values[23 + i] = st;
+        }
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, dev) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        (node, gpu_id, who, client, sub)
+    };
+    let rm_ctrl_status =
+        |node: &mut Node, who: Caller, client: u32, sub: u32, cmd: u32, mut params: Vec<u8>| {
+            let mut req = [0u8; 0x20];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&sub.to_le_bytes());
+            req[8..12].copy_from_slice(&cmd.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let (rc, reply) = escape_call(node, &call, &req, &mut params);
+            assert_eq!(rc, 0, "cmd {cmd:#x}");
+            (word(&reply, 28), params)
+        };
+    let rm_ctrl = |node: &mut Node, who: Caller, client: u32, sub: u32, cmd: u32, len: usize| {
+        let (st, params) = rm_ctrl_status(node, who, client, sub, cmd, std::vec![0u8; len]);
+        assert_eq!(st, 0, "cmd {cmd:#x}");
+        params
+    };
+
+    // 1. 0-link TITAN V (`0x1d81_10de`, discovered `Some(0)`): active mask masked to 0 even if DLPL
+    //    read 3, `lenMasks = 1` on 580/R595 and `2` on R620, per-link power controls reject all links.
+    let (mut node, gpu_id, who, client, sub) = make_node(0x1d81_10de, Some(0), [3; 6]);
+    {
+        let f = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0));
+        assert_eq!(f.active_nvlink_mask, 0);
+    }
+    let caps0 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&caps0, 0x00), 0x011f);
+    assert_eq!(word(&caps0, 0x08), 0);
+    assert_eq!(word(&caps0, 0x0c), 0);
+    assert_eq!(word(&caps0, 0x10), 1);
+    assert_eq!(word(&caps0, 0x20), 1);
+    for (len, expected_len_masks) in [
+        (13_344usize, 1u32),
+        (SIZE_595_NVLINK_STATUS, 1),
+        (SIZE_620_NVLINK_STATUS, 2),
+    ] {
+        let st0 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_STATUS, len);
+        assert_eq!(word(&st0, 0x00), 0);
+        assert_eq!(word(&st0, 0x08), expected_len_masks);
+        assert!(st0[0x20..].iter().all(|&b| b == 0), "len {len}");
+    }
+    for cmd in [
+        CMD_NVLINK_SET_LINK_POWER,
+        CMD_NVLINK_GET_LINK_POWER,
+        CMD_NVLINK_SET_POWER_STATE,
+    ] {
+        let (st, _) = rm_ctrl_status(&mut node, who, client, sub, cmd, std::vec![0u8; 8]);
+        assert_eq!(st, status::INVALID_ARGUMENT.0, "0-link cmd {cmd:#x}");
+    }
+
+    // 2. 2-link NV2 board (`0x1dba_10de`, discovered `Some(0x03)` -> links 0..1):
+    //    caps = 0x03, status populates only slots 0..1 across 580/R595/R620, power controls
+    //    accept links 0..1 and reject links 2..5, and CE caps/engines/2A02 all agree on Table[6].
+    let (mut node, gpu_id, who, client, sub) =
+        make_node(0x1dba_10de, Some(0x03), [3, 3, 3, 0, 0, 0]);
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert_eq!(f.active_nvlink_mask, 0x03); // link 2 masked out by fuse!
+        f.nvlink_links[0] = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0x0000_0600,
+            remote_link: 0,
+        };
+        f.nvlink_links[1] = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0x0000_0600,
+            remote_link: 1,
+        };
+        f.ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[5].to_ce_mapping());
+    }
+    let caps2 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&caps2, 0x00), 0x111f);
+    assert_eq!(word(&caps2, 0x08), 0x03);
+    assert_eq!(word(&caps2, 0x0c), 0x03);
+
+    let st580 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_STATUS, 13_344);
+    assert_eq!(word(&st580, 0x00), 0x03);
+    assert_eq!(word(&st580, 0x20), 0x110a);
+    assert_eq!(word(&st580, 0x20 + 0xd0), 0x110a);
+    assert!(st580[0x20 + 2 * 0xd0..0x20 + 6 * 0xd0]
+        .iter()
+        .all(|&b| b == 0));
+
+    let st595 = rm_ctrl(
+        &mut node,
+        who,
+        client,
+        sub,
+        CMD_NVLINK_STATUS,
+        SIZE_595_NVLINK_STATUS,
+    );
+    assert_eq!(word(&st595, 0x00), 0x03);
+    assert_eq!(word(&st595, 0x20), 0x110a);
+    assert_eq!(word(&st595, 0x20 + 216), 0x110a);
+    assert!(st595[0x20 + 2 * 216..0x20 + 6 * 216]
+        .iter()
+        .all(|&b| b == 0));
+
+    let st620 = rm_ctrl(
+        &mut node,
+        who,
+        client,
+        sub,
+        CMD_NVLINK_STATUS,
+        SIZE_620_NVLINK_STATUS,
+    );
+    assert_eq!(word(&st620, 0x00), 0x03);
+    assert_eq!(word(&st620, 0x08), 2);
+    assert_eq!(word(&st620, 0x18), 0);
+    assert_eq!(word(&st620, 0x28), 0x110a);
+    assert_eq!(word(&st620, 0x28 + 216), 0x110a);
+    assert!(st620[0x28 + 2 * 216..0x28 + 6 * 216]
+        .iter()
+        .all(|&b| b == 0));
+
+    // Per-link power controls accept links 0..1 and reject fused-off link 2.
+    for cmd in [
+        CMD_NVLINK_SET_LINK_POWER,
+        CMD_NVLINK_GET_LINK_POWER,
+        CMD_NVLINK_SET_POWER_STATE,
+    ] {
+        let mut p1 = std::vec![0u8; 8];
+        p1[0] = 1;
+        assert_eq!(
+            rm_ctrl_status(&mut node, who, client, sub, cmd, p1).0,
+            0,
+            "link 1 cmd {cmd:#x}"
+        );
+        let mut p2 = std::vec![0u8; 8];
+        p2[0] = 2;
+        assert_eq!(
+            rm_ctrl_status(&mut node, who, client, sub, cmd, p2).0,
+            status::INVALID_ARGUMENT.0,
+            "fused link 2 cmd {cmd:#x}"
+        );
+    }
+
+    // CE caps, CMD_ENGINES, and CMD_CE_2A02 all agree on Table[5] (5 CEs, dedicated GRCE0/1).
+    let ce2 = rm_ctrl(&mut node, who, client, sub, CMD_CE_ALL_CAPS, 136);
+    assert_eq!(ce2[0x80], 0x1f);
+    assert_eq!(u16::from_le_bytes([ce2[0], ce2[1]]), 0x03e1);
+    assert_eq!(u16::from_le_bytes([ce2[2], ce2[3]]), 0x03e1);
+    assert_eq!(u16::from_le_bytes([ce2[4], ce2[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([ce2[6], ce2[7]]), 0x03e8);
+    assert_eq!(u16::from_le_bytes([ce2[8], ce2[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([ce2[10], ce2[11]]), 0x0000);
+    let engines2 = rm_ctrl(
+        &mut node,
+        who,
+        client,
+        sub,
+        CMD_ENGINES,
+        kernel_ce::ENGINES_BYTES,
+    );
+    let copy_engines: Vec<u32> = (0..word(&engines2, 0) as usize)
+        .map(|i| word(&engines2, 4 + 4 * i))
+        .filter(|e| (9..=17).contains(e))
+        .collect();
+    assert_eq!(copy_engines, [9, 10, 11, 12, 13]);
+    for (eng, expected_pce_mask) in [
+        (9u32, 0x10u32),
+        (10, 0x20),
+        (11, 0x01),
+        (12, 0x02),
+        (13, 0x0c),
+    ] {
+        let mut p = std::vec![0u8; 8];
+        p[0..4].copy_from_slice(&eng.to_le_bytes());
+        let (st, out) = rm_ctrl_status(&mut node, who, client, sub, CMD_CE_2A02, p);
+        assert_eq!(st, 0, "2A02 eng {eng}");
+        assert_eq!(word(&out, 4), expected_pce_mask, "2A02 eng {eng}");
+    }
+    let mut p_unmapped = std::vec![0u8; 8];
+    p_unmapped[0..4].copy_from_slice(&14u32.to_le_bytes());
+    assert_eq!(
+        rm_ctrl_status(&mut node, who, client, sub, CMD_CE_2A02, p_unmapped).0,
+        status::NOT_SUPPORTED.0
+    );
+
+    // Unbridged 2-link Quadro GV100 (`active_nvlink_mask == 0`, Table[5] active):
+    // reports PCIe-scoped 4 CEs (`0x0f`) with dedicated GRCE `0x03e1`.
+    node.gpus.facts_mut(gpu_id).unwrap().active_nvlink_mask = 0;
+    let ce_unbridged = rm_ctrl(&mut node, who, client, sub, CMD_CE_ALL_CAPS, 136);
+    assert_eq!(ce_unbridged[0x80], 0x0f);
+    assert_eq!(
+        u16::from_le_bytes([ce_unbridged[0], ce_unbridged[1]]),
+        0x03e1
+    );
+
+    // `nvlink=0` on 2-link Quadro GV100: discovered stays 0x03 while enabled drops to 0.
+    node.gpus.facts_mut(gpu_id).unwrap().enabled_nvlink_mask = Some(0);
+    let caps_off = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&caps_off, 0x00), 0x011f);
+    assert_eq!(word(&caps_off, 0x08), 0x03);
+    assert_eq!(word(&caps_off, 0x0c), 0x00);
+    let st_off = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_STATUS, 13_344);
+    assert_eq!(word(&st_off, 0x00), 0x00);
+
+    // Dual-V100 NV6 (Table[8], `grce = [SHARED|5, SHARED|3]`): CE0..CE5 (`0x3f`).
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.discovered_nvlink_mask = Some(0x3f);
+        f.enabled_nvlink_mask = Some(0x3f);
+        f.active_nvlink_mask = 0x3f;
+        f.ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[8].to_ce_mapping());
+    }
+    let st_nv6 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_STATUS, 13_344);
+    assert_eq!(word(&st_nv6, 0x00), 0x3f);
+    let ce_nv6 = rm_ctrl(&mut node, who, client, sub, CMD_CE_ALL_CAPS, 136);
+    assert_eq!(ce_nv6[0x80], 0x3f);
+    assert_eq!(u16::from_le_bytes([ce_nv6[0], ce_nv6[1]]), 0x01e3);
+    assert_eq!(u16::from_le_bytes([ce_nv6[2], ce_nv6[3]]), 0x03e3);
+    assert_eq!(u16::from_le_bytes([ce_nv6[4], ce_nv6[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([ce_nv6[6], ce_nv6[7]]), 0x03ea);
+    assert_eq!(u16::from_le_bytes([ce_nv6[8], ce_nv6[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([ce_nv6[10], ce_nv6[11]]), 0x01f2);
+    assert_eq!(u16::from_le_bytes([ce_nv6[12], ce_nv6[13]]), 0x0000);
+
+    // Quadro GV100 NV3 (`Table[6]`, `grce = [0, 0]`): dedicated GRCE0/1 (`0x03e1`) + dedicated P2P CE4/CE5 (`0x03f0`).
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.discovered_nvlink_mask = Some(0x07);
+        f.enabled_nvlink_mask = Some(0x07);
+        f.active_nvlink_mask = 0x07;
+        f.ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[6].to_ce_mapping());
+    }
+    let st_nv3 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_STATUS, 13_344);
+    assert_eq!(word(&st_nv3, 0x00), 0x07);
+    let ce_nv3 = rm_ctrl(&mut node, who, client, sub, CMD_CE_ALL_CAPS, 136);
+    assert_eq!(ce_nv3[0x80], 0x3f);
+    for (i, expected) in [0x03e1u16, 0x03e1, 0x03e4, 0x03e8, 0x03f0, 0x03f0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            u16::from_le_bytes([ce_nv3[2 * i], ce_nv3[2 * i + 1]]),
+            expected,
+            "NV3 CE{i}"
+        );
+    }
+
+    // Quadro GV100 NV4 (`Table[7]`, `grce = [SHARED|2, SHARED|3]`): GRCE0 shares 2-PCE CE2 (`0x01e3`/`0x01e6`),
+    // GRCE1 shares 1-PCE CE3 (`0x03e3`/`0x03ea`), and CE4/CE5 are dedicated P2P CEs (`0x03f0`).
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.discovered_nvlink_mask = Some(0x0f);
+        f.enabled_nvlink_mask = Some(0x0f);
+        f.active_nvlink_mask = 0x0f;
+        f.ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[7].to_ce_mapping());
+    }
+    let st_nv4 = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_STATUS, 13_344);
+    assert_eq!(word(&st_nv4, 0x00), 0x0f);
+    let ce_nv4 = rm_ctrl(&mut node, who, client, sub, CMD_CE_ALL_CAPS, 136);
+    assert_eq!(ce_nv4[0x80], 0x3f);
+    for (i, expected) in [0x01e3u16, 0x03e3, 0x01e6, 0x03ea, 0x03f0, 0x03f0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            u16::from_le_bytes([ce_nv4[2 * i], ce_nv4[2 * i + 1]]),
+            expected,
+            "NV4 CE{i}"
+        );
+    }
+
+    // 8-GPU SXM2 (`discovered = 0x3f`, `active = 0x3f`, `Table[13]` `expose = 0xff`):
+    // reports all 8 CEs (`present = 0xff`), staying consistent with `CMD_ENGINES` and `CMD_CE_2A02`.
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.discovered_nvlink_mask = Some(0x3f);
+        f.enabled_nvlink_mask = Some(0x3f);
+        f.active_nvlink_mask = 0x3f;
+        f.ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[13].to_ce_mapping());
+    }
+    let ce_sxm2 = rm_ctrl(&mut node, who, client, sub, CMD_CE_ALL_CAPS, 136);
+    assert_eq!(ce_sxm2[0x80], 0xff);
+    for (i, expected) in [
+        0x01e3u16, 0x01e3, 0x03e4, 0x03e8, 0x01f2, 0x01f2, 0x03f0, 0x03f0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            u16::from_le_bytes([ce_sxm2[2 * i], ce_sxm2[2 * i + 1]]),
+            expected,
+            "SXM2 GV100 CE{i}"
+        );
+    }
+
+    // 3. Post-activation `gpu_attach_registers` must never overwrite `discovered_nvlink_mask`
+    //    (fail-open on `BAD`) or `active_nvlink_mask` / `ce` once `gv100_gr_static_info_loaded` is set.
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.gv100_gr_static_info_loaded = true;
+        f.discovered_nvlink_mask = Some(0);
+        f.enabled_nvlink_mask = Some(0);
+        f.active_nvlink_mask = 0;
+        f.ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[5].to_ce_mapping());
+    }
+    let mut bad_after = [BAD; super::node::ATTACH_REGISTERS.len()];
+    bad_after[23..29].fill(3); // stale warm-handoff DLPL ACTIVE
+    node.gpu_attach_registers(0, &bad_after).unwrap();
+    {
+        let f = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0));
+        assert_eq!(f.active_nvlink_mask, 0);
+        assert_eq!(
+            f.ce,
+            CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[5].to_ce_mapping())
+        );
+    }
+
+    // 3b. `CeState::Invalidated` refuses `CMD_CE_2A02` and `CMD_CE_ALL_CAPS` with `INVALID_STATE`
+    //     (never advertising static assignments), while `CeState::Unknown` preserves static fallback.
+    {
+        let f = node.gpus.facts_mut(gpu_id).unwrap();
+        f.ce = CeState::Invalidated;
+    }
+    let mut ce2a02 = std::vec![0u8; 8];
+    ce2a02[0..4].copy_from_slice(&12u32.to_le_bytes()); // COPY3
+    let (st_inv, _) = rm_ctrl_status(&mut node, who, client, sub, CMD_CE_2A02, ce2a02.clone());
+    assert_eq!(st_inv, status::INVALID_STATE.0);
+    let (st_caps_inv, _) = rm_ctrl_status(
+        &mut node,
+        who,
+        client,
+        sub,
+        CMD_CE_ALL_CAPS,
+        std::vec![0u8; 136],
+    );
+    assert_eq!(st_caps_inv, status::INVALID_STATE.0);
+    // Re-running `gpu_attach_registers` must not clobber `CeState::Invalidated`,
+    // even after runtime deactivation clears `gv100_gr_static_info_loaded`.
+    node.gpu_attach_registers(0, &bad_after).unwrap();
+    assert_eq!(node.gpus.facts(gpu_id).unwrap().ce, CeState::Invalidated);
+    node.gpus
+        .facts_mut(gpu_id)
+        .unwrap()
+        .gv100_gr_static_info_loaded = false;
+    node.gpu_attach_registers(0, &bad_after).unwrap();
+    assert_eq!(node.gpus.facts(gpu_id).unwrap().ce, CeState::Invalidated);
+    node.gpus.facts_mut(gpu_id).unwrap().ce = CeState::Unknown;
+    let (st_unk, unk_out) = rm_ctrl_status(&mut node, who, client, sub, CMD_CE_2A02, ce2a02);
+    assert_eq!(st_unk, 0);
+    assert_eq!(word(&unk_out, 4), 0x102);
+
+    // 4. Unprobed `discovered_nvlink_mask = None` keeps legacy `0x3f`.
+    let (mut node, gpu_id, who, client, sub) = make_node(0x1db5_10de, None, [0; 6]);
+    assert_eq!(
+        node.gpus.facts(gpu_id).unwrap().discovered_nvlink_mask,
+        None
+    );
+    let caps_bad = rm_ctrl(&mut node, who, client, sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&caps_bad, 0x0c), 0x3f);
+
+    // 5. Non-runtime open/attach with `nvlink=0` and live discovery failure/retry:
+    //    - Live hardware reader discovery (`Verified(0)` on TITAN V, `Verified(0x03)` on 2-link
+    //      Quadro) populates `discovered_nvlink_mask` while keeping `enabled=0` and ignoring stale DLPL.
+    //    - Fixture path without a hardware reader (`FixtureFallback`) retains the legacy `0x3f`
+    //      discovery fallback while still honoring `enabled=0`.
+    //    - Failed live hardware discovery (`Failed`) reports `0` unverified links (never `0x3f`),
+    //      refuses link power queries, ignores active-looking DLPL words, and retries discovery on
+    //      a later open without repeating register attachment; a subsequent failed probe also
+    //      preserves any already-verified mask.
+    //    - Direct `gpu_attach_registers_with_nvlink(..., false, FixtureFallback)` on an active
+    //      runtime GV100 clears enablement/active links while preserving physical discovery and
+    //      verified CE state.
+    let make_nonruntime =
+        |pci_dev_id: u32, nvlink_on: bool, probe: super::gpu::AttachNvlinkProbe| {
+            let mut n = Box::new(Node::new());
+            let mut g = v100(0);
+            let id = g.card.gpu_id;
+            g.card.pci_info.device_id = (pci_dev_id >> 16) as u16;
+            let mut facts = GpuFacts::new(GV100_BOOT0, pci_dev_id, 0x121a_10de, 0xa1);
+            facts.ce = CeState::Unknown;
+            g.facts = Some(facts);
+            n.gpus.add(g).unwrap();
+            n.gpu_open_with_nvlink(0, nvlink_on).unwrap();
+            let mut vals = [BAD; super::node::ATTACH_REGISTERS.len()];
+            vals[1] = 0; // valid display-fuse word so register attach itself is complete
+            vals[23..29].fill(3); // stale DLPL ACTIVE words must be ignored when disabled or unverified
+            n.gpu_attach_registers_with_nvlink(0, &vals, nvlink_on, probe)
+                .unwrap();
+            let w = caller(0, false, 1);
+            let c = root(&mut n, &w);
+            let (rc, d) = alloc(&mut n, &w, c, CLASS_DEVICE, &device_block(c));
+            assert_eq!(rc, 0);
+            let (rc, s) = alloc(&mut n, &w, d, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(rc, 0);
+            (n, id, w, c, s)
+        };
+    // 5a. Live TITAN V (`runtime_engines=0 nvlink=0`): Verified(0) -> completed discovery 0x00.
+    let (mut tv_node, tv_id, tv_who, tv_client, tv_sub) = make_nonruntime(
+        0x1d81_10de,
+        false,
+        super::gpu::AttachNvlinkProbe::Verified(0),
+    );
+    {
+        let f = tv_node.gpus.facts(tv_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0));
+        assert!(!f.nvlink_discovery_failed);
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+        assert_eq!(f.active_nvlink_mask, 0);
+    }
+    let tv_caps = rm_ctrl(&mut tv_node, tv_who, tv_client, tv_sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&tv_caps, 0x08), 0x00);
+    assert_eq!(word(&tv_caps, 0x0c), 0x00);
+
+    // 5b. Live 2-link Quadro GV100 (`runtime_engines=0 nvlink=0`): discovered=0x03, enabled=0x00;
+    //     a subsequent failed runtime reprobe preserves verified 0x03.
+    let (mut q_node, q_id, q_who, q_client, q_sub) = make_nonruntime(
+        0x1dba_10de,
+        false,
+        super::gpu::AttachNvlinkProbe::Verified(0x03),
+    );
+    q_node
+        .gpus
+        .facts_mut(q_id)
+        .unwrap()
+        .apply_gv100_nvlink_probe(super::gpu::AttachNvlinkProbe::Failed);
+    {
+        let f = q_node.gpus.facts(q_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert!(!f.nvlink_discovery_failed);
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+        assert_eq!(f.active_nvlink_mask, 0);
+    }
+    let q_caps = rm_ctrl(&mut q_node, q_who, q_client, q_sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&q_caps, 0x08), 0x03);
+    assert_eq!(word(&q_caps, 0x0c), 0x00);
+    // Subsequent non-runtime attach with `nvlink_enabled=true` recomputes enablement from verified
+    // discovery (0x03) instead of keeping stale `Some(0)` from the earlier disabled attach.
+    let mut reenable_vals = [BAD; super::node::ATTACH_REGISTERS.len()];
+    reenable_vals[1] = 0;
+    reenable_vals[23..29].fill(3);
+    q_node
+        .gpu_attach_registers_with_nvlink(
+            0,
+            &reenable_vals,
+            true,
+            super::gpu::AttachNvlinkProbe::Verified(0x03),
+        )
+        .unwrap();
+    {
+        let f = q_node.gpus.facts(q_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert_eq!(f.nvlink_enabled_mask(), 0x03);
+        assert_eq!(f.active_nvlink_mask, 0x03);
+    }
+    let q_caps_en = rm_ctrl(&mut q_node, q_who, q_client, q_sub, CMD_NVLINK_CAPS, 48);
+    assert_eq!(word(&q_caps_en, 0x08), 0x03);
+    assert_eq!(word(&q_caps_en, 0x0c), 0x03);
+
+    // 5c. Failed live PTOP probe on non-runtime open (`nvlink=1`): reports 0 links (never 0x3f),
+    //     ignores active-looking DLPL words, refuses link power queries, and retries discovery on
+    //     a subsequent open without redoing register attach.
+    let (mut fail_node, fail_id, fail_who, fail_client, fail_sub) =
+        make_nonruntime(0x1dba_10de, true, super::gpu::AttachNvlinkProbe::Failed);
+    {
+        let f = fail_node.gpus.facts(fail_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, None);
+        assert!(f.nvlink_discovery_failed);
+        assert_eq!(f.active_nvlink_mask, 0);
+    }
+    assert!(!fail_node.gpu_needs_attach_registers(0));
+    let fail_caps = rm_ctrl(
+        &mut fail_node,
+        fail_who,
+        fail_client,
+        fail_sub,
+        CMD_NVLINK_CAPS,
+        48,
+    );
+    assert_eq!(word(&fail_caps, 0x08), 0x00);
+    assert_eq!(word(&fail_caps, 0x0c), 0x00);
+    assert_eq!(
+        rm_ctrl_status(
+            &mut fail_node,
+            fail_who,
+            fail_client,
+            fail_sub,
+            CMD_NVLINK_GET_LINK_POWER,
+            std::vec![0u8; 8],
+        )
+        .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // Later open retries discovery once BAR0 recovers and populates the verified 2-link mask.
+    fail_node.retry_gv100_nvlink_discovery(0, super::gpu::AttachNvlinkProbe::Verified(0x03), true);
+    {
+        let f = fail_node.gpus.facts(fail_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert!(!f.nvlink_discovery_failed);
+    }
+    let rec_caps = rm_ctrl(
+        &mut fail_node,
+        fail_who,
+        fail_client,
+        fail_sub,
+        CMD_NVLINK_CAPS,
+        48,
+    );
+    assert_eq!(word(&rec_caps, 0x08), 0x03);
+    assert_eq!(word(&rec_caps, 0x0c), 0x03);
+
+    // 5d. Fixture without hardware PTOP reader (`FixtureFallback`): legacy 0x3f discovery, enabled=0.
+    let (mut off_node, off_id, off_who, off_client, off_sub) = make_nonruntime(
+        0x1db5_10de,
+        false,
+        super::gpu::AttachNvlinkProbe::FixtureFallback,
+    );
+    {
+        let f = off_node.gpus.facts(off_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, None);
+        assert!(!f.nvlink_discovery_failed);
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+        assert_eq!(f.active_nvlink_mask, 0);
+    }
+    let caps_off = rm_ctrl(
+        &mut off_node,
+        off_who,
+        off_client,
+        off_sub,
+        CMD_NVLINK_CAPS,
+        48,
+    );
+    assert_eq!(word(&caps_off, 0x08), 0x3f);
+    assert_eq!(word(&caps_off, 0x0c), 0x00);
+    let st_off = rm_ctrl(
+        &mut off_node,
+        off_who,
+        off_client,
+        off_sub,
+        CMD_NVLINK_STATUS,
+        13_344,
+    );
+    assert_eq!(word(&st_off, 0x00), 0x00);
+    assert_eq!(
+        rm_ctrl_status(
+            &mut off_node,
+            off_who,
+            off_client,
+            off_sub,
+            CMD_NVLINK_GET_LINK_POWER,
+            std::vec![0u8; 8],
+        )
+        .0,
+        status::INVALID_ARGUMENT.0
+    );
+
+    // 5e. Direct attach with `nvlink=0` on an already-active runtime GV100 must clear
+    //     enablement/active links while preserving physical discovery and verified runtime CE map.
+    let verified_ce = CeState::Loaded(GV100_PCE2LCE_TOPOLOGY_TABLE[5].to_ce_mapping());
+    {
+        let f = off_node.gpus.facts_mut(off_id).unwrap();
+        f.gv100_gr_static_info_loaded = true;
+        f.discovered_nvlink_mask = Some(0x03);
+        f.enabled_nvlink_mask = Some(0x03);
+        f.active_nvlink_mask = 0x03;
+        f.nvlink_links[0] = NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id: 0x0000_b300,
+            remote_link: 1,
+        };
+        f.ce = verified_ce;
+    }
+    let mut active_vals = [BAD; super::node::ATTACH_REGISTERS.len()];
+    active_vals[23..29].fill(3);
+    off_node
+        .gpu_attach_registers_with_nvlink(
+            0,
+            &active_vals,
+            false,
+            super::gpu::AttachNvlinkProbe::FixtureFallback,
+        )
+        .unwrap();
+    {
+        let f = off_node.gpus.facts(off_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+        assert_eq!(f.active_nvlink_mask, 0);
+        assert!(!f.nvlink_links[0].active);
+        assert_eq!(f.ce, verified_ce);
+    }
+    let active_caps = rm_ctrl(
+        &mut off_node,
+        off_who,
+        off_client,
+        off_sub,
+        CMD_NVLINK_CAPS,
+        48,
+    );
+    assert_eq!(word(&active_caps, 0x08), 0x03);
+    assert_eq!(word(&active_caps, 0x0c), 0x00);
+}
+
 #[test]
 fn gv11b_clock_defaults_follow_bpmp_dvfs_policy() {
     use crate::gpu::gv11b_dvfs::{max_gpcclk_for_power_mw, GV11B_GPCCLK_OPP_KHZ};

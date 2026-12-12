@@ -188,10 +188,25 @@ unsafe fn refresh_invalidated_ce_states(node: &mut Node) {
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     engines.retry_pending_ce_topology(&node.classes.channels, |gid| {
         node.gpus.invalidate_ce_for_gpu(gid);
+        if let Some(instance) = node.gpus.instance_of(gid) {
+            node.cache.flush(instance as u8);
+        }
     });
-    let still_invalidated = node
-        .gpus
-        .refresh_invalidated_ce(|gid| engines.ce_snapshot_for_gpu(gid));
+    let mut refreshed_gids = [0u32; 16];
+    let mut refreshed_count = 0usize;
+    let still_invalidated = node.gpus.refresh_invalidated_ce(|gid| {
+        let snap = engines.ce_snapshot_for_gpu(gid);
+        if snap.is_some() && refreshed_count < refreshed_gids.len() {
+            refreshed_gids[refreshed_count] = gid;
+            refreshed_count += 1;
+        }
+        snap
+    });
+    for &gid in &refreshed_gids[..refreshed_count] {
+        if let Some(instance) = node.gpus.instance_of(gid) {
+            node.cache.flush(instance as u8);
+        }
+    }
     unsafe { ANY_CE_INVALIDATED = still_invalidated || engines.any_ce_topology_pending() };
 }
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -246,7 +261,8 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
-// hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
+// hwmon, RM API locks, and NVLink module parameters (`kernel-open/nvidia`): one declaration
+// for every caller in this module.
 unsafe extern "C" {
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
@@ -271,6 +287,50 @@ unsafe extern "C" {
         out_page_count: *mut u32,
         out_pin_token: *mut u64,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_attach_read32(minor: u32, offset: u64, value: *mut u32) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rm_api_lock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rm_api_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_nvlink_enabled() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_sleep_us(us: u32);
+}
+
+/// Read-only `RegisterIo` adapter used by GV100 PTOP/IOCTRL physical-link discovery.
+#[cfg(not(nv_rs_edu_guest))]
+struct RoBar0<F>(F);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl<F: FnMut(u32) -> Option<u32>> nv_rs_core::gpu::registers::RegisterIo for RoBar0<F> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        (self.0)(offset).ok_or(nv_rs_abi::NvStatus(0x0f))
+    }
+
+    fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Err(nv_rs_abi::NvStatus(0x25))
+    }
+}
+
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
+#[inline(never)]
+fn probe_attach_gv100_nvlink_mask(minor: u32) -> nv_rs_core::rmapi::gpu::AttachNvlinkProbe {
+    let mut bar0 = RoBar0(|off| {
+        let mut v = 0u32;
+        if unsafe { nv_rs_rmapi_attach_read32(minor, u64::from(off), &mut v) } {
+            Some(v)
+        } else {
+            None
+        }
+    });
+    match nv_rs_core::gpu::nvlink_gv100::gv100_try_discovered_nvlink_mask(&mut bar0) {
+        Some(mask) => nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Verified(mask),
+        None => nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Failed,
+    }
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
@@ -2186,6 +2246,51 @@ unsafe fn populate_live_inforom(
     props.populate_inforom_from_prom(&mut regs, scratch);
 }
 
+/// Mirrors live NVLink discovery, link state, and programmed GV100 CE topology from
+/// `LIVE_ENGINES` into `GpuFacts` and flushes each updated GPU's RM control cache.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+fn sync_nvlink_facts_locked(node: &mut Node, engines: &crate::rmapi_engine::LiveEnginePool) {
+    engines.for_each_nvlink_state(
+        |gid, discovered_mask, enabled_mask, active_mask, links, ce_words| {
+            if let Some(f) = node.gpus.facts_mut(gid) {
+                f.active_nvlink_mask = active_mask;
+                for (i, link) in links.iter().enumerate() {
+                    f.nvlink_links[i] = *link;
+                }
+                // Restrict dynamic PCE2LCE register refreshes and per-link NVLink mask sync
+                // to Volta (GV100, arch 0x140) so legacy GPUs (such as P100 PCIe) retain their
+                // board-specific CE maps.
+                if f.is_gv100() {
+                    f.discovered_nvlink_mask = Some(discovered_mask);
+                    f.enabled_nvlink_mask = Some(enabled_mask);
+                    if let Some(mapping) = ce_words.and_then(|words| {
+                        nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                            f.arch(),
+                            &words,
+                        )
+                    }) {
+                        f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                    } else {
+                        // Post-switch snapshot failed or CE topology recovery is still pending:
+                        // invalidate any stale pre-switch mapping and block topology-dependent CE
+                        // queries / copy-class admission until a subsequent refresh publishes a
+                        // verified mapping.
+                        f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                    }
+                }
+            }
+            if let Some(instance) = node.gpus.instance_of(gid) {
+                node.cache.flush(instance as u8);
+            }
+        },
+    );
+    unsafe {
+        ANY_CE_INVALIDATED =
+            node.gpus.any_ce_invalidated() || engines.any_ce_topology_pending();
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
@@ -2221,7 +2326,10 @@ pub(crate) fn check_runtime_recovery(
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod recovery_tests {
-    use super::{check_runtime_recovery, deactivate_runtime_gpu, LiveEnginePool};
+    use super::{
+        LiveEnginePool, check_runtime_recovery, clear_deactivated_gpu_facts,
+        deactivate_runtime_gpu, live_gv100_uvm_fault_ring,
+    };
 
     #[test]
     fn runtime_recovery_blocks_only_the_gpu_with_retained_state() {
@@ -2262,6 +2370,264 @@ mod recovery_tests {
         });
         crate::gsp_bringup::reset_native_quarantine_for_test();
     }
+
+    #[test]
+    fn failed_gv100_deactivation_invalidates_ce_state_and_blocks_copy3_fallback() {
+        use super::{CardInfo, Gpu, GpuFacts, Node, PciInfo};
+        use nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+        use nv_rs_core::rmapi::gpu::CeState;
+
+        let mut node = Node::new();
+        let gpu_id = 0x1400_0001u32;
+        let card = CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x1db5,
+            },
+            gpu_id,
+            interrupt_line: 0,
+            reg_address: 0,
+            reg_size: 0,
+            fb_address: 0,
+            fb_size: 0,
+            minor_number: 0,
+            dev_name: [0; 10],
+        };
+        let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x121a_10de, 0xa1);
+        facts.gv100_gr_static_info_loaded = true;
+        facts.discovered_nvlink_mask = Some(0x03);
+        facts.enabled_nvlink_mask = Some(0);
+        facts.ce = CeState::Loaded(
+            GV100_PCE2LCE_TOPOLOGY_TABLE
+                [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_DEFAULT_NVLINK_IDX]
+            .to_ce_mapping(),
+        );
+        node.gpus
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        let engines = LiveEnginePool::new();
+        // Failed runtime retirement (`retired = false`) must set CeState::Invalidated, not Unknown,
+        // and keep NVLink disabled (`enabled_nvlink_mask == Some(0)`) instead of reverting to 0x3f.
+        clear_deactivated_gpu_facts(&mut node, &engines, gpu_id, false);
+        let f = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(f.ce, CeState::Invalidated);
+        assert!(!f.gv100_gr_static_info_loaded);
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+
+        // Live GV100 UVM fault-ring handoff refuses a disabled/quarantined ring (never passing
+        // `(0, 0)` to synthesize a NULL 64 KiB buffer) while preserving an enabled ring's address
+        // and byte size.
+        let mut eng = crate::rmapi_engine::LiveEngine::new();
+        eng.fault_ring_cpu = 0xdead_beefusize as *mut core::ffi::c_void;
+        eng.fault_ring_entries = 512;
+        eng.fault_ring.enabled = false;
+        assert_eq!(live_gv100_uvm_fault_ring(Some(&eng)), None);
+        eng.fault_ring.enabled = true;
+        assert_eq!(
+            live_gv100_uvm_fault_ring(Some(&eng)),
+            Some((0xdead_beefusize, 512 * 32))
+        );
+        assert_eq!(live_gv100_uvm_fault_ring(None), None);
+        assert_eq!(f.nvlink_enabled_mask(), 0);
+
+        // Even a subsequent clean stop preserves Invalidated and disabled NVLink mask.
+        clear_deactivated_gpu_facts(&mut node, &engines, gpu_id, true);
+        let f = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(f.ce, CeState::Invalidated);
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+        assert_eq!(f.nvlink_enabled_mask(), 0);
+
+        // A clean stop from a Loaded state with enabled NVLink clears enabled_nvlink_mask to Some(0)
+        // and transitions CE to Unknown.
+        {
+            let f = node.gpus.facts_mut(gpu_id).unwrap();
+            f.ce = CeState::Loaded(
+                GV100_PCE2LCE_TOPOLOGY_TABLE
+                    [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_DEFAULT_NVLINK_IDX]
+                .to_ce_mapping(),
+            );
+            f.enabled_nvlink_mask = Some(0x03);
+        }
+        clear_deactivated_gpu_facts(&mut node, &engines, gpu_id, true);
+        let f = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(f.ce, CeState::Unknown);
+        assert_eq!(f.enabled_nvlink_mask, Some(0));
+        assert_eq!(f.nvlink_enabled_mask(), 0);
+    }
+
+    #[test]
+    fn sync_nvlink_facts_preserves_physical_discovered_mask_distinct_from_enabled_mask() {
+        use super::{CardInfo, Gpu, GpuFacts, Node, PciInfo, sync_nvlink_facts_locked};
+
+        let mut node = Node::new();
+        let gpu_id = 0x1400_0002u32;
+        let card = CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xb3,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id: 0x1dba,
+            },
+            gpu_id,
+            interrupt_line: 0,
+            reg_address: 0,
+            reg_size: 0,
+            fb_address: 0,
+            fb_size: 0,
+            minor_number: 0,
+            dev_name: [0; 10],
+        };
+        let facts = GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0x121a_10de, 0xa1);
+        node.gpus
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut engines = LiveEnginePool::new();
+        {
+            let eng = engines.engine_mut(0);
+            eng.active = true;
+            eng.gpu_id = gpu_id;
+            eng.arch_mode = crate::rmapi_engine::EngineArchMode::VoltaGv100;
+        }
+        let mut plan = crate::rmapi_engine::NvlinkTrainingPlan::new();
+        engines.begin_nvlink_training(gpu_id, 0x03, 0x01, &mut plan);
+        assert_eq!(engines.engine(0).nvlink_discovered_mask, 0x03);
+        assert_eq!(engines.engine(0).nvlink_enabled_mask, 0x01);
+        assert_eq!(plan.slot_train_mask(0), 0x01);
+
+        sync_nvlink_facts_locked(&mut node, &engines);
+        let f = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(f.discovered_nvlink_mask, Some(0x03));
+        assert_eq!(f.enabled_nvlink_mask, Some(0x01));
+        assert_eq!(f.nvlink_reported_mask(), 0x03);
+        assert_eq!(f.nvlink_enabled_mask(), 0x01);
+
+        let mut caps = [0u8; nv_rs_core::gpu::nvlink::CAPS_PARAMS_BYTES];
+        assert_eq!(
+            nv_rs_core::gpu::nvlink::encode_caps(
+                nv_rs_core::gpu::nvlink::NvlinkProfile::for_family(
+                    nv_rs_core::gpu::chip_arch::ArchFamily::Volta,
+                ),
+                u64::from(f.nvlink_reported_mask()),
+                u64::from(f.nvlink_enabled_mask()),
+                &mut caps,
+            ),
+            nv_rs_abi::NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(caps[0x08..0x0c].try_into().unwrap()), 0x03);
+        assert_eq!(u32::from_le_bytes(caps[0x0c..0x10].try_into().unwrap()), 0x01);
+        assert_eq!(u64::from_le_bytes(caps[0x18..0x20].try_into().unwrap()), 0x03);
+        assert_eq!(u64::from_le_bytes(caps[0x28..0x30].try_into().unwrap()), 0x01);
+    }
+}
+
+/// Returns the live GV100 UVM replayable fault ring `(cpu_addr, size_bytes)` only when the
+/// hardware ring is enabled and backed by valid storage; returns `None` when the ring failed or
+/// DMA backing is quarantined so live GV100 UVM registration never passes `(0, 0)` (which UVM
+/// would convert into a 64 KiB `NULL` fault buffer).
+#[cfg(not(nv_rs_edu_guest))]
+fn live_gv100_uvm_fault_ring(
+    engine: Option<&crate::rmapi_engine::LiveEngine>,
+) -> Option<(usize, u32)> {
+    engine.and_then(|e| {
+        let bytes = e.fault_ring_entries.checked_mul(32)?;
+        if e.fault_ring.enabled && !e.fault_ring_cpu.is_null() && bytes != 0 {
+            Some((e.fault_ring_cpu as usize, bytes))
+        } else {
+            None
+        }
+    })
+}
+
+/// Runs GV100 NVLink training for `gpu_id` using its physical `discovered_mask` and
+/// MINION-verified `enabled_mask`, releasing `nv_rs_rmapi_node_lock` across the multi-GPU
+/// hardware training waits (Steps 1a–6) while `nv_rs_rm_api_lock` (held by caller) keeps
+/// engine lifetimes serialized.
+/// Returns `true` if `gpu_id` is still registered in `Node` after training finishes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn run_nvlink_training_unlocked(
+    gpu_id: u32,
+    discovered_mask: u8,
+    enabled_mask: u8,
+) -> bool {
+    unsafe {
+        let mut plan = crate::rmapi_engine::NvlinkTrainingPlan::new();
+        for _attempt in 0..2u32 {
+            nv_rs_rmapi_node_lock();
+            let node_ptr = RMAPI_NODE_PTR;
+            if node_ptr.is_null() {
+                nv_rs_rmapi_node_unlock();
+                return false;
+            }
+            let node = &mut *node_ptr;
+            if node.gpus.facts(gpu_id).is_none() {
+                nv_rs_rmapi_node_unlock();
+                return false;
+            }
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            engines.begin_nvlink_training(gpu_id, discovered_mask, enabled_mask, &mut plan);
+            if !plan.needs_hw_train() {
+                let _ = engines.finish_nvlink_training(&plan, &node.classes.channels);
+                sync_nvlink_facts_locked(node, engines);
+                let present = node.gpus.facts(gpu_id).is_some();
+                nv_rs_rmapi_node_unlock();
+                return present;
+            }
+            sync_nvlink_facts_locked(node, engines);
+            nv_rs_rmapi_node_unlock();
+
+            // Hardware training waits (100 ms HWCFG->SAFE, 20 ms AN0 settle, MINION/ACTIVE polls)
+            // execute without holding `nv_rs_rmapi_node_lock` so RM ioctls on already-open GPUs
+            // remain responsive; `nv_rs_rm_api_lock` keeps engine activation serialized and
+            // `finish_nvlink_training` revalidates `nvlink_topo_gen` + peer liveness under lock.
+            plan.run_hardware_training();
+
+            nv_rs_rmapi_node_lock();
+            let node_ptr = RMAPI_NODE_PTR;
+            if node_ptr.is_null() {
+                (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).release_nvlink_training(&plan);
+                nv_rs_rmapi_node_unlock();
+                return false;
+            }
+            let node = &mut *node_ptr;
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let committed = engines.finish_nvlink_training(&plan, &node.classes.channels);
+            sync_nvlink_facts_locked(node, engines);
+            let present = node.gpus.facts(gpu_id).is_some();
+            nv_rs_rmapi_node_unlock();
+            if committed || !present {
+                return present;
+            }
+        }
+        true
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2272,7 +2638,7 @@ pub(crate) unsafe fn activate_runtime(
     bar1_bytes: u64,
     use_dynamic_bar1: bool,
     vram_usable: u64,
-    nvlink_ready: bool,
+    nvlink_boot_masks: Option<nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks>,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
 ) -> Result<(), i32> {
@@ -2280,12 +2646,14 @@ pub(crate) unsafe fn activate_runtime(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+            fn nv_rs_pci_bar0_info(
+                pci: *mut core::ffi::c_void,
+                mapped: *mut u64,
+                physical: *mut u64,
+                bytes: *mut u64,
+            ) -> i32;
         }
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return Err(-19);
-        }
-        let node = &mut *node_ptr;
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id == u32::MAX {
             return Err(-19);
@@ -2294,8 +2662,19 @@ pub(crate) unsafe fn activate_runtime(
             vram_usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
+        // Strict lock order: caller holds `nv_rs_rm_api_lock`; acquire `nv_rs_rmapi_node_lock`
+        // to serialize `ControlNode` and cross-GPU `GpuFacts`/`LIVE_ENGINES` updates against
+        // concurrent RM ioctls on already-open GPUs. Multi-GPU NVLink hardware training waits
+        // run outside `nv_rs_rmapi_node_lock` in `run_nvlink_training_unlocked`.
+        nv_rs_rmapi_node_lock();
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            nv_rs_rmapi_node_unlock();
+            return Err(-19);
+        }
+        let node = &mut *node_ptr;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        engines.activate(
+        if let Err(err) = engines.activate(
             gpu_id,
             pci,
             main_ctx_size,
@@ -2306,7 +2685,10 @@ pub(crate) unsafe fn activate_runtime(
             golden,
             bar2_plan,
             &node.classes.channels,
-        )?;
+        ) {
+            nv_rs_rmapi_node_unlock();
+            return Err(err);
+        }
         let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.vram_total_bytes = clamped_vram;
@@ -2318,44 +2700,30 @@ pub(crate) unsafe fn activate_runtime(
         if bar1_dynamic_active(gpu_id) {
             nv_rs_rmapi_dyn_bar1_ready(gpu_id);
         }
-        if nvlink_ready {
-            engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
-            engines.for_each_nvlink_state(|gid, mask, links, ce_words| {
-                if let Some(f) = node.gpus.facts_mut(gid) {
-                    f.active_nvlink_mask = mask;
-                    for (i, link) in links.iter().enumerate() {
-                        f.nvlink_links[i] = *link;
-                    }
-                    // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
-                    // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
-                    if f.arch()[0] == 0x140 {
-                        if let Some(mapping) = ce_words.and_then(|words| {
-                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                                f.arch(),
-                                &words,
-                            )
-                        }) {
-                            f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
-                        } else {
-                            // Post-switch snapshot failed: invalidate any stale pre-switch mapping
-                            // and block topology-dependent CE queries / copy-class admission until
-                            // a subsequent on-demand refresh publishes a verified mapping.
-                            f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
-                        }
-                    }
-                }
-            });
-            ANY_CE_INVALIDATED =
-                node.gpus.any_ce_invalidated() || engines.any_ce_topology_pending();
-        } else if node
-            .gpus
-            .facts(gpu_id)
-            .is_some_and(|f| f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated)
+        let nvlink_param_on = nv_rs_nvlink_enabled();
+        let nvlink_trained_masks = if nvlink_param_on {
+            nvlink_boot_masks.and_then(|m| {
+                let discovered = m.discovered_mask & nv_rs_core::gpu::nvlink_gv100::GV100_LINK_MASK;
+                let enabled = m.enabled_mask & discovered;
+                (enabled != 0).then_some(nv_rs_core::gpu::nvlink_gv100::Gv100NvlinkBootMasks {
+                    discovered_mask: discovered,
+                    enabled_mask: enabled,
+                })
+            })
+        } else {
+            None
+        };
+        if nvlink_trained_masks.is_none()
+            && node
+                .gpus
+                .facts(gpu_id)
+                .is_some_and(|f| f.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated)
         {
             // A GPU parked while `Invalidated` reactivated without `nvlink_ready`: retry its
             // live CE register snapshot immediately now that its engine is active again.
             refresh_invalidated_ce_states(node);
         }
+        let mut live_reg: Option<([u8; 16], u32, Option<(usize, u32)>)> = None;
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -2371,6 +2739,60 @@ pub(crate) unsafe fn activate_runtime(
                 }
                 Some(v)
             };
+            if f.is_gv100() {
+                use nv_rs_core::gpu::nvlink_gv100 as nvl;
+                let refresh_hw_ce = |facts: &mut GpuFacts| {
+                    let mut ce_words = [0u32; nv_rs_core::rmapi::providers::kernel_ce::REGISTERS.len()];
+                    let mut ok = true;
+                    for (dst, &reg) in ce_words
+                        .iter_mut()
+                        .zip(nv_rs_core::rmapi::providers::kernel_ce::REGISTERS.iter())
+                    {
+                        match try_rd(u64::from(reg)) {
+                            Some(v) if v != u32::MAX && (v >> 20) != 0xbad => *dst = v,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    // Failed live CE register readback must publish `Invalidated` (never `Unknown`)
+                    // so `CMD_CE_2A02` / `CMD_CE_ALL_CAPS` refuse unconfirmed assignments until
+                    // `refresh_invalidated_ce_states` reads back a verified hardware mapping.
+                    facts.ce = if ok {
+                        match nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                            facts.arch(),
+                            &ce_words,
+                        ) {
+                            Some(m) => nv_rs_core::rmapi::gpu::CeState::Loaded(m),
+                            None => nv_rs_core::rmapi::gpu::CeState::Invalidated,
+                        }
+                    } else {
+                        nv_rs_core::rmapi::gpu::CeState::Invalidated
+                    };
+                };
+                if let Some(masks) = nvlink_trained_masks {
+                    f.apply_gv100_nvlink_probe(
+                        nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Verified(masks.discovered_mask),
+                    );
+                    f.enabled_nvlink_mask = Some(masks.enabled_mask);
+                } else {
+                    let probe = if let Some(discovered) =
+                        nvlink_boot_masks.map(|m| m.discovered_mask & nvl::GV100_LINK_MASK)
+                    {
+                        nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Verified(discovered)
+                    } else {
+                        let mut bar0 = RoBar0(|off| try_rd(u64::from(off)));
+                        match nvl::gv100_try_discovered_nvlink_mask(&mut bar0) {
+                            Some(mask) => nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Verified(mask),
+                            None => nv_rs_core::rmapi::gpu::AttachNvlinkProbe::Failed,
+                        }
+                    };
+                    f.apply_gv100_nvlink_probe(probe);
+                    f.apply_nvlink_disabled();
+                    refresh_hw_ce(f);
+                }
+            }
             let uuid =
                 nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
@@ -2381,38 +2803,44 @@ pub(crate) unsafe fn activate_runtime(
             }
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             populate_live_inforom(pci, &mut f.props);
-            unsafe extern "C" {
-                fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-                fn nv_rs_pci_bar0_info(
-                    pci: *mut core::ffi::c_void,
-                    mapped: *mut u64,
-                    physical: *mut u64,
-                    bytes: *mut u64,
-                ) -> i32;
+            let fault_ring =
+                live_gv100_uvm_fault_ring((*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id));
+            live_reg = Some((uuid, f.pci_device_id, fault_ring));
+        }
+        if let Some(instance) = node.gpus.instance_of(gpu_id) {
+            node.cache.flush(instance as u8);
+        }
+        ANY_CE_INVALIDATED = node.gpus.any_ce_invalidated()
+            || (&*ptr::addr_of!(LIVE_ENGINES)).any_ce_topology_pending();
+        nv_rs_rmapi_node_unlock();
+
+        if let Some(masks) = nvlink_trained_masks {
+            if !run_nvlink_training_unlocked(gpu_id, masks.discovered_mask, masks.enabled_mask) {
+                live_reg = None;
             }
+        }
+
+        if let Some((uuid, pci_device_id, fault_ring)) = live_reg {
+            let (fault_ring_cpu, fault_ring_size) = fault_ring.unwrap_or((0, 0));
             let mut bar0_mapped = 0u64;
             let mut bar0_phys = 0u64;
             let mut bar0_bytes = 0u64;
             let _ = nv_rs_pci_bar0_info(pci, &mut bar0_mapped, &mut bar0_phys, &mut bar0_bytes);
-            let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
-                .by_gpu(gpu_id)
-                .map_or((0usize, 0u32), |e| {
-                    (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
-                });
+            // Always refresh UVM's descriptor on live GV100 activation so a failed/quarantined
+            // fault ring immediately overwrites any prior session's freed ring pointer with `(0, 0)`
+            // while `fault_ring_required = true` causes `init_fault_info` to fail closed.
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
-                f.pci_device_id,
+                pci_device_id,
                 clamped_vram,
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
                 fault_ring_cpu,
                 fault_ring_size,
+                true,
             );
             crate::modeset_ffi::register_live_gpu(gpu_id);
-        }
-        if let Some(instance) = node.gpus.instance_of(gpu_id) {
-            node.cache.flush(instance as u8);
         }
     }
     Ok(())
@@ -2784,6 +3212,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             0,
             0,
             0,
+            false,
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2838,6 +3267,65 @@ pub(crate) unsafe fn confirm_runtime_bar2_disabled(slot: usize) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn confirm_runtime_pmu_quiesced(gpu_id: u32, pci: *mut core::ffi::c_void) {
+    unsafe {
+        with_runtime_bar1_engines(|engines| engines.confirm_pmu_quiesced(gpu_id, pci));
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn mark_runtime_ce_restore_pending(slot: usize) {
+    unsafe { with_runtime_bar1_engines(|engines| engines.mark_runtime_ce_restore_pending(slot)) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn record_runtime_saved_pmc(slot: usize, saved_pmc: u32, restore_full_pmc: bool) {
+    unsafe {
+        with_runtime_bar1_engines(|engines| {
+            engines.record_runtime_saved_pmc(slot, saved_pmc, restore_full_pmc)
+        })
+    };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_deactivated_gpu_facts(
+    node: &mut Node,
+    engines: &LiveEnginePool,
+    gpu_id: u32,
+    retired: bool,
+) {
+    if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+        facts.gv100_gr_static_info_loaded = false;
+        facts.video = None;
+        facts.gp104_topology = None;
+        facts.active_nvlink_mask = 0;
+        if facts.is_gv100() {
+            // Keep failed-retirement (and already-invalidated) GV100 GPUs in
+            // `CeState::Invalidated` so CE queries refuse with `INVALID_STATE` instead of
+            // falling back to the static COPY3 mask until verified reactivation restores CE state.
+            facts.ce = if !retired || facts.ce == nv_rs_core::rmapi::gpu::CeState::Invalidated {
+                nv_rs_core::rmapi::gpu::CeState::Invalidated
+            } else {
+                nv_rs_core::rmapi::gpu::CeState::Unknown
+            };
+            // Preserve the probed board fuse discovery mask and mark no links enabled while
+            // stopped so `CMD_NVLINK_CAPS` never reports links disabled by `nvlink=0` (or
+            // non-existent links on fused boards) as enabled on an existing subdevice handle.
+            facts.enabled_nvlink_mask = Some(0);
+        }
+        for link in facts.nvlink_links.iter_mut() {
+            link.active = false;
+            link.remote_gpu_id = 0;
+            link.remote_link = 0;
+        }
+    }
+    if let Some(instance) = node.gpus.instance_of(gpu_id) {
+        node.cache.flush(instance as u8);
+    }
+    sync_nvlink_facts_locked(node, engines);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
     let gsp_retired = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
@@ -2857,17 +3345,32 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_rm_api_lock();
-            fn nv_rs_rm_api_unlock();
+            fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
-            nv_rs_rm_api_unlock();
-            unsafe extern "C" {
-                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
-            }
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            // Mark `gpu_id` as stopping under `nv_rs_rmapi_node_lock` BEFORE releasing
+            // `nv_rs_rm_api_lock` so no concurrent activation can include this GPU in a new
+            // unlocked NVLink training snapshot once stop has begun.
             nv_rs_rmapi_node_lock();
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).mark_gpu_stopping(gpu_id);
+            nv_rs_rmapi_node_unlock();
+
+            nv_rs_rm_api_unlock();
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            // Wait outside `nv_rs_rmapi_node_lock` until any in-flight NVLink hardware training
+            // pass that already snapshotted `gpu_id` finishes its BAR0 MMIO and releases its
+            // in-flight pin, so retirement never overlaps training MMIO.
+            loop {
+                nv_rs_rmapi_node_lock();
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                engines.mark_gpu_stopping(gpu_id);
+                if !engines.is_gpu_nvlink_training(gpu_id) {
+                    break;
+                }
+                nv_rs_rmapi_node_unlock();
+                nv_rs_os_sleep_us(1000);
+            }
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
@@ -2887,12 +3390,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
             if !node_ptr.is_null() {
-                let node = &mut *node_ptr;
-                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-                    facts.gv100_gr_static_info_loaded = false;
-                    facts.video = None;
-                    facts.gp104_topology = None;
-                }
+                clear_deactivated_gpu_facts(
+                    &mut *node_ptr,
+                    &*ptr::addr_of!(LIVE_ENGINES),
+                    gpu_id,
+                    retired,
+                );
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
@@ -2965,10 +3468,6 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_node_trylock() -> i32;
-        fn nv_rs_rmapi_node_unlock();
-    }
     unsafe {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
@@ -6274,23 +6773,45 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(
+    node: *mut Node,
+    minor: u32,
+    nvlink_enabled: bool,
+) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
-        match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
+        match (&mut *node).gpu_open_with_nvlink(minor, nvlink_enabled) {
+            Ok(()) => {
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                {
+                    let needs_retry = (&*node)
+                        .gpus
+                        .gpu_id_of_minor(minor)
+                        .and_then(|id| (&*node).gpus.facts(id))
+                        .is_some_and(|f| {
+                            f.is_gv100()
+                                && !f.gv100_gr_static_info_loaded
+                                && f.discovered_nvlink_mask.is_none()
+                                && f.nvlink_discovery_failed
+                        });
+                    if needs_retry {
+                        let probe = probe_attach_gv100_nvlink_mask(minor);
+                        (&mut *node).retry_gv100_nvlink_discovery(minor, probe, nvlink_enabled);
+                    }
+                }
+                0
+            }
             Err(error) => error,
         }
     }
 }
 
-/// Number of BAR0 registers the first open of a GV100's device node reads
-/// (`node::ATTACH_REGISTERS`: the Jtag word 0x1373a0 and the display fuse word 0x21c04 of
-/// the original's attach-time presence check of the display engines, then the eleven
-/// PCE-LCE words 0x104040..0x104060, 0x104034 and 0x104038 the copy-engine class update of
-/// the original's KernelCE StateLoad reads). All are read, none is written.
+/// Number of BAR0 registers the first open of a pre-GSP GPU's device node reads
+/// (`node::ATTACH_REGISTERS`: Jtag + display fuse, CE PCE2LCE/GRCE words, GR floorsweeping,
+/// FBPA ECC control, GV100 NVLink DLPL link states, TSENSE, and pre-GSP FB/L2 geometry).
+/// All are read, none is written.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_rmapi_attach_register_count() -> u32 {
     ATTACH_REGISTERS.len() as u32
@@ -6323,6 +6844,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
     minor: u32,
     values: *const u32,
     count: u32,
+    nvlink_enabled: bool,
 ) -> i32 {
     unsafe {
         if !valid(node) || values.is_null() || count as usize != ATTACH_REGISTERS.len() {
@@ -6347,7 +6869,31 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             }
             words
         };
-        match (&mut *node).gpu_attach_registers(minor, &words) {
+        #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+        let nvlink_probe = {
+            let needs_probe = (&*node)
+                .gpus
+                .gpu_id_of_minor(minor)
+                .and_then(|id| (&*node).gpus.facts(id))
+                .is_some_and(|f| {
+                    f.is_gv100()
+                        && !f.gv100_gr_static_info_loaded
+                        && f.discovered_nvlink_mask.is_none()
+                });
+            if needs_probe {
+                probe_attach_gv100_nvlink_mask(minor)
+            } else {
+                nv_rs_core::rmapi::gpu::AttachNvlinkProbe::FixtureFallback
+            }
+        };
+        #[cfg(any(test, nv_rs_edu_guest))]
+        let nvlink_probe = nv_rs_core::rmapi::gpu::AttachNvlinkProbe::FixtureFallback;
+        match (&mut *node).gpu_attach_registers_with_nvlink(
+            minor,
+            &words,
+            nvlink_enabled,
+            nvlink_probe,
+        ) {
             Ok(()) => {
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
                 // register transcript. It has no FECS or physical graphics engine to start.

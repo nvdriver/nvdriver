@@ -112,11 +112,12 @@ extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin
                                u32 *build_major);
 extern size_t nv_rs_rmapi_reserve_build_version(void);
 extern void nv_rs_rmapi_finish_build_version(size_t reservation, u32 major);
-extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
+extern int nv_rs_rmapi_gpu_open(void *node, u32 minor, bool nvlink_enabled);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
 extern bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor);
-extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count);
+extern int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count,
+                                            bool nvlink_enabled);
 struct nv_rs_rmapi_cpu_info {
     u32 cpu_type;
     u32 capabilities;
@@ -8409,24 +8410,49 @@ bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value)
     return false;
 }
 
+/* Called under nv_rs_rmapi_lock during attach so Rust can run read-only GV100
+ * PTOP/IOCTRL physical-link discovery without an indirect function pointer. */
+bool nv_rs_rmapi_attach_read32(u32 minor, u64 offset, u32 *value)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+
+    if (minor >= NV_RS_RMAPI_MAX_GPUS)
+        return false;
+    node = &nv_rs_rmapi_gpu_nodes[minor];
+    if (!node->live || !node->read32)
+        return false;
+    return node->read32(node->cookie, offset, value) == 0;
+}
+
 /* The registers the original's attach and copy-engine load read for the controls this node
- * answers (the Rust side lists them: the fuse and Jtag status words and the eleven PCE-LCE
- * mapping words of the copy engines). Read once per GPU, at the first
- * open of its device node, through the reader the PCI driver registered. Nothing is
- * written. A failed or missing read leaves the dependent control unavailable. Caller
- * holds nv_rs_rmapi_lock, which also keeps the GPU from being removed meanwhile. */
+ * answers (listed by Rust `node::ATTACH_REGISTERS`: display/Jtag fuses, CE PCE2LCE/GRCE,
+ * GR floorsweeping, ECC control, GV100 NVLink DLPL states, TSENSE, and FB/L2 geometry).
+ * Read once per GPU, at the first open of its device node, through the reader the PCI driver
+ * registered. Nothing is written. DLPL link-state slots are skipped when `nvlink=0`, and
+ * `nvlink_on` is carried across the C/Rust boundary while Rust probes read-only physical
+ * link discovery via `nv_rs_rmapi_attach_read32` so RMAPI honors `nvlink=0` and real fuse
+ * state on live hardware without breaking fixtures lacking a PTOP reader.
+ * Caller holds nv_rs_rmapi_lock, which also keeps the GPU from being removed meanwhile. */
 static void nv_rs_rmapi_read_attach_registers(struct nv_rs_rmapi_gpu_node *node, int gpu)
 {
     u32 values[NV_RS_RMAPI_ATTACH_REGISTERS];
     u32 count = nv_rs_rmapi_attach_register_count(), index;
+    bool nvlink_on = nv_rs_nvlink_enabled();
     if (!node->read32 || count > NV_RS_RMAPI_ATTACH_REGISTERS ||
         !nv_rs_rmapi_gpu_needs_registers(nv_rs_rmapi_state, gpu))
         return;
     for (index = 0; index < count; index++) {
-        if (node->read32(node->cookie, nv_rs_rmapi_attach_register(index), &values[index]))
+        u32 reg = nv_rs_rmapi_attach_register(index);
+        if (!nvlink_on &&
+            reg >= 0xa10000u && reg <= 0xa38000u &&
+            !((reg - 0xa10000u) & 0x7fffu)) {
+            values[index] = 0u;
+            continue;
+        }
+        if (node->read32(node->cookie, reg, &values[index]))
             return;
     }
-    nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count);
+    nv_rs_rmapi_gpu_attach_registers(nv_rs_rmapi_state, gpu, values, count, nvlink_on);
 }
 
 /* Device node. The open succeeds without engine initialization and attaches the GPU: it is
@@ -8468,7 +8494,8 @@ static int nv_rs_rmapi_gpu_open_index(int gpu, struct inode *inode, struct file 
             wake_up_all(&nv_rs_rmapi_owner_wq);
     }
     mutex_lock(&nv_rs_rmapi_lock);
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
+    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu, nv_rs_nvlink_enabled())
+                        : -ENODEV;
     context->generation = node->generation;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, gpu);
@@ -10807,7 +10834,9 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
     }
     mutex_lock(&nv_rs_rmapi_lock);
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
+    result = node->live
+                 ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor, nv_rs_nvlink_enabled())
+                 : -ENODEV;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
     mutex_unlock(&nv_rs_rmapi_lock);

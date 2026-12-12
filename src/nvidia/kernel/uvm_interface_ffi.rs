@@ -694,6 +694,7 @@ pub(crate) unsafe fn register_live_gv100(
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
     fault_ring_size: u32,
+    fault_ring_required: bool,
 ) {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
@@ -702,6 +703,7 @@ pub(crate) unsafe fn register_live_gv100(
         desc.bar0_vaddr = bar0_vaddr;
         desc.fault_ring_cpu = fault_ring_cpu;
         desc.fault_ring_size = fault_ring_size;
+        desc.fault_ring_required = fault_ring_required;
         if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
             desc.dma_addressable_limit = limit;
         }
