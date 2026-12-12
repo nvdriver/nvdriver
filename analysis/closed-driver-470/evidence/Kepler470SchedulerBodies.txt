@@ -1,0 +1,148 @@
+The MMIO registers the 470's Kepler scheduler bodies touch
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  size:   42732736
+
+  The repository implements the pre-GSP HAL at the hardware level,
+  so the port's unit of work is the register sequence, and these
+  are the bodies that carry Kepler's scheduler operations.
+
+  What this establishes, and what it does not:
+
+  * It establishes which memory the body touches and how often, and
+    which values it writes.
+  * It does **not** establish which of those accesses are MMIO.  The
+    470 reaches the device's registers through a generic helper
+    that takes the register offset as an argument -- a function
+    that reads 0x100c80 (PRI_FIFO_SPACE) passes it as
+    `mov $0x100c80,%ecx` -- so the offsets are in the callees, and
+    the small displacements here are the per-GPU block, not
+    registers.  Separating them needs the callee decomposition,
+    which is the next step and is not done here.
+
+=== _nv020248rm @ 0x3f8c60, 1122 bytes ===
+  memory accesses, by base register and displacement:
+    r13     +0x120      writes=1 reads=0
+    r13     +0x124      writes=1 reads=0
+    r13     +0x148      writes=1 reads=0
+    r13     +0x1a0      writes=1 reads=0
+    r14     +0xd04      writes=1 reads=0
+    r14     +0xe38      writes=0 reads=1
+    r15     +0x21b0     writes=2 reads=0
+    r15     +0xa0       writes=2 reads=0
+    r15     +0xab3      writes=0 reads=2
+    r15     +0xe38      writes=0 reads=1
+    rax     +0x0        writes=0 reads=1
+    rax     +0x68       writes=2 reads=0
+    rax     +0x8        writes=1 reads=0
+    rax     +0xcf4      writes=2 reads=0
+    rax     +0xf90      writes=2 reads=0
+    rbp     +0x1c       writes=0 reads=4
+    rbp     +0x4        writes=5 reads=6
+    rbp     +0x8        writes=3 reads=4
+    rbx     +0x508      writes=1 reads=0
+    rbx     +0x7b0      writes=1 reads=0
+    rbx     +0x820      writes=0 reads=1
+    rdi     +0x120      writes=2 reads=0
+    rdi     +0x138      writes=1 reads=0
+    rdi     +0x140      writes=1 reads=0
+    rdi     +0xd04      writes=1 reads=0
+
+=== _nv020251rm @ 0x3fb6c0, 1047 bytes ===
+  memory accesses, by base register and displacement:
+    r12     +0x120      writes=1 reads=0
+    r12     +0x124      writes=2 reads=0
+    r12     +0x150      writes=0 reads=1
+    r12     +0xc0       writes=1 reads=0
+    r13     +0xd04      writes=2 reads=0
+    r13     +0xe38      writes=0 reads=1
+    r14     +0x170      writes=2 reads=0
+    r15     +0x21b0     writes=1 reads=0
+    r15     +0xa0       writes=2 reads=0
+    r15     +0xab3      writes=0 reads=2
+    rax     +0x68       writes=1 reads=0
+    rax     +0xcf4      writes=2 reads=0
+    rax     +0xf90      writes=1 reads=0
+    rbp     +0x1c       writes=0 reads=4
+    rbp     +0x4        writes=1 reads=4
+    rbp     +0x8        writes=5 reads=5
+    rbp     +0xc        writes=3 reads=3
+    rdi     +0x120      writes=2 reads=0
+    rdi     +0x128      writes=1 reads=0
+    rdi     +0x9d8      writes=2 reads=0
+    rdi     +0xe0       writes=1 reads=0
+    rsi     +0x170      writes=1 reads=0
+    rsi     +0x9d0      writes=1 reads=0
+
+=== _nv020268rm @ 0x3f90d0, 593 bytes ===
+  memory accesses, by base register and displacement:
+    r13     +0x508      writes=1 reads=0
+    r13     +0x7b0      writes=1 reads=0
+    r13     +0x820      writes=0 reads=1
+    rax     +0x0        writes=0 reads=1
+    rax     +0x68       writes=1 reads=0
+    rax     +0xcf4      writes=1 reads=0
+    rax     +0xf90      writes=1 reads=0
+    rbp     +0x1c       writes=0 reads=2
+    rbp     +0xc        writes=3 reads=3
+    rbx     +0x21b0     writes=1 reads=0
+    rbx     +0xa0       writes=1 reads=0
+    rbx     +0xab3      writes=0 reads=1
+    rdi     +0x120      writes=1 reads=0
+    rdi     +0x138      writes=1 reads=0
+    rdi     +0xd04      writes=1 reads=0
+    rdi     +0xe38      writes=0 reads=1
+    rdx     +0x7c0      writes=1 reads=0
+    rsi     +0x170      writes=1 reads=0
+    rsi     +0xc20      writes=1 reads=0
+
+=== _nv020231rm @ 0x3fc050, 697 bytes ===
+  memory accesses, by base register and displacement:
+    r12     +0xa0       writes=1 reads=0
+    r12     +0xab3      writes=0 reads=1
+    r13     +0x170      writes=3 reads=0
+    r14     +0x124      writes=2 reads=0
+    r14     +0x148      writes=1 reads=0
+    r14     +0xc0       writes=3 reads=0
+    r15     +0x508      writes=1 reads=0
+    rax     +0x0        writes=0 reads=2
+    rax     +0xcf4      writes=1 reads=0
+    rbp     +0x0        writes=2 reads=2
+    rbp     +0x1c       writes=0 reads=2
+    rbp     +0x4        writes=2 reads=3
+    rbp     +0x8        writes=5 reads=1
+    rbx     +0x8        writes=2 reads=0
+    rdi     +0x120      writes=1 reads=0
+    rdi     +0xd04      writes=1 reads=0
+    rdi     +0xd8       writes=1 reads=0
+    rdi     +0xe0       writes=2 reads=0
+    rsi     +0x3d0      writes=1 reads=0
+    rsi     +0x7d8      writes=2 reads=0
+
+=== _nv020234rm @ 0x3fbbd0, 1141 bytes ===
+  memory accesses, by base register and displacement:
+    r12     +0x8        writes=3 reads=0
+    r13     +0x170      writes=8 reads=0
+    r15     +0xa0       writes=1 reads=0
+    r15     +0xab3      writes=0 reads=1
+    rax     +0x0        writes=0 reads=1
+    rax     +0x124      writes=2 reads=0
+    rax     +0x148      writes=2 reads=0
+    rax     +0xcf4      writes=1 reads=0
+    rbp     +0x10       writes=2 reads=2
+    rbp     +0x14       writes=2 reads=3
+    rbp     +0x18       writes=5 reads=1
+    rbp     +0x2c       writes=0 reads=2
+    rbp     +0x3        writes=1 reads=5
+    rbp     +0x4        writes=1 reads=3
+    rbp     +0x8        writes=8 reads=1
+    rcx     +0xc0       writes=1 reads=0
+    rdi     +0x120      writes=1 reads=0
+    rdi     +0xd0       writes=1 reads=0
+    rdi     +0xd04      writes=1 reads=0
+    rdi     +0xe0       writes=3 reads=0
+    rdx     +0xc0       writes=3 reads=0
+    rsi     +0x3c8      writes=2 reads=0
+    rsi     +0x7d8      writes=2 reads=0
+    rsi     +0x920      writes=4 reads=0
+

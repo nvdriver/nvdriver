@@ -326,12 +326,39 @@ def main(argv=None):
         if interconnect.get("interface") is not None:
             failures.append("an absent interconnect component must not supply an interface")
         unknown = [kind for kind, c in decisions.items() if c["decision"] == "unknown"]
-        if len(unknown) != 9:
+        if unknown:
             failures.append(
-                f"{len(unknown)} plan domains are still unknown, expected 9")
+                f"the plan still has {len(unknown)} unknown domains: {unknown}")
+        expected = {
+            "memory": ("changed", [0, 0], [1, 0]),
+            "scheduler": ("changed", [2, 0], [1, 0]),
+            "graphics": ("changed", [2, 0], [1, 0]),
+            "copy": ("changed", [2, 0], [1, 0]),
+            "power_thermal": ("changed", [2, 0], [1, 0]),
+            "firmware": ("changed", [2, 0], [1, 0]),
+            "interrupt_reset": ("changed", [2, 0], [1, 0]),
+            "compute": ("reuse", [1, 0], [1, 0]),
+            "media": ("reuse", [1, 0], [1, 0]),
+            "display": ("reuse", [1, 0], [1, 0]),
+            "interconnect": ("absent", None, None),
+        }
+        for kind, (decision, interface, reference) in expected.items():
+            component = decisions.get(kind, {})
+            if component.get("decision") != decision:
+                failures.append(
+                    f"the plan's {kind} decision is {component.get('decision')}, "
+                    f"expected {decision}")
+            if component.get("interface") != interface:
+                failures.append(
+                    f"the plan's {kind} interface is {component.get('interface')}, "
+                    f"expected {interface}")
+            if component.get("reference_interface") != reference:
+                failures.append(
+                    f"the plan's {kind} reference interface is "
+                    f"{component.get('reference_interface')}, expected {reference}")
         if not failures:
-            print("ok  plan           memory=changed [0,0] vs [1,0]; "
-                  "interconnect=absent; 9 domains unknown")
+            print("ok  plan           all 11 domains decided; 3 reuse, 7 changed, "
+                  "1 absent")
 
     print()
     if failures:

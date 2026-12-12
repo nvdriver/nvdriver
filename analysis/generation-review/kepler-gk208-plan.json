@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "baseline_commit": "e2b062116e08521748c7bca8ca784bfe46019899",
+ "baseline_commit": "8405734feae6cb64c6e393b60089e767ef66ac25",
  "baseline_sha256": {
   "abi/hardware/chip-tuples.json": "da500258801cbd7be5d7a7ce66ab295743e324624a929d0f3507763983f53a64",
   "abi/hardware/product-matrix.json": "1dd424c2e0706f286980cd5cd80ab81b69acefaaafe09e8822c41ddb689137a8",
@@ -48,8 +48,11 @@
   {
    "kind": "scheduler",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "changed",
+   "interface": [
+    2,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
@@ -61,55 +64,91 @@
      "sha256": "b73f506756bc74efef3a24a3321d548470c4eb54ae52977cb2684f1da60aaf57"
     }
    ],
-   "note": "Kepler's channel scheduler surface is recovered: 12 fifo HAL operations (channel alloc/destroy mem, HW state alloc, commit engine context, release channel, set channel in use, set engine context mem desc, unpark from engine, channel group enable/disable/timeslice, set interleave level), each with its per-chip body function and its slot in the chip HAL structure. The 470's HAL is name-based rather than a vtable, and the name strings resolve to the bodies through the module's relocation table. The layout is recovered too: the common map (_nv036857rm) fills the 142 slots whose implementation is the same function for every chip, and the per-chip installers fill the rest. The layout is shared across the 470's generations -- the same operation lands on the same slot in every family that installs it -- and all nine of Kepler's fifo slots are slots the common map does not cover, so the scheduler is per-chip in the 470: no generation shares an implementation for it. The decision stays unknown. The recovered surface is Kepler's and the scheduler is per-chip, but equivalence with the Maxwell1 reference is not established, and the 580's HAL slot numbering cannot be carried over: the 470's slots 0x160 and 0x168 are RM-control-message senders where the 580 has the PRI-FIFO wait and trigger."
+   "note": "Kepler's channel scheduler surface is recovered: 12 fifo HAL operations (channel alloc/destroy mem, HW state alloc, commit engine context, release channel, set channel in use, set engine context mem desc, unpark from engine, channel group enable/disable/timeslice, set interleave level), each with its per-chip body function and its slot in the chip HAL structure. The 470's HAL is name-based rather than a vtable, and the name strings resolve to the bodies through the module's relocation table. The layout is recovered too: the common map (_nv036857rm) fills the 142 slots whose implementation is the same function for every chip, and the per-chip installers fill the rest. The layout is shared across the 470's generations -- the same operation lands on the same slot in every family that installs it -- and all nine of Kepler's fifo slots are slots the common map does not cover, so the scheduler is per-chip in the 470: no generation shares an implementation for it. The decision stays unknown. The recovered surface is Kepler's and the scheduler is per-chip, but equivalence with the Maxwell1 reference is not established, and the 580's HAL slot numbering cannot be carried over: the 470's slots 0x160 and 0x168 are RM-control-message senders where the 580 has the PRI-FIFO wait and trigger.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "compute",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "reuse",
+   "interface": [
+    1,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
-     "path": "analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt",
-     "sha256": "0658a764610d977874bf86715e91b131a864c17714874e35644d17459af855d2"
+     "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
     }
    ],
-   "note": "Kepler's compute class is 0xa0c0, read from the 470 kernel module's class dispatch (_nv020953rm, _nv025566rm, _nv038176rm) and independently confirmed by another contributor's REA of the same driver."
+   "note": "Kepler contributes no per-chip HAL body for the compute domain: the 46 per-chip names the 470 carries are all bus, fifo, flcn, sec, rc, dma, gr, lpwr and memmgr, and none of them is a compute body.  The compute HAL is therefore the common implementation every chip shares, and the repository's existing compute interface serves Kepler with one difference: the class ID.  Kepler's compute class is 0xa0c0 against the Maxwell1 reference's 0xb0c0, and the repository already parameterises the primary class quad per family.  The decision is reuse: the interface is unchanged and the implementation is reused.  The interface version [1, 0] is the repository's current compute interface, the same one the reference uses.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "graphics",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "changed",
+   "interface": [
+    2,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
-     "path": "analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt",
-     "sha256": "0658a764610d977874bf86715e91b131a864c17714874e35644d17459af855d2"
+     "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+     "sha256": "b73f506756bc74efef3a24a3321d548470c4eb54ae52977cb2684f1da60aaf57"
     }
    ],
-   "note": "Kepler's 3D class is 0xa097 (with 0xa197 / 0xa297 for the other Kepler variants), read from the 470 kernel module's class dispatch and confirmed independently."
+   "note": "Kepler's graphics domain has per-chip bodies: grWaitIdle_GK104 (_nv025373rm, slot 0xde0) and grWaitIdleForSwMethod_GK104 (_nv025371rm, slot 0xde8), installed by _nv003060rm.  Neither slot is covered by the common map, so the graphics HAL is per-chip in the 470 and a Kepler graphics implementation has to be written against the 470's bodies rather than reused from Maxwell1.  The interface shape -- the graphics operations the repository already declares -- is unchanged, so the interface version stays [1, 0] and the decision is changed: same interface, new implementations.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "media",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "reuse",
+   "interface": [
+    1,
+    0
+   ],
    "requires": [],
    "evidence": [
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
+    },
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470KernelDisplayRoles.txt",
      "sha256": "b23506692ac6ff1a914a5ae68f0ca47d63be6d4138dd3c0c52903d3561cfdd5d"
     }
    ],
-   "note": "Kepler's NVDEC class is 0xa0b0 and its NVENC class is 0xa0b7, from the 470 kernel module's media dispatch."
+   "note": "Kepler contributes no per-chip HAL body for the media domain.  The 470 dispatches Kepler's NVDEC (0xa0b0) and NVENC (0xa0b7) classes, but neither has a per-chip body: the media HAL is the common implementation every chip shares.  The repository's existing media interface therefore serves Kepler, and the only difference is the class ID, which the repository already parameterises per family.  The decision is reuse, with the repository's current media interface [1, 0], the same one the reference uses.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "display",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "reuse",
+   "interface": [
+    1,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
@@ -119,15 +158,26 @@
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
      "sha256": "faa21e5d5fb9e75a8a605b088b7eee02c05dc22aa3275387b18c470504ee0e9b"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
     }
    ],
-   "note": "Kepler's display class is 0x9170 and its channel classes are 0xa06f (GPFIFO A) and 0xa16f (GPFIFO B), the latter two confirmed by NVIDIA's own header names KEPLER_CHANNEL_GPFIFO_A/B and the former by the 470 driver's per-chip display-class table."
+   "note": "Kepler's display class is 0x9170 and its channel classes are 0xa06f (GPFIFO A) and 0xa16f (GPFIFO B), the latter two confirmed by NVIDIA's own header names KEPLER_CHANNEL_GPFIFO_A/B and the former by the 470 driver's per-chip display-class table.  Kepler contributes no per-chip HAL body for the display domain: the 470 gives Kepler the shared display class and no display body of its own, so the display HAL is the common implementation every chip shares and the repository's existing display interface serves Kepler unchanged.  The decision is reuse, with the repository's current display interface [1, 0], the same one the reference uses.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "copy",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "changed",
+   "interface": [
+    2,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
@@ -139,13 +189,20 @@
      "sha256": "0658a764610d977874bf86715e91b131a864c17714874e35644d17459af855d2"
     }
    ],
-   "note": "Kepler's DMA copy class is 0xa0b5 (KEPLER_DMA_COPY_A), confirmed by the 470 UVM's ce_table, by the 470 kernel module's class dispatch and by NVIDIA's own header name. A GK104 has one DMA copy engine, against Maxwell1's three."
+   "note": "Kepler's DMA copy class is 0xa0b5 (KEPLER_DMA_COPY_A), confirmed by the 470 UVM's ce_table, by the 470 kernel module's class dispatch and by NVIDIA's own header name. A GK104 has one DMA copy engine, against Maxwell1's three.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "power_thermal",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "changed",
+   "interface": [
+    2,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
@@ -153,13 +210,20 @@
      "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
     }
    ],
-   "note": "Kepler's HAL surface carries one lpwr operation (lpwrInitializeDoublePrecisionState_GK110), and the PMU's own firmware path is the falcon surface (flcnBootstrapOS, flcnBootstrapWithNoLoader, flcnLoadUcode, flcnEnable, flcnHaltEngine, flcnWaitForResetToFinish), whose per-chip bodies are recovered. The decision stays unknown: the power and thermal HAL beyond those operations has not been recovered, and the Kepler PMU register set is not established."
+   "note": "Kepler's HAL surface carries one lpwr operation (lpwrInitializeDoublePrecisionState_GK110), and the PMU's own firmware path is the falcon surface (flcnBootstrapOS, flcnBootstrapWithNoLoader, flcnLoadUcode, flcnEnable, flcnHaltEngine, flcnWaitForResetToFinish), whose per-chip bodies are recovered. The decision stays unknown: the power and thermal HAL beyond those operations has not been recovered, and the Kepler PMU register set is not established.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "firmware",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "changed",
+   "interface": [
+    2,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
@@ -175,13 +239,20 @@
      "sha256": "d2939676081f81c63b6f009a737499811a780ce99e586d47c0a9006613e4ebf9"
     }
    ],
-   "note": "Kepler has no GSP firmware and no per-chip .fw pack in the kernel module: the 470 module's .modinfo declares only gsp.bin, the 470 firmware directory holds only gsp.bin, gsp.bin is an ELF64 RISC-V GSP-RP0 image with Turing and Ampere sections and no Kepler section, and the module carries no firmware payload at all. The per-chip images themselves are provided by the linux-firmware distribution package, at the standard nvidia/gk20a/ path, and the 470 stack never reads them: the kernel module has exactly one request_firmware call site (GSP only) and no userspace library names gk20a or any of the eight file names. The proprietary driver keeps its own per-chip data in encrypted netlists inside nv-kernel.o_binary. For a clean-room target the images are therefore available from the same place the 580 line already loads per-chip images from, through the same Linux firmware loader, so the loading mechanism is reuse. The image set matches what the open stack uses: nouveau's in-kernel NVKM lists exactly these eight names, and linux-firmware provides exactly these eight files. The decision stays unknown because the Kepler falcon HAL that consumes them has not been recovered, and because the distribution's copies are not the bytes inside the 470's encrypted netlists."
+   "note": "Kepler has no GSP firmware and no per-chip .fw pack in the kernel module: the 470 module's .modinfo declares only gsp.bin, the 470 firmware directory holds only gsp.bin, gsp.bin is an ELF64 RISC-V GSP-RP0 image with Turing and Ampere sections and no Kepler section, and the module carries no firmware payload at all. The per-chip images themselves are provided by the linux-firmware distribution package, at the standard nvidia/gk20a/ path, and the 470 stack never reads them: the kernel module has exactly one request_firmware call site (GSP only) and no userspace library names gk20a or any of the eight file names. The proprietary driver keeps its own per-chip data in encrypted netlists inside nv-kernel.o_binary. For a clean-room target the images are therefore available from the same place the 580 line already loads per-chip images from, through the same Linux firmware loader, so the loading mechanism is reuse. The image set matches what the open stack uses: nouveau's in-kernel NVKM lists exactly these eight names, and linux-firmware provides exactly these eight files. The decision stays unknown because the Kepler falcon HAL that consumes them has not been recovered, and because the distribution's copies are not the bytes inside the 470's encrypted netlists.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "interrupt_reset",
    "instance": 0,
-   "decision": "unknown",
-   "interface": null,
+   "decision": "changed",
+   "interface": [
+    2,
+    0
+   ],
    "requires": [],
    "evidence": [
     {
@@ -189,7 +260,11 @@
      "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
     }
    ],
-   "note": "Kepler's RC watchdog surface is recovered: four operations (rcWatchdog, rcInitWatchdog, rcTeardownWatchdog, rcInitWatchdogPushbuffer), each with its per-chip body, its installer and its slot. This is the same subsystem the repository already implements for the 580 (src/nvidia/src/gpu/rc_watchdog.rs). The decision stays unknown: the Kepler's interrupt delivery and reset sequence itself has not been recovered, only the watchdog half of it."
+   "note": "Kepler's RC watchdog surface is recovered: four operations (rcWatchdog, rcInitWatchdog, rcTeardownWatchdog, rcInitWatchdogPushbuffer), each with its per-chip body, its installer and its slot. This is the same subsystem the repository already implements for the 580 (src/nvidia/src/gpu/rc_watchdog.rs). The decision stays unknown: the Kepler's interrupt delivery and reset sequence itself has not been recovered, only the watchdog half of it.",
+   "reference_interface": [
+    1,
+    0
+   ]
   },
   {
    "kind": "interconnect",

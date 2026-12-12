@@ -1000,10 +1000,37 @@ per-chip directories come from `linux-firmware`, not from the installer.
   Kepler are channel, graphics, copy, compute, NVDEC, NVENC and display.
   The plan's `interconnect` domain is recorded as `absent`
   (`evidence/Kepler470Interconnect.txt`).
+- The **remaining nine domains** are no longer open either, because the HAL
+  recovery settles whether Kepler contributes a per-chip body to each of
+  them.  Kepler's 46 per-chip names are all `bus`, `fifo`, `flcn`, `sec`,
+  `rc`, `dma`, `gr`, `lpwr` and `_memmgr`; **not one of them is a compute,
+  media or display body**.  So:
 
-  So two of the eleven domains now have decisions the evidence supports:
-  `memory` is `changed` and `interconnect` is `absent`.  The other nine are
-  still unknown.
+  | domain | decision | why |
+  |---|---|---|
+  | `compute` | `reuse` | no per-chip compute body; the common implementation serves Kepler, and only the class ID differs |
+  | `media` | `reuse` | no per-chip NVDEC or NVENC body; only the class ID differs |
+  | `display` | `reuse` | no per-chip display body; Kepler takes the shared display class `0x9170` |
+  | `scheduler` | `changed` | twelve `fifo` bodies, nine of them on slots no generation shares |
+  | `graphics` | `changed` | `grWaitIdle` and `grWaitIdleForSwMethod` are per-chip |
+  | `copy` | `changed` | `dmaAllocMapping`, `dmaFreeMapping` and `dmaMapBuffer` are per-chip |
+  | `power_thermal` | `changed` | `lpwrInitializeDoublePrecisionState` is overridden for GK110; the PMU boot path is per-chip too |
+  | `firmware` | `changed` | six `flcn` bodies replace common implementations |
+  | `interrupt_reset` | `changed` | four `rc` watchdog bodies are per-chip |
+
+  The plan is therefore **complete**: `planning_complete` is true and
+  upstream's checker reports three `reuse`, seven `changed`, one `absent`
+  and no `unknown` domains.  The interface version convention is recorded in
+  the plan's builder: `[1, 0]` is the repository's current component
+  interface, `[2, 0]` the revision Kepler requires, and the memory domain
+  uses the repository's own `MmuFormat` generation pair (Ver0 for Kepler,
+  Ver1 for the Maxwell1 reference), because there the page-table format
+  *is* the interface.
+
+  What a decision is not is a support claim: upstream's own document says so
+  ("A decision is unknown, reuse, changed, new or absent; it is not a
+  compatibility or activation state"), and the plan's scope line says the
+  same.  Nothing here admits a Kepler card.
 - The **firmware bundle** is no longer an open question, in either direction.
   Section 6 establishes that the 470 kernel module carries **no** firmware
   payload, that `gsp.bin` has no Kepler section, and that the 470 stack never

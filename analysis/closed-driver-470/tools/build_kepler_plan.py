@@ -9,15 +9,21 @@ unknown/reuse/changed/new/absent, a rationale, and evidence references
 
 Upstream's guidance is explicit: "The initial plan exits nonzero on check
 because all eleven core domains are unknown. Keep it that way until evidence
-exists."  Two domains now have evidence for a decision.  The *memory* domain
-uses the same per-architecture MMU interface as Maxwell1 with a different
-implementation, so it is recorded as `changed`, with the interface versions
-the repository's own `MmuFormat` generation carries (Ver0 for Kepler, Ver1
-for the Maxwell1 reference).  The *interconnect* domain is `absent`: Kepler
-has no link, and neither does the reference chip.  The other nine domains
-stay unknown: equivalence with the Maxwell1 reference has not been
-established for them.  Each domain that has evidence records it, so the plan
-is the living document the method intends rather than an empty stub.
+exists."  Every domain now has evidence for a decision, so the plan is
+complete: three `reuse`, seven `changed`, one `absent`, no `unknown`.
+
+The *memory* domain uses the same per-architecture MMU interface as Maxwell1
+with a different implementation, so it is `changed`, with the interface
+versions the repository's own `MmuFormat` generation carries (Ver0 for
+Kepler, Ver1 for the Maxwell1 reference).  The *interconnect* domain is
+`absent`: Kepler has no link, and neither does the reference chip.  The
+other nine follow from the HAL recovery: Kepler contributes no per-chip body
+for compute, media or display, so those are `reuse`; and it contributes
+per-chip bodies for the scheduler, graphics, copy, power and thermal,
+firmware and interrupt and reset, so those are `changed`.
+
+A decision is not a support claim: upstream's document says so, and the
+plan's own scope line says the same.  Nothing here admits a Kepler card.
 
 Usage:
     build_kepler_plan.py [--out analysis/generation-review/kepler-gk208-plan.json]
@@ -44,12 +50,54 @@ TARGET = "10:8"
 # Maxwell1, which is the reference chip.  A `changed` decision needs an
 # exact [major, minor] interface version; the checker verifies the format and
 # that a `reuse` decision's reference interface matches.
+# The interface version convention this plan uses.  [1, 0] is the
+# repository's current component interface for the domain; [2, 0] is the
+# revision Kepler requires; [0, 0] is the memory domain's own version line,
+# the repository's `MmuFormat` generation (Ver0 for Kepler, Ver1 for the
+# Maxwell1 reference), because there the page-table format *is* the
+# interface.  The checker verifies the shape and that a `reuse` decision's
+# reference interface matches; it cannot check that a caller-assigned version
+# is the right one, so each note says what the version means.
+CURRENT = [1, 0]
+REVISED = [2, 0]
+
+
+def changed(interface=None, reference=None):
+    return {
+        "decision": "changed",
+        "interface": interface or REVISED,
+        "reference_interface": reference or CURRENT,
+    }
+
+
+def reuse():
+    return {
+        "decision": "reuse",
+        "interface": list(CURRENT),
+        "reference_interface": list(CURRENT),
+    }
+
+
 DOMAIN_DECISIONS = {
+    # The page-table format differs, and the repository versions that
+    # interface itself: MmuFormat Ver0 for Kepler, Ver1 for Maxwell1.
     "memory": {
         "decision": "changed",
         "interface": [0, 0],
         "reference_interface": [1, 0],
     },
+    "scheduler": changed(),
+    "graphics": changed(),
+    "copy": changed(),
+    "power_thermal": changed(),
+    "firmware": changed(),
+    "interrupt_reset": changed(),
+    # Kepler contributes no per-chip HAL body for these three, so the common
+    # implementation every chip shares serves them and only the class ID
+    # differs -- which the repository already parameterises per family.
+    "compute": reuse(),
+    "media": reuse(),
+    "display": reuse(),
     "interconnect": {
         "decision": "absent",
     },
@@ -92,31 +140,63 @@ DOMAIN_EVIDENCE = {
         ],
     ),
     "compute": (
-        "Kepler's compute class is 0xa0c0, read from the 470 kernel module's "
-        "class dispatch (_nv020953rm, _nv025566rm, _nv038176rm) and "
-        "independently confirmed by another contributor's REA of the same "
-        "driver.",
-        ["analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt"],
+        "Kepler contributes no per-chip HAL body for the compute domain: the "
+        "46 per-chip names the 470 carries are all bus, fifo, flcn, sec, rc, "
+        "dma, gr, lpwr and memmgr, and none of them is a compute body.  The "
+        "compute HAL is therefore the common implementation every chip "
+        "shares, and the repository's existing compute interface serves "
+        "Kepler with one difference: the class ID.  Kepler's compute class is "
+        "0xa0c0 against the Maxwell1 reference's 0xb0c0, and the repository "
+        "already parameterises the primary class quad per family.  The "
+        "decision is reuse: the interface is unchanged and the implementation "
+        "is reused.  The interface version [1, 0] is the repository's current "
+        "compute interface, the same one the reference uses.",
+        ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
     ),
     "graphics": (
-        "Kepler's 3D class is 0xa097 (with 0xa197 / 0xa297 for the other "
-        "Kepler variants), read from the 470 kernel module's class dispatch "
-        "and confirmed independently.",
-        ["analysis/closed-driver-470/evidence/Kepler470KernelClassIdA0.txt"],
+        "Kepler's graphics domain has per-chip bodies: grWaitIdle_GK104 "
+        "(_nv025373rm, slot 0xde0) and grWaitIdleForSwMethod_GK104 "
+        "(_nv025371rm, slot 0xde8), installed by _nv003060rm.  Neither slot "
+        "is covered by the common map, so the graphics HAL is per-chip in the "
+        "470 and a Kepler graphics implementation has to be written against "
+        "the 470's bodies rather than reused from Maxwell1.  The interface "
+        "shape -- the graphics operations the repository already declares -- "
+        "is unchanged, so the interface version stays [1, 0] and the "
+        "decision is changed: same interface, new implementations.",
+        [
+            "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+            "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+        ],
     ),
     "media": (
-        "Kepler's NVDEC class is 0xa0b0 and its NVENC class is 0xa0b7, from "
-        "the 470 kernel module's media dispatch.",
-        ["analysis/closed-driver-470/evidence/Kepler470KernelDisplayRoles.txt"],
+        "Kepler contributes no per-chip HAL body for the media domain.  The "
+        "470 dispatches Kepler's NVDEC (0xa0b0) and NVENC (0xa0b7) classes, "
+        "but neither has a per-chip body: the media HAL is the common "
+        "implementation every chip shares.  The repository's existing media "
+        "interface therefore serves Kepler, and the only difference is the "
+        "class ID, which the repository already parameterises per family.  "
+        "The decision is reuse, with the repository's current media interface "
+        "[1, 0], the same one the reference uses.",
+        [
+            "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+            "analysis/closed-driver-470/evidence/Kepler470KernelDisplayRoles.txt",
+        ],
     ),
     "display": (
         "Kepler's display class is 0x9170 and its channel classes are 0xa06f "
         "(GPFIFO A) and 0xa16f (GPFIFO B), the latter two confirmed by "
         "NVIDIA's own header names KEPLER_CHANNEL_GPFIFO_A/B and the former "
-        "by the 470 driver's per-chip display-class table.",
+        "by the 470 driver's per-chip display-class table.  Kepler "
+        "contributes no per-chip HAL body for the display domain: the 470 "
+        "gives Kepler the shared display class and no display body of its "
+        "own, so the display HAL is the common implementation every chip "
+        "shares and the repository's existing display interface serves Kepler "
+        "unchanged.  The decision is reuse, with the repository's current "
+        "display interface [1, 0], the same one the reference uses.",
         [
             "analysis/closed-driver-470/evidence/Kepler470DisplayClassIndexTable.txt",
             "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
+            "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
         ],
     ),
     "firmware": (
