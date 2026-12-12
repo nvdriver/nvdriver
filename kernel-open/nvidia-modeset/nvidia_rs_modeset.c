@@ -87,6 +87,10 @@ extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
 extern void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 				   u32 h_client);
 extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
+/* Settles the buffers parked for a client whose free was confirmed by another path, so they are
+ * released with their retention slots instead of waiting for a second free that handle cannot
+ * answer. */
+extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
 					  u32 h_memory, u32 h_class,
 					  u64 phys_addr, u64 size,
@@ -1840,6 +1844,10 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 				if (target->win_pb[i].os_handle)
 					nv_rs_modeset_dma_free(&target->win_pb[i]);
 			}
+			/* This free covered the whole client, so any buffer the core module
+			 * still holds for it is free too: a second free of the same handle
+			 * would only come back invalid and leave those buffers parked. */
+			nv_rs_modeset_dma_release_client(target->gpu_id, target->h_client);
 			kfree(target);
 		} else {
 			unsigned long flags;
@@ -2050,6 +2058,23 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 		if (rc == 0) {
+			/* The display session programs the core channel and aligns the
+			 * window PUT against the inherited GET, so the user area has to be
+			 * mapped before it runs.  A display device whose mapping did not
+			 * come up can never submit a commit, and no later call redoes the
+			 * channel setup, so it is refused here -- while no RM object exists
+			 * to unwind.  Publishing it instead would answer -EIO to every flip
+			 * for the rest of the device's life. */
+			kms_map_disp_bar0(dev);
+			if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
+			    !dev->disp_bar0) {
+				pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
+					gpu_id);
+				kfree(dev->session_retention);
+				kfree(dev);
+				mutex_unlock(&nv_rs_kms_open_lock);
+				return -ENODEV;
+			}
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
 				/* A teardown whose client free GSP-RM refused parked its
@@ -2058,7 +2083,6 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * so the numeric handle the parked entry names cannot belong
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
-				kms_map_disp_bar0(dev);
 				kms_init_rm_display_session(dev);
 			}
 		} else {
@@ -2090,8 +2114,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			dev->num_heads = 1;
 	}
 
-	/* Map NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm, CursorImm). */
-	kms_map_disp_bar0(dev);
+	/* NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm,
+	 * CursorImm) is already mapped above, before the display session that needs
+	 * it; the mapping is idempotent and gated on its own pointers. */
 
 	if (dev->rm_open) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
@@ -5870,6 +5895,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_SIZE_OUT, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_CONTROL, 0U);
+		/* UPDATE is the trigger for this window, not the tearing selector.  Tearing is
+		 * SET_PRESENT_CONTROL.BEGIN_MODE (0x308), which this driver does not program yet; a 0
+		 * here -- what commit->tearing would produce for a synchronous flip -- asks for no
+		 * update at all, and nouveau always writes 1 | interlock (wndwc37e.c). */
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
@@ -10641,10 +10670,38 @@ static void __exit nv_rs_modeset_exit(void)
 		nv_rs_sysfs_nvidia_modeset_linked = false;
 	}
 	kms_retire_retained_sessions(0U, false);
-	mutex_lock(&nv_rs_kms_lock);
-	if (!list_empty(&nv_rs_retained_session_list))
-		pr_warn("nvidia_rs_modeset: leaving retained display session DMA/DSC state unfreed because RM root teardown never completed\n");
-	mutex_unlock(&nv_rs_kms_lock);
+	/* A session whose root free never confirmed still owns buffers the firmware may be writing
+	 * through.  Upstream leaves them on this module's list, which the unload then destroys while
+	 * their retention slots stay consumed in the core module.  Parking hands them to that module
+	 * instead: it outlives this unload, retries the free on the next open of the GPU, and keeps
+	 * them allocated when the GPU itself is gone. */
+	for (;;) {
+		struct nv_rs_kms_retained_session *s;
+		int i;
+
+		mutex_lock(&nv_rs_kms_lock);
+		if (list_empty(&nv_rs_retained_session_list)) {
+			mutex_unlock(&nv_rs_kms_lock);
+			break;
+		}
+		s = list_first_entry(&nv_rs_retained_session_list,
+				     struct nv_rs_kms_retained_session, link);
+		list_del_init(&s->link);
+		mutex_unlock(&nv_rs_kms_lock);
+		pr_warn("nvidia_rs_modeset: parking the buffers of retained client 0x%x\n",
+			s->h_client);
+		if (s->core_pb.os_handle)
+			nv_rs_modeset_dma_park(&s->core_pb, s->gpu_id, s->h_client);
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (s->crc_notifier_buf[i].os_handle)
+				nv_rs_modeset_dma_park(&s->crc_notifier_buf[i],
+						       s->gpu_id, s->h_client);
+			if (s->win_pb[i].os_handle)
+				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
+						       s->h_client);
+		}
+		kfree(s);
+	}
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);
 		nv_rs_modeset_compat_registered = false;

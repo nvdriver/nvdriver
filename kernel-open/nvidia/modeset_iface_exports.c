@@ -329,6 +329,41 @@ static LIST_HEAD(nv_rs_retained_dma_list);
 static DEFINE_MUTEX(nv_rs_retained_dma_lock);
 static unsigned int nv_rs_retained_dma_count;
 
+/* Parked buffers exist because a client free was not confirmed, so the firmware may still write
+ * through the ctxdma that binds them.  The verdict on whether the device can still do that is
+ * reached by whoever tears the GPU down, not by the module that owns the list: a teardown that
+ * failed to confirm quiescence leaves a device free to keep writing, and the parked buffers then
+ * must not go back to the allocator.  Recorded per GPU id, next to the list it judges. */
+#define NV_RS_MODESET_QUIESCED_GPUS NV_RS_KMS_MAX_GPUS
+
+static unsigned int nv_rs_dma_unquiesced_gpu[NV_RS_MODESET_QUIESCED_GPUS];
+
+void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+		if (nv_rs_dma_unquiesced_gpu[i] != 0 && nv_rs_dma_unquiesced_gpu[i] != gpu_id)
+			continue;
+		if (!quiesced)
+			nv_rs_dma_unquiesced_gpu[i] = gpu_id;
+		else if (nv_rs_dma_unquiesced_gpu[i] == gpu_id)
+			nv_rs_dma_unquiesced_gpu[i] = 0;
+		return;
+	}
+}
+
+static bool nv_rs_dma_gpu_may_write(u32 gpu_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+		if (nv_rs_dma_unquiesced_gpu[i] == gpu_id)
+			return true;
+	}
+	return false;
+}
+
 struct nv_rs_retained_gpu_budget {
 	u32 gpu_id;
 	unsigned int count;
@@ -521,6 +556,7 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
+void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
@@ -586,10 +622,12 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 		cmd.h_root = h_client;
 		cmd.h_old = h_client;
 		/* The kernel RM op leaves the word untouched when the node is not
-		 * usable, so only a status the free itself wrote may confirm it. */
+		 * usable, so only a status the free itself wrote may confirm it.
+		 * OBJECT_NOT_FOUND means the client is already gone, which is the
+		 * same retirement the session list accepts. */
 		cmd.status = 0xffffU;
 		nv_rs_modeset_op(NULL, &cmd);
-		freed = cmd.status == 0U;
+		freed = cmd.status == 0U || cmd.status == 0x57U;
 		if (!freed)
 			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
 				h_client, cmd.status);
@@ -614,34 +652,76 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	return released;
 }
 
+/* A free confirmed elsewhere settles the parked buffers of that client too.  Local retirement can
+ * free the root itself, and a client whose handle is already gone answers the reclaimer with
+ * OBJECT_NOT_FOUND; a second free would then only fail again and leave the buffers parked forever,
+ * holding their slots against the per-GPU budget.  The caller has already established that the client
+ * no longer exists, so the buffers are released here without touching the firmware. */
+void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
+{
+	LIST_HEAD(todo);
+	struct nv_rs_retained_dma *r, *tmp;
+	unsigned int released = 0;
+
+	if (h_client == 0U)
+		return;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
+		if (r->gpu_id != gpu_id || r->h_client != h_client)
+			continue;
+		list_del(&r->link);
+		list_add_tail(&r->link, &todo);
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+
+	list_for_each_entry_safe(r, tmp, &todo, link) {
+		list_del(&r->link);
+		nv_rs_modeset_dma_free(&r->buf);
+		kfree(r);
+		released++;
+	}
+	if (released)
+		pr_info("nvidia_rs: released %u parked buffer(s) of client 0x%x after a confirmed free\n",
+			released, h_client);
+}
+
 void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
 	struct nv_rs_retained_dma *r, *tmp;
-	unsigned int drained = 0;
+	unsigned int drained = 0, kept = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
-	/* Counted before the frees: each one returns its slot, so the live count would not tell how
-	 * many were still parked. */
-	list_for_each_entry(r, &todo, link)
-		drained++;
-	if (drained)
-		pr_warn("nvidia_rs: draining %u parked buffer(s), the GPU is gone\n", drained);
-
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
+		/* A GPU whose teardown never confirmed that the firmware stopped is still allowed to
+		 * write through the ctxdma that binds its parked buffers.  Returning them to the
+		 * allocator would hand that memory to whoever allocates next while the device can
+		 * still reach it, so the descriptor and the buffer stay allocated: an unrecoverable
+		 * leak is the smaller fault.  The module is leaving, so nothing can retry them. */
+		if (nv_rs_dma_gpu_may_write(r->gpu_id)) {
+			kept++;
+			continue;
+		}
 		pr_warn("nvidia_rs: releasing the parked buffer of client 0x%x, the GPU is gone\n",
 			r->h_client);
 		nv_rs_modeset_dma_free(&r->buf);
 		kfree(r);
+		drained++;
 	}
+	if (kept)
+		pr_err("nvidia_rs: leaving %u parked buffer(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
+		       kept);
+	if (drained)
+		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
+EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
