@@ -66,7 +66,7 @@ compile-clean.
 | `overlap.txt` | The 2,180 class names common to both |
 | `chip-tuples.json` | The 470's own chip-tuple table (82 rows), with `provenance.json` |
 | `scripts/` | Ghidra scripts that produce every value in `KEPLER_FACTS.md` |
-| `tools/` | Host-side scripts (class-table scanning, evidence extraction) |
+| `tools/` | Host-side scripts: class-table scanning, evidence extraction, the HAL-body, HAL-layout and firmware-source recoverers |
 | `evidence/` | The raw output of each script, committed |
 
 `nvidia.ko` (42 MB) and `nvidia-uvm.ko` (2.6 MB) are **not committed** — they are

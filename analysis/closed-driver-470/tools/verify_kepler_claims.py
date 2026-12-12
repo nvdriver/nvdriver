@@ -284,6 +284,22 @@ def main(argv=None):
         if not failures:
             print("ok  470 fixture  chip-tuples.json (82 rows) with matching provenance")
 
+    # 9b. The chip HAL layout: the common map, the installers, and the
+    #     cross-vintage slot-numbering finding.
+    layout = read("Kepler470HalLayout.txt")
+    if "_nv036857rm fills 142 slots, 0x080..0x520" not in layout:
+        failures.append("the HAL layout's common map is missing from the evidence")
+    if "busInitInstBlk" not in layout or "same slot" not in layout:
+        failures.append("the shared-layout evidence is missing")
+    if "the 580's HAL slot numbering does not carry over" not in layout:
+        failures.append("the cross-vintage slot-numbering finding is missing")
+    for slot, sender in (("0x160", "_nv036622rm"), ("0x168", "_nv036377rm")):
+        if f"slot {slot}: 580" not in layout or sender not in layout:
+            failures.append(f"the cross-vintage check for slot {slot} is missing")
+    if not failures:
+        print("ok  HAL layout        142 common slots, shared layout, "
+              "slot numbering does not carry over")
+
     # 10. The plan: the memory domain's decision is the first the evidence
     #     supports, and the upstream checker must accept the plan.
     plan_path = ROOT.parents[1] / "analysis/generation-review/kepler-gk208-plan.json"

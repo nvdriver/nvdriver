@@ -152,19 +152,25 @@ DOMAIN_EVIDENCE = {
         "context, release channel, set channel in use, set engine context mem "
         "desc, unpark from engine, channel group enable/disable/timeslice, "
         "set interleave level), each with its per-chip body function and its "
-        "route into the chip HAL structure. The 470's HAL is name-based "
-        "rather than a vtable, and the name strings resolve to the bodies "
-        "through the module's relocation table. The structure is recovered "
-        "too: the chip HAL object has 880 function-pointer slots, 142 of "
-        "them filled with the implementation common to every chip, and "
-        "Kepler overrides 32 of those slots with its own bodies. Nine of "
-        "Kepler's fifo overrides are on slots with no common implementation, "
-        "which is where Kepler differs most from the generations above it. "
-        "The decision stays unknown: the recovered surface is Kepler's, but "
-        "equivalence with the Maxwell1 reference is not established, and the "
-        "group and timeslice operations are shared with GK110 rather than "
-        "GK104.",
-        ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
+        "slot in the chip HAL structure. The 470's HAL is name-based rather "
+        "than a vtable, and the name strings resolve to the bodies through "
+        "the module's relocation table. The layout is recovered too: the "
+        "common map (_nv036857rm) fills the 142 slots whose implementation "
+        "is the same function for every chip, and the per-chip installers "
+        "fill the rest. The layout is shared across the 470's generations -- "
+        "the same operation lands on the same slot in every family that "
+        "installs it -- and all nine of Kepler's fifo slots are slots the "
+        "common map does not cover, so the scheduler is per-chip in the 470: "
+        "no generation shares an implementation for it. The decision stays "
+        "unknown. The recovered surface is Kepler's and the scheduler is "
+        "per-chip, but equivalence with the Maxwell1 reference is not "
+        "established, and the 580's HAL slot numbering cannot be carried "
+        "over: the 470's slots 0x160 and 0x168 are RM-control-message "
+        "senders where the 580 has the PRI-FIFO wait and trigger.",
+        [
+            "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+            "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+        ],
     ),
     "power_thermal": (
         "Kepler's HAL surface carries one lpwr operation "

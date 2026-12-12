@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "baseline_commit": "0fd68c672191b236919b5d06f5599a0c21fd7a29",
+ "baseline_commit": "e2b062116e08521748c7bca8ca784bfe46019899",
  "baseline_sha256": {
   "abi/hardware/chip-tuples.json": "da500258801cbd7be5d7a7ce66ab295743e324624a929d0f3507763983f53a64",
   "abi/hardware/product-matrix.json": "1dd424c2e0706f286980cd5cd80ab81b69acefaaafe09e8822c41ddb689137a8",
@@ -54,10 +54,14 @@
    "evidence": [
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
-     "sha256": "e4586b013a453662084445f4432c74a3b5fae44dc845de7b0d7afd5d6125231f"
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+     "sha256": "b73f506756bc74efef3a24a3321d548470c4eb54ae52977cb2684f1da60aaf57"
     }
    ],
-   "note": "Kepler's channel scheduler surface is recovered: 12 fifo HAL operations (channel alloc/destroy mem, HW state alloc, commit engine context, release channel, set channel in use, set engine context mem desc, unpark from engine, channel group enable/disable/timeslice, set interleave level), each with its per-chip body function and its route into the chip HAL structure. The 470's HAL is name-based rather than a vtable, and the name strings resolve to the bodies through the module's relocation table. The structure is recovered too: the chip HAL object has 880 function-pointer slots, 142 of them filled with the implementation common to every chip, and Kepler overrides 32 of those slots with its own bodies. Nine of Kepler's fifo overrides are on slots with no common implementation, which is where Kepler differs most from the generations above it. The decision stays unknown: the recovered surface is Kepler's, but equivalence with the Maxwell1 reference is not established, and the group and timeslice operations are shared with GK110 rather than GK104."
+   "note": "Kepler's channel scheduler surface is recovered: 12 fifo HAL operations (channel alloc/destroy mem, HW state alloc, commit engine context, release channel, set channel in use, set engine context mem desc, unpark from engine, channel group enable/disable/timeslice, set interleave level), each with its per-chip body function and its slot in the chip HAL structure. The 470's HAL is name-based rather than a vtable, and the name strings resolve to the bodies through the module's relocation table. The layout is recovered too: the common map (_nv036857rm) fills the 142 slots whose implementation is the same function for every chip, and the per-chip installers fill the rest. The layout is shared across the 470's generations -- the same operation lands on the same slot in every family that installs it -- and all nine of Kepler's fifo slots are slots the common map does not cover, so the scheduler is per-chip in the 470: no generation shares an implementation for it. The decision stays unknown. The recovered surface is Kepler's and the scheduler is per-chip, but equivalence with the Maxwell1 reference is not established, and the 580's HAL slot numbering cannot be carried over: the 470's slots 0x160 and 0x168 are RM-control-message senders where the 580 has the PRI-FIFO wait and trigger."
   },
   {
    "kind": "compute",
@@ -146,7 +150,7 @@
    "evidence": [
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
-     "sha256": "e4586b013a453662084445f4432c74a3b5fae44dc845de7b0d7afd5d6125231f"
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
     }
    ],
    "note": "Kepler's HAL surface carries one lpwr operation (lpwrInitializeDoublePrecisionState_GK110), and the PMU's own firmware path is the falcon surface (flcnBootstrapOS, flcnBootstrapWithNoLoader, flcnLoadUcode, flcnEnable, flcnHaltEngine, flcnWaitForResetToFinish), whose per-chip bodies are recovered. The decision stays unknown: the power and thermal HAL beyond those operations has not been recovered, and the Kepler PMU register set is not established."
@@ -182,7 +186,7 @@
    "evidence": [
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
-     "sha256": "e4586b013a453662084445f4432c74a3b5fae44dc845de7b0d7afd5d6125231f"
+     "sha256": "d5bd7eda0e14475e0e741138cea5c87e924b8b64dadad71e2f617a153ca71516"
     }
    ],
    "note": "Kepler's RC watchdog surface is recovered: four operations (rcWatchdog, rcInitWatchdog, rcTeardownWatchdog, rcInitWatchdogPushbuffer), each with its per-chip body, its installer and its slot. This is the same subsystem the repository already implements for the 580 (src/nvidia/src/gpu/rc_watchdog.rs). The decision stays unknown: the Kepler's interrupt delivery and reset sequence itself has not been recovered, only the watchdog half of it."

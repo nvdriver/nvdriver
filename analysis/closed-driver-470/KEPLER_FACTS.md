@@ -550,6 +550,49 @@ subsystems the project already flags as incomplete for Maxwell (FECS/GPCCS boot 
 #645, 8-byte runlists in #643). Kepler is a different generation again: the `flcn`
 bodies here include `flcnBootstrapWithNoLoader`, which is not a Maxwell concept.
 
+### 3.1 The chip HAL layout
+
+The chip's HAL object is an array of function-pointer slots, and the 470
+fills it with several *installers*, each for a group of operations and each
+serving one or more chip families:
+
+| installer | families | slots it writes | what it installs |
+|---|---|---:|---|
+| `_nv003085rm` | GK104, GM200, GP100 | 98 | the `bus` bodies |
+| `_nv003108rm` | GK104, GA102 | 151 | the `flcn` bodies |
+| `_nv003106rm` | GK104 | 166 | the core `fifo` bodies |
+| `_nv003107rm` | GK104, GK110 | 94 | the `fifo` group and channel bodies |
+| `_nv003141rm` | GK110 | 124 | `lpwrInitializeDoublePrecisionState` |
+| `_nv003088rm` | GK104 | 39 | the `sec` bodies |
+| `_nv003079rm` | GM200 | 100 | the `acr` bodies |
+| `_nv003074rm` | GP100 | 102 | `memsysEccConfigureAmap` |
+| `_nv003060rm` | GK104 | 93 | the `gr` bodies |
+
+Three things follow, and all three are measured in
+`evidence/Kepler470HalLayout.txt`.
+
+**The layout is shared across the 470's generations.**  The same operation
+lands on the same slot in every family that installs it: `busInitInstBlk` is
+at offset `0x2f0` in GK104, GM200 and GP100 alike, through the same
+installer.
+
+**The channel scheduler is per-chip.**  All nine of Kepler's `fifo` slots
+(`0x538`, `0x540`, `0x548`, `0x5e8`, `0x618`, `0x758`, `0x8c0`, `0x958`,
+`0x960`) are slots the common map does **not** cover, so no generation
+shares an implementation for them and each installs its own.  That is the
+quantitative reason a Kepler scheduler is not Maxwell1's scheduler with
+different values.
+
+**The 580's HAL slot numbering does not carry over.**  The repository's
+580-derived legacy HAL names two slots: `0x160` is `_nv040639rm`, which
+waits for `PRI_FIFO_SPACE` (`0x100c80`) to become nonzero, and `0x168` is
+`_nv040663rm`, which triggers and then waits for `PRI_FIFO_EMPTY`.  In the
+470 those offsets hold `_nv036622rm` and `_nv036377rm`, and both *send an RM
+control message* rather than touching `0x100c80`.  The two drivers have the
+same kind of structure -- a chip HAL object of function-pointer slots -- but
+the slot-to-operation mapping differs between the vintages, so a Kepler port
+cannot carry the 580's slot numbering over.
+
 ## 4. Kepler page-table geometry (from `nvidia-uvm.ko`)
 
 > **Source oracle.** The NVIDIA 470.256.02 `.run` ships the complete UVM
