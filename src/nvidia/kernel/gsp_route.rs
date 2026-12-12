@@ -3480,7 +3480,7 @@ pub(crate) fn post_forwarded_free(gpu_id: u32, top: &[u8]) {
         if let Some(g) = ga10x::get(gpu_id) {
             disp_instmem_unbind_client(g, root);
         }
-        purge_modeset_client(root);
+        purge_modeset_client(gpu_id, root);
     } else if let Some(g) = ga10x::get(gpu_id) {
         disp_instmem_unbind_all(g, root, object);
         purge_and_unbind_modeset(Some(g), root, object);
@@ -3596,7 +3596,7 @@ pub(crate) fn post(
                 // owned mirror and still returns without starting a free.
                 if st == ST_INVALID_OBJECT_HANDLE
                     && object == root
-                    && find_root_by_client(root).is_some_and(|m| m.owner == owner)
+                    && find_owned_root_any(root, owner).is_some()
                 {
                     // A zero now means the firmware client really was released, while a
                     // non-zero keeps the failure reported. The retry may succeed over the
@@ -6780,7 +6780,7 @@ fn set_disp_channel_pushbuf(
                     }
                     _ => return ST_INVALID_STATE,
                 }
-            } else if let Some(res) = lookup_modeset_ctxdma(client, h_ctxdma) {
+            } else if let Some(res) = lookup_modeset_ctxdma(gpu_id, client, h_ctxdma) {
                 let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
                     Ok(v) => v,
                     Err(st) => return st,
@@ -7336,7 +7336,7 @@ fn free_client(
                 g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
             }
             disp_instmem_unbind_client(g, client);
-            purge_modeset_client(client);
+            purge_modeset_client(gpu, client);
             let r = g.rm_free(client, 0, client);
             trace(
                 b"free client (client, gpu, status)\0",
@@ -8475,9 +8475,13 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----
 
+// A display buffer and its ContextDma are identified by the GPU they were registered on as well as by the
+// client number: a number is only unique within one GSP-RM session, and a client whose free was refused
+// keeps its records while the number can already belong to a file on another GPU.
 #[derive(Clone, Copy)]
 struct ModesetMemRec {
     used: bool,
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_mem: u32,
@@ -8490,6 +8494,7 @@ struct ModesetMemRec {
 impl ModesetMemRec {
     const EMPTY: Self = Self {
         used: false,
+        gpu: 0,
         client: 0,
         h_device: 0,
         h_mem: 0,
@@ -8503,6 +8508,7 @@ impl ModesetMemRec {
 #[derive(Clone, Copy)]
 struct ModesetCtxRec {
     used: bool,
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_ctxdma: u32,
@@ -8515,6 +8521,7 @@ struct ModesetCtxRec {
 impl ModesetCtxRec {
     const EMPTY: Self = Self {
         used: false,
+        gpu: 0,
         client: 0,
         h_device: 0,
         h_ctxdma: 0,
@@ -8545,23 +8552,26 @@ fn has_mirror_capacity() -> bool {
     has_mirror_slots(1)
 }
 
-fn has_modeset_mem_capacity(client: u32, h_mem: u32) -> bool {
+fn has_modeset_mem_capacity(gpu: u32, client: u32, h_mem: u32) -> bool {
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_MEMS);
-        tbl.iter()
-            .any(|m| !m.used || (m.client == client && m.h_mem == h_mem))
+        tbl.iter().any(|m| {
+            !m.used || (m.gpu == gpu && m.client == client && m.h_mem == h_mem)
+        })
     }
 }
 
-fn has_modeset_ctx_capacity(client: u32, h_ctxdma: u32) -> bool {
+fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_CTXS);
-        tbl.iter()
-            .any(|c| !c.used || (c.client == client && c.h_ctxdma == h_ctxdma))
+        tbl.iter().any(|c| {
+            !c.used || (c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
+        })
     }
 }
 
 fn record_modeset_mem(
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_mem: u32,
@@ -8574,11 +8584,12 @@ fn record_modeset_mem(
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let idx = tbl
             .iter()
-            .position(|m| m.used && m.client == client && m.h_mem == h_mem)
+            .position(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
             .or_else(|| tbl.iter().position(|m| !m.used));
         if let Some(i) = idx {
             tbl[i] = ModesetMemRec {
                 used: true,
+                gpu,
                 client,
                 h_device,
                 h_mem,
@@ -8595,6 +8606,7 @@ fn record_modeset_mem(
 }
 
 fn record_modeset_ctx(
+    gpu: u32,
     client: u32,
     h_device: u32,
     h_ctxdma: u32,
@@ -8607,11 +8619,12 @@ fn record_modeset_ctx(
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
         let idx = tbl
             .iter()
-            .position(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)
+            .position(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
             .or_else(|| tbl.iter().position(|c| !c.used));
         if let Some(i) = idx {
             tbl[i] = ModesetCtxRec {
                 used: true,
+                gpu,
                 client,
                 h_device,
                 h_ctxdma,
@@ -8628,6 +8641,7 @@ fn record_modeset_ctx(
 }
 
 fn lookup_modeset_ctxdma(
+    gpu: u32,
     client: u32,
     h_ctxdma: u32,
 ) -> Option<Result<(bool, u64, u64, u32, u32), u32>> {
@@ -8636,10 +8650,10 @@ fn lookup_modeset_ctxdma(
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
         let c = ctxs
             .iter()
-            .find(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)?;
+            .find(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)?;
         let m = mems
             .iter()
-            .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)?;
+            .find(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == c.h_mem)?;
         if m.size == 0 || c.offset >= m.size {
             return Some(Err(ST_INVALID_ARGUMENT));
         }
@@ -8671,18 +8685,30 @@ fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
 
 /// Purges modeset bookkeeping for `object` (a ContextDma, backing memory, or owning device
 /// handle) and unbinds every cleared ContextDma from display instance memory.
+///
+/// Entries of another GPU are left alone when the caller knows which GPU it is freeing on: the same
+/// client number can be live in two GSP-RM sessions at once.
 fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) {
     let mut g = g;
+    let gpu = g.as_deref().map(|gpu| gpu.gpu_id);
     unsafe {
         let mems = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
         // Clear any memory entries matching `object` directly or owned by device `object`.
         for m in mems.iter_mut() {
-            if m.used && m.client == client && (m.h_mem == object || m.h_device == object) {
+            if m.used
+                && m.client == client
+                && gpu.is_none_or(|gpu| m.gpu == gpu)
+                && (m.h_mem == object || m.h_device == object)
+            {
                 let freed_mem = m.h_mem;
                 m.used = false;
                 for c in ctxs.iter_mut() {
-                    if c.used && c.client == client && c.h_mem == freed_mem {
+                    if c.used
+                        && c.client == client
+                        && gpu.is_none_or(|gpu| c.gpu == gpu)
+                        && c.h_mem == freed_mem
+                    {
                         let h_ctx = c.h_ctxdma;
                         c.used = false;
                         if let Some(gpu) = g.as_deref_mut() {
@@ -8694,7 +8720,11 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
         }
         // Clear any ContextDma entries matching `object` directly or owned by device `object`.
         for c in ctxs.iter_mut() {
-            if c.used && c.client == client && (c.h_ctxdma == object || c.h_device == object) {
+            if c.used
+                && c.client == client
+                && gpu.is_none_or(|gpu| c.gpu == gpu)
+                && (c.h_ctxdma == object || c.h_device == object)
+            {
                 let h_ctx = c.h_ctxdma;
                 c.used = false;
                 if let Some(gpu) = g.as_deref_mut() {
@@ -8714,15 +8744,35 @@ fn find_root_by_client(client: u32) -> Option<Mirror> {
     }
 }
 
-fn purge_modeset_client(client: u32) {
+/// The root mirror that `client`'s number still has for `owner`, on whichever GPU holds it.
+///
+/// A mirror outlives its native object when the firmware refuses the free, and the number can be live in
+/// another session meanwhile, so a lookup by number alone can select a root that is not the caller's.
+/// `free_client()` scopes its work by the same owner, so this only decides whether the retry has anything
+/// of the caller's to act on.
+fn find_owned_root_any(client: u32, owner: u64) -> Option<Mirror> {
+    unsafe {
+        (*core::ptr::addr_of!(MIRRORS)).iter().copied().find(|m| {
+            m.used
+                && m.class == CLASS_ROOT
+                && m.client == client
+                && m.object == client
+                && m.owner == owner
+        })
+    }
+}
+
+/// Drops the display bookkeeping of `client` on `gpu` only.  Scoping it to the GPU is what keeps a close
+/// from clearing the records of a live session on another GPU that happens to hold the same client number.
+fn purge_modeset_client(gpu: u32, client: u32) {
     unsafe {
         for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
-            if m.used && m.client == client {
+            if m.used && m.gpu == gpu && m.client == client {
                 m.used = false;
             }
         }
         for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
-            if c.used && c.client == client {
+            if c.used && c.gpu == gpu && c.client == client {
                 c.used = false;
             }
         }
@@ -8792,6 +8842,7 @@ pub(crate) fn modeset_gsp_register_mem(
     };
     if find(h_client, h_memory).is_some() {
         if !record_modeset_mem(
+            gpu_id,
             h_client,
             h_device,
             h_memory,
@@ -8804,7 +8855,7 @@ pub(crate) fn modeset_gsp_register_mem(
         }
         return 0;
     }
-    if !has_modeset_mem_capacity(h_client, h_memory) || !has_mirror_capacity() {
+    if !has_modeset_mem_capacity(gpu_id, h_client, h_memory) || !has_mirror_capacity() {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
@@ -8845,6 +8896,7 @@ pub(crate) fn modeset_gsp_register_mem(
         return status(r);
     }
     if !record_modeset_mem(
+        gpu_id,
         h_client,
         h_device,
         h_memory,
@@ -8910,7 +8962,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     // (`0x2080_0a58`) always resolves `hObjectBuffer` on Blackwell CA (`0xca7d`/`0xca7e`) even
     // when display instance memory hash binding is unused.
     let _ = (g, h_subdevice);
-    if !has_modeset_ctx_capacity(h_client, h_ctxdma) {
+    if !has_modeset_ctx_capacity(gpu_id, h_client, h_ctxdma) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     let mut has_mem = unsafe {
@@ -8924,6 +8976,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
             && info.size != 0
         {
             if !record_modeset_mem(
+                gpu_id,
                 h_client,
                 h_device,
                 h_memory,
@@ -8940,7 +8993,16 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if !has_mem {
         return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
     }
-    if !record_modeset_ctx(h_client, h_device, h_ctxdma, h_memory, flags, offset, limit) {
+    if !record_modeset_ctx(
+        gpu_id,
+        h_client,
+        h_device,
+        h_ctxdma,
+        h_memory,
+        flags,
+        offset,
+        limit,
+    ) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     0
@@ -8966,7 +9028,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
         return ST_INVALID_ARGUMENT;
     }
     if g.disp_instmem_pa != 0 {
-        if let Some(res) = lookup_modeset_ctxdma(h_client, h_ctxdma) {
+        if let Some(res) = lookup_modeset_ctxdma(gpu_id, h_client, h_ctxdma) {
             let (is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags) = match res {
                 Ok(v) => v,
                 Err(st) => return st,

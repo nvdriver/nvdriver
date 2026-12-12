@@ -401,6 +401,31 @@ static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
 	return false;
 }
 
+/* Consumes a stop verdict instead of reading it.  The verdict describes one teardown of this GPU, and once
+ * it has settled the buffers that were parked before it, a teardown that comes later is a different
+ * session: the GPU was rebound, its firmware was started again, and a client free this driver could not
+ * confirm since then says nothing about the older one.  Leaving the verdict in place would let the next
+ * reclaim release buffers the current session never proved dead. */
+static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id)
+{
+	unsigned int i;
+	bool quiesced = false;
+
+	mutex_lock(&nv_rs_dma_gpu_lock);
+	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
+		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
+
+		if (v->state == NV_RS_DMA_GPU_SLOT_FREE || v->gpu_id != gpu_id)
+			continue;
+		quiesced = v->state == NV_RS_DMA_GPU_QUIESCED;
+		v->state = NV_RS_DMA_GPU_SLOT_FREE;
+		v->gpu_id = 0;
+		break;
+	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return quiesced;
+}
+
 struct nv_rs_retained_gpu_budget {
 	u32 gpu_id;
 	unsigned int count;
@@ -642,12 +667,18 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
+	/* Taken, not peeked at, and taken whether or not anything is parked right now: the verdict
+	 * settles the buffers of the teardown that wrote it, and once this GPU is open again a buffer
+	 * parked from now on belongs to the new session and must be released only on evidence about
+	 * that session. */
+	bool quiesced = nv_rs_dma_gpu_take_quiesced(gpu_id);
+
 	/* A GPU whose teardown recorded that the firmware was confirmed stopped has no server
 	 * left to ask.  The client handle died with it, so a retry could only report a missing
 	 * object or, worse, name a number a successor already owns.  The stop verdict is the
 	 * positive evidence the free would have given, and it settles the buffers here without
 	 * touching the firmware.  Without that verdict they stay parked for the next attempt. */
-	if (nv_rs_dma_gpu_quiesced(gpu_id)) {
+	if (quiesced) {
 		list_for_each_entry_safe(r, tmp, &todo, link) {
 			list_del(&r->link);
 			pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU was confirmed stopped\n",
