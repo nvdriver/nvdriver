@@ -3,6 +3,7 @@ use super::client::tests::Table;
 use super::client::UserWrites;
 use super::control_table::ControlMethod;
 use super::server::*;
+use super::slab::{RmAlloc, VecStorage};
 use super::status;
 use crate::resources::{self, ResourceDescriptor};
 use nv_rs_abi::NvStatus;
@@ -45,8 +46,8 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
-fn client<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn client<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
 ) -> u32 {
     let mut request = Alloc {
@@ -63,8 +64,8 @@ fn client<const C: usize, const R: usize>(
     request.new
 }
 
-fn child<const C: usize, const R: usize>(
-    server: &mut Server<C, R>,
+fn child<const C: usize, const R: usize, A: RmAlloc>(
+    server: &mut Server<C, R, A>,
     objects: &mut impl Objects,
     root: u32,
     parent: u32,
@@ -374,6 +375,355 @@ fn closing_a_file_frees_only_its_clients() {
     assert!(server.client_exists(request.new));
     assert_eq!(server.resource_count(), 0);
     assert_eq!(server.close_owner(7, &mut objects), 0);
+}
+
+/// The pending-free list for freeing `object` (the client: the whole client) as handles,
+/// built by the index walk or, with `scan`, by the slab scan.
+fn pending<const C: usize, const R: usize, O: Objects>(
+    server: &mut Server<C, R>,
+    root: u32,
+    object: u32,
+    objects: &O,
+    scan: bool,
+) -> Vec<u32> {
+    let mut list = Vec::new();
+    server.pending_free_handles(root, object, objects, scan, &mut |handle| list.push(handle));
+    list
+}
+
+/// Constructs every class and declares dependencies across the workload tree: the two
+/// channels of the first group depend on the notifier, the other group's channel on the
+/// first group's context share, the share and the subdevice's object on the VA space.
+struct Mixed;
+impl Objects for Mixed {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
+        matches!(
+            (candidate.handle, object.handle),
+            (0x140 | 0x150, 0x121) | (0x161, 0x131) | (0x131 | 0x170, 0x110)
+        )
+    }
+}
+
+#[test]
+fn index_walk_builds_the_scan_order() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (root, nodes) = workload_tree(&mut server, &mut objects);
+    // Without dependencies both give the public algorithm's order.
+    for target in [root, 0x100, 0x101, 0x130, 0x140] {
+        let expected = reference_order(&nodes, target, target == root);
+        assert_eq!(pending(&mut server, root, target, &objects, true), expected);
+        assert_eq!(
+            pending(&mut server, root, target, &objects, false),
+            expected
+        );
+    }
+    // With dependants: entries moved again and again, high-priority entries everywhere.
+    let mut mixed = Mixed;
+    let targets = [root, 0x100, 0x101, 0x110, 0x121, 0x130, 0x131, 0x140, 0x160];
+    for target in targets {
+        let scan = pending(&mut server, root, target, &mixed, true);
+        let index = pending(&mut server, root, target, &mixed, false);
+        assert_eq!(index, scan, "target {target:#x}");
+    }
+    // Freeing the notifier invalidates the first group's channels: they are nobody's
+    // dependants any more, but stay children of their group.
+    let freed = server.free(&CALLER, root, 0x121, &mut mixed);
+    assert_eq!(freed.status, status::OK);
+    for target in [root, 0x100, 0x110, 0x130, 0x131, 0x140] {
+        let scan = pending(&mut server, root, target, &mixed, true);
+        let index = pending(&mut server, root, target, &mixed, false);
+        assert_eq!(index, scan, "target {target:#x} after the notifier");
+    }
+}
+
+/// Makes every 0x40 object a dependant of every VA space (0x90f1), the only class that may
+/// have dependants, and counts the dependency queries.
+struct Spaces {
+    queries: core::cell::Cell<u64>,
+}
+impl Objects for Spaces {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
+        self.queries.set(self.queries.get() + 1);
+        candidate.class == 0x40 && object.class == 0x90f1
+    }
+    fn may_have_dependants(&self, object: &ObjectRef) -> bool {
+        object.class == 0x90f1
+    }
+}
+
+/// A client of a few thousand objects (a thousand channels with an engine object each, a
+/// thousand memory objects that depend on one VA space): the index walk builds the scan's
+/// list and asks each object of the client once whether it depends on the VA space, after
+/// the few questions that find the space's first dependant.
+/// The scan asks no more often since its dependant search prunes its queries, but it still
+/// passes over the whole resource slab for every entry it lists.
+#[test]
+fn index_walk_scales_to_thousands_of_objects() {
+    const CHANNELS: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 4096>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    for (parent, handle, class) in [(root, 0x100, 0x80), (0x100, 0x110, 0x90f1)] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK
+        );
+    }
+    for n in 0..CHANNELS {
+        for (parent, handle, class) in [
+            (0x100, 0x1_0000 + n, 0xc36f),
+            (0x1_0000 + n, 0x2_0000 + n, 0xc3b5),
+            (0x100, 0x3_0000 + n, 0x40),
+        ] {
+            assert_eq!(
+                child(&mut server, &mut objects, root, parent, handle, class),
+                status::OK,
+                "{handle:#x}"
+            );
+        }
+    }
+    let total = server.resource_count() as u64;
+    assert_eq!(total, 2 + 3 * u64::from(CHANNELS));
+    let spaces = Spaces {
+        queries: core::cell::Cell::new(0),
+    };
+    for target in [root, 0x110] {
+        let scan = pending(&mut server, root, target, &spaces, true);
+        spaces.queries.set(0);
+        let index = pending(&mut server, root, target, &spaces, false);
+        let index_queries = spaces.queries.replace(0);
+        assert_eq!(index, scan, "target {target:#x}");
+        if target == root {
+            assert_eq!(index_queries, total, "target {target:#x}");
+        } else {
+            // The VA space has no children: one more question for each object up to its
+            // first dependant, which is among the first objects of the client.
+            assert!(
+                (total..total + 8).contains(&index_queries),
+                "target {target:#x}: {index_queries}"
+            );
+        }
+    }
+}
+
+std::thread_local! {
+    static PUSHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Host storage that counts every push into the vectors of a server (this thread's count in
+/// `PUSHES`).
+struct Counted;
+struct CountedVec<T>(Vec<T>);
+impl<T> VecStorage<T> for CountedVec<T> {
+    const EMPTY: Self = Self(Vec::new());
+    fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.as_mut_slice()
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn try_push(&mut self, value: T) -> bool {
+        PUSHES.with(|pushes| pushes.set(pushes.get() + 1));
+        self.0.push(value);
+        true
+    }
+}
+impl RmAlloc for Counted {
+    type Slots<T> = Vec<Option<T>>;
+    type Vec<T> = CountedVec<T>;
+}
+
+/// Freeing a leaf that cannot have dependants lists it without indexing the client: the
+/// free pushes its one list entry and asks for no dependants. Freeing a channel with an
+/// engine object still builds the index (two entries per resource of the client).
+#[test]
+fn leaf_free_does_not_index_the_client() {
+    const MEMORY: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 2048, Counted>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    for (parent, handle, class) in [
+        (root, 0x100, 0x80),
+        (0x100, 0x110, 0xc36f),
+        (0x110, 0x111, 0xc3b5),
+    ] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK
+        );
+    }
+    for n in 0..MEMORY {
+        assert_eq!(
+            child(&mut server, &mut objects, root, 0x100, 0x3_0000 + n, 0x40),
+            status::OK,
+            "{n}"
+        );
+    }
+    let mut spaces = Spaces {
+        queries: core::cell::Cell::new(0),
+    };
+    let pushes = || PUSHES.with(|pushes| pushes.replace(0));
+    pushes();
+    for n in 0..4 {
+        let freed = server.free(&CALLER, root, 0x3_0000 + n, &mut spaces);
+        assert_eq!(freed.status, status::OK);
+        assert!(server.object(root, 0x3_0000 + n).is_none());
+        assert_eq!(pushes(), 1, "memory object {n}");
+    }
+    assert_eq!(spaces.queries.get(), 0);
+    let total = server.resource_count() as u64;
+    let freed = server.free(&CALLER, root, 0x110, &mut spaces);
+    assert_eq!(freed.status, status::OK);
+    let channel_pushes = pushes();
+    assert!(channel_pushes > 2 * total, "{channel_pushes}");
+}
+
+/// Freeing a VA space without children and without dependants in a large client lists it
+/// without indexing the client: one list entry, and no more than two questions for each
+/// object of the client (the check for a dependant, then the scan's own search).
+#[test]
+fn childless_space_without_dependants_does_not_index_the_client() {
+    const CHANNELS: u32 = 1000;
+    let mut server = std::boxed::Box::new(Server::<4, 4096, Counted>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    for (parent, handle, class) in [(root, 0x100, 0x80), (0x100, 0x110, 0x90f1)] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK
+        );
+    }
+    for n in 0..CHANNELS {
+        for (parent, handle, class) in [
+            (0x100, 0x1_0000 + n, 0xc36f),
+            (0x1_0000 + n, 0x2_0000 + n, 0xc3b5),
+        ] {
+            assert_eq!(
+                child(&mut server, &mut objects, root, parent, handle, class),
+                status::OK,
+                "{handle:#x}"
+            );
+        }
+    }
+    let total = server.resource_count() as u64;
+    let mut spaces = Spaces {
+        queries: core::cell::Cell::new(0),
+    };
+    PUSHES.with(|pushes| pushes.set(0));
+    let freed = server.free(&CALLER, root, 0x110, &mut spaces);
+    assert_eq!(freed.status, status::OK);
+    assert!(server.object(root, 0x110).is_none());
+    assert_eq!(PUSHES.with(|pushes| pushes.replace(0)), 1);
+    let queries = spaces.queries.get();
+    assert!(queries <= 2 * total, "{queries}");
+    assert_eq!(server.resource_count() as u64, total - 1);
+}
+
+/// Three device-parented channels depend on one error notifier, and each names its own
+/// RM-allocated group as the nested free of its destructor.
+struct Groups {
+    destroyed: Vec<u32>,
+}
+impl Objects for Groups {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, object: &ObjectRef) {
+        self.destroyed.push(object.handle);
+    }
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+    fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
+        object.handle == 0x121 && matches!(candidate.handle, 0x140..=0x142)
+    }
+    fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
+        matches!(object.handle, 0x140..=0x142).then_some(object.handle + 0x10)
+    }
+}
+
+/// Freeing the notifier invalidates the three channels (high-priority, so the post-pass puts
+/// them in handle order); every channel's group, with its context share, is freed after the
+/// list, in the order of the channels in the list.
+#[test]
+fn every_deferred_nested_free_runs_in_list_order() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    let mut tree = std::vec![(root, 0x100, 0x80), (0x100, 0x121, 0x3e)];
+    for n in 0..3 {
+        tree.push((0x100, 0x150 + n, 0xa06c));
+        tree.push((0x150 + n, 0x160 + n, 0x9067));
+        tree.push((0x100, 0x140 + n, 0xc36f));
+    }
+    for (parent, handle, class) in tree {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK,
+            "{handle:#x}"
+        );
+    }
+    let mut groups = Groups {
+        destroyed: Vec::new(),
+    };
+    let freed = server.free(&CALLER, root, 0x121, &mut groups);
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(
+        groups.destroyed,
+        [0x140, 0x141, 0x142, 0x121, 0x160, 0x150, 0x161, 0x151, 0x162, 0x152]
+    );
+    for handle in [0x121, 0x150, 0x151, 0x152, 0x160, 0x161, 0x162] {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+    for handle in [0x100, 0x140, 0x141, 0x142] {
+        assert!(server.object(root, handle).is_some(), "{handle:#x}");
+    }
 }
 
 #[test]
