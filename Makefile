@@ -9,6 +9,19 @@ modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules
+# The Rust blob reaches the module as a prebuilt object, so kernels whose build runs objtool
+# per object (RHEL 9 5.14) never register its return/retpoline sites (#678). Verify the module
+# and, only when it is short, annotate the blob with objtool and relink. objtool skips a module
+# whose tables already exist, so annotating a complete build would drop the C sites: check first.
+# make -n executes recipe lines that reference $(MAKE), so the repair must not run then.
+ifeq ($(findstring n,$(firstword -$(MAKEFLAGS))),)
+	@python3 $(ROOT)/tools/check_return_sites.py --ensure $(ROOT)/kernel-open/nvidia_rs.ko \
+		--object $(ROOT)/kernel-open/nvidia/nv-rust.o_binary \
+		--kernel-output $(realpath $(KERNEL_OUTPUT)) \
+		--rebuild "$(MAKE) -C $(realpath $(KERNEL_OUTPUT)) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open modules"
+else
+	@echo "check_return_sites: audit skipped under make -n"
+endif
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
