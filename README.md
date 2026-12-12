@@ -243,6 +243,8 @@ make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ### Install & Module Options
 Run `./install.sh` to install with `runtime_engines=1`, `pci_target=*`, and `BIND_DEV_NODES=1`. It extracts pre-GSP firmware packs, copies GSP blobs, writes `/etc/modprobe.d/nvdriver.conf` and udev rules, handles Secure Boot MOK signing, and on Volta `GV100` / Tesla V100 installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility (pass `SKIP_VOLTA_FOREVER=1` to skip). Any `MODPROBE_ARGS` you pass are saved to `/etc/modprobe.d/nvdriver.conf` so they persist across reboots. `./uninstall.sh` unloads the modules and removes the files the installer wrote (`REMOVE_FIRMWARE=1` also deletes `/lib/firmware/nvidia-rs`). If the stock `nvidia` module is loaded, the uninstaller leaves `nvidia-persistenced` running.
 
+For a targeted Ada GPU using the native GSP path, the installer stages missing R580 boot firmware before unloading drivers. If the 580.178.04 open-kernel object is outside the distro source tree, set `GSP_RM_OBJECT=/path/to/kernel-open/nvidia/nv-kernel.o_binary`. Set `EXTRACT_FIRMWARE=0` to manage extracted firmware yourself.
+
 Or set options directly in `/etc/modprobe.d/nvdriver.conf`:
 
 ```text
