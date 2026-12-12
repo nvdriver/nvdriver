@@ -3785,7 +3785,9 @@ fn bus_info_lookup(
     let slot = gpu_id & 0xff;
     if let Some(caps) = link_caps {
         if cpu_rm_info::bus_info_needs_link_caps(idx) {
-            return cpu_rm_info::bus_info(idx, caps);
+            if let Some(val) = cpu_rm_info::bus_info(idx, caps).filter(|&v| v != 0) {
+                return Some(val);
+            }
         }
     }
     Some(match idx {

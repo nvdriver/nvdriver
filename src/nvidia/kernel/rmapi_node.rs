@@ -2427,7 +2427,7 @@ fn refresh_live_pcie_link_caps(
     pci: *mut core::ffi::c_void,
 ) {
     let caps = crate::ga10x::Ga10xGpu::link_caps_for_pci(pci);
-    facts.pcie_link_caps = (caps.gpu != 0 || caps.gpu_ctrl_status != 0).then_some(caps);
+    facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
