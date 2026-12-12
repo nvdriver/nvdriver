@@ -11289,6 +11289,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
+            // GP100 counters have no verified hardware provider. Never report synthetic
+            // zero residency as evidence that hardware protections were not triggered.
+            CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS if gpu.is_gp100() => {
+                if params.len() < 1872 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
             }
@@ -11937,6 +11946,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             // 0x2080a080 `_nv058498rm` [A]: NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS (52 bytes).
+            // The GV100 compatibility reply below is not a live GP100 fault sample.
+            CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS if gpu.is_gp100() => {
+                if params.len() < 52 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
             CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS => {
                 crate::rmapi::nvml_ctrl::perf_current_clocks_throttle_reasons(params)
             }
