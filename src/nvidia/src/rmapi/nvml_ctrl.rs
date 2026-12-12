@@ -2797,8 +2797,14 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
             continue;
         }
         let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-        if dptr >= PROM_BYTES || size > PROM_BYTES - dptr || size < VOLT_DEV_SLOT + 4 {
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if size > PROM_BYTES - dptr || size < VOLT_DEV_SLOT + 4 {
             continue;
         }
         let raw_ptr = prom_u32(&mut rd32, dptr + VOLT_DEV_SLOT);
