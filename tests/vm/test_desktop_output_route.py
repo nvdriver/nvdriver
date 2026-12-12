@@ -81,7 +81,7 @@ static int mock_ioctl(int fd, unsigned long op, ...) {
 int main(void) {
     for (active_encoder = 0; active_encoder < 2; active_encoder++) {
         struct smoke_result result = {0};
-        assert(check_resources_and_connector(-1, &result));
+        assert(check_resources_and_connector(-1, &result, NULL));
         assert(result.resources && result.connector && result.count_modes == 80);
         assert(result.first_connector_id == 55 && result.first_crtc_id == 79);
         assert(result.first_mode.hdisplay == 1920);
@@ -91,7 +91,7 @@ int main(void) {
     }
     all_disconnected = 1;
     struct smoke_result empty = {0};
-    assert(!check_resources_and_connector(-1, &empty));
+    assert(!check_resources_and_connector(-1, &empty, NULL));
     assert(empty.resources && !empty.connector && empty.first_crtc_id == 41);
 }
 '''

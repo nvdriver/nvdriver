@@ -45,18 +45,194 @@ check_log_absent() {
     ! grep -qE -- "${pattern}" <<<"${out}"
 }
 
+NV_CARD=""
+NV_CARD_DEV=""
+NV_RENDER_NODE=""
+NV_PCI_DRIVER=""
+
+discover_nvidia_drm() {
+    local card base vendor drv
+    local fallback_card="" fallback_drv=""
+    for card in /sys/class/drm/card*; do
+        [ -e "${card}" ] || continue
+        base="$(basename "${card}")"
+        case "${base}" in
+            card*[!0-9]*) continue ;;
+        esac
+        [ -r "${card}/device/vendor" ] || continue
+        vendor="$(tr -d '[:space:]' < "${card}/device/vendor" 2>/dev/null || true)"
+        [ "${vendor}" = "0x10de" ] || continue
+        drv=""
+        if [ -L "${card}/device/driver" ]; then
+            drv="$(basename "$(readlink -f "${card}/device/driver")")"
+        fi
+        if [ "${drv}" = "nvidia_rs" ] || [ "${drv}" = "nvidia" ]; then
+            NV_CARD="${base}"
+            NV_PCI_DRIVER="${drv}"
+            break
+        fi
+        if [ -z "${fallback_card}" ]; then
+            fallback_card="${base}"
+            fallback_drv="${drv}"
+        fi
+    done
+    if [ -z "${NV_CARD}" ] && [ -n "${fallback_card}" ]; then
+        NV_CARD="${fallback_card}"
+        NV_PCI_DRIVER="${fallback_drv}"
+    fi
+    if [ -z "${NV_CARD}" ]; then
+        echo "FAIL: no NVIDIA (0x10de) DRM card found under /sys/class/drm" >&2
+        return 1
+    fi
+
+    NV_CARD_DEV="$(readlink -f "/sys/class/drm/${NV_CARD}/device" 2>/dev/null || true)"
+    local rnode rbase rdev rvendor
+    for rnode in /sys/class/drm/renderD*; do
+        [ -e "${rnode}" ] || continue
+        rbase="$(basename "${rnode}")"
+        case "${rbase}" in
+            renderD*[!0-9]*) continue ;;
+        esac
+        if [ -n "${NV_CARD_DEV}" ] && [ -e "${rnode}/device" ]; then
+            rdev="$(readlink -f "${rnode}/device" 2>/dev/null || true)"
+            if [ "${rdev}" = "${NV_CARD_DEV}" ]; then
+                NV_RENDER_NODE="/dev/dri/${rbase}"
+                break
+            fi
+        fi
+    done
+    if [ -z "${NV_RENDER_NODE}" ] || [ ! -e "${NV_RENDER_NODE}" ]; then
+        echo "FAIL: no NVIDIA (0x10de) DRM render node matching ${NV_CARD} (${NV_CARD_DEV}) found" >&2
+        return 1
+    fi
+    return 0
+}
+
+lookup_pci_gpu_name() {
+    local dev_dir="$1"
+    local dev_id subven_id subdev_id bdf gen_rs name=""
+    [ -r "${dev_dir}/device" ] || return 1
+    dev_id="$(tr -d '[:space:]' < "${dev_dir}/device" 2>/dev/null || true)"
+    subven_id="$(tr -d '[:space:]' < "${dev_dir}/subsystem_vendor" 2>/dev/null || echo "0x0")"
+    subdev_id="$(tr -d '[:space:]' < "${dev_dir}/subsystem_device" 2>/dev/null || echo "0x0")"
+    bdf="$(basename "${dev_dir}")"
+    gen_rs="${REPO_ROOT}/src/nvidia/src/hardware/generated.rs"
+
+    if [ -r "${gen_rs}" ] && command -v python3 >/dev/null 2>&1; then
+        name="$(python3 - "${gen_rs}" "${dev_id}" "${subven_id}" "${subdev_id}" <<'PY' || true
+import re, sys
+path, dev_s, sven_s, sdev_s = sys.argv[1:5]
+dev = int(dev_s, 16)
+sven = int(sven_s, 16)
+sdev = int(sdev_s, 16)
+pat = re.compile(
+    r'Product\s*\{\s*device:\s*(0x[0-9a-fA-F]+),\s*'
+    r'subvendor:\s*(None|Some\((0x[0-9a-fA-F]+)\)),\s*'
+    r'subdevice:\s*(None|Some\((0x[0-9a-fA-F]+)\)),\s*'
+    r'name:\s*"([^"]+)"'
+)
+generic = None
+with open(path, encoding="utf-8") as f:
+    for line in f:
+        m = pat.search(line)
+        if not m:
+            continue
+        if int(m.group(1), 16) != dev:
+            continue
+        sv = int(m.group(3), 16) if m.group(3) else None
+        sd = int(m.group(5), 16) if m.group(5) else None
+        if sv is None and sd is None:
+            generic = m.group(6)
+        elif (sv is None or sv == sven) and (sd is None or sd == sdev):
+            print(m.group(6))
+            sys.exit(0)
+if generic:
+    print(generic)
+PY
+)"
+    fi
+
+    if [ -z "${name}" ] && [ -r "/proc/driver/nvidia/gpus/${bdf}/information" ]; then
+        local proc_model
+        proc_model="$(awk -F': *' '/^Model:/ {print $2; exit}' "/proc/driver/nvidia/gpus/${bdf}/information" 2>/dev/null || true)"
+        case "${proc_model}" in
+            ""|"NVIDIA GPU (0x"*) ;;
+            *) name="${proc_model}" ;;
+        esac
+    fi
+
+    if [ -z "${name}" ] && command -v lspci >/dev/null 2>&1; then
+        local lspci_line
+        lspci_line="$(lspci -s "${bdf}" 2>/dev/null | head -n 1 || true)"
+        if [[ "${lspci_line}" =~ \[([^\]]+)\] ]]; then
+            name="NVIDIA ${BASH_REMATCH[1]}"
+        fi
+    fi
+
+    [ -n "${name}" ] || return 1
+    printf '%s\n' "${name}"
+}
+
+resolve_expected_gpu_name() {
+    if [ -n "${EXPECT_GPU_NAME:-}" ]; then
+        return 0
+    fi
+    local card base drv nv_dev_dir=""
+    for card in /sys/class/drm/card*; do
+        [ -e "${card}" ] || continue
+        base="$(basename "${card}")"
+        case "${base}" in
+            card*[!0-9]*) continue ;;
+        esac
+        [ -L "${card}/device/driver" ] || continue
+        drv="$(basename "$(readlink -f "${card}/device/driver")")"
+        if [ "${drv}" = "nvidia_rs" ] || [ "${drv}" = "nvidia" ]; then
+            nv_dev_dir="$(readlink -f "${card}/device")"
+            break
+        fi
+    done
+    if [ -z "${nv_dev_dir}" ]; then
+        echo "FAIL: no DRM card under /sys/class/drm/*/device/driver bound to nvidia_rs/nvidia" >&2
+        return 1
+    fi
+    EXPECT_GPU_NAME="$(lookup_pci_gpu_name "${nv_dev_dir}")" || {
+        echo "FAIL: could not resolve GPU name for ${nv_dev_dir}; set EXPECT_GPU_NAME" >&2
+        return 1
+    }
+    return 0
+}
+
 run_gl_egl_gbm_probe() {
-    local out
-    out="$(timeout 15 "${PROBE}" /dev/dri/renderD128)" || return $?
+    local out gles_line
+    [ -n "${NV_RENDER_NODE:-}" ] && [ -e "${NV_RENDER_NODE}" ] || {
+        echo "error: NVIDIA DRM render node missing (${NV_RENDER_NODE:-unset})" >&2
+        return 1
+    }
+    out="$(timeout 15 "${PROBE}" "${NV_RENDER_NODE}" --only-gles)" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}"
+    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
+    gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
+    if [ -n "${gles_line}" ]; then
+        grep -qE '^gles_result=PASS ' <<<"${gles_line}" || return 1
+        if [ -n "${EXPECT_GPU_NAME:-}" ]; then
+            grep -qF -- "${EXPECT_GPU_NAME}" <<<"${gles_line}" || return 1
+        fi
+    fi
 }
 
 run_vulkan_probe() {
     local out
+    [ -n "${EXPECT_GPU_NAME:-}" ] || {
+        echo "error: EXPECT_GPU_NAME is empty; cannot validate Vulkan device" >&2
+        return 1
+    }
     out="$(timeout 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
-    grep -q 'NVIDIA GeForce RTX 3080 Ti' <<<"${out}"
+    grep -qF -- "${EXPECT_GPU_NAME}" <<<"${out}"
+}
+
+check_4k_connector() {
+    grep -q '3840x2160' "/sys/class/drm/${NV_CARD}"-*/modes 2>/dev/null
 }
 
 echo "=== 0. Machine safety pre-check ==="
@@ -78,13 +254,24 @@ cat /proc/cmdline
 lsmod | grep -E 'nvidia|drm' || true
 check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 
-echo "=== 2. Physical 4K DRM connectors ==="
-for c in /sys/class/drm/card0-*/status; do
+echo "=== 1b. NVIDIA DRM device & expected GPU lookup ==="
+if ! discover_nvidia_drm; then
+    echo "FAIL: nvidia_drm_device_not_found"
+    exit 1
+fi
+if ! resolve_expected_gpu_name; then
+    echo "FAIL: expect_gpu_name_unresolved"
+    exit 1
+fi
+echo "nvidia_drm_card=${NV_CARD} render_node=${NV_RENDER_NODE} driver=${NV_PCI_DRIVER:-unknown} expect_gpu_name=${EXPECT_GPU_NAME}"
+
+echo "=== 2. Physical 4K DRM connectors (${NV_CARD}) ==="
+for c in "/sys/class/drm/${NV_CARD}"-*/status; do
     [ -e "$c" ] || continue
     d="$(dirname "$c")"
     echo "  $(basename "$d"): $(cat "$c") modes=$(head -n 1 "$d/modes" 2>/dev/null || echo none)"
 done
-check "4k_connector_present" bash -c "grep -q '3840x2160' /sys/class/drm/card0-*/modes 2>/dev/null"
+check "4k_connector_present" check_4k_connector
 
 echo "=== 3. GDM / GNOME Shell / Wayland health ==="
 ps -eo pid,user,stat,comm | grep -E 'gdm|gnome-shell|Xwayland' || true
@@ -247,7 +434,7 @@ assert gl.glGetError() == 0
 
 echo "=== 5. Vulkan 1.4 enumeration ==="
 if command -v vulkaninfo >/dev/null 2>&1; then
-    check --gpu "vulkan_rtx_3080_ti" run_vulkan_probe
+    check --gpu "vulkan_gpu" run_vulkan_probe
 else
     echo "SKIP: vulkaninfo not installed"
 fi

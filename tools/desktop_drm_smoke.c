@@ -10,6 +10,7 @@
  *
  * Usage:
  *   desktop-drm-smoke [drm_card_path] [modeset_dev_path]
+ *   desktop-drm-smoke [--card <path>] [--connector <name>] [modeset_dev_path]
  */
 
 #include <drm/drm.h>
@@ -320,6 +321,7 @@ struct smoke_result {
 
 	char driver_name[64];
 	char modeset_path[64];
+	char connector_name[32];
 	uint32_t gpu_id;
 	uint32_t count_crtcs;
 	uint32_t count_connectors;
@@ -426,6 +428,39 @@ static int check_client_caps(int fd)
 	return 1;
 }
 
+static const char *drm_connector_type_str(uint32_t type)
+{
+	switch (type) {
+	case DRM_MODE_CONNECTOR_VGA:         return "VGA";
+	case DRM_MODE_CONNECTOR_DVII:        return "DVI-I";
+	case DRM_MODE_CONNECTOR_DVID:        return "DVI-D";
+	case DRM_MODE_CONNECTOR_DVIA:        return "DVI-A";
+	case DRM_MODE_CONNECTOR_Composite:   return "Composite";
+	case DRM_MODE_CONNECTOR_SVIDEO:      return "SVIDEO";
+	case DRM_MODE_CONNECTOR_LVDS:        return "LVDS";
+	case DRM_MODE_CONNECTOR_Component:   return "Component";
+	case DRM_MODE_CONNECTOR_9PinDIN:     return "DIN";
+	case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
+	case DRM_MODE_CONNECTOR_HDMIA:       return "HDMI-A";
+	case DRM_MODE_CONNECTOR_HDMIB:       return "HDMI-B";
+	case DRM_MODE_CONNECTOR_TV:          return "TV";
+	case DRM_MODE_CONNECTOR_eDP:         return "eDP";
+	case DRM_MODE_CONNECTOR_VIRTUAL:     return "Virtual";
+	case DRM_MODE_CONNECTOR_DSI:         return "DSI";
+	case DRM_MODE_CONNECTOR_DPI:         return "DPI";
+#ifdef DRM_MODE_CONNECTOR_WRITEBACK
+	case DRM_MODE_CONNECTOR_WRITEBACK:   return "Writeback";
+#endif
+#ifdef DRM_MODE_CONNECTOR_SPI
+	case DRM_MODE_CONNECTOR_SPI:         return "SPI";
+#endif
+#ifdef DRM_MODE_CONNECTOR_USB
+	case DRM_MODE_CONNECTOR_USB:         return "USB";
+#endif
+	default:                             return "Unknown";
+	}
+}
+
 static int pick_encoder_crtc(int fd, uint32_t encoder_id, const uint32_t *crtcs,
 			     uint32_t ncrtcs, struct smoke_result *r)
 {
@@ -452,15 +487,23 @@ static int pick_encoder_crtc(int fd, uint32_t encoder_id, const uint32_t *crtcs,
 }
 
 static int probe_output(int fd, uint32_t id, const uint32_t *crtcs,
-			uint32_t ncrtcs, struct smoke_result *r)
+			uint32_t ncrtcs, struct smoke_result *r,
+			const char *want_connector)
 {
 	struct drm_mode_get_connector conn = { .connector_id = id };
 	struct drm_mode_modeinfo *modes;
 	uint32_t *encoders, i, nmodes, nencoders;
+	char cname[32];
 	int found = 0;
 
 	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 ||
 	    conn.connection != 1 /* DRM_MODE_CONNECTED */ || !conn.count_modes)
+		return 0;
+	snprintf(cname, sizeof(cname), "%s-%u",
+		 drm_connector_type_str(conn.connector_type),
+		 conn.connector_type_id);
+	if (want_connector && want_connector[0] != '\0' &&
+	    strcmp(cname, want_connector) != 0)
 		return 0;
 	nmodes = conn.count_modes;
 	nencoders = conn.count_encoders;
@@ -489,6 +532,7 @@ static int probe_output(int fd, uint32_t id, const uint32_t *crtcs,
 		r->first_mode = modes[0];
 		r->count_modes = conn.count_modes;
 		r->connector = 1;
+		snprintf(r->connector_name, sizeof(r->connector_name), "%s", cname);
 	}
 out:
 	free(encoders);
@@ -496,7 +540,8 @@ out:
 	return found;
 }
 
-static int probe_output_routes(int fd, struct smoke_result *r)
+static int probe_output_routes(int fd, struct smoke_result *r,
+			       const char *want_connector)
 {
 	struct drm_mode_card_res res = { 0 };
 	uint32_t *crtcs, *conns, i;
@@ -530,19 +575,20 @@ static int probe_output_routes(int fd, struct smoke_result *r)
 	r->first_crtc_id = crtcs[0];
 	r->first_connector_id = conns[0];
 	for (i = 0; !found && i < res.count_connectors; i++)
-		found = probe_output(fd, conns[i], crtcs, res.count_crtcs, r);
+		found = probe_output(fd, conns[i], crtcs, res.count_crtcs, r, want_connector);
 out:
 	free(conns);
 	free(crtcs);
 	return found;
 }
 
-static int check_resources_and_connector(int fd, struct smoke_result *r)
+static int check_resources_and_connector(int fd, struct smoke_result *r,
+					 const char *want_connector)
 {
 	int attempt;
 
 	for (attempt = 0; attempt < 3; attempt++) {
-		int result = probe_output_routes(fd, r);
+		int result = probe_output_routes(fd, r, want_connector);
 
 		if (result != -EAGAIN)
 			return result;
@@ -2264,31 +2310,83 @@ out:
 
 int main(int argc, char **argv)
 {
-	const char *drm_path = (argc > 1 && argv[1][0] != '\0')
-				       ? argv[1]
-				       : "/dev/dri/card0";
-	const char *ms_override = (argc > 2 && argv[2][0] != '\0')
-					  ? argv[2]
-					  : NULL;
+	const char *drm_path = "/dev/dri/card0";
+	const char *ms_override = NULL;
+	const char *want_connector = NULL;
+	int card_explicit = 0;
+	int pos = 0;
+	int i;
 	struct smoke_result r;
 	int fd;
 	int passed;
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--card") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+				fprintf(stderr, "missing argument for --card\n");
+				return 2;
+			}
+			drm_path = argv[++i];
+			card_explicit = 1;
+		} else if (strncmp(argv[i], "--card=", 7) == 0) {
+			if (argv[i][7] == '\0') {
+				fprintf(stderr, "missing argument for --card\n");
+				return 2;
+			}
+			drm_path = argv[i] + 7;
+			card_explicit = 1;
+		} else if (strcmp(argv[i], "--connector") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+				fprintf(stderr, "missing argument for --connector\n");
+				return 2;
+			}
+			want_connector = argv[++i];
+		} else if (strncmp(argv[i], "--connector=", 12) == 0) {
+			if (argv[i][12] == '\0') {
+				fprintf(stderr, "missing argument for --connector\n");
+				return 2;
+			}
+			want_connector = argv[i] + 12;
+		} else if (argv[i][0] == '-') {
+			fprintf(stderr, "unknown option: %s\n", argv[i]);
+			return 2;
+		} else if (pos == 0) {
+			if (argv[i][0] != '\0') {
+				if (card_explicit)
+					ms_override = argv[i];
+				else
+					drm_path = argv[i];
+			}
+			pos++;
+		} else if (pos == 1 && !card_explicit) {
+			if (argv[i][0] != '\0')
+				ms_override = argv[i];
+			pos++;
+		} else {
+			fprintf(stderr, "unexpected argument: %s\n", argv[i]);
+			return 2;
+		}
+	}
 
 	memset(&r, 0, sizeof(r));
 
 	fd = open(drm_path, O_RDWR | O_CLOEXEC);
 	if (fd >= 0) {
+		int conn_ok;
+
 		r.open_drm = 1;
 		r.version = check_version(fd, &r);
 		r.client_caps = check_client_caps(fd);
-		(void)check_resources_and_connector(fd, &r);
+		conn_ok = check_resources_and_connector(fd, &r, want_connector);
 		r.dumb_fb = check_dumb_fb(fd);
 		r.dev_info = check_dev_info(fd, &r);
 		r.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);
 		(void)check_gem_nvkms_prime_and_semsurf(fd, &r);
 		r.gem_usermem = check_gem_usermem(fd);
-		r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
-		r.crtc_crc32 = check_crtc_crc32(fd, &r);
+		if (conn_ok) {
+			r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
+			r.crtc_crc32 = check_crtc_crc32(fd, &r);
+		}
 		r.unique_id = check_unique_id(fd, drm_path, &r);
 		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
 		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
@@ -2328,6 +2426,8 @@ int main(int argc, char **argv)
 	print_json_escaped(r.driver_name);
 	printf(", \"modeset_path\": ");
 	print_json_escaped(r.modeset_path);
+	printf(", \"connector_name\": ");
+	print_json_escaped(r.connector_name);
 	printf(", \"gpu_id\": %u"
 	       ", \"counts\": {\"crtcs\": %u, \"connectors\": %u, \"encoders\": %u, \"modes\": %u}"
 	       ", \"dpy_id\": %u"
