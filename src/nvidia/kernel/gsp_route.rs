@@ -7316,6 +7316,11 @@ fn free_client(
     #[cfg(test)]
     run_test_close_hook(client, true);
     let mut status = 0u32;
+    // A mixed result must not keep the scheduler records of the GPUs that did confirm the free: their
+    // root mirror is already dropped, so no retry will ever come back for them, and the records would
+    // sit there for the life of the driver.
+    let mut cleared = [0u32; 8];
+    let mut ncleared = 0;
     for &gpu in authorized {
         if let Some(g) = ga10x::get(gpu) {
             g.clear_nvenc_overflow_client(client);
@@ -7339,6 +7344,10 @@ fn free_client(
                 objs::client_free(g, client);
                 // GSP-RM accepted the free: the root mirror is dead state now.
                 drop_client(gpu, client);
+                if ncleared < cleared.len() {
+                    cleared[ncleared] = gpu;
+                    ncleared += 1;
+                }
             } else if status == 0 {
                 // Keep the root mirror so the caller's retry re-issues rm_free instead of finding an
                 // empty table and reporting success.  A later failing GPU keeps the mirror too, but
@@ -7353,12 +7362,16 @@ fn free_client(
                 status = ST_INVALID_STATE;
             }
             drop_client(gpu, client);
+            if ncleared < cleared.len() {
+                cleared[ncleared] = gpu;
+                ncleared += 1;
+            }
         }
     }
-    if status == 0 {
+    if ncleared > 0 {
         // Scoped like the firmware free above: a handle another session reuses on another GPU keeps
-        // its scheduler records.
-        gpu_nice.remove_client_scoped(client, Some(authorized));
+        // its scheduler records, and a GPU whose free was refused keeps them for the retry.
+        gpu_nice.remove_client_scoped(client, Some(&cleared[..ncleared]));
     }
     status
 }

@@ -2070,6 +2070,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			    !dev->disp_bar0) {
 				pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
 					gpu_id);
+				/* The front-end mapping is separate and may have come
+				 * up while the user area did not; nothing else owns it
+				 * once the device is dropped here. */
+				if (dev->disp_fe) {
+					iounmap(dev->disp_fe);
+					dev->disp_fe = NULL;
+				}
 				kfree(dev->session_retention);
 				kfree(dev);
 				mutex_unlock(&nv_rs_kms_open_lock);

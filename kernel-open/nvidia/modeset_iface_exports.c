@@ -336,31 +336,68 @@ static unsigned int nv_rs_retained_dma_count;
  * must not go back to the allocator.  Recorded per GPU id, next to the list it judges. */
 #define NV_RS_MODESET_QUIESCED_GPUS NV_RS_KMS_MAX_GPUS
 
-static unsigned int nv_rs_dma_unquiesced_gpu[NV_RS_MODESET_QUIESCED_GPUS];
+/* The verdict is asked for, never assumed.  A parked buffer goes back to the allocator only when the
+ * teardown of its GPU recorded that the firmware was confirmed stopped; a GPU nobody recorded, a GPU
+ * recorded as still able to write and a verdict that was never stored all have the same answer, and it
+ * is the safe one.  Entries are matched by id across the whole table before a free slot is taken, so a
+ * verdict for one GPU can be neither overwritten by another's nor left behind in a later slot by an
+ * empty one in front of it. */
+enum nv_rs_dma_gpu_state {
+	NV_RS_DMA_GPU_SLOT_FREE = 0,
+	NV_RS_DMA_GPU_QUIESCED,
+	NV_RS_DMA_GPU_MAY_WRITE,
+};
+
+struct nv_rs_dma_gpu_verdict {
+	u32 gpu_id;
+	enum nv_rs_dma_gpu_state state;
+};
+
+static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
+static DEFINE_MUTEX(nv_rs_dma_gpu_lock);
 
 void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 {
+	enum nv_rs_dma_gpu_state state = quiesced ? NV_RS_DMA_GPU_QUIESCED :
+						    NV_RS_DMA_GPU_MAY_WRITE;
+	struct nv_rs_dma_gpu_verdict *free_slot = NULL;
 	unsigned int i;
 
+	mutex_lock(&nv_rs_dma_gpu_lock);
 	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
-		if (nv_rs_dma_unquiesced_gpu[i] != 0 && nv_rs_dma_unquiesced_gpu[i] != gpu_id)
-			continue;
-		if (!quiesced)
-			nv_rs_dma_unquiesced_gpu[i] = gpu_id;
-		else if (nv_rs_dma_unquiesced_gpu[i] == gpu_id)
-			nv_rs_dma_unquiesced_gpu[i] = 0;
-		return;
+		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
+
+		if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id) {
+			v->state = state;
+			mutex_unlock(&nv_rs_dma_gpu_lock);
+			return;
+		}
+		if (v->state == NV_RS_DMA_GPU_SLOT_FREE && !free_slot)
+			free_slot = v;
 	}
+	if (free_slot) {
+		free_slot->gpu_id = gpu_id;
+		free_slot->state = state;
+	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
 }
 
-static bool nv_rs_dma_gpu_may_write(u32 gpu_id)
+static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
 {
 	unsigned int i;
 
+	mutex_lock(&nv_rs_dma_gpu_lock);
 	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
-		if (nv_rs_dma_unquiesced_gpu[i] == gpu_id)
-			return true;
+		const struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
+
+		if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id) {
+			bool quiesced = v->state == NV_RS_DMA_GPU_QUIESCED;
+
+			mutex_unlock(&nv_rs_dma_gpu_lock);
+			return quiesced;
+		}
 	}
+	mutex_unlock(&nv_rs_dma_gpu_lock);
 	return false;
 }
 
@@ -697,12 +734,14 @@ void nv_rs_modeset_dma_drain(void)
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
-		/* A GPU whose teardown never confirmed that the firmware stopped is still allowed to
-		 * write through the ctxdma that binds its parked buffers.  Returning them to the
-		 * allocator would hand that memory to whoever allocates next while the device can
-		 * still reach it, so the descriptor and the buffer stay allocated: an unrecoverable
-		 * leak is the smaller fault.  The module is leaving, so nothing can retry them. */
-		if (nv_rs_dma_gpu_may_write(r->gpu_id)) {
+		/* A parked buffer is released only when the teardown of its GPU recorded that the
+		 * firmware was confirmed stopped.  Anything else -- a GPU recorded as still able to
+		 * write, a GPU nobody recorded, a verdict that could not be stored -- leaves it
+		 * allocated: returning it to the allocator would hand that memory to whoever allocates
+		 * next while the device may still reach it through the ctxdma that binds it, and an
+		 * unrecoverable leak is the smaller fault.  The module is leaving, so nothing can
+		 * retry them. */
+		if (!nv_rs_dma_gpu_quiesced(r->gpu_id)) {
 			kept++;
 			continue;
 		}
