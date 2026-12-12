@@ -57,7 +57,7 @@ class ModelLoadTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=10, env=env)
 
     def mock_runtime(self, help_flags="--fit --fit-target --cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
-                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True):
+                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True, needs_trace=False):
         memory = "CUDA0" if cuda else "CUDA_Host"
         self.binary.write_text(f"""#!/usr/bin/env python3
 import os, sys
@@ -104,7 +104,8 @@ if '--prompt-cache' in sys.argv:
         sys.exit(1)
 if 'FIXTURE_CHANGE_DURING_RUN' in os.environ:
     Path(os.environ['FIXTURE_CHANGE_DURING_RUN']).write_bytes(b'changed model')
-print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
+if not {needs_trace} or ('--verbosity' in sys.argv and sys.argv[sys.argv.index('--verbosity') + 1] == '4'):
+    print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
 print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
 """)
         self.binary.chmod(0o700)
@@ -207,6 +208,22 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertEqual(data["cuda_model_mib"], {"CUDA0": 12.5})
         self.assertEqual(data["runtime_load_ms"], 42.5)
         self.assertIn("--n-cpu-moe", data["placement"]["command"])
+
+    def test_runtime_hides_model_buffers_at_default_verbosity(self):
+        self.mock_runtime(help_flags="--fit --n-cpu-moe --verbosity N --verbose", needs_trace=True)
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["cuda_model_mib"], {"CUDA0": 12.5})
+        self.assertNotIn("--verbose", data["placement"]["command"])
+
+    def test_runtime_without_verbosity_option_keeps_original_command(self):
+        self.mock_runtime(help_flags="--fit --n-cpu-moe --verbose-prompt")
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        command = json.loads(result.stdout)["placement"]["command"]
+        self.assertNotIn("--verbosity", command)
+        self.assertNotIn("--verbose", command)
 
     def test_runtime_must_support_requested_options_and_use_cuda(self):
         self.mock_runtime(help_flags="--cpu-moe", cuda=False)
