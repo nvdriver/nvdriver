@@ -11277,6 +11277,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
             }
+            // GP100: 0x20808542 is answered by RM's controller event provider
+            // (`_nv058392rm`); with the PMU RTOS off there is no duration source. The
+            // canned zero reply would make NVML fields 270/271 read as "not active",
+            // which is indistinguishable from an unavailable event. Report unavailable
+            // instead of synthesizing a clean protection history.
+            CMD_THERMAL_EVENT_STATS if gpu.is_gp100() => {
+                if params.len() < 504 {
+                    status::INVALID_PARAM_STRUCT
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => crate::rmapi::nvml_ctrl::thermal_event_temp(params),
             // GP100: stock's clock domain list and the tables NVML reads by its order (the

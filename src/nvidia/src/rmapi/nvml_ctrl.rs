@@ -1490,6 +1490,9 @@ pub fn thermal_channel_info_gp100(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x20808542 `_nv058650rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` / event stats, 504 bytes).
+/// The canned GV100 reply is for non-GP100 chips only: GP100 gates this command to
+/// `NOT_SUPPORTED` because its durations come from RM's controller event provider and the
+/// PMU RTOS is off, so a zero would be indistinguishable from an unavailable event.
 #[inline(never)]
 pub fn thermal_event_stats(params: &mut [u8]) -> NvStatus {
     if params.len() < 504 {

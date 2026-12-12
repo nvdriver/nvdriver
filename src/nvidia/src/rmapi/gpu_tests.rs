@@ -22578,3 +22578,21 @@ fn gm107_graphics_caps_match_stock() {
     );
     assert_eq!(params[0x28], 1);
 }
+
+#[test]
+fn gp100_thermal_event_stats_require_a_live_provider() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let cmd = 0x2080_8542;
+    let mut params = std::vec![0xa5u8; 504];
+    // No PMU/RTOS event controller at rtos=0: do not report zero thermal or
+    // power-brake time as evidence that protections never triggered.
+    assert_eq!(p100.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+    assert_eq!(
+        p100.control(cmd, &mut std::vec![0xa5u8; 503]),
+        status::INVALID_ARGUMENT.0
+    );
+    let mut params = std::vec![0u8; 504];
+    assert_eq!(v100.control(cmd, &mut params), status::OK.0);
+    assert_eq!(word(&params, 0), 0x00cc_3404);
+}
