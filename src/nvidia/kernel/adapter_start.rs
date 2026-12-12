@@ -2386,6 +2386,37 @@ impl PascalFlushPage {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_legacy_ina3221(
+    lease: &GpuLease,
+    cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
+) -> Option<u32> {
+    use nv_rs_core::gpu::pmgr_i2c::{
+        ina3221_read_board_power, INA3221_DIE_ID_3221, INA3221_MFG_ID_TI,
+    };
+
+    let mut regs = unsafe { lease.lock_register_io() }.ok()?;
+    let reading = ina3221_read_board_power(
+        &mut regs,
+        u32::from(cfg.port),
+        cfg.addr_7bit,
+        [
+            u32::from(cfg.shunts_mohm[0]),
+            u32::from(cfg.shunts_mohm[1]),
+            u32::from(cfg.shunts_mohm[2]),
+        ],
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    )
+    .ok()?;
+    if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+        return None;
+    }
+    (5_000..=450_000)
+        .contains(&reading.total_mw)
+        .then_some(reading.total_mw)
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2690,7 +2721,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             )?;
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
+            let init_power_mw = legacy_ina3221.and_then(|cfg| poll_legacy_ina3221(lease, cfg));
+            if init_power_mw.is_none() {
+                legacy_ina3221 = None;
+            }
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
             loop {
@@ -2700,7 +2736,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         nv_rs_runtime_gr_reset_complete(pci, -95);
                         crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
-                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
+                    2 => {
+                        let hw_power_mw =
+                            legacy_ina3221.and_then(|cfg| poll_legacy_ina3221(lease, cfg));
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                    }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
                         if rc < 0 {
