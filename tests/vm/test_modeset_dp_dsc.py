@@ -954,6 +954,7 @@ int c_test_main(void) {
     assert(kms_train_dp_link_gsp(&dev, 0x2000U, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
                                  &m_4k144, 1269000000ULL, false, false, &plan));
     assert(mock_plan_calls == 2); /* Initial HBR3 plan + replan for trained HBR2 */
+    assert(mock_last_plan_bw == 0x14U && mock_last_plan_lanes == 4U);
     assert(plan.dsc_enabled == 1U && plan.link_bw == 0x14U && plan.lane_count == 4U);
     assert(plan.watermark == 26U);
     assert(plan.pps[0] == 0x52500000U && plan.pps[31] == 0x5250001fU);
@@ -2333,20 +2334,6 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
-static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
-    if (!list_empty(list)) {{
-        struct list_head *first = list->next, *last = list->prev, *at = head->next;
-        first->prev = head; head->next = first; last->next = at; at->prev = last;
-        INIT_LIST_HEAD(list);
-    }}
-}}
-static inline void list_splice_tail(struct list_head *list, struct list_head *head) {{
-    if (!list_empty(list)) {{
-        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
-        first->prev = at; at->next = first; last->next = head; head->prev = last;
-        INIT_LIST_HEAD(list);
-    }}
-}}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = container_of((head)->next, __typeof__(*pos), member); \\
@@ -3015,7 +3002,6 @@ typedef int64_t s64;
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
 static inline void INIT_LIST_HEAD(struct list_head *l) {{ l->next = l; l->prev = l; }}
-static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
@@ -3025,20 +3011,6 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
-static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
-    if (!list_empty(list)) {{
-        struct list_head *first = list->next, *last = list->prev, *at = head->next;
-        first->prev = head; head->next = first; last->next = at; at->prev = last;
-        INIT_LIST_HEAD(list);
-    }}
-}}
-static inline void list_splice_tail(struct list_head *list, struct list_head *head) {{
-    if (!list_empty(list)) {{
-        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
-        first->prev = at; at->next = first; last->next = head; head->prev = last;
-        INIT_LIST_HEAD(list);
-    }}
-}}
 #define container_of_var(ptr, var, member) ((typeof(var))((char *)(ptr) - ((char *)&(var)->member - (char *)(var))))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = (typeof(pos))((char *)((head)->next) - ((char *)&((typeof(pos))0)->member - (char *)0)); \\
@@ -3737,6 +3709,7 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
     assert(detach_kickoff_calls == 0U && link_train_calls == 0U);
+    assert(pwr_on_calls == 0U && pwr_off_calls == 0U);
 
     c.mode.pixel_clock_khz = 2147483U;
     mock_link_train_dsc = true;
