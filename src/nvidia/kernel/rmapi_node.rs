@@ -3267,6 +3267,13 @@ pub(crate) unsafe fn confirm_runtime_bar2_disabled(slot: usize) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn confirm_runtime_pmu_quiesced(gpu_id: u32, pci: *mut core::ffi::c_void) {
+    unsafe {
+        with_runtime_bar1_engines(|engines| engines.confirm_pmu_quiesced(gpu_id, pci));
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_runtime_ce_restore_pending(slot: usize) {
     unsafe { with_runtime_bar1_engines(|engines| engines.mark_runtime_ce_restore_pending(slot)) };
 }

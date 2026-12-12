@@ -972,9 +972,10 @@ pub struct LiveEngine {
     /// Bitmask of GV100 peer IDs (`0..8`) whose HSHUB NVLink -> PCIe clear has not yet been
     /// confirmed; reserved from free-slot allocation until a retry verifies PCIe routing.
     pub hshub_clear_pending_mask: u8,
-    /// Latched when `nv_rs_runtime_request_hshub_update` times out (`-ETIMEDOUT`) while the
-    /// parked worker may still execute the stale HSHUB write later; suppresses direct apply/clear
-    /// confirmation and further worker requests until `deactivate()` retires that worker loop.
+    /// Latched when `nv_rs_runtime_request_hshub_update` returns an ambiguous/timeout status
+    /// (`-EIO` / `-ETIMEDOUT`) while a PMU command or parked worker may still execute the stale
+    /// HSHUB write later; suppresses direct apply/clear confirmation and further worker requests
+    /// until PMU quiescence is confirmed (`confirm_pmu_quiesced`) or PCI removal retires the slot.
     pub hshub_worker_timed_out: bool,
     /// GV100 NVLink 2.0 MINION ready flag, one-time PHY/PLL init flag, discovered link mask,
     /// per-session monotonic epoch, stop/in-flight training gates, and per-link peer topology.
@@ -5355,6 +5356,7 @@ impl LiveEngine {
         }
         if self.gpu_id != 0 && self.gpu_id != gpu_id {
             self.hshub_clear_pending_mask = 0;
+            self.hshub_worker_timed_out = false;
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -5412,7 +5414,6 @@ impl LiveEngine {
         self.nvlink_stopping = false;
         self.nvlink_train_in_flight = 0;
         self.nvlink_epoch = 0;
-        self.hshub_worker_timed_out = false;
         // VRAM window is reset below; previously allocated scrubber backing and pending
         // scheduling masks belong to the prior activation and must not be reused.
         self.scrub_ce = ScrubCeState::empty();
@@ -7163,11 +7164,15 @@ impl LiveEngine {
         clean
     }
 
+    fn has_pending_hshub_state(&self) -> bool {
+        self.hshub_clear_pending_mask != 0 || self.hshub_worker_timed_out
+    }
+
     fn available(&self) -> bool {
         !self.active
             && !self.runtime_bar1_reserved
             && !self.has_retirement_work()
-            && self.hshub_clear_pending_mask == 0
+            && !self.has_pending_hshub_state()
     }
 
     fn has_retirement_work(&self) -> bool {
@@ -7518,9 +7523,8 @@ impl LiveEngine {
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
         // `self.bound_irq_handle == raw`).
-        // The parked runtime worker loop has exited before `deactivate()` runs, so any prior
-        // timed-out `runtime_hshub_req` can no longer mutate hardware.
-        self.hshub_worker_timed_out = false;
+        // Do NOT clear `hshub_worker_timed_out` here: `deactivate()` runs before PMU unload, so a
+        // timed-out PMU HSHUB command may still execute in firmware until `confirm_pmu_quiesced`.
         for peer_id in 0..8usize {
             let slot = self.p2p_peers[peer_id];
             let clear_pending = (self.hshub_clear_pending_mask & (1u8 << peer_id)) != 0;
@@ -7696,7 +7700,7 @@ impl LiveEngine {
         self.last_map_touched_ptes = false;
         if !self.runtime_bar1_reserved
             && !self.has_retirement_work()
-            && self.hshub_clear_pending_mask == 0
+            && !self.has_pending_hshub_state()
         {
             self.gpu_id = 0;
         }
@@ -10984,7 +10988,7 @@ impl LiveEnginePool {
             .engines
             .iter()
             .position(|e| {
-                (e.active || e.runtime_bar1_reserved || e.hshub_clear_pending_mask != 0)
+                (e.active || e.runtime_bar1_reserved || e.has_pending_hshub_state())
                     && e.gpu_id == gpu_id
             })
             .or_else(|| self.engines.iter().position(LiveEngine::available))
@@ -11178,7 +11182,7 @@ impl LiveEnginePool {
             .position(|engine| {
                 engine.gpu_id == gpu_id
                     && ((engine.active && engine.pci_generation == generation)
-                        || (engine.hshub_clear_pending_mask != 0 && !engine.runtime_bar1_reserved))
+                        || (engine.has_pending_hshub_state() && !engine.runtime_bar1_reserved))
             })
             .or_else(|| self.engines.iter().position(LiveEngine::available))
             .ok_or(-28)?;
@@ -11198,11 +11202,37 @@ impl LiveEnginePool {
         let engine = &mut self.engines[slot];
         engine.deferred_bar1 = deferred;
         engine.runtime_bar1_reserved = false;
-        if !engine.active
-            && !engine.has_retirement_work()
-            && engine.hshub_clear_pending_mask == 0
-        {
+        if !engine.active && !engine.has_retirement_work() && !engine.has_pending_hshub_state() {
             engine.gpu_id = 0;
+        }
+    }
+
+    /// Called once PMU detach or reset confirms the PMU Falcon is quiescent on `gpu_id`: clears
+    /// any latched `hshub_worker_timed_out` state (no delayed PMU HSHUB command can run anymore),
+    /// retries pending HSHUB clears via checked direct BAR0, and releases `gpu_id` if no state
+    /// remains pending.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn confirm_pmu_quiesced(&mut self, gpu_id: u32, pci: *mut c_void) {
+        if gpu_id == 0 || gpu_id == u32::MAX {
+            return;
+        }
+        for engine in self.engines.iter_mut() {
+            if engine.gpu_id != gpu_id || engine.active || !engine.has_pending_hshub_state() {
+                continue;
+            }
+            engine.hshub_worker_timed_out = false;
+            if engine.hshub_clear_pending_mask != 0 && !pci.is_null() {
+                engine.pci = pci;
+                Self::retry_pending_hshub_clears(engine);
+                engine.pci = core::ptr::null_mut();
+            }
+            if !engine.runtime_bar1_reserved
+                && !engine.has_retirement_work()
+                && !engine.has_pending_hshub_state()
+            {
+                engine.gpu_id = 0;
+            }
         }
     }
 
@@ -11274,7 +11304,7 @@ impl LiveEnginePool {
                     engine.gpu_id = gpu_id;
                     engine.deferred_bar1 = Some(bar1);
                     clean = false;
-                } else if engine.hshub_clear_pending_mask == 0 {
+                } else if !engine.has_pending_hshub_state() {
                     engine.gpu_id = 0;
                 }
             } else {
@@ -11283,7 +11313,7 @@ impl LiveEnginePool {
                 if retired
                     && !engine.active
                     && !engine.has_retirement_work()
-                    && engine.hshub_clear_pending_mask == 0
+                    && !engine.has_pending_hshub_state()
                 {
                     engine.gpu_id = 0;
                 }
@@ -25116,19 +25146,43 @@ mod tests {
         pool.teardown_p2p_mailbox(97, 99);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
 
-        // Case 5: `deactivate()`, `complete_runtime_bar1()`, and the next ordinary open
-        // (`reserve_runtime_bar1()` -> `activate()`) must retire `hshub_worker_timed_out`,
-        // preserve unconfirmed `hshub_clear_pending_mask` bits on the same slot without leaking
-        // slots across repeated failed clears, and release `gpu_id` once a checked clear confirms
-        // PCIe routing.
+        // Case 5: Delayed PMU command across worker shutdown:
+        //   (a) `deactivate()` + `complete_runtime_bar1()` run BEFORE PMU unload -> MUST keep
+        //       `hshub_worker_timed_out` latched and `hshub_clear_pending_mask` non-zero even when
+        //       BAR0 currently reads PCIe, so a delayed firmware HSHUB write arriving after worker
+        //       shutdown cannot corrupt a prematurely released peer ID.
+        //   (b) Once `confirm_pmu_quiesced()` confirms PMU is stopped, `hshub_worker_timed_out`
+        //       clears; if BAR0 (`HSHUB_CONFIG6`) still faults, `hshub_clear_pending_mask` stays
+        //       preserved on slot 0 across `reserve_runtime_bar1()` -> `activate()` without
+        //       leaking slots; once BAR0 recovers and PMU quiescence runs again, the delayed
+        //       NVLink route is cleared back to PCIe and slot 0 is released cleanly.
         mock.with(|m| {
             m.fecs_golden_ok = true;
             m.hshub_update_rc = None;
-            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), u32::MAX);
+            m.extra_regs
+                .insert(u64::from(nvl::HSHUB_CONFIG0), nvl::HSHUB_CONFIG0_ALL_PCIE);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), 0);
         });
         pool.engines[0].runtime_bar1_reserved = true;
         let _ = pool.engines[0].deactivate();
         pool.complete_runtime_bar1(0, None);
+        // Worker loop exited, PMU NOT yet confirmed quiescent -> latch & reservation MUST remain.
+        assert!(pool.engines[0].hshub_worker_timed_out);
+        assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
+        assert_eq!(pool.engines[0].gpu_id, 97);
+        assert!(!pool.engines[0].available());
+
+        // Simulate the delayed PMU HSHUB command landing in firmware AFTER `deactivate()` returned
+        // (switching peer 0 back to NVLink) while `HSHUB_CONFIG6` faults during the first PMU
+        // quiescence check: `confirm_pmu_quiesced()` clears `hshub_worker_timed_out`, keeps peer 0
+        // reserved, and preserves slot 0 across repeated opens without leaking slots.
+        mock.with(|m| {
+            m.extra_regs
+                .insert(u64::from(nvl::HSHUB_CONFIG0), 0xfffe_0000);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG1), 0x01);
+            m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), u32::MAX);
+        });
+        pool.confirm_pmu_quiesced(97, mock.pci());
         assert!(!pool.engines[0].hshub_worker_timed_out);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
         assert_eq!(pool.engines[0].gpu_id, 97);
@@ -25165,19 +25219,30 @@ mod tests {
                 // Failed clear on teardown + `complete_runtime_bar1` keeps slot 0 bound for reuse.
                 let _ = pool.engines[0].deactivate();
                 pool.complete_runtime_bar1(0, None);
+                pool.confirm_pmu_quiesced(97, mock.pci());
                 assert_eq!(pool.engines[0].hshub_clear_pending_mask, 1u8 << 0);
                 assert_eq!(pool.engines[0].gpu_id, 97);
                 assert!(!pool.engines[0].available());
             }
         }
-        // Once `HSHUB_CONFIG6` recovers, `deactivate()` + `complete_runtime_bar1()` confirms PCIe
-        // routing and releases slot 0 cleanly.
+        // Once `HSHUB_CONFIG6` recovers, `deactivate()` + `complete_runtime_bar1()` +
+        // `confirm_pmu_quiesced()` clears the delayed NVLink route back to PCIe and releases slot 0.
         mock.with(|m| {
             m.extra_regs.insert(u64::from(nvl::HSHUB_CONFIG6), 0);
         });
         let _ = pool.engines[0].deactivate();
         pool.complete_runtime_bar1(0, None);
+        pool.confirm_pmu_quiesced(97, mock.pci());
+        assert!(!pool.engines[0].hshub_worker_timed_out);
         assert_eq!(pool.engines[0].hshub_clear_pending_mask, 0);
+        assert_eq!(
+            mock.with(|m| m.extra_regs.get(&u64::from(nvl::HSHUB_CONFIG0)).copied()),
+            Some(nvl::HSHUB_CONFIG0_ALL_PCIE)
+        );
+        assert_eq!(
+            mock.with(|m| m.extra_regs.get(&u64::from(nvl::HSHUB_CONFIG1)).copied()),
+            Some(0)
+        );
         assert_eq!(pool.engines[0].gpu_id, 0);
         assert!(pool.engines[0].available());
 

@@ -1961,6 +1961,13 @@ impl WhileLoaded for Inner<'_> {
                 },
             );
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if pmu_stopped {
+            let pci = io.registers.pci_token();
+            unsafe {
+                crate::rmapi_node::confirm_runtime_pmu_quiesced(nv_rs_pci_gpu_id(pci), pci);
+            }
+        }
         let cleaned = {
             let mut parts = Parts {
                 notes: Notes(notes.0),
