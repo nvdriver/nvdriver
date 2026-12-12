@@ -402,10 +402,26 @@ configuration, VDPAU and one Vulkan client (`libplacebo`).
 
 A controlled A/B of two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one
 GTX 750 Ti at its boot clock. This is not a comparison with the stock driver. With big pages, sparse reads at 4 KiB
-stride are about 96× to 154× faster (medians of 5 samples). At 128 KiB stride the gain is about 148× over 1 GiB but
-only about 1.6× over 64 MiB. Contiguous reads and compute are unchanged. A stock run at stock's own (higher) clocks is included as
+stride are about 96× to 154× faster (medians of 5 samples). At 128 KiB stride the gain is about 148× over 1 GiB.
+(The report's "about 1.6×" over 64 MiB is not established as a big-page effect: that measurement was dominated
+by per-launch overhead, and why the two values differed is not known. See the
+[stride-sweep report](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md), which maps 139 span and stride pairs on the same
+card.) Contiguous reads and compute are unchanged. A stock run at stock's own (higher) clocks is included as
 an unmatched reference: its sparse-read rates are in the big-page regime. llama.cpp generation is
 about 15% faster in single runs, with identical greedy output. There were no faults in either arm.
+
+### GeForce GTX 750 Ti (GM107), 128 KiB big pages: sparse-read sweep — [full report](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md)
+
+**64× to 232× higher sparse-read throughput in 55 of 139 tested span and stride combinations, with matched measured
+SM clocks.**
+
+[![Speedup of the build with 128 KiB big pages over the build without, by allocation span and access stride, GTX 750 Ti](docs/assets/gm107-750ti-stride-sweep-speedup.png)](docs/FIELD-REPORT-gm107-750ti-stride-sweep.md)
+
+Two nvdriver builds that differ only in SAFry76's 128 KiB big-page commit (`44b9f43b`), on one GTX 750 Ti, both at
+a measured SM clock of 404.5 MHz. The 55 combinations are those with a span of 64 MiB or more and 1,024 or more
+distinct addresses per launch. Outside them, from 32 MiB up, the two builds agree within 4.5 %. Every repetition
+is checksum-verified. This is sparse-read throughput in that region; it is not a general memory-performance figure
+and not a comparison with the stock driver.
 
 ### GeForce RTX 4090 (AD102, 24 GB), Linux 7.3.6 (`620.85.02` Parity & Ada `D2b-v5`) — [full report](docs/FIELD-REPORT-rtx-4090-ad102-620-parity.md)
 
@@ -465,6 +481,18 @@ zero flip failures. Still open: pageable H2D/D2H throughput (`11.66`/`7.17` vs `
 - **Multi-arch silicon validation:** Physical silicon parity is verified on Tesla V100 (`GV100`), and live bring-up/CUDA is verified on 6× Quadro GV100 32GB (`GV100` `0x1dba`, alongside 2× Tesla V100-PCIE-16GB in an 8-GPU host), 2× RTX 5060 Ti (`GB206`), RTX 4090 (`AD102`), RTX 4060 (`AD107`), RTX 3090 / RTX 3080 Ti / RTX A4500 (`GA102`/`GA102GL`), RTX 3080 Ti Laptop (`GA103`), RTX 3050 / 3050 Ti Laptop (`GA107M`), RTX 2060 (`TU106`), and CMP 100-210 (`GV100` `0x1df4`). Other Maxwell through Rubin dies have HALs and GSP-RM paths verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`) and are going through community hardware bring-up.
 - **GV100 dynamic V/F above boot-voltage cap:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V` on Tesla V100 `duty=0x43`, `~0.67–0.69 V` on Quadro GV100 `duty=0x3b..0x3f`) for `1425–1530 MHz` across all bins needs the full PMU `VFE` + `THERM` + `CLK` + `VOLT` bring-up. Until then, `nvidia_rs.ko` caps GPC to `1290 MHz` on Tesla V100 (`duty >= 0x43`) and conservatively derates all four NAFLL domains (`XBAR`/`NVD`/`SYS`/`GPC`) on lower-voltage boot rails (`930–1110 MHz` on Quadro GV100 `0x3b..0x3f`) whenever voltage scaling is inactive.
 - **Discrete PCIe GPUs first (`x86_64` and `arm64`):** `Jetson AGX Xavier (T194 / GV11B)` offline SoC bring-up is wired (`#385`, `#468`, `#469`, `#470`); `Jetson Orin` and `Thor` are not supported yet.
+
+---
+
+## Maintainers
+
+- **Eric Hartford (QuixiAI)** — founder
+- **Chris Or**
+- **Joshua Dorst**
+- **Mike Biggerstaff**
+- **Alexandre N**
+- **LIghtJUNction**
+- **Dino Vitale**
 
 ---
 
