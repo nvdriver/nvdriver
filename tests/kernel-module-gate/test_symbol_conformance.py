@@ -68,7 +68,7 @@ class TestSymbolConformance(unittest.TestCase):
         with mock.patch.dict("os.environ", {stock_abi.ENV: "620.73.04"}, clear=True):
             self.assertEqual(stock_abi.target_abi(None), "620.73.04")
             self.assertEqual(stock_abi.target_abi("580"), "580")
-        for bad in ("570", "620.x", "abc", "6200"):
+        for bad in ("570", "620.x", "abc", "6200", "620.73", "620.73.04.1"):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 stock_abi.target_abi(bad)
 

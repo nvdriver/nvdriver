@@ -19,8 +19,13 @@ def target_abi(arg: str | None) -> str | None:
     value = (arg or os.environ.get(ENV) or "").strip()
     if not value:
         return None
-    major = value.split(".")[0]
-    if major not in UVM_SYMBOL_COUNT or not all(p.isdigit() for p in value.split(".")):
+    parts = value.split(".")
+    major = parts[0]
+    if (
+        major not in UVM_SYMBOL_COUNT
+        or len(parts) not in (1, 3)
+        or not all(p.isdigit() for p in parts)
+    ):
         raise SystemExit(
             f"ERROR: unsupported target stock ABI {value!r}; expected one of "
             f"{', '.join(sorted(UVM_SYMBOL_COUNT))} or a full release such as 620.73.04"
