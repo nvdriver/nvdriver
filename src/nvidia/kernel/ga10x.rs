@@ -435,8 +435,10 @@ impl Ga10xGpu {
         }
     }
 
-    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM 580's
-    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds.
+    /// Applies opt-in `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
+    /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds. GSP-RM 615
+    /// (`gmc`) takes the same sequence and sizes: its own NVML sends these three controls at 904 and
+    /// 1544 bytes for `nvmlDeviceSetGpcClkVfOffset` / `nvmlDeviceSetMemClkVfOffset`.
     #[inline(never)]
     fn apply_boot_clock_offsets_locked(&mut self) {
         use nv_rs_core::gpu::gsp_clk_offset as co;
@@ -445,16 +447,20 @@ impl Ga10xGpu {
             return;
         }
         let (gpc_mhz, mem_mhz) = boot_clk_offsets_mhz();
-        if (gpc_mhz == 0 && mem_mhz == 0) || self.gmc() {
+        if gpc_mhz == 0 && mem_mhz == 0 {
             self.boot_clk_offsets_applied = true;
             return;
         }
-        let sizes_ok = nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_INFO)
-            .is_some_and(|m| m.param_size as usize == co::GET_INFO_BYTES)
-            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_GET_CONTROL)
-                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES)
-            && nv_rs_core::rmapi::server::control_info(co::CMD_CLK_DOMAINS_SET_CONTROL)
-                .is_some_and(|m| m.param_size as usize == co::CONTROL_BYTES);
+        // The 615 export table lists none of the three (its NVML calls reach GSP-RM through the gmc
+        // pass-through): there an absent entry is the observed size, a listed one must still match.
+        let gmc = self.gmc();
+        let size_is = |cmd: u32, bytes: usize| match nv_rs_core::rmapi::server::control_info(cmd) {
+            Some(m) => m.param_size as usize == bytes,
+            None => gmc,
+        };
+        let sizes_ok = size_is(co::CMD_CLK_DOMAINS_GET_INFO, co::GET_INFO_BYTES)
+            && size_is(co::CMD_CLK_DOMAINS_GET_CONTROL, co::CONTROL_BYTES)
+            && size_is(co::CMD_CLK_DOMAINS_SET_CONTROL, co::CONTROL_BYTES);
         if !sizes_ok {
             self.boot_clk_offsets_applied = true;
             return;
