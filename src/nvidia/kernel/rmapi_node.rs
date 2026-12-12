@@ -17,6 +17,7 @@ use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
+use nv_rs_core::gpu::chip_arch::{is_gp102_legacy_telemetry, is_gp102_runtime_board};
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
@@ -2601,7 +2602,7 @@ pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
             || !(*RMAPI_NODE_PTR)
                 .gpus
                 .facts(gpu_id)
-                .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de)
+                .is_some_and(|f| is_gp102_legacy_telemetry(f.boot0, f.pci_device_id))
         {
             return;
         }
@@ -2707,7 +2708,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpc_khz / 1000
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
-                let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de {
+                let boot0 = if is_gp102_legacy_telemetry(f.boot0, f.pci_device_id) {
                     f.boot0
                 } else {
                     0
@@ -2758,7 +2759,7 @@ pub(crate) unsafe fn update_live_telemetry(
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
                     nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
-                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
+                Some(ChipId::Gp102) if is_gp102_runtime_board(f.pci_device_id) => {
                     // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
                     let sample = if nv_rs_gp10x_mclk_p0() != 0 {
                         nv_rs_core::gpu::gp10x_mclk_p0::live_mclk_khz(checked_read)

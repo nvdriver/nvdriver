@@ -3,6 +3,7 @@ use core::{cell::UnsafeCell, ffi::c_void, num::NonZeroUsize, ptr::NonNull};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
+    chip_arch::is_gp102_runtime_board,
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
     gp107_acr::{self, AcrFirmware, StockLoad},
@@ -2155,7 +2156,12 @@ pub(crate) fn prepare_runtime_clock(
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
     let gp102 = chip == ChipId::Gp102;
-    if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de { return Err(-95); }
+    // The BAR0 `0x88000` configuration-mirror word admits the silicon-traced GTX 1080 Ti
+    // (`10de:1b06`) and the P102-100 mining card (`10de:1b07`, same GP102 silicon);
+    // every other board takes the no-clock fallback at boot clocks (`-95`).
+    if gp102 && !is_gp102_runtime_board(guard.read(0x0008_8000)?) {
+        return Err(-95);
+    }
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
@@ -2165,8 +2171,8 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    // GP102 (10de:1b06) is a desktop board without ACPI _ROM; its tables come from
-    // the BAR0 PROM image, which is the path validated on silicon.
+    // GP102 (10de:1b06 / 10de:1b07) is a desktop or mining board without ACPI _ROM; its
+    // tables come from the BAR0 PROM image, which is the path validated on silicon.
     let board = if gp102 {
         let mut guard = unsafe { lease.lock_register_io()? };
         pmu::BoardGroups::from_prom(&mut guard, &fuses)?

@@ -1979,6 +1979,36 @@ mod tests {
         }
     }
 
+    /// Phase 2A preservation (fail-closed until Phase 2C): the Layer 1 widening admits
+    /// `10de:1b07` (P102-100) in `chip_arch::is_gp102_runtime_board`, but this scope
+    /// guard must STILL refuse it — SEQ1..SEQ4 were observed for the traced `0x3e`
+    /// layout alone, and the P102-100's captured fuse word (`0x21c00 = 0x20`, FBP5
+    /// subpartition 0 fused) gives `active_subp0 = 0x1f`.
+    #[test]
+    fn scope_guard_still_refuses_p102_100_until_phase_2c() {
+        // The guard's PCI term is still the traced board only.
+        assert_eq!(PCI_ID_GTX_1080_TI, 0x1b06_10de);
+        // The P102-100's own captured tuple (Phase 1): refused by the pci_id AND the
+        // layout term.
+        let p102_100 = ScopeProbe {
+            boot0: 0x1320_00a1,
+            pci_id: 0x1b07_10de,
+            strap: 0x0040_0080,
+            fbp_count: 6,
+            fuse_subp0: 0x0000_0020,
+        };
+        assert_eq!(gp102_strap0_scope(&p102_100), None);
+        // 1b07 with the TRACED layout: refused by the pci_id term alone — the Layer 1
+        // widening predicate must not have leaked into the guard.
+        let traced_layout_on_p102 = ScopeProbe {
+            pci_id: 0x1b07_10de,
+            ..IN_SCOPE
+        };
+        assert_eq!(gp102_strap0_scope(&traced_layout_on_p102), None);
+        // Layer 1 admits the board; the Layer 2 MCLK scope does not (yet).
+        assert!(crate::gpu::chip_arch::is_gp102_runtime_board(0x1b07_10de));
+    }
+
     #[test]
     fn a_mode_configured_before_the_runtime_starts_unserviced() {
         // Mode 0: nothing to service, the current generation counts as seen.

@@ -24757,3 +24757,72 @@ fn default_flush_gpu_cache_op_rejects_nonzero_masks() {
         status::NOT_SUPPORTED
     );
 }
+
+/// Phase 2A Delta 3 evaluation: what the GENERIC `engines_for_arch` path answers for the
+/// P102-100 (arch `[0x130, 2, _]`, display fused off) next to the recorded GTX 1080 Ti
+/// list. Run with `--nocapture`; the output is the recorded comparison in
+/// `out/nvdriver_pr476_p102/phase2a/` that decides whether `1b07` needs its own recorded
+/// list at `rmapi/gpu.rs` CMD_ENGINES.
+#[test]
+fn p102_100_generic_engine_list_evaluation() {
+    for (label, pci, fuse_word) in [
+        ("P102-100 1b07, display fused off", 0x1b07_10de, 1u32),
+        (
+            "GTX 1080 Ti 1b06, display fused off (harness fixture)",
+            0x1b06_10de,
+            1,
+        ),
+        ("GTX 1080 Ti 1b06, display present", 0x1b06_10de, 0),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(0x1320_00a1, pci, 0x3474_19da, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut registers = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+        registers[0] = 0xa;
+        registers[1] = fuse_word;
+        node.gpu_attach_registers(0, &registers).unwrap();
+        let facts = node.gpus.facts(0xb300).unwrap();
+        let stage = facts.engine_stage().expect("stage must be available");
+        let mut block = [0xa5u8; kernel_ce::ENGINES_BYTES];
+        let st = kernel_ce::engines_for_arch(facts.arch(), stage, &mut block);
+        assert_eq!(st, status::OK, "{label}");
+        let count = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+        let ids: Vec<u32> = block[4..4 + 4 * count]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        std::println!(
+            "EVAL {label}: boot={:08x} pci={:08x} arch={:?} stage={:?} status={:?} count={} ids=[{}]",
+            facts.boot0,
+            facts.pci_device_id,
+            facts.arch(),
+            stage,
+            st,
+            count,
+            ids.iter()
+                .map(|id| std::format!("{id:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        // Phase 2A Delta 3 verdict (evaluation output recorded in
+        // `out/nvdriver_pr476_p102/phase2a/`): the generic path answers the same 11
+        // engines for all three fixtures — display presence is irrelevant because
+        // ENGINE_KERNEL_DISPLAY is not an ENGINE_TABLE row. Stock 580.196.07's recorded
+        // GTX 1080 Ti list (nvdriver/nvdriver#371) is these minus `0x1d`, the third
+        // NVENC-family descriptor that the `single_nvenc` filter exempts only for GP107
+        // arch; the P106-100 mining list (#358) is core + `0x22`/`0x26`. CUDA copy-engine
+        // discovery (engines `0x9..=0xc`, class-DB driven) is identical in every list, so
+        // the one-descriptor divergence breaks neither CUDA nor NVML and `1b07` needs no
+        // recorded list of its own at `rmapi/gpu.rs` CMD_ENGINES.
+        assert_eq!(
+            ids,
+            [0x1u32, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x1c, 0x1d, 0x22, 0x26],
+            "{label}"
+        );
+    }
+}

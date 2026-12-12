@@ -62,6 +62,35 @@ impl EngineArchMode {
     }
 }
 
+/// PCI config words (`device << 16 | vendor`, the BAR0 `0x88000` mirror) of the GP102
+/// boards the signed-runtime Layer 1 path admits:
+///
+/// - `10de:1b06` — GTX 1080 Ti, the device #476's boost path was silicon-traced on.
+/// - `10de:1b07` — P102-100 mining card: the same GP102 silicon (`PMC_BOOT_0` arch
+///   `0x132`), display fused off, already admitted by name in `hardware::PRODUCTS`.
+///
+/// Callers: `gp107_firmware::prepare_runtime_clock` (VBIOS core-boost admission,
+/// `Err(-95)` otherwise), the GP102 MCLK sample gate in `rmapi_node`, and the two
+/// legacy-telemetry gates via [`is_gp102_legacy_telemetry`].
+///
+/// The Layer 2 MCLK scope guard (`gp10x_mclk_p0::gp102_strap0_scope`) deliberately stays
+/// `PCI_ID_GTX_1080_TI`-only: SEQ1..SEQ4 were observed for the `10de:1b06` subpartition
+/// layout (`active_subp0 = 0x3e`) alone, and the P102-100 layout (`0x1f`, FBP5
+/// subpartition 0 fused) is re-traced before the guard widens (Phase 2C).
+pub const fn is_gp102_runtime_board(pci_device_id: u32) -> bool {
+    pci_device_id == 0x1b06_10de || pci_device_id == 0x1b07_10de
+}
+
+/// The shared GP102 legacy-telemetry gate of `rmapi_node`: GP102 silicon (arch field
+/// `0x132` in `boot0` bits 29:20) and a [`is_gp102_runtime_board`] PCI config word.
+///
+/// Gates `poll_legacy_hwmon_locked` (early return) and the NAFLL `boot0` scale input of
+/// `update_live_telemetry`: a refused board decodes NAFLL with `boot0 = 0`, which falls
+/// off the GP10x `405 MHz / 32` scale onto the coarse `7.5 MHz` per-step scale.
+pub const fn is_gp102_legacy_telemetry(boot0: u32, pci_device_id: u32) -> bool {
+    (boot0 >> 20) & 0x1ff == 0x132 && is_gp102_runtime_board(pci_device_id)
+}
+
 /// Decoded `PMC_BOOT_0` + `PMC_BOOT_42` fields matching `_nv030823rm` (`GPU+0xd00..0xd34`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootId {
@@ -1069,6 +1098,53 @@ mod tests {
             assert!(!mode.uses_gp107_ramfc(false));
             assert!(!mode.uses_gp107_ramfc(true));
         }
+    }
+
+    #[test]
+    fn gp102_runtime_board_admits_the_1080_ti_and_the_p102_100_only() {
+        // The silicon-traced GTX 1080 Ti and the P102-100 mining card (Phase 2A widening).
+        assert!(is_gp102_runtime_board(0x1b06_10de));
+        assert!(is_gp102_runtime_board(0x1b07_10de));
+        // Other GP102 boards and other Pascal families stay out: GTX 1080, Tesla P40
+        // (GDDR5), GTX 1070 (GP107), P106-100 (GP106), GV100, a foreign vendor, and a
+        // failed BAR0 configuration-mirror read.
+        for refused in [
+            0x1b00_10de, // GTX 1080
+            0x1b38_10de, // Tesla P40
+            0x1b81_10de, // GTX 1070 (GP107)
+            0x1c07_10de, // P106-100 (GP106)
+            0x1db5_10de, // GV100
+            0x1b06_13de, // the 1080 Ti device ID under a foreign vendor
+            0x0000_0000,
+            0xbadf_1100, // PRI error word from a failed mirror read
+        ] {
+            assert!(!is_gp102_runtime_board(refused), "{refused:#010x}");
+        }
+    }
+
+    #[test]
+    fn gp102_legacy_telemetry_gate_covers_both_runtime_boards_on_gp102_silicon() {
+        // hwmon poll / NAFLL scale gates: GP102 arch AND a runtime-board PCI ID.
+        assert!(is_gp102_legacy_telemetry(0x1320_00a1, 0x1b06_10de));
+        assert!(is_gp102_legacy_telemetry(0x1320_00a1, 0x1b07_10de));
+        // GP102 silicon, non-runtime board (Tesla P40): refused.
+        assert!(!is_gp102_legacy_telemetry(0x1320_00a1, 0x1b38_10de));
+        // Runtime-board PCI ID on non-GP102 silicon (GP107 arch field 0x134): refused.
+        assert!(!is_gp102_legacy_telemetry(0x1340_00a1, 0x1b06_10de));
+        assert!(!is_gp102_legacy_telemetry(0x1340_00a1, 0x1b07_10de));
+    }
+
+    #[test]
+    fn nafll_decode_needs_the_real_boot0_for_the_gp10x_clock_scale() {
+        // Characterization for the NAFLL boot0 gate: the P102-100's captured `0x132a58`
+        // P0 word `0x10200965` (ndiv 150). With the real boot0 the decode takes the GP10x
+        // 405 MHz/32 scale (1,898,437 kHz); the gated `boot0 = 0` falls onto 7.5 MHz per
+        // step (1,125,000 kHz) — the wrong scale, which is why the gate must admit
+        // `10de:1b07` alongside `10de:1b06`.
+        use crate::gpu::gp107_clock_fll::decode_nafll_khz;
+        let raw = 0x1020_0965;
+        assert_eq!(decode_nafll_khz(0x1320_00a1, raw), Some(1_898_437));
+        assert_eq!(decode_nafll_khz(0, raw), Some(1_125_000));
     }
 
     #[test]
