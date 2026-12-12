@@ -30,7 +30,20 @@ const PLL_CFG_ENABLE: u32 = 1 << 0;
 const PLL_CFG_BYPASS: u32 = 1 << 1;
 const PLL_CFG_LOCKED: u32 = 1 << 17;
 const PLL_CFG2_EN_SDM: u32 = 1 << 8;
+/// `NV_PTRIM_SYS_GPCPLL_DVFS1` (`0x137014`) bit 29 (`_nv021016rm` `r12d == 13`): `EN_SDM`.
+const GPCPLL_DVFS1_EN_SDM: u32 = 1 << 29;
 const FRACTION_SCALE: i32 = 8192;
+
+#[derive(Clone, Copy)]
+enum PllSdmRegs {
+    /// Maxwell `GPCPLL` (`0x137000`): `EN_SDM` in `DVFS1` (`0x137014`) bit 29,
+    /// committed signed 8-bit `SDM_DIN << 8` in `CFG2` (`0x13700c`) bits `[7:0]`
+    /// (`_nv021016rm` `0x23bd1f`/`0x23bd30`, matching `gm107_p0_boost`).
+    GpcNaPll { cfg2: u32, dvfs1: u32 },
+    /// Standard `ClkSdmVco` (`_nv021065rm` `0x1fe2f8..0x1fe312`): `EN_SDM` in
+    /// `CFG2` bit 8, signed 16-bit `SDM_DIN` in `SSD0` bits `[31:16]`.
+    SdmVco { cfg2: u32, ssd0: u32 },
+}
 
 #[derive(Clone, Copy)]
 struct TwoXDomainRegs {
@@ -41,8 +54,7 @@ struct TwoXDomainRegs {
     ref_ldiv: u32,
     pll_cfg: u32,
     pll_coeff: u32,
-    pll_cfg2: u32,
-    pll_ssd0: u32,
+    sdm: PllSdmRegs,
 }
 
 const GPC2CLK: TwoXDomainRegs = TwoXDomainRegs {
@@ -53,8 +65,10 @@ const GPC2CLK: TwoXDomainRegs = TwoXDomainRegs {
     ref_ldiv: 0x13_7140,
     pll_cfg: 0x13_7000,
     pll_coeff: 0x13_7004,
-    pll_cfg2: 0x13_700c,
-    pll_ssd0: 0x13_7010,
+    sdm: PllSdmRegs::GpcNaPll {
+        cfg2: 0x13_700c,
+        dvfs1: 0x13_7014,
+    },
 };
 
 const XBAR2CLK: TwoXDomainRegs = TwoXDomainRegs {
@@ -65,8 +79,10 @@ const XBAR2CLK: TwoXDomainRegs = TwoXDomainRegs {
     ref_ldiv: 0x13_7148,
     pll_cfg: 0x13_7040,
     pll_coeff: 0x13_7044,
-    pll_cfg2: 0x13_704c,
-    pll_ssd0: 0x13_7050,
+    sdm: PllSdmRegs::SdmVco {
+        cfg2: 0x13_704c,
+        ssd0: 0x13_7050,
+    },
 };
 
 const SYS2CLK: TwoXDomainRegs = TwoXDomainRegs {
@@ -77,8 +93,10 @@ const SYS2CLK: TwoXDomainRegs = TwoXDomainRegs {
     ref_ldiv: 0x13_715c,
     pll_cfg: 0x13_70e0,
     pll_coeff: 0x13_70e4,
-    pll_cfg2: 0x13_70ec,
-    pll_ssd0: 0x13_70f0,
+    sdm: PllSdmRegs::SdmVco {
+        cfg2: 0x13_70ec,
+        ssd0: 0x13_70f0,
+    },
 };
 
 const NVDCLK_SRC: u32 = 0x13_7180;
@@ -223,9 +241,24 @@ fn read_2x_domain_khz(
         if m == 0 || n == 0 || pl == 0 {
             return None;
         }
-        let sdm_enabled = rd(dom.pll_cfg2)? & PLL_CFG2_EN_SDM != 0;
-        let vco_khz = if sdm_enabled {
-            let sdm_din = i32::from((rd(dom.pll_ssd0)? >> 16) as i16);
+        let sdm_din = match dom.sdm {
+            PllSdmRegs::GpcNaPll { cfg2, dvfs1 } => {
+                if (rd(dvfs1)? & GPCPLL_DVFS1_EN_SDM) != 0 {
+                    // `_nv021016rm` `0x23bd1f`: committed signed 8-bit SDM in `0x13700c[7:0] << 8`.
+                    Some(i32::from((rd(cfg2)? & 0xff) as i8) << 8)
+                } else {
+                    None
+                }
+            }
+            PllSdmRegs::SdmVco { cfg2, ssd0 } => {
+                if (rd(cfg2)? & PLL_CFG2_EN_SDM) != 0 {
+                    Some(i32::from((rd(ssd0)? >> 16) as i16))
+                } else {
+                    None
+                }
+            }
+        };
+        let vco_khz = if let Some(sdm_din) = sdm_din {
             if !(-4096..=4096).contains(&sdm_din) {
                 return None;
             }
@@ -307,13 +340,14 @@ mod tests {
             (GPC2CLK.ref_ldiv, 0x8710_0606),
             (GPC2CLK.pll_cfg, 0x0003_0005),
             (GPC2CLK.pll_coeff, 0x0001_2306),
-            (GPC2CLK.pll_cfg2, 0x0000_0000),
+            (0x13_700c, 0x0200_0000),
+            (0x13_7014, 0x0000_0000),
             (XBAR2CLK.ref_src, 0x0000_0003),
             (XBAR2CLK.ref_ldiv, 0x8710_0606),
             (XBAR2CLK.pll_cfg, 0x0003_0005),
             (XBAR2CLK.pll_coeff, 0x0001_1e06),
-            (XBAR2CLK.pll_cfg2, PLL_CFG2_EN_SDM),
-            (XBAR2CLK.pll_ssd0, 0x0800_0000),
+            (0x13_704c, PLL_CFG2_EN_SDM),
+            (0x13_7050, 0x0800_0000),
             (SYS2CLK.alt_src, 0x0000_0103),
             (SYS2CLK.alt_ldiv, 0x8710_0402),
             (NVDCLK_SRC, 0x0003_0000),
@@ -324,6 +358,28 @@ mod tests {
         assert_eq!(clocks.xbar_khz, Some(1_037_812));
         assert_eq!(clocks.sys_khz, Some(270_000));
         assert_eq!(clocks.nvd_khz, Some(108_000));
+    }
+
+    #[test]
+    fn reads_gm107_p0_boost_gpcpll_sdm_state() {
+        // Matches `gm107_p0_boost` stock replay (`0x137004 = 0x12408`, `0x13700c = 0x0200_0808`,
+        // `0x137014 = 0xe600_1e00` with `EN_SDM` bit 29 set and committed SDM byte `0x08` -> +2048).
+        // With SPPLL0 = 1620 MHz / 4 = 405 MHz, M=8, N=36, P=1, SDM=+2048 -> N_eff = 36.75 ->
+        // 405_000 * 36.75 / 8 = 1_860_468 kHz (2x) -> 930_234 kHz (1x).
+        let regs = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, GPC2CLK.sel_vco_bit),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (GPC2CLK.ref_src, 0x0000_0003),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x0001_2408),
+            (0x13_700c, 0x0200_0808),
+            (0x13_7014, 0xe600_1e00),
+        ];
+        let clocks = live_core_clocks_khz(|reg| lookup(&regs, reg));
+        assert_eq!(clocks.gpc_khz, Some(930_234));
     }
 
     #[test]
