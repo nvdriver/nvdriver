@@ -773,6 +773,21 @@ pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {
     }
 }
 
+/// Returns the `PMC_BOOT_0` implementation nibble for `minor` (0 if unknown).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_impl_of_minor(minor: u8) -> u32 {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some(gpu_id) = (&*ptr).gpus.gpu_id_of_minor(u32::from(minor)) else {
+            return 0;
+        };
+        (&*ptr).gpus.facts(gpu_id).map_or(0, |f| f.arch()[1])
+    }
+}
+
 /// Returns the allocation page size (in bytes) of a `0x40` video memory object.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {
