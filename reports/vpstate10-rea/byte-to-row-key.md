@@ -46,11 +46,28 @@ Row stride is `k2 + k3*k4` (header bytes 2, 3, 4): entry size, sub-entry size, s
 - **GTX 850M** (`10de:1391`, VBIOS 82.07.47.00.05, 102,912-byte ROM, SHA-256 `ec63acf8bd50fe84c4058e1c0fad172d0eb8ec984a3c2cf12bfe6a7dd6fd39e1`): bytes 15/16/17 = `00 00 00`; rows 0 and 1 start with `0f` (clock fields 1803 and 270), rows 2..40 with `0xff`. All three states → row 0.
 - On both images, bytes 15 and 17 select rows that carry the same clock (750 Ti: rows 2 and 1, both 2039; 850M: both row 0), so the clock values cannot tell the two bytes apart. They do select different virtual states (`0x200` and `0x800`). No stock capture of `0x800` exists for either board, so what stock returns for `0x800` remains open.
 
+## 5. Where the reply clock comes from (`_nv058431rm`, `0x400` and `0x800`) `[D]`
+
+After the slot byte is resolved (section 2), `_nv058431rm` takes the object at that ordinal and produces the reply in three stages:
+
+1. **Stage A**, `_nv050458rm` -> `_nv050425rm`: every reply entry gets the clock of the object's **P-state** (`obj+0x9c` selects the P-state) from the P-state's own clock table.
+2. **Stage B1**, `_nv015114rm` (object method at `obj+0x40`) -> `_nv051007rm`: the same P-state table again, for each domain in the domain list.
+3. **Stage B2**, `_nv015114rm`: for domain-table index `j = 1` it calls the object method `_nv015117rm` (`obj+0x20`), which returns `*(u32 *)(obj + 0x9c + j*4)`, i.e. **`obj+0xa0`**, and writes it into every reply entry whose id equals that domain's id (`gpu+0x1bc4 + j*0x168`).
+
+`obj+0xa0` is the parser's sub-entry 0 clock, the row's u16 stored multiplied by 1000 (section 3). It is the only object field that becomes a reply clock; `obj+0x94/+0x98` (row `e1`/`e2`) are not read anywhere on this path. The domain table is built by `_nv050980rm` and has at most two type-2 entries, so the loop runs for `j = 1` only: **one domain, the first type-2 domain, gets the row's clock; every other domain keeps its P-state-table value.**
+
+- `0x400` and `0x800` use the same function and the same object methods. They differ only in which object the slot names. `_nv051079rm` additionally clamps and quantises the clock of the **slot-`0x10` object** (`0x800`) at init through `_nv050414rm`; the other objects keep the raw `u16 * 1000`. Whether that adjustment changes any value on a real table is not verified.
+- On the GTX 850M all three states name row 0, so the observed `0x400` reply of 1,803,000 kHz is the row's `1803 * 1000`: the mechanism explains it. This holds provided the first type-2 domain is the GPC clock domain and the init clamp leaves 1,803,000 unchanged; neither is verified.
+- `_nv054325rm` is a predicate on the chip identity pair (`id 0x1b` -> `(0x120, 4)`, a GM204-class check). Its only direct caller is `_nv000272rm`; it gates the `gpu+0x970` test and the `_nv050622rm` rewrite of `obj+0x94/+0x98`. For a chip other than `(0x120, 4)` the gate is false. That GM107 is such a chip is an assumption, not read from a name table. Because `obj+0x94/+0x98` do not reach the reply clock, it would not change the result either way.
+- `_nv051069rm` chooses the container source: with `byte [gpu+0x357]` non-zero it runs `_nv051079rm` (the Table 1.0 parser path above); with zero it runs `_nv051081rm`, which feeds `_nv013054rm` and `_nv013055rm` instead. Those two do not add objects to the container built by `_nv051079rm`. `_nv014886rm`, `_nv015146rm` and `_nv015092rm` also create type-2 objects; whether they run for GM107 Table 1.0 is not verified (their callers have no direct callers).
+
+Verified bytes for this section (`verify_claims.py`, 14 of 14 and the SHA-256) at file offsets `0xddc0`, `0x5d2c50`, `0x5d2c09`, `0x282023`, `0x28202c`, `0x28245c`, `0x891b6b`, `0x8918c5`, `0x89186a`, `0x891699`, `0x891623`, `0x85f603`, `0x85f66e` and `0x8916e2`. The rest of this section is a reading of disassembly and relocations, not covered by the verifier.
+
 ## Not established
 
-1. How `_nv050458rm` / `_nv050414rm` turn the selected object into the reply clock. Row selection is proven; that the reply for `0x800` equals the row's sub-entry clock is not.
-2. `_nv054325rm` and the flag at `gpu+0x970`: rows 0 and 1 may have their `+0x94/+0x98` fields replaced when they are set.
-3. Other creators of type-2 objects (`_nv013054rm`, `_nv013055rm`, `_nv014886rm`, `_nv015146rm`, `_nv015092rm`) were not analysed for GM107.
+1. Which domain is the first type-2 entry of the domain table on GM107 (it depends on the runtime domain list), and what the init clamp (`_nv051016rm`, `_nv050418rm`) does to a real table value.
+2. The writers of the chip identity pair and of `gpu+0x357`, so the GM107 branches in section 5 are read, not confirmed.
+3. `_nv014886rm`, `_nv015146rm`, `_nv015092rm`: whether they run for GM107 Table 1.0.
 4. `nvml_ctrl.rs` rejects only a row whose byte 0 is `0xff`; stock also skips `e0 == 0` and `e0 > 0xf` rows. Not changed here.
 
 No code or hardware was touched for this report.
