@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_uninstall_unbind_order import sandbox_works
+from test_uninstall_unbind_order import sandbox_bind_usr_local_sbin_args, sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,7 +60,7 @@ class DesktopBootGrubTests(unittest.TestCase):
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
                  "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
-                 "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 *sandbox_bind_usr_local_sbin_args(work / "sbin"),
                  "--ro-bind", str(work / "boot"), "/boot",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
