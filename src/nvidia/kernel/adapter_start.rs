@@ -2387,17 +2387,27 @@ impl PascalFlushPage {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+enum LegacyIna3221Poll {
+    /// Monitor responded with valid TI INA3221 Mfg/Die IDs; sample is `Some(mw)` when in range.
+    Identified(Option<u32>),
+    /// Bus error, NACK, or unexpected Mfg/Die IDs.
+    Unavailable,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_legacy_ina3221(
     lease: &GpuLease,
     cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
-) -> Option<u32> {
+) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
         ina3221_read_board_power, INA3221_DIE_ID_3221, INA3221_MFG_ID_TI,
     };
 
-    let mut regs = unsafe { lease.lock_register_io() }.ok()?;
-    let reading = ina3221_read_board_power(
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        return LegacyIna3221Poll::Unavailable;
+    };
+    let Ok(reading) = ina3221_read_board_power(
         &mut regs,
         u32::from(cfg.port),
         cfg.addr_7bit,
@@ -2407,14 +2417,16 @@ fn poll_legacy_ina3221(
             u32::from(cfg.shunts_mohm[2]),
         ],
         |us| unsafe { nv_rs_os_busy_us(us) },
-    )
-    .ok()?;
+    ) else {
+        return LegacyIna3221Poll::Unavailable;
+    };
     if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
-        return None;
+        return LegacyIna3221Poll::Unavailable;
     }
-    (5_000..=450_000)
+    let mw = (5_000..=450_000)
         .contains(&reading.total_mw)
-        .then_some(reading.total_mw)
+        .then_some(reading.total_mw);
+    LegacyIna3221Poll::Identified(mw)
 }
 
 #[inline(never)]
@@ -2722,10 +2734,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 userd_eligible,
             )?;
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
-            let init_power_mw = legacy_ina3221.and_then(|cfg| poll_legacy_ina3221(lease, cfg));
-            if init_power_mw.is_none() {
-                legacy_ina3221 = None;
-            }
+            let init_power_mw = match legacy_ina3221.map(|cfg| poll_legacy_ina3221(lease, cfg)) {
+                Some(LegacyIna3221Poll::Identified(mw)) => mw,
+                _ => {
+                    legacy_ina3221 = None;
+                    None
+                }
+            };
             crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
@@ -2737,8 +2752,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     2 => {
-                        let hw_power_mw =
-                            legacy_ina3221.and_then(|cfg| poll_legacy_ina3221(lease, cfg));
+                        let hw_power_mw = legacy_ina3221.and_then(|cfg| {
+                            match poll_legacy_ina3221(lease, cfg) {
+                                LegacyIna3221Poll::Identified(mw) => mw,
+                                LegacyIna3221Poll::Unavailable => None,
+                            }
+                        });
                         crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
