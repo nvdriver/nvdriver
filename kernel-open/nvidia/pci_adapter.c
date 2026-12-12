@@ -189,6 +189,9 @@ struct nv_rs_pci {
     unsigned int dma_users;
     bool dma_widen_warned;
 #ifndef NV_RS_PCI_HOST_FIXTURE
+    struct nv_rs_pci *next_active;
+    bool in_active_list;
+    struct nv_rs_modeset_dma_owner *modeset_dma_owner;
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
 #ifdef CONFIG_PM
@@ -206,6 +209,126 @@ static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p);
 /* Track the old lease until its BAR0 claim is released. */
 static DEFINE_MUTEX(retained_lock);
 static struct nv_rs_pci *retained_pci;
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+/* Per-binding drain state referenced by modeset coherent DMA allocations so
+ * deferred PB reclamation can prove the original PCI binding drained DMA
+ * without writing PCI config after detach or inspecting a successor GPU. */
+struct nv_rs_modeset_dma_owner {
+    struct kref ref;
+    atomic_t dma_drained;
+    atomic_t active_bufs;
+};
+
+static DEFINE_MUTEX(active_pci_lock);
+static struct nv_rs_pci *active_pci;
+
+static void nv_rs_pci_modeset_dma_owner_release(struct kref *ref)
+{
+    kfree(container_of(ref, struct nv_rs_modeset_dma_owner, ref));
+}
+
+static void nv_rs_pci_unlink_active(struct nv_rs_pci *p)
+{
+    struct nv_rs_pci **link;
+
+    mutex_lock(&active_pci_lock);
+    if (p->in_active_list) {
+        for (link = &active_pci; *link; link = &(*link)->next_active) {
+            if (*link == p) {
+                *link = p->next_active;
+                p->next_active = NULL;
+                p->in_active_list = false;
+                break;
+            }
+        }
+    }
+    mutex_unlock(&active_pci_lock);
+}
+
+static bool nv_rs_pci_has_modeset_dma(const struct nv_rs_pci *p)
+{
+    return p->modeset_dma_owner &&
+           atomic_read(&p->modeset_dma_owner->active_bufs) > 0;
+}
+
+static void nv_rs_pci_mark_modeset_owner_drained(struct nv_rs_pci *p)
+{
+    if (p->modeset_dma_owner)
+        atomic_set_release(&p->modeset_dma_owner->dma_drained, 1);
+}
+
+static bool nv_rs_pci_matches_gpu_id(const struct nv_rs_pci *p, u32 gpu_id)
+{
+    u32 domain = (gpu_id >> 16) & 0xffffU;
+    u8 bus = (u8)((gpu_id >> 8) & 0xffU);
+    u8 slot = (u8)(gpu_id & 0xffU);
+
+    return p->pdev && p->pdev->bus &&
+           (u32)pci_domain_nr(p->pdev->bus) == domain &&
+           p->pdev->bus->number == bus &&
+           PCI_SLOT(p->pdev->devfn) == slot &&
+           PCI_FUNC(p->pdev->devfn) == 0;
+}
+
+struct nv_rs_modeset_dma_owner *
+nv_rs_pci_modeset_dma_owner_get(u32 gpu_id, struct pci_dev **out_pdev)
+{
+    struct nv_rs_modeset_dma_owner *owner = NULL;
+    struct nv_rs_pci *p;
+
+    if (!out_pdev)
+        return NULL;
+    *out_pdev = NULL;
+
+    mutex_lock(&active_pci_lock);
+    for (p = active_pci; p; p = p->next_active) {
+        if (READ_ONCE(p->removed) || !nv_rs_pci_matches_gpu_id(p, gpu_id))
+            continue;
+        if (pci_dev_is_disconnected(p->pdev))
+            continue;
+        if (p->modeset_dma_owner &&
+            kref_get_unless_zero(&p->modeset_dma_owner->ref)) {
+            atomic_inc(&p->modeset_dma_owner->active_bufs);
+            *out_pdev = pci_dev_get(p->pdev);
+            owner = p->modeset_dma_owner;
+            break;
+        }
+    }
+    mutex_unlock(&active_pci_lock);
+    return owner;
+}
+
+void nv_rs_pci_modeset_dma_owner_put(struct nv_rs_modeset_dma_owner *owner)
+{
+    if (!owner)
+        return;
+    atomic_dec(&owner->active_bufs);
+    kref_put(&owner->ref, nv_rs_pci_modeset_dma_owner_release);
+}
+
+bool nv_rs_pci_modeset_dma_owner_drained(const struct nv_rs_modeset_dma_owner *owner)
+{
+    return owner && atomic_read_acquire(&owner->dma_drained) != 0;
+}
+#else
+static inline bool nv_rs_pci_has_modeset_dma(const struct nv_rs_pci *p)
+{
+    (void)p;
+    return false;
+}
+
+static inline void nv_rs_pci_mark_modeset_owner_drained(struct nv_rs_pci *p)
+{
+    (void)p;
+}
+#endif
+
+static void nv_rs_pci_mark_removed_dma_drained_locked(struct nv_rs_pci *p)
+{
+    WRITE_ONCE(p->removed_dma_drained, true);
+    nv_rs_pci_mark_modeset_owner_drained(p);
+}
 
 static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
 {
@@ -244,6 +367,11 @@ static void nv_rs_pci_release(struct kref *ref)
         dev_info(&p->pdev->dev, "%s DMA cleanup complete; BAR0 released\n",
                  p->devinit_dma_retained ? "Devinit" : "Retained");
     }
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    nv_rs_pci_unlink_active(p);
+    if (p->modeset_dma_owner)
+        kref_put(&p->modeset_dma_owner->ref, nv_rs_pci_modeset_dma_owner_release);
+#endif
     pci_dev_put(p->pdev);
     kfree(p);
     if (pinned)
@@ -536,12 +664,28 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     if (!p) return;
     mutex_lock(&p->access);
     WRITE_ONCE(p->removed, true);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    nv_rs_pci_unlink_active(p);
+#endif
     /* Record quiescence while this binding still owns the function. */
-    if (p->retained_dma && !p->removed_dma_drained && !pci_dev_is_disconnected(p->pdev)) {
+    if (pci_dev_is_disconnected(p->pdev)) {
+        nv_rs_pci_mark_modeset_owner_drained(p);
+    } else if ((p->retained_dma || nv_rs_pci_has_modeset_dma(p)) &&
+               !p->removed_dma_drained) {
         int error = nv_rs_pci_quiesce_dma_locked(p);
-        WRITE_ONCE(p->removed_dma_drained, !error);
-        if (error)
-            dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d)\n", error);
+        if (!error) {
+            nv_rs_pci_mark_removed_dma_drained_locked(p);
+        } else {
+            /* Enroll into PCI-owned retained removal drain so retry_worker /
+             * nv_rs_pci_recover_retained retries quiesce while this binding
+             * still holds BAR0 ownership and publishes dma_drained on success. */
+            if (nv_rs_pci_has_modeset_dma(p))
+                nv_rs_pci_track_retained_dma_locked(p);
+            dev_warn(&p->pdev->dev,
+                     "Retained DMA drain failed during removal (%d)\n", error);
+        }
+    } else if (p->removed_dma_drained) {
+        nv_rs_pci_mark_modeset_owner_drained(p);
     }
     mutex_unlock(&p->access);
 #ifndef NV_RS_PCI_HOST_FIXTURE
@@ -576,7 +720,7 @@ static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
     else if (!old->removed_dma_drained && !pci_dev_is_disconnected(pdev)) {
         error = nv_rs_pci_quiesce_dma_locked(old);
         if (!error)
-            WRITE_ONCE(old->removed_dma_drained, true);
+            nv_rs_pci_mark_removed_dma_drained_locked(old);
     }
     mutex_unlock(&old->access);
     nv_rs_pci_put(old);
@@ -1002,7 +1146,24 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     raw_spin_lock_init(&p->fifo_context_irq);
     raw_spin_lock_init(&p->pmu_mutex_irq);
     raw_spin_lock_init(&p->pmu_dmem_irq);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    p->modeset_dma_owner = kzalloc(sizeof(*p->modeset_dma_owner), GFP_KERNEL);
+    if (!p->modeset_dma_owner) {
+        error = -ENOMEM;
+        goto fail_mapping;
+    }
+    kref_init(&p->modeset_dma_owner->ref);
+    atomic_set(&p->modeset_dma_owner->dma_drained, 0);
+    atomic_set(&p->modeset_dma_owner->active_bufs, 0);
+#endif
     kref_init(&p->refs);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    mutex_lock(&active_pci_lock);
+    p->next_active = active_pci;
+    active_pci = p;
+    p->in_active_list = true;
+    mutex_unlock(&active_pci_lock);
+#endif
     *out = p;
     return 0;
 fail_mapping:
@@ -1221,7 +1382,7 @@ static int nv_rs_pci_quiesce_dma_locked(struct nv_rs_pci *p)
 {
     u16 command, status;
 
-    if (!pci_is_pcie(p->pdev))
+    if (!p || !p->pdev || !pci_is_pcie(p->pdev))
         return -ENODEV;
     pci_clear_master(p->pdev);
     if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) ||
@@ -1296,8 +1457,10 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
 
     if (!READ_ONCE(p->removed))
         return -EBUSY;
-    if (READ_ONCE(p->removed_dma_drained) || pci_dev_is_disconnected(p->pdev))
+    if (READ_ONCE(p->removed_dma_drained) || pci_dev_is_disconnected(p->pdev)) {
+        nv_rs_pci_mark_modeset_owner_drained(p);
         return 0;
+    }
 
     /* remove() can run under the device lock. Never wait for it here.
      * Retry only on the unbound function, excluding probe and removal. */
@@ -1306,13 +1469,47 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
             mutex_lock(&p->access);
             error = nv_rs_pci_quiesce_dma_locked(p);
             if (!error)
-                WRITE_ONCE(p->removed_dma_drained, true);
+                nv_rs_pci_mark_removed_dma_drained_locked(p);
             mutex_unlock(&p->access);
         }
         device_unlock(&p->pdev->dev);
     }
     return error;
 }
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+bool nv_rs_pci_retry_modeset_removed_dma(u32 gpu_id)
+{
+    struct nv_rs_pci *p;
+    bool drained = true;
+
+    for (;;) {
+        struct nv_rs_pci *match = NULL;
+
+        mutex_lock(&retained_lock);
+        for (p = retained_pci; p; p = p->next_retained) {
+            if (!READ_ONCE(p->removed) || !nv_rs_pci_matches_gpu_id(p, gpu_id))
+                continue;
+            if (nv_rs_pci_has_modeset_dma(p) &&
+                !nv_rs_pci_modeset_dma_owner_drained(p->modeset_dma_owner) &&
+                nv_rs_pci_get(p)) {
+                match = p;
+                break;
+            }
+        }
+        mutex_unlock(&retained_lock);
+        if (!match)
+            break;
+        if (nv_rs_pci_drain_removed_dma(match) != 0) {
+            drained = false;
+            nv_rs_pci_put(match);
+            break;
+        }
+        nv_rs_pci_put(match);
+    }
+    return drained;
+}
+#endif
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)

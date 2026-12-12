@@ -1867,6 +1867,121 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 }
 """
 
+KMS_CLOSE_HANDLE_MACROS = r"""
+#define NV_KMS_H_CORE_PB_MEM          0x00080008U
+#define NV_KMS_H_CORE_PB_CTX          0x00080009U
+#define NV_KMS_H_WIN_PB_MEM_BASE      0x00080010U
+#define NV_KMS_H_WIN_PB_CTX_BASE      0x00080018U
+#define NV_KMS_H_CORE_CH              0x00080020U
+#define NV_KMS_H_WIN_CH_BASE          0x00080030U
+#define NV_KMS_H_CURSOR_CH_BASE       0x00080040U
+#define NV_KMS_H_CRC_MEM_BASE         0x00080050U
+#define NV_KMS_H_WIN_IMM_PB_MEM_BASE  0x00080060U
+#define NV_KMS_H_WIN_IMM_PB_CTX_BASE  0x00080068U
+#define NV_KMS_H_WIN_IMM_CH_BASE      0x00080070U
+#define NV_RM_STATUS_GPU_IS_LOST      0x0000000fU
+#define NV_RM_STATUS_STATE_IN_USE     0x00000063U
+#define NV_PDISP_FE_PAGE_BASE         0x00610000ULL
+struct nv_rs_retained_pb_entry;
+"""
+
+KMS_CLOSE_RECLAIM_SHIMS = r"""
+static u64 nv_rs_modeset_display_client_gen(u32 gpu_id, u32 h_client) {
+    (void)gpu_id;
+    (void)h_client;
+    return 0ULL;
+}
+static int nv_rs_modeset_confirm_pb_retired(u32 gpu_id, u64 client_gen,
+                                            u32 h_client, u32 h_ctxdma,
+                                            u32 h_mem, u32 ch_class,
+                                            u32 ch_inst, bool *out_hash_busy) {
+    (void)gpu_id;
+    (void)client_gen;
+    (void)h_client;
+    (void)h_ctxdma;
+    (void)h_mem;
+    (void)ch_class;
+    (void)ch_inst;
+    (void)out_hash_busy;
+    return -1;
+}
+static bool kms_is_v0300_dma_class(u32 ch_class) {
+    return ch_class == 0xc37dU || ch_class == 0xc37eU || ch_class == 0xc37bU;
+}
+static void kms_free_dma_with_reclaim(struct nv_rs_modeset_dma_buf *buf,
+                                      struct nv_rs_retained_pb_entry **slot) {
+    if (buf && buf->os_handle)
+        nv_rs_modeset_dma_free(buf);
+    if (slot && *slot) {
+        kfree(*slot);
+        *slot = NULL;
+    }
+}
+static void kms_retain_unconfirmed_pb(u32 gpu_id, u64 client_gen, u32 h_client,
+                                      u32 h_ctxdma, u32 h_mem, u32 ch_class,
+                                      u32 ch_inst, bool hash_busy,
+                                      struct nv_rs_modeset_dma_buf *pb,
+                                      struct nv_rs_retained_pb_entry **slot) {
+    (void)gpu_id;
+    (void)client_gen;
+    (void)h_client;
+    (void)h_ctxdma;
+    (void)h_mem;
+    (void)ch_class;
+    (void)ch_inst;
+    (void)hash_busy;
+    (void)pb;
+    if (slot && *slot) {
+        kfree(*slot);
+        *slot = NULL;
+    }
+}
+static void kms_release_disp_dma_pb(const struct nv_rs_kms_device *dev,
+                                    void __iomem *fe_page,
+                                    u64 old_client_gen, u32 old_client,
+                                    u32 h_ctxdma, u32 h_mem,
+                                    u32 ch_class, u32 ch_inst,
+                                    bool rm_retired, bool hash_busy,
+                                    struct nv_rs_modeset_dma_buf *pb,
+                                    struct nv_rs_retained_pb_entry **reclaim_slot) {
+    (void)fe_page;
+    if (!pb || !pb->os_handle) {
+        kms_free_dma_with_reclaim(pb, reclaim_slot);
+        return;
+    }
+    if (!rm_retired && old_client_gen != 0 && old_client != 0 &&
+        nv_rs_modeset_confirm_pb_retired(dev->gpu_id, old_client_gen,
+                                         old_client, h_ctxdma, h_mem,
+                                         ch_class, ch_inst,
+                                         &hash_busy) > 0) {
+        rm_retired = true;
+        hash_busy = false;
+    }
+    if (rm_retired && !hash_busy) {
+        kms_free_dma_with_reclaim(pb, reclaim_slot);
+    } else {
+        kms_retain_unconfirmed_pb(dev->gpu_id, old_client_gen, old_client,
+                                  h_ctxdma, h_mem, ch_class, ch_inst,
+                                  hash_busy, pb, reclaim_slot);
+    }
+}
+static u32 kms_rm_free(u32 root, u32 parent, u32 old) {
+    if ((parent == 0U && old == root) || old == NV_KMS_H_NVDISPLAY)
+        return kms_rm_free_status(root, parent, old);
+    return 0U;
+}
+static inline bool kms_rm_status_unconfirmed(u32 st) {
+    return st == NV_RM_STATUS_STATE_IN_USE || st == NV_RM_STATUS_GPU_IS_LOST;
+}
+static bool kms_rm_retire_pb_handles(u32 h_client, u32 h_pb_ctx, u32 h_pb_mem) {
+    bool ctx_ok = !kms_rm_status_unconfirmed(
+        kms_rm_free(h_client, NV_KMS_H_DEVICE, h_pb_ctx));
+    bool mem_ok = !kms_rm_status_unconfirmed(
+        kms_rm_free(h_client, NV_KMS_H_DEVICE, h_pb_mem));
+    return ctx_ok && mem_ok;
+}
+"""
+
 
 def extract_block(source: str, start_marker: str, end_marker: str) -> str:
     start = source.index(start_marker)
@@ -2312,6 +2427,7 @@ typedef int64_t s64;
 #define NV_RS_KMS_MAX_HEADS   4U
 #define NV_KMS_H_DEVICE       0x00080001U
 #define NV_KMS_H_NVDISPLAY    0x00080004U
+{KMS_CLOSE_HANDLE_MACROS}
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_HEAD_SET_CTRL_CURSOR   0x009cU
@@ -2373,6 +2489,7 @@ struct nv_rs_kms_retained_session {{
     u32 unquiesced_power_off_mask;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf win_imm_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
 }};
 struct nv_rs_kms_head_state {{
@@ -2386,8 +2503,10 @@ struct nv_rs_kms_head_state {{
     u32  hw_dpy_id;
     bool hw_dsc_enabled;
     bool crc_notifier_ready;
+    bool crc_notifier_mem_registered;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
+    struct nv_rs_retained_pb_entry *crc_notifier_reclaim;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
@@ -2397,11 +2516,18 @@ struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_open;
     bool hw_channels_ready;
-    struct {{ u32 core_channel_class; u32 disp_class; }} caps;
+    struct {{ u32 core_channel_class; u32 window_channel_class; u32 window_imm_channel_class; u32 disp_class; u64 bar0_phys; u64 bar0_size; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
+    struct nv_rs_retained_pb_entry *core_pb_reclaim;
     u32 core_put;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_retained_pb_entry *win_pb_reclaim[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf win_imm_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_retained_pb_entry *win_imm_pb_reclaim[NV_RS_KMS_MAX_HEADS];
+    bool win_imm_ready[NV_RS_KMS_MAX_HEADS];
+    bool cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -2466,6 +2592,7 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     (void)d; (void)e;
 }}
+static void __iomem *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; return NULL; }}
 static void iounmap(void __iomem *p) {{ (void)p; log_ev_push(EV_IOUNMAP, 0U); }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     assert(b && b->os_handle != NULL);
@@ -2515,6 +2642,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     return true;
 }}
 
+{KMS_CLOSE_RECLAIM_SHIMS}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -3010,6 +3138,7 @@ typedef int64_t s64;
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DEVICE 0x00080001U
 #define NV_KMS_H_NVDISPLAY 0x00080004U
+{KMS_CLOSE_HANDLE_MACROS}
 #define NV_UDISP_NVDISP_CORE_BASE 0x680000ULL
 
 struct list_head {{ struct list_head *next, *prev; }};
@@ -3091,11 +3220,12 @@ struct nv_rs_kms_retained_session {{
     u32 unquiesced_power_off_mask;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf win_imm_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
-    u32 core_channel_class, disp_class;
+    u32 core_channel_class, window_channel_class, window_imm_channel_class, disp_class;
     u8 display_present;
     u64 bar0_phys, bar0_size;
 }};
@@ -3108,8 +3238,10 @@ struct nv_rs_kms_head_state {{
     int vblank_work;
     struct list_head vblank_waiters;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool crc_notifier_mem_registered;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
+    struct nv_rs_retained_pb_entry *crc_notifier_reclaim;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
@@ -3119,8 +3251,15 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_gpu_caps caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
+    struct nv_rs_retained_pb_entry *core_pb_reclaim;
     u32 core_put;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_retained_pb_entry *win_pb_reclaim[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_dma_buf win_imm_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_retained_pb_entry *win_imm_pb_reclaim[NV_RS_KMS_MAX_HEADS];
+    bool win_imm_ready[NV_RS_KMS_MAX_HEADS];
+    bool cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
@@ -3237,6 +3376,12 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     return true;
 }}
 
+static void kms_reap_retained_pbs(u32 gpu_id_filter, bool exiting) {{
+    (void)gpu_id_filter;
+    (void)exiting;
+}}
+
+{KMS_CLOSE_RECLAIM_SHIMS}
 {retain_block}
 {retain_masks_fn}
 {retain_fn}
@@ -3527,6 +3672,7 @@ typedef int32_t s32;
 #define NVDISP_SOR_PROTO_DP_A 8U
 #define NVDISP_SOR_PROTO_DP_B 9U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define NV_UDISP_WIN_OFFSET 0x00010000U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
@@ -3570,9 +3716,12 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
+#define NVDISP_WIN_PRESENT_VSYNC 0x00000001U
+#define NVDISP_WIN_PRESENT_IMMEDIATE 0x00000010U
 #define NVDISP_WIN_UPDATE 0x0200U
 #define pr_warn(...) ((void)0)
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
+static inline void udelay(unsigned int us) {{ (void)us; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
 
@@ -3586,6 +3735,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    s32 cursor_x, cursor_y;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
@@ -3639,8 +3789,10 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 }}
 
 static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
-static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
+static u32 nvdisp_fourcc_to_hw_fmt(u32 f) {{ (void)f; return 0xcfU; }}
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
+static bool nvdisp_cursor_pio_has_room(void __iomem *b, u32 h) {{ (void)b; (void)h; return true; }}
+static bool nvdisp_cursor_pio_move(void __iomem *b, u32 h, s32 x, s32 y) {{ (void)b; (void)h; (void)x; (void)y; return true; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)pb; (void)put; (void)n; return mock_make_room_ok;
 }}
