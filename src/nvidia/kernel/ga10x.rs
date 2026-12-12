@@ -2960,13 +2960,17 @@ fn rm_control_reply(
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
-    let _guard       = crate::gsp_bringup::test_quarantine_lock();
-    let mut device   = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-    let mut scratch  = std::vec![0; SCRATCH_BYTES];
-    let gpu          = device.get();
-    gpu.gpu_id  = gpu_id;
-    gpu.gsp     = gsp;
+fn with_test_control_gpu_in_slot<T>(
+    slot_idx: usize,
+    gpu_id: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    let mut scratch = std::vec![0; SCRATCH_BYTES];
+    let gpu = device.get();
+    gpu.gpu_id = gpu_id;
+    gpu.gsp = gsp;
     gpu.scratch = scratch.as_mut_ptr();
 
     struct ActiveSlot(&'static Slot);
@@ -2976,13 +2980,33 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
             self.0.state.store(FREE, Ordering::Release);
         }
     }
-    let slot = &SLOTS[0];
+    let slot = &SLOTS[slot_idx];
     assert_eq!(slot.state.load(Ordering::Acquire), FREE);
     let _active = ActiveSlot(slot);
     slot.gpu.store(gpu, Ordering::Relaxed);
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.state.store(ACTIVE, Ordering::Release);
     run()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
+}
+
+#[cfg(test)]
+pub(crate) fn with_two_test_control_gpus<T>(
+    gpu_a: u32,
+    gpu_b: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let gsp_ptr = gsp as *mut Ga10xGsp;
+    with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
+        with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
+    })
 }
 
 #[cfg(test)]

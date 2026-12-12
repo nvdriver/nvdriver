@@ -111,6 +111,16 @@ void nv_rs_rmapi_file_post(u64 owner)
         fast_nonstall_posts[fast_nonstall_post_count++] = owner;
 }
 
+bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, uint16_t info16)
+{
+    (void)owner;
+    (void)h_object;
+    (void)notify_index;
+    (void)info32;
+    (void)info16;
+    return true;
+}
+
 void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
                                     u32 count,
                                     const struct nv_rs_fast_nonstall_gpu *gpus,

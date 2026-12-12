@@ -6304,6 +6304,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .then(|| (entry.instance, self.entry_ids.get(slot)))
     }
 
+    /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.
+    pub fn context_dma_object_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries[slot].as_ref()?;
+        (entry.kind == Kind::ContextDma).then(|| self.entry_ids.get(slot))
+    }
+
     fn mem_mapper_semsurf_id(&self, client: u32, handle: u32) -> Option<u64> {
         let slot = self.entry_slot(client, handle)?;
         let entry = self.entries[slot].as_ref()?;
