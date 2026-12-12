@@ -7526,13 +7526,19 @@ fn poll_semsurf_waiters_and_queue(
         let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
         mm_pending = pend;
         let mut pass_fired = false;
-        loop {
-            let mut min_free = 8usize;
-            ga10x::each_active(|g| {
-                if gpu_filter.is_none_or(|id| id == g.gpu_id) {
-                    min_free = min_free.min(g.ev.kcb_free_slots());
+        // Mapper work above can signal waiters; do not scan GPUs or prepare
+        // a callback batch when there are no live waiters after that work.
+        while node.classes.has_semsurf_waiters() {
+            let min_free = match gpu_filter {
+                Some(id) => ga10x::get(id).map_or(8, |g| 8.min(g.ev.kcb_free_slots())),
+                None => {
+                    let mut min_free = 8usize;
+                    ga10x::each_active(|g| {
+                        min_free = min_free.min(g.ev.kcb_free_slots());
+                    });
+                    min_free
                 }
-            });
+            };
             if min_free == 0 {
                 break;
             }

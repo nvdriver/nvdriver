@@ -5460,6 +5460,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    // Occupied slots, not slab capacity. All mutations are private to GpuClasses.
+    semsurf_waiter_count: usize,
     next_waiter_order: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -5505,6 +5507,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            semsurf_waiter_count: 0,
             next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
@@ -5634,6 +5637,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             for wslot in self.semsurf_waiters.iter_mut() {
                 if wslot.is_some_and(|w| w.semsurf_id == id) {
                     *wslot = None;
+                    self.semsurf_waiter_count -= 1;
                 }
             }
             for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
@@ -5653,7 +5657,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
-        self.semsurf_waiters.insert(waiter)
+        let slot = self.semsurf_waiters.insert(waiter)?;
+        self.semsurf_waiter_count += 1;
+        Some(slot)
     }
 
     pub fn register_semsurf_waiter(
@@ -5673,6 +5679,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .threshold_pending = true;
         } else if st != status::OK {
             self.semsurf_waiters[slot] = None;
+            self.semsurf_waiter_count -= 1;
             return st;
         }
         status::OK
@@ -5687,28 +5694,56 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         wait_val: u64,
         notify_handle: u64,
     ) -> bool {
-        let mut first: Option<(u64, usize)> = None;
-        for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
-            if let Some(w) = slot {
-                if w.client == client
-                    && w.semsurf_id == semsurf_id
-                    && w.index == index
-                    && w.wait_val == wait_val
-                    && w.notify_handle == notify_handle
-                    && first.is_none_or(|(order, _)| w.order < order)
-                {
-                    first = Some((w.order, idx));
-                }
+        let matches = |w: &SemSurfWaiter| {
+            w.client == client
+                && w.semsurf_id == semsurf_id
+                && w.index == index
+                && w.wait_val == wait_val
+                && w.notify_handle == notify_handle
+        };
+        // Small tables are common. A single physical slot needs no search
+        // or subtraction: clearing it leaves exactly zero live waiters.
+        if let [slot] = self.semsurf_waiters.as_mut_slice() {
+            if slot.as_ref().is_some_and(&matches) {
+                *slot = None;
+                self.semsurf_waiter_count = 0;
+                return true;
             }
+            return false;
         }
-        if let Some((_, idx)) = first {
+        let idx = match self.semsurf_waiter_count {
+            0 => None,
+            1 => self
+                .semsurf_waiters
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(&matches)),
+            _ => self
+                .semsurf_waiters
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    let w = slot.as_ref()?;
+                    matches(w).then_some((w.order, idx))
+                })
+                .min()
+                .map(|(_, idx)| idx),
+        };
+        if let Some(idx) = idx {
             self.semsurf_waiters[idx] = None;
+            self.semsurf_waiter_count -= 1;
+            true
+        } else {
+            false
         }
-        first.is_some()
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
-        self.semsurf_waiters.iter().any(Option::is_some)
+        #[cfg(test)]
+        assert_eq!(
+            self.semsurf_waiter_count,
+            self.semsurf_waiters.iter().flatten().count()
+        );
+        self.semsurf_waiter_count != 0
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -5752,6 +5787,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dirty_count += 1;
                 }
                 *wslot = None;
+                self.semsurf_waiter_count -= 1;
                 if w.callback_fn != 0 && w.handle != 0 {
                     os.cancel_kernel_event(w.gpu, w.client, w.handle);
                 }
@@ -6166,6 +6202,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> usize {
+        if !self.has_semsurf_waiters() || out.is_empty() {
+            return 0;
+        }
         let mut emitted = 0usize;
         let mut chain_passes = 0u32;
         loop {
@@ -6191,6 +6230,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .copied()
                 else {
                     *slot = None;
+                    self.semsurf_waiter_count -= 1;
                     continue;
                 };
                 let Ok(cur) = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os) else {
@@ -6225,6 +6265,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     wrote_new = true;
                 }
                 *slot = None;
+                self.semsurf_waiter_count -= 1;
                 if need_dirty {
                     dirty_slots[dirty_count] = key;
                     dirty_count += 1;
@@ -6256,7 +6297,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     self.update_semsurf_threshold(&rec, idx, os);
                 }
             }
-            if emitted >= out.len() {
+            // Threshold updates above must still run for the final waiter.
+            if emitted >= out.len() || !self.has_semsurf_waiters() {
                 break;
             }
             if dirty_overflow {
@@ -12955,6 +12997,9 @@ mod waiter_tests {
         };
         let mut classes: GpuClasses<0> = GpuClasses::new();
         assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_some());
+        assert!(!classes.remove_semsurf_waiter(3, 1, 0, 7, 0));
+        assert!(!classes.remove_semsurf_waiter(2, 1, 0, 8, 0));
+        assert!(classes.has_semsurf_waiters());
         assert!(classes.add_semsurf_waiter(waiter(10, 11)).is_some());
         assert!(classes.remove_semsurf_waiter(2, 1, 0, 7, 0));
         assert!(classes.add_semsurf_waiter(waiter(20, 21)).is_some());
@@ -12970,6 +13015,29 @@ mod waiter_tests {
             .map(|w| w.new_val)
             .collect();
         assert_eq!(left, [12, 21]);
+        assert!(classes.has_semsurf_waiters());
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 10, 0));
+        assert!(classes.has_semsurf_waiters());
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 20, 0));
+        assert!(!classes.has_semsurf_waiters());
+        assert!(!classes.remove_semsurf_waiter(2, 1, 0, 20, 0));
+
+        // A high-water table retains its vacant slots after the last waiter.
+        // Test the idle predicate, reusing a slot and preserving removal order.
+        for i in 0..1024 {
+            assert!(classes.add_semsurf_waiter(waiter(i, i + 1)).is_some());
+            assert!(classes.has_semsurf_waiters());
+        }
+        for i in 0..1024 {
+            assert!(classes.remove_semsurf_waiter(2, 1, 0, i, 0));
+            assert_eq!(classes.has_semsurf_waiters(), i != 1023);
+        }
+        assert!(classes.semsurf_waiters.len() >= 1024);
+        assert!(classes.add_semsurf_waiter(waiter(1234, 1235)).is_some());
+        assert!(!classes.remove_semsurf_waiter(2, 1, 0, 1234, 1));
+        assert!(classes.has_semsurf_waiters());
+        assert!(classes.remove_semsurf_waiter(2, 1, 0, 1234, 0));
+        assert!(!classes.has_semsurf_waiters());
     }
 }
 
