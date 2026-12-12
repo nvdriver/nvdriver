@@ -2525,10 +2525,12 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mem_util_pct = mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
-            let gr_st = rd(0x40_0700);
-            let eng_st = rd(0x00_2640);
-            let busy = ((gr_st >> 20) != 0xbad && gr_st != 0)
-                || ((eng_st >> 20) != 0xbad && (eng_st & 0x8000_0000) != 0);
+            let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
+                rd(0x00_0200),
+                rd(0x40_9b00),
+                rd(0x40_0700),
+                rd(0x00_2640),
+            );
             let sample = if busy { 100u32 } else { 0u32 };
             let u = (f.live_gpu_util_pct + sample) / 2;
             f.live_gpu_util_pct = u;
