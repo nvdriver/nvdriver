@@ -2373,15 +2373,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
     let pci = lease.pci_token();
-    unsafe {
+    let mastering = unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
         }
-        let _ = nv_rs_pci_bus_master(pci, true);
+        let mastering = nv_rs_pci_bus_master(pci, true) == 0;
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
-    }
+        mastering
+    };
     if level == 0 {
         return Err(-95);
     }
@@ -2432,6 +2433,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
     } else {
+        if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108 {
+            let probed = crate::devinit_bringup::gm108_probe_bit_i(&mut guard);
+            if !matches!(probed, Ok(true)) {
+                // This refusal runs before runtime activation, for an error as
+                // much as for an unready probe: hand back the bus mastering
+                // authority taken above instead of leaving a partially
+                // initialized device able to DMA.
+                if mastering {
+                    unsafe extern "C" {
+                        fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+                    }
+                    let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
+                }
+                return match probed {
+                    Ok(_) => Err(-5),
+                    Err(error) => Err(error),
+                };
+            }
+        }
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {

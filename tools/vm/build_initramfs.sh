@@ -3,6 +3,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm"
 FS="$OUT/root"
+rm -rf "$FS"
 mkdir -p "$OUT"
 # One build per output directory at a time, from the first change to the staging tree until the archive is
 # published: the tree is shared between builds (and links in it are replaced), so an overlapping build could archive

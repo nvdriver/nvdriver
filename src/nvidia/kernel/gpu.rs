@@ -755,6 +755,7 @@ impl GpuLease {
                 registers,
                 owner: cleanup.owner,
                 unlock: operation.unlock,
+                released: false,
             })
         }
     }
@@ -764,6 +765,8 @@ pub struct LockedGpuRegisters {
     registers: GpuRegisters,
     owner: *mut c_void,
     unlock: unsafe extern "C" fn(*mut c_void),
+    /// The register-window mutex is released while a long delay sleeps.
+    released: bool,
 }
 struct PowerReference(NonNull<c_void>);
 impl PowerReference {
@@ -1007,12 +1010,57 @@ impl LockedGpuRegisters {
         ))
     }
     pub fn read(&mut self, offset: u32) -> Result<u32, i32> {
+        if self.released {
+            return Err(-11);
+        }
         self.registers.read(offset)
     }
     pub fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if self.released {
+            return Err(-11);
+        }
         self.registers.write(offset, value)
     }
+    /// Releases the register-window mutex so a caller can sleep without
+    /// holding it. Serialization against RM operations during initialization
+    /// stays with the caller's RM API lock; this window only orders MMIO
+    /// users. Register access is refused (`-EAGAIN`) until
+    /// [`Self::reacquire_window`] succeeds.
+    pub fn release_window(&mut self) -> Result<(), i32> {
+        if self.released {
+            return Err(-11);
+        }
+        unsafe { (self.unlock)(self.owner) };
+        self.released = true;
+        Ok(())
+    }
+    /// Reacquires the register-window mutex after [`Self::release_window`].
+    /// On failure the window stays released and the guard must be dropped
+    /// without another unlock.
+    pub fn reacquire_window(&mut self) -> Result<(), i32> {
+        if !self.released {
+            return Err(-11);
+        }
+        let status = unsafe {
+            let raw = self.registers.gpu.raw.as_ptr();
+            let Some(cleanup) = (*raw).cleanup else {
+                return Err(-95);
+            };
+            let Some(operation) = cleanup.operation else {
+                return Err(-95);
+            };
+            (operation.lock)(cleanup.owner)
+        };
+        if status != 0 {
+            return Err(status);
+        }
+        self.released = false;
+        Ok(())
+    }
     pub fn write_unless_suspend_revoked(&mut self, offset: u32, value: u32) -> Result<(), i32> {
+        if self.released {
+            return Err(-11);
+        }
         self.registers.write_unless_suspend_revoked(offset, value)
     }
 }
@@ -1020,7 +1068,9 @@ impl Drop for LockedGpuRegisters {
     fn drop(&mut self) {
         // Rust drops registers afterwards: release the embedded C mutex before
         // the final GPU lease can destroy its containing owner/storage.
-        unsafe { (self.unlock)(self.owner) }
+        if !self.released {
+            unsafe { (self.unlock)(self.owner) }
+        }
     }
 }
 impl nv_rs_core::gpu::registers::RegisterIo for LockedGpuRegisters {

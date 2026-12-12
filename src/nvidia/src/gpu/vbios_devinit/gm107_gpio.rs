@@ -119,6 +119,16 @@ impl<'a> PrimaryGpio<'a> {
             })
             .filter(move |entry| included(entry.function, excluded))
     }
+
+    /// Apply the selected defaults until every latch has completed or a pin fails.
+    pub fn apply_defaults(&self, io: &mut impl Io, excluded: &[u8]) -> Result<Outcome, Error> {
+        for entry in self.defaults(excluded) {
+            if configure_pin(io, entry)? == Outcome::TriggerFailed {
+                return Ok(Outcome::TriggerFailed);
+            }
+        }
+        Ok(Outcome::Latched)
+    }
 }
 
 fn read_word(image: &[u8], offset: usize) -> Result<u16, NvStatus> {
