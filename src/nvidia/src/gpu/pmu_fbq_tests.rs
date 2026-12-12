@@ -662,13 +662,29 @@ fn a_failed_wait_leaves_no_pending_request() {
     assert_eq!(transport.pending, None);
     assert!(transport.last_execute_published());
 
-    // A subsequent pre-publication failure on the same Transport must reset the flag.
+    // After a post-publication wait error, the failed-transport status takes precedence
+    // even for a short 8-byte follow-up while still resetting `last_execute_published`.
     let mut short = [0u8; 8];
     assert_eq!(
         transport.execute(&mut broken, &mut short),
-        Err(NvStatus::INVALID_ARGUMENT)
+        Err(INVALID_STATE)
     );
     assert!(!transport.last_execute_published());
+
+    let mut next = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut next),
+        Err(INVALID_STATE)
+    );
+    assert!(!transport.last_execute_published());
+
+    // On a healthy transport, a short 8-byte request still returns INVALID_ARGUMENT.
+    let (mut ok_model, mut ok_transport) = ready();
+    assert_eq!(
+        ok_transport.execute(&mut ok_model, &mut short),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert!(!ok_transport.last_execute_published());
 }
 
 /// Fails either the queue-head read or the doorbell write before any store occurs
@@ -749,4 +765,343 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         Err(NvStatus(0x40))
     );
     assert!(!transport2.last_execute_published());
+}
+
+#[test]
+fn trailing_reply_error_after_completion_keeps_transport_usable_while_halt_latches_failed() {
+    fn bounded_timeout_check(remaining: &mut usize) -> Result<NvStatus, NvStatus> {
+        if *remaining == 0 {
+            return Ok(TIMEOUT);
+        }
+        *remaining -= 1;
+        Ok(NvStatus::OK)
+    }
+
+    const HALT_ERR: NvStatus = NvStatus(0x777);
+    const IRQSCLR_ERR: NvStatus = NvStatus(0x778);
+
+    // 1) Current request's reply (seq 1) is reclaimed (`done = true`) and followed in the
+    //    same `receive()` drain by an unexpected trailing reply (seq 99 -> `NOT_SUPPORTED`).
+    //    Because the current request completed and PMU did not halt, a later rollback request
+    //    must still be able to run on the same Transport.
+    struct TrailingReply {
+        inner: Model,
+        injected: bool,
+        polls_left: usize,
+    }
+    impl Io for TrailingReply {
+        type Timeout = ();
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            self.inner.surface_read(offset, out)
+        }
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.surface_write(offset, bytes)
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            self.inner.bus_flush()
+        }
+        fn timeout_start(&mut self) -> Result<(), NvStatus> {
+            self.inner.timeout_start()
+        }
+        fn timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+            bounded_timeout_check(&mut self.polls_left)
+        }
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            if !self.injected {
+                self.injected = true;
+                // Place reply for seq 1 at slot 0 and unexpected trailing reply (seq 99) at slot 1.
+                let r0 = reply_message(1, (1, 0, 1, 0, 0, 0, 4));
+                let r1 = reply_message(99, (1, 1, 2, 0, 0, 0, 4));
+                let off0 = MSGQ_OFFSET as usize;
+                let off1 = (MSGQ_OFFSET + MESSAGE_ELEMENT) as usize;
+                self.inner.surface[off0..off0 + MESSAGE_ELEMENT as usize].copy_from_slice(&r0);
+                self.inner.surface[off1..off1 + MESSAGE_ELEMENT as usize].copy_from_slice(&r1);
+                // Mark command status OK in command element 0.
+                let cmd0 = (LPQ_OFFSET + REQUEST_OFFSET) as usize;
+                self.inner.surface[cmd0 + 5] = 0;
+                self.inner.registers.insert(MSGQ_TAIL, 0);
+                self.inner.registers.insert(MSGQ_HEAD, 2);
+                return Ok(true);
+            }
+            self.inner.interrupt_pass()
+        }
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            self.inner.init_done()
+        }
+        fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+            self.inner.gpu_section(begin)
+        }
+        fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+            self.inner.falcon_lookup(falcon)
+        }
+    }
+
+    let (mut model, mut transport) = ready();
+    // Queue a valid reply for the follow-up request (seq 2, msg slot 2, msg number 3).
+    model.replies.push((1, 2, 3, 0, 0, 0, 4));
+    let mut trailing = TrailingReply {
+        inner: model,
+        injected: false,
+        polls_left: 4,
+    };
+    let mut req1 = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut trailing, &mut req1),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(trailing.inner.registers[&MSGQ_TAIL], 2);
+    assert_eq!(transport.pending, None);
+    assert!(transport.last_execute_published());
+    assert!(!transport.has_failed());
+
+    // Follow-up request (e.g. rollback) proceeds cleanly on the same Transport.
+    let mut req2 = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut trailing, &mut req2),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(trailing.inner.registers[&MSGQ_TAIL], 3);
+
+    // 2) Same-pass reply reclamation + `BIT_HALT` in `pmu_irq_service::service` must process
+    //    the reply (advancing MSGQ_TAIL to 1), invoke `halted()` (returning distinct HALT_ERR),
+    //    and latch `failed = true` so subsequent calls do not hammer a halted PMU.
+    struct ReplyThenHalt {
+        inner: Model,
+        injected: bool,
+        polls_left: usize,
+        halted_calls: u32,
+        halt_result: Result<(), NvStatus>,
+        fail_irqsclr: bool,
+    }
+    impl Io for ReplyThenHalt {
+        type Timeout = ();
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if self.fail_irqsclr && offset == pmu_irq_service::IRQSCLR {
+                return Err(IRQSCLR_ERR);
+            }
+            self.inner.write32(offset, value)
+        }
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            self.inner.surface_read(offset, out)
+        }
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.surface_write(offset, bytes)
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            self.inner.bus_flush()
+        }
+        fn timeout_start(&mut self) -> Result<(), NvStatus> {
+            self.inner.timeout_start()
+        }
+        fn timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+            bounded_timeout_check(&mut self.polls_left)
+        }
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            if !self.injected {
+                self.injected = true;
+                let r0 = reply_message(1, (1, 0, 1, 0, 0, 0, 4));
+                let off0 = MSGQ_OFFSET as usize;
+                self.inner.surface[off0..off0 + MESSAGE_ELEMENT as usize].copy_from_slice(&r0);
+                let cmd0 = (LPQ_OFFSET + REQUEST_OFFSET) as usize;
+                self.inner.surface[cmd0 + 5] = 0;
+                self.inner.registers.insert(MSGQ_TAIL, 0);
+                self.inner.registers.insert(MSGQ_HEAD, 1);
+                self.inner.registers.insert(
+                    pmu_irq_service::IRQSTAT,
+                    pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT,
+                );
+                self.inner.registers.insert(
+                    pmu_irq_service::IRQMASK,
+                    pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT,
+                );
+                self.inner.registers.insert(
+                    pmu_irq_service::IRQDEST,
+                    pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT,
+                );
+                self.inner.registers.insert(pmu_irq_service::MAILBOX0, 0);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            self.inner.init_done()
+        }
+        fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+            self.inner.gpu_section(begin)
+        }
+        fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+            self.inner.falcon_lookup(falcon)
+        }
+        fn halted(&mut self) -> Result<(), NvStatus> {
+            self.halted_calls += 1;
+            self.halt_result
+        }
+    }
+
+    let (model_h, mut transport_h) = ready();
+    transport_h.interrupt_entry = Some(pmu_irq_service::Gate::running(
+        pmu_irq_service::STATE_INIT_DONE,
+    ));
+    let mut halted_io = ReplyThenHalt {
+        inner: model_h,
+        injected: false,
+        polls_left: 4,
+        halted_calls: 0,
+        halt_result: Err(HALT_ERR),
+        fail_irqsclr: false,
+    };
+    let mut req_h = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport_h.execute(&mut halted_io, &mut req_h),
+        Err(HALT_ERR)
+    );
+    assert_eq!(halted_io.inner.registers[&MSGQ_TAIL], 1);
+    assert_eq!(halted_io.halted_calls, 1);
+    assert!(transport_h.has_failed());
+    let mut req_after_halt = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport_h.execute(&mut halted_io, &mut req_after_halt),
+        Err(INVALID_STATE)
+    );
+
+    // 2b) Same-pass `BIT_MESSAGE | BIT_HALT` where `receive()` reclaims seq 1 and `halted()`
+    //     returns `Ok(())`, but `IRQSCLR` fails: must still latch `failed = true`, preserve
+    //     `IRQSCLR_ERR`, and invoke `halted()` exactly once.
+    let (model_clr, mut transport_clr) = ready();
+    transport_clr.interrupt_entry = Some(pmu_irq_service::Gate::running(
+        pmu_irq_service::STATE_INIT_DONE,
+    ));
+    let mut clr_io = ReplyThenHalt {
+        inner: model_clr,
+        injected: false,
+        polls_left: 4,
+        halted_calls: 0,
+        halt_result: Ok(()),
+        fail_irqsclr: true,
+    };
+    let mut req_clr = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport_clr.execute(&mut clr_io, &mut req_clr),
+        Err(IRQSCLR_ERR)
+    );
+    assert_eq!(clr_io.inner.registers[&MSGQ_TAIL], 1);
+    assert_eq!(clr_io.halted_calls, 1);
+    assert!(transport_clr.has_failed());
+    let mut req_after_clr = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport_clr.execute(&mut clr_io, &mut req_after_clr),
+        Err(INVALID_STATE)
+    );
+
+    // 3) Same-pass `BIT_MESSAGE | BIT_HALT` where `receive()` reclaims seq 1 (`done = true`)
+    //    and then fails on an unexpected trailing reply (`seq 99 -> NOT_SUPPORTED`): must
+    //    consume both entries (`MSGQ_TAIL == 2`), invoke `halted()` once to record halt
+    //    diagnostics before latching `failed = true`, and preserve the original `NOT_SUPPORTED`
+    //    message error (distinct from `HALT_ERR`).
+    struct ReplyTrailingErrWithHalt {
+        inner: Model,
+        injected: bool,
+        polls_left: usize,
+        halted_calls: u32,
+    }
+    impl Io for ReplyTrailingErrWithHalt {
+        type Timeout = ();
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            self.inner.surface_read(offset, out)
+        }
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.surface_write(offset, bytes)
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            self.inner.bus_flush()
+        }
+        fn timeout_start(&mut self) -> Result<(), NvStatus> {
+            self.inner.timeout_start()
+        }
+        fn timeout_check(&mut self, _: &mut (), _: u32) -> Result<NvStatus, NvStatus> {
+            bounded_timeout_check(&mut self.polls_left)
+        }
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            if !self.injected {
+                self.injected = true;
+                let r0 = reply_message(1, (1, 0, 1, 0, 0, 0, 4));
+                let r1 = reply_message(99, (1, 1, 2, 0, 0, 0, 4));
+                let off0 = MSGQ_OFFSET as usize;
+                let off1 = (MSGQ_OFFSET + MESSAGE_ELEMENT) as usize;
+                self.inner.surface[off0..off0 + MESSAGE_ELEMENT as usize].copy_from_slice(&r0);
+                self.inner.surface[off1..off1 + MESSAGE_ELEMENT as usize].copy_from_slice(&r1);
+                let cmd0 = (LPQ_OFFSET + REQUEST_OFFSET) as usize;
+                self.inner.surface[cmd0 + 5] = 0;
+                self.inner.registers.insert(MSGQ_TAIL, 0);
+                self.inner.registers.insert(MSGQ_HEAD, 2);
+                self.inner.registers.insert(
+                    pmu_irq_service::IRQSTAT,
+                    pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT,
+                );
+                self.inner.registers.insert(
+                    pmu_irq_service::IRQMASK,
+                    pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT,
+                );
+                self.inner.registers.insert(
+                    pmu_irq_service::IRQDEST,
+                    pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT,
+                );
+                self.inner.registers.insert(pmu_irq_service::MAILBOX0, 0);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            self.inner.init_done()
+        }
+        fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+            self.inner.gpu_section(begin)
+        }
+        fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+            self.inner.falcon_lookup(falcon)
+        }
+        fn halted(&mut self) -> Result<(), NvStatus> {
+            self.halted_calls += 1;
+            Err(HALT_ERR)
+        }
+    }
+
+    let (model_th, mut transport_th) = ready();
+    transport_th.interrupt_entry = Some(pmu_irq_service::Gate::running(
+        pmu_irq_service::STATE_INIT_DONE,
+    ));
+    let mut th_io = ReplyTrailingErrWithHalt {
+        inner: model_th,
+        injected: false,
+        polls_left: 4,
+        halted_calls: 0,
+    };
+    let mut req_th = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport_th.execute(&mut th_io, &mut req_th),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(th_io.inner.registers[&MSGQ_TAIL], 2);
+    assert_eq!(th_io.halted_calls, 1);
+    assert!(transport_th.has_failed());
+    let mut req_after_th = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport_th.execute(&mut th_io, &mut req_after_th),
+        Err(INVALID_STATE)
+    );
 }

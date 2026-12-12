@@ -353,13 +353,34 @@ impl GpuTable {
             if facts.ce != super::gpu::CeState::Invalidated {
                 continue;
             }
-            if let Some(mapping) = read_words(gpu_id).and_then(|words| {
-                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                    facts.arch(),
-                    &words,
-                )
-            }) {
-                facts.ce = super::gpu::CeState::Loaded(mapping);
+            if let Some(words) = read_words(gpu_id) {
+                let arch = facts.arch();
+                if let Some(mapping) =
+                    super::providers::kernel_ce::CeMapping::from_hardware_registers_for_arch(
+                        arch, &words,
+                    )
+                {
+                    facts.ce = super::gpu::CeState::Loaded(mapping);
+                    let observed =
+                        super::providers::kernel_ce::CeMapping::observed_word_mask_for_arch(
+                            arch, &words,
+                        );
+                    facts.ce_partial_mask =
+                        if super::providers::kernel_ce::CeMapping::observed_mask_complete_for_arch(
+                            arch, observed,
+                        ) {
+                            None
+                        } else {
+                            Some(observed)
+                        };
+                } else if let Some(fallback) =
+                    super::providers::kernel_ce::CeMapping::from_registers_for_arch(arch, &words)
+                {
+                    facts.ce = super::gpu::CeState::Loaded(fallback);
+                    facts.ce_partial_mask = Some(0);
+                } else {
+                    any_remaining = true;
+                }
             } else {
                 any_remaining = true;
             }
@@ -371,6 +392,7 @@ impl GpuTable {
     pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
         if let Some(facts) = self.facts_mut(gpu_id) {
             facts.ce = super::gpu::CeState::Invalidated;
+            facts.ce_partial_mask = None;
         }
     }
     /// Returns `true` if any registered GPU (active or parked) currently has

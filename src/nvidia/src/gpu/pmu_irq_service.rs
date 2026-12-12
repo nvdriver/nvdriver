@@ -125,41 +125,56 @@ pub fn service<S: Io>(
     if pass.pending == 0 {
         return Ok(pass);
     }
-    if pass.pending & BIT_EXTERNAL_ERROR != 0 {
-        io.state_dump(DUMP_KIND)?;
-        let value = io.read32(EXTERNAL_ERROR)?;
-        io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
-    }
-    let mut serviced = false;
-    if pass.pending & BIT_MESSAGE != 0 {
-        if io.read32(MAILBOX0)? == MAILBOX_MARKER {
-            io.write32(MAILBOX0, 0)?;
-            pass.marker = true;
-        } else {
-            serviced = true;
-            if transport.is_ready() {
-                transport.receive(io, reply)?;
+    let observed_halt = (pass.pending & BIT_HALT) != 0;
+    let mut halted_recorded = false;
+    let result = (|| -> Result<Pass, NvStatus> {
+        if pass.pending & BIT_EXTERNAL_ERROR != 0 {
+            io.state_dump(DUMP_KIND)?;
+            let value = io.read32(EXTERNAL_ERROR)?;
+            io.write32(EXTERNAL_ERROR, value & 0x7fff_ffff)?;
+        }
+        let mut serviced = false;
+        if pass.pending & BIT_MESSAGE != 0 {
+            if io.read32(MAILBOX0)? == MAILBOX_MARKER {
+                io.write32(MAILBOX0, 0)?;
+                pass.marker = true;
             } else {
-                pass.init = Some(transport.receive_init(io)?);
+                serviced = true;
+                if transport.is_ready() {
+                    transport.receive(io, reply)?;
+                } else {
+                    pass.init = Some(transport.receive_init(io)?);
+                }
             }
         }
-    }
-    if pass.pending & BIT_HALT != 0 {
-        io.halted()?;
-    }
-    io.write32(IRQSCLR, pass.pending)?;
-    if serviced {
-        if !transport.is_ready() {
-            // The original calls through the unbuilt message queue here.
-            return Err(INVALID_STATE);
+        if observed_halt {
+            halted_recorded = true;
+            io.halted()?;
         }
-        if io.read32(MSGQ_HEAD)? != io.read32(MSGQ_TAIL)? {
-            io.write32(IRQSSET, BIT_MESSAGE)?;
-            pass.raised_again = true;
+        io.write32(IRQSCLR, pass.pending)?;
+        if serviced {
+            if !transport.is_ready() {
+                // The original calls through the unbuilt message queue here.
+                return Err(INVALID_STATE);
+            }
+            if io.read32(MSGQ_HEAD)? != io.read32(MSGQ_TAIL)? {
+                io.write32(IRQSSET, BIT_MESSAGE)?;
+                pass.raised_again = true;
+            }
         }
+        pass.after = pending(io)?;
+        Ok(pass)
+    })();
+    if let Err(err) = result {
+        if observed_halt {
+            if !halted_recorded {
+                let _ = io.halted();
+            }
+            transport.mark_failed();
+        }
+        return Err(err);
     }
-    pass.after = pending(io)?;
-    Ok(pass)
+    result
 }
 
 #[cfg(test)]

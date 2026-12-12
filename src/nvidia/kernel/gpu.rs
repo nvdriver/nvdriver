@@ -80,6 +80,16 @@ pub(crate) struct PendingPmuVoltRestore {
     pub target_uv: u32,
 }
 
+/// Retained GV100 P0 baseline together with optional persisted Phase 3 state (recorded after
+/// PMU VOLT confirms the original rail is restored and before `retained_gv100_pmu_volt` is
+/// cleared, so later retries verify the live rail and finish Phase 3 rather than replaying a
+/// post-raise `SavedP0State::vid_pwm` snapshot on PRIV-locked hardware).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedGv100P0 {
+    pub saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
+    pub phase3: Option<nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3>,
+}
+
 pub struct KernelGpu {
     // One base reference belongs to the PCI driver until removal's last action.
     lifetime: AtomicU32,
@@ -108,7 +118,7 @@ pub struct KernelGpu {
     gv100_slot_owned: Cell<bool>,
     // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
     // could not confirm full restoration, so a subsequent session or device removal can retry.
-    retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
+    retained_gv100_p0: Cell<Option<RetainedGv100P0>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
 }
@@ -936,13 +946,30 @@ impl LockedGpuRegisters {
             self.release_clean_gv100_recovery_slot();
         }
     }
-    pub(crate) fn retained_gv100_p0(&self) -> Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State> {
+    pub(crate) fn retained_gv100_p0(&self) -> Option<RetainedGv100P0> {
         unsafe { (*self.registers.gpu.raw.as_ptr()).retained_gv100_p0.get() }
     }
     pub(crate) fn retain_gv100_p0(&mut self, saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State) {
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
-            (*gpu).retained_gv100_p0.set(Some(saved));
+            (*gpu).retained_gv100_p0.set(Some(RetainedGv100P0 {
+                saved,
+                phase3: None,
+            }));
+            sync_durable_gv100_recovery(gpu);
+        }
+    }
+    pub(crate) fn retain_gv100_p0_phase3(
+        &mut self,
+        saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
+        phase3: nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3,
+    ) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            (*gpu).retained_gv100_p0.set(Some(RetainedGv100P0 {
+                saved,
+                phase3: Some(phase3),
+            }));
             sync_durable_gv100_recovery(gpu);
         }
     }
@@ -1768,7 +1795,7 @@ struct RetainedGv100Slot {
     boot0: u32,
     reserved: bool,
     module_pinned: bool,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<RetainedGv100P0>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 }
@@ -1959,7 +1986,7 @@ fn reserve_gv100_recovery_payload_with_hooks(
     module_put: fn(),
 ) -> (
     bool,
-    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<RetainedGv100P0>,
     Option<PendingPmuVoltRestore>,
     Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) {
@@ -2034,11 +2061,7 @@ fn reserve_gv100_recovery_slot_with_hooks(
     owner_gen: u64,
     module_get: fn() -> bool,
     module_put: fn(),
-) -> (
-    bool,
-    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
-    Option<PendingPmuVoltRestore>,
-) {
+) -> (bool, Option<RetainedGv100P0>, Option<PendingPmuVoltRestore>) {
     let (ok, p0, volt, _) = reserve_gv100_recovery_payload_with_hooks(
         silicon_uuid,
         boot0,
@@ -2055,7 +2078,7 @@ fn reserve_gv100_recovery_payload_for_owner(
     owner_gen: u64,
 ) -> (
     bool,
-    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<RetainedGv100P0>,
     Option<PendingPmuVoltRestore>,
     Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) {
@@ -2082,7 +2105,7 @@ fn claim_retained_gv100_recovery_payload_on_probe(
     boot0: u32,
     owner_gen: u64,
 ) -> (
-    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    Option<RetainedGv100P0>,
     Option<PendingPmuVoltRestore>,
     Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     bool,
@@ -2113,11 +2136,7 @@ fn claim_retained_gv100_recovery_on_probe(
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
     owner_gen: u64,
-) -> (
-    Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
-    Option<PendingPmuVoltRestore>,
-    bool,
-) {
+) -> (Option<RetainedGv100P0>, Option<PendingPmuVoltRestore>, bool) {
     let (p0, volt, _, ok) =
         claim_retained_gv100_recovery_payload_on_probe(silicon_uuid, boot0, owner_gen);
     (p0, volt, ok)
@@ -2129,7 +2148,7 @@ fn claim_retained_gv100_recovery_on_probe(
 /// the slot.
 fn update_gv100_recovery_payload_for_owner(
     owner_gen: u64,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<RetainedGv100P0>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) -> bool {
@@ -2155,7 +2174,7 @@ fn update_gv100_recovery_payload_for_owner(
 #[cfg(test)]
 fn update_gv100_recovery_for_owner(
     owner_gen: u64,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<RetainedGv100P0>,
     pmu_volt: Option<PendingPmuVoltRestore>,
 ) -> bool {
     update_gv100_recovery_payload_for_owner(owner_gen, p0_baseline, pmu_volt, None)
@@ -2173,7 +2192,7 @@ fn update_gv100_recovery_for_owner(
 #[inline(never)]
 fn handoff_gv100_recovery_payload_at_removal_with_hooks(
     owner_gen: u64,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<RetainedGv100P0>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     module_put: fn(),
@@ -2212,7 +2231,7 @@ fn handoff_gv100_recovery_payload_at_removal_with_hooks(
 #[cfg(test)]
 fn handoff_gv100_recovery_at_removal_with_hooks(
     owner_gen: u64,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<RetainedGv100P0>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     module_put: fn(),
 ) {
@@ -2227,7 +2246,7 @@ fn handoff_gv100_recovery_at_removal_with_hooks(
 
 fn handoff_gv100_recovery_at_removal(
     owner_gen: u64,
-    p0_baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<RetainedGv100P0>,
     pmu_volt: Option<PendingPmuVoltRestore>,
     idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
 ) {
@@ -2238,6 +2257,24 @@ fn handoff_gv100_recovery_at_removal(
         idle_pcie_gen,
         real_gv100_module_put,
     );
+}
+
+fn retry_retained_gv100_p0_bar0<R, D>(
+    io: &mut R,
+    rec: RetainedGv100P0,
+    delay_us: D,
+) -> nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome
+where
+    R: nv_rs_core::gpu::registers::RegisterIo,
+    D: FnMut(u32),
+{
+    if let Some(phase3) = rec.phase3 {
+        nv_rs_core::gpu::gv100_p0_boost::retry_gv100_p0_phase3_with_bar0_pwm(
+            io, rec.saved, phase3, delay_us,
+        )
+    } else {
+        nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(io, rec.saved, delay_us)
+    }
 }
 
 unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
@@ -2272,13 +2309,10 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
         if !valid(storage) {
             return -22;
         }
-        if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
+        if let Some(rec) = (*storage).retained_gv100_p0.get() {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
-            if nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
-                &mut io,
-                saved_p0,
-                |us| nv_rs_os_busy_us(us),
-            ) == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored
+            if retry_retained_gv100_p0_bar0(&mut io, rec, |us| nv_rs_os_busy_us(us))
+                == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored
             {
                 (*storage).retained_gv100_p0.set(None);
             }
@@ -3188,7 +3222,7 @@ mod pm_tests {
             0xff, 0x02,
         ];
         let boot0 = nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100;
-        let saved_p0_a = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
+        let saved_state_a = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
             vid_pwm0: nv_rs_core::gpu::gv100_p0_boost::P0_VID_PERIOD,
             vid_pwm1: 0x50,
             ldiv0: 0x8710_0001,
@@ -3199,11 +3233,18 @@ mod pm_tests {
             cur_vid_duty: 0x50,
             tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
         };
-        let saved_p0_b = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
-            vid_pwm1: 0x48,
-            orig_ndiv: [81; 4],
-            cur_vid_duty: 0x48,
-            ..saved_p0_a
+        let saved_p0_a = RetainedGv100P0 {
+            saved: saved_state_a,
+            phase3: None,
+        };
+        let saved_p0_b = RetainedGv100P0 {
+            saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
+                vid_pwm1: 0x48,
+                orig_ndiv: [81; 4],
+                cur_vid_duty: 0x48,
+                ..saved_state_a
+            },
+            phase3: None,
         };
         let pending_volt_a = PendingPmuVoltRestore {
             cur_uv: 950_000,
@@ -3613,5 +3654,247 @@ mod pm_tests {
         }
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gv100_recovery());
+
+        // 8) Phase 3 recovery state (including workstation rail_cal) persisted before clearing
+        //    PMU VOLT survives handoff and re-probe intact (keeping the module pinned) and is
+        //    retired by a verified cold reset.
+        let ws_rail_cal = nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration {
+            slave_ratio_pct: nv_rs_core::gpu::gv100_p0_boost::QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: nv_rs_core::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration::V100_DEFAULT
+        };
+        let phase3_rec = RetainedGv100P0 {
+            saved: saved_state_a,
+            phase3: Some(nv_rs_core::gpu::gv100_p0_boost::PendingP0Phase3 {
+                rail_uv: 668_750,
+                expected_pwm: Some((nv_rs_core::gpu::gv100_p0_boost::P0_VID_PERIOD, 0x3b)),
+                rail_cal: Some(ws_rail_cal),
+            }),
+        };
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_a,
+                boot0,
+                300,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        // Step 1: persist Phase 3 state WHILE pending VOLT record is still present.
+        assert!(update_gv100_recovery_for_owner(
+            300,
+            Some(phase3_rec),
+            Some(pending_volt_a),
+        ));
+        // Step 2: clear PMU VOLT record; Phase 3 record stays persisted.
+        assert!(update_gv100_recovery_for_owner(300, Some(phase3_rec), None));
+        handoff_gv100_recovery_at_removal_with_hooks(300, Some(phase3_rec), None, test_module_put);
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1);
+        assert!(waiting_for_uuid(uuid_a));
+        // Re-probe claims exact Phase 3 record with VOLT already cleared.
+        let (reclaimed_p3, reclaimed_volt, ok) =
+            claim_retained_gv100_recovery_on_probe(Some(uuid_a), boot0, 301);
+        assert!(ok);
+        assert_eq!(reclaimed_p3, Some(phase3_rec));
+        assert_eq!(reclaimed_volt, None);
+        // Hand off again, then verify cold reset retires the Phase 3 record and releases the pin.
+        handoff_gv100_recovery_at_removal_with_hooks(301, Some(phase3_rec), None, test_module_put);
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1);
+        assert!(retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+            Some(uuid_a),
+            boot0,
+            302,
+            test_module_put,
+        ));
+        assert!(!waiting_for_uuid(uuid_a));
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn gv100_bar0_retry_routes_phase3_and_fails_closed_on_missing_or_mismatched_pwm() {
+        use nv_rs_core::gpu::gv100_p0_boost::{
+            BOOT0_GV100, LDIV_0, LDIV_1, NAFLL_GPC, NAFLL_NVD, NAFLL_OFF_SW_FREQ_REQ, NAFLL_SYS,
+            NAFLL_XBAR, P0RestoreOutcome, P0_VID_PERIOD, PendingP0Phase3, SavedP0State,
+            ThermalTier, VID0_PWM_0, VID0_PWM_1,
+        };
+
+        struct PrivLockedP0Io {
+            pwm0: u32,
+            pwm1: u32,
+            ldiv0: u32,
+            ldiv1: u32,
+            nafll: [u32; 4],
+            vid_writes: u32,
+        }
+        impl PrivLockedP0Io {
+            fn new(pwm0: u32, pwm1: u32, gpc_ndiv: u32) -> Self {
+                Self {
+                    pwm0,
+                    pwm1,
+                    ldiv0: 0x8710_0001,
+                    ldiv1: 0x8710_0001,
+                    nafll: [
+                        (74 << 4) | 0xc,
+                        (74 << 4) | 0xc,
+                        (74 << 4) | 0xc,
+                        (gpc_ndiv << 4) | 0xc,
+                    ],
+                    vid_writes: 0,
+                }
+            }
+        }
+        impl nv_rs_core::gpu::registers::RegisterIo for PrivLockedP0Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(match offset {
+                    0x0000_0000 => BOOT0_GV100,
+                    VID0_PWM_0 => self.pwm0,
+                    VID0_PWM_1 => self.pwm1,
+                    LDIV_0 => self.ldiv0,
+                    LDIV_1 => self.ldiv1,
+                    o if o == NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ => self.nafll[0],
+                    o if o == NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ => self.nafll[1],
+                    o if o == NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ => self.nafll[2],
+                    o if o == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ => self.nafll[3],
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                match offset {
+                    VID0_PWM_0 | VID0_PWM_1 => {
+                        // PRIV-locked: ignore host writes.
+                        self.vid_writes += 1;
+                    }
+                    LDIV_0 => self.ldiv0 = value,
+                    LDIV_1 => self.ldiv1 = value,
+                    o if o == NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ => self.nafll[0] = value,
+                    o if o == NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ => self.nafll[1] = value,
+                    o if o == NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ => self.nafll[2] = value,
+                    o if o == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ => self.nafll[3] = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let post_raise_saved = SavedP0State {
+            vid_pwm0: P0_VID_PERIOD,
+            vid_pwm1: 0x60, // post-raise PWM snapshot
+            ldiv0: 0x8710_0001,
+            ldiv1: 0x8710_0001,
+            orig_ndiv: [74, 74, 74, 100],
+            max_gpc_ndiv: 204,
+            cur_gpc_ndiv: 74,
+            cur_vid_duty: 0x60,
+            tier: ThermalTier::Full,
+        };
+
+        // Without Phase 3 state, removal retry uses ordinary restore and fails on PRIV-locked PWM.
+        let mut io_plain = PrivLockedP0Io::new(P0_VID_PERIOD, 0x3b, 74);
+        assert_eq!(
+            retry_retained_gv100_p0_bar0(
+                &mut io_plain,
+                RetainedGv100P0 {
+                    saved: post_raise_saved,
+                    phase3: None,
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!((io_plain.nafll[3] >> 4) & 0x1ff, 74);
+
+        // With Phase 3 state and matching live BAR0 PWM, removal retry succeeds without touching VID0_PWM.
+        let mut io_p3 = PrivLockedP0Io::new(P0_VID_PERIOD, 0x3b, 74);
+        assert_eq!(
+            retry_retained_gv100_p0_bar0(
+                &mut io_p3,
+                RetainedGv100P0 {
+                    saved: post_raise_saved,
+                    phase3: Some(PendingP0Phase3 {
+                        rail_uv: 668_750,
+                        expected_pwm: Some((P0_VID_PERIOD, 0x3b)),
+                        rail_cal: None,
+                    }),
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!((io_p3.nafll[3] >> 4) & 0x1ff, 100);
+        assert_eq!(io_p3.vid_writes, 0);
+
+        // With workstation calibration persisted in `phase3.rail_cal`, removal retry enforces
+        // `WorkstationStaticNafll` + Quadro GV100 slave ratios rather than Tesla V100 defaults.
+        let ws_cal = nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration {
+            slave_ratio_pct: nv_rs_core::gpu::gv100_p0_boost::QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: nv_rs_core::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..nv_rs_core::gpu::gv100_p0_boost::P0RailCalibration::V100_DEFAULT
+        };
+        let ws_saved = SavedP0State {
+            orig_ndiv: [171, 74, 74, 180],
+            max_gpc_ndiv: 188,
+            ..post_raise_saved
+        };
+        let mut io_ws_950 = PrivLockedP0Io::new(P0_VID_PERIOD, 0x68, 74);
+        assert_eq!(
+            retry_retained_gv100_p0_bar0(
+                &mut io_ws_950,
+                RetainedGv100P0 {
+                    saved: ws_saved,
+                    phase3: Some(PendingP0Phase3 {
+                        rail_uv: 950_000,
+                        expected_pwm: Some((P0_VID_PERIOD, 0x68)),
+                        rail_cal: Some(ws_cal),
+                    }),
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!((io_ws_950.nafll[3] >> 4) & 0x1ff, 74);
+        assert_eq!(io_ws_950.vid_writes, 0);
+
+        let mut io_ws_1000 = PrivLockedP0Io::new(P0_VID_PERIOD, 0x70, 74);
+        assert_eq!(
+            retry_retained_gv100_p0_bar0(
+                &mut io_ws_1000,
+                RetainedGv100P0 {
+                    saved: ws_saved,
+                    phase3: Some(PendingP0Phase3 {
+                        rail_uv: 1_000_000,
+                        expected_pwm: Some((P0_VID_PERIOD, 0x70)),
+                        rail_cal: Some(ws_cal),
+                    }),
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!((io_ws_1000.nafll[0] >> 4) & 0x1ff, 171);
+        assert_eq!((io_ws_1000.nafll[3] >> 4) & 0x1ff, 180);
+        assert_eq!(io_ws_1000.vid_writes, 0);
+
+        // Missing or mismatched expected_pwm fails closed without ramping clocks.
+        for bad_expected in [None, Some((P0_VID_PERIOD, 0x3c))] {
+            let mut io_bad = PrivLockedP0Io::new(P0_VID_PERIOD, 0x3b, 74);
+            assert_eq!(
+                retry_retained_gv100_p0_bar0(
+                    &mut io_bad,
+                    RetainedGv100P0 {
+                        saved: post_raise_saved,
+                        phase3: Some(PendingP0Phase3 {
+                            rail_uv: 668_750,
+                            expected_pwm: bad_expected,
+                            rail_cal: None,
+                        }),
+                    },
+                    |_| {},
+                ),
+                P0RestoreOutcome::Incomplete
+            );
+            assert_eq!((io_bad.nafll[3] >> 4) & 0x1ff, 74);
+            assert_eq!(io_bad.vid_writes, 0);
+        }
     }
 }

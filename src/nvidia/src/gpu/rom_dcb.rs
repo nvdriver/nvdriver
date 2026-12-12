@@ -1,8 +1,9 @@
 //! Original DCB header decoder `_nv000066rm` and signature gate `_nv000071rm`.
 use super::rom_validate::SafetyError;
+use crate::le;
 use nv_rs_abi::NvStatus;
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
-    output[index..index + 4].copy_from_slice(&value.to_le_bytes());
+    le::idx::put_u32(output, index, value);
 }
 /// CPU-image subset. The original initial raw version-byte read is unchecked;
 /// an out-of-backing pointer is an explicit safety error here.
@@ -16,7 +17,7 @@ pub fn parse_header(
     if !(0x40..=0x43).contains(&version) {
         return Ok(NvStatus(0x40));
     }
-    output.fill(0);
+    le::idx::zero(output);
     let base_bytes = if version == 0x43 { 53 } else { 23 };
     let Some(base) = data.get(offset..offset.saturating_add(base_bytes)) else {
         return Ok(NvStatus(0x37));
@@ -408,10 +409,19 @@ impl DcbGpioEntry {
             on_enable: ((word1 >> 7) & 1) as u8,
             pwm: ((word0 >> 31) & 1) as u8,
             mode: ((word0 >> 16) & 0xff) as u8,
-            input_hw_enum: (word1 & 0xf) as u8,
-            output_hw_enum: ((word0 >> 29) & 1) as u8,
+            input_hw_enum: ((word0 >> 24) & 0x1f) as u8,
+            output_hw_enum: ((word0 >> 16) & 0xff) as u8,
             init_state: ((word0 >> 7) & 1) as u8,
         })
+    }
+
+    /// Returns the 4-bit PMU `PMGR_GPIO_INIT_CFG` pin flags (`_nv030071rm`):
+    /// bit 0 = `off_data`, bit 1 = `off_enable`, bit 2 = `on_data`, bit 3 = `on_enable`.
+    pub const fn pmu_init_flags(&self) -> u8 {
+        (self.off_data & 1)
+            | ((self.off_enable & 1) << 1)
+            | ((self.on_data & 1) << 2)
+            | ((self.on_enable & 1) << 3)
     }
 }
 #[cfg(test)]
@@ -530,14 +540,15 @@ mod tests {
         assert_eq!(g40.pwm, 1);
         assert!(DcbGpioEntry::decode_v40(0x0000_ff00).is_none());
 
-        // DCB 4.1 GPIO entry (_nv059910rm)
-        let g41 = DcbGpioEntry::decode_v41(0xa003_2209, 0x00a5).unwrap();
+        // DCB 4.1 GPIO entry (_nv059917rm -> _nv029908rm):
+        // word0[23:16] = output_hw_enum (`OBJGPIO+0x763`), word0[28:24] = input_hw_enum (`OBJGPIO+0x764`).
+        let g41 = DcbGpioEntry::decode_v41(0x9f03_2209, 0x00a5).unwrap();
         assert_eq!(g41.pin, 9);
         assert_eq!(g41.function, 0x22);
         assert_eq!(g41.mode, 3);
         assert_eq!(g41.pwm, 1);
-        assert_eq!(g41.output_hw_enum, 1);
-        assert_eq!(g41.input_hw_enum, 5);
+        assert_eq!(g41.output_hw_enum, 3);
+        assert_eq!(g41.input_hw_enum, 0x1f);
         assert_eq!(g41.off_enable, 1);
         assert_eq!(g41.on_enable, 1);
     }

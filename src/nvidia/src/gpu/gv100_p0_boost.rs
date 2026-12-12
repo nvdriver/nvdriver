@@ -8,7 +8,9 @@
 //! Includes a 1 Hz on-die thermal guard (`NV_THERM_TEMPENC_TEMP_FIXED_POINT` `0x20400`)
 //! with hysteresis that smoothly steps GPC clock & voltage down at `>= 75 C` (`1380 MHz`)
 //! and `>= 81 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
+use crate::gpu::bar0_poll::{is_pri_fault_word, poll_until_checked};
 use crate::gpu::registers::RegisterIo;
+use nv_rs_abi::NvStatus;
 
 /// `NV_PMC_BOOT_0` chip-ID canary (`0x000000`).
 pub const PMC_BOOT_0: u32 = 0x0000_0000;
@@ -59,6 +61,105 @@ pub const DEFAULT_IDLE_P8_GPC_NDIV: u16 = 40;
 /// while NAFLL runs in rigid open-loop `SW_OVERRIDE_NDIV` mode.
 pub const AUTO_VBIOS_GPC_NDIV: u16 = 511;
 pub const MAX_SAFE_GPC_NDIV: u16 = 204; // 1530.0 MHz (V100-SXM2 factory max boost)
+/// Workstation GV100 (Quadro GV100) peak VBIOS boost NDIV ceiling (`217 * 7.5 = 1627.5 MHz`),
+/// permitted only when PMU VOLT confirms the LOGIC rail was raised.
+pub const MAX_WORKSTATION_GPC_NDIV: u16 = 217;
+/// Fixed empirical slave fabric ratios `[XBAR%, NVD%, SYS%]` relative to `GPC`
+/// (`XBAR = 95%`, `NVD = 90%`, `SYS = 93%`), verified against Quadro GV100 (`10de:1dba`)
+/// VBIOS `BIT 'C' +0x0c` (`CLK_PROG 1.0` `prog[4]`, `[A]`). Scoped strictly to validated
+/// Quadro GV100 (`10de:1dba`) boards rather than dynamically parsed from VBIOS `CLK_PROG`.
+pub const QUADRO_GV100_SLAVE_RATIO_PCT: [u8; 3] = [95, 90, 93];
+
+/// Per-GPU VBIOS PWM voltage calibration, slave fabric ratios, and V/F curve profile for
+/// [`boost_gv100_p0_calibrated`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P0RailCalibration {
+    pub pwm_base_uv: i32,
+    pub pwm_scale_uv: i32,
+    pub max_gpc_ndiv: u16,
+    /// Optional slave fabric ratios `[XBAR%, NVD%, SYS%]` relative to `eff_gpc`
+    /// (`[0, 0, 0]` keeps legacy Tesla V100 `P0_XBAR_NDIV`/`P0_NVD_NDIV`/`P0_SYS_NDIV`;
+    /// fixed [`QUADRO_GV100_SLAVE_RATIO_PCT`] calibration is scoped to validated Quadro
+    /// GV100 `10de:1dba` boards).
+    pub slave_ratio_pct: [u8; 3],
+    /// LOGIC rail V/F curve profile (`TeslaV100` vs `WorkstationStaticNafll`).
+    pub vf_profile: crate::gpu::pmu_volt::VfCurveProfile,
+}
+
+impl P0RailCalibration {
+    /// Default Tesla V100 calibration (`300 mV` base, `+1000 mV` scale, `204` NDIV max).
+    pub const V100_DEFAULT: Self = Self {
+        pwm_base_uv: 300_000,
+        pwm_scale_uv: 1_000_000,
+        max_gpc_ndiv: MAX_SAFE_GPC_NDIV,
+        slave_ratio_pct: [0, 0, 0],
+        vf_profile: crate::gpu::pmu_volt::VfCurveProfile::TeslaV100,
+    };
+
+    #[inline]
+    pub const fn effective_max_gpc_ndiv(self) -> u16 {
+        if self.max_gpc_ndiv < MIN_SAFE_GPC_NDIV {
+            MIN_SAFE_GPC_NDIV
+        } else if self.max_gpc_ndiv > MAX_WORKSTATION_GPC_NDIV {
+            MAX_WORKSTATION_GPC_NDIV
+        } else {
+            self.max_gpc_ndiv
+        }
+    }
+
+    #[inline]
+    pub const fn has_slave_ratios(self) -> bool {
+        self.slave_ratio_pct[0] != 0 || self.slave_ratio_pct[1] != 0 || self.slave_ratio_pct[2] != 0
+    }
+
+    /// Computes `[XBAR, NVD, SYS]` NDIVs capped by `slave_ratio_pct` relative to `gpc_ndiv`
+    /// (and never above `P0_XBAR_NDIV`/`P0_NVD_NDIV`/`P0_SYS_NDIV` or below `MIN_SAFE_GPC_NDIV`).
+    #[inline]
+    pub const fn slave_ndivs(self, gpc_ndiv: u16) -> [u16; 3] {
+        const DEFAULTS: [u16; 3] = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV];
+        let mut out = DEFAULTS;
+        let mut i = 0usize;
+        while i < 3 {
+            let pct = self.slave_ratio_pct[i];
+            if pct != 0 {
+                let scaled = ((gpc_ndiv as u32) * (pct as u32)) / 100;
+                out[i] = if scaled < (MIN_SAFE_GPC_NDIV as u32) {
+                    MIN_SAFE_GPC_NDIV
+                } else if scaled > (DEFAULTS[i] as u32) {
+                    DEFAULTS[i]
+                } else {
+                    scaled as u16
+                };
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[inline]
+    const fn is_default_pwm(self) -> bool {
+        self.pwm_base_uv == 300_000
+            && self.pwm_scale_uv == 1_000_000
+            && !self.vf_profile.is_workstation()
+    }
+}
+
+/// Converts a VBIOS-reported boost GPC clock (kHz) into a safe GV100 NDIV ceiling
+/// clamped to `[MAX_SAFE_GPC_NDIV, MAX_WORKSTATION_GPC_NDIV]` (`204..=217`).
+#[inline]
+pub const fn max_gpc_ndiv_for_vbios_boost_khz(boost_gpc_khz: Option<u32>) -> u16 {
+    let Some(khz) = boost_gpc_khz else {
+        return MAX_SAFE_GPC_NDIV;
+    };
+    let ndiv = khz.saturating_add(3_750) / 7_500;
+    if ndiv <= MAX_SAFE_GPC_NDIV as u32 {
+        MAX_SAFE_GPC_NDIV
+    } else if ndiv >= MAX_WORKSTATION_GPC_NDIV as u32 {
+        MAX_WORKSTATION_GPC_NDIV
+    } else {
+        ndiv as u16
+    }
+}
 /// Highest GPC NDIV applied while the LOGIC rail is still at its VBIOS boot voltage
 /// on Tesla V100 (`VID0_PWM_0 = 0xa0`, `VID0_PWM_1 >= 0x43` / `718.75 mV` raw PWM scale).
 /// This cap is nvdriver policy (all-silicon-bin stability without PMU VOLT scaling),
@@ -90,21 +191,40 @@ pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
     (ndiv as u32) * 7_500
 }
 
-/// Decodes the raw GV100 `VOLT_DEVICE_PWM` (`BIT 'P'` `P[27][0]`) LOGIC rail microvolts
-/// from `NV_THERM_VID0_PWM_0` (`period` in `[11:0]`) and `NV_THERM_VID0_PWM_1` (`duty` in `[11:0]`).
+/// Decodes the GV100 `VOLT_DEVICE_PWM` (`BIT 'P'` `P[27]`) LOGIC rail microvolts from
+/// `NV_THERM_VID0_PWM_0` (`period` in `[11:0]`) and `NV_THERM_VID0_PWM_1` (`duty` in `[11:0]`)
+/// using explicit VBIOS `(base_uv, scale_uv)` parameters (`_nv000275rm`: supports both
+/// positive- and negative-slope VRMs).
 ///
-/// Returns `None` if either register is a bus error or carries an uninitialized/invalid duty/period.
+/// Returns `None` if either register is a bus error, carries an invalid period/duty, or
+/// decodes to a non-positive voltage.
 #[inline]
-pub const fn vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
-    if is_bus_error(pwm0) || is_bus_error(pwm1) {
+pub const fn vid_pwm_to_rail_uv_with_params(
+    pwm0: u32,
+    pwm1: u32,
+    base_uv: i32,
+    scale_uv: i32,
+) -> Option<u32> {
+    if is_bus_error(pwm0) || is_bus_error(pwm1) || scale_uv == 0 {
         return None;
     }
     let period = pwm0 & 0x0fff;
     let duty = pwm1 & 0x0fff;
-    if period == 0 || duty == 0 || duty > period {
+    if period == 0 || duty > period || (scale_uv > 0 && duty == 0) {
         return None;
     }
-    Some(300_000u32.saturating_add(duty.saturating_mul(1_000_000) / period))
+    let uv = (base_uv as i64) + ((duty as i64) * (scale_uv as i64)) / (period as i64);
+    if uv <= 0 || uv > 1_500_000 {
+        return None;
+    }
+    Some(uv as u32)
+}
+
+/// Decodes the raw GV100 `VOLT_DEVICE_PWM` (`BIT 'P'` `P[27][0]`) LOGIC rail microvolts
+/// using Tesla V100's `(300_000, +1_000_000)` PWM parameters.
+#[inline]
+pub const fn vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
+    vid_pwm_to_rail_uv_with_params(pwm0, pwm1, 300_000, 1_000_000)
 }
 
 /// Classification of a live `(VID0_PWM_0, VID0_PWM_1)` reading against Tesla V100's
@@ -123,14 +243,14 @@ pub enum RailCap {
     Unknown,
 }
 
-/// Classifies a live `(VID0_PWM_0, VID0_PWM_1)` reading into [`RailCap`].
+/// Classifies a decoded LOGIC rail microvolt reading into [`RailCap`].
 ///
 /// Below `718.75 mV` (e.g. Quadro GV100 per-die VBIOS bins `0x3b..0x3f` = `668.75..693.75 mV`),
 /// derates by 6 NDIV (45 MHz) per 6.25 mV PWM step (`7.2 MHz/mV`), floored at
 /// [`MIN_SAFE_GPC_NDIV`] (`74` = `555.0 MHz`).
 #[inline]
-pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
-    let Some(rail_uv) = vid_pwm_to_rail_uv(pwm0, pwm1) else {
+pub const fn classify_boot_rail_cap_uv(rail_uv: Option<u32>) -> RailCap {
+    let Some(rail_uv) = rail_uv else {
         return RailCap::Unknown;
     };
     if rail_uv >= V100_BOOT_RAIL_UV {
@@ -144,6 +264,25 @@ pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
     } else {
         RailCap::Derated(cap as u16)
     }
+}
+
+/// Classifies a live `(VID0_PWM_0, VID0_PWM_1)` reading with explicit VBIOS PWM parameters.
+#[inline]
+pub const fn classify_boot_rail_cap_with_params(
+    pwm0: u32,
+    pwm1: u32,
+    base_uv: i32,
+    scale_uv: i32,
+) -> RailCap {
+    classify_boot_rail_cap_uv(vid_pwm_to_rail_uv_with_params(
+        pwm0, pwm1, base_uv, scale_uv,
+    ))
+}
+
+/// Classifies a live `(VID0_PWM_0, VID0_PWM_1)` reading into [`RailCap`] using default GV100 PWM scaling.
+#[inline]
+pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
+    classify_boot_rail_cap_uv(vid_pwm_to_rail_uv(pwm0, pwm1))
 }
 
 /// Computes a conservative all-domain (`XBAR`/`NVD`/`SYS`/`GPC`) NDIV ceiling when the live
@@ -160,13 +299,69 @@ pub const fn boot_volt_lower_rail_cap(pwm0: u32, pwm1: u32) -> Option<u16> {
     }
 }
 
+/// Returns the maximum GPC NDIV safely backed by a live PRIV-locked `(pwm0, pwm1)` reading
+/// under `(base_uv, scale_uv)` and `vf_profile`, combining boot-voltage derating with the
+/// exact inverse VF curve ([`crate::gpu::pmu_volt::VfCurveProfile::max_gpc_ndiv_for_rail_uv`],
+/// without rounding the decoded rail voltage upward).
+#[inline]
+pub const fn rail_backed_max_gpc_ndiv_with_params_for_profile(
+    pwm0: u32,
+    pwm1: u32,
+    base_uv: i32,
+    scale_uv: i32,
+    vf_profile: crate::gpu::pmu_volt::VfCurveProfile,
+) -> Option<u16> {
+    let Some(uv) = vid_pwm_to_rail_uv_with_params(pwm0, pwm1, base_uv, scale_uv) else {
+        return None;
+    };
+    let boot_cap = match classify_boot_rail_cap_uv(Some(uv)) {
+        RailCap::Nominal => BOOT_VOLT_MAX_GPC_NDIV,
+        RailCap::Derated(cap) => cap,
+        RailCap::Unknown => return None,
+    };
+    match vf_profile.max_gpc_ndiv_for_rail_uv(uv) {
+        Some(vf_cap) if vf_cap > boot_cap => Some(vf_cap),
+        _ => Some(boot_cap),
+    }
+}
+
+/// Returns the maximum GPC NDIV safely backed by a live PRIV-locked `(pwm0, pwm1)` reading
+/// under `(base_uv, scale_uv)` on the Tesla V100 V/F curve.
+#[inline]
+pub const fn rail_backed_max_gpc_ndiv_with_params(
+    pwm0: u32,
+    pwm1: u32,
+    base_uv: i32,
+    scale_uv: i32,
+) -> Option<u16> {
+    rail_backed_max_gpc_ndiv_with_params_for_profile(
+        pwm0,
+        pwm1,
+        base_uv,
+        scale_uv,
+        crate::gpu::pmu_volt::VfCurveProfile::TeslaV100,
+    )
+}
+
+/// Effective boot-voltage GPC NDIV ceiling for a live `(VID0_PWM_0, VID0_PWM_1)` reading
+/// using explicit VBIOS PWM calibration.
+#[inline]
+pub const fn boot_volt_max_gpc_ndiv_for_pwm_with_params(
+    pwm0: u32,
+    pwm1: u32,
+    base_uv: i32,
+    scale_uv: i32,
+) -> u16 {
+    match classify_boot_rail_cap_with_params(pwm0, pwm1, base_uv, scale_uv) {
+        RailCap::Derated(cap) => cap,
+        RailCap::Nominal | RailCap::Unknown => BOOT_VOLT_MAX_GPC_NDIV,
+    }
+}
+
 /// Effective boot-voltage GPC NDIV ceiling for a live `(VID0_PWM_0, VID0_PWM_1)` reading.
 #[inline]
 pub const fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
-    match boot_volt_lower_rail_cap(pwm0, pwm1) {
-        Some(cap) => cap,
-        None => BOOT_VOLT_MAX_GPC_NDIV,
-    }
+    boot_volt_max_gpc_ndiv_for_pwm_with_params(pwm0, pwm1, 300_000, 1_000_000)
 }
 
 /// Applies an explicit boot-voltage GPC cap to a requested P0 GPC NDIV.
@@ -366,8 +561,12 @@ pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 160 {
         return 62;
     }
-    let delta = (ndiv as u32) - 160;
-    let duty = 62 + (delta * 2 + 1) / 3 + 1;
+    if ndiv <= BOOT_VOLT_MAX_GPC_NDIV {
+        let delta = (ndiv as u32) - 160;
+        return 62 + (delta * 2 + 1) / 3 + 1;
+    }
+    let uv = crate::gpu::pmu_volt::target_volt_uv_for_ndiv(ndiv);
+    let duty = uv.saturating_sub(300_000) / crate::gpu::pmu_volt::VOLT_STEP_UV;
     if duty > 96 {
         96
     } else {
@@ -376,8 +575,8 @@ pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
 }
 
 #[inline]
-const fn is_bus_error(val: u32) -> bool {
-    val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
+pub const fn is_bus_error(val: u32) -> bool {
+    is_pri_fault_word(val)
 }
 
 #[inline]
@@ -428,6 +627,44 @@ impl SavedP0State {
         }
     }
 
+    #[inline]
+    const fn known_vid_duty(self) -> Option<u32> {
+        if self.cur_vid_duty == VID_DUTY_UNKNOWN {
+            None
+        } else {
+            Some(self.cur_vid_duty & VID_DUTY_MASK)
+        }
+    }
+
+    #[inline]
+    const fn slave_clocks_dirty(self) -> bool {
+        self.cur_vid_duty != VID_DUTY_UNKNOWN && (self.cur_vid_duty & SLAVE_CLOCKS_DIRTY_BIT) != 0
+    }
+
+    #[inline]
+    fn set_vid_duty(&mut self, duty: u32, keep_slave_dirty: bool) {
+        let dirty = if keep_slave_dirty {
+            SLAVE_CLOCKS_DIRTY_BIT
+        } else {
+            0
+        };
+        self.cur_vid_duty = (duty & VID_DUTY_MASK) | dirty;
+    }
+
+    #[inline]
+    fn mark_slave_clocks_dirty(&mut self) {
+        if self.cur_vid_duty != VID_DUTY_UNKNOWN {
+            self.cur_vid_duty |= SLAVE_CLOCKS_DIRTY_BIT;
+        }
+    }
+
+    #[inline]
+    fn clear_slave_clocks_dirty(&mut self) {
+        if self.cur_vid_duty != VID_DUTY_UNKNOWN {
+            self.cur_vid_duty &= !SLAVE_CLOCKS_DIRTY_BIT;
+        }
+    }
+
     /// Reconciles cached live boost state after a failed runtime `boost_gv100_p0` call:
     /// marks `cur_vid_duty` unknown so `thermal_tick_gv100_p0` will re-verify and reprogram
     /// `VID0_PWM` on the next readable tick, and refreshes `cur_gpc_ndiv` from hardware in
@@ -435,7 +672,7 @@ impl SavedP0State {
     pub fn sync_after_failed_boost<R: RegisterIo>(&mut self, regs: &mut R) {
         self.cur_vid_duty = VID_DUTY_UNKNOWN;
         if let Some(live) = read_gv100_gpc_nafll_ndiv(regs) {
-            if (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&live) {
+            if (MIN_SAFE_GPC_NDIV..=MAX_WORKSTATION_GPC_NDIV).contains(&live) {
                 self.cur_gpc_ndiv = live;
             }
         }
@@ -517,6 +754,11 @@ pub enum P0BoostStatus {
 
 const NAFLLS: [u32; 4] = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
 const VID_DUTY_UNKNOWN: u32 = u32::MAX;
+const VID_DUTY_MASK: u32 = 0x0000_0fff;
+/// High flag bit in [`SavedP0State::cur_vid_duty`] recording that a multi-domain thermal
+/// NAFLL ramp failed mid-flight so the next thermal tick must reconcile live slave
+/// (`XBAR`/`NVD`/`SYS`) clocks even when `cur_gpc_ndiv` already matches `next_ndiv`.
+const SLAVE_CLOCKS_DIRTY_BIT: u32 = 1u32 << 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VidWriteResult {
@@ -530,25 +772,127 @@ enum VidWriteResult {
     PostWriteAmbiguous,
 }
 
-/// Outcome of [`restore_gv100_p0`].
+/// Outcome of [`restore_gv100_p0`] / [`restore_gv100_p0_with_options`].
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum P0RestoreOutcome {
-    /// Every NAFLL domain, derived LDIV, and `VID0_PWM` confirmed restored to `saved`.
+    /// Every NAFLL domain, derived LDIV, and `VID0_PWM` (or PMU handoff when
+    /// `pmu_owns_vid == true` and no upward ramp is needed) confirmed restored to `saved`.
     Restored,
+    /// All four NAFLL domains are confirmed `<= saved.orig_ndiv` and both derived LDIVs
+    /// match `saved`, so PMU VOLT may restore and verify the original rail now, while at
+    /// least one domain still sits below `saved.orig_ndiv` and requires a post-rail
+    /// [`finish_gv100_p0_phase3_for_rail`] upward ramp. Callers must keep `saved` retained
+    /// until Phase 3 confirms [`Self::Restored`].
+    ReadyForPmuVoltHandoff,
     /// At least one NAFLL domain, LDIV, or `VID0_PWM` restore could not be confirmed;
     /// callers should retain `saved` for a subsequent retry rather than discarding it.
     Incomplete,
 }
 
-fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
+fn live_rail_supports_ndiv_calibrated<R: RegisterIo>(
+    regs: &mut R,
+    target_ndiv: u16,
+    cal: P0RailCalibration,
+) -> bool {
     let pwm0 = rd(regs, VID0_PWM_0);
     let pwm1 = rd(regs, VID0_PWM_1);
-    match classify_boot_rail_cap(pwm0, pwm1) {
-        RailCap::Nominal => true,
-        RailCap::Derated(cap) => target_ndiv <= cap,
-        RailCap::Unknown => false,
+    match rail_backed_max_gpc_ndiv_with_params_for_profile(
+        pwm0,
+        pwm1,
+        cal.pwm_base_uv,
+        cal.pwm_scale_uv,
+        cal.vf_profile,
+    ) {
+        Some(cap) => target_ndiv <= cap,
+        None => false,
     }
+}
+
+#[inline]
+const fn vid_pwm_matches_raw(pwm0: u32, pwm1: u32, period: u32, duty: u32) -> bool {
+    !is_bus_error(pwm0)
+        && !is_bus_error(pwm1)
+        && (pwm0 & 0x0fff) == (period & 0x0fff)
+        && (pwm1 & 0x0fff) == (duty & 0x0fff)
+}
+
+fn observed_vid_duty_if_matched<R: RegisterIo>(regs: &mut R, period: u32, duty: u32) -> u32 {
+    if vid_pwm_matches_raw(rd(regs, VID0_PWM_0), rd(regs, VID0_PWM_1), period, duty) {
+        duty
+    } else {
+        VID_DUTY_UNKNOWN
+    }
+}
+
+const fn calibrated_vid_period_duty(
+    ndiv: u16,
+    live_pwm0: u32,
+    cal: P0RailCalibration,
+) -> Option<(u32, u32)> {
+    let use_default_table = cal.is_default_pwm() && ndiv <= MAX_SAFE_GPC_NDIV;
+    let (period, duty) = if use_default_table {
+        (P0_VID_PERIOD, vid_duty_for_ndiv(ndiv))
+    } else {
+        let period = {
+            let p = if is_bus_error(live_pwm0) {
+                0
+            } else {
+                live_pwm0 & 0x0fff
+            };
+            if p != 0 {
+                p
+            } else {
+                P0_VID_PERIOD
+            }
+        };
+        let target_uv = cal.vf_profile.target_volt_uv(ndiv) as i64;
+        let delta = target_uv - (cal.pwm_base_uv as i64);
+        let num = delta * (period as i64);
+        let den = cal.pwm_scale_uv as i64;
+        let duty = if den > 0 {
+            // Positive slope: round upward (ceil) and clamp to 1..=period so we never undervolt
+            // or emit duty == 0 (which `vid_pwm_to_rail_uv_with_params` rejects as Unknown).
+            let raw = if num <= 0 { 1 } else { (num + den - 1) / den };
+            if raw > period as i64 {
+                period
+            } else {
+                raw as u32
+            }
+        } else if den < 0 {
+            // Negative slope: higher voltage requires a LOWER duty; integer division toward zero
+            // when num <= 0 yields floor(num/den), preserving >= target_uv.
+            let raw = if num >= 0 { 0 } else { num / den };
+            if raw > period as i64 {
+                period
+            } else {
+                raw as u32
+            }
+        } else {
+            return None;
+        };
+        (period, duty)
+    };
+    // Require the decoded candidate voltage to stay within `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]`
+    // and, for non-default PWM above the boot rail ceiling, strictly meet `ndiv`'s exact curve
+    // voltage without stepping back to an undervolted duty.
+    let Some(final_uv) =
+        vid_pwm_to_rail_uv_with_params(period, duty, cal.pwm_base_uv, cal.pwm_scale_uv)
+    else {
+        return None;
+    };
+    if final_uv < crate::gpu::pmu_volt::MIN_SAFE_VOLT_UV
+        || final_uv > crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV
+    {
+        return None;
+    }
+    if !use_default_table
+        && ndiv > BOOT_VOLT_MAX_GPC_NDIV
+        && !cal.vf_profile.rail_supports_ndiv(final_uv, ndiv)
+    {
+        return None;
+    }
+    Some((period, duty))
 }
 
 fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
@@ -569,26 +913,31 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     if regs.write32(VID0_PWM_0, new0).is_err() || regs.write32(VID0_PWM_1, new1).is_err() {
         return VidWriteResult::PostWriteAmbiguous;
     }
-    let mut polls = 0u32;
-    while polls < VID_POLL_LIMIT {
-        let v1 = rd(regs, VID0_PWM_1);
-        if is_bus_error(v1) {
-            return VidWriteResult::PostWriteAmbiguous;
-        }
-        if (v1 & VID_PWM_TRIGGER) == 0 {
-            let v0 = rd(regs, VID0_PWM_0);
-            if is_bus_error(v0) {
-                return VidWriteResult::PostWriteAmbiguous;
+    let Ok(v1) = poll_until_checked(
+        VID_POLL_LIMIT,
+        10,
+        || {
+            let v1 = rd(regs, VID0_PWM_1);
+            if is_bus_error(v1) {
+                Err(NvStatus(0xffff))
+            } else {
+                Ok(v1)
             }
-            if (v0 & 0x0fff) == target0 && (v1 & 0x0fff) == target1 {
-                return VidWriteResult::Applied;
-            }
-            return VidWriteResult::Unchanged;
-        }
-        delay_us(10);
-        polls += 1;
+        },
+        |v1| (v1 & VID_PWM_TRIGGER) == 0,
+        delay_us,
+    ) else {
+        return VidWriteResult::PostWriteAmbiguous;
+    };
+    let v0 = rd(regs, VID0_PWM_0);
+    if is_bus_error(v0) {
+        return VidWriteResult::PostWriteAmbiguous;
     }
-    VidWriteResult::PostWriteAmbiguous
+    if (v0 & 0x0fff) == target0 && (v1 & 0x0fff) == target1 {
+        VidWriteResult::Applied
+    } else {
+        VidWriteResult::Unchanged
+    }
 }
 
 fn write_nafll_ndiv<R: RegisterIo>(regs: &mut R, base: u32, ndiv: u16) -> bool {
@@ -660,19 +1009,22 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     (cur, true)
 }
 
-/// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
+/// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost
+/// using explicit VBIOS PWM calibration and SKU boost NDIV ceiling.
 ///
 /// Pass `target_gpc_ndiv == 0` to leave clocks at VBIOS boot defaults.
 #[inline(never)]
-pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+pub fn boost_gv100_p0_calibrated<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
+    cal: P0RailCalibration,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
         return P0BoostStatus::Disabled;
     }
-    if !(MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&target_gpc_ndiv) {
+    let max_ndiv = cal.effective_max_gpc_ndiv();
+    if !(MIN_SAFE_GPC_NDIV..=max_ndiv).contains(&target_gpc_ndiv) {
         return P0BoostStatus::InvalidTarget(target_gpc_ndiv);
     }
 
@@ -713,27 +1065,49 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         return P0BoostStatus::NafllNotReady(LDIV_1);
     }
 
-    let duty = vid_duty_for_ndiv(target_gpc_ndiv);
+    // Select the highest NDIV <= `target_gpc_ndiv` whose PWM candidate stays within safe
+    // voltage bounds and strictly meets its VF curve voltage (no undervolting step-back).
+    let mut cand_ndiv = target_gpc_ndiv;
+    let (period, duty) = loop {
+        if let Some(pd) = calibrated_vid_period_duty(cand_ndiv, vid_pwm0, cal) {
+            break pd;
+        }
+        if cand_ndiv <= MIN_SAFE_GPC_NDIV {
+            return P0BoostStatus::InvalidTarget(target_gpc_ndiv);
+        }
+        cand_ndiv -= 1;
+    };
 
     // Step 0: Before writing a VID PWM duty that supports lower clocks than the
     // currently active NAFLLs (e.g. a live downclock retune), ramp those domains
     // DOWN first so a subsequent post-settle/rollback failure can never leave a
     // high clock running on a lowered voltage rail.
-    let (pre_xbar, pre_nvd, pre_sys, pre_gpc) = match classify_boot_rail_cap(P0_VID_PERIOD, duty) {
-        RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
-        RailCap::Derated(cap) => (
-            P0_XBAR_NDIV.min(cap),
-            P0_NVD_NDIV.min(cap),
-            P0_SYS_NDIV.min(cap),
-            target_gpc_ndiv.min(cap),
-        ),
-        RailCap::Unknown => (
-            MIN_SAFE_GPC_NDIV,
-            MIN_SAFE_GPC_NDIV,
-            MIN_SAFE_GPC_NDIV,
-            MIN_SAFE_GPC_NDIV,
-        ),
-    };
+    let (pre_xbar, pre_nvd, pre_sys, pre_gpc) =
+        match classify_boot_rail_cap_with_params(period, duty, cal.pwm_base_uv, cal.pwm_scale_uv) {
+            RailCap::Nominal => {
+                let g = rail_backed_max_gpc_ndiv_with_params_for_profile(
+                    period,
+                    duty,
+                    cal.pwm_base_uv,
+                    cal.pwm_scale_uv,
+                    cal.vf_profile,
+                )
+                .map_or(MIN_SAFE_GPC_NDIV, |cap| cand_ndiv.min(cap));
+                let [sx, sn, ss] = cal.slave_ndivs(g);
+                (sx, sn, ss, g)
+            }
+            RailCap::Derated(cap) => {
+                let g = cand_ndiv.min(cap);
+                let [sx, sn, ss] = cal.slave_ndivs(g);
+                (sx.min(cap), sn.min(cap), ss.min(cap), g)
+            }
+            RailCap::Unknown => (
+                MIN_SAFE_GPC_NDIV,
+                MIN_SAFE_GPC_NDIV,
+                MIN_SAFE_GPC_NDIV,
+                MIN_SAFE_GPC_NDIV,
+            ),
+        };
     let safe_down_targets = [
         orig_ndiv[0].min(pre_xbar),
         orig_ndiv[1].min(pre_nvd),
@@ -744,13 +1118,26 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         if !ramp_naflls(regs, orig_ndiv, safe_down_targets, &mut delay_us) {
             return P0BoostStatus::NafllNotReady(NAFLL_GPC);
         }
-        safe_down_targets
+        // Confirm all four domains actually read back `<= safe_down_targets` before Step 1
+        // lowers `VID0_PWM` so a silently dropped NAFLL store cannot undervolt a high clock.
+        let Some(live) = read_live_nafll_ndivs(regs) else {
+            return P0BoostStatus::NafllNotReady(NAFLL_GPC);
+        };
+        let mut i = 0usize;
+        while i < 4 {
+            if live[i] > safe_down_targets[i] {
+                return P0BoostStatus::NafllNotReady(NAFLLS[i]);
+            }
+            i += 1;
+        }
+        live
     } else {
         orig_ndiv
     };
 
     // Step 1: Program core voltage rail and wait for VR settling.
-    match write_vid_pwm(regs, P0_VID_PERIOD, duty, &mut delay_us) {
+    let vid_res = write_vid_pwm(regs, period, duty, &mut delay_us);
+    match vid_res {
         VidWriteResult::Applied | VidWriteResult::Unchanged => {}
         VidWriteResult::PreWriteFailed => return P0BoostStatus::NafllNotReady(VID0_PWM_1),
         VidWriteResult::PostWriteAmbiguous => {
@@ -762,27 +1149,61 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     delay_us(VR_SETTLE_US);
 
     // Read back the actual hardware rail after the PWM write: on live GV100 silicon,
-    // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped and
-    // low-voltage SKUs (Quadro GV100 `duty = 0x3b..0x3f`) stay below Tesla V100's `0x43`.
-    // Cap ALL FOUR NAFLL domains (`XBAR`, `NVD`, `SYS`, `GPC`) to the safe ceiling for
-    // the live rail, and withhold any clock increase if the post-write PWM reading is
-    // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
+    // `VID0_PWM_0/1` is Level-3 PRIV-locked to PMU, so direct writes are dropped (`Unchanged`).
+    // Always enforce lower-rail derating (`< 718.75 mV`) across all four NAFLLs, and on
+    // PRIV-locked silicon also cap `eff_gpc` to what the live rail voltage actually backs.
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
-    let (eff_xbar, eff_nvd, eff_sys, eff_gpc) = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
-        RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
-        RailCap::Derated(cap) => (
-            P0_XBAR_NDIV.min(cap),
-            P0_NVD_NDIV.min(cap),
-            P0_SYS_NDIV.min(cap),
-            target_gpc_ndiv.min(cap),
-        ),
-        RailCap::Unknown => {
-            let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
-            return P0BoostStatus::NafllNotReady(VID0_PWM_1);
-        }
+    let (mut eff_xbar, mut eff_nvd, mut eff_sys, mut eff_gpc) =
+        match classify_boot_rail_cap_with_params(
+            live_pwm0,
+            live_pwm1,
+            cal.pwm_base_uv,
+            cal.pwm_scale_uv,
+        ) {
+            RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, cand_ndiv),
+            RailCap::Derated(cap) => (
+                P0_XBAR_NDIV.min(cap),
+                P0_NVD_NDIV.min(cap),
+                P0_SYS_NDIV.min(cap),
+                cand_ndiv.min(cap),
+            ),
+            RailCap::Unknown => {
+                let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+                return P0BoostStatus::NafllNotReady(VID0_PWM_1);
+            }
+        };
+    // Always cap `eff_gpc` to what the post-write live rail voltage actually supports under
+    // `cal.vf_profile`, whether `write_vid_pwm` took effect (`Applied`, e.g. quantized/saturated
+    // custom VBIOS calibration or clamped workstation ceiling) or was ignored by Level-3 PRIV
+    // lock (`Unchanged`).
+    let Some(rail_cap) = rail_backed_max_gpc_ndiv_with_params_for_profile(
+        live_pwm0,
+        live_pwm1,
+        cal.pwm_base_uv,
+        cal.pwm_scale_uv,
+        cal.vf_profile,
+    ) else {
+        let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
+        return P0BoostStatus::NafllNotReady(VID0_PWM_1);
     };
+    eff_gpc = eff_gpc.min(rail_cap);
+    let [slave_xbar, slave_nvd, slave_sys] = cal.slave_ndivs(eff_gpc);
+    eff_xbar = eff_xbar.min(slave_xbar);
+    eff_nvd = eff_nvd.min(slave_nvd);
+    eff_sys = eff_sys.min(slave_sys);
 
+    // Only cache `cur_vid_duty` when the candidate `(period, duty)` for `eff_gpc` matches the
+    // observed hardware PWM registers; otherwise mark unknown so a later thermal tick reconciles
+    // the register (e.g. default NDIV 173 wrote duty 72 while capped NDIV 172 wants 71).
+    let cur_vid_duty = match calibrated_vid_period_duty(eff_gpc, live_pwm0, cal) {
+        Some((cand_period, cand_duty))
+            if vid_pwm_matches_raw(live_pwm0, live_pwm1, cand_period, cand_duty) =>
+        {
+            cand_duty
+        }
+        _ => VID_DUTY_UNKNOWN,
+    };
     let saved = SavedP0State {
         vid_pwm0,
         vid_pwm1,
@@ -791,7 +1212,7 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         orig_ndiv,
         max_gpc_ndiv: eff_gpc,
         cur_gpc_ndiv: eff_gpc,
-        cur_vid_duty: vid_duty_for_ndiv(eff_gpc),
+        cur_vid_duty,
         tier: ThermalTier::Full,
     };
 
@@ -801,9 +1222,11 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         wr(regs, LDIV_1, P0_LDIV_VAL);
     }
 
-    // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to effective P0 targets.
+    // Step 3: Smoothly ramp XBAR, NVD, SYS, and GPC NAFLLs to effective P0 targets and
+    // confirm all four domains via readback before returning `Boosted`.
     let targets = [eff_xbar, eff_nvd, eff_sys, eff_gpc];
-    if !ramp_naflls(regs, cur_ndiv, targets, &mut delay_us) {
+    let (_, matched) = ramp_naflls_checked(regs, cur_ndiv, targets, orig_ndiv[3], &mut delay_us);
+    if !matched {
         let _ = restore_gv100_p0(regs, saved, &mut delay_us);
         return P0BoostStatus::NafllNotReady(NAFLL_GPC);
     }
@@ -814,6 +1237,22 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         gpc_to_khz: ndiv_to_khz(eff_gpc),
         xbar_to_khz: ndiv_to_khz(eff_xbar),
     }
+}
+
+/// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost
+/// using Tesla V100 default calibration.
+#[inline(never)]
+pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_calibrated(
+        regs,
+        target_gpc_ndiv,
+        P0RailCalibration::V100_DEFAULT,
+        delay_us,
+    )
 }
 
 /// Smoothly downclocks all four GV100 NAFLL domains (`XBAR`, `NVD`, `SYS` -> `555 MHz`,
@@ -868,14 +1307,168 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-/// 1 Hz dynamic thermal guard: reads on-die temperature (`0x20400`) and smoothly
-/// adjusts GPC NAFLL & VID0 voltage with hysteresis.
+/// Computes the maximum `[XBAR, NVD, SYS, GPC]` NAFLL NDIVs backed by `rail_uv` under `cal`.
 ///
-/// Returns `Some((temp_c, new_gpc_khz))` only when a tier transition occurs.
+/// Returns `None` if `rail_uv` cannot be classified (`RailCap::Unknown`).
+#[inline]
+pub const fn domain_ndiv_caps_for_rail_uv(
+    rail_uv: u32,
+    cal: P0RailCalibration,
+) -> Option<[u16; 4]> {
+    match classify_boot_rail_cap_uv(Some(rail_uv)) {
+        RailCap::Nominal => {
+            let gpc_cap = match cal.vf_profile.max_gpc_ndiv_for_rail_uv(rail_uv) {
+                Some(cap) if cap > BOOT_VOLT_MAX_GPC_NDIV => cap,
+                _ => BOOT_VOLT_MAX_GPC_NDIV,
+            };
+            let [sx, sn, ss] = cal.slave_ndivs(gpc_cap);
+            Some([sx, sn, ss, gpc_cap])
+        }
+        RailCap::Derated(cap) => {
+            let [sx, sn, ss] = cal.slave_ndivs(cap);
+            let x = if sx < cap { sx } else { cap };
+            let n = if sn < cap { sn } else { cap };
+            let s = if ss < cap { ss } else { cap };
+            Some([x, n, s, cap])
+        }
+        RailCap::Unknown => None,
+    }
+}
+
+/// Reads back all four live GV100 NAFLL registers (`XBAR`, `NVD`, `SYS`, `GPC`) and returns
+/// `true` iff every domain reads cleanly (no bus error), `target_rail_uv` satisfies `cal.vf_profile`
+/// for live GPC, and every domain sits at or below the maximum NDIVs backed by `target_rail_uv`
+/// (and at or below `max_gpc_ndiv` + its calibrated slave targets when provided).
 #[inline(never)]
-pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+pub fn live_naflls_safe_for_rail_uv<R: RegisterIo>(
+    regs: &mut R,
+    target_rail_uv: u32,
+    cal: P0RailCalibration,
+    max_gpc_ndiv: Option<u16>,
+) -> bool {
+    let Some(rail_caps) = domain_ndiv_caps_for_rail_uv(target_rail_uv, cal) else {
+        return false;
+    };
+    let Some(live) = read_live_nafll_ndivs(regs) else {
+        return false;
+    };
+    if !cal.vf_profile.rail_supports_ndiv(target_rail_uv, live[3]) {
+        return false;
+    }
+    let target_caps = match max_gpc_ndiv {
+        Some(gpc) => {
+            let [sx, sn, ss] = cal.slave_ndivs(gpc);
+            [
+                rail_caps[0].min(sx),
+                rail_caps[1].min(sn),
+                rail_caps[2].min(ss),
+                rail_caps[3].min(gpc),
+            ]
+        }
+        None => rail_caps,
+    };
+    let mut i = 0usize;
+    while i < 4 {
+        if live[i] > target_caps[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read_live_nafll_ndivs<R: RegisterIo>(regs: &mut R) -> Option<[u16; 4]> {
+    let mut live = [0u16; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let cur = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
+        if is_bus_error(cur) {
+            return None;
+        }
+        live[i] = ((cur & NAFLL_NDIV_MASK) >> 4) as u16;
+        i += 1;
+    }
+    Some(live)
+}
+
+fn ramp_naflls_checked<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    from: [u16; 4],
+    to: [u16; 4],
+    fallback_gpc: u16,
+    delay_us: &mut D,
+) -> (u16, bool) {
+    if ramp_naflls(regs, from, to, delay_us) {
+        if let Some(live) = read_live_nafll_ndivs(regs) {
+            let mut matched = true;
+            let mut i = 0usize;
+            while i < 4 {
+                if live[i] != to[i] {
+                    matched = false;
+                    break;
+                }
+                i += 1;
+            }
+            return (live[3], matched);
+        }
+    }
+    let live = rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+    let reached = if is_bus_error(live) {
+        fallback_gpc
+    } else {
+        ((live & NAFLL_NDIV_MASK) >> 4) as u16
+    };
+    (reached, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_thermal_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
+    cal: P0RailCalibration,
+    next_ndiv: u16,
+    next_period: u32,
+    next_duty: u32,
+    require_supported: bool,
+    keep_slave_dirty: bool,
+    delay_us: &mut D,
+) -> bool {
+    match write_vid_pwm(regs, next_period, next_duty, delay_us) {
+        VidWriteResult::Applied => {
+            delay_us(VR_SETTLE_US);
+            if require_supported && !live_rail_supports_ndiv_calibrated(regs, next_ndiv, cal) {
+                state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                return false;
+            }
+            state.set_vid_duty(next_duty, keep_slave_dirty);
+            true
+        }
+        VidWriteResult::Unchanged => {
+            if require_supported && !live_rail_supports_ndiv_calibrated(regs, next_ndiv, cal) {
+                state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                return false;
+            }
+            let obs = observed_vid_duty_if_matched(regs, next_period, next_duty);
+            if obs == VID_DUTY_UNKNOWN {
+                state.cur_vid_duty = VID_DUTY_UNKNOWN;
+            } else {
+                state.set_vid_duty(obs, keep_slave_dirty);
+            }
+            true
+        }
+        VidWriteResult::PreWriteFailed => !require_supported,
+        VidWriteResult::PostWriteAmbiguous => {
+            state.cur_vid_duty = VID_DUTY_UNKNOWN;
+            !require_supported
+        }
+    }
+}
+/// 1 Hz dynamic thermal guard with explicit VBIOS PWM calibration.
+#[inline(never)]
+pub fn thermal_tick_gv100_p0_calibrated<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    cal: P0RailCalibration,
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
     let raw = rd(regs, THERM_TEMP_C);
@@ -917,100 +1510,265 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         ThermalTier::Warm => state.max_gpc_ndiv.min(WARM_GPC_NDIV),
         ThermalTier::Hot => state.max_gpc_ndiv.min(HOT_GPC_NDIV),
     };
-    let next_duty = vid_duty_for_ndiv(next_ndiv);
-    let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
-    if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
+    let live_pwm0 = {
+        let p = rd(regs, VID0_PWM_0);
+        if is_bus_error(p) {
+            state.vid_pwm0
+        } else {
+            p
+        }
+    };
+    let candidate_vid = calibrated_vid_period_duty(next_ndiv, live_pwm0, cal);
+    let volt_synced = match candidate_vid {
+        Some((_, next_duty)) => state.known_vid_duty() == Some(next_duty),
+        None => true,
+    };
+    let slaves_dirty = cal.has_slave_ratios() && state.slave_clocks_dirty();
+    if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced && !slaves_dirty {
         return None;
     }
-    if next_ndiv > state.cur_gpc_ndiv {
-        // Raising clock: raise voltage FIRST (and always reprogram when voltage is unknown),
-        // wait VR settle, then ramp clock UP. If hardware retained another rail (e.g.
-        // PRIV-locked silicon), proceed only when the live rail already supports `next_ndiv`.
-        if !volt_synced {
-            match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-                VidWriteResult::Applied => {
-                    delay_us(VR_SETTLE_US);
-                    state.cur_vid_duty = next_duty;
-                }
-                VidWriteResult::Unchanged => {
-                    if !live_rail_supports_ndiv(regs, next_ndiv) {
-                        state.cur_vid_duty = VID_DUTY_UNKNOWN;
-                        return None;
-                    }
-                    state.cur_vid_duty = next_duty;
-                }
-                VidWriteResult::PreWriteFailed => return None,
-                VidWriteResult::PostWriteAmbiguous => {
-                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
+    if !cal.has_slave_ratios() {
+        if next_ndiv > state.cur_gpc_ndiv {
+            // Raising clock: raise voltage FIRST (and always reprogram when voltage is unknown),
+            // wait VR settle, then ramp clock UP. Require the post-write live rail to support
+            // `next_ndiv` for both `Applied` and `Unchanged` outcomes.
+            let (next_period, next_duty) = candidate_vid?;
+            if !volt_synced {
+                if !reconcile_thermal_vid_pwm(
+                    regs,
+                    state,
+                    cal,
+                    next_ndiv,
+                    next_period,
+                    next_duty,
+                    true,
+                    false,
+                    &mut delay_us,
+                ) {
                     return None;
                 }
-            }
-        }
-        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
-        state.cur_gpc_ndiv = reached;
-        if !ok {
-            return None;
-        }
-    } else if next_ndiv < state.cur_gpc_ndiv {
-        // Lowering clock: ramp clock DOWN first; only lower voltage once the
-        // clock ramp completed cleanly so GPC is never undervolted.
-        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
-        state.cur_gpc_ndiv = reached;
-        if !ok {
-            return None;
-        }
-        if !volt_synced {
-            match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-                VidWriteResult::Applied => {
-                    delay_us(VR_SETTLE_US);
-                    state.cur_vid_duty = next_duty;
-                }
-                VidWriteResult::Unchanged => {
-                    if live_rail_supports_ndiv(regs, next_ndiv) {
-                        state.cur_vid_duty = next_duty;
-                    } else {
-                        state.cur_vid_duty = VID_DUTY_UNKNOWN;
-                    }
-                }
-                VidWriteResult::PreWriteFailed => {}
-                VidWriteResult::PostWriteAmbiguous => {
-                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
-                }
-            }
-        }
-    } else if !volt_synced {
-        // Clock already matches target NDIV, but a previous voltage write failed or
-        // became ambiguous: reconcile VID PWM on this tick without changing clocks.
-        match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-            VidWriteResult::Applied => {
-                delay_us(VR_SETTLE_US);
-                state.cur_vid_duty = next_duty;
-            }
-            VidWriteResult::Unchanged => {
-                if live_rail_supports_ndiv(regs, next_ndiv) {
-                    state.cur_vid_duty = next_duty;
-                } else {
-                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
-                }
-            }
-            VidWriteResult::PreWriteFailed => {}
-            VidWriteResult::PostWriteAmbiguous => {
+            } else if !live_rail_supports_ndiv_calibrated(regs, next_ndiv, cal) {
                 state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                return None;
+            }
+            let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+            state.cur_gpc_ndiv = reached;
+            if !ok {
+                return None;
+            }
+        } else if next_ndiv < state.cur_gpc_ndiv {
+            // Lowering clock: read live GPC NDIV first so a retry after an unreadable post-ramp
+            // check never starts from a higher stale `state.cur_gpc_ndiv` (which could step UP
+            // above the live clock). If live readback fails, defer without clock writes or PWM drops.
+            let live_before = read_gv100_gpc_nafll_ndiv(regs)?;
+            if live_before > next_ndiv {
+                let (_reached, ok) = ramp_single_gpc(regs, live_before, next_ndiv, &mut delay_us);
+                let live_after = read_gv100_gpc_nafll_ndiv(regs);
+                if !ok || live_after != Some(next_ndiv) {
+                    if let Some(live) = live_after {
+                        if live > next_ndiv && live <= MAX_WORKSTATION_GPC_NDIV {
+                            state.cur_gpc_ndiv = live;
+                        }
+                    }
+                    return None;
+                }
+                state.cur_gpc_ndiv = next_ndiv;
+            } else {
+                // Hardware is already at or below `next_ndiv`: skip clock writes, sync cache to
+                // the confirmed live NDIV, and continue through the PWM update path.
+                state.cur_gpc_ndiv = live_before;
+            }
+            if !volt_synced {
+                if let Some((next_period, next_duty)) = candidate_vid {
+                    let _ = reconcile_thermal_vid_pwm(
+                        regs,
+                        state,
+                        cal,
+                        next_ndiv,
+                        next_period,
+                        next_duty,
+                        false,
+                        false,
+                        &mut delay_us,
+                    );
+                }
+            }
+        } else if !volt_synced {
+            // Clock already matches target NDIV, but a previous voltage write failed or
+            // became ambiguous: reconcile VID PWM on this tick without changing clocks.
+            if let Some((next_period, next_duty)) = candidate_vid {
+                let _ = reconcile_thermal_vid_pwm(
+                    regs,
+                    state,
+                    cal,
+                    next_ndiv,
+                    next_period,
+                    next_duty,
+                    false,
+                    false,
+                    &mut delay_us,
+                );
+            }
+            if next_tier == state.tier {
+                return None;
             }
         }
-        if next_tier == state.tier {
-            return None;
+    } else {
+        // Multi-domain workstation thermal ramp: inspect all four live NAFLLs so any
+        // partially updated slave clock (e.g. XBAR left high after an earlier failed ramp)
+        // is reconciled before lowering voltage or exiting the tick.
+        let mut live = read_live_nafll_ndivs(regs)?;
+        let [sx, sn, ss] = cal.slave_ndivs(next_ndiv);
+        let target = [sx, sn, ss, next_ndiv];
+        let any_down = live[0] > target[0]
+            || live[1] > target[1]
+            || live[2] > target[2]
+            || live[3] > target[3];
+        let any_up = live[0] < target[0]
+            || live[1] < target[1]
+            || live[2] < target[2]
+            || live[3] < target[3];
+        if any_down {
+            let down_target = [
+                live[0].min(target[0]),
+                live[1].min(target[1]),
+                live[2].min(target[2]),
+                live[3].min(target[3]),
+            ];
+            let (reached, ok) =
+                ramp_naflls_checked(regs, live, down_target, state.cur_gpc_ndiv, &mut delay_us);
+            state.cur_gpc_ndiv = reached;
+            if !ok {
+                state.mark_slave_clocks_dirty();
+                return None;
+            }
+            live = down_target;
+        }
+        if any_up {
+            let Some((next_period, next_duty)) = candidate_vid else {
+                state.mark_slave_clocks_dirty();
+                return None;
+            };
+            if !volt_synced {
+                if !reconcile_thermal_vid_pwm(
+                    regs,
+                    state,
+                    cal,
+                    next_ndiv,
+                    next_period,
+                    next_duty,
+                    true,
+                    true,
+                    &mut delay_us,
+                ) {
+                    state.mark_slave_clocks_dirty();
+                    return None;
+                }
+            } else if !live_rail_supports_ndiv_calibrated(regs, next_ndiv, cal) {
+                state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                return None;
+            }
+            let (reached, ok) =
+                ramp_naflls_checked(regs, live, target, state.cur_gpc_ndiv, &mut delay_us);
+            state.cur_gpc_ndiv = reached;
+            if !ok {
+                state.mark_slave_clocks_dirty();
+                return None;
+            }
+            state.clear_slave_clocks_dirty();
+        } else {
+            state.clear_slave_clocks_dirty();
+            state.cur_gpc_ndiv = next_ndiv;
+            if !volt_synced {
+                if let Some((next_period, next_duty)) = candidate_vid {
+                    let _ = reconcile_thermal_vid_pwm(
+                        regs,
+                        state,
+                        cal,
+                        next_ndiv,
+                        next_period,
+                        next_duty,
+                        false,
+                        false,
+                        &mut delay_us,
+                    );
+                }
+            }
+            if next_tier == state.tier && !any_down {
+                return None;
+            }
         }
     }
     state.tier = next_tier;
-    Some((temp_c, ndiv_to_khz(next_ndiv)))
+    Some((temp_c, ndiv_to_khz(state.cur_gpc_ndiv)))
+}
+
+/// 1 Hz dynamic thermal guard using Tesla V100 default calibration.
+#[inline(never)]
+pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    delay_us: D,
+) -> Option<(u32, u32)> {
+    thermal_tick_gv100_p0_calibrated(regs, state, P0RailCalibration::V100_DEFAULT, delay_us)
+}
+
+/// Shared Phase 3 upward NAFLL ramp and final 4-domain readback confirmation.
+fn ramp_naflls_up_and_confirm<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    cur: &mut [u16; 4],
+    failed: &mut [bool; 4],
+    do_ramp: bool,
+    delay_us: &mut D,
+) -> bool {
+    if do_ramp {
+        loop {
+            let mut any_moved = false;
+            let mut idx = 0usize;
+            while idx < 4 {
+                if !failed[idx] && cur[idx] < saved.orig_ndiv[idx] {
+                    let next = cur[idx]
+                        .saturating_add(RAMP_STEP_NDIV)
+                        .min(saved.orig_ndiv[idx]);
+                    if !write_nafll_ndiv(regs, NAFLLS[idx], next) {
+                        failed[idx] = true;
+                    } else {
+                        cur[idx] = next;
+                        any_moved = true;
+                    }
+                }
+                idx += 1;
+            }
+            if !any_moved {
+                break;
+            }
+            delay_us(RAMP_DELAY_US);
+        }
+    }
+
+    // Read back all four NAFLL domains before reporting `Restored` so a silently ignored
+    // store in Phase 1 or Phase 3 cannot discard the baseline prematurely.
+    let mut naflls_confirmed = !failed[0] && !failed[1] && !failed[2] && !failed[3];
+    if naflls_confirmed {
+        let mut idx = 0usize;
+        while idx < 4 {
+            let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
+            if is_bus_error(req) || (((req >> 4) & 0x1ff) as u16) != saved.orig_ndiv[idx] {
+                naflls_confirmed = false;
+                break;
+            }
+            idx += 1;
+        }
+    }
+    naflls_confirmed
 }
 
 /// Lowers any GV100 NAFLL domain currently above `saved.orig_ndiv` down to `saved.orig_ndiv`
 /// and confirms via readback that all four domains sit at `<= saved.orig_ndiv`.
 ///
-/// Used both as Phase 1 of [`restore_gv100_p0`] and before PMU Level-3 voltage rollback so
-/// `VID0_PWM` is never lowered while any NAFLL domain is still boosted above boot clocks.
+/// Used both as Phase 1 of [`restore_gv100_p0_with_options`] and before PMU Level-3 voltage
+/// rollback so `VID0_PWM` is never lowered while any NAFLL domain is still boosted above boot clocks.
 #[inline(never)]
 pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -1105,13 +1863,16 @@ pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
 ///    sitting below `saved.orig_ndiv` (for example after a failed downclock attempt or idle
 ///    P-state).
 ///
-/// Returns [`P0RestoreOutcome::Restored`] only when all four NAFLL domains, both LDIVs, and
-/// `VID0_PWM` are confirmed back at `saved`; otherwise returns [`P0RestoreOutcome::Incomplete`]
-/// so the caller retains `saved` for retry instead of discarding the baseline.
+/// When `pmu_owns_vid` is `true` and `write_vid_pwm` returns `Unchanged` (PRIV-locked rail),
+/// returns [`P0RestoreOutcome::Restored`] if all domains are already at `saved.orig_ndiv`, or
+/// [`P0RestoreOutcome::ReadyForPmuVoltHandoff`] if all domains are confirmed `<= saved.orig_ndiv`
+/// and LDIVs match `saved` so PMU VOLT can restore the original rail before
+/// [`finish_gv100_p0_phase3_for_rail`] completes the upward clock ramp.
 #[inline(never)]
-pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+pub fn restore_gv100_p0_with_options<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     saved: SavedP0State,
+    pmu_owns_vid: bool,
     mut delay_us: D,
 ) -> P0RestoreOutcome {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
@@ -1133,60 +1894,49 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     } else {
         false
     };
-    let vid_restored = if !failed[0]
-        && !failed[1]
-        && !failed[2]
-        && !failed[3]
-        && write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
-            == VidWriteResult::Applied
-    {
-        delay_us(VR_SETTLE_US);
-        true
+    let all_naflls_at_or_below = !failed[0] && !failed[1] && !failed[2] && !failed[3];
+    let needs_phase3_raise = all_naflls_at_or_below
+        && (cur[0] < saved.orig_ndiv[0]
+            || cur[1] < saved.orig_ndiv[1]
+            || cur[2] < saved.orig_ndiv[2]
+            || cur[3] < saved.orig_ndiv[3]);
+    let vid_restored = if all_naflls_at_or_below {
+        match write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us) {
+            VidWriteResult::Applied => {
+                delay_us(VR_SETTLE_US);
+                true
+            }
+            // When PMU VOLT owns PRIV-locked `VID0_PWM`, clocks are already confirmed
+            // `<= saved.orig_ndiv` and LDIVs match `saved`: hand off immediately to PMU VOLT
+            // rollback. If any domain sits below `saved.orig_ndiv`, return
+            // `ReadyForPmuVoltHandoff` so the caller retains `saved` and runs
+            // `finish_gv100_p0_phase3_for_rail` only after PMU confirms the restored rail.
+            VidWriteResult::Unchanged if pmu_owns_vid => {
+                if needs_phase3_raise {
+                    return if ldiv_restored {
+                        P0RestoreOutcome::ReadyForPmuVoltHandoff
+                    } else {
+                        P0RestoreOutcome::Incomplete
+                    };
+                }
+                true
+            }
+            _ => false,
+        }
     } else {
         false
     };
 
     // Phase 3: Only after both LDIVs and `saved.vid_pwm` are confirmed restored and settled,
     // ramp UP any domain sitting below `saved.orig_ndiv` so clocks never exceed the live rail.
-    if vid_restored && ldiv_restored {
-        loop {
-            let mut any_moved = false;
-            let mut idx = 0usize;
-            while idx < 4 {
-                if !failed[idx] && cur[idx] < saved.orig_ndiv[idx] {
-                    let next = cur[idx]
-                        .saturating_add(RAMP_STEP_NDIV)
-                        .min(saved.orig_ndiv[idx]);
-                    if !write_nafll_ndiv(regs, NAFLLS[idx], next) {
-                        failed[idx] = true;
-                    } else {
-                        cur[idx] = next;
-                        any_moved = true;
-                    }
-                }
-                idx += 1;
-            }
-            if !any_moved {
-                break;
-            }
-            delay_us(RAMP_DELAY_US);
-        }
-    }
-
-    // Read back all four NAFLL domains before reporting `Restored` so a silently ignored
-    // store in Phase 1 or Phase 3 cannot discard the baseline prematurely.
-    let mut naflls_confirmed = !failed[0] && !failed[1] && !failed[2] && !failed[3];
-    if naflls_confirmed {
-        let mut idx = 0usize;
-        while idx < 4 {
-            let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
-            if is_bus_error(req) || (((req >> 4) & 0x1ff) as u16) != saved.orig_ndiv[idx] {
-                naflls_confirmed = false;
-                break;
-            }
-            idx += 1;
-        }
-    }
+    let naflls_confirmed = ramp_naflls_up_and_confirm(
+        regs,
+        saved,
+        &mut cur,
+        &mut failed,
+        vid_restored && ldiv_restored,
+        &mut delay_us,
+    );
 
     if vid_restored && ldiv_restored && naflls_confirmed {
         P0RestoreOutcome::Restored
@@ -1195,12 +1945,185 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     }
 }
 
+/// Completes Phase 3 upward NAFLL restoration using `cal`'s V/F profile and slave fabric
+/// ratios after PMU VOLT has restored and verified the original rail (`verified_rail_uv`)
+/// following [`P0RestoreOutcome::ReadyForPmuVoltHandoff`].
+///
+/// Only ramps domains sitting below `saved.orig_ndiv` upward when `verified_rail_uv` backs
+/// every required domain target under `cal` and both LDIVs still match `saved`, returning
+/// [`P0RestoreOutcome::Restored`] only once readback confirms all four NAFLLs equal
+/// `saved.orig_ndiv`.
+#[inline(never)]
+pub fn finish_gv100_p0_phase3_for_rail_calibrated<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    verified_rail_uv: u32,
+    cal: P0RailCalibration,
+    mut delay_us: D,
+) -> P0RestoreOutcome {
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100
+        || is_bus_error(saved.ldiv0)
+        || is_bus_error(saved.ldiv1)
+        || rd(regs, LDIV_0) != saved.ldiv0
+        || rd(regs, LDIV_1) != saved.ldiv1
+    {
+        return P0RestoreOutcome::Incomplete;
+    }
+    let Some(domain_caps) = domain_ndiv_caps_for_rail_uv(verified_rail_uv, cal) else {
+        return P0RestoreOutcome::Incomplete;
+    };
+
+    let mut cur = [0u16; 4];
+    let mut failed = [false; 4];
+    let mut idx = 0usize;
+    while idx < 4 {
+        let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
+        if is_bus_error(req) {
+            return P0RestoreOutcome::Incomplete;
+        }
+        let live = ((req >> 4) & 0x1ff) as u16;
+        if live > saved.orig_ndiv[idx] {
+            return P0RestoreOutcome::Incomplete;
+        }
+        if live < saved.orig_ndiv[idx] && saved.orig_ndiv[idx] > domain_caps[idx] {
+            return P0RestoreOutcome::Incomplete;
+        }
+        cur[idx] = live;
+        idx += 1;
+    }
+
+    if ramp_naflls_up_and_confirm(regs, saved, &mut cur, &mut failed, true, &mut delay_us) {
+        P0RestoreOutcome::Restored
+    } else {
+        P0RestoreOutcome::Incomplete
+    }
+}
+
+/// Completes Phase 3 upward NAFLL restoration using Tesla V100 default calibration after PMU
+/// VOLT has restored and verified the original rail (`verified_rail_uv`).
+#[inline(never)]
+pub fn finish_gv100_p0_phase3_for_rail<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    verified_rail_uv: u32,
+    delay_us: D,
+) -> P0RestoreOutcome {
+    finish_gv100_p0_phase3_for_rail_calibrated(
+        regs,
+        saved,
+        verified_rail_uv,
+        P0RailCalibration::V100_DEFAULT,
+        delay_us,
+    )
+}
+
+/// Persisted Phase 3 GV100 P0 clock recovery state recorded after PMU VOLT confirms
+/// restoration of the original rail and before the pending PMU VOLT record is cleared.
+///
+/// Later retries verify the live rail and call [`finish_gv100_p0_phase3_for_rail_calibrated`]
+/// (using `rail_cal`, or [`P0RailCalibration::V100_DEFAULT`] when `None`) instead of replaying
+/// `restore_gv100_p0` against a post-raise `SavedP0State::vid_pwm` snapshot on PRIV-locked
+/// hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingP0Phase3 {
+    pub rail_uv: u32,
+    pub expected_pwm: Option<(u32, u32)>,
+    pub rail_cal: Option<P0RailCalibration>,
+}
+
+/// Reads live `VID0_PWM_0`/`VID0_PWM_1` from BAR0, returning `Some((period, duty))`
+/// (`[11:0]` of each register) only when neither read faults, the PWM trigger bit is clear,
+/// and `period` is valid (`period > 0 && duty <= period`).
+pub fn capture_live_vid_pwm<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+    let p0 = rd(regs, VID0_PWM_0);
+    let p1 = rd(regs, VID0_PWM_1);
+    if is_bus_error(p0) || is_bus_error(p1) || (p1 & VID_PWM_TRIGGER) != 0 {
+        return None;
+    }
+    let period = p0 & 0x0fff;
+    let duty = p1 & 0x0fff;
+    if period == 0 || duty > period {
+        return None;
+    }
+    Some((period, duty))
+}
+
+/// Retries Phase 3 upward NAFLL restoration using `cal`'s V/F profile and slave fabric
+/// ratios when BAR0 `VID0_PWM_0`/`VID0_PWM_1` read back matching `phase3.expected_pwm`
+/// with the trigger bit clear.
+///
+/// Fails closed with [`P0RestoreOutcome::Incomplete`] if `expected_pwm` is absent or the
+/// live PWM registers fault or mismatch, leaving recovery pinned for a live PMU session.
+#[inline(never)]
+pub fn retry_gv100_p0_phase3_with_bar0_pwm_calibrated<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    phase3: PendingP0Phase3,
+    cal: P0RailCalibration,
+    delay_us: D,
+) -> P0RestoreOutcome {
+    let Some(expected) = phase3.expected_pwm else {
+        return P0RestoreOutcome::Incomplete;
+    };
+    if capture_live_vid_pwm(regs) != Some(expected) {
+        return P0RestoreOutcome::Incomplete;
+    }
+    finish_gv100_p0_phase3_for_rail_calibrated(regs, saved, phase3.rail_uv, cal, delay_us)
+}
+
+/// Retries Phase 3 upward NAFLL restoration using `phase3.rail_cal` (or
+/// [`P0RailCalibration::V100_DEFAULT`] when `None`) once BAR0 `VID0_PWM_0`/`VID0_PWM_1`
+/// confirm `phase3.expected_pwm` with the trigger bit clear.
+#[inline(never)]
+pub fn retry_gv100_p0_phase3_with_bar0_pwm<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    phase3: PendingP0Phase3,
+    delay_us: D,
+) -> P0RestoreOutcome {
+    retry_gv100_p0_phase3_with_bar0_pwm_calibrated(
+        regs,
+        saved,
+        phase3,
+        phase3.rail_cal.unwrap_or(P0RailCalibration::V100_DEFAULT),
+        delay_us,
+    )
+}
+
+/// Restores GV100 NAFLL clocks, LDIVs, and `VID0_PWM` to `saved`.
+#[inline(never)]
+pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    delay_us: D,
+) -> P0RestoreOutcome {
+    restore_gv100_p0_with_options(regs, saved, false, delay_us)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::test_mmio::MockBar0;
     use nv_rs_abi::NvStatus;
     extern crate std;
     use std::collections::BTreeMap;
+
+    fn mock_gv100_bar0(boot0: u32) -> MockBar0 {
+        let mut bar0 = MockBar0::new();
+        bar0.set(PMC_BOOT_0, boot0)
+            .set(VID0_PWM_0, 0x0000_0360)
+            .set(VID0_PWM_1, 0x0000_0000)
+            .set(THERM_TEMP_C, 38)
+            .set(LDIV_0, 0x8710_0001)
+            .set(LDIV_1, 0x8710_0001)
+            .set_w1c(VID0_PWM_1, VID_PWM_TRIGGER);
+        for &base in &NAFLLS {
+            bar0.set(base + NAFLL_OFF_CTRL, 0x0001_0001)
+                .set(base + NAFLL_OFF_DEBUG2, 0x0000_4a20)
+                .set(base + NAFLL_OFF_SW_FREQ_REQ, 0x3020_04ac);
+        }
+        bar0
+    }
 
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
@@ -2922,6 +3845,1520 @@ mod tests {
         );
         assert_eq!(
             (rd(&mut gpu_up, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            160
+        );
+    }
+
+    #[test]
+    fn negative_slope_pwm_and_workstation_vbios_boost_ceiling_work_cleanly() {
+        // Positive slope: 0x3b / 0xa0 -> 668.75 mV (derated to 124); 0x68 / 0xa0 -> 950 mV (nominal).
+        assert_eq!(
+            vid_pwm_to_rail_uv_with_params(0xa0, 0x3b, 300_000, 1_000_000),
+            Some(668_750)
+        );
+        assert_eq!(
+            vid_pwm_to_rail_uv_with_params(0xa0, 0x68, 300_000, 1_000_000),
+            Some(950_000)
+        );
+        // Negative slope (base = 1.3 V, scale = -1.0 V): higher duty = LOWER voltage.
+        // duty = 0x65 (101) -> 1_300_000 - 101*1_000_000/160 = 668_750 uV (derated to 124).
+        // duty = 0x38 (56)  -> 1_300_000 - 56*1_000_000/160  = 950_000 uV (nominal).
+        assert_eq!(
+            vid_pwm_to_rail_uv_with_params(0xa0, 0x65, 1_300_000, -1_000_000),
+            Some(668_750)
+        );
+        assert_eq!(
+            classify_boot_rail_cap_with_params(0xa0, 0x65, 1_300_000, -1_000_000),
+            RailCap::Derated(124)
+        );
+        assert_eq!(
+            vid_pwm_to_rail_uv_with_params(0xa0, 0x38, 1_300_000, -1_000_000),
+            Some(950_000)
+        );
+        assert_eq!(
+            classify_boot_rail_cap_with_params(0xa0, 0x38, 1_300_000, -1_000_000),
+            RailCap::Nominal
+        );
+
+        // VBIOS boost ceiling mapping: V100=1530MHz->204, Quadro GV100=1627MHz->217, TITAN V=1455MHz->204.
+        assert_eq!(max_gpc_ndiv_for_vbios_boost_khz(None), MAX_SAFE_GPC_NDIV);
+        assert_eq!(max_gpc_ndiv_for_vbios_boost_khz(Some(1_455_000)), 204);
+        assert_eq!(max_gpc_ndiv_for_vbios_boost_khz(Some(1_530_000)), 204);
+        assert_eq!(max_gpc_ndiv_for_vbios_boost_khz(Some(1_627_000)), 217);
+        assert_eq!(max_gpc_ndiv_for_vbios_boost_khz(Some(1_900_000)), 217);
+
+        // Quadro GV100 reaching 217 NDIV (1627.5 MHz) on a PRIV-locked negative-slope rail
+        // after PMU VOLT raised voltage to 1.05 V (duty = 40 = 0x28 on 1.3V / -1.0V).
+        let mut gpu = mock_gv100_bar0(BOOT0_GV100);
+        gpu.set(VID0_PWM_0, 0xa0)
+            .set(VID0_PWM_1, 0x28) // 1.05 V on negative slope
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1);
+        let cal = P0RailCalibration {
+            pwm_base_uv: 1_300_000,
+            pwm_scale_uv: -1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            slave_ratio_pct: [0, 0, 0],
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::TeslaV100,
+        };
+        match boost_gv100_p0_calibrated(&mut gpu, 217, cal, |_| {}) {
+            P0BoostStatus::Boosted {
+                saved, gpc_to_khz, ..
+            } => {
+                assert_eq!(saved.cur_gpc_ndiv, 217);
+                assert_eq!(gpc_to_khz, 1_627_500);
+            }
+            other => panic!("expected Quadro 217 NDIV boost, got {other:?}"),
+        }
+        // Standard V100 default calibration still rejects 217 (> 204).
+        assert_eq!(
+            boost_gv100_p0(&mut gpu, 217, |_| {}),
+            P0BoostStatus::InvalidTarget(217)
+        );
+
+        // C1 regression guard: a PRIV-locked rail sitting at 725 mV (`v100_p0_volt_uv=725000`),
+        // 812.5 mV (`duty=0x4e`), 837.5 mV (`duty=0x4a`), or 900.0 mV (`duty=0x40` on negative
+        // slope) MUST clamp `eff_gpc` to what the live rail actually backs (`172`, `185`, `190`,
+        // and `204` respectively), NEVER unlocking 217 on undervolted silicon.
+        let mut undervolt_gpu = mock_gv100_bar0(BOOT0_GV100);
+        undervolt_gpu
+            .set(VID0_PWM_0, 0xa0)
+            .set(VID0_PWM_1, 0x5c) // 1_300_000 - 92*6250 = 725_000 uV
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1);
+        match boost_gv100_p0_calibrated(&mut undervolt_gpu, 217, cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, BOOT_VOLT_MAX_GPC_NDIV);
+            }
+            other => panic!("expected rail-backed clamp to 172, got {other:?}"),
+        }
+        undervolt_gpu.set(VID0_PWM_1, 0x4e); // 812_500 uV -> backs 185 (< 190 droop margin)
+        match boost_gv100_p0_calibrated(&mut undervolt_gpu, 217, cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 185);
+            }
+            other => panic!("expected rail-backed clamp to 185, got {other:?}"),
+        }
+        undervolt_gpu.set(VID0_PWM_1, 0x4a); // 837_500 uV -> backs 190, NOT 217
+        let saved_837 = match boost_gv100_p0_calibrated(&mut undervolt_gpu, 217, cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 190);
+                saved
+            }
+            other => panic!("expected rail-backed clamp to 190, got {other:?}"),
+        };
+        undervolt_gpu.set(VID0_PWM_1, 0x40); // 900_000 uV -> backs 204, NOT 217
+        match boost_gv100_p0_calibrated(&mut undervolt_gpu, 217, cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 204);
+            }
+            other => panic!("expected rail-backed clamp to 204, got {other:?}"),
+        }
+
+        // C3 regression guard: when PMU VOLT owns PRIV-locked VID0_PWM and `VID0_PWM_1` drifted
+        // from `saved.vid_pwm1`, `restore_gv100_p0_with_options(..., pmu_owns_vid=true)` restores
+        // all clocks & LDIVs and returns `Restored` so PMU VOLT teardown can proceed cleanly.
+        let mut drifted = saved_837;
+        drifted.vid_pwm1 = 0x65; // original boot duty != live 0x46
+        assert_eq!(
+            restore_gv100_p0(&mut undervolt_gpu, drifted, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            restore_gv100_p0_with_options(&mut undervolt_gpu, drifted, true, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        // Split handoff when GPC sits below its saved NDIV (e.g. idle lowered GPC to 74 while
+        // orig_ndiv[3] was 148 and PRIV drops host PWM writes after power-cap lowered the rail):
+        // restore_gv100_p0_with_options returns ReadyForPmuVoltHandoff without raising GPC yet,
+        // allowing PMU to restore the rail first; finish_gv100_p0_phase3_for_rail then raises
+        // GPC back to 148 only if the verified restored rail supports 148.
+        let mut handoff_gpu = mock_gv100_bar0(BOOT0_GV100);
+        handoff_gpu
+            .set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 0x52) // drifted rail != saved 0x60
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1)
+            .set(
+                NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+                (74u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+            );
+        let mut handoff_saved = drifted;
+        handoff_saved.vid_pwm0 = P0_VID_PERIOD;
+        handoff_saved.vid_pwm1 = 0x60;
+        handoff_saved.orig_ndiv = [74, 74, 74, 148];
+        assert_eq!(
+            restore_gv100_p0_with_options(&mut handoff_gpu, handoff_saved, true, |_| {}),
+            P0RestoreOutcome::ReadyForPmuVoltHandoff
+        );
+        // GPC must remain at 74 until PMU confirms the restored rail.
+        assert_eq!(
+            (rd(&mut handoff_gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+        // A derated rail (668.75 mV -> cap 124 < 148) must refuse Phase 3 up-ramp.
+        assert_eq!(
+            finish_gv100_p0_phase3_for_rail(&mut handoff_gpu, handoff_saved, 668_750, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            (rd(&mut handoff_gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+        // Once PMU confirms nominal boot rail (718.75 mV -> supports up to 172 >= 148), Phase 3
+        // completes the upward ramp and confirms Restored.
+        assert_eq!(
+            finish_gv100_p0_phase3_for_rail(&mut handoff_gpu, handoff_saved, 718_750, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!(
+            (rd(&mut handoff_gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            148
+        );
+
+        // Workstation Phase 3 guardband: on `WorkstationStaticNafll`, a 950 mV restored rail
+        // backs only up to 172 (so orig_ndiv[3] = 180 must stay Incomplete), while 1000 mV
+        // backs GPC=180 and Quadro GV100 slave caps [171, 162, 167] (so XBAR=172 is rejected
+        // and [171, 74, 74, 180] completes cleanly).
+        let ws_phase3_cal = P0RailCalibration {
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        let mut ws_handoff_gpu = mock_gv100_bar0(BOOT0_GV100);
+        ws_handoff_gpu
+            .set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 0x60) // drifted rail != saved 0x70
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1)
+            .set(
+                NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+                (74u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+            )
+            .set(
+                NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ,
+                (74u32 << 4) | NAFLL_SW_OVERRIDE_NDIV,
+            );
+        let mut ws_handoff_saved = handoff_saved;
+        ws_handoff_saved.vid_pwm1 = 0x70;
+        ws_handoff_saved.orig_ndiv = [171, 74, 74, 180];
+        assert_eq!(
+            restore_gv100_p0_with_options(&mut ws_handoff_gpu, ws_handoff_saved, true, |_| {}),
+            P0RestoreOutcome::ReadyForPmuVoltHandoff
+        );
+        assert_eq!(
+            finish_gv100_p0_phase3_for_rail_calibrated(
+                &mut ws_handoff_gpu,
+                ws_handoff_saved,
+                950_000,
+                ws_phase3_cal,
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        let mut ws_xbar_over_saved = ws_handoff_saved;
+        ws_xbar_over_saved.orig_ndiv[0] = 172; // exceeds 95% slave cap (171) at GPC=180
+        assert_eq!(
+            finish_gv100_p0_phase3_for_rail_calibrated(
+                &mut ws_handoff_gpu,
+                ws_xbar_over_saved,
+                1_000_000,
+                ws_phase3_cal,
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            finish_gv100_p0_phase3_for_rail_calibrated(
+                &mut ws_handoff_gpu,
+                ws_handoff_saved,
+                1_000_000,
+                ws_phase3_cal,
+                |_| {},
+            ),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!(
+            (rd(&mut ws_handoff_gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            180
+        );
+        assert_eq!(
+            (rd(&mut ws_handoff_gpu, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            171
+        );
+
+        // M2 regression guard: non-default positive slope rounds duty upward (never undervolts)
+        // and never emits duty == 0; vid_pwm_to_rail_uv_with_params caps sanity voltage <= 1.5 V.
+        let pos_cal = P0RailCalibration {
+            pwm_base_uv: 400_000,
+            pwm_scale_uv: 900_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::TeslaV100,
+        };
+        assert_eq!(pos_cal.slave_ndivs(180), [171, 162, 167]);
+        assert_eq!(pos_cal.slave_ndivs(184), [174, 165, 171]);
+        assert_eq!(pos_cal.slave_ndivs(190), [180, 171, 176]);
+        assert_eq!(
+            P0RailCalibration::V100_DEFAULT.slave_ndivs(180),
+            [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV]
+        );
+        let (p, d) = calibrated_vid_period_duty(190, 0x00a0, pos_cal).expect("valid duty");
+        assert_eq!(p, 0x00a0);
+        assert!(d >= 1);
+        assert!(
+            vid_pwm_to_rail_uv_with_params(p, d, pos_cal.pwm_base_uv, pos_cal.pwm_scale_uv)
+                .unwrap()
+                >= crate::gpu::pmu_volt::target_volt_uv_for_ndiv(190)
+        );
+        assert_eq!(
+            vid_pwm_to_rail_uv_with_params(0xa0, 0, 1_800_000, -1_000_000),
+            None
+        );
+
+        // Exact-rail V/F guardband (no +half-step rounding up):
+        // - base=298k, scale=1000k, period=160, duty=76 decodes 773,000 uV (< 775,000 uV for 177),
+        //   so exact cap is 176; base=300k decodes 775,000 uV and authorizes 177.
+        assert_eq!(
+            rail_backed_max_gpc_ndiv_with_params(160, 76, 298_000, 1_000_000),
+            Some(176)
+        );
+        assert_eq!(
+            rail_backed_max_gpc_ndiv_with_params(160, 76, 300_000, 1_000_000),
+            Some(177)
+        );
+
+        // Overshoot / strict curve-backing guard:
+        // - base=400 mV, scale=900 mV, period=160: NDIV 217 ceil-rounds to duty 116 (1,052,500 uV
+        //   > MAX_SAFE_VOLT_UV), so candidate selection rejects 217 instead of stepping back to
+        //   undervolted duty 115 (1,046,875 uV < 1,050,000 uV). Boost walks down to 216 (duty 114,
+        //   1,041,250 uV >= 1,037,500 uV) and caches 114 immediately.
+        assert_eq!(calibrated_vid_period_duty(217, 0x00a0, pos_cal), None);
+        assert_eq!(
+            calibrated_vid_period_duty(216, 0x00a0, pos_cal),
+            Some((0x00a0, 114))
+        );
+        let mut overshoot_gpu = MockGv100::new(BOOT0_GV100);
+        overshoot_gpu.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        match boost_gv100_p0_calibrated(&mut overshoot_gpu, 217, pos_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(rd(&mut overshoot_gpu, VID0_PWM_1) & 0x0fff, 114);
+                assert_eq!(saved.cur_gpc_ndiv, 216);
+                assert_eq!(saved.cur_vid_duty, 114);
+            }
+            other => panic!("expected rail-backed 216 after overshoot walk-down, got {other:?}"),
+        }
+
+        // Coarse period=10 step-back guard: duty 8 = 1,120,000 uV (> MAX_SAFE_VOLT_UV) and
+        // duty 7 = 1,030,000 uV (< 1,050,000 uV for 217 and < 1,037,500 uV for 216).
+        // Exact rail_backed returns 215 (never 217), and candidate selection rejects 217/216
+        // so boost grants 215 on duty 7 (1,030,000 uV >= 1,018,750 uV).
+        assert_eq!(
+            rail_backed_max_gpc_ndiv_with_params(10, 7, pos_cal.pwm_base_uv, pos_cal.pwm_scale_uv),
+            Some(215)
+        );
+        assert_eq!(calibrated_vid_period_duty(217, 10, pos_cal), None);
+        assert_eq!(calibrated_vid_period_duty(216, 10, pos_cal), None);
+        assert_eq!(calibrated_vid_period_duty(215, 10, pos_cal), Some((10, 7)));
+        let mut coarse_gpu = MockGv100::new(BOOT0_GV100);
+        coarse_gpu.regs.insert(VID0_PWM_0, 10);
+        coarse_gpu.regs.insert(VID0_PWM_1, 4);
+        match boost_gv100_p0_calibrated(&mut coarse_gpu, 217, pos_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(rd(&mut coarse_gpu, VID0_PWM_1) & 0x0fff, 7);
+                assert_eq!(saved.cur_gpc_ndiv, 215);
+                assert_eq!(saved.cur_vid_duty, 7);
+            }
+            other => panic!("expected rail-backed 215 on coarse period=10, got {other:?}"),
+        }
+
+        // Pre-write nominal rail guard & mismatch reconciliation: requesting NDIV 173 with
+        // default calibration (duty 72 -> 750 mV -> backs only 172) must ramp GPC down to 172
+        // BEFORE lowering VID0_PWM_1, leave cur_vid_duty unknown (hw holds 72 while 172 wants 71),
+        // and reconcile 72 -> 71 on the next cool tick.
+        struct RecordGpcOnVidWrite {
+            inner: MockGv100,
+            gpc_at_vid_write: Option<u32>,
+        }
+        impl RegisterIo for RecordGpcOnVidWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == VID0_PWM_1 {
+                    let gpc = (self
+                        .inner
+                        .read32(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)
+                        .unwrap()
+                        >> 4)
+                        & 0x1ff;
+                    self.gpc_at_vid_write = Some(gpc);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut pre_inner = MockGv100::new(BOOT0_GV100);
+        assert!(matches!(
+            boost_gv100_p0(&mut pre_inner, 190, |_| {}),
+            P0BoostStatus::Boosted { .. }
+        ));
+        let mut pre_gpu = RecordGpcOnVidWrite {
+            inner: pre_inner,
+            gpc_at_vid_write: None,
+        };
+        // Stepping down 190 -> 172 must lower GPC to 172 BEFORE lowering VID0_PWM_1
+        // from 86 (837.5 mV) to 71 (743.75 mV); and stepping to 173 programs duty 73
+        // (756.25 mV) matching `target_volt_uv_for_ndiv(173)`.
+        match boost_gv100_p0(&mut pre_gpu, 172, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 172);
+                assert_eq!(pre_gpu.gpc_at_vid_write, Some(172));
+                assert_eq!(rd(&mut pre_gpu, VID0_PWM_1) & 0x0fff, 71);
+                assert_eq!(saved.cur_vid_duty, 71);
+            }
+            other => panic!("expected pre-write rail-backed ramp to 172, got {other:?}"),
+        }
+        match boost_gv100_p0(&mut pre_gpu, 173, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 173);
+                assert_eq!(rd(&mut pre_gpu, VID0_PWM_1) & 0x0fff, 73);
+                assert_eq!(saved.cur_vid_duty, 73);
+            }
+            other => panic!("expected rail-backed boost to 173, got {other:?}"),
+        }
+
+        // PRIV-locked VID0_PWM Unchanged regression: when live rail sits above the candidate
+        // (e.g. duty 96 = 900 mV, ignoring direct PWM writes), thermal downclock, reconcile, and
+        // upclock ticks must keep `cur_vid_duty == VID_DUTY_UNKNOWN` (never falsely caching
+        // `next_duty`), while upclock still succeeds because the live rail backs the target.
+        let mut locked_gpu = mock_gv100_bar0(BOOT0_GV100);
+        locked_gpu
+            .set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 96) // 900 mV (backs up to NDIV 204)
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1);
+        let mut locked_saved = match boost_gv100_p0(&mut locked_gpu, 200, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 200);
+                // Hardware holds 96 while NDIV 200 wants 90 -> unknown.
+                assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+                saved
+            }
+            other => panic!("expected PRIV-locked 200 boost, got {other:?}"),
+        };
+        // Same-tier reconcile tick: write returns Unchanged, duty still 96 != 90 -> remains unknown.
+        locked_gpu.set(THERM_TEMP_C, 40);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut locked_gpu, &mut locked_saved, |_| {}),
+            None
+        );
+        assert_eq!(locked_saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+        // Hot downclock tick (200 -> 184): write returns Unchanged -> remains unknown.
+        locked_gpu.set(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut locked_gpu, &mut locked_saved, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(locked_saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(locked_saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+        // Cool upclock tick (184 -> 200): live rail 900 mV backs 200 so clock ramps up,
+        // while PWM registers still hold 96 != 90 -> cur_vid_duty stays unknown.
+        locked_gpu.set(THERM_TEMP_C, TEMP_WARM_EXIT_C);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut locked_gpu, &mut locked_saved, |_| {}),
+            Some((TEMP_WARM_EXIT_C, ndiv_to_khz(200)))
+        );
+        assert_eq!(locked_saved.cur_gpc_ndiv, 200);
+        assert_eq!(locked_saved.cur_vid_duty, VID_DUTY_UNKNOWN);
+
+        // Undershoot/saturation guard: base=300 mV, scale=700 mV, period=160 caps at 1,000,000 uV.
+        // Candidate selection rejects 217..=213 and boost walks down to 212 (duty 159 -> 995,625 uV
+        // >= 993,750 uV).
+        let sat_cal = P0RailCalibration {
+            pwm_base_uv: 300_000,
+            pwm_scale_uv: 700_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        assert_eq!(calibrated_vid_period_duty(217, 0x00a0, sat_cal), None);
+        assert_eq!(calibrated_vid_period_duty(213, 0x00a0, sat_cal), None);
+        assert_eq!(
+            calibrated_vid_period_duty(212, 0x00a0, sat_cal),
+            Some((0x00a0, 159))
+        );
+        let mut sat_gpu = MockGv100::new(BOOT0_GV100);
+        sat_gpu.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        match boost_gv100_p0_calibrated(&mut sat_gpu, 217, sat_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(rd(&mut sat_gpu, VID0_PWM_1) & 0x0fff, 159);
+                assert_eq!(saved.cur_gpc_ndiv, 212);
+                assert_eq!(saved.cur_vid_duty, 159);
+            }
+            other => panic!("expected rail-backed 212 on saturated Applied write, got {other:?}"),
+        }
+
+        // Out-of-range calibration (entire PWM range > MAX_SAFE_VOLT_UV) must reject before writing.
+        let bad_cal = P0RailCalibration {
+            pwm_base_uv: 1_200_000,
+            pwm_scale_uv: 100_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        assert_eq!(calibrated_vid_period_duty(190, 0x00a0, bad_cal), None);
+        let mut bad_gpu = MockGv100::new(BOOT0_GV100);
+        let orig_pwm1 = rd(&mut bad_gpu, VID0_PWM_1);
+        assert_eq!(
+            boost_gv100_p0_calibrated(&mut bad_gpu, 190, bad_cal, |_| {}),
+            P0BoostStatus::InvalidTarget(190)
+        );
+        assert_eq!(rd(&mut bad_gpu, VID0_PWM_1), orig_pwm1);
+
+        // `slave_ndivs` clamps in `u32` before casting to `u16` (no wraparound on large inputs).
+        let big_cal = P0RailCalibration {
+            slave_ratio_pct: [200, 200, 200],
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        assert_eq!(
+            big_cal.slave_ndivs(32_800),
+            [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV]
+        );
+
+        // Workstation static-NAFLL profile: 180 -> 1000 mV (0x70), 188 -> 1050 mV (0x78),
+        // and requesting 200 on a 1050 mV rail clamps to 188 even when VID0_PWM already reads 0x78.
+        let ws_cal = P0RailCalibration {
+            pwm_base_uv: 300_000,
+            pwm_scale_uv: 1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+        };
+        assert_eq!(
+            calibrated_vid_period_duty(180, 0x00a0, ws_cal),
+            Some((0x00a0, 0x70))
+        );
+        assert_eq!(
+            calibrated_vid_period_duty(184, 0x00a0, ws_cal),
+            Some((0x00a0, 0x74))
+        );
+        assert_eq!(
+            calibrated_vid_period_duty(188, 0x00a0, ws_cal),
+            Some((0x00a0, 0x78))
+        );
+
+        let mut ws_gpu = MockGv100::new(BOOT0_GV100);
+        ws_gpu.regs.insert(VID0_PWM_0, 0xa0);
+        ws_gpu.regs.insert(VID0_PWM_1, 0x78); // 1050 mV
+        ws_gpu.regs.insert(THERM_TEMP_C, 50);
+        let mut ws_saved = match boost_gv100_p0_calibrated(&mut ws_gpu, 200, ws_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => saved,
+            other => panic!("expected workstation boost capped to 188, got {other:?}"),
+        };
+        assert_eq!(ws_saved.cur_gpc_ndiv, 188);
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            178
+        );
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            174
+        );
+        // Enter Hot tier (81 C -> GPC 160): XBAR/NVD/SYS step down to [152, 144, 148].
+        ws_gpu.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut ws_gpu, &mut ws_saved, ws_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(ws_saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            152
+        );
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            144
+        );
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            148
+        );
+        // Cool back down to Full tier: XBAR/NVD/SYS ramp back up to [178, 169, 174].
+        ws_gpu.regs.insert(THERM_TEMP_C, TEMP_WARM_EXIT_C);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut ws_gpu, &mut ws_saved, ws_cal, |_| {}),
+            Some((TEMP_WARM_EXIT_C, ndiv_to_khz(188)))
+        );
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            178
+        );
+        assert_eq!(
+            ((ws_gpu.regs[&(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            174
+        );
+
+        // PRIV-locked Quadro GV100 rail verification at 1000 mV (0x70) and 1050 mV (0x78):
+        // requesting 188 at 1000 mV clamps to 180 with [171, 162, 167] slave fabric clocks,
+        // and requesting 200 at 1050 mV clamps to 188 with [178, 169, 174].
+        let mut ws_locked = mock_gv100_bar0(BOOT0_GV100);
+        ws_locked
+            .set(VID0_PWM_0, 0xa0)
+            .set(VID0_PWM_1, 0x70) // 1000 mV
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1);
+        match boost_gv100_p0_calibrated(&mut ws_locked, 188, ws_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 180);
+                assert_eq!(
+                    ((ws_locked.get(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) & NAFLL_NDIV_MASK) >> 4)
+                        as u16,
+                    171
+                );
+                assert_eq!(
+                    ((ws_locked.get(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ) & NAFLL_NDIV_MASK) >> 4)
+                        as u16,
+                    162
+                );
+                assert_eq!(
+                    ((ws_locked.get(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ) & NAFLL_NDIV_MASK) >> 4)
+                        as u16,
+                    167
+                );
+            }
+            other => panic!("expected PRIV-locked 1000 mV clamp to 180, got {other:?}"),
+        }
+        ws_locked.set(VID0_PWM_1, 0x78); // 1050 mV
+        match boost_gv100_p0_calibrated(&mut ws_locked, 200, ws_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 188);
+            }
+            other => panic!("expected PRIV-locked 1050 mV clamp to 188, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thermal_tick_reconciles_partial_slave_ramp_before_lowering_voltage() {
+        struct FaultySlaveGpu {
+            inner: MockGv100,
+            fail_write_off: Option<u32>,
+            lock_vid: bool,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for FaultySlaveGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                if self.fail_write_off == Some(offset) {
+                    return Err(NvStatus(0x40));
+                }
+                if self.lock_vid && (offset == VID0_PWM_0 || offset == VID0_PWM_1) {
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let ws_cal = P0RailCalibration {
+            pwm_base_uv: 300_000,
+            pwm_scale_uv: 1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+        };
+        let mut inner = MockGv100::new(BOOT0_GV100);
+        inner.regs.insert(VID0_PWM_0, 0xa0);
+        inner.regs.insert(VID0_PWM_1, 0x78); // 1050 mV
+        inner.regs.insert(THERM_TEMP_C, 50);
+        let mut gpu = FaultySlaveGpu {
+            inner,
+            fail_write_off: None,
+            lock_vid: false,
+            writes: std::vec::Vec::new(),
+        };
+        let mut saved = match boost_gv100_p0_calibrated(&mut gpu, 188, ws_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => saved,
+            other => panic!("expected initial workstation boost, got {other:?}"),
+        };
+
+        // Enter Hot (81 C): GPC=160, XBAR=152, NVD=144, SYS=148, VID=0x68 (950 mV).
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x68);
+
+        // Cool tick -> Full (188): fail NVD write after XBAR already stepped 152 -> 168.
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_WARM_EXIT_C);
+        gpu.fail_write_off = Some(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            None
+        );
+        assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(saved.tier, ThermalTier::Hot);
+        assert!(saved.slave_clocks_dirty());
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x78); // raised to 1050 mV
+        assert_eq!(
+            ((gpu.inner.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            168
+        );
+
+        // Reversal back to Hot (GPC already 160 == target): if XBAR down-ramp fails,
+        // voltage MUST remain at 0x78 (1050 mV) instead of dropping while XBAR is 168.
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        gpu.fail_write_off = Some(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            None
+        );
+        assert!(saved.slave_clocks_dirty());
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x78);
+
+        // Once XBAR is writable again, Hot tick MUST ramp XBAR 168 -> 152 BEFORE dropping
+        // VID0_PWM_1 0x78 -> 0x68, and clear the dirty flag.
+        gpu.fail_write_off = None;
+        gpu.writes.clear();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert!(!saved.slave_clocks_dirty());
+        assert_eq!(saved.known_vid_duty(), Some(0x68));
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x68);
+        assert_eq!(
+            ((gpu.inner.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            152
+        );
+        let xbar_pos = gpu
+            .writes
+            .iter()
+            .position(|&(off, _)| off == NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)
+            .expect("expected XBAR down-ramp write");
+        let vid_pos = gpu
+            .writes
+            .iter()
+            .position(|&(off, _)| off == VID0_PWM_1)
+            .expect("expected VID0_PWM_1 downstep write");
+        assert!(
+            xbar_pos < vid_pos,
+            "XBAR down-ramp must complete before lowering VID0_PWM_1"
+        );
+
+        // PRIV-locked rail where `volt_synced == true` and `tier == Hot`: a partial XBAR=168
+        // left by a failed cool tick must still be reconciled back to 152 on the next Hot tick.
+        gpu.lock_vid = true;
+        gpu.inner.regs.insert(VID0_PWM_1, 0x78);
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_WARM_EXIT_C);
+        gpu.fail_write_off = Some(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            None
+        );
+        assert!(saved.slave_clocks_dirty());
+        // Pretend VID already matched Hot duty so `volt_synced == true` on the Hot reversal tick.
+        saved.set_vid_duty(0x68, true);
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        gpu.fail_write_off = None;
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert!(!saved.slave_clocks_dirty());
+        assert_eq!(
+            ((gpu.inner.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            152
+        );
+    }
+
+    #[test]
+    fn thermal_tick_verifies_nafll_readback_before_lowering_voltage() {
+        struct DropOrFaultNafllGpu {
+            inner: MockGv100,
+            drop_write_off: Option<u32>,
+            fail_read_off: Option<u32>,
+            fail_read_after_writes: usize,
+            write_count: usize,
+        }
+        impl RegisterIo for DropOrFaultNafllGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_read_off == Some(offset)
+                    && self.write_count >= self.fail_read_after_writes
+                {
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.write_count += 1;
+                if self.drop_write_off == Some(offset) {
+                    // Silently drop store while still returning Ok(()).
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let ws_cal = P0RailCalibration {
+            pwm_base_uv: 300_000,
+            pwm_scale_uv: 1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+        };
+        let mut inner = MockGv100::new(BOOT0_GV100);
+        inner.regs.insert(VID0_PWM_0, 0xa0);
+        inner.regs.insert(VID0_PWM_1, 0x78); // 1050 mV
+        inner.regs.insert(THERM_TEMP_C, 50);
+        let mut gpu = DropOrFaultNafllGpu {
+            inner,
+            drop_write_off: None,
+            fail_read_off: None,
+            fail_read_after_writes: usize::MAX,
+            write_count: 0,
+        };
+        let mut saved = match boost_gv100_p0_calibrated(&mut gpu, 188, ws_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => saved,
+            other => panic!("expected initial workstation boost, got {other:?}"),
+        };
+
+        // 1) Silently dropped XBAR down-ramp store during Full (188) -> Hot (160):
+        //    must NOT lower VID0_PWM_1, clear dirty flag, or advance tier while XBAR stays 178.
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        gpu.drop_write_off = Some(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            None
+        );
+        assert_eq!(saved.tier, ThermalTier::Full);
+        assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert!(saved.slave_clocks_dirty());
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x78);
+        assert_eq!(
+            ((gpu.inner.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            178
+        );
+
+        // Once XBAR accepts writes, the retry tick lowers XBAR to 152, confirms readback,
+        // clears dirty, lowers VID0_PWM_1 to 0x68, and transitions to Hot.
+        gpu.drop_write_off = None;
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(saved.tier, ThermalTier::Hot);
+        assert!(!saved.slave_clocks_dirty());
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x68);
+        assert_eq!(
+            ((gpu.inner.regs[&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)] & NAFLL_NDIV_MASK) >> 4) as u16,
+            152
+        );
+
+        // 2) Cool back to Full (188), then trigger Hot with XBAR post-write readback returning
+        //    0xffff_ffff: must NOT lower voltage or clear dirty until readback succeeds.
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_WARM_EXIT_C);
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            Some((TEMP_WARM_EXIT_C, ndiv_to_khz(188)))
+        );
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x78);
+
+        gpu.inner.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        gpu.write_count = 0;
+        gpu.fail_read_off = Some(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ);
+        // Full (188/178/169/174) -> Hot (160/152/144/148) performs 2 steps x 4 domains = 8 writes;
+        // fail XBAR readback once all 8 down-ramp writes have run.
+        gpu.fail_read_after_writes = 8;
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            None
+        );
+        assert_eq!(saved.tier, ThermalTier::Full);
+        assert!(saved.slave_clocks_dirty());
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x78);
+
+        // Once XBAR readback recovers, the next Hot tick confirms [152, 144, 148, 160],
+        // lowers VID0_PWM_1 to 0x68, clears dirty, and transitions to Hot.
+        gpu.fail_read_off = None;
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut gpu, &mut saved, ws_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(saved.tier, ThermalTier::Hot);
+        assert!(!saved.slave_clocks_dirty());
+        assert_eq!(gpu.inner.regs[&VID0_PWM_1], 0x68);
+    }
+
+    #[test]
+    fn phase3_bar0_retry_succeeds_on_priv_locked_hardware_without_replaying_post_raise_pwm() {
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        // Hardware has already had its LOGIC rail restored by PMU VOLT to boot duty 0x3b
+        // (668.75 mV), while `saved` carries the post-raise snapshot PWM (0x60 = 900 mV).
+        // GPC currently sits idle at 74 below saved boot NDIV 100 (backed by 668.75 mV -> cap 124).
+        hw.set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 0x3b)
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1)
+            .set(LDIV_0, 0x8710_0001)
+            .set(LDIV_1, 0x8710_0001)
+            .set(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+            .set(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+            .set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc);
+
+        let saved = SavedP0State {
+            vid_pwm0: P0_VID_PERIOD,
+            vid_pwm1: 0x60, // post-raise snapshot PWM
+            ldiv0: 0x8710_0001,
+            ldiv1: 0x8710_0001,
+            orig_ndiv: [74, 74, 74, 100],
+            max_gpc_ndiv: 204,
+            cur_gpc_ndiv: 74,
+            cur_vid_duty: 0x60,
+            tier: ThermalTier::Full,
+        };
+
+        // Ordinary `restore_gv100_p0` fails on PRIV-locked hardware because `saved.vid_pwm1`
+        // (0x60) does not match restored live PWM (0x3b) and host writes are dropped.
+        assert_eq!(
+            restore_gv100_p0(&mut hw, saved, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            (rd(&mut hw, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+
+        let expected_pwm = capture_live_vid_pwm(&mut hw);
+        assert_eq!(expected_pwm, Some((P0_VID_PERIOD, 0x3b)));
+        hw.writes.clear();
+        let phase3 = PendingP0Phase3 {
+            rail_uv: 668_750,
+            expected_pwm,
+            rail_cal: None,
+        };
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm(&mut hw, saved, phase3, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!(
+            (rd(&mut hw, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            100
+        );
+        assert!(
+            !hw.writes
+                .iter()
+                .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
+            "Phase 3 BAR0 retry must not replay host VID0_PWM writes"
+        );
+    }
+
+    #[test]
+    fn phase3_bar0_retry_fails_closed_when_expected_pwm_missing_mismatched_triggered_or_faulted() {
+        let saved = SavedP0State {
+            vid_pwm0: P0_VID_PERIOD,
+            vid_pwm1: 0x60,
+            ldiv0: 0x8710_0001,
+            ldiv1: 0x8710_0001,
+            orig_ndiv: [74, 74, 74, 100],
+            max_gpc_ndiv: 204,
+            cur_gpc_ndiv: 74,
+            cur_vid_duty: 0x60,
+            tier: ThermalTier::Full,
+        };
+        let make_hw = |pwm0: u32, pwm1: u32| {
+            let mut hw = mock_gv100_bar0(BOOT0_GV100);
+            hw.set(VID0_PWM_0, pwm0)
+                .set(VID0_PWM_1, pwm1)
+                .set_read_only(VID0_PWM_0)
+                .set_read_only(VID0_PWM_1)
+                .set(LDIV_0, 0x8710_0001)
+                .set(LDIV_1, 0x8710_0001)
+                .set(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+                .set(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+                .set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+                .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc);
+            hw
+        };
+
+        // Missing expected_pwm -> fail closed.
+        let mut hw = make_hw(P0_VID_PERIOD, 0x3b);
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm(
+                &mut hw,
+                saved,
+                PendingP0Phase3 {
+                    rail_uv: 668_750,
+                    expected_pwm: None,
+                    rail_cal: None,
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            (rd(&mut hw, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+
+        // Mismatched duty -> fail closed.
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm(
+                &mut hw,
+                saved,
+                PendingP0Phase3 {
+                    rail_uv: 668_750,
+                    expected_pwm: Some((P0_VID_PERIOD, 0x3c)),
+                    rail_cal: None,
+                },
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            (rd(&mut hw, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+
+        // Trigger bit set, PRI fault, bus error, or zero period -> capture returns None & retry fails closed.
+        for (pwm0, pwm1) in [
+            (P0_VID_PERIOD, VID_PWM_TRIGGER | 0x3b),
+            (0xbadf_5040, 0x3b),
+            (P0_VID_PERIOD, u32::MAX),
+            (0, 0x3b),
+            (P0_VID_PERIOD, P0_VID_PERIOD + 1),
+        ] {
+            let mut bad = make_hw(pwm0, pwm1);
+            assert_eq!(capture_live_vid_pwm(&mut bad), None);
+            assert_eq!(
+                retry_gv100_p0_phase3_with_bar0_pwm(
+                    &mut bad,
+                    saved,
+                    PendingP0Phase3 {
+                        rail_uv: 668_750,
+                        expected_pwm: Some((P0_VID_PERIOD, 0x3b)),
+                        rail_cal: None,
+                    },
+                    |_| {},
+                ),
+                P0RestoreOutcome::Incomplete
+            );
+            assert_eq!(
+                (rd(&mut bad, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                74
+            );
+        }
+    }
+
+    #[test]
+    fn phase3_bar0_retry_calibrated_enforces_workstation_vf_and_slave_caps() {
+        let ws_cal = P0RailCalibration {
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        let make_hw = |duty: u32| {
+            let mut hw = mock_gv100_bar0(BOOT0_GV100);
+            hw.set(VID0_PWM_0, P0_VID_PERIOD)
+                .set(VID0_PWM_1, duty)
+                .set_read_only(VID0_PWM_0)
+                .set_read_only(VID0_PWM_1)
+                .set(LDIV_0, 0x8710_0001)
+                .set(LDIV_1, 0x8710_0001)
+                .set(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+                .set(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+                .set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc)
+                .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (74u32 << 4) | 0xc);
+            hw
+        };
+        let saved = SavedP0State {
+            vid_pwm0: P0_VID_PERIOD,
+            vid_pwm1: 0x78, // post-raise snapshot PWM
+            ldiv0: 0x8710_0001,
+            ldiv1: 0x8710_0001,
+            orig_ndiv: [171, 74, 74, 180],
+            max_gpc_ndiv: 188,
+            cur_gpc_ndiv: 74,
+            cur_vid_duty: 0x78,
+            tier: ThermalTier::Full,
+        };
+
+        // At 950 mV (duty 0x68), Tesla's default curve would allow GPC=180, but WorkstationStaticNafll
+        // caps at 172: both calibrated and persisted-rail_cal BAR0 retries must fail closed.
+        let mut hw_950 = make_hw(0x68);
+        let p3_950 = PendingP0Phase3 {
+            rail_uv: 950_000,
+            expected_pwm: Some((P0_VID_PERIOD, 0x68)),
+            rail_cal: Some(ws_cal),
+        };
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm_calibrated(
+                &mut hw_950,
+                saved,
+                p3_950,
+                ws_cal,
+                |_| {}
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm(&mut hw_950, saved, p3_950, |_| {}),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            (rd(&mut hw_950, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+
+        // At 1000 mV (duty 0x70), WorkstationStaticNafll backs GPC=180 and XBAR=171 (95%),
+        // rejecting XBAR=172 while completing [171, 74, 74, 180] with 0 VID0_PWM writes.
+        let mut hw_1000 = make_hw(0x70);
+        hw_1000.writes.clear();
+        let p3_1000 = PendingP0Phase3 {
+            rail_uv: 1_000_000,
+            expected_pwm: Some((P0_VID_PERIOD, 0x70)),
+            rail_cal: Some(ws_cal),
+        };
+        let mut saved_xbar_over = saved;
+        saved_xbar_over.orig_ndiv[0] = 172;
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm_calibrated(
+                &mut hw_1000,
+                saved_xbar_over,
+                p3_1000,
+                ws_cal,
+                |_| {},
+            ),
+            P0RestoreOutcome::Incomplete
+        );
+        assert_eq!(
+            retry_gv100_p0_phase3_with_bar0_pwm(&mut hw_1000, saved, p3_1000, |_| {}),
+            P0RestoreOutcome::Restored
+        );
+        assert_eq!(
+            (rd(&mut hw_1000, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            180
+        );
+        assert_eq!(
+            (rd(&mut hw_1000, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            171
+        );
+        assert!(
+            !hw_1000
+                .writes
+                .iter()
+                .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
+            "calibrated Phase 3 BAR0 retry must not replay host VID0_PWM writes"
+        );
+    }
+
+    #[test]
+    fn boost_downclock_silently_dropped_store_aborts_before_lowering_vid_pwm() {
+        // Negative-slope calibration (`1_400_000 - 1_000_000 * duty / 160`):
+        // - NDIV 217 needs 1_050_000 uV -> duty 56 (1_050_000 uV)
+        // - NDIV 216 needs 1_035_576 uV -> duty 58 (1_037_500 uV, does NOT back 217)
+        // If GPC sits at 217 and `NAFLL_GPC` silently drops the downclock store (write returns
+        // Ok(()) without changing hardware), Step 0 readback must abort with a retryable
+        // `NafllNotReady(NAFLL_GPC)` and leave `VID0_PWM` untouched.
+        let neg_cal = P0RailCalibration {
+            pwm_base_uv: 1_400_000,
+            pwm_scale_uv: -1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        assert_eq!(
+            calibrated_vid_period_duty(217, P0_VID_PERIOD, neg_cal),
+            Some((P0_VID_PERIOD, 56))
+        );
+        assert_eq!(
+            calibrated_vid_period_duty(216, P0_VID_PERIOD, neg_cal),
+            Some((P0_VID_PERIOD, 58))
+        );
+
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        hw.set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 56)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (217u32 << 4) | 0xc)
+            .set_read_only(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+        hw.writes.clear();
+
+        assert_eq!(
+            boost_gv100_p0_calibrated(&mut hw, 216, neg_cal, |_| {}),
+            P0BoostStatus::NafllNotReady(NAFLL_GPC)
+        );
+        assert_eq!(rd(&mut hw, VID0_PWM_1), 56);
+        assert!(
+            !hw.writes
+                .iter()
+                .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
+            "VID0_PWM must not be lowered when NAFLL downclock readback stays above target"
+        );
+    }
+
+    #[test]
+    fn thermal_tick_downclock_silently_dropped_store_withholds_pwm_and_retries() {
+        let neg_cal = P0RailCalibration {
+            pwm_base_uv: 1_400_000,
+            pwm_scale_uv: -1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        let (period, duty_217) = calibrated_vid_period_duty(217, P0_VID_PERIOD, neg_cal).unwrap();
+        let (_, duty_hot) =
+            calibrated_vid_period_duty(HOT_GPC_NDIV, P0_VID_PERIOD, neg_cal).unwrap();
+        assert_ne!(duty_217, duty_hot);
+
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        hw.set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (217u32 << 4) | 0xc)
+            .set_read_only(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+        let mut state = SavedP0State {
+            orig_ndiv: [160, 160, 160, 160],
+            vid_pwm0: period,
+            vid_pwm1: duty_217,
+            ldiv0: P0_LDIV_VAL,
+            ldiv1: P0_LDIV_VAL,
+            max_gpc_ndiv: 217,
+            cur_gpc_ndiv: 217,
+            cur_vid_duty: duty_217,
+            tier: ThermalTier::Full,
+        };
+        hw.writes.clear();
+
+        // Silently dropped NAFLL downclock store must NOT lower VID0_PWM, must keep
+        // `cur_gpc_ndiv` at live 217, and must keep tier at Full so a later hot tick retries.
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut hw, &mut state, neg_cal, |_| {}),
+            None
+        );
+        assert_eq!(state.cur_gpc_ndiv, 217);
+        assert_eq!(state.tier, ThermalTier::Full);
+        assert_eq!(state.cur_vid_duty, duty_217);
+        assert_eq!(rd(&mut hw, VID0_PWM_1), duty_217);
+        assert!(
+            !hw.writes
+                .iter()
+                .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
+            "thermal tick must not lower VID0_PWM when NAFLL downclock readback stays at 217"
+        );
+
+        // Once NAFLL writes take effect, the next hot tick confirms HOT_GPC_NDIV and lowers PWM.
+        let mut writable_hw = mock_gv100_bar0(BOOT0_GV100);
+        writable_hw.regs = hw.regs.clone();
+        let applied =
+            thermal_tick_gv100_p0_calibrated(&mut writable_hw, &mut state, neg_cal, |_| {});
+        assert_eq!(applied, Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV))));
+        assert_eq!(state.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(state.tier, ThermalTier::Hot);
+        assert_eq!(state.cur_vid_duty, duty_hot);
+        assert_eq!(rd(&mut writable_hw, VID0_PWM_1), duty_hot);
+    }
+
+    #[test]
+    fn thermal_tick_downclock_reads_live_ndiv_first_never_steps_above_live_and_defers_on_fault() {
+        let neg_cal = P0RailCalibration {
+            pwm_base_uv: 1_400_000,
+            pwm_scale_uv: -1_000_000,
+            max_gpc_ndiv: MAX_WORKSTATION_GPC_NDIV,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        let (period, duty_217) = calibrated_vid_period_duty(217, P0_VID_PERIOD, neg_cal).unwrap();
+        let (_, duty_hot) =
+            calibrated_vid_period_duty(HOT_GPC_NDIV, P0_VID_PERIOD, neg_cal).unwrap();
+
+        let make_state = || SavedP0State {
+            orig_ndiv: [160; 4],
+            vid_pwm0: period,
+            vid_pwm1: duty_217,
+            ldiv0: P0_LDIV_VAL,
+            ldiv1: P0_LDIV_VAL,
+            max_gpc_ndiv: 217,
+            cur_gpc_ndiv: 217, // stale higher cache after an earlier unreadable post-ramp readback
+            cur_vid_duty: duty_217,
+            tier: ThermalTier::Full,
+        };
+
+        // 1) Unreadable live NAFLL NDIV (bus error): fail closed & defer — zero clock writes,
+        //    zero PWM writes, `cur_gpc_ndiv` and `tier` unchanged so the next hot tick retries.
+        let mut fault_hw = mock_gv100_bar0(BOOT0_GV100);
+        fault_hw
+            .set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, u32::MAX);
+        fault_hw.writes.clear();
+        let mut st_fault = make_state();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut fault_hw, &mut st_fault, neg_cal, |_| {}),
+            None
+        );
+        assert!(fault_hw.writes.is_empty());
+        assert_eq!(st_fault.cur_gpc_ndiv, 217);
+        assert_eq!(st_fault.tier, ThermalTier::Full);
+        assert_eq!(st_fault.cur_vid_duty, duty_217);
+
+        // 2) Live hardware is partially downclocked at 180 (`> HOT_GPC_NDIV`, `< stale 217`):
+        //    retry ramps strictly downward from 180 (never writing an NDIV above 180) and then
+        //    updates PWM once `HOT_GPC_NDIV` is confirmed.
+        let mut mid_hw = mock_gv100_bar0(BOOT0_GV100);
+        mid_hw
+            .set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (180u32 << 4) | 0xc);
+        mid_hw.writes.clear();
+        let mut st_mid = make_state();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut mid_hw, &mut st_mid, neg_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        let gpc_writes: std::vec::Vec<u16> = mid_hw
+            .writes
+            .iter()
+            .filter(|&&(off, _)| off == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)
+            .map(|&(_, v)| ((v >> 4) & 0x1ff) as u16)
+            .collect();
+        assert!(!gpc_writes.is_empty());
+        assert!(
+            gpc_writes.iter().all(|&ndiv| ndiv < 180),
+            "retry downclock must never step above live NDIV 180: {gpc_writes:?}"
+        );
+        assert_eq!(*gpc_writes.last().unwrap(), HOT_GPC_NDIV);
+        assert_eq!(st_mid.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(st_mid.tier, ThermalTier::Hot);
+        assert_eq!(st_mid.cur_vid_duty, duty_hot);
+
+        // 3) Live hardware is already at `HOT_GPC_NDIV` (`<= next_ndiv`): skip clock writes,
+        //    sync `cur_gpc_ndiv`, and complete the PWM update cleanly.
+        let mut done_hw = mock_gv100_bar0(BOOT0_GV100);
+        done_hw
+            .set(VID0_PWM_0, period)
+            .set(VID0_PWM_1, duty_217)
+            .set(THERM_TEMP_C, TEMP_HOT_ENTER_C)
+            .set(
+                NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+                (u32::from(HOT_GPC_NDIV) << 4) | 0xc,
+            );
+        done_hw.writes.clear();
+        let mut st_done = make_state();
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut done_hw, &mut st_done, neg_cal, |_| {}),
+            Some((TEMP_HOT_ENTER_C, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert!(
+            !done_hw
+                .writes
+                .iter()
+                .any(|&(off, _)| off == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ),
+            "already-lowered hardware must skip NAFLL clock writes"
+        );
+        assert_eq!(st_done.cur_gpc_ndiv, HOT_GPC_NDIV);
+        assert_eq!(st_done.tier, ThermalTier::Hot);
+        assert_eq!(st_done.cur_vid_duty, duty_hot);
+        assert_eq!(rd(&mut done_hw, VID0_PWM_1), duty_hot);
+    }
+
+    #[test]
+    fn boost_downramp_verifies_all_four_naflls_before_lowering_pwm() {
+        let ws_cal = P0RailCalibration {
+            max_gpc_ndiv: crate::gpu::pmu_volt::WORKSTATION_MAX_GUARDED_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        // Quadro GV100 currently running at GPC=188 / [178, 169, 174, 188] and 1050 mV (0x78).
+        // If XBAR silently drops down-ramp writes (stays 178 while targeting 160 -> XBAR=152),
+        // boost_gv100_p0_calibrated must fail BEFORE programming VID0_PWM down to 950 mV (0x68).
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        hw.set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 0x78)
+            .set(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, (178u32 << 4) | 0xc)
+            .set(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ, (169u32 << 4) | 0xc)
+            .set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, (174u32 << 4) | 0xc)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (188u32 << 4) | 0xc)
+            .set_read_only(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ);
+        hw.writes.clear();
+
+        assert_eq!(
+            boost_gv100_p0_calibrated(&mut hw, 160, ws_cal, |_| {}),
+            P0BoostStatus::NafllNotReady(NAFLL_XBAR)
+        );
+        assert_eq!(rd(&mut hw, VID0_PWM_1) & 0x0fff, 0x78);
+        assert!(
+            !hw.writes
+                .iter()
+                .any(|&(off, _)| off == VID0_PWM_0 || off == VID0_PWM_1),
+            "VID0_PWM must not be lowered when XBAR down-ramp readback fails"
+        );
+    }
+
+    #[test]
+    fn boost_final_ramp_verifies_all_four_calibrated_naflls_before_returning_boosted() {
+        let ws_cal = P0RailCalibration {
+            max_gpc_ndiv: crate::gpu::pmu_volt::WORKSTATION_MAX_GUARDED_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        // Quadro GV100 already at 1050 mV (0x78) with boot NAFLLs at 74: if XBAR ignores writes
+        // (stays 74 instead of reaching 178), boost_gv100_p0_calibrated must return NafllNotReady
+        // rather than reporting Boosted and letting callers clear boost_dirty.
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        hw.set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 0x78)
+            .set_read_only(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ);
+
+        assert_eq!(
+            boost_gv100_p0_calibrated(&mut hw, 188, ws_cal, |_| {}),
+            P0BoostStatus::NafllNotReady(NAFLL_GPC)
+        );
+        assert_eq!(
+            (rd(&mut hw, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            74
+        );
+    }
+
+    #[test]
+    fn live_naflls_safe_for_rail_uv_guards_power_cap_voltage_drop() {
+        let ws_cal = P0RailCalibration {
+            max_gpc_ndiv: crate::gpu::pmu_volt::WORKSTATION_MAX_GUARDED_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+            ..P0RailCalibration::V100_DEFAULT
+        };
+        let make_clocks = |ndivs: [u32; 4]| {
+            let mut hw = mock_gv100_bar0(BOOT0_GV100);
+            hw.set(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, (ndivs[0] << 4) | 0xc)
+                .set(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ, (ndivs[1] << 4) | 0xc)
+                .set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, (ndivs[2] << 4) | 0xc)
+                .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (ndivs[3] << 4) | 0xc);
+            hw
+        };
+
+        // Target 172 @ 950 mV -> safe ceilings [163, 154, 159, 172].
+        let mut ok_hw = make_clocks([163, 154, 159, 172]);
+        assert!(live_naflls_safe_for_rail_uv(
+            &mut ok_hw,
+            950_000,
+            ws_cal,
+            Some(172)
+        ));
+        // Below workstation 950 mV guardband must refuse voltage drop.
+        assert!(!live_naflls_safe_for_rail_uv(
+            &mut ok_hw,
+            900_000,
+            ws_cal,
+            Some(172)
+        ));
+        // Unapplied GPC downstep (still 180) must block lowering rail to 950 mV.
+        let mut high_gpc = make_clocks([163, 154, 159, 180]);
+        assert!(!live_naflls_safe_for_rail_uv(
+            &mut high_gpc,
+            950_000,
+            ws_cal,
+            Some(172)
+        ));
+        // Unapplied XBAR downstep (still 171 > 163) must block lowering rail to 950 mV.
+        let mut high_xbar = make_clocks([171, 154, 159, 172]);
+        assert!(!live_naflls_safe_for_rail_uv(
+            &mut high_xbar,
+            950_000,
+            ws_cal,
+            Some(172)
+        ));
+        // Faulted NAFLL readback (PRI fault) must block lowering rail.
+        let mut fault_hw = make_clocks([163, 154, 159, 172]);
+        fault_hw.set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, 0xbadf_5040);
+        assert!(!live_naflls_safe_for_rail_uv(
+            &mut fault_hw,
+            950_000,
+            ws_cal,
+            Some(172)
+        ));
+    }
+
+    #[test]
+    fn workstation_vf_guardband_never_rounds_live_rail_up() {
+        // Custom PWM calibration where duty 112 (0x70) at period 160 decodes to exact 998,000 uV
+        // (within half a 6,250 uV quantum of 1,000,000 uV, yet strictly below NDIV 180's 1,000 mV
+        // requirement): exact arithmetic authorizes only NDIV 179 (993,750 uV), never 180.
+        let ws_cal = P0RailCalibration {
+            pwm_base_uv: 298_000,
+            pwm_scale_uv: 1_000_000,
+            max_gpc_ndiv: crate::gpu::pmu_volt::WORKSTATION_MAX_GUARDED_GPC_NDIV,
+            slave_ratio_pct: QUADRO_GV100_SLAVE_RATIO_PCT,
+            vf_profile: crate::gpu::pmu_volt::VfCurveProfile::WorkstationStaticNafll,
+        };
+        assert_eq!(
+            vid_pwm_to_rail_uv_with_params(P0_VID_PERIOD, 112, 298_000, 1_000_000),
+            Some(998_000)
+        );
+        assert_eq!(
+            rail_backed_max_gpc_ndiv_with_params_for_profile(
+                P0_VID_PERIOD,
+                112,
+                298_000,
+                1_000_000,
+                ws_cal.vf_profile,
+            ),
+            Some(179)
+        );
+
+        // Post-boost authorization on a PRIV-locked 998,000 uV rail caps target 180 to 179
+        // with proportional slave clocks [170, 161, 166].
+        let mut hw = mock_gv100_bar0(BOOT0_GV100);
+        hw.set(VID0_PWM_0, P0_VID_PERIOD)
+            .set(VID0_PWM_1, 112)
+            .set_read_only(VID0_PWM_0)
+            .set_read_only(VID0_PWM_1);
+        match boost_gv100_p0_calibrated(&mut hw, 180, ws_cal, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => {
+                assert_eq!(saved.cur_gpc_ndiv, 179);
+                assert_eq!(
+                    (rd(&mut hw, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    170
+                );
+                assert_eq!(
+                    (rd(&mut hw, NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    161
+                );
+                assert_eq!(
+                    (rd(&mut hw, NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+                    166
+                );
+            }
+            other => panic!("expected rail-backed 179 on 998 mV rail, got {other:?}"),
+        }
+
+        // Thermal recovery targeting 180 on the same PRIV-locked 998,000 uV rail must refuse
+        // to ramp clocks above 179 (leave clocks at Hot 160).
+        hw.set(THERM_TEMP_C, TEMP_WARM_EXIT_C)
+            .set(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, (152u32 << 4) | 0xc)
+            .set(NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ, (144u32 << 4) | 0xc)
+            .set(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, (148u32 << 4) | 0xc)
+            .set(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, (160u32 << 4) | 0xc);
+        let mut st = SavedP0State {
+            orig_ndiv: [74; 4],
+            vid_pwm0: P0_VID_PERIOD,
+            vid_pwm1: 112,
+            ldiv0: P0_LDIV_VAL,
+            ldiv1: P0_LDIV_VAL,
+            max_gpc_ndiv: 180,
+            cur_gpc_ndiv: 160,
+            cur_vid_duty: VID_DUTY_UNKNOWN,
+            tier: ThermalTier::Hot,
+        };
+        assert_eq!(
+            thermal_tick_gv100_p0_calibrated(&mut hw, &mut st, ws_cal, |_| {}),
+            None
+        );
+        assert_eq!(st.cur_gpc_ndiv, 160);
+        assert_eq!(
+            (rd(&mut hw, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             160
         );
     }

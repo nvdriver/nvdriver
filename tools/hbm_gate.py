@@ -264,9 +264,18 @@ def verify_full_buffer_chunks(
     return mismatches
 
 
-def has_required_telemetry(sample: EccSample) -> bool:
-    return (sample.available and sample.sec_total is not None
-            and sample.ded_total is not None and sample.gpu_temp_c is not None)
+def _sample_has_ecc(sample: EccSample) -> bool:
+    return sample.sec_total is not None and sample.ded_total is not None
+
+
+def has_required_telemetry(sample: EccSample, *, allow_no_ecc: bool = False) -> bool:
+    if not sample.available or sample.gpu_temp_c is None:
+        return False
+    has_sec = sample.sec_total is not None
+    has_ded = sample.ded_total is not None
+    if has_sec and has_ded:
+        return True
+    return allow_no_ecc and not has_sec and not has_ded
 
 
 def exceeds_thermal_ceiling(sample: EccSample, max_temp_c: int) -> bool:
@@ -453,6 +462,8 @@ def evaluate_gate(
     checks_run: Sequence[str] = (),
     workload_gpu_verified: Optional[bool] = None,
     require_workload_gpu_verified: bool = False,
+    allow_no_ecc: bool = False,
+    expected_has_ecc: Optional[bool] = None,
 ) -> SweepOutcome:
     """Pure, deterministic fail-closed qualification gate evaluator."""
     all_samples = [ecc_before, *extra_samples, ecc_after]
@@ -471,7 +482,7 @@ def evaluate_gate(
     peak_gpu: Optional[int] = max(gpu_temps) if gpu_temps else None
     peak_mem: Optional[int] = max(mem_temps) if mem_temps else None
 
-    telemetry_ok = all(has_required_telemetry(s) for s in all_samples)
+    telemetry_ok = all(has_required_telemetry(s, allow_no_ecc=allow_no_ecc) for s in all_samples)
 
     # Track whether an initially working HBM temperature sensor stopped reporting mid-soak.
     mem_temp_lost = False
@@ -486,15 +497,25 @@ def evaluate_gate(
     sec_delta = 0
     ded_delta = 0
     ecc_continuity_lost = False
+    ecc_availability_changed = False
     if telemetry_ok:
-        for prev, cur in zip(all_samples, all_samples[1:]):
-            assert prev.sec_total is not None and cur.sec_total is not None
-            assert prev.ded_total is not None and cur.ded_total is not None
-            if cur.sec_total < prev.sec_total or cur.ded_total < prev.ded_total:
-                ecc_continuity_lost = True
-                break
-            sec_delta += cur.sec_total - prev.sec_total
-            ded_delta += cur.ded_total - prev.ded_total
+        if expected_has_ecc is not None and any(
+            _sample_has_ecc(s) != expected_has_ecc for s in all_samples
+        ):
+            ecc_availability_changed = True
+        else:
+            for prev, cur in zip(all_samples, all_samples[1:]):
+                prev_has_ecc = _sample_has_ecc(prev)
+                cur_has_ecc = _sample_has_ecc(cur)
+                if prev_has_ecc and cur_has_ecc:
+                    if cur.sec_total < prev.sec_total or cur.ded_total < prev.ded_total:
+                        ecc_continuity_lost = True
+                        break
+                    sec_delta += cur.sec_total - prev.sec_total
+                    ded_delta += cur.ded_total - prev.ded_total
+                elif prev_has_ecc != cur_has_ecc:
+                    ecc_availability_changed = True
+                    break
 
     # If the caller requested clock verification on a specific NDIV, require EVERY recorded
     # sample across the soak to match that rung (rejecting mid-soak clock drops).
@@ -507,6 +528,16 @@ def evaluate_gate(
             effective_clock_note = all_clks_msg
 
     notes: List[str] = list(extra_notes)
+    if (
+        allow_no_ecc
+        and telemetry_ok
+        and not ecc_availability_changed
+        and all(not _sample_has_ecc(s) for s in all_samples)
+    ):
+        notes.append(
+            "non-ECC mode (--allow-no-ecc): volatile ECC counters unavailable; "
+            "ECC delta gate omitted"
+        )
     fp16_drifted = len(set(fp16_digests)) > 1 or (
         reference_fp16_digest is not None
         and any(d != reference_fp16_digest for d in fp16_digests)
@@ -533,6 +564,9 @@ def evaluate_gate(
         verdict = "FAIL_TELEMETRY_UNAVAILABLE"
     elif mem_temp_lost:
         notes.append("fail-closed: HBM memory temperature sensor stopped reporting mid-soak")
+        verdict = "FAIL_TELEMETRY_UNAVAILABLE"
+    elif ecc_availability_changed:
+        notes.append("fail-closed: volatile ECC telemetry availability changed mid-soak")
         verdict = "FAIL_TELEMETRY_UNAVAILABLE"
     elif ecc_continuity_lost:
         notes.append("fail-closed: volatile ECC counter decreased mid-soak (lost counter continuity)")
@@ -652,7 +686,12 @@ def _parse_optional_float(val: str) -> Optional[float]:
     return parsed if math.isfinite(parsed) else None
 
 
-def parse_nvidia_smi_csv(line: str) -> EccSample:
+def _is_na_token(val: str) -> bool:
+    norm = val.strip().strip("[]").strip().lower()
+    return norm in ("n/a", "not supported")
+
+
+def parse_nvidia_smi_csv(line: str, *, allow_no_ecc: bool = False) -> EccSample:
     """Parses one CSV row of `sec,ded,gpu_temp,mem_temp,mem_clock_mhz` fail-closed."""
     parts = [p.strip() for p in line.strip().split(",")]
     if len(parts) < 3:
@@ -662,10 +701,17 @@ def parse_nvidia_smi_csv(line: str) -> EccSample:
     gpu_temp = _parse_optional_int(parts[2])
     mem_temp = _parse_optional_int(parts[3]) if len(parts) > 3 else None
     mem_clk = _parse_optional_float(parts[4]) if len(parts) > 4 else None
+    no_ecc_ok = (
+        allow_no_ecc
+        and sec is None
+        and ded is None
+        and _is_na_token(parts[0])
+        and _is_na_token(parts[1])
+    )
     missing: List[str] = []
-    if sec is None:
+    if sec is None and not no_ecc_ok:
         missing.append("ecc.corrected")
-    if ded is None:
+    if ded is None and not no_ecc_ok:
         missing.append("ecc.uncorrected")
     if gpu_temp is None:
         missing.append("temperature.gpu")
@@ -689,7 +735,9 @@ def parse_nvidia_smi_csv(line: str) -> EccSample:
     )
 
 
-def query_ecc_and_temp_nvidia_smi(gpu_id: Union[int, str]) -> EccSample:
+def query_ecc_and_temp_nvidia_smi(
+    gpu_id: Union[int, str], *, allow_no_ecc: bool = False
+) -> EccSample:
     """Queries volatile ECC counters, temperatures, and memory clock via `nvidia-smi` (fail-closed)."""
     smi = shutil.which("nvidia-smi")
     if not smi:
@@ -707,7 +755,7 @@ def query_ecc_and_temp_nvidia_smi(gpu_id: Union[int, str]) -> EccSample:
     if proc.returncode != 0 or not proc.stdout.strip():
         stderr = proc.stderr.strip() or f"exit status {proc.returncode}"
         return EccSample(available=False, error=f"nvidia-smi query failed for --id={gpu_id}: {stderr}")
-    return parse_nvidia_smi_csv(proc.stdout.strip().splitlines()[0])
+    return parse_nvidia_smi_csv(proc.stdout.strip().splitlines()[0], allow_no_ecc=allow_no_ecc)
 
 
 _PCI_BDF_FULL_RE = re.compile(r"^([0-9a-fA-F]{1,8}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
@@ -1394,6 +1442,8 @@ def run_rung_probe(
     reference_runs: int = DEFAULT_REFERENCE_RUNS,
     reference_fp16_digest: Optional[str] = None,
     reference_fp32_digest: Optional[str] = None,
+    allow_no_ecc: bool = False,
+    expected_has_ecc: Optional[bool] = None,
     write_ndiv_fn: Callable[[int], None],
     sleep_fn: Callable[[float], None],
     query_telemetry_fn: Callable[[], EccSample],
@@ -1410,20 +1460,35 @@ def run_rung_probe(
     checks_run: List[str] = []
 
     ecc_before = query_telemetry_fn()
+    effective_expected_has_ecc = expected_has_ecc
     if not no_sysfs and ndiv is not None:
-        if not has_required_telemetry(ecc_before) or exceeds_thermal_ceiling(ecc_before, max_temp_c):
+        if (
+            not has_required_telemetry(ecc_before, allow_no_ecc=allow_no_ecc)
+            or (
+                effective_expected_has_ecc is not None
+                and _sample_has_ecc(ecc_before) != effective_expected_has_ecc
+            )
+            or exceeds_thermal_ceiling(ecc_before, max_temp_c)
+        ):
             return evaluate_gate(
                 arch=arch, ndiv=ndiv, sweeps=0, max_temp_c=max_temp_c,
                 ecc_before=ecc_before, ecc_after=ecc_before, byte_mismatches=0,
                 extra_notes=["NDIV unchanged: pre-write telemetry or thermal check failed"],
+                allow_no_ecc=allow_no_ecc,
+                expected_has_ecc=effective_expected_has_ecc,
             )
+        if effective_expected_has_ecc is None:
+            effective_expected_has_ecc = _sample_has_ecc(ecc_before)
         write_ndiv_fn(ndiv)
         sleep_fn(0.25)
         ecc_before = query_telemetry_fn()
     else:
         extra_notes.append("--no-sysfs mode qualified current live clock; NDIV recommendation omitted")
 
-    if not has_required_telemetry(ecc_before):
+    if not has_required_telemetry(ecc_before, allow_no_ecc=allow_no_ecc) or (
+        effective_expected_has_ecc is not None
+        and _sample_has_ecc(ecc_before) != effective_expected_has_ecc
+    ):
         return evaluate_gate(
             arch=arch,
             ndiv=None if no_sysfs else ndiv,
@@ -1435,7 +1500,11 @@ def run_rung_probe(
             negative_control_ok=True,
             extra_notes=extra_notes,
             checks_run=checks_run,
+            allow_no_ecc=allow_no_ecc,
+            expected_has_ecc=effective_expected_has_ecc,
         )
+    if effective_expected_has_ecc is None:
+        effective_expected_has_ecc = _sample_has_ecc(ecc_before)
 
     live_ref_mhz: Optional[float] = None
     if not no_sysfs and ndiv is not None:
@@ -1454,6 +1523,8 @@ def run_rung_probe(
                 clock_note=clock_note,
                 extra_notes=extra_notes,
                 checks_run=checks_run,
+                allow_no_ecc=allow_no_ecc,
+                expected_has_ecc=effective_expected_has_ecc,
             )
     else:
         clock_verified, clock_note = verify_live_reference_clocks(arch, [ecc_before])
@@ -1471,6 +1542,8 @@ def run_rung_probe(
                 clock_note=clock_note,
                 extra_notes=extra_notes,
                 checks_run=checks_run,
+                allow_no_ecc=allow_no_ecc,
+                expected_has_ecc=effective_expected_has_ecc,
             )
         live_ref_mhz = ecc_before.mem_clock_mhz
 
@@ -1487,6 +1560,8 @@ def run_rung_probe(
             clock_verified=clock_verified,
             extra_notes=extra_notes,
             checks_run=checks_run,
+            allow_no_ecc=allow_no_ecc,
+            expected_has_ecc=effective_expected_has_ecc,
         )
 
     prev_sample = ecc_before
@@ -1496,7 +1571,10 @@ def run_rung_probe(
     def _mid_sweep_check(_sweep_idx: int) -> Tuple[EccSample, bool]:
         nonlocal prev_sample, had_mem_temp
         sample = query_telemetry_fn()
-        if not sample.available or exceeds_thermal_ceiling(sample, max_temp_c):
+        if (
+            not has_required_telemetry(sample, allow_no_ecc=allow_no_ecc)
+            or exceeds_thermal_ceiling(sample, max_temp_c)
+        ):
             return sample, True
         if sample.mem_temp_c is not None:
             had_mem_temp = True
@@ -1513,11 +1591,15 @@ def run_rung_probe(
                 or abs(sample.mem_clock_mhz - live_ref_mhz) > live_tol
             ):
                 return sample, True
-        assert prev_sample.sec_total is not None and prev_sample.ded_total is not None
-        assert sample.sec_total is not None and sample.ded_total is not None
-        if sample.sec_total != prev_sample.sec_total or sample.ded_total != prev_sample.ded_total:
+        prev_has_ecc = _sample_has_ecc(prev_sample)
+        cur_has_ecc = _sample_has_ecc(sample)
+        if prev_has_ecc != cur_has_ecc or cur_has_ecc != effective_expected_has_ecc:
             prev_sample = sample
             return sample, True
+        if prev_has_ecc and cur_has_ecc:
+            if sample.sec_total != prev_sample.sec_total or sample.ded_total != prev_sample.ded_total:
+                prev_sample = sample
+                return sample, True
         prev_sample = sample
         return sample, False
 
@@ -1619,7 +1701,11 @@ def run_rung_probe(
         aborted_early = (
             callback_aborted
             or sweeps_done < sweeps
-            or any((not s.available) or exceeds_thermal_ceiling(s, max_temp_c) for s in mid_samples)
+            or any(
+                (not has_required_telemetry(s, allow_no_ecc=allow_no_ecc))
+                or exceeds_thermal_ceiling(s, max_temp_c)
+                for s in mid_samples
+            )
         )
         if workload and mismatches == 0 and not aborted_early:
             checks_run.append("workload")
@@ -1633,7 +1719,10 @@ def run_rung_probe(
 
     ecc_after = query_telemetry_fn()
     all_samples = [ecc_before, *mid_samples, ecc_after]
-    if all(s.available for s in all_samples) and clock_verified:
+    if (
+        all(has_required_telemetry(s, allow_no_ecc=allow_no_ecc) for s in all_samples)
+        and clock_verified
+    ):
         if not no_sysfs and ndiv is not None:
             clock_verified, clock_note = verify_all_sample_clocks(arch, ndiv, all_samples)
         else:
@@ -1662,6 +1751,8 @@ def run_rung_probe(
         checks_run=checks_run,
         workload_gpu_verified=workload_gpu_verified,
         require_workload_gpu_verified=workload_only,
+        allow_no_ecc=allow_no_ecc,
+        expected_has_ecc=effective_expected_has_ecc,
     )
 
 
@@ -2385,6 +2476,70 @@ def run_self_check() -> int:
         )
         _check(ok_err is None, f"confirmed baseline clock restore must succeed, got {ok_err}")
 
+        # 28b. Restoration rejects an observed ECC availability disappearance under --allow-no-ecc
+        # while still restoring the sysfs parameter, and accepts consistently no-ECC runs.
+        fake_map.write_text("0000:81:00.0=78\n")
+        ecc_drop_map_err = restore_sysfs_ndiv_map(
+            fake_map,
+            "0000:81:00.0=65",
+            no_sysfs=False,
+            arch="gv100",
+            expected_baseline_mhz=877.5,
+            expected_has_ecc=True,
+            query_telemetry_fn=lambda: EccSample(
+                sec_total=None, ded_total=None, gpu_temp_c=45, mem_clock_mhz=877.0, available=True
+            ),
+            sleep_fn=lambda _s: None,
+            readback_attempts=2,
+            readback_delay_s=0.0,
+        )
+        _check(
+            ecc_drop_map_err is not None and "ECC telemetry availability changed" in ecc_drop_map_err,
+            f"map restore must reject ECC disappearance: {ecc_drop_map_err}",
+        )
+        _check(fake_map.read_text().strip() == "0000:81:00.0=65", "map file must still be restored on ECC drop")
+
+        fake_param = Path(td) / "v100_hbm_ndiv"
+        fake_param.write_text("78\n")
+        ecc_drop_param_err = restore_sysfs_ndiv(
+            fake_param,
+            65,
+            no_sysfs=False,
+            arch="gv100",
+            expected_baseline_mhz=877.5,
+            expected_has_ecc=True,
+            query_telemetry_fn=lambda: EccSample(
+                sec_total=None, ded_total=None, gpu_temp_c=45, mem_clock_mhz=877.0, available=True
+            ),
+            sleep_fn=lambda _s: None,
+            readback_attempts=2,
+            readback_delay_s=0.0,
+        )
+        _check(
+            ecc_drop_param_err is not None and "ECC telemetry availability changed" in ecc_drop_param_err,
+            f"param restore must reject ECC disappearance: {ecc_drop_param_err}",
+        )
+        _check(fake_param.read_text().strip() == "65", "param file must still be restored on ECC drop")
+
+        consistent_no_ecc_err = restore_sysfs_ndiv(
+            fake_param,
+            65,
+            no_sysfs=False,
+            arch="gv100",
+            expected_baseline_mhz=877.5,
+            expected_has_ecc=False,
+            query_telemetry_fn=lambda: EccSample(
+                sec_total=None, ded_total=None, gpu_temp_c=45, mem_clock_mhz=877.0, available=True
+            ),
+            sleep_fn=lambda _s: None,
+            readback_attempts=2,
+            readback_delay_s=0.0,
+        )
+        _check(
+            consistent_no_ecc_err is None,
+            f"consistently no-ECC restore must succeed, got {consistent_no_ecc_err}",
+        )
+
     # 29. Isolated CUDA sweep worker enforces timeout and kills hung child process groups.
     hung_timed_out = False
     try:
@@ -2666,6 +2821,134 @@ def run_self_check() -> int:
         f"whole-byte gate, got {bin_buf.getvalue()!r}",
     )
 
+    # Non-ECC board support (`--allow-no-ecc`, e.g. NVIDIA TITAN V): fail closed by default,
+    # accept [N/A] / [Not Supported] volatile ECC counters only when opted in, and still
+    # reject partial/garbage ECC fields or mid-soak ECC availability changes.
+    na_csv = "[N/A], [N/A], 52, [N/A], 850"
+    na_default = parse_nvidia_smi_csv(na_csv)
+    _check(not na_default.available, "default CSV parser must fail closed when ECC is [N/A]")
+    na_allowed = parse_nvidia_smi_csv(na_csv, allow_no_ecc=True)
+    _check(
+        na_allowed.available
+        and na_allowed.sec_total is None
+        and na_allowed.ded_total is None
+        and na_allowed.gpu_temp_c == 52
+        and na_allowed.mem_clock_mhz == 850.0,
+        f"allow_no_ecc CSV parse failed: {na_allowed!r}",
+    )
+    ns_allowed = parse_nvidia_smi_csv("[Not Supported], [Not Supported], 55, 60, 850.5", allow_no_ecc=True)
+    _check(ns_allowed.available and ns_allowed.mem_temp_c == 60, "Not Supported ECC tokens must be accepted with allow_no_ecc")
+    _check(
+        not parse_nvidia_smi_csv("0, [N/A], 52, [N/A], 850", allow_no_ecc=True).available,
+        "half-missing ECC row (DED N/A) must still fail closed with allow_no_ecc",
+    )
+    _check(
+        not parse_nvidia_smi_csv("[N/A], 0, 52, [N/A], 850", allow_no_ecc=True).available,
+        "half-missing ECC row (SEC N/A) must still fail closed with allow_no_ecc",
+    )
+    _check(
+        not parse_nvidia_smi_csv("err, err, 52, [N/A], 850", allow_no_ecc=True).available,
+        "non-N/A garbage ECC row must still fail closed with allow_no_ecc",
+    )
+    no_ecc_default_gate = evaluate_gate(
+        arch="gv100",
+        ndiv=63,
+        sweeps=2,
+        max_temp_c=85,
+        ecc_before=na_allowed,
+        ecc_after=na_allowed,
+        byte_mismatches=0,
+        fp16_digests=["aa", "aa"],
+        fp32_digests=["bb", "bb"],
+        clock_verified=True,
+    )
+    _check(
+        no_ecc_default_gate.verdict == "FAIL_TELEMETRY_UNAVAILABLE",
+        f"non-ECC samples must fail closed without allow_no_ecc, got {no_ecc_default_gate.verdict}",
+    )
+    no_ecc_ok_gate = evaluate_gate(
+        arch="gv100",
+        ndiv=63,
+        sweeps=2,
+        max_temp_c=85,
+        ecc_before=na_allowed,
+        ecc_after=na_allowed,
+        byte_mismatches=0,
+        fp16_digests=["aa", "aa"],
+        fp32_digests=["bb", "bb"],
+        clock_verified=True,
+        allow_no_ecc=True,
+    )
+    _check(
+        no_ecc_ok_gate.verdict == "PASS" and no_ecc_ok_gate.sec_delta == 0 and no_ecc_ok_gate.ded_delta == 0,
+        f"clean non-ECC rung with allow_no_ecc must PASS, got {no_ecc_ok_gate.verdict}: {no_ecc_ok_gate.notes}",
+    )
+    ecc_mid_drop = evaluate_gate(
+        arch="gv100",
+        ndiv=63,
+        sweeps=2,
+        max_temp_c=85,
+        ecc_before=EccSample(sec_total=0, ded_total=0, gpu_temp_c=52, mem_clock_mhz=850.5),
+        ecc_after=na_allowed,
+        byte_mismatches=0,
+        fp16_digests=["aa", "aa"],
+        fp32_digests=["bb", "bb"],
+        clock_verified=True,
+        allow_no_ecc=True,
+    )
+    _check(
+        ecc_mid_drop.verdict == "FAIL_TELEMETRY_UNAVAILABLE",
+        f"dropping ECC mid-soak must still fail closed, got {ecc_mid_drop.verdict}",
+    )
+    # Dropping ECC across a sysfs write or mid-sweep inside run_rung_probe must fail closed.
+    ecc_good_63 = EccSample(sec_total=0, ded_total=0, gpu_temp_c=52, mem_clock_mhz=850.5)
+    pre_post_seq = iter([ecc_good_63, na_allowed])
+    pre_post_drop = run_rung_probe(
+        arch="gv100",
+        gpu=0,
+        ndiv=63,
+        sweeps=2,
+        chunk_mb=64,
+        max_temp_c=85,
+        no_sysfs=False,
+        allow_no_ecc=True,
+        write_ndiv_fn=lambda _n: None,
+        sleep_fn=lambda _s: None,
+        query_telemetry_fn=lambda: next(pre_post_seq),
+        run_sweep_fn=lambda *_a: (_ for _ in ()).throw(AssertionError("sweep must not run")),
+        run_workload_fn=lambda *_a: (0, True),
+    )
+    _check(
+        pre_post_drop.verdict == "FAIL_TELEMETRY_UNAVAILABLE",
+        f"pre->post sysfs ECC dropout must fail closed, got {pre_post_drop.verdict}",
+    )
+    mid_drop_seq = iter([ecc_good_63, ecc_good_63, na_allowed, na_allowed])
+
+    def _mid_drop_sweep(_gpu: int, _cmb: int, _sw: int, cb: Callable[[int], Tuple[EccSample, bool]]):
+        sample, abort = cb(0)
+        _check(abort, "mid-sweep ECC dropout must trigger immediate abort")
+        return 0, ["aa"], ["bb"], 1, [sample], abort
+
+    mid_probe_drop = run_rung_probe(
+        arch="gv100",
+        gpu=0,
+        ndiv=63,
+        sweeps=2,
+        chunk_mb=64,
+        max_temp_c=85,
+        no_sysfs=False,
+        allow_no_ecc=True,
+        write_ndiv_fn=lambda _n: None,
+        sleep_fn=lambda _s: None,
+        query_telemetry_fn=lambda: next(mid_drop_seq),
+        run_sweep_fn=_mid_drop_sweep,
+        run_workload_fn=lambda *_a: (0, True),
+    )
+    _check(
+        mid_probe_drop.verdict == "FAIL_TELEMETRY_UNAVAILABLE",
+        f"mid-sweep ECC dropout must fail closed, got {mid_probe_drop.verdict}",
+    )
+
     print(
         json.dumps(
             {
@@ -2733,6 +3016,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
     p.add_argument("--json-out", type=Path, help="Optional path to write JSON qualification report")
     p.add_argument("--no-sysfs", action="store_true", help="Skip writing sysfs NDIV (qualify current live clock)")
+    p.add_argument(
+        "--allow-no-ecc",
+        action="store_true",
+        help="Allow non-ECC GPUs (e.g. NVIDIA TITAN V) where nvidia-smi reports [N/A] for volatile ECC counters; retains temperature, clock, VRAM byte-compare, and GEMM digest gates",
+    )
     p.add_argument("--_cuda-sweep-worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--_worker-out", type=Path, help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -2743,16 +3031,19 @@ def verify_restored_clock(
     expected_baseline_mhz: Optional[float],
     query_telemetry_fn: Callable[[], EccSample],
     *,
+    expected_has_ecc: Optional[bool] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     attempts: int = 4,
     delay_s: float = 0.25,
 ) -> Optional[str]:
-    """Confirms via live telemetry readback that the hardware memory clock returned to baseline."""
+    """Confirms via live telemetry readback that the hardware memory clock returned to baseline
+    and ECC telemetry availability matches `expected_has_ecc` when established."""
     if expected_baseline_mhz is None or not math.isfinite(expected_baseline_mhz):
         return "cannot confirm hardware clock restoration: initial baseline memory clock was unavailable"
     tol = clock_tolerance_mhz(arch)
     last_clk: Optional[float] = None
     last_err = ""
+    last_ecc_mismatch: Optional[bool] = None
     for attempt in range(max(1, attempts)):
         if attempt > 0:
             sleep_fn(delay_s)
@@ -2761,11 +3052,24 @@ def verify_restored_clock(
         last_err = sample.error
         if (
             sample.available
+            and expected_has_ecc is not None
+            and _sample_has_ecc(sample) != expected_has_ecc
+        ):
+            last_ecc_mismatch = _sample_has_ecc(sample)
+            continue
+        last_ecc_mismatch = None
+        if (
+            sample.available
             and sample.mem_clock_mhz is not None
             and math.isfinite(sample.mem_clock_mhz)
             and abs(sample.mem_clock_mhz - expected_baseline_mhz) <= tol
         ):
             return None
+    if last_ecc_mismatch is not None and expected_has_ecc is not None:
+        return (
+            "baseline clock restore unconfirmed: ECC telemetry availability changed "
+            f"(expected has_ecc={expected_has_ecc}, got {last_ecc_mismatch})"
+        )
     if last_clk is None:
         detail = last_err or "hardware memory clock readback unavailable"
         return (
@@ -2785,6 +3089,7 @@ def restore_sysfs_ndiv(
     no_sysfs: bool,
     arch: str = "gv100",
     expected_baseline_mhz: Optional[float] = None,
+    expected_has_ecc: Optional[bool] = None,
     query_telemetry_fn: Optional[Callable[[], EccSample]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     readback_attempts: int = 4,
@@ -2811,6 +3116,7 @@ def restore_sysfs_ndiv(
             arch,
             expected_baseline_mhz,
             query_telemetry_fn,
+            expected_has_ecc=expected_has_ecc,
             sleep_fn=sleep_fn,
             attempts=readback_attempts,
             delay_s=readback_delay_s,
@@ -2825,6 +3131,7 @@ def restore_sysfs_ndiv_map(
     no_sysfs: bool,
     arch: str = "gv100",
     expected_baseline_mhz: Optional[float] = None,
+    expected_has_ecc: Optional[bool] = None,
     query_telemetry_fn: Optional[Callable[[], EccSample]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     readback_attempts: int = 4,
@@ -2847,6 +3154,7 @@ def restore_sysfs_ndiv_map(
             arch,
             expected_baseline_mhz,
             query_telemetry_fn,
+            expected_has_ecc=expected_has_ecc,
             sleep_fn=sleep_fn,
             attempts=readback_attempts,
             delay_s=readback_delay_s,
@@ -2983,6 +3291,13 @@ def main(argv: Sequence[str]) -> int:
         else:
             write_sysfs_ndiv(param_path, n)
 
+    baseline_has_ecc: Optional[bool] = None
+
+    def _query_telemetry() -> EccSample:
+        if args.allow_no_ecc:
+            return query_ecc_and_temp_nvidia_smi(smi_id, allow_no_ecc=True)
+        return query_ecc_and_temp_nvidia_smi(smi_id)
+
     def _probe(ndiv: Optional[int]) -> SweepOutcome:
         return run_rung_probe(
             arch=args.arch,
@@ -2996,9 +3311,11 @@ def main(argv: Sequence[str]) -> int:
             workload_only=args.workload_only,
             reference_text=reference_text_value,
             reference_runs=args.reference_runs,
+            allow_no_ecc=args.allow_no_ecc,
+            expected_has_ecc=baseline_has_ecc,
             write_ndiv_fn=_write_target_ndiv,
             sleep_fn=time.sleep,
-            query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
+            query_telemetry_fn=_query_telemetry,
             run_sweep_fn=lambda gpu_i, cmb, sw, cb: run_cuda_sweep_subprocess(
                 gpu_i,
                 cmb,
@@ -3016,11 +3333,20 @@ def main(argv: Sequence[str]) -> int:
 
     with sysfs_param_lock(lock_target, no_sysfs=args.no_sysfs):
         if not args.no_sysfs:
-            baseline_sample = query_ecc_and_temp_nvidia_smi(smi_id)
+            baseline_sample = _query_telemetry()
+            baseline_has_ecc = (
+                _sample_has_ecc(baseline_sample) if baseline_sample.available else None
+            )
             baseline_mhz = baseline_sample.mem_clock_mhz if baseline_sample.available else None
             if baseline_mhz is None or not math.isfinite(baseline_mhz):
                 baseline_mhz = None
-                probe_error = "initial memory clock unavailable; cannot verify NDIV restoration"
+                if not baseline_sample.available and baseline_sample.error:
+                    probe_error = (
+                        f"initial telemetry unavailable ({baseline_sample.error}); "
+                        "cannot verify NDIV restoration"
+                    )
+                else:
+                    probe_error = "initial memory clock unavailable; cannot verify NDIV restoration"
                 print(f"ERROR: {probe_error}", file=sys.stderr)
             elif use_per_gpu_map and map_path is not None:
                 baseline_map = read_sysfs_ndiv_map(map_path)
@@ -3059,7 +3385,8 @@ def main(argv: Sequence[str]) -> int:
                     no_sysfs=args.no_sysfs,
                     arch=args.arch,
                     expected_baseline_mhz=baseline_mhz,
-                    query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
+                    expected_has_ecc=baseline_has_ecc,
+                    query_telemetry_fn=_query_telemetry,
                 )
             elif clock_write_attempted:
                 restore_error = restore_sysfs_ndiv(
@@ -3068,7 +3395,8 @@ def main(argv: Sequence[str]) -> int:
                     no_sysfs=args.no_sysfs,
                     arch=args.arch,
                     expected_baseline_mhz=baseline_mhz,
-                    query_telemetry_fn=lambda: query_ecc_and_temp_nvidia_smi(smi_id),
+                    expected_has_ecc=baseline_has_ecc,
+                    query_telemetry_fn=_query_telemetry,
                 )
             if restore_error is not None:
                 print(f"ERROR: {restore_error}", file=sys.stderr)
@@ -3094,6 +3422,7 @@ def main(argv: Sequence[str]) -> int:
         "arch": args.arch,
         "gpu": args.gpu,
         "nvidia_smi_id": smi_id,
+        "allow_no_ecc": args.allow_no_ecc,
         "baseline_ndiv": baseline_ndiv,
         "recommended_ndiv": recommended,
         "live_clock_qualified": live_qualified if args.no_sysfs else None,
