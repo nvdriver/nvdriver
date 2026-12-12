@@ -2331,17 +2331,24 @@ impl Ga10xGpu {
 
 // ---- the slot table ----
 
+fn gpu_ptr(gpu_id: u32) -> Option<core::ptr::NonNull<Ga10xGpu>> {
+    SLOTS.iter().find_map(|s| {
+        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            core::ptr::NonNull::new(s.gpu.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    })
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
-    for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
-            let p = s.gpu.load(Ordering::Relaxed);
-            if !p.is_null() {
-                return Some(unsafe { &mut *p });
-            }
-        }
-    }
-    None
+    gpu_ptr(gpu_id).map(|mut gpu| unsafe { gpu.as_mut() })
+}
+
+/// Caller holds the RM node lock while using the events or any callback reservation.
+pub(crate) fn callback_events(gpu_id: u32) -> Option<&'static Events> {
+    gpu_ptr(gpu_id).map(|gpu| unsafe { &(*gpu.as_ptr()).ev })
 }
 
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).

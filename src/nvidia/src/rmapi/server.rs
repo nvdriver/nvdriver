@@ -130,6 +130,11 @@ pub trait Objects {
     fn may_have_dependants(&self, _object: &ObjectRef) -> bool {
         true
     }
+    /// Whether `client` holds `handle` outside the server's resources (a forwarded GSP-RM
+    /// object recorded only by the provider), which makes the handle unavailable.
+    fn holds(&self, _client: u32, _handle: u32) -> bool {
+        false
+    }
     /// An internal resource handle that `object`'s destructor frees via a nested
     /// `pRmApi->Free` (e.g., a channel's RM-allocated 0xa06c group, or a group's
     /// 0x90 KernelGraphicsContext when invalidated).
@@ -258,6 +263,10 @@ struct Resource {
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
+    /// `RsResourceRef::depth` (+0x120): the parent's depth plus one, the client being depth 0.
+    depth: u32,
+    /// This resource's step of the `clientUpdatePendingFreeList` walk being run.
+    walk: PendingVisit,
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -270,6 +279,30 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     next_instance_id: u64,
     /// Pending-free list of the request being served (slot numbers).
     order: DynVec<usize, A>,
+}
+
+/// `RS_MAX_RESOURCE_DEPTH` (resserv.h:161): `_clientAllocResourceHelper` (`_nv012312rm`
+/// @0xb00ced) refuses a resource whose depth is above it with `NV_ERR_ILLEGAL_ACTION`.
+pub const MAX_RESOURCE_DEPTH: u32 = 6;
+
+/// One resource's step of the `clientUpdatePendingFreeList` walk: the slot it was reached from
+/// (`None` for the target), whether its children are done, and the last child or dependant
+/// visited. Kept in the resource itself, so the walk needs neither stack nor allocation.
+#[derive(Clone, Copy)]
+struct PendingVisit {
+    on_path: bool,
+    from: Option<usize>,
+    dependants: bool,
+    after: Option<(u32, u32)>,
+}
+
+impl PendingVisit {
+    const IDLE: Self = Self {
+        on_path: false,
+        from: None,
+        dependants: false,
+        after: None,
+    };
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -893,22 +926,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         &mut self,
         validated: ValidatedDup,
         dst_handle: &mut u32,
+        held: &dyn Fn(u32) -> bool,
     ) -> Result<ObjectRef, NvStatus> {
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(validated.dst_client_slot)?
-        } else {
-            if *dst_handle == validated.dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(validated.dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
+        let handle = self.assign_resource_handle(validated.dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -923,6 +945,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
@@ -942,7 +966,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let validated = self.validate_dup(
             caller, dst_client, dst_parent, false, src_client, src_handle,
         )?;
-        self.commit_dup(validated, dst_handle)
+        self.commit_dup(validated, dst_handle, &|_| false)
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
@@ -954,6 +978,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dst_parent: u32,
         dst_handle: &mut u32,
         class: u32,
+        held: &dyn Fn(u32) -> bool,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -961,21 +986,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
-        } else {
-            if *dst_handle == dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
+        let handle = self.assign_resource_handle(dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let res = Resource {
@@ -990,6 +1003,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         self.insert_resource_at(slot, res);
         Ok(res.object())
@@ -1073,6 +1088,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         class: u32,
         internal_class: u32,
         high_priority: bool,
+        held: &dyn Fn(u32) -> bool,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -1083,21 +1099,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.object_exists(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
-        } else {
-            if *dst_handle == dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
+        let handle = self.assign_resource_handle(dst_client_slot, *dst_handle, held)?;
         *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let dup = Resource {
@@ -1112,17 +1116,50 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
     }
 
+    /// A free resource slot, with the pending-free list able to hold every slot, so that building
+    /// a free order never allocates (stock links resources into it with `listPrependExisting`).
+    fn alloc_resource_slot(&mut self) -> Option<usize> {
+        let slot = self.resources.alloc_slot()?;
+        self.order
+            .reserve_total(self.resources.len())
+            .then_some(slot)
+    }
+
+    /// Records `res` in `slot`. A zero `depth` becomes the parent's depth plus one.
     fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
+        if res.depth == 0 {
+            res.depth = self.child_depth(res.client, res.parent);
+        }
         res.instance_id = self.next_instance_id;
         self.next_instance_id += 1;
         self.resources[slot] = Some(res);
         self.res_index.insert(res.client, res.handle, slot);
         self.inc_parent_children(res.client, res.parent);
+    }
+
+    /// The depth of a new resource under `parent`: the client is depth 0.
+    fn child_depth(&self, client: u32, parent: u32) -> u32 {
+        let parent_depth = self
+            .resource_slot(client, parent)
+            .and_then(|slot| self.resources[slot])
+            .map_or(0, |resource| resource.depth);
+        parent_depth + 1
+    }
+
+    /// Whether `(client, handle)` is deeper than [`MAX_RESOURCE_DEPTH`]: the check
+    /// `_clientAllocResourceHelper` makes after the (copy) constructor, which then frees the
+    /// resource and fails with `NV_ERR_ILLEGAL_ACTION`.
+    pub fn exceeds_max_depth(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|resource| resource.depth > MAX_RESOURCE_DEPTH)
     }
 
     fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
@@ -1269,26 +1306,63 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// `_nv019538rm` (clientGenResourceHandle).
-    fn generate_resource_handle(&mut self, slot: usize) -> Result<u32, NvStatus> {
+    /// `clientAssignResourceHandle` (`_nv019503rm`): a zero handle is generated, a requested one
+    /// must be valid and unused (`clientValidateNewResourceHandle`, `_nv019573rm`). Stock looks
+    /// the handle up in the client's single resource map; here that map is the server's resources
+    /// plus the objects `held` only outside it (forwarded GSP-RM objects recorded in `classes`).
+    fn assign_resource_handle(
+        &mut self,
+        slot: usize,
+        requested: u32,
+        held: &dyn Fn(u32) -> bool,
+    ) -> Result<u32, NvStatus> {
+        if requested == 0 {
+            return self.generate_resource_handle(slot, held);
+        }
+        let client = self.clients[slot].expect("client slot is live").handle;
+        if requested == client || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&requested) {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        }
+        if self.object_exists(client, requested) || held(requested) {
+            return Err(status::INSERT_DUPLICATE_NAME);
+        }
+        Ok(requested)
+    }
+
+    fn generate_resource_handle(
+        &mut self,
+        slot: usize,
+        held: &dyn Fn(u32) -> bool,
+    ) -> Result<u32, NvStatus> {
         let client = self.clients[slot].expect("client slot is live");
-        let mut generator = client.generator;
-        let mut first = None;
-        let result = loop {
-            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
-            generator = generator.wrapping_add(1);
-            if !self.object_exists(client.handle, handle) {
-                break Ok(handle);
-            }
-            match first {
-                None => first = Some(handle),
-                Some(start) if start == handle => break Err(status::INSUFFICIENT_RESOURCES),
-                Some(_) => {}
-            }
-        };
+        let (handle, generator) = self.next_resource_handle(client.handle, client.generator, held);
         if let Some(entry) = self.clients[slot].as_mut() {
             entry.generator = generator;
         }
-        result
+        handle.ok_or(status::INSUFFICIENT_RESOURCES)
+    }
+
+    /// `clientGenResourceHandle` (rs_client.c:949): from `generator`, the first handle that
+    /// `clientValidateNewResourceHandle` accepts in `client`, and the generator after the search.
+    fn next_resource_handle(
+        &self,
+        client: u32,
+        mut generator: u32,
+        held: &dyn Fn(u32) -> bool,
+    ) -> (Option<u32>, u32) {
+        let mut first = None;
+        loop {
+            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
+            generator = generator.wrapping_add(1);
+            if !self.object_exists(client, handle) && !held(handle) {
+                return (Some(handle), generator);
+            }
+            match first {
+                None => first = Some(handle),
+                Some(start) if start == handle => return (None, generator),
+                Some(_) => {}
+            }
+        }
     }
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
@@ -1376,27 +1450,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return status::INVALID_OBJECT_PARENT;
             }
         }
-        // clientAssignResourceHandle (_nv019503rm).
-        let handle = if request.new == 0 {
-            match self.generate_resource_handle(client_slot) {
-                Ok(handle) => handle,
-                Err(status) => return status,
-            }
-        } else {
-            if request.new == request.root
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&request.new)
-            {
-                return status::INVALID_OBJECT_HANDLE;
-            }
-            if self.object_exists(request.root, request.new) {
-                return status::INSERT_DUPLICATE_NAME;
-            }
-            request.new
+        let root = request.root;
+        let handle = match self
+            .assign_resource_handle(client_slot, request.new, &|h| objects.holds(root, h))
+        {
+            Ok(handle) => handle,
+            Err(status) => return status,
         };
         request.new = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
+        // Everything the allocation records is secured before the constructor runs: the slots of
+        // the resource and of the internal children it may ask for, and their pending-free room.
+        let mut slots = [0usize; INTERNAL_PER_REQUEST + 1];
+        let Some(first) = self.resources.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        slots[0] = first;
+        let mut secured = 1;
+        while secured < slots.len() {
+            let Some(next) = self.resources.alloc_slot_from(slots[secured - 1] + 1) else {
+                break;
+            };
+            slots[secured] = next;
+            secured += 1;
+        }
+        if !self.order.reserve_total(self.resources.len()) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let resource = Resource {
             instance_id: 0,
             client: request.root,
@@ -1409,6 +1488,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: false,
             shared_pid: 0,
             child_count: 0,
+            depth: 0,
+            walk: PendingVisit::IDLE,
         };
         let clients = &self.clients;
         let owner_of = |handle: u32| {
@@ -1431,51 +1512,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     }
                 })
         };
-        // Internal allocations of the constructor: handles come from the client's
-        // generator (`_nv019538rm`), in the order the constructor asks.
-        let generator = core::cell::Cell::new(
-            self.clients[client_slot].map_or(client.generator, |entry| entry.generator),
-        );
+        // Internal allocations of the constructor: handles come from the client's generator
+        // (`_nv019538rm`), in the order the constructor asks. They are planned here, before the
+        // constructor borrows `objects`, exactly as successive `clientGenResourceHandle` calls
+        // would produce them.
+        let start = self.clients[client_slot].map_or(client.generator, |entry| entry.generator);
+        let mut planned = [(0u32, 0u32); INTERNAL_PER_REQUEST];
+        let mut planned_len = 0;
+        let mut next = start;
+        while planned_len < INTERNAL_PER_REQUEST {
+            let chosen = &planned[..planned_len];
+            let taken = |h: u32| {
+                h == handle || chosen.iter().any(|&(c, _)| c == h) || objects.holds(request.root, h)
+            };
+            let (Some(found), after) = self.next_resource_handle(request.root, next, &taken) else {
+                break;
+            };
+            planned[planned_len] = (found, after);
+            planned_len += 1;
+            next = after;
+        }
+        let generator = core::cell::Cell::new(start);
         let pending = core::cell::Cell::new([(0u32, 0u32, 0u32); INTERNAL_PER_REQUEST]);
         let count = core::cell::Cell::new(0usize);
-        let resources = &self.resources;
-        let res_index = &self.res_index;
-        let free_slots = resources.free_slots_capped(INTERNAL_PER_REQUEST + 1);
-        let max_tries = resources.len() + INTERNAL_PER_REQUEST + 1;
         let internal = |parent: u32, class: u32| {
-            if count.get() >= INTERNAL_PER_REQUEST || count.get() + 1 >= free_slots {
+            let index = count.get();
+            if index >= planned_len || index + 1 >= secured || resources::lookup(class).is_none() {
                 return None;
             }
-            let mut tries = 0;
-            let found = loop {
-                let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
-                generator.set(generator.get().wrapping_add(1));
-                let used = candidate == handle
-                    || if res_index.is_active() {
-                        res_index
-                            .find(request.root, candidate, |s| {
-                                resources[s].is_some_and(|resource| {
-                                    resource.client == request.root && resource.handle == candidate
-                                })
-                            })
-                            .is_some()
-                    } else {
-                        resources.iter().flatten().any(|resource| {
-                            resource.client == request.root && resource.handle == candidate
-                        })
-                    };
-                if !used {
-                    break candidate;
-                }
-                tries += 1;
-                if tries > max_tries {
-                    return None;
-                }
-            };
+            let (found, after) = planned[index];
+            generator.set(after);
             let mut list = pending.get();
-            list[count.get()] = (found, parent, class);
+            list[index] = (found, parent, class);
             pending.set(list);
-            count.set(count.get() + 1);
+            count.set(index + 1);
             Some(found)
         };
         let scope = Scope {
@@ -1492,29 +1562,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if constructed != status::OK {
             return constructed;
         }
-        self.insert_resource_at(slot, resource);
-        for (handle, parent, class) in pending.iter().take(count) {
-            let Some(descriptor) = resources::lookup(*class) else {
-                continue;
-            };
-            if let Some(child_slot) = self.resources.alloc_slot() {
-                self.insert_resource_at(
-                    child_slot,
-                    Resource {
-                        instance_id: 0,
-                        client: request.root,
-                        handle: *handle,
-                        parent: *parent,
-                        class: *class,
-                        internal_class: descriptor.internal_class,
-                        high_priority: descriptor.free_priority != 0,
-                        invalidated: false,
-                        shared_all: false,
-                        shared_pid: 0,
-                        child_count: 0,
-                    },
-                );
-            }
+        self.insert_resource_at(slots[0], resource);
+        for ((handle, parent, class), child_slot) in pending.iter().take(count).zip(&slots[1..]) {
+            let descriptor =
+                resources::lookup(*class).expect("internal class checked when granted");
+            self.insert_resource_at(
+                *child_slot,
+                Resource {
+                    instance_id: 0,
+                    client: request.root,
+                    handle: *handle,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                    high_priority: descriptor.free_priority != 0,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                    child_count: 0,
+                    // The resource under construction is still depth 0 (rs_client.c:1042).
+                    depth: if *parent == resource.handle { 1 } else { 0 },
+                    walk: PendingVisit::IDLE,
+                },
+            );
+        }
+        if self.exceeds_max_depth(resource.client, resource.handle) {
+            self.free_object(resource.client, resource.handle, objects);
+            return status::ILLEGAL_ACTION;
         }
         status::OK
     }
@@ -1556,7 +1630,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.object_exists(root, handle) {
             return status::INSERT_DUPLICATE_NAME;
         }
-        let Some(slot) = self.resources.alloc_slot() else {
+        let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
         self.insert_resource_at(
@@ -1573,6 +1647,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 shared_all: false,
                 shared_pid: 0,
                 child_count: 0,
+                depth: 0,
+                walk: PendingVisit::IDLE,
             },
         );
         status::OK
@@ -1591,9 +1667,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             Some(position) => position,
             None => {
-                if !self.order.try_push(slot) {
-                    return;
-                }
+                let listed = self.order.try_push(slot);
+                assert!(listed, "the pending-free list holds every resource slot");
                 self.order.len() - 1
             }
         };
@@ -1669,41 +1744,88 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         Some(best.0)
     }
-    /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
-    /// front when `move_to_front`), then recurses on its children in `(internal_class,
-    /// handle)` order and its live dependants in `(internal_class, handle)` order.
-    fn update_pending<O: Objects>(
-        &mut self,
-        slot: usize,
-        move_to_front: bool,
-        objects: &O,
-        depth: u8,
-    ) {
-        if depth >= 16 {
-            return;
-        }
-        let Some(current) = self.resources[slot] else {
-            return;
-        };
-        let present = self.order.as_slice().contains(&slot);
-        if !present || move_to_front {
+    /// Prepends `slot` to the pending-free list, or moves it to the front when `move_to_front`.
+    fn list_pending(&mut self, slot: usize, move_to_front: bool) {
+        if move_to_front || !self.order.as_slice().contains(&slot) {
             self.move_to_front(slot);
         }
-        let object = current.object();
-        if current.child_count > 0 {
-            let mut after = None;
-            while let Some(child) = self.next_child(current.client, current.handle, after) {
-                let child_res = self.resources[child].expect("slot is live");
-                after = Some((child_res.internal_class, child_res.handle));
-                self.update_pending(child, true, objects, depth + 1);
-            }
+    }
+    /// The next child (then, once the children are done, the next live dependant) of the
+    /// resource in `slot` in its walk step.
+    fn next_pending<O: Objects>(&self, slot: usize, objects: &O) -> Option<usize> {
+        let resource = self.resources[slot].expect("walked slots are live");
+        let visit = resource.walk;
+        if visit.dependants {
+            let object = resource.object();
+            objects
+                .may_have_dependants(&object)
+                .then(|| self.next_dependant(&object, visit.after, objects))?
+        } else if resource.child_count > 0 {
+            self.next_child(resource.client, resource.handle, visit.after)
+        } else {
+            None
         }
-        if objects.may_have_dependants(&object) {
-            let mut after = None;
-            while let Some(dep) = self.next_dependant(&object, after, objects) {
-                let dep_res = self.resources[dep].expect("slot is live");
-                after = Some((dep_res.internal_class, dep_res.handle));
-                self.update_pending(dep, true, objects, depth + 1);
+    }
+    fn set_walk(&mut self, slot: usize, walk: PendingVisit) {
+        if let Some(resource) = self.resources[slot].as_mut() {
+            resource.walk = walk;
+        }
+    }
+    /// `clientUpdatePendingFreeList(target, move)` (`_nv019571rm`): prepends `slot` (or moves it
+    /// to the front when `move_to_front`), then recurses on its children in `(internal_class,
+    /// handle)` order and its live dependants in `(internal_class, handle)` order, with no depth
+    /// limit. Each resource on the path keeps its own step, so the walk uses no stack or memory.
+    /// A dependant already on the path closes a cycle, where stock would recurse forever.
+    fn update_pending<O: Objects>(&mut self, slot: usize, move_to_front: bool, objects: &O) {
+        if self.resources[slot].is_none() {
+            return;
+        }
+        self.list_pending(slot, move_to_front);
+        self.set_walk(
+            slot,
+            PendingVisit {
+                on_path: true,
+                ..PendingVisit::IDLE
+            },
+        );
+        let mut current = slot;
+        loop {
+            let visit = self.resources[current].expect("walked slots are live").walk;
+            match self.next_pending(current, objects) {
+                Some(next) => {
+                    let resource = self.resources[next].expect("slot is live");
+                    let after = Some((resource.internal_class, resource.handle));
+                    self.set_walk(current, PendingVisit { after, ..visit });
+                    if resource.walk.on_path {
+                        continue;
+                    }
+                    self.list_pending(next, true);
+                    let from = Some(current);
+                    self.set_walk(
+                        next,
+                        PendingVisit {
+                            on_path: true,
+                            from,
+                            ..PendingVisit::IDLE
+                        },
+                    );
+                    current = next;
+                }
+                None if !visit.dependants => {
+                    let walk = PendingVisit {
+                        dependants: true,
+                        after: None,
+                        ..visit
+                    };
+                    self.set_walk(current, walk);
+                }
+                None => {
+                    self.set_walk(current, PendingVisit::IDLE);
+                    match visit.from {
+                        Some(from) => current = from,
+                        None => return,
+                    }
+                }
             }
         }
     }
@@ -1714,13 +1836,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
         self.order.clear();
         match target {
-            Some(slot) => self.update_pending(slot, false, objects, 0),
+            Some(slot) => self.update_pending(slot, false, objects),
             None => {
                 let mut after = None;
                 while let Some(child) = self.next_child(client, client, after) {
                     let resource = self.resources[child].expect("slot is live");
                     after = Some((resource.internal_class, resource.handle));
-                    self.update_pending(child, true, objects, 0);
+                    self.update_pending(child, true, objects);
                 }
             }
         }
@@ -1738,7 +1860,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 break;
             }
             if self.resources[slot].is_some_and(|resource| resource.high_priority) {
-                self.update_pending(slot, true, objects, 0);
+                self.update_pending(slot, true, objects);
             }
             let Some(next_slot) = next else {
                 break;
@@ -1761,7 +1883,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return false;
         };
         let mut current = self.resources[slot];
-        for _ in 0..16 {
+        loop {
             let Some(res) = current else {
                 return false;
             };
@@ -1778,7 +1900,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 .resource_slot(res.client, res.parent)
                 .and_then(|parent_slot| self.resources[parent_slot]);
         }
-        false
     }
 
     /// `NV_ESC_RM_FREE`. The `hObjectParent` field of NVOS00 is not passed on by the
@@ -2273,6 +2394,8 @@ mod dependant_order_tests {
                 shared_all: false,
                 shared_pid: 0,
                 child_count: 0,
+                depth: 1,
+                walk: PendingVisit::IDLE,
             };
             if i % 17 == 0 {
                 continue;

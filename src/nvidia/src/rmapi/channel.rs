@@ -654,6 +654,14 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// Called when the first surface binding references this GPU and notification index.
+    fn register_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Called when the last surface binding for this GPU and notification index is removed.
+    fn unregister_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) {}
+
     /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
     /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
     fn retry_bar1_pending_unmaps(&mut self, _gpu: u32) {}

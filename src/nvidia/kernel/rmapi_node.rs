@@ -1584,14 +1584,11 @@ pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            let _ = (&mut *ptr).close_client_full(
-                &mut KernelOs,
-                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                client,
-            );
-            (&mut *ptr).classes.remove_client(&mut KernelOs, client);
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            if !node.close_client_full(&mut KernelOs, engine, client) {
+                node.classes.remove_client(client, &mut KernelOs, engine);
+            }
             #[cfg(not(feature = "host"))]
             crate::uvm_interface_ffi::notify_backing_retirement();
         }
@@ -1604,7 +1601,12 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.remove_gpu(gpu_id);
-            (&mut *ptr).classes.remove_gpu(gpu_id);
+            (&mut *ptr).classes.remove_gpu_except(
+                gpu_id,
+                |_| false,
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            );
         }
     }
 }

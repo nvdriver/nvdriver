@@ -85,3 +85,6 @@ mod oracle_tests;
 mod replay_tests;
 #[cfg(test)]
 mod server_tests;
+
+#[cfg(test)]
+mod semsurf_tests;

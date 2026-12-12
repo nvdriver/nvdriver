@@ -28,10 +28,12 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
 };
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::rmapi::{event, status};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -83,6 +85,7 @@ fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
 pub(crate) const SLOTS: usize = 29;
 pub(crate) const SLOT_GSP: usize = 11;
 pub(crate) const SLOT_DISP: usize = 12;
+const NONSTALL_SLOTS: u32 = ((1 << SLOTS) - 1) & !((1 << SLOT_GSP) | (1 << SLOT_DISP));
 const SLOT_NVDEC0: usize = 13;
 const SLOT_NVENC0: usize = 21;
 const SLOT_NVJPG0: usize = 25;
@@ -118,6 +121,27 @@ pub(crate) struct PendingKernelCb {
 }
 
 const KERNEL_CB_RING: usize = 512;
+
+pub(crate) struct KernelCbReservation<'a>(&'a Events);
+
+impl KernelCbReservation<'_> {
+    pub(crate) fn commit(self, cb: PendingKernelCb) {
+        let events = self.0;
+        core::mem::forget(self);
+        events.lock_kcb();
+        events.kcb_reserved.fetch_sub(1, Ordering::Relaxed);
+        events.push_kcb_locked(cb);
+        events.unlock_kcb();
+    }
+}
+
+impl Drop for KernelCbReservation<'_> {
+    fn drop(&mut self) {
+        self.0.lock_kcb();
+        self.0.kcb_reserved.fetch_sub(1, Ordering::Relaxed);
+        self.0.unlock_kcb();
+    }
+}
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -196,6 +220,7 @@ pub(crate) struct Events {
     kcb_ring: [core::cell::UnsafeCell<PendingKernelCb>; KERNEL_CB_RING],
     kcb_head: AtomicU32,
     kcb_tail: AtomicU32,
+    kcb_reserved: AtomicU32,
     kcb_lock: AtomicBool,
     kcb_draining: AtomicBool,
     kcb_stopped: AtomicBool,
@@ -251,6 +276,47 @@ const PDISP_HEAD_TIMING_RG_SEM_MASK: u32 = 0x003f_0000;
 const MAX_DISP_HEADS: u32 = 4;
 
 impl Events {
+    #[inline(never)]
+    fn arm(&self) -> NvStatus {
+        let irq = self.irq.load(Ordering::Acquire);
+        if irq.is_null() {
+            return status::NOT_SUPPORTED;
+        }
+        if self.armed.load(Ordering::Acquire) {
+            return status::OK;
+        }
+        self.kcb_stopped.store(false, Ordering::Release);
+        self.on.store(true, Ordering::Release);
+        let rc = unsafe { nv_rs_irq_arm(irq) };
+        let result = if rc == 0 {
+            self.armed.store(true, Ordering::Release);
+            status::OK
+        } else {
+            self.on.store(false, Ordering::Release);
+            status::OPERATING_SYSTEM
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"events: on (rc, GPU, TOP_EN)\0",
+            rc as u64,
+            u64::from(self.gpu.load(Ordering::Relaxed)),
+            u64::from(rd(self.pci, INTR + 0x1608)),
+            0,
+        );
+        result
+    }
+
+    pub(crate) fn register_semsurf_notify(&self, index: u32) -> NvStatus {
+        let slots = nonstall_notifier_mask(index & event::NOTIFY_INDEX_MASK);
+        if self.vec.iter().enumerate().any(|(slot, &vector)| {
+            slots & (1 << slot) != 0 && vector != u32::MAX
+        }) {
+            self.arm()
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
+
     fn leaf_bits(&self, leaf: u32) -> u32 {
         let mut en = 0u32;
         for &v in self.vec.iter() {
@@ -384,36 +450,45 @@ impl Events {
         self.kcb_lock.store(false, Ordering::Release);
     }
 
-    /// Remaining free slots in the deferred `0x78`/`0x7e` kernel callback ring.
-    pub(crate) fn kcb_free_slots(&self) -> usize {
-        if self.kcb_stopped.load(Ordering::Acquire) {
-            return 0;
-        }
-        let tail = self.kcb_tail.load(Ordering::Acquire);
-        let head = self.kcb_head.load(Ordering::Acquire);
-        let used = tail.wrapping_sub(head) as usize;
-        KERNEL_CB_RING.saturating_sub(used)
+    pub(crate) fn accepts_kernel_cbs(&self) -> bool {
+        !self.kcb_stopped.load(Ordering::Acquire)
     }
 
-    /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
-    pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
-        self.lock_kcb();
-        if self.kcb_stopped.load(Ordering::Acquire) {
-            self.unlock_kcb();
-            return false;
-        }
+    fn kcb_has_capacity_locked(&self) -> bool {
         let tail = self.kcb_tail.load(Ordering::Relaxed);
         let head = self.kcb_head.load(Ordering::Relaxed);
-        if tail.wrapping_sub(head) >= KERNEL_CB_RING as u32 {
-            self.unlock_kcb();
-            return false;
-        }
+        let reserved = self.kcb_reserved.load(Ordering::Relaxed);
+        self.accepts_kernel_cbs() && tail.wrapping_sub(head) + reserved < KERNEL_CB_RING as u32
+    }
+
+    fn push_kcb_locked(&self, cb: PendingKernelCb) {
+        let tail = self.kcb_tail.load(Ordering::Relaxed);
         unsafe {
             *self.kcb_ring[(tail as usize) % KERNEL_CB_RING].get() = cb;
         }
         self.kcb_tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Reserves capacity without holding the ring lock across RM waiter updates.
+    /// The caller holds the RM node lock through commit or drop, which serializes GPU teardown.
+    pub(crate) fn reserve_kernel_cb(&self) -> Option<KernelCbReservation<'_>> {
+        self.lock_kcb();
+        let available = self.kcb_has_capacity_locked();
+        if available {
+            self.kcb_reserved.fetch_add(1, Ordering::Relaxed);
+        }
         self.unlock_kcb();
-        true
+        available.then(|| KernelCbReservation(self))
+    }
+
+    pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
+        self.lock_kcb();
+        let available = self.kcb_has_capacity_locked();
+        if available {
+            self.push_kcb_locked(cb);
+        }
+        self.unlock_kcb();
+        available
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
@@ -900,28 +975,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
 /// A non-stall event was registered on a subdevice of the GPU: the interrupts go on (once).
 #[inline(never)]
 pub(crate) fn arm(g: &mut Ga10xGpu) {
-    let e = &g.ev;
-    let irq = e.irq.load(Ordering::Acquire);
-    if irq.is_null() || e.armed.load(Ordering::Acquire) {
-        return;
-    }
-    e.gpu.store(g.gpu_id, Ordering::Relaxed);
-    e.kcb_stopped.store(false, Ordering::Release);
-    e.on.store(true, Ordering::Release);
-    let rc = unsafe { nv_rs_irq_arm(irq) };
-    if rc == 0 {
-        e.armed.store(true, Ordering::Release);
-    } else {
-        e.on.store(false, Ordering::Release);
-    }
-    ga10x_gsp::note(
-        g.pci,
-        b"events: on (rc, GPU, TOP_EN)\0",
-        rc as u64,
-        u64::from(g.gpu_id),
-        u64::from(rd(g.pci, INTR + 0x1608)),
-        0,
-    );
+    let _ = g.ev.arm();
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -1169,6 +1223,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     }; KERNEL_CB_RING],
     kcb_head: AtomicU32::new(0),
     kcb_tail: AtomicU32::new(0),
+    kcb_reserved: AtomicU32::new(0),
     kcb_lock: AtomicBool::new(false),
     kcb_draining: AtomicBool::new(false),
     kcb_stopped: AtomicBool::new(false),
@@ -1182,6 +1237,74 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
 });
+
+#[cfg(test)]
+#[test]
+fn semsurf_notification_requires_a_routed_nonstall_vector() {
+    let mut events = GSP_EVENT_EMPTY.into_inner();
+    events.vec[SLOT_GSP] = 0x21;
+    events.vec[SLOT_DISP] = 0x22;
+    events.irq.store(core::ptr::dangling_mut(), Ordering::Relaxed);
+    events.armed.store(true, Ordering::Relaxed);
+    assert_eq!(events.register_semsurf_notify(0x23), status::NOT_SUPPORTED);
+
+    events.vec[0] = 0x30;
+    assert_eq!(events.register_semsurf_notify(0x0c), status::OK);
+    assert_eq!(events.register_semsurf_notify(0x3800_000c), status::OK);
+    assert_eq!(events.register_semsurf_notify(0x23), status::OK);
+    assert_eq!(events.register_semsurf_notify(0x17), status::NOT_SUPPORTED);
+    assert_eq!(events.register_semsurf_notify(0xffff), status::NOT_SUPPORTED);
+
+    events.irq.store(core::ptr::null_mut(), Ordering::Relaxed);
+    events.armed.store(false, Ordering::Relaxed);
+    assert_eq!(events.register_semsurf_notify(0x0c), status::NOT_SUPPORTED);
+}
+
+#[cfg(feature = "host")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_test_kernel_callback_reservation() {
+    static FIXTURE: GspEventsTable = GspEventsTable([GSP_EVENT_EMPTY; MAX_GSP_EVENT_SLOTS]);
+    let events = || unsafe { &*FIXTURE.0[0].get() };
+    let ring = events();
+
+    for _ in 0..KERNEL_CB_RING - 2 {
+        assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+    }
+    let reservation = ring.reserve_kernel_cb().unwrap();
+    std::thread::spawn(move || {
+        let ring = events();
+        assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+        assert!(!ring.queue_kernel_cb(PendingKernelCb::default()));
+    })
+    .join()
+    .unwrap();
+    assert!(ring.reserve_kernel_cb().is_none());
+
+    extern "C" fn count(arg: *mut c_void) {
+        unsafe { &*arg.cast::<AtomicU32>() }.fetch_add(1, Ordering::Relaxed);
+    }
+    let delivered = AtomicU32::new(0);
+    reservation.commit(PendingKernelCb {
+        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+        callback_fn: count as *const () as u64,
+        callback_arg: (&raw const delivered) as u64,
+        ..PendingKernelCb::default()
+    });
+    assert!(!ring.queue_kernel_cb(PendingKernelCb::default()));
+    ring.dispatch_kernel_cbs();
+    ring.dispatch_kernel_cbs();
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+
+    for _ in 0..KERNEL_CB_RING - 1 {
+        assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+    }
+    let reservation = ring.reserve_kernel_cb().unwrap();
+    assert!(!ring.queue_kernel_cb(PendingKernelCb::default()));
+    drop(reservation);
+    assert!(ring.queue_kernel_cb(PendingKernelCb::default()));
+    ring.dispatch_kernel_cbs();
+}
+
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
 const GSP_SLOT_ACTIVE: u32 = 2;
@@ -1465,20 +1588,22 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
     }
 }
 
-/// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.
+/// Interrupt slots for a subdevice's non-stall notifier.
 /// Matches `eventGetEngineTypeFromSubNotifyIndex` (`0x329820`) in 580.196.07 `nv-kernel.o_binary`.
-pub(crate) fn slot_of_notifier(index: u32) -> Option<u32> {
-    match index {
-        0x0c => Some(0),                                        // GR0
-        0x17..=0x20 => Some(1 + index - 0x17),                  // CE0..9
-        0x0e..=0x15 => Some(SLOT_NVDEC0 as u32 + index - 0x0e), // NVDEC0..7
-        0x26..=0x28 => Some(SLOT_NVENC0 as u32 + index - 0x26), // NVENC0..2
-        0xb7 => Some(SLOT_NVENC0 as u32 + 3),                   // NVENC3
-        0x7e => Some(SLOT_NVJPG0 as u32),                       // NVJPG0
-        0x99 => Some(SLOT_OFA0 as u32),                         // OFA0
-        0x73 => Some(SLOT_SEC2 as u32),                         // SEC2
-        _ => None,
-    }
+pub(crate) fn nonstall_notifier_mask(index: u32) -> u32 {
+    let slot = match index {
+        0x23 => return NONSTALL_SLOTS,
+        0x0c => 0,                                       // GR0
+        0x17..=0x20 => 1 + index - 0x17,                 // CE0..9
+        0x0e..=0x15 => SLOT_NVDEC0 as u32 + index - 0x0e, // NVDEC0..7
+        0x26..=0x28 => SLOT_NVENC0 as u32 + index - 0x26, // NVENC0..2
+        0xb7 => SLOT_NVENC0 as u32 + 3,                  // NVENC3
+        0x7e => SLOT_NVJPG0 as u32,                      // NVJPG0
+        0x99 => SLOT_OFA0 as u32,                        // OFA0
+        0x73 => SLOT_SEC2 as u32,                        // SEC2
+        _ => return 0,
+    };
+    1 << slot
 }
 
 // ---- GV100 ----

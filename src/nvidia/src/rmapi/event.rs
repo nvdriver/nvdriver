@@ -88,7 +88,7 @@ pub struct Event {
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
-    pub os: Slab<OsEvent, 0, A>,
+    os: Slab<OsEvent, 0, A>,
     pub events: Slab<Event, 0, A>,
     serial: u64,
     pub generation: u64,
@@ -184,13 +184,21 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
+    pub(super) fn record(&self, client: u32, fd: u32) -> Option<OsEvent> {
         self.os
             .iter()
             .flatten()
             .find(|record| record.client == client && record.fd == fd)
             .copied()
     }
+
+    pub fn record_by_serial(&self, client: u32, serial: u64) -> Option<&OsEvent> {
+        self.os
+            .iter()
+            .flatten()
+            .find(|record| record.client == client && record.serial == serial)
+    }
+
     pub fn os_event_count(&self) -> usize {
         self.os.iter().flatten().count()
     }
@@ -248,7 +256,7 @@ impl<A: RmAlloc> Table<A> {
     /// `NV_ESC_FREE_OS_EVENT`: the record of (client, descriptor) leaves the list. Events
     /// that reference it keep their registration (the original defers the release of the
     /// record until they are gone).
-    pub fn free_os_event(
+    pub(super) fn free_os_event(
         &mut self,
         file: u64,
         admin: bool,
@@ -263,49 +271,27 @@ impl<A: RmAlloc> Table<A> {
                 record.client == client && record.fd == fd && (admin || record.file == file)
             })
         });
-        let result = match idx {
-            Some(i) => {
-                let _ = self.os.clear_slot(i);
-                self.generation = self.generation.wrapping_add(1);
-                status::OK
-            }
-            None => status::INVALID_EVENT,
+        let result = if idx.and_then(|i| self.os.clear_slot(i)).is_some() {
+            self.generation = self.generation.wrapping_add(1);
+            status::OK
+        } else {
+            status::INVALID_EVENT
         };
         put(top, 12, result.0);
         Ok(())
     }
 
-    /// `rm_client_free_os_events`: a root client was freed.
-    pub fn purge_client(&mut self, client: u32) -> usize {
-        let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.client == client) {
+    pub(super) fn purge_os_events(&mut self, mut matches: impl FnMut(OsEvent) -> bool) {
+        let mut purged = false;
+        for idx in 0..self.os.len() {
+            if self.os[idx].is_some_and(&mut matches) {
                 let _ = self.os.clear_slot(idx);
-                purged += 1;
+                purged = true;
             }
         }
-        if purged != 0 {
+        if purged {
             self.generation = self.generation.wrapping_add(1);
         }
-        purged
-    }
-
-    /// `free_os_events(nvfp, 0)` of `rm_cleanup_file_private`: a file was closed. The
-    /// original's test also matches records whose client handle is 0.
-    pub fn purge_file(&mut self, file: u64) -> usize {
-        let mut purged = 0;
-        let len = self.os.len();
-        for idx in 0..len {
-            if self.os[idx].is_some_and(|record| record.file == file || record.client == 0) {
-                let _ = self.os.clear_slot(idx);
-                purged += 1;
-            }
-        }
-        if purged != 0 {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        purged
     }
 
     /// The Event constructor (`eventConstruct_IMPL`, 580.178.04), after [`fixup`].

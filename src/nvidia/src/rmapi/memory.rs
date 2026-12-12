@@ -2315,6 +2315,10 @@ pub trait OsMemory {
     fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {
         None
     }
+    fn supports_semsurf_callbacks(&self, _gpu: u32) -> bool {
+        false
+    }
+    fn schedule_semsurf_work(&mut self) {}
     /// Notifies the OS/kernel layer that a kernel callback event registration (`0x78`/`0x7e`)
     /// is being destroyed so queued callbacks for `(client, handle)` can be neutralized/drained.
     fn cancel_kernel_event(&mut self, _gpu: u32, _client: u32, _handle: u32) {}

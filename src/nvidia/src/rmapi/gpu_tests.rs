@@ -23,7 +23,7 @@ use nv_rs_abi::{CardInfo, PciInfo};
 extern crate std;
 use std::{boxed::Box, string::String, vec::Vec};
 
-type Node = ControlNode<8, 64>;
+pub(in crate::rmapi) type Node = ControlNode<8, 64>;
 
 fn hex(text: &str) -> Vec<u8> {
     if text == "-" {
@@ -36,11 +36,11 @@ fn hex(text: &str) -> Vec<u8> {
 fn number(text: &str) -> u64 {
     u64::from_str_radix(text, 16).unwrap()
 }
-fn word(bytes: &[u8], offset: usize) -> u32 {
+pub(in crate::rmapi) fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-fn caller(file: u64, admin: bool, gpu_access: u32) -> Caller {
+pub(in crate::rmapi) fn caller(file: u64, admin: bool, gpu_access: u32) -> Caller {
     Caller {
         owner: 0x1000 + file,
         pid: 0,
@@ -70,7 +70,7 @@ fn escape_call(
     (result, top)
 }
 
-fn v100(minor: u32) -> Gpu {
+pub(super) fn v100(minor: u32) -> Gpu {
     Gpu {
         card: CardInfo {
             valid: 0,
@@ -99,7 +99,7 @@ fn v100(minor: u32) -> Gpu {
     }
 }
 
-fn root(node: &mut Node, who: &Caller) -> u32 {
+pub(in crate::rmapi) fn root(node: &mut Node, who: &Caller) -> u32 {
     let call = Call {
         caller: *who,
         escape: escape::RM_ALLOC,
@@ -110,7 +110,13 @@ fn root(node: &mut Node, who: &Caller) -> u32 {
     word(&top, 8)
 }
 
-fn alloc(node: &mut Node, who: &Caller, parent: u32, class: u32, params: &[u8]) -> (u32, u32) {
+pub(in crate::rmapi) fn alloc(
+    node: &mut Node,
+    who: &Caller,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u32) {
     alloc_for_client(node, who, 0xc1d0_0000, parent, class, params)
 }
 
@@ -137,7 +143,7 @@ fn alloc_for_client(
     (word(&top, 40), word(&top, 8))
 }
 
-fn device_block(client: u32) -> [u8; 56] {
+pub(in crate::rmapi) fn device_block(client: u32) -> [u8; 56] {
     let mut block = [0u8; 56];
     block[4..8].copy_from_slice(&client.to_le_bytes());
     block[48] = 2;
@@ -4631,16 +4637,15 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
             req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
             req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
         }
-        let call = Call {
-            caller: who,
-            escape: escape::RM_CONTROL,
-            control_node: true,
-        };
-        let mut p = params.to_vec();
-        let (rc, top) = escape_call(node, &call, &req, &mut p);
-        assert_eq!(rc, 0);
-        params.copy_from_slice(&p[..params.len()]);
-        word(&top, 28)
+        pr10_tests::run_escape(
+            node,
+            &mut memory::NoOs,
+            &mut pr10_tests::TestEngine::active(),
+            who,
+            escape::RM_CONTROL,
+            &mut req,
+            params,
+        )
     };
 
     // Several architecture fixtures are alive together. Keep their large
@@ -4893,19 +4898,59 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     let (rc, top) = escape_call(&mut node, &bind_call, &bind_req, &mut Vec::new());
     assert_eq!((rc, word(&top, 0x0c)), (0, status::NOT_SUPPORTED.0));
 
-    // 5. NV_SEMAPHORE_SURFACE (0xda) BIND_CHANNEL / UNBIND_CHANNEL + NV_MEMORY_MAPPER (0xfe).
+    // 5. NV_SEMAPHORE_SURFACE (0xda) BIND_CHANNEL / UNBIND_CHANNEL.
+    let sem_sys_h = 0x5000_007fu32;
+    let mut sys_p = [0u8; 128];
+    sys_p[0..4].copy_from_slice(&0x1234u32.to_le_bytes());
+    sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes()); // LOCATION_PCI
+    sys_p[64..72].copy_from_slice(&4096u64.to_le_bytes());
+    let mut sem_os = pr10_tests::TestOs::default();
+    let mut sem_eng = pr10_tests::TestEngine::active();
+    assert_eq!(
+        pr10_tests::alloc_with(
+            &mut node,
+            &mut sem_os,
+            &mut sem_eng,
+            c,
+            cl,
+            dev,
+            sem_sys_h,
+            0x003e,
+            &mut sys_p,
+        ),
+        0
+    );
+
     let sem_h = 0x5000_0003u32;
     let mut sem_p = [0u8; 16];
+    // Video memory backing (mem_h) must be rejected at semaphore_surface construction.
     sem_p[0..4].copy_from_slice(&mem_h.to_le_bytes());
     assert_eq!(
-        alloc_obj(
+        pr10_tests::alloc_with(
             &mut node,
+            &mut sem_os,
+            &mut sem_eng,
             c,
             cl,
             sub,
             sem_h,
             CLASS_SEMAPHORE_SURFACE,
-            &sem_p
+            &mut sem_p,
+        ),
+        status::INVALID_ARGUMENT.0
+    );
+    sem_p[0..4].copy_from_slice(&sem_sys_h.to_le_bytes());
+    assert_eq!(
+        pr10_tests::alloc_with(
+            &mut node,
+            &mut sem_os,
+            &mut sem_eng,
+            c,
+            cl,
+            sub,
+            sem_h,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut sem_p,
         ),
         status::OK.0
     );
@@ -7039,6 +7084,7 @@ fn gsp_rm_uses_gsp_rm_arch_detection() {
 #[test]
 fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::Backing;
+    use super::semsurf_tests::assert_semsurf_allocation_without_notifications;
 
     // 1. Ampere GA102 (boot0 = 0x1720_00a1): 3D (0xc797), 2D (0x902d), I2M (0xa140),
     //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
@@ -7090,17 +7136,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
         );
 
         // SemaphoreSurface (0x00da) under subdevice and MemoryExport (0x00e0) under client.
-        assert_eq!(
-            alloc(
-                &mut node,
-                &who,
-                subdevice,
-                CLASS_SEMAPHORE_SURFACE,
-                &[0; 16]
-            )
-            .0,
-            0
-        );
+        assert_semsurf_allocation_without_notifications(&mut node, who, client, device, subdevice);
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
 
         // Hopper usermode (0xc661) maps BAR0 0xbb0000 (64 KiB, write_only) on GSP-RM.
@@ -7248,17 +7284,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
             }
         );
 
-        assert_eq!(
-            alloc(
-                &mut node,
-                &who,
-                subdevice,
-                CLASS_SEMAPHORE_SURFACE,
-                &[0; 16]
-            )
-            .0,
-            0
-        );
+        assert_semsurf_allocation_without_notifications(&mut node, who, client, device, subdevice);
         assert_eq!(alloc(&mut node, &who, client, 0x00e0, &[0; 244]).0, 0);
     }
 }
@@ -7693,7 +7719,6 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
 
 #[test]
 fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
-    use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
     use nv_rs_abi::NvStatus;
@@ -7836,6 +7861,68 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 status::INVALID_ARGUMENT
             }
         }
+        fn check_atomic_backing(
+            &self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), NvStatus> {
+            let off = offset as usize;
+            let len = len as usize;
+            if len == 0 || off.saturating_add(len) > self.sem_buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
+        fn pin_atomic_backing(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), NvStatus> {
+            self.check_atomic_backing(gpu, pages, offset, len)
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            let off = offset as usize;
+            if off + 8 > self.sem_buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u64::from_le_bytes(self.sem_buf[off..off + 8].try_into().unwrap());
+            if prev == expected {
+                self.sem_buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, NvStatus> {
+            let off = offset as usize;
+            if off + 4 > self.sem_buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u32::from_le_bytes(self.sem_buf[off..off + 4].try_into().unwrap());
+            if prev == expected {
+                self.sem_buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
+        fn supports_semsurf_callbacks(&self, gpu: u32) -> bool {
+            gpu == 0x0100
+        }
         fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
             if addr == 0xffff_8880_0000_5550 {
                 Some((0xffff_ffff_c002_1110, 0xffff_8880_cafe_babe))
@@ -7860,12 +7947,12 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
     };
-    let mut engine = NoEngine;
+    let mut engine = pr10_tests::TestEngine::active();
     let mut writes = UserWrites::default();
 
     let exec = |n: &mut Node,
                 o: &mut TestOs,
-                e: &mut NoEngine,
+                e: &mut pr10_tests::TestEngine,
                 who: Caller,
                 esc: u32,
                 top: &mut [u8],
@@ -7885,7 +7972,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let mut udev_p = device_block(uclient);
     let alloc_obj = |n: &mut Node,
                      o: &mut TestOs,
-                     e: &mut NoEngine,
+                     e: &mut pr10_tests::TestEngine,
                      c: Caller,
                      cli: u32,
                      par: u32,
@@ -7957,7 +8044,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     let mut ss_p = [0u8; 16];
     ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-    ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    // Native 64-bit GPU (Ampere+): hMaxSubmittedMem must be 0.
+    ss_p[4..8].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         alloc_obj(
             &mut node,
@@ -8054,7 +8142,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let h_sem_ref = u32::from_le_bytes(ref_p[0..4].try_into().unwrap());
     let h_max_ref = u32::from_le_bytes(ref_p[4..8].try_into().unwrap());
     assert_ne!(h_sem_ref, 0);
-    assert_eq!(h_sem_ref, h_max_ref);
+    assert_eq!(h_max_ref, 0);
 
     // Verify 0x2080_1352 on GA102 returns stride=0x20, threshold=0x10, maxSubmitted=0x18, caps=3.
     let mut layout_top = [0u8; 32];
@@ -8654,7 +8742,6 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
 
 #[test]
 fn semsurf_32bit_max_submitted_stride() {
-    use crate::rmapi::channel::NoEngine;
     use crate::rmapi::memory::{self, MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
     use nv_rs_abi::NvStatus;
@@ -8767,6 +8854,56 @@ fn semsurf_32bit_max_submitted_stride() {
                 status::INVALID_ARGUMENT
             }
         }
+        fn check_atomic_backing(
+            &self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), NvStatus> {
+            let off = offset as usize;
+            let len = len as usize;
+            if len == 0 || off.saturating_add(len) > self.buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            Ok(())
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            let off = offset as usize;
+            if off + 8 > self.buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u64::from_le_bytes(self.buf[off..off + 8].try_into().unwrap());
+            if prev == expected {
+                self.buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, NvStatus> {
+            let off = offset as usize;
+            if off + 4 > self.buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u32::from_le_bytes(self.buf[off..off + 4].try_into().unwrap());
+            if prev == expected {
+                self.buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            Ok(prev)
+        }
     }
 
     let mut node = Box::new(Node::new());
@@ -8776,13 +8913,13 @@ fn semsurf_32bit_max_submitted_stride() {
         next_tok: 0,
         buf: [0u8; 4096],
     };
-    let mut engine = NoEngine;
+    let mut engine = pr10_tests::TestEngine::active();
     let mut writes = UserWrites::default();
     let user = caller(11, true, 1);
     let client = root(&mut node, &user);
     let exec = |n: &mut Node,
                 o: &mut BufOs,
-                e: &mut NoEngine,
+                e: &mut pr10_tests::TestEngine,
                 esc: u32,
                 top: &mut [u8],
                 p: &mut [u8],
@@ -9045,7 +9182,6 @@ fn semsurf_threshold_lowering_retries_after_dma_unmap() {
 }
 
 fn check_semsurf_busy_retry(monitored: bool) {
-    use crate::rmapi::channel::NoEngine;
     use crate::rmapi::gpu::FiredSemWaiter;
     use crate::rmapi::memory::{MappingContext, OsMemory, OsToken};
     use crate::rmapi::status;
@@ -9153,6 +9289,43 @@ fn check_semsurf_busy_retry(monitored: bool) {
                 .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
                 .ok_or(status::INVALID_ARGUMENT)
         }
+        fn check_atomic_backing(&self, _: u32, _: OsToken, _: u64, _: u64) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, NvStatus> {
+            let prior = self.kernel_read_u64_status(gpu, pages, offset)?;
+            if prior == expected {
+                let status = self.kernel_write(gpu, pages, offset, &desired.to_le_bytes());
+                if status != status::OK {
+                    return Err(status);
+                }
+            }
+            Ok(prior)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, NvStatus> {
+            let prior = self.kernel_read_u32_status(gpu, pages, offset)?;
+            if prior == expected {
+                let status = self.kernel_write(gpu, pages, offset, &desired.to_le_bytes());
+                if status != status::OK {
+                    return Err(status);
+                }
+            }
+            Ok(prior)
+        }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
             if self.busy_write {
                 return status::BUSY_RETRY;
@@ -9180,13 +9353,13 @@ fn check_semsurf_busy_retry(monitored: bool) {
         busy_read: false,
         busy_write: false,
     };
-    let mut engine = NoEngine;
+    let mut engine = pr10_tests::TestEngine::active();
     let mut writes = UserWrites::default();
     let user = caller(11, true, 1);
     let client = root(&mut node, &user);
     let exec = |n: &mut Node,
                 o: &mut BusyOs,
-                e: &mut NoEngine,
+                e: &mut pr10_tests::TestEngine,
                 esc: u32,
                 top: &mut [u8],
                 p: &mut [u8],
@@ -9255,7 +9428,9 @@ fn check_semsurf_busy_retry(monitored: bool) {
     // 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted).
     let mut ss_p = [0u8; 16];
     ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-    ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    if !monitored {
+        ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
+    }
     top[4..8].copy_from_slice(&0x102u32.to_le_bytes());
     top[8..12].copy_from_slice(&0x104u32.to_le_bytes());
     top[12..16].copy_from_slice(&CLASS_SEMAPHORE_SURFACE.to_le_bytes());
@@ -9304,7 +9479,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
         assert_eq!(threshold(&mut os), u64::MAX);
         assert_eq!(
             node.classes.lower_semsurf_threshold(&rec, 0, 5, &mut os),
-            status::BUSY_RETRY
+            Err(status::BUSY_RETRY)
         );
         assert_eq!(
             node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
@@ -12129,7 +12304,7 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(params[0x027], 0x1c);
 }
 
-mod pr10_tests {
+pub(in crate::rmapi) mod pr10_tests {
     extern crate alloc;
     use super::*;
     use crate::rmapi::channel::{
@@ -12141,6 +12316,7 @@ mod pr10_tests {
         self, Backing, MappingContext, NoOs, OsMemory, OsToken, VideoRegion,
     };
     use alloc::vec;
+    use std::collections::BTreeSet;
 
     mod mem_mapper_tests {
         include!("mem_mapper_tests.rs");
@@ -12155,39 +12331,100 @@ mod pr10_tests {
     type DmaCleanupLog = std::rc::Rc<std::cell::RefCell<Vec<DmaCleanupEvent>>>;
 
     #[derive(Default)]
-    struct TestOs {
+    pub(in crate::rmapi) struct TestOs {
         dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
-        freed_pages: Vec<OsToken>,
-        retained_shared: Vec<OsToken>,
-        released_shared: Vec<OsToken>,
-        user_maps: Vec<(OsToken, u32)>,
+        pub(in crate::rmapi) pages: Vec<(OsToken, Vec<u8>)>,
+        pub(in crate::rmapi) freed_pages: Vec<OsToken>,
+        pub(in crate::rmapi) retained_shared: Vec<OsToken>,
+        pub(in crate::rmapi) released_shared: Vec<OsToken>,
+        pub(in crate::rmapi) user_maps: Vec<(OsToken, u32)>,
         user_unmaps: Vec<(OsToken, u64)>,
-        fail_retain_shared: bool,
+        pub(in crate::rmapi) signaled_events: Vec<u64>,
+        pub(in crate::rmapi) posted_event_files: Vec<u64>,
+        pub(in crate::rmapi) fail_retain_shared: bool,
         fail_user_map: bool,
         fail_match_offset: bool,
         fail_add_context: bool,
-        ctl_fds: Vec<(i32, u64)>,
+        pub(in crate::rmapi) fail_kernel_write: bool,
+        pub(in crate::rmapi) non_atomic_tokens: Vec<OsToken>,
+        pub(in crate::rmapi) busy_retry_tokens: Vec<OsToken>,
+        pub(in crate::rmapi) atomic_pins: Vec<OsToken>,
+        pub(in crate::rmapi) atomic_unpins: Vec<OsToken>,
+        pub(in crate::rmapi) write_calls: usize,
+        pub(in crate::rmapi) write_log: Vec<(OsToken, u64)>,
+        pub(in crate::rmapi) threshold_write_attempts: BTreeSet<(OsToken, u64)>,
+        pub(in crate::rmapi) cas_attempts: usize,
+        pub(in crate::rmapi) cmpxchg_log: Vec<(OsToken, u64, u8, u64, u64, bool)>,
+        pub(in crate::rmapi) semsurf_work_wakes: usize,
+        pub(in crate::rmapi) release_before_threshold_write: Option<(OsToken, u64, u64)>,
+        pub(in crate::rmapi) race_before_cmpxchg_u64: Option<(OsToken, u64, u64)>,
+        pub(in crate::rmapi) race_before_cmpxchg_u32: Option<(OsToken, u64, u32)>,
+        pub(in crate::rmapi) race_after_max_read: Option<(OsToken, u64, u64, OsToken, u64, u32)>,
+        pub(in crate::rmapi) ctl_fds: Vec<(i32, u64)>,
         caps_enabled: bool,
         cap_fds: Vec<(i32, u32)>,
         acquired_caps: Vec<(u32, i32, u64)>,
         released_caps: Vec<u64>,
     }
 
+    impl TestOs {
+        fn read_aligned_u64(
+            &self,
+            pages: OsToken,
+            offset: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            if (offset & 7) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let (_, buf) = self
+                .pages
+                .iter()
+                .find(|(t, _)| *t == pages)
+                .ok_or(status::OBJECT_NOT_FOUND)?;
+            let off = usize::try_from(offset).map_err(|_| status::INVALID_ARGUMENT)?;
+            crate::le::get::u64(buf, off).ok_or(status::INVALID_ARGUMENT)
+        }
+
+        pub(in crate::rmapi) fn read_u64(&self, token: OsToken, offset: u64) -> u64 {
+            let off = offset as usize;
+            let (_, buf) = self
+                .pages
+                .iter()
+                .find(|(t, _)| *t == token)
+                .expect("token backing exists");
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        }
+
+        pub(in crate::rmapi) fn write_u64(&mut self, token: OsToken, offset: u64, value: u64) {
+            let off = offset as usize;
+            let (_, buf) = self
+                .pages
+                .iter_mut()
+                .find(|(t, _)| *t == token)
+                .expect("token backing exists");
+            buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
     impl OsMemory for TestOs {
         fn alloc_pages(
             &mut self,
             _: u32,
-            _: u64,
+            pages: u64,
             _: u64,
             _: bool,
             _: u32,
             _: i32,
         ) -> Result<OsToken, nv_rs_abi::NvStatus> {
             self.next_token += 1;
-            Ok(0x1000_0000 + self.next_token)
+            let tok = 0x1000_0000 + self.next_token;
+            let len = pages as usize * 4096;
+            self.pages.push((tok, vec![0u8; len]));
+            Ok(tok)
         }
         fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+            self.pages.retain(|(token, _)| *token != pages);
             self.freed_pages.push(pages);
             if let Some(log) = &self.dma_cleanup_log {
                 log.borrow_mut().push(DmaCleanupEvent::Free(pages));
@@ -12274,6 +12511,240 @@ mod pr10_tests {
         fn release_shared_pages(&mut self, pages: OsToken) {
             self.released_shared.push(pages);
         }
+        fn kernel_write(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            bytes: &[u8],
+        ) -> nv_rs_abi::NvStatus {
+            if let Some((tok, threshold_off, value)) = self.release_before_threshold_write {
+                if (pages, offset) == (tok, threshold_off) {
+                    self.release_before_threshold_write = None;
+                    self.write_u64(
+                        pages,
+                        offset - crate::rmapi::gpu::SEMSURF_MONITORED_FENCE_OFF,
+                        value,
+                    );
+                }
+            }
+            if self.fail_kernel_write {
+                return status::INVALID_STATE;
+            }
+            let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == pages) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let off = offset as usize;
+            if off.saturating_add(bytes.len()) > buf.len() {
+                return status::INVALID_ARGUMENT;
+            }
+            self.write_calls += 1;
+            self.write_log.push((pages, offset));
+            buf[off..off + bytes.len()].copy_from_slice(bytes);
+            status::OK
+        }
+        fn kernel_read(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            bytes: &mut [u8],
+        ) -> nv_rs_abi::NvStatus {
+            let Some((_, buf)) = self.pages.iter().find(|(t, _)| *t == pages) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let off = offset as usize;
+            if off.saturating_add(bytes.len()) > buf.len() {
+                return status::INVALID_ARGUMENT;
+            }
+            bytes.copy_from_slice(&buf[off..off + bytes.len()]);
+            if let Some((mtok, moff, new_max, stok, soff, new_sem)) = self.race_after_max_read {
+                if mtok == pages && moff == offset && bytes.len() == 8 {
+                    self.race_after_max_read = None;
+                    self.write_u64(mtok, moff, new_max);
+                    if let Some((_, sbuf)) = self.pages.iter_mut().find(|(t, _)| *t == stok) {
+                        let so = soff as usize;
+                        sbuf[so..so + 4].copy_from_slice(&new_sem.to_le_bytes());
+                    }
+                }
+            }
+            status::OK
+        }
+        fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
+            self.read_aligned_u64(pages, offset).ok()
+        }
+        fn kernel_read_u64_status(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            let val = self.read_aligned_u64(pages, offset)?;
+            if let Some((mtok, moff, new_max, stok, soff, new_sem)) = self.race_after_max_read {
+                if mtok == pages && moff == offset {
+                    self.race_after_max_read = None;
+                    self.write_u64(mtok, moff, new_max);
+                    if let Some((_, sbuf)) = self.pages.iter_mut().find(|(t, _)| *t == stok) {
+                        let so = soff as usize;
+                        sbuf[so..so + 4].copy_from_slice(&new_sem.to_le_bytes());
+                    }
+                }
+            }
+            Ok(val)
+        }
+        fn kernel_read_u32_status(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+        ) -> Result<u32, nv_rs_abi::NvStatus> {
+            if (offset & 3) != 0 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let Some((_, buf)) = self.pages.iter().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            if off.saturating_add(4) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            Ok(u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()))
+        }
+        fn check_atomic_backing(
+            &self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            let Some((_, buf)) = self.pages.iter().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            let len = len as usize;
+            if len == 0 || off.saturating_add(len) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            if self.busy_retry_tokens.contains(&pages) {
+                return Err(status::BUSY_RETRY);
+            }
+            if self.non_atomic_tokens.contains(&pages) {
+                return Err(status::NOT_SUPPORTED);
+            }
+            Ok(())
+        }
+        fn pin_atomic_backing(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            offset: u64,
+            len: u64,
+        ) -> Result<(), nv_rs_abi::NvStatus> {
+            self.check_atomic_backing(gpu, pages, offset, len)?;
+            self.atomic_pins.push(pages);
+            Ok(())
+        }
+        fn unpin_atomic_backing(&mut self, _: u32, pages: OsToken) {
+            self.atomic_unpins.push(pages);
+        }
+        fn kernel_cmpxchg_u64(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u64,
+            desired: u64,
+        ) -> Result<u64, nv_rs_abi::NvStatus> {
+            self.cas_attempts += 1;
+            if self.busy_retry_tokens.contains(&pages) {
+                return Err(status::BUSY_RETRY);
+            }
+            if self.non_atomic_tokens.contains(&pages) {
+                return Err(status::NOT_SUPPORTED);
+            }
+            if let Some((rtok, roff, rval)) = self.race_before_cmpxchg_u64 {
+                if rtok == pages && roff == offset {
+                    self.race_before_cmpxchg_u64 = None;
+                    self.write_u64(rtok, roff, rval);
+                }
+            }
+            let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            if off.saturating_add(8) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+            if prev == expected {
+                if self.fail_kernel_write {
+                    return Err(status::BUSY_RETRY);
+                }
+                self.write_calls += 1;
+                buf[off..off + 8].copy_from_slice(&desired.to_le_bytes());
+            }
+            self.cmpxchg_log
+                .push((pages, offset, 8, expected, desired, prev == expected));
+            Ok(prev)
+        }
+        fn kernel_cmpxchg_u32(
+            &mut self,
+            _: u32,
+            pages: OsToken,
+            offset: u64,
+            expected: u32,
+            desired: u32,
+        ) -> Result<u32, nv_rs_abi::NvStatus> {
+            self.cas_attempts += 1;
+            if self.busy_retry_tokens.contains(&pages) {
+                return Err(status::BUSY_RETRY);
+            }
+            if self.non_atomic_tokens.contains(&pages) {
+                return Err(status::NOT_SUPPORTED);
+            }
+            if let Some((rtok, roff, rval)) = self.race_before_cmpxchg_u32 {
+                if rtok == pages && roff == offset {
+                    self.race_before_cmpxchg_u32 = None;
+                    if let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == rtok) {
+                        let o = roff as usize;
+                        buf[o..o + 4].copy_from_slice(&rval.to_le_bytes());
+                    }
+                }
+            }
+            let Some((_, buf)) = self.pages.iter_mut().find(|(t, _)| *t == pages) else {
+                return Err(status::OBJECT_NOT_FOUND);
+            };
+            let off = offset as usize;
+            if off.saturating_add(4) > buf.len() {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            let prev = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            if prev == expected {
+                if self.fail_kernel_write {
+                    return Err(status::BUSY_RETRY);
+                }
+                self.write_calls += 1;
+                buf[off..off + 4].copy_from_slice(&desired.to_le_bytes());
+            }
+            self.cmpxchg_log.push((
+                pages,
+                offset,
+                4,
+                u64::from(expected),
+                u64::from(desired),
+                prev == expected,
+            ));
+            Ok(prev)
+        }
+        fn signal_event(&mut self, notif_handle: u64) {
+            self.signaled_events.push(notif_handle);
+        }
+        fn schedule_semsurf_work(&mut self) {
+            self.semsurf_work_wakes += 1;
+        }
+        fn post_os_event_file(&mut self, file: u64) {
+            self.posted_event_files.push(file);
+        }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
             self.ctl_fds
                 .iter()
@@ -12307,7 +12778,7 @@ mod pr10_tests {
     }
 
     #[derive(Default)]
-    struct TestEngine {
+    pub(in crate::rmapi) struct TestEngine {
         dma_cleanup_log: Option<DmaCleanupLog>,
         vram_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
         sysmem_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
@@ -12317,7 +12788,7 @@ mod pr10_tests {
         rusd_backing: Option<(u32, u64)>,
         rusd_polls: Vec<(u32, u64)>,
         fail_rusd_poll: bool,
-        fail_unmap: bool,
+        pub(in crate::rmapi) fail_unmap: bool,
         fail_map_unconfirmed: bool,
         fail_map_before_write: bool,
         fail_map_touched_confirmed: bool,
@@ -12332,9 +12803,12 @@ mod pr10_tests {
         defer_dma_commit: bool,
         retired_space_ids: Vec<u64>,
         confirmed_retired_spaces: Vec<(u32, u64, u64)>,
-        unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
+        pub(in crate::rmapi) unmap_space_ids: Vec<(u32, u64, u64, u64, u64)>,
         unmap_sparse_log: Vec<(u32, u64, u64, u64, bool)>,
         map_sparse_log: Vec<bool>,
+        pub(in crate::rmapi) semsurf_notify_regs: Vec<(u32, u32)>,
+        pub(in crate::rmapi) semsurf_notify_unregs: Vec<(u32, u32)>,
+        pub(in crate::rmapi) fail_semsurf_notify_on: Option<u32>,
         bar1_quarantined: Vec<(u32, u64, u64)>,
         bar1_can_retire: bool,
         disp_bind_status: Option<nv_rs_abi::NvStatus>,
@@ -12342,7 +12816,7 @@ mod pr10_tests {
     }
 
     impl TestEngine {
-        fn active() -> Self {
+        pub(in crate::rmapi) fn active() -> Self {
             Self {
                 space_active: true,
                 ..Self::default()
@@ -12651,6 +13125,19 @@ mod pr10_tests {
         fn defers_dma_map_commit(&self, _: u32) -> bool {
             self.defer_dma_commit
         }
+        fn register_semsurf_notify(&mut self, gpu: u32, notify_index: u32) -> nv_rs_abi::NvStatus {
+            if !self.space_active {
+                return status::NOT_SUPPORTED;
+            }
+            if self.fail_semsurf_notify_on == Some(notify_index) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+            self.semsurf_notify_regs.push((gpu, notify_index));
+            status::OK
+        }
+        fn unregister_semsurf_notify(&mut self, gpu: u32, notify_index: u32) {
+            self.semsurf_notify_unregs.push((gpu, notify_index));
+        }
         fn bind_display_context_dma(
             &mut self,
             gpu: u32,
@@ -12739,7 +13226,7 @@ mod pr10_tests {
         }
     }
 
-    fn ga106(minor: u32, gpu_id: u32) -> Gpu {
+    pub(in crate::rmapi) fn ga106(minor: u32, gpu_id: u32) -> Gpu {
         let mut g = v100(minor);
         g.card.gpu_id = gpu_id;
         g.card.pci_info.bus = minor as u8;
@@ -12761,7 +13248,15 @@ mod pr10_tests {
         g
     }
 
-    fn run_escape(
+    /// Pre-Ampere (Volta GV100) GPU whose `semsurf_caps() == 0` (split 32-bit mode permitted).
+    pub(in crate::rmapi) fn gv100_split(minor: u32, gpu_id: u32) -> Gpu {
+        let mut g = v100(minor);
+        g.card.gpu_id = gpu_id;
+        g.card.pci_info.bus = minor as u8;
+        g
+    }
+
+    pub(in crate::rmapi) fn run_escape(
         node: &mut Node,
         os: &mut dyn OsMemory,
         eng: &mut dyn Engine,
@@ -12784,7 +13279,7 @@ mod pr10_tests {
         word(top, st_off)
     }
 
-    fn alloc_with(
+    pub(in crate::rmapi) fn alloc_with(
         node: &mut Node,
         os: &mut dyn OsMemory,
         eng: &mut dyn Engine,
@@ -13651,6 +14146,8 @@ mod pr10_tests {
 
     #[test]
     fn mirror_gsp_placeholder_retained_client_owner_and_legacy_escapes() {
+        use crate::rmapi::semsurf_tests::{alloc_os_event_for, ctrl_with_flags, surface_params};
+
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1063u32;
         node.gpus.add(ga106(0, gpu_id)).unwrap();
@@ -13756,6 +14253,41 @@ mod pr10_tests {
                 &mut sys_p
             ),
             0
+        );
+        let (st, subdevice) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, status::OK.0);
+        let surface = 0x4f01;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                subdevice,
+                surface,
+                CLASS_SEMAPHORE_SURFACE,
+                &mut surface_params(0x3e01),
+            ),
+            status::OK.0
+        );
+        let notification = alloc_os_event_for(&mut node, &mut os, &mut eng, who, cl, 21);
+        let mut waiter = [0; 32];
+        waiter[8..16].copy_from_slice(&10u64.to_le_bytes());
+        waiter[24..32].copy_from_slice(&notification.to_le_bytes());
+        assert_eq!(
+            ctrl_with_flags(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                surface,
+                0x00da_0003,
+                0,
+                &mut waiter
+            ),
+            status::OK.0
         );
         let retained_owner = 0xfeed_face_0001u64;
         assert!(node.retain_client_owner(cl, retained_owner));
@@ -21497,7 +22029,7 @@ mod pr10_tests {
         let tok_a_mon = os.acquired_caps[1].2;
         let tok_b_mon = os.acquired_caps[2].2;
 
-        node.classes.remove_client(&mut os, cl_a);
+        node.classes.remove_client(cl_a, &mut os, &mut eng);
         assert!(!node.classes.client_has_smc_config(cl_a));
         assert!(!node.classes.client_has_smc_monitor(cl_a));
         assert!(node.classes.client_has_smc_monitor(cl_b));
