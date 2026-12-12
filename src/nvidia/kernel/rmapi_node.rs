@@ -2466,6 +2466,10 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             f.temp_celsius = 0;
         }
+        f.live_fan_pwm_fxp16 = nv_rs_core::gpu::fan_cooler::read_live_pwm_fxp16(
+            rd(u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED)),
+            rd(u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED)),
+        );
         let read_nafll_khz = |reg: u64| -> Option<u32> {
             let v = rd(reg);
             if (v >> 20) == 0xbad || v == u32::MAX {
