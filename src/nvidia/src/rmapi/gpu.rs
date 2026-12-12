@@ -2803,6 +2803,8 @@ pub enum CeState {
 pub struct GpuProps {
     /// GPU+0xe00 (IS_VIRTUAL).
     pub is_virtual: bool,
+    /// Memory manager (GPU+0x1ed0) +0xd04, bUseVirtualCopyOnSuspend.
+    pub use_virtual_copy_on_suspend: bool,
     /// GPU+0x4de6 (passthrough).
     pub passthru: bool,
     /// GPU+0x4de3, +0x4de4, +0x4de5, +0x90e, +0x4de2: simulation and emulation properties.
@@ -2870,6 +2872,7 @@ impl GpuProps {
     pub const fn new() -> Self {
         Self {
             is_virtual: false,
+            use_virtual_copy_on_suspend: false,
             passthru: false,
             simulation: [false; 5],
             subrevision: 0,
@@ -3733,6 +3736,15 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gemini_board: bool,
     params: &mut [u8],
 ) -> NvStatus {
+    gpu_info_v2_for_gpu(pdi, gemini_board, None, params)
+}
+
+fn gpu_info_v2_for_gpu(
+    pdi: u64,
+    gemini_board: bool,
+    props: Option<&GpuProps>,
+    params: &mut [u8],
+) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
     let count = get(params, 0) as usize;
     if count == 0 || count > max_count {
@@ -3748,6 +3760,14 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
             0x23 => pdi as u32,
             0x24 => (pdi >> 32) as u32,
             0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
+            // _nv029324rm [D/E], COMPR_BIT_BACKING_COPY_TYPE. A virtual GPU
+            // always uses a virtual copy, otherwise the memory manager decides.
+            0x45 => {
+                let Some(props) = props else {
+                    return status::INVALID_ARGUMENT;
+                };
+                u32::from(props.is_virtual || props.use_virtual_copy_on_suspend)
+            }
             // 0x48 GPU_CXL_DEVICE: added in R620 (588-byte / 73-entry layout); keep rejected on
             // 564-byte (580) and 580-byte (615) layouts while supporting R620-on-R580 588-byte blocks.
             0x48 if max_count >= 73 => 0,
@@ -11084,9 +11104,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && gpu.pci_device_id >> 16 == 0x15f8
                     && gpu.gp100_pdi.is_some() =>
             {
-                gpu_info_v2_with_pdi_and_gemini(
+                gpu_info_v2_for_gpu(
                     gpu.gp100_pdi.unwrap_or_default(),
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
+                    Some(&gpu.props),
                     params,
                 )
             }
@@ -11105,9 +11126,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     0x0000_d2c3_d23f_25ce
                 };
-                gpu_info_v2_with_pdi_and_gemini(
+                gpu_info_v2_for_gpu(
                     pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
+                    Some(&gpu.props),
                     params,
                 )
             }

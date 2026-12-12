@@ -1807,6 +1807,61 @@ fn try_compute_gpu_uuid_from_fuses_rejects_failed_or_sentinel_reads() {
     );
 }
 
+#[test]
+fn gpu_info_compression_backing_copy_type_follows_the_gpu_and_memory_manager() {
+    for mut gpu in [
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+        Gp100Subdevice::new(),
+    ] {
+        if gpu.facts().is_gp100() {
+            gpu.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        }
+        // R580 and the R620-on-R580 resized control both use the local handler.
+        for len in [564, 588] {
+            // The R620 Vulkan client requests just the backing copy type.
+            let mut query = std::vec![0u8; len];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&0x45u32.to_le_bytes());
+            query[8..12].fill(0xa5);
+            assert_eq!(
+                gpu.control(CMD_GPU_INFO_V2, &mut query),
+                status::OK.0,
+                "len={len}"
+            );
+            assert_eq!(word(&query, 8), 0);
+
+            for (virtual_gpu, virtual_copy, expected) in [
+                (false, true, 1),
+                (true, false, 1),
+                (true, true, 1),
+                (false, false, 0),
+            ] {
+                gpu.facts().props.is_virtual = virtual_gpu;
+                gpu.facts().props.use_virtual_copy_on_suspend = virtual_copy;
+                query[..4].copy_from_slice(&3u32.to_le_bytes());
+                query[12..16].copy_from_slice(&0x3bu32.to_le_bytes());
+                query[20..24].copy_from_slice(&0x8000_0045u32.to_le_bytes());
+                assert_eq!(
+                    gpu.control(CMD_GPU_INFO_V2, &mut query),
+                    status::OK.0,
+                    "len={len}"
+                );
+                assert_eq!(word(&query, 8), expected);
+                assert_eq!(word(&query, 16), 0);
+                assert_eq!(word(&query, 20), 0x8000_0045);
+                assert_eq!(word(&query, 24), expected);
+            }
+        }
+        let mut unknown = std::vec![0u8; 564];
+        unknown[..4].copy_from_slice(&1u32.to_le_bytes());
+        unknown[4..8].copy_from_slice(&0x46u32.to_le_bytes());
+        assert_eq!(
+            gpu.control(CMD_GPU_INFO_V2, &mut unknown),
+            status::INVALID_ARGUMENT.0
+        );
+    }
+}
+
 /// `0x20800102` indices 0x23/0x24 (GPU PDI) on a Tesla P100 PCIe 16 GB: stock 580.178.04 prints
 /// the value of BAR0 0x21358 (low 16 bits) and 0x21344 [O]. Without the words, and on every
 /// other board and chip, the answer stays the first six bytes of the GPU UUID.
