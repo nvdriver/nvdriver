@@ -34,6 +34,22 @@ pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
 #[cfg(not(nv_rs_edu_guest))]
 const EBUSY: i32 = -16;
+
+/// Returns `true` when the `disable_ecc=1` module parameter is active.
+#[inline]
+fn ecc_disabled_by_param() -> bool {
+    #[cfg(not(test))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_disable_ecc() -> bool;
+        }
+        unsafe { nv_rs_disable_ecc() }
+    }
+    #[cfg(test)]
+    {
+        false
+    }
+}
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
@@ -2175,15 +2191,30 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciPromRegs {
     }
 }
 
+/// Scans BAR0 `NV_PROM_DATA` into `INFOROM_SCAN_SCRATCH`.
+///
+/// # Safety
+/// Caller must hold `nv_rs_rm_api_lock` (`ApiGuard`), which serializes access to
+/// `INFOROM_SCAN_SCRATCH`. Run outside `nv_rs_rmapi_lock` so the up-to-4,096-read PROM
+/// scan never blocks ioctls on other GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn scan_live_inforom_into_scratch(pci: *mut core::ffi::c_void) {
+    let mut regs = PciPromRegs { pci };
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    nv_rs_core::gpu::inforom_spi::scan_inforom_from_prom_with_scratch(&mut regs, scratch);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn populate_live_inforom(
     pci: *mut core::ffi::c_void,
     props: &mut nv_rs_core::rmapi::gpu::GpuProps,
 ) {
-    let mut regs = PciPromRegs { pci };
-    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
-    props.populate_inforom_from_prom(&mut regs, scratch);
+    unsafe {
+        scan_live_inforom_into_scratch(pci);
+        props.apply_inforom(&(*ptr::addr_of!(INFOROM_SCAN_SCRATCH)).info);
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2262,6 +2293,63 @@ mod recovery_tests {
         });
         crate::gsp_bringup::reset_native_quarantine_for_test();
     }
+
+    #[test]
+    fn vbios_ecc_decision_shared_between_activation_and_worker() {
+        use super::{
+            gpu_vbios_ecc_disabled, resolve_gpu_vbios_ecc_decision, set_gpu_captured_vbios_ecc,
+        };
+        const GPU_CAP_DIS: u32 = 0x0000_9101;
+        const GPU_CAP_INC: u32 = 0x0000_9102;
+        const GPU_FB_DIS: u32 = 0x0000_9103;
+        const GPU_FB_INC: u32 = 0x0000_9104;
+
+        // 1. Pre-PMU capture disabled ECC: activation reuses it without calling fallback and
+        //    worker sees `gpu_vbios_ecc_disabled == true`.
+        set_gpu_captured_vbios_ecc(GPU_CAP_DIS, Some(Some(false)));
+        let mut fallback_ran = false;
+        assert_eq!(
+            resolve_gpu_vbios_ecc_decision(GPU_CAP_DIS, || {
+                fallback_ran = true;
+                Some(true)
+            }),
+            Some(false)
+        );
+        assert!(!fallback_ran);
+        assert!(gpu_vbios_ecc_disabled(GPU_CAP_DIS));
+
+        // 2. Pre-PMU capture was inconclusive (`Some(None)`): activation keeps `None` without
+        //    calling fallback and worker treats inconclusive as NOT disabled.
+        set_gpu_captured_vbios_ecc(GPU_CAP_INC, Some(None));
+        assert_eq!(
+            resolve_gpu_vbios_ecc_decision(GPU_CAP_INC, || {
+                fallback_ran = true;
+                Some(false)
+            }),
+            None
+        );
+        assert!(!fallback_ran);
+        assert!(!gpu_vbios_ecc_disabled(GPU_CAP_INC));
+
+        // 3. No pre-PMU capture (`None`): activation runs fallback `Some(false)` and publishes
+        //    it back so worker runtime ticks observe `gpu_vbios_ecc_disabled == true`.
+        set_gpu_captured_vbios_ecc(GPU_FB_DIS, None);
+        assert!(!gpu_vbios_ecc_disabled(GPU_FB_DIS));
+        assert_eq!(resolve_gpu_vbios_ecc_decision(GPU_FB_DIS, || Some(false)), Some(false));
+        assert!(gpu_vbios_ecc_disabled(GPU_FB_DIS));
+
+        // 4. No pre-PMU capture + inconclusive fallback `None`: stays distinct from disable.
+        set_gpu_captured_vbios_ecc(GPU_FB_INC, None);
+        assert_eq!(resolve_gpu_vbios_ecc_decision(GPU_FB_INC, || None), None);
+        assert!(!gpu_vbios_ecc_disabled(GPU_FB_INC));
+
+        // Teardown clears the slot so a prior hold's disablement does not leak.
+        set_gpu_captured_vbios_ecc(GPU_FB_DIS, None);
+        assert!(!gpu_vbios_ecc_disabled(GPU_FB_DIS));
+        set_gpu_captured_vbios_ecc(GPU_CAP_DIS, None);
+        set_gpu_captured_vbios_ecc(GPU_CAP_INC, None);
+        set_gpu_captured_vbios_ecc(GPU_FB_INC, None);
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2336,11 +2424,13 @@ pub(crate) unsafe fn activate_runtime(
                             )
                         }) {
                             f.ce = nv_rs_core::rmapi::gpu::CeState::Loaded(mapping);
+                            f.ce_partial_mask = None;
                         } else {
                             // Post-switch snapshot failed: invalidate any stale pre-switch mapping
                             // and block topology-dependent CE queries / copy-class admission until
                             // a subsequent on-demand refresh publishes a verified mapping.
                             f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                            f.ce_partial_mask = None;
                         }
                     }
                 }
@@ -2356,31 +2446,86 @@ pub(crate) unsafe fn activate_runtime(
             // live CE register snapshot immediately now that its engine is active again.
             refresh_invalidated_ce_states(node);
         }
-        if let Some(f) = node.gpus.facts_mut(gpu_id) {
-            f.gv100_gr_static_info_loaded =
-                (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
-            let rd = |off: u64| -> u32 {
-                let mut v = 0u32;
-                let _ = nv_rs_pci_read32(pci, off, &mut v);
-                v
-            };
-            let try_rd = |off: u64| -> Option<u32> {
-                let mut v = 0u32;
-                if nv_rs_pci_read32(pci, off, &mut v) != 0 {
-                    return None;
-                }
-                Some(v)
-            };
-            let uuid =
-                nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
-            f.uuid = uuid;
-            refresh_live_fb_geometry(f, &rd);
-            if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
-                f.bios_version = bver;
-                f.bios_oem_version = oem;
+        // Run slow BAR0 PROM scans (VBIOS version/clocks/ECC gate and InfoROM directory)
+        // under `ApiGuard` (`nv_rs_rm_api_lock`) BEFORE acquiring `nv_rs_rmapi_node_lock`,
+        // so up-to-4,096-read PROM scans on an activating GPU never block ioctls on other GPUs.
+        let rd = |off: u64| -> u32 {
+            let mut v = 0u32;
+            let _ = nv_rs_pci_read32(pci, off, &mut v);
+            v
+        };
+        let try_rd = |off: u64| -> Option<u32> {
+            let mut v = 0u32;
+            if nv_rs_pci_read32(pci, off, &mut v) != 0 {
+                return None;
             }
-            f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
-            populate_live_inforom(pci, &mut f.props);
+            Some(v)
+        };
+        let bios_ver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
+        let vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+        let vbios_ecc_capable = resolve_gpu_vbios_ecc_decision(gpu_id, || {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable_checked(|off| {
+                try_rd(off).ok_or(())
+            })
+        });
+        scan_live_inforom_into_scratch(pci);
+        // Serialize RM `Node` fact updates and single-GPU staged ECC drain under
+        // `nv_rs_rmapi_node_lock` (strict lock order: `nv_rs_rm_api_lock` ->
+        // `nv_rs_rmapi_node_lock` -> leaf spinlocks / `p->access`) so GPU B starting up
+        // cannot race with concurrent ioctl/attach paths on GPU A, and drop the node lock
+        // before registering the live descriptor with UVM / modeset.
+        let reg_snapshot = {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                f.gv100_gr_static_info_loaded =
+                    (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
+                let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
+                    .unwrap_or(f.uuid);
+                f.uuid = uuid;
+                refresh_live_fb_geometry(f, &rd);
+                refresh_live_gr_floorsweeping(f, &try_rd);
+                if let Some((bver, oem)) = bios_ver {
+                    f.bios_version = bver;
+                    f.bios_oem_version = oem;
+                }
+                f.vbios_clocks = vbios_clocks;
+                // Invalidate hold-scoped ECC confirmation & live baselines before probing this
+                // new hold so a prior hold's disablement (e.g. cleared `disable_ecc` param)
+                // cannot leak into UVM registration when startup control reads are inconclusive.
+                // `STAGED_LIVE_ECC.begin_session(gpu_id)` held this GPU's startup sample out of
+                // all-GPU ioctl drains until `flush_staged_live_ecc_for_gpu` commits it below.
+                f.reset_hold_ecc_state();
+                f.vbios_ecc_capable = vbios_ecc_capable;
+                if ecc_disabled_by_param() {
+                    f.set_confirmed_ecc_enabled(false);
+                } else if let Some(ecc) = try_rd(u64::from(
+                    nv_rs_core::gpu::hbm_clock::FBPA_ECC_CONTROL_REG,
+                ))
+                .and_then(nv_rs_core::gpu::hbm_clock::fbpa_ecc_enabled_from_control)
+                {
+                    f.set_confirmed_ecc_enabled(ecc);
+                }
+                f.props
+                    .apply_inforom(&(*ptr::addr_of!(INFOROM_SCAN_SCRATCH)).info);
+            }
+            // Commit and merge this GPU's startup ECC control confirmation and baseline
+            // snapshot staged by `Gv100EccPollTracker::begin_session` before UVM registers it.
+            flush_staged_live_ecc_for_gpu(node, gpu_id);
+            let snap = node.gpus.facts(gpu_id).map(|f| {
+                (
+                    f.uuid,
+                    f.pci_device_id,
+                    f.pci_subsystem_id,
+                    f.confirmed_ecc_state(),
+                    f.gr_fs,
+                )
+            });
+            if let Some(instance) = node.gpus.instance_of(gpu_id) {
+                node.cache.flush(instance as u8);
+            }
+            snap
+        };
+        if let Some((uuid, pci_device_id, pci_subsystem_id, ecc_enabled, gr_fs)) = reg_snapshot {
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
                 fn nv_rs_pci_bar0_info(
@@ -2400,19 +2545,21 @@ pub(crate) unsafe fn activate_runtime(
                     (e.fault_ring_cpu as usize, e.fault_ring_entries * 32)
                 });
             crate::uvm_interface_ffi::register_live_gv100(
-                gpu_id,
-                uuid,
-                f.pci_device_id,
-                clamped_vram,
-                nv_rs_pci_pdev(pci) as usize,
-                bar0_mapped as usize,
-                fault_ring_cpu,
-                fault_ring_size,
+                &crate::uvm_interface_ffi::LiveUvmGpuRegistration {
+                    gpu_id,
+                    uuid: &uuid,
+                    pci_device_id,
+                    pci_subsystem_id,
+                    fb_size_bytes: clamped_vram,
+                    ecc_enabled,
+                    gr_fs: gr_fs.as_ref(),
+                    pci_dev_cookie: nv_rs_pci_pdev(pci) as usize,
+                    bar0_vaddr: bar0_mapped as usize,
+                    fault_ring_cpu,
+                    fault_ring_size,
+                },
             );
             crate::modeset_ffi::register_live_gpu(gpu_id);
-        }
-        if let Some(instance) = node.gpus.instance_of(gpu_id) {
-            node.cache.flush(instance as u8);
         }
     }
     Ok(())
@@ -2534,7 +2681,9 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        if let Some(mw) = hw_power_mw.filter(|mw| (10_000..=350_000).contains(mw)) {
+        if let Some(mw) =
+            hw_power_mw.filter(|mw| nv_rs_core::rmapi::nvml_ctrl::is_valid_live_power_mw(*mw))
+        {
             f.live_power_mw = mw;
         } else {
             f.live_power_mw = 0;
@@ -2625,6 +2774,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_pci_subsys_id = 0u32;
+        let mut legacy_ecc_enabled = None;
+        let mut legacy_gr_fs = None;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
@@ -2653,7 +2805,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.bios_oem_version = oem;
                 facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                 facts.vbios_ecc_capable =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable_checked(|off| {
+                        try_rd(off).ok_or(())
+                    });
             } else {
                 // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
@@ -2698,16 +2852,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
                         });
                         let acpi_ecc =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
-                                acpi_cache.read32(addr, acpi_fetch)
-                            });
+                            nv_rs_core::rmapi::nvml_ctrl::read_vbios_rom_ecc_capable_checked(
+                                |addr| acpi_cache.try_read32(addr, acpi_fetch).ok_or(()),
+                            );
                         let acpi_ecc = if acpi_cache.take_read_failure() {
                             None
                         } else {
                             acpi_ecc
                         };
                         facts.vbios_ecc_capable = acpi_ecc.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd)
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable_checked(
+                                |off| try_rd(off).ok_or(()),
+                            )
                         });
                         // Last, and on its own: it may replace the cached page, and a failed fetch
                         // here must not cost the clocks or the ECC gate read above.
@@ -2734,7 +2890,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
                     facts.vbios_ecc_capable =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable_checked(|off| {
+                            try_rd(off).ok_or(())
+                        });
                 }
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
@@ -2756,9 +2914,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
             }
             if profile.id.is_pascal() {
-                let ecc_ctl = rd(0x9a_050c);
-                if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
-                    facts.ecc_enabled = (ecc_ctl & 1) != 0;
+                if ecc_disabled_by_param() {
+                    facts.set_confirmed_ecc_enabled(false);
+                } else if let Some(ecc) = try_rd(u64::from(
+                    nv_rs_core::gpu::hbm_clock::FBPA_ECC_CONTROL_REG,
+                ))
+                .and_then(nv_rs_core::gpu::hbm_clock::fbpa_ecc_enabled_from_control)
+                {
+                    facts.set_confirmed_ecc_enabled(ecc);
                 }
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
@@ -2768,22 +2931,31 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
             }
             refresh_live_fb_geometry(facts, &rd);
+            refresh_live_gr_floorsweeping(facts, &try_rd);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+            legacy_pci_subsys_id = facts.pci_subsystem_id;
+            legacy_ecc_enabled = facts.confirmed_ecc_state();
+            legacy_gr_fs = facts.gr_fs;
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
         crate::uvm_interface_ffi::register_live_gv100(
-            gpu_id,
-            legacy_uuid,
-            legacy_pci_dev_id,
-            total_vram,
-            0,
-            0,
-            0,
-            0,
+            &crate::uvm_interface_ffi::LiveUvmGpuRegistration {
+                gpu_id,
+                uuid: &legacy_uuid,
+                pci_device_id: legacy_pci_dev_id,
+                pci_subsystem_id: legacy_pci_subsys_id,
+                fb_size_bytes: total_vram,
+                ecc_enabled: legacy_ecc_enabled,
+                gr_fs: legacy_gr_fs.as_ref(),
+                pci_dev_cookie: 0,
+                bar0_vaddr: 0,
+                fault_ring_cpu: 0,
+                fault_ring_size: 0,
+            },
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if (&*ptr::addr_of!(LIVE_ENGINES))
@@ -2892,10 +3064,14 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     facts.gv100_gr_static_info_loaded = false;
                     facts.video = None;
                     facts.gp104_topology = None;
+                    facts.reset_hold_ecc_state();
                 }
             }
+            STAGED_LIVE_ECC.clear(gpu_id);
+            set_gpu_captured_vbios_ecc(gpu_id, None);
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
+            crate::uvm_interface_ffi::clear_pending_live_gpu_updates(gpu_id);
             if !retired {
                 return Err(-5);
             }
@@ -3501,27 +3677,161 @@ pub(crate) unsafe fn service_replayable_faults(
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Updates live BAR0 GV100 FBPA DRAM ECC counts for the GPU owned by `pci`.
+#[cfg(not(nv_rs_edu_guest))]
+static STAGED_LIVE_ECC: nv_rs_core::rmapi::gpu::StagedLiveEccTable =
+    nv_rs_core::rmapi::gpu::StagedLiveEccTable::new();
+
+/// Clears staged runtime ECC state for `gpu_id` when starting a new runtime hold and marks
+/// the slot `pending_activation` so another GPU's all-GPU ioctl drain cannot consume and
+/// discard this GPU's startup baseline before `activate_runtime` resets hold state and
+/// commits it via [`flush_staged_live_ecc_for_gpu`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn reset_staged_live_ecc(gpu_id: u32) {
+    STAGED_LIVE_ECC.begin_session(gpu_id);
+}
+
+/// Clears any staged runtime ECC slot and pending UVM ECC update for `gpu_id` if runtime
+/// startup exits early between `begin_session` and `activate_runtime` (or after hold exit).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn clear_staged_live_ecc(gpu_id: u32) {
+    STAGED_LIVE_ECC.clear(gpu_id);
+    set_gpu_captured_vbios_ecc(gpu_id, None);
+    crate::uvm_interface_ffi::clear_pending_live_gpu_updates(gpu_id);
+}
+
+/// Stages live BAR0 GV100 FBPA DRAM ECC counts and confirmed hardware `ECC_CONTROL` state
+/// (`Some(true)` = enabled, `Some(false)` = confirmed disabled, `None` = unreadable control
+/// read) from the runtime worker without touching `RMAPI_NODE_PTR` or acquiring
+/// `nv_rs_rm_api_lock` / `nv_rs_rmapi_lock`.
+///
+/// Staged updates are applied under RM synchronization (`nv_rs_rmapi_lock`) by
+/// [`flush_staged_live_ecc`]. Confirmed disablement (`Some(false)`) is also queued lock-free
+/// to UVM immediately since VBIOS cannot override a confirmed disable.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn update_live_ecc(
     pci: *mut core::ffi::c_void,
-    snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+    snap: Option<&nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot>,
+    control: Option<bool>,
 ) {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
-    unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX {
+        return;
+    }
+    let effective_ctrl = if ecc_disabled_by_param() {
+        Some(false)
+    } else {
+        control
+    };
+    STAGED_LIVE_ECC.stage(gpu_id, effective_ctrl, snap);
+    if effective_ctrl == Some(false) {
+        crate::uvm_interface_ffi::queue_live_gpu_ecc_state(gpu_id, false);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_drained_live_ecc(
+    node: &mut Node,
+    gpu_id: u32,
+    ctrl: Option<bool>,
+    first_state: Option<bool>,
+    first: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+    obs: &nv_rs_core::rmapi::gpu::CoalescedEccObs,
+    latest_state: Option<bool>,
+    latest: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+) {
+    if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        let effective_ctrl = if ecc_disabled_by_param() {
+            Some(false)
+        } else {
+            ctrl
+        };
+        if let Some(enabled) = f.apply_live_ecc_control(effective_ctrl) {
+            crate::uvm_interface_ffi::queue_live_gpu_ecc_state(gpu_id, enabled);
         }
-        let gpu_id = nv_rs_pci_gpu_id(pci);
-        if gpu_id == u32::MAX {
-            return;
+        if let Some(has_snap) = first_state {
+            f.update_live_ecc_poll(has_snap.then_some(first));
         }
-        if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
+        if !obs.is_empty() {
+            f.apply_coalesced_ecc_observations(obs);
         }
+        if let Some(has_snap) = latest_state {
+            f.update_live_ecc_poll(has_snap.then_some(latest));
+        }
+    }
+}
+
+/// Scratch buffers for draining [`STAGED_LIVE_ECC`] without putting 480 B of snapshot
+/// arrays on the kernel stack. Serialized exclusively by `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+struct StagedEccDrainScratch {
+    first: nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+    obs: nv_rs_core::rmapi::gpu::CoalescedEccObs,
+    latest: nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static mut STAGED_ECC_DRAIN_SCRATCH: StagedEccDrainScratch = StagedEccDrainScratch {
+    first: nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero(),
+    obs: nv_rs_core::rmapi::gpu::CoalescedEccObs::zero(),
+    latest: nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero(),
+};
+
+/// Applies all worker-staged ECC control observations and counter snapshots into `node`.
+/// Caller must hold `nv_rs_rmapi_lock` (`nv_rs_rmapi_node_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn flush_staged_live_ecc(node: &mut Node) {
+    if !STAGED_LIVE_ECC.has_pending() {
+        return;
+    }
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, which exclusively serializes
+    // `STAGED_ECC_DRAIN_SCRATCH` across all RM ioctl and activation paths.
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(STAGED_ECC_DRAIN_SCRATCH) };
+    while let Some((gpu_id, ctrl, first_state, latest_state)) =
+        STAGED_LIVE_ECC.drain_one(&mut scratch.first, &mut scratch.obs, &mut scratch.latest)
+    {
+        apply_drained_live_ecc(
+            node,
+            gpu_id,
+            ctrl,
+            first_state,
+            &scratch.first,
+            &scratch.obs,
+            latest_state,
+            &scratch.latest,
+        );
+    }
+}
+
+/// Commits and applies worker-staged ECC control observations and counter snapshots for
+/// `gpu_id` only (clearing `pending_activation` so subsequent runtime polls are drained by
+/// RM ioctls). Caller must hold `nv_rs_rmapi_lock` (`nv_rs_rmapi_node_lock`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn flush_staged_live_ecc_for_gpu(node: &mut Node, gpu_id: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, which exclusively serializes
+    // `STAGED_ECC_DRAIN_SCRATCH`.
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(STAGED_ECC_DRAIN_SCRATCH) };
+    if let Some((ctrl, first_state, latest_state)) = STAGED_LIVE_ECC.drain_gpu(
+        gpu_id,
+        &mut scratch.first,
+        &mut scratch.obs,
+        &mut scratch.latest,
+    ) {
+        apply_drained_live_ecc(
+            node,
+            gpu_id,
+            ctrl,
+            first_state,
+            &scratch.first,
+            &scratch.obs,
+            latest_state,
+            &scratch.latest,
+        );
     }
 }
 
@@ -3605,6 +3915,10 @@ struct PowerLimitSlot {
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
     vbios_max_mw: AtomicU32,
+    /// Pre-PMU captured VBIOS ECC decision for GV100 activation reuse:
+    /// `0` = no capture, `1` = captured inconclusive (`None`),
+    /// `2` = captured disabled (`Some(false)`), `3` = captured enabled (`Some(true)`).
+    vbios_ecc_capture: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -3616,6 +3930,7 @@ impl PowerLimitSlot {
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
             vbios_max_mw: AtomicU32::new(0),
+            vbios_ecc_capture: AtomicU32::new(0),
         }
     }
 }
@@ -3663,6 +3978,60 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// Stores the resolved VBIOS ECC gate decision (`Some(decision)` once either the pre-PMU
+/// capture or activation's checked PROM fallback ran; `None` to clear on teardown) so RM
+/// activation and the worker's HBM2 ECC poller share one consistent decision without
+/// re-scanning PROM while PMU is running.
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+pub(crate) fn set_gpu_captured_vbios_ecc(gpu_id: u32, captured: Option<Option<bool>>) {
+    let encoded = match captured {
+        None => 0,
+        Some(None) => 1,
+        Some(Some(false)) => 2,
+        Some(Some(true)) => 3,
+    };
+    if let Some(slot) = power_limit_slot(gpu_id, encoded != 0) {
+        slot.vbios_ecc_capture.store(encoded, Ordering::Release);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gpu_captured_vbios_ecc(gpu_id: u32) -> Option<Option<bool>> {
+    let encoded = power_limit_slot(gpu_id, false)?
+        .vbios_ecc_capture
+        .load(Ordering::Acquire);
+    match encoded {
+        1 => Some(None),
+        2 => Some(Some(false)),
+        3 => Some(Some(true)),
+        _ => None,
+    }
+}
+
+/// Returns the hold's single VBIOS ECC decision for `gpu_id`: reuses the pre-PMU capture
+/// when present, or runs `fallback` once and publishes the result back to the GPU slot so
+/// worker runtime ticks observe the same decision (keeping inconclusive `Some(None)`
+/// distinct from a confirmed VBIOS disable `Some(Some(false))`).
+#[cfg(not(nv_rs_edu_guest))]
+fn resolve_gpu_vbios_ecc_decision(
+    gpu_id: u32,
+    fallback: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
+    if let Some(decision) = gpu_captured_vbios_ecc(gpu_id) {
+        return decision;
+    }
+    let live = fallback();
+    set_gpu_captured_vbios_ecc(gpu_id, Some(live));
+    live
+}
+
+/// Returns `true` only when the GPU's resolved VBIOS ECC decision explicitly disabled ECC
+/// (`Some(Some(false))`), keeping an inconclusive read (`Some(None)`) distinct from disable.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gpu_vbios_ecc_disabled(gpu_id: u32) -> bool {
+    matches!(gpu_captured_vbios_ecc(gpu_id), Some(Some(false)))
 }
 
 /// Records VBIOS `PWR_POLICY` TGP limits `(min_mw, default_mw, max_mw)` for `gpu_id`
@@ -3761,6 +4130,7 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         take_vbios_power_limits(slot);
         slot.limit_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.vbios_ecc_capture.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
     }
 }
@@ -4472,6 +4842,26 @@ fn refresh_live_fb_geometry(facts: &mut GpuFacts, rd: &impl Fn(u64) -> u32) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_live_gr_floorsweeping(
+    facts: &mut GpuFacts,
+    try_rd: &impl Fn(u64) -> Option<u32>,
+) {
+    let mut words = [0u32; 9];
+    for (dst, &reg) in words
+        .iter_mut()
+        .zip(nv_rs_core::rmapi::node::ATTACH_REGISTERS[13..22].iter())
+    {
+        let Some(v) = try_rd(u64::from(reg)) else {
+            return;
+        };
+        *dst = v;
+    }
+    if let Some(fs) = nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers_validated(&words) {
+        facts.gr_fs = Some(fs);
+    }
+}
+
 /// #489: with `driver_version=auto` and a pre-GSP GPU (Maxwell, Pascal, Volta; PMC_BOOT_0
 /// architecture 0x110..0x140 as in `GpuFacts::arch`), report 580.178.04 instead of the
 /// `gsp_abi` default. R590+ userspace dropped these GPUs, and R580's `cuInit` reads the
@@ -4527,10 +4917,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
-        match (&mut *node).gpus.remove(gpu_id) {
+        let rc = match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
-        }
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::modeset_ffi::discard_pending_live_display(gpu_id);
+        rc
     }
 }
 
@@ -5618,6 +6011,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         sync_live_pstate_low_power(&mut *node);
+        #[cfg(not(nv_rs_edu_guest))]
+        if STAGED_LIVE_ECC.has_pending() {
+            flush_staged_live_ecc(&mut *node);
+        }
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
@@ -6333,22 +6730,38 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         for index in 0..ATTACH_REGISTERS.len() {
             dst.add(index).write_volatile(values.add(index).read());
         }
-        let words = words.assume_init();
-        #[cfg(not(test))]
-        let words = {
-            let mut words = words;
-            unsafe extern "C" {
-                fn nv_rs_disable_ecc() -> bool;
-            }
-            if nv_rs_disable_ecc() {
-                // Dynamic zero-reboot ECC disable: clear the ECC-enabled status bit
-                // without flashing InfoROM so RMAPI / NVML reports ECC off.
-                words[22] &= !1;
-            }
-            words
-        };
-        match (&mut *node).gpu_attach_registers(minor, &words) {
+        let words = words.assume_init_mut();
+        if ecc_disabled_by_param() {
+            // Dynamic zero-reboot ECC disable: force a clean disabled ECC_CONTROL word
+            // (even if the raw MMIO read faulted) so RMAPI / NVML reports ECC off.
+            words[22] = 0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        flush_staged_live_ecc(&mut *node);
+        let had_display_fuse = (&*node)
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|id| (&*node).gpus.facts(id))
+            .is_some_and(|f| {
+                f.display_fuse
+                    .is_some_and(|df| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(df.fuse))
+            });
+        match (&mut *node).gpu_attach_registers(minor, words) {
             Ok(()) => {
+                // Publish attach-confirmed ECC state and recovered GR floorsweeping topology
+                // lock-free to UVM (respecting VBIOS/module-param disable gates and preserving
+                // the descriptor's backing and registration state).
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
+                    if let Some(f) = (&*node).gpus.facts(gpu_id) {
+                        if let Some(ecc) = f.confirmed_ecc_state() {
+                            crate::uvm_interface_ffi::queue_live_gpu_ecc_state(gpu_id, ecc);
+                        }
+                        if let Some(fs) = f.gr_fs {
+                            crate::uvm_interface_ffi::queue_live_gpu_gr_fs(gpu_id, &fs);
+                        }
+                    }
+                }
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
                 // register transcript. It has no FECS or physical graphics engine to start.
                 #[cfg(nv_rs_edu_guest)]
@@ -6362,18 +6775,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                             f.is_gv100() && f.pci_device_id == 0x11e8_1234;
                     }
                 }
-                // If display is not fused off (NV_FUSE_STATUS_OPT_DISPLAY bit 0 == 0),
-                // configure live NVDisplay heads in modeset_ffi using the real `boot0`
-                // (not `words[0]`, which is `0x1373a0` JTAG).
-                if (words[1] & 1) == 0 {
+                // Only on the first confirmed unfused display read (never on ECC/GR retries
+                // when `display_fuse` was already stored), queue initial NVDisplay configuration
+                // lock-free so `modeset_ffi` applies it strictly under `nv_rs_rm_api_lock`.
+                if !had_display_fuse {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
-                    {
-                        let boot0 = (&*node)
-                            .gpus
-                            .gpu_id_of_minor(minor)
-                            .and_then(|id| (&mut *node).gpus.facts_mut(id))
-                            .map_or(0, |f| f.boot0);
-                        crate::modeset_ffi::configure_live_display(boot0, words[1]);
+                    if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
+                        if let Some(f) = (&*node).gpus.facts(gpu_id) {
+                            if let Some(df) = f.display_fuse {
+                                if df.display_present() {
+                                    crate::modeset_ffi::queue_live_display_config(
+                                        gpu_id, f.boot0, df.fuse,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 0

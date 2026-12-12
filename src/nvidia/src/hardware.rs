@@ -184,6 +184,22 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
     }
     CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == device)
 }
+/// Looks up the packaged product entry from packed PCI `(device<<16 | vendor)` and
+/// `(subdevice<<16 | subvendor)` words (`vendor == 0` is treated as NVIDIA `0x10de` for
+/// offline fixtures that only populate the device ID in the upper 16 bits).
+pub fn product_for_pci_words(
+    pci_device_id: u32,
+    pci_subsystem_id: u32,
+) -> Option<&'static Product> {
+    let vendor = (pci_device_id & 0xffff) as u16;
+    let device = (pci_device_id >> 16) as u16;
+    if device == 0 || (vendor != 0x10de && vendor != 0) {
+        return None;
+    }
+    let subvendor = (pci_subsystem_id & 0xffff) as u16;
+    let subdevice = (pci_subsystem_id >> 16) as u16;
+    product(device, subvendor, subdevice)
+}
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
 pub fn pci_admitted(
     class: u8,
