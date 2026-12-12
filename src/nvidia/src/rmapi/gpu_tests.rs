@@ -922,6 +922,19 @@ fn original_gpu_object_record() {
                 cached += usize::from(fields[0] == "C" && node.cache.len() > stored);
                 assert_eq!(result, if returned == 0 { 0 } else { -22 }, "{context}");
                 assert_eq!(reply, reply_expected, "{context}");
+                let mut params_expected = params_expected;
+                if fields[0] == "C"
+                    && word(&reply_expected, 0x1c) == 0
+                    && matches!(word(&request, 8), 0x202 | 0x205)
+                    && params_expected.len() > 4
+                {
+                    // IN_USE (bit 0 of the flags word) is `gpuIsInUse`, which the oracle replaces by a
+                    // per-GPU input that these cases leave at 0. The node derives it from the devices
+                    // it holds, so the bit is expected exactly when a device is bound to the GPU; every
+                    // other bit is still compared with the oracle.
+                    assert_eq!(params_expected[4] & 1, 0, "{context}");
+                    params_expected[4] |= u8::from(node.classes.any_device_on(0xb300, |_| true));
+                }
                 assert_eq!(
                     &params[..params_expected.len()],
                     &params_expected[..],
