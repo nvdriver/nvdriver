@@ -22593,7 +22593,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
     sub.facts().pcie_link_caps = Some(caps);
 
-    let indices: [(u32, u32); 10] = [
+    let indices: [(u32, u32); 11] = [
         (0x03, caps.gpu),
         (0x04, caps.root),
         (0x05, caps.gpu),
@@ -22604,6 +22604,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
         (0x0a, caps.root_ctrl_status),
         (0x16, caps.gpu),
         (0x17, caps.gpu_ctrl_status),
+        (0x2d, 0x0020_2000), // Max Gen3 (2), Current Gen1 (0), Cap Max Gen3 (2)
     ];
     let mut p = std::vec![0u8; 420];
     p[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
@@ -22614,4 +22615,13 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     for (i, &(idx, want)) in indices.iter().enumerate() {
         assert_eq!(word(&p, 8 + 8 * i), want, "bus_info_v2 idx {idx:#x}");
     }
+
+    // PCIEGENCLK (0x0020_0000) reports the live PCIe generation (1) instead of hardcoded Gen3.
+    let mut clk = std::vec![0u8; 1544];
+    clk[4..8].copy_from_slice(&1u32.to_le_bytes());
+    clk[12..16].copy_from_slice(&0x0020_0000u32.to_le_bytes());
+    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut clk), 0);
+    assert_eq!(word(&clk, 16), 1);
+    assert_eq!(word(&clk, 20), 1);
+    assert_eq!(word(&clk, 28), 1);
 }

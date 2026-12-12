@@ -3762,6 +3762,18 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     status::OK
 }
 
+/// Encodes `NV2080_CTRL_BUS_INFO_INDEX_PCIE_GEN_INFO` (`0x2d`) matching 580.178.04
+/// `_nv017456rm`: bits `[23:20]` = GPU max gen - 1, `[19:16]` = current gen - 1,
+/// `[15:12]` = GPU cap max gen - 1 (each nibble `0 = Gen1 .. 5 = Gen6`).
+fn pcie_gen_info_from_caps(caps: cpu_rm_info::LinkCaps) -> Option<u32> {
+    let gpu_max = caps.gpu & 0xf;
+    let cur = (caps.gpu_ctrl_status >> 16) & 0xf;
+    if !(1..=6).contains(&gpu_max) || !(1..=6).contains(&cur) {
+        return None;
+    }
+    Some(((gpu_max - 1) << 20) | ((cur - 1) << 16) | ((gpu_max - 1) << 12))
+}
+
 fn bus_info_lookup(
     gpu_id: u32,
     family: Option<ArchFamily>,
@@ -3786,10 +3798,12 @@ fn bus_info_lookup(
         | cpu_rm_info::BUS_INFO_INDEX_NONCOHERENT_DMA_FLAGS => {
             return cpu_rm_info::bus_info(idx, cpu_rm_info::LinkCaps::default());
         }
-        0xf => bus,          // BUS_NUMBER
-        0x10 => slot,        // DEVICE_NUMBER
-        0x2c => domain,      // DOMAIN_NUMBER
-        0x2d => 0x0022_2000, // PCIE_GEN_INFO
+        0xf => bus,     // BUS_NUMBER
+        0x10 => slot,   // DEVICE_NUMBER
+        0x2c => domain, // DOMAIN_NUMBER
+        0x2d => link_caps
+            .and_then(pcie_gen_info_from_caps)
+            .unwrap_or(0x0022_2000), // PCIE_GEN_INFO
         _ => return cpu_rm_info::bus_gart_info(idx, family),
     })
 }
@@ -11632,7 +11646,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0), // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07, 0x0008_3d60), // PWRCLK 540 MHz
                         0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00, 0x0000_0000), // NVDCLK
-                        0x0020_0000 => (0x0, 0x0000_0003, 0x00, 0x0000_0003), // PCIEGENCLK Gen3
+                        0x0020_0000 => {
+                            let pcie_gen = gpu
+                                .pcie_link_caps
+                                .and_then(|c| {
+                                    let g = (c.gpu_ctrl_status >> 16) & 0xf;
+                                    (1..=6).contains(&g).then_some(g)
+                                })
+                                .unwrap_or(3);
+                            (0x0, pcie_gen, 0x00, pcie_gen) // PCIEGENCLK
+                        }
                         _ => (0, 0, 0, 0),
                     };
                     put(params, base, flags);
