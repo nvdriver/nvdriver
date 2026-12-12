@@ -2763,6 +2763,9 @@ pub struct GpuFacts {
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
+    /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
+    /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
+    pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
     /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
@@ -3044,6 +3047,7 @@ impl GpuFacts {
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            vbios_volt_pwm: None,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
