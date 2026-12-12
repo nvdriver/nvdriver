@@ -2433,6 +2433,88 @@ mod retirement_tests {
             (Err(-16), Some(RuntimeRetirement { error: -16, .. }))
         ));
     }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pmgr_post_upload_order_prioritizes_power_copyout_when_required_else_fan() {
+        assert_eq!(
+            super::pmgr_post_upload_order(true),
+            super::PmgrPostUploadOrder::PowerThenFan
+        );
+        assert_eq!(
+            super::pmgr_post_upload_order(false),
+            super::PmgrPostUploadOrder::FanThenVolt
+        );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pmu_fan_cooling_safety_gate_exempts_passive_and_blocks_unloaded_sci_fan_boards() {
+        use nv_rs_core::gpu::gv100_pmu_tables::VbiosFanParseResult;
+
+        // Passive Tesla V100 (`ConfirmedPassive` or `ParseFailed` on non-active PCI ID):
+        // never requires PMU fan and never blocks P0 boost regardless of fan state.
+        let passive_ok = super::classify_vbios_fan_summary(
+            Some(VbiosFanParseResult::ConfirmedPassive),
+            false,
+            false,
+        );
+        assert_eq!(
+            passive_ok,
+            super::VbiosFanSummary {
+                has_active_fan: false,
+                requires_pmu_fan: false,
+            }
+        );
+        let passive_parse_fail =
+            super::classify_vbios_fan_summary(Some(VbiosFanParseResult::ParseFailed), false, false);
+        assert!(!passive_parse_fail.requires_pmu_fan);
+        for st in [
+            super::PmuFanState::NotLoaded,
+            super::PmuFanState::Loaded,
+            super::PmuFanState::LoadUncertain,
+        ] {
+            assert!(!super::pmu_fan_cooling_blocks_boost(false, st));
+        }
+
+        // Active-fan Quadro GV100 / TITAN V (`is_known_active_gv100 == true` or `SCI_FAN` cooler):
+        // requires PMU fan on Active, ParseFailed, or skipped capture; exempt only if VBIOS
+        // explicitly confirms passive (`ConfirmedPassive`).
+        let sci_active =
+            super::classify_vbios_fan_summary(Some(VbiosFanParseResult::Active), true, false);
+        assert!(sci_active.has_active_fan && sci_active.requires_pmu_fan);
+        let quadro_parse_fail =
+            super::classify_vbios_fan_summary(Some(VbiosFanParseResult::ParseFailed), false, true);
+        assert!(!quadro_parse_fail.has_active_fan && quadro_parse_fail.requires_pmu_fan);
+        let quadro_skip = super::classify_vbios_fan_summary(None, false, true);
+        assert!(!quadro_skip.has_active_fan && quadro_skip.requires_pmu_fan);
+        let quadro_confirmed_passive = super::classify_vbios_fan_summary(
+            Some(VbiosFanParseResult::ConfirmedPassive),
+            false,
+            true,
+        );
+        assert!(!quadro_confirmed_passive.requires_pmu_fan);
+        // Host-writable non-SCI_FAN active board (`!uses_sci_fan && !is_known_active_gv100`)
+        // does not require L2 PMU-owned SCI_FAN gate.
+        let non_sci_active =
+            super::classify_vbios_fan_summary(Some(VbiosFanParseResult::Active), false, false);
+        assert!(non_sci_active.has_active_fan && !non_sci_active.requires_pmu_fan);
+
+        // When PMU fan is required, ONLY confirmed `Loaded` permits P0 boost / VOLT raise;
+        // both `NotLoaded` and `LoadUncertain` fail closed to safe boot defaults.
+        assert!(super::pmu_fan_cooling_blocks_boost(
+            true,
+            super::PmuFanState::NotLoaded
+        ));
+        assert!(super::pmu_fan_cooling_blocks_boost(
+            true,
+            super::PmuFanState::LoadUncertain
+        ));
+        assert!(!super::pmu_fan_cooling_blocks_boost(
+            true,
+            super::PmuFanState::Loaded
+        ));
+    }
 }
 
 /// PMU InitLocked as far as it touches the device (`_nv051858rm`): the
@@ -3190,15 +3272,17 @@ fn run_runtime_engines(
                                     pending_pmu_volt.as_ref(),
                                     &mut p0_baseline,
                                 );
+                                let p0_boost_blocked =
+                                    p0_phase3_blocked || startup.p0_fan_cooling_blocked;
                                 let mut p0_touched = io.registers.retained_gv100_p0().is_some();
                                 let mut p0_restore = None;
-                                let mut boost_dirty = p0_touched && !p0_phase3_blocked;
+                                let mut boost_dirty = p0_touched && !p0_boost_blocked;
                                 // Keep `applied_gpc_ndiv` at 0 if initial boost failed so the
                                 // 1 Hz tick retries once VID0_PWM becomes readable.
                                 let mut applied_gpc_ndiv = {
                                     let mut ctx = InitialP0BoostCtx {
                                         has_pending_volt: pending_pmu_volt.is_some(),
-                                        p0_phase3_blocked,
+                                        p0_boost_blocked,
                                         gpc_clamp_notice: &mut gpc_clamp_notice,
                                         p0_baseline: &mut p0_baseline,
                                         p0_touched: &mut p0_touched,
@@ -3398,7 +3482,7 @@ fn run_runtime_engines(
                                             boost_active,
                                             boost_dirty,
                                             |ndiv| {
-                                                if p0_phase3_blocked
+                                                if p0_boost_blocked
                                                     || !regs.reserve_gv100_recovery_slot()
                                                 {
                                                     return None;
@@ -3683,7 +3767,7 @@ fn run_runtime_engines(
                                     // the live clock `cur_gpc_ndiv`, never the retune baseline
                                     // `applied_gpc_ndiv` (#367). Only run once an initial P0
                                     // boost has captured a teardown restore snapshot.
-                                    if p0_restore.is_some() {
+                                    if !p0_boost_blocked && p0_restore.is_some() {
                                         let mut idle_applied: Option<(pmu_pmgr::IdlePstateMode, u16, u32)> = None;
                                         let mut idle_failed = false;
                                         let mut idle_state_copy = p0_restore;
@@ -4233,7 +4317,7 @@ fn run_runtime_engines(
                                                 })
                                             },
                                         );
-                                        if !p0_phase3_blocked
+                                        if !p0_boost_blocked
                                             && pl_gpc != live_gpc
                                             && pl_gpc > 0
                                             && regs.reserve_gv100_recovery_slot()
@@ -4931,7 +5015,7 @@ fn retry_pending_idle_volt_drop(
 #[cfg(not(nv_rs_edu_guest))]
 struct InitialP0BoostCtx<'a> {
     has_pending_volt: bool,
-    p0_phase3_blocked: bool,
+    p0_boost_blocked: bool,
     gpc_clamp_notice: &'a mut nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice,
     p0_baseline: &'a mut Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
     p0_touched: &'a mut bool,
@@ -4956,7 +5040,7 @@ fn runtime_gv100_initial_p0_boost(
         0,
         false,
         |ndiv| {
-            if ctx.p0_phase3_blocked || !registers.reserve_gv100_recovery_slot() {
+            if ctx.p0_boost_blocked || !registers.reserve_gv100_recovery_slot() {
                 return None;
             }
             if !ensure_boost_p0_baseline(registers, ctx.p0_baseline, ctx.has_pending_volt) {
@@ -5381,9 +5465,43 @@ fn init_empty_vbios_fan_config(
     }
 }
 
+/// Summary returned by [`publish_vbios_fan_tables`] for PMU `RM_PMU_UNIT_FAN` bring-up and the
+/// active-fan cooling safety gate.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VbiosFanSummary {
+    /// Active VBIOS Fan Cooler + Fan Policy tables (`0x58`/`0x5c`) were decoded and published.
+    has_active_fan: bool,
+    /// Board depends on PMU-owned `SCI_FAN` closed-loop blower control (an active cooler bound to
+    /// `SCI_FAN`, or a known active-fan GV100 SKU `10de:1dba`/`10de:1d81` whose VBIOS did not
+    /// explicitly confirm passive). Passive boards (e.g. Tesla V100) always keep this `false`.
+    requires_pmu_fan: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn classify_vbios_fan_summary(
+    parsed: Option<gv100_pmu_tables::VbiosFanParseResult>,
+    uses_sci_fan: bool,
+    is_known_active_gv100: bool,
+) -> VbiosFanSummary {
+    match parsed {
+        Some(gv100_pmu_tables::VbiosFanParseResult::Active) => VbiosFanSummary {
+            has_active_fan: true,
+            requires_pmu_fan: uses_sci_fan || is_known_active_gv100,
+        },
+        Some(gv100_pmu_tables::VbiosFanParseResult::ConfirmedPassive) => VbiosFanSummary {
+            has_active_fan: false,
+            requires_pmu_fan: false,
+        },
+        Some(gv100_pmu_tables::VbiosFanParseResult::ParseFailed) | None => VbiosFanSummary {
+            has_active_fan: false,
+            requires_pmu_fan: is_known_active_gv100,
+        },
+    }
+}
+
 /// Extracts VBIOS Fan Cooler/Policy tables (`0x58`/`0x5c`) into `rmapi_node` in an isolated
-/// stack frame so `Start::run` stays well within the 1,024 B budget. Returns `true` iff active
-/// VBIOS fan tables were decoded and published.
+/// stack frame so `Start::run` stays well within the 1,024 B budget.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn publish_vbios_fan_tables(
@@ -5391,7 +5509,7 @@ fn publish_vbios_fan_tables(
     pwr_gpu_id: u32,
     captured_present: bool,
     vb: Option<&gv100_pmu_tables::Vbios<'_>>,
-) -> bool {
+) -> VbiosFanSummary {
     let mut fan_cfg_slot =
         core::mem::MaybeUninit::<nv_rs_core::gpu::fan_cooler::VbiosFanConfig>::uninit();
     let fan_cfg = init_empty_vbios_fan_config(&mut fan_cfg_slot);
@@ -5405,31 +5523,35 @@ fn publish_vbios_fan_tables(
         }
         None => None,
     };
+    let boot0 = io.registers.read32(0).unwrap_or(0);
+    let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
+    let is_known_active_gv100 =
+        nv_rs_core::gpu::fan_cooler::FanCoolerState::is_active_gv100_pci_id(boot0, xve_id);
+    let mut uses_sci_fan = false;
     match parsed {
         Some(gv100_pmu_tables::VbiosFanParseResult::Active) => {
             fan_cfg.resolve_pwm_sources_from_gpio(io.registers);
+            uses_sci_fan = fan_cfg.uses_pmu_owned_sci_fan();
             crate::rmapi_node::set_gpu_vbios_fan_config(
                 pwr_gpu_id,
                 crate::rmapi_node::VbiosFanUpdate::Active(fan_cfg),
             );
-            true
         }
         Some(gv100_pmu_tables::VbiosFanParseResult::ConfirmedPassive) => {
             crate::rmapi_node::set_gpu_vbios_fan_config(
                 pwr_gpu_id,
                 crate::rmapi_node::VbiosFanUpdate::ConfirmedPassive,
             );
-            false
         }
         Some(gv100_pmu_tables::VbiosFanParseResult::ParseFailed) => {
             crate::rmapi_node::set_gpu_vbios_fan_config(
                 pwr_gpu_id,
                 crate::rmapi_node::VbiosFanUpdate::ParseFailed,
             );
-            false
         }
-        None => false,
+        None => {}
     }
+    classify_vbios_fan_summary(parsed, uses_sci_fan, is_known_active_gv100)
 }
 
 /// Restores GV100 P0 NAFLL clocks, derived LDIVs, and `VID0_PWM` on runtime teardown,
@@ -7102,6 +7224,39 @@ enum PmuFanState {
     LoadUncertain = 2,
 }
 
+/// Active-fan cooling safety gate: on boards dependent on PMU-owned `SCI_FAN` closed-loop
+/// blower control, refuse LOGIC rail raises and P0 clock boosts above safe boot defaults
+/// whenever `FAN_LOAD(1)` is not confirmed `Loaded`. Passive boards (`!requires_pmu_fan`,
+/// e.g. Tesla V100) remain completely exempt.
+#[cfg(not(nv_rs_edu_guest))]
+const fn pmu_fan_cooling_blocks_boost(requires_pmu_fan: bool, state: PmuFanState) -> bool {
+    requires_pmu_fan && !matches!(state, PmuFanState::Loaded)
+}
+
+/// Ordering after `GROUPS[0..9]` (`pmu_upload_perf_pmgr_groups`) complete:
+/// - When PMU board-power polling is required (`want_pmu_power`, i.e. no BAR0 INA3221 or
+///   `v100_pmu_power=1`), run `pmu_run_power_copy_outs` BEFORE optional fan setup so fan
+///   rejections/timeouts cannot prevent initial `status_shape` arming (automatic VBIOS VOLT
+///   is already disabled when `want_pmu_power` is true).
+/// - On INA3221 boards (`!want_pmu_power`), run `PMGR`/`GPIO`/`THERM` prereqs and
+///   `FAN_LOAD(1)` BEFORE optional automatic VBIOS VOLT so an automatic VOLT timeout cannot
+///   block active blower activation.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PmgrPostUploadOrder {
+    PowerThenFan,
+    FanThenVolt,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn pmgr_post_upload_order(want_pmu_power: bool) -> PmgrPostUploadOrder {
+    if want_pmu_power {
+        PmgrPostUploadOrder::PowerThenFan
+    } else {
+        PmgrPostUploadOrder::FanThenVolt
+    }
+}
+
 /// Executes `RM_PMU_RPC_ID_FAN_LOAD` (`bLoad = load`, `unit = 0x12, func = 0x01`, scratch = 0)
 /// and logs Stage 11 `(step, status, cpuctl)`, capturing ICD registers only when a valid
 /// `CPUCTL` read confirms a PMU halt. The RPC acknowledgement is tracked independently of the
@@ -7225,7 +7380,8 @@ fn pmu_fan_preflight_ready(
 /// run their VBIOS closed-loop blower curve inside the PMU (`_nv027073rm` `[D]`).
 ///
 /// Stage 11 log steps (`nv_rs_pmu_power_log`): 1 dry-run validate / GPIO prereq failed,
-/// 2 `FAN_COOLER` SET, 3 `FAN_POLICY` SET, 4 `FAN_LOAD(1)`, 5 `FAN_LOAD(0)` teardown.
+/// 2 `FAN_COOLER` SET, 3 `FAN_POLICY` SET, 4 `FAN_LOAD(1)`, 5 `FAN_LOAD(0)` teardown,
+/// 6 active-fan cooling safety gate blocked P0 boost / VOLT raise (`0x8000_005a`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_upload_and_load_fan(
@@ -7422,6 +7578,7 @@ struct Gv100PmuStartup {
     volt_raised: bool,
     volt_changed_this_session: bool,
     p0_phase3_blocked: bool,
+    p0_fan_cooling_blocked: bool,
     live_volt_uv: Option<u32>,
     pmu_volt_loaded_rail: Option<u8>,
     pmu_fan_state: PmuFanState,
@@ -7445,6 +7602,7 @@ impl Gv100PmuStartup {
             volt_raised: false,
             volt_changed_this_session: false,
             p0_phase3_blocked: false,
+            p0_fan_cooling_blocked: false,
             live_volt_uv: None,
             pmu_volt_loaded_rail: None,
             pmu_fan_state: PmuFanState::NotLoaded,
@@ -7598,6 +7756,39 @@ fn runtime_pmu_volt_apply_and_retain(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct StartupVoltProgress {
+    pending_pmu_volt: Option<crate::gpu::PendingPmuVoltRestore>,
+    pmu_volt_loaded: Option<LoadedPmuVolt>,
+    volt_raised: bool,
+    volt_changed_this_session: bool,
+    verified_volt_uv: Option<u32>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_startup_volt_target(
+    io: &mut PmuIo<'_, '_>,
+    spec: &VoltApplySpec<'_>,
+    req_volt_uv: u32,
+    progress: &mut StartupVoltProgress,
+    pre_volt_p0_baseline: &mut Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+) {
+    if let Some((outcome, loaded_rail)) = runtime_pmu_volt_apply_and_retain(
+        io,
+        spec,
+        req_volt_uv,
+        &mut progress.pending_pmu_volt,
+        &mut progress.pmu_volt_loaded,
+        pre_volt_p0_baseline,
+    ) {
+        progress.pmu_volt_loaded = loaded_rail;
+        progress.volt_raised = outcome.raised;
+        progress.volt_changed_this_session = outcome.volt_ambig_or_changed;
+        progress.verified_volt_uv = outcome.verified_uv;
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_gv100_vbios_and_pmu_setup(
     io: &mut PmuIo<'_, '_>,
@@ -7620,7 +7811,8 @@ fn runtime_gv100_vbios_and_pmu_setup(
     // Publish VBIOS PWR_POLICY TGP limits, Fan Cooler/Policy tables, and parse VBIOS V/F
     // profile before `captured` is dropped.
     publish_vbios_power_tables(io, gpu_id, vb.as_ref());
-    let has_fan = publish_vbios_fan_tables(io, gpu_id, captured.is_some(), vb.as_ref());
+    let fan_summary = publish_vbios_fan_tables(io, gpu_id, captured.is_some(), vb.as_ref());
+    let has_fan = fan_summary.has_active_fan;
     let vbios_vf = vb
         .as_ref()
         .and_then(gv100_pmu_tables::extract_vbios_vf_profile);
@@ -7678,7 +7870,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
         |rec| Some(rec.saved),
     );
 
-    let mut pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
+    let pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
     let mut pmu_volt_loaded: Option<LoadedPmuVolt> = None;
     // Resolve any unfinished Phase 3 clock-recovery record BEFORE selecting or applying a
     // startup voltage raise: once Phase 3 succeeds, refresh the baseline and resume normal
@@ -7763,9 +7955,13 @@ fn runtime_gv100_vbios_and_pmu_setup(
     let want_volt = target_volt_uv.is_some() || need_volt_load_only;
 
     let mut pmu_fan_state = PmuFanState::NotLoaded;
-    let mut volt_raised = false;
-    let mut volt_changed_this_session = false;
-    let mut verified_volt_uv = None;
+    let mut volt_prog = StartupVoltProgress {
+        pending_pmu_volt,
+        pmu_volt_loaded,
+        volt_raised: false,
+        volt_changed_this_session: false,
+        verified_volt_uv: None,
+    };
 
     // Fail-closed design invariant (VOLT startup & teardown):
     // All PMU RPCs share one FBQ transport. Once that transport latches failed during
@@ -7777,34 +7973,35 @@ fn runtime_gv100_vbios_and_pmu_setup(
     // setup and never suppresses `need_vbios_volt` for a VBIOS-driven target.
     let independent_volt =
         startup_uses_independent_volt(want_volt, override_uv, need_volt_load_only, volt_cfg.is_some());
+    // Mandatory pending-rollback loads (`need_volt_load_only`) always run early even on active-fan
+    // boards because they only enable teardown voltage restoration. Any actual voltage raise on a
+    // PMU-fan-dependent `SCI_FAN` board waits until after `FAN_LOAD(1)` confirms `Loaded`.
+    let run_early_independent_volt =
+        independent_volt && (!fan_summary.requires_pmu_fan || need_volt_load_only);
+    let defer_independent_volt_after_fan =
+        independent_volt && fan_summary.requires_pmu_fan && !need_volt_load_only;
     let saved_budget = *field!(io, budget);
     if want_pmu_power || want_volt || has_fan {
         *field!(io, budget) = None;
-        // Run explicit `v100_p0_volt_uv` overrides, mandatory pending-rollback loads, and
-        // `vbios_vf`-only automatic V/F on the self-contained single-rail VOLT path BEFORE
-        // optional PERF/PMGR group uploads and the 3-second `pmu_run_power_copy_outs` poll,
-        // so an optional PMGR upload or copy-out timeout cannot latch the shared FBQ transport
-        // failed and skip voltage initialization.
-        if independent_volt {
+        // Run explicit `v100_p0_volt_uv` overrides (on boards not gated by PMU `SCI_FAN`),
+        // mandatory pending-rollback loads, and `vbios_vf`-only automatic V/F on the
+        // self-contained single-rail VOLT path BEFORE optional PERF/PMGR group uploads and the
+        // 3-second `pmu_run_power_copy_outs` poll, so an optional PMGR upload or copy-out timeout
+        // cannot latch the shared FBQ transport failed and skip voltage initialization.
+        if run_early_independent_volt {
             if let Some(req_volt_uv) = target_volt_uv {
-                if let Some((outcome, loaded_rail)) = runtime_pmu_volt_apply_and_retain(
+                apply_startup_volt_target(
                     io,
                     &single_rail_spec,
                     req_volt_uv,
-                    &mut pending_pmu_volt,
-                    &mut pmu_volt_loaded,
+                    &mut volt_prog,
                     pre_volt_p0_baseline,
-                ) {
-                    pmu_volt_loaded = loaded_rail;
-                    volt_raised = outcome.raised;
-                    volt_changed_this_session = outcome.volt_ambig_or_changed;
-                    verified_volt_uv = outcome.verified_uv;
-                }
+                );
             } else if need_volt_load_only {
-                let floor = pending_pmu_volt.map(|p| p.target_uv);
+                let floor = volt_prog.pending_pmu_volt.map(|p| p.target_uv);
                 let (load_st, _, _, active_rail) =
                     runtime_pmu_volt_load(io, None, volt_cfg, volt_bounds, floor, false);
-                pmu_volt_loaded = (load_st == 0).then_some(active_rail);
+                volt_prog.pmu_volt_loaded = (load_st == 0).then_some(active_rail);
             }
         }
         let need_vbios_volt = want_volt && !independent_volt;
@@ -7823,14 +8020,26 @@ fn runtime_gv100_vbios_and_pmu_setup(
                         && pmu_fan_preflight_ready(io, gpu_id, vb_ref, pwr_ch_mask.unwrap_or(0));
                     if want_pmu_power || need_vbios_volt || want_fan {
                         let pmgr_upload = pmu_upload_perf_pmgr_groups(io, gpu_id, vb_ref);
-                        let transport_failed_pre = field!(io, transport).has_failed();
                         let pmgr_uploaded = matches!(pmgr_upload, PmgrGroupUpload::Uploaded(_, _));
-                        // Active closed-loop blower control (`RM_PMU_UNIT_FAN`) is
-                        // thermal-safety-critical on Level-2 PMU-locked `SCI_FAN` boards (Quadro
-                        // GV100 / TITAN V): run `PMGR`/`GPIO`/`THERM` prereqs and `FAN_LOAD(1)`
-                        // BEFORE optional automatic VOLT scaling and the 3-second
-                        // `pmu_run_power_copy_outs` poll so neither an automatic VOLT timeout nor
-                        // a copy-out timeout can prevent active blower setup.
+                        let post_order = pmgr_post_upload_order(want_pmu_power);
+                        if post_order == PmgrPostUploadOrder::PowerThenFan {
+                            // Boards without BAR0 INA3221 (or forced `v100_pmu_power=1`): arm
+                            // `status_shape` and capture initial board power BEFORE optional fan
+                            // setup so a fan rejection or timeout cannot skip power copy-outs.
+                            let (done, mw) = match pmgr_upload {
+                                PmgrGroupUpload::Uploaded(mask, count)
+                                    if !field!(io, transport).has_failed() =>
+                                {
+                                    pmu_run_power_copy_outs(io, gpu_id, mask, count)
+                                }
+                                _ => (0, 0),
+                            };
+                            unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
+                        }
+                        let transport_failed_pre = field!(io, transport).has_failed();
+                        // On active-fan INA3221 boards (`FanThenVolt`), run `PMGR`/`GPIO`/`THERM`
+                        // prereqs and `FAN_LOAD(1)` BEFORE optional automatic VOLT scaling so an
+                        // automatic VOLT timeout cannot prevent closed-loop blower activation.
                         let prereqs = if (need_vbios_volt || want_fan)
                             && pmgr_uploaded
                             && !transport_failed_pre
@@ -7852,11 +8061,15 @@ fn runtime_gv100_vbios_and_pmu_setup(
                                 );
                             }
                         }
-                        // Fail-safe fallback boundary: if `FAN_LOAD(1)` is rejected or a prior
-                        // transport failure prevents fan load, keep GPU open alive on VBIOS boot
-                        // blower PWM + BAR0 silicon thermal throttling + host `SCI_FAN` control
-                        // rather than bricking open.
-                        if need_vbios_volt {
+                        // Active-fan cooling safety gate: on PMU-owned `SCI_FAN` boards, if
+                        // `FAN_LOAD(1)` did not confirm `Loaded`, keep GPU open alive on VBIOS
+                        // boot blower PWM + BAR0 silicon thermal throttling, but refuse to raise
+                        // LOGIC voltage or boost P0 clocks above safe boot defaults.
+                        let fan_blocks_volt = pmu_fan_cooling_blocks_boost(
+                            fan_summary.requires_pmu_fan,
+                            pmu_fan_state,
+                        );
+                        if need_vbios_volt && !fan_blocks_volt {
                             let volt_vb = match pmgr_upload {
                                 PmgrGroupUpload::Uploaded(_, _)
                                     if !field!(io, transport).has_failed() =>
@@ -7895,34 +8108,15 @@ fn runtime_gv100_vbios_and_pmu_setup(
                                         volt_cfg,
                                         volt_bounds,
                                     };
-                                    if let Some((outcome, loaded_rail)) =
-                                        runtime_pmu_volt_apply_and_retain(
-                                            io,
-                                            &vbios_spec,
-                                            req_volt_uv,
-                                            &mut pending_pmu_volt,
-                                            &mut pmu_volt_loaded,
-                                            pre_volt_p0_baseline,
-                                        )
-                                    {
-                                        pmu_volt_loaded = loaded_rail;
-                                        volt_raised = outcome.raised;
-                                        volt_changed_this_session = outcome.volt_ambig_or_changed;
-                                        verified_volt_uv = outcome.verified_uv;
-                                    }
+                                    apply_startup_volt_target(
+                                        io,
+                                        &vbios_spec,
+                                        req_volt_uv,
+                                        &mut volt_prog,
+                                        pre_volt_p0_baseline,
+                                    );
                                 }
                             }
-                        }
-                        if want_pmu_power {
-                            let (done, mw) = match pmgr_upload {
-                                PmgrGroupUpload::Uploaded(mask, count)
-                                    if !field!(io, transport).has_failed() =>
-                                {
-                                    pmu_run_power_copy_outs(io, gpu_id, mask, count)
-                                }
-                                _ => (0, 0),
-                            };
-                            unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
                         }
                     }
                 } else if want_pmu_power {
@@ -7945,7 +8139,33 @@ fn runtime_gv100_vbios_and_pmu_setup(
                 }
             }
         }
+        if defer_independent_volt_after_fan
+            && !pmu_fan_cooling_blocks_boost(fan_summary.requires_pmu_fan, pmu_fan_state)
+            && !field!(io, transport).has_failed()
+        {
+            if let Some(req_volt_uv) = target_volt_uv {
+                apply_startup_volt_target(
+                    io,
+                    &single_rail_spec,
+                    req_volt_uv,
+                    &mut volt_prog,
+                    pre_volt_p0_baseline,
+                );
+            }
+        }
         *field!(io, budget) = saved_budget;
+    }
+    let StartupVoltProgress {
+        pending_pmu_volt,
+        pmu_volt_loaded,
+        volt_raised,
+        volt_changed_this_session,
+        verified_volt_uv,
+    } = volt_prog;
+    let p0_fan_cooling_blocked =
+        pmu_fan_cooling_blocks_boost(fan_summary.requires_pmu_fan, pmu_fan_state);
+    if p0_fan_cooling_blocked {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, 6, 0x8000_005a, pmu_fan_state as u32) };
     }
 
     // Derive a concrete voltage-backed GPC NDIV ceiling from the post-scaling live rail so
@@ -8001,6 +8221,7 @@ fn runtime_gv100_vbios_and_pmu_setup(
         volt_raised,
         volt_changed_this_session,
         p0_phase3_blocked,
+        p0_fan_cooling_blocked,
         live_volt_uv,
         pmu_volt_loaded_rail,
         pmu_fan_state,

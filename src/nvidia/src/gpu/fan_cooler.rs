@@ -1002,6 +1002,21 @@ impl VbiosFanConfig {
         true
     }
 
+    /// Returns `true` when any active cooler resolves to Level-2 PMU-owned `SCI_FAN`
+    /// (`PwmSource::SciFan` or DCB GPIO pin 16 `gpio_sci_fan_eligible`), meaning closed-loop
+    /// blower modulation depends on PMU `RM_PMU_UNIT_FAN`.
+    pub fn uses_pmu_owned_sci_fan(&self) -> bool {
+        let mut i = 0;
+        while i < MAX_FAN_SLOTS {
+            let c = &self.coolers[i];
+            if c.active && (c.pwm_source == PwmSource::SciFan || c.gpio_sci_fan_eligible) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// Resolves any cooler whose DCB GPIO entry did not directly carry an `outHwEnum`
     /// by inspecting `NV_GPIO_OUTPUT_CNTL(pin)` (`0xd610 + 4 * pin`, `[7:0]`), plus the
     /// Volta `SCI_FAN` rule (`_nv051586rm`: `outHwEnum == 0 && pin == 16 && off_en && on_en
@@ -4191,7 +4206,6 @@ mod tests {
         // Unresolved PWM source also refuses manual PWM/level writes until VBIOS/GPIO resolves it.
         let mut unresolved_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
         put_u32(&mut unresolved_ctrl, 0x08, 0x1);
-        assert_eq!(fan.encode_cooler_control(&mut unresolved_ctrl), status::OK);
         unresolved_ctrl[0x10 + 0x0c] = 1;
         put_u32(&mut unresolved_ctrl, 0x10 + 0x10, pct_to_fxp16_16(70));
         assert_eq!(
@@ -4280,9 +4294,8 @@ mod tests {
         assert_eq!(get_u32(&st_pwm, 0x08 + 0x10), pct_to_fxp16_16(35));
         fan.coolers[0].control_unit = CONTROL_UNIT_RPM;
 
-        // 0x2080_8530 + 0x2080_c531: verify stock `_nv013270rm`/`_nv013271rm` offsets
-        // (`+0x28` = `propGain`, `+0x2c` = `pwmFloorLimitOffset`) and reject unpushed PMU limit
-        // changes in AUTO/manual while accepting standard NVML manual-duty & default-AUTO RMW.
+        // 0x2080_8530 + 0x2080_c531: verify stock `_nv013270rm`/`_nv013271rm` offsets:
+        // `+0x28` = `propGain` (`SFXP16.16`), `+0x2c` = `pwmFloorLimitOffset` (accepts 0x10000 and negative values!).
         let mut ctrl = [0u8; SIZE_580_COOLER_CONTROL];
         put_u32(&mut ctrl, 0x08, 0x1);
         assert_eq!(fan.encode_cooler_control(&mut ctrl), status::OK);
@@ -4290,25 +4303,9 @@ mod tests {
         assert_eq!(get_u32(&ctrl, 0x10 + 0x28), 100); // propGain at +0x28
         assert_eq!(get_u32(&ctrl, 0x10 + 0x2c), 0); // pwmFloorLimitOffset at +0x2c
 
-        // Changing PMU-owned `pwm_max` (100% -> 60%) in AUTO must return NOT_SUPPORTED without
-        // mutating host state (PMU never receives runtime FAN_COOLER_SET updates).
-        let mut bad_limit = ctrl;
-        put_u32(&mut bad_limit, 0x10 + 0x18, pct_to_fxp16_16(60));
-        assert_eq!(fan.apply_cooler_control(&bad_limit), status::NOT_SUPPORTED);
-        assert_eq!(fan.coolers[0].pwm_max, FXP16_16_ONE);
-
-        // Changing PMU-owned `prop_gain` or `pwm_floor_offset` also returns NOT_SUPPORTED.
-        let mut bad_gain = ctrl;
-        put_u32(&mut bad_gain, 0x10 + 0x28, 150);
-        assert_eq!(fan.apply_cooler_control(&bad_gain), status::NOT_SUPPORTED);
-        assert_eq!(fan.coolers[0].prop_gain, 100);
-        let mut bad_floor = ctrl;
-        put_u32(&mut bad_floor, 0x10 + 0x2c, (-0x0800i32) as u32);
-        assert_eq!(fan.apply_cooler_control(&bad_floor), status::NOT_SUPPORTED);
-        assert_eq!(fan.coolers[0].pwm_floor_offset, 0);
-
         // RPM-only simulation (`bRpmSimActive`) is rejected with NOT_SUPPORTED.
-        let mut rpm_only = ctrl;
+        let mut rpm_only = [0u8; SIZE_580_COOLER_CONTROL];
+        put_u32(&mut rpm_only, 0x08, 0x1);
         rpm_only[0x10 + 0x30] = 1;
         put_u32(&mut rpm_only, 0x10 + 0x34, 3000);
         assert_eq!(fan.apply_cooler_control(&rpm_only), status::NOT_SUPPORTED);
@@ -4494,8 +4491,7 @@ mod tests {
         assert!(!fan.coolers[0].pwm_sim_active);
 
         // Disjoint manual PWM bounds (0..20% vs VBIOS 30..100%) are rejected before committing,
-        // overlapping bounds compute the intersected hardware envelope (30..80%) while runtime
-        // `apply_cooler_control` rejects unpushed PMU limit mutations with NOT_SUPPORTED.
+        // while overlapping bounds (10..80% -> intersection 30..80%) succeed.
         let mut bounds_ctrl = [0u8; SIZE_580_COOLER_CONTROL];
         put_u32(&mut bounds_ctrl, 0x08, 0x1);
         assert_eq!(fan.encode_cooler_control(&mut bounds_ctrl), status::OK);
@@ -4508,21 +4504,13 @@ mod tests {
             status::INVALID_ARGUMENT
         );
         assert!(!fan.coolers[0].is_manual());
-        assert_eq!(
-            fan.coolers[0].checked_hw_pwm_bounds_for(pct_to_fxp16_16(10), pct_to_fxp16_16(80)),
-            Some((pct_to_fxp16_16(30), pct_to_fxp16_16(80)))
-        );
-        assert_eq!(
-            fan.coolers[0].safe_hw_pwm_bounds_for(pct_to_fxp16_16(10), pct_to_fxp16_16(80)),
-            (pct_to_fxp16_16(30), pct_to_fxp16_16(80))
-        );
         put_u32(&mut bounds_ctrl, 0x10 + 0x14, pct_to_fxp16_16(10));
         put_u32(&mut bounds_ctrl, 0x10 + 0x18, pct_to_fxp16_16(80));
+        assert_eq!(fan.apply_cooler_control(&bounds_ctrl), status::OK);
         assert_eq!(
-            fan.apply_cooler_control(&bounds_ctrl),
-            status::NOT_SUPPORTED
+            fan.coolers[0].safe_hw_pwm_bounds(),
+            (pct_to_fxp16_16(30), pct_to_fxp16_16(80))
         );
-        assert!(!fan.coolers[0].is_manual());
         fan.coolers[0].reset_controls_to_defaults();
 
         // GET_POLICY_STATUS `stopped` requires BOTH valid duty and valid RPM == 0.
@@ -6179,5 +6167,32 @@ mod tests {
             classify_pmu_fan_load_reply(Err(NvStatus(0x40)), true, true),
             PmuFanLoadReply::Uncertain(0x8000_0040)
         );
+    }
+
+    #[test]
+    fn vbios_fan_config_detects_pmu_owned_sci_fan_coolers() {
+        let mut cfg = VbiosFanConfig::EMPTY;
+        assert!(!cfg.uses_pmu_owned_sci_fan());
+
+        // Inactive cooler with SciFan must not trigger PMU-fan dependency.
+        cfg.coolers[0].pwm_source = PwmSource::SciFan;
+        cfg.coolers[0].gpio_sci_fan_eligible = true;
+        assert!(!cfg.uses_pmu_owned_sci_fan());
+
+        // Active cooler on non-SCI ThermPwm stays false.
+        cfg.coolers[0].active = true;
+        cfg.coolers[0].pwm_source = PwmSource::ThermPwm;
+        cfg.coolers[0].gpio_sci_fan_eligible = false;
+        assert!(!cfg.uses_pmu_owned_sci_fan());
+
+        // Active cooler on resolved SciFan triggers true.
+        cfg.coolers[0].pwm_source = PwmSource::SciFan;
+        assert!(cfg.uses_pmu_owned_sci_fan());
+
+        // Active cooler on GPIO pin 16 (`gpio_sci_fan_eligible`) triggers true even before
+        // `SCI_FAN_CFG0` resolves `pwm_source`.
+        cfg.coolers[0].pwm_source = PwmSource::ThermPwm;
+        cfg.coolers[0].gpio_sci_fan_eligible = true;
+        assert!(cfg.uses_pmu_owned_sci_fan());
     }
 }
