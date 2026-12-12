@@ -171,6 +171,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    struct mutex pramin;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -185,6 +186,7 @@ struct nv_rs_pci {
     bool dma_module_pin;
     bool devinit_dma_retained;
     bool removed_dma_drained;
+    bool pf_reset;
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
@@ -264,6 +266,14 @@ struct device *nv_rs_pci_device(struct nv_rs_pci *p)
 void *nv_rs_pci_pdev(struct nv_rs_pci *p)
 {
     return p ? (void *)p->pdev : NULL;
+}
+bool nv_rs_pci_is_disconnected(struct nv_rs_pci *p)
+{
+    return pci_dev_is_disconnected(p->pdev);
+}
+bool nv_rs_pci_channel_online(struct nv_rs_pci *p)
+{
+    return !pci_channel_offline(p->pdev);
 }
 bool nv_rs_pci_is_removed(struct nv_rs_pci *p)
 {
@@ -548,39 +558,69 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
 }
-/* Probe holds the device lock and the PCI core has resumed the function.
- * Give an earlier binding its drain opportunity before taking BAR0 or
- * changing the device's resources. Its worker still owns DMA teardown. */
-static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+/* References the earlier binding of pdev that still retains DMA into *old, or
+ * leaves it NULL without one; -EAGAIN while its last reference goes. */
+static int nv_rs_pci_get_retained(struct pci_dev *pdev, struct nv_rs_pci **old)
 {
-    struct nv_rs_pci *old;
     int error = 0;
 
     mutex_lock(&retained_lock);
-    for (old = retained_pci; old; old = old->next_retained) {
-        if (old->pdev == pdev) {
-            if (!nv_rs_pci_get(old)) {
-                mutex_unlock(&retained_lock);
-                return -EAGAIN;
-            }
-            break;
-        }
-    }
+    for (*old = retained_pci; *old && (*old)->pdev != pdev; *old = (*old)->next_retained)
+        ;
+    if (*old && !nv_rs_pci_get(*old))
+        error = -EAGAIN;
     mutex_unlock(&retained_lock);
-    if (!old)
-        return 0;
+    return error;
+}
 
-    mutex_lock(&old->access);
+/* Probe holds the device lock and the PCI core has resumed the function, so
+ * the removed binding's DMA drains here, where its unbound worker cannot take
+ * that lock. Its worker still owns DMA teardown. */
+static int nv_rs_pci_drain_retained_locked(struct nv_rs_pci *old)
+{
+    int error;
+
     if (!old->removed)
-        error = -EBUSY;
-    else if (!old->removed_dma_drained && !pci_dev_is_disconnected(pdev)) {
-        error = nv_rs_pci_quiesce_dma_locked(old);
-        if (!error)
-            WRITE_ONCE(old->removed_dma_drained, true);
-    }
+        return -EBUSY;
+    if (old->removed_dma_drained || pci_dev_is_disconnected(old->pdev))
+        return 0;
+    error = nv_rs_pci_quiesce_dma_locked(old);
+    if (!error)
+        WRITE_ONCE(old->removed_dma_drained, true);
+    return error;
+}
+
+/* Returns 1 when an earlier binding exists and drained, 0 without one. */
+static int nv_rs_pci_drain_earlier_binding(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *old;
+    int error = nv_rs_pci_get_retained(pdev, &old);
+
+    if (error || !old)
+        return error;
+    mutex_lock(&old->access);
+    error = nv_rs_pci_drain_retained_locked(old);
     mutex_unlock(&old->access);
     nv_rs_pci_put(old);
-    return error ? error : -EAGAIN;
+    return error ? error : 1;
+}
+
+int nv_rs_pci_drain_retained(struct pci_dev *pdev)
+{
+    int error;
+
+    device_lock_assert(&pdev->dev);
+    error = nv_rs_pci_drain_earlier_binding(pdev);
+    return error < 0 ? error : 0;
+}
+
+/* Give an earlier binding its drain opportunity before taking BAR0 or
+ * changing the device's resources; probe then waits for its teardown. */
+static int nv_rs_pci_recover_retained(struct pci_dev *pdev)
+{
+    int error = nv_rs_pci_drain_earlier_binding(pdev);
+
+    return error > 0 ? -EAGAIN : error;
 }
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
 {
@@ -989,6 +1029,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     /* as the original probe (620.73.04 nv-pci.c:1277): DMA segments of a scatterlist may be as long as the mapping needs */
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
+    mutex_init(&p->pramin);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -1312,6 +1353,93 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *p)
         device_unlock(&p->pdev->dev);
     }
     return error;
+}
+
+/* pci_num_vf() is the kernel's count, which sriov_disable() clears even when its VF Enable write fails. A PF the
+ * kernel enumerated with SR-IOV still has the capability, so not finding it means its config reads failed. */
+static int nv_rs_pci_vf_enable_clear(struct pci_dev *pdev)
+{
+    int pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_SRIOV);
+    u16 ctrl;
+
+    if (!pos)
+        return pdev->is_physfn ? -EIO : 0;
+    if (pci_read_config_word(pdev, pos + PCI_SRIOV_CTRL, &ctrl) || ctrl == U16_MAX)
+        return -EIO;
+    return ctrl & PCI_SRIOV_CTRL_VFE ? -EBUSY : 0;
+}
+
+/* The PF is probed again while this removed binding's VF retirement is
+ * unconfirmed. Stock's own FLR (os_pci_trigger_flr: save, pcie_reset_flr,
+ * restore) with every VF disabled and Bus Master saved off. Probe holds the
+ * device lock, so the removed binding's DMA drain is confirmed here. */
+int nv_rs_pci_reset_removed_pf(struct nv_rs_pci *p, u32 *boot0)
+{
+    struct pci_dev *pdev = p->pdev;
+    u16 command;
+    int error;
+
+    mutex_lock(&p->access);
+    error = !p->removed || pci_dev_is_disconnected(pdev) ? -ENODEV : nv_rs_pci_vf_enable_clear(pdev);
+    if (!error) {
+        *boot0 = readl(p->bar0);
+        pci_clear_master(pdev);
+        error = nv_rs_pci_save_state_master_disabled(pdev);
+        if (!error) {
+            error = pcie_reset_flr(pdev, PCI_RESET_DO_RESET);
+            pci_restore_state(pdev);
+        }
+        if (!error && (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+                       command == U16_MAX || (command & PCI_COMMAND_MASTER)))
+            error = -EIO;
+        if (!error)
+            error = nv_rs_pci_quiesce_dma_locked(p);
+        if (!error)
+            WRITE_ONCE(p->removed_dma_drained, true);
+        WRITE_ONCE(p->pf_reset, !error);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
+int nv_rs_pci_reset_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    int error = 0;
+
+    if (offset & 3)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (!READ_ONCE(p->pf_reset) || pci_dev_is_disconnected(p->pdev))
+        error = -ENODEV;
+    else if (p->length < 4 || offset > p->length - 4)
+        error = -ERANGE;
+    else
+        *value = readl(p->bar0 + offset);
+    mutex_unlock(&p->access);
+    return error;
+}
+
+static bool nv_rs_pci_vf_bound(struct pci_dev *pf)
+{
+    struct pci_dev *vf = NULL;
+
+    while ((vf = pci_get_device(pf->vendor, PCI_ANY_ID, vf))) {
+        if (vf->is_virtfn && pci_physfn(vf) == pf && READ_ONCE(vf->dev.driver)) {
+            pci_dev_put(vf);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* sriov_numvfs_store() holds the PF's device lock across the decision and the disable. */
+int nv_rs_pci_disable_sriov(struct pci_dev *pdev)
+{
+    device_lock_assert(&pdev->dev);
+    if (pci_vfs_assigned(pdev) || nv_rs_pci_vf_bound(pdev))
+        return -EBUSY;
+    pci_disable_sriov(pdev);
+    return 0;
 }
 
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
@@ -1881,6 +2009,46 @@ int nv_rs_pci_bar0_is_zero64(struct nv_rs_pci *p, u64 offset, u32 count, bool *a
     mutex_unlock(&p->access);
     return error;
 }
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    mutex_lock(&p->pramin);
+}
+
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    mutex_unlock(&p->pramin);
+}
+
+int nv_rs_pci_pramin_zero(struct nv_rs_pci *p, u32 selector, u32 window, u32 offset, u32 count)
+{
+    int error = 0;
+    u32 i;
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    lockdep_assert_held(&p->pramin);
+#endif
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (p->suspend_dma_revoked)
+        error = -EIO;
+    else if (selector > p->length || p->length - selector < 4 ||
+             offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = p->bar0 + offset;
+        if (readl(p->bar0 + selector) != window) {
+            writel(window, p->bar0 + selector);
+            if (readl(p->bar0 + selector) != window)
+                error = -EIO;
+        }
+        for (i = 0; !error && i < count; i++)
+            writel(0, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
 {
     u32 i;

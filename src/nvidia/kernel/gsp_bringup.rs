@@ -57,6 +57,13 @@ use nv_rs_core::{
 };
 use nv_rs_core::le::idx;
 
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod vf_session;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(unused_imports)]
+pub(crate) use vf_session::*;
+
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
 const GSP_SCRATCH_BYTES: usize = 2 * MSG_PAGE_BYTES;
@@ -2232,10 +2239,8 @@ impl GspSessionPool {
     }
 }
 
-#[cfg(not(test))]
 pub(crate) struct NodeLockGuard;
 
-#[cfg(not(test))]
 impl NodeLockGuard {
     #[inline]
     pub(crate) fn acquire() -> Self {
@@ -2247,7 +2252,6 @@ impl NodeLockGuard {
     }
 }
 
-#[cfg(not(test))]
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
@@ -2455,6 +2459,22 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     #[cfg(nv_rs_edu_guest)]
     let rmapi_drained = true;
     rmapi_drained && drained
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_pm_confirm_aer_vf_reset(pci: *mut c_void, gpu_id: u32) {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    crate::ga10x::confirm_aer_vf_reset(pci, gpu_id);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gpu_pm_recover_pf_reservation(pdev: *mut c_void, gpu_id: u32) -> *const u8 {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    crate::ga10x::recover_pf_reservation(pdev, gpu_id).err().map_or(core::ptr::null(), |refusal| refusal.message().as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -4756,9 +4776,39 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 }
 
 #[cfg(test)]
-pub(crate) fn test_quarantine_lock() -> std::sync::MutexGuard<'static, ()> {
+std::thread_local! {
+    static TEST_QUARANTINE_HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Serializes tests over the driver's global state (the quarantine slots, the GSP-RM mirror table); while it is held,
+/// [`test_quarantine_held`] is true on this thread. A thread that already holds it re-enters without blocking, so a
+/// test can reach the mirror table around a helper that takes the lock itself.
+#[cfg(test)]
+pub(crate) struct TestQuarantineGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+#[cfg(test)]
+impl Drop for TestQuarantineGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            TEST_QUARANTINE_HELD.set(false);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_quarantine_lock() -> TestQuarantineGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    if TEST_QUARANTINE_HELD.get() {
+        return TestQuarantineGuard(None);
+    }
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TEST_QUARANTINE_HELD.set(true);
+    TestQuarantineGuard(Some(guard))
+}
+
+#[cfg(test)]
+pub(crate) fn test_quarantine_held() -> bool {
+    TEST_QUARANTINE_HELD.get()
 }
 
 #[cfg(test)]
@@ -4789,6 +4839,15 @@ mod tests {
         unpack_message_620, AllocRootPayload, ContinuationSplitter, NVDM_TYPE_RM_RPC,
         NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[test]
+    fn the_test_lock_re_enters_on_its_own_thread_and_stays_held_until_the_outer_guard_drops() {
+        let outer = test_quarantine_lock();
+        drop(test_quarantine_lock());
+        assert!(test_quarantine_held());
+        drop(outer);
+        assert!(!test_quarantine_held());
+    }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]

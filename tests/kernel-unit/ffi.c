@@ -10,6 +10,15 @@
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
+struct nv_rs_pci;
+
+void nv_rs_gsp_log(struct nv_rs_pci *pci, u32 stage, u32 a, u32 b)
+{
+    (void)pci;
+    (void)stage;
+    (void)a;
+    (void)b;
+}
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -263,6 +272,11 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_is_disconnected, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_channel_online, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_lock, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_pramin_unlock, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_pramin_zero, void *, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
@@ -290,10 +304,23 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_vram_ptes, void *, u64, u64,
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_pci_gpu_id, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_read32_irq, void *, u64, u32 *)
-// The GSP queue fixture only rings the command doorbell.
+int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+bool fixture_mmio_active(void);
+
+// Interrupt-safe BAR0 accesses reach the programmed MMIO model like process-context ones.
+int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
+{
+    if (!pci || !fixture_mmio_active())
+        abort();
+    return nv_rs_pci_read32(pci, offset, value);
+}
+
+// Outside the MMIO model, the GSP queue fixture only rings the command doorbell.
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (pci && fixture_mmio_active())
+        return nv_rs_pci_write32(pci, offset, value);
     if (pci || offset != 0x110c00 || value)
         abort();
     return 0;
@@ -349,3 +376,55 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_node_trylock, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+/* The VF mediator's host callbacks over a test guest memory: ctx is a struct nv_rs_test_vgpu_guest. */
+#include <string.h>
+struct nv_rs_test_vgpu_guest { unsigned char *mem; size_t len; };
+static unsigned char *nv_rs_test_guest_at(void *ctx, u64 gpa, size_t len)
+{
+    struct nv_rs_test_vgpu_guest *guest = ctx;
+    return gpa > guest->len || len > guest->len - gpa ? NULL : guest->mem + gpa;
+}
+void *nv_rs_vgpu_kvzalloc(size_t size) { return calloc(1, size); }
+void nv_rs_vgpu_kvfree(void *ptr) { free(ptr); }
+int nv_rs_vgpu_cb_dma_read(void *ctx, u64 gpa, unsigned char *dst, size_t len)
+{
+    unsigned char *src = nv_rs_test_guest_at(ctx, gpa, len);
+    if (!src) return -EFAULT;
+    memcpy(dst, src, len);
+    return 0;
+}
+int nv_rs_vgpu_cb_dma_write(void *ctx, u64 gpa, const unsigned char *src, size_t len)
+{
+    unsigned char *dst = nv_rs_test_guest_at(ctx, gpa, len);
+    if (!dst) return -EFAULT;
+    memcpy(dst, src, len);
+    return 0;
+}
+/* As production (nvidia_rs_vfio_pci.c): the response is a 4-byte aligned GPA range within one page, written with
+ * its leading responseId last (release), and a cancelled response (src NULL) leaves the guest unwritten. */
+int nv_rs_vgpu_cb_prepare_setup_response(void *ctx, u64 gpa, size_t len, void **page)
+{
+    if (gpa % sizeof(u32) || len < sizeof(u32) || len > 4096 - (gpa & 4095))
+        return -EINVAL;
+    *page = nv_rs_test_guest_at(ctx, gpa, len);
+    return *page ? 0 : -EFAULT;
+}
+void nv_rs_vgpu_cb_finish_setup_response(void *ctx, u64 gpa, void *page, const void *src, size_t len)
+{
+    u32 response_id;
+
+    (void)ctx, (void)gpa;
+    if (!src)
+        return;
+    memcpy(&response_id, src, sizeof(response_id));
+    memcpy((unsigned char *)page + sizeof(response_id), (const unsigned char *)src + sizeof(response_id),
+           len - sizeof(response_id));
+    __atomic_store_n((u32 *)page, response_id, __ATOMIC_RELEASE);
+}
+int nv_rs_vgpu_cb_fbmem_read(void *ctx, u64 off, unsigned char *dst, size_t len) { (void)ctx, (void)off, (void)dst, (void)len; return -ENODEV; }
+int nv_rs_vgpu_cb_fbmem_write(void *ctx, u64 off, const unsigned char *src, size_t len) { (void)ctx, (void)off, (void)src, (void)len; return -ENODEV; }
+int nv_rs_vgpu_cb_hw_bar0_read32(void *ctx, u64 off, u32 *val) { (void)ctx, (void)off; *val = 0; return 0; }
+int nv_rs_vgpu_cb_hw_bar0_write32(void *ctx, u64 off, u32 val) { (void)ctx, (void)off, (void)val; return 0; }
+void nv_rs_vgpu_cb_inject_irq(void *ctx, u32 vector) { (void)ctx, (void)vector; }
+void nv_rs_vgpu_log_event(u32 tag, u32 a, u32 b, u32 c) { (void)tag, (void)a, (void)b, (void)c; }

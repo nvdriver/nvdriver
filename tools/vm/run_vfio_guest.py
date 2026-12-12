@@ -32,7 +32,6 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
-VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
@@ -120,6 +119,33 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def privileged_exists(path: Path) -> bool:
+    """Whether `path` exists, looked up as root: /boot may be searchable only by root."""
+    cmd = ["test", "-e", str(path)] if os.geteuid() == 0 else ["sudo", "-n", "test", "-e", str(path)]
+    return subprocess.run(cmd, check=False).returncode == 0
+
+
+def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` and `exists` are injectable for tests."""
+    images = (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+    image = next((image for image in images if exists(image)), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
+def guest_vmlinuz(kver: str) -> Path:
+    """The host kernel's image staged for the guest, one per release, so a host kernel change stages its own."""
+    staged = ROOT / f"target/vm/vmlinuz-{kver}"
+    if not staged.exists():
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+            partial = Path(tmp) / staged.name
+            sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
+            partial.replace(staged)
+    return staged
 
 
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
@@ -450,6 +476,16 @@ def validate_nvidia_gpu_device(
                 )
 
 
+def validate_not_nvidia_rs_vf(dev: str, sys_root: Path = Path("/sys")) -> None:
+    """Refuse a generic vfio-pci bind of a VF whose PF nvidia_rs drives: only nvidia_rs_vfio_pci's probe waits for
+    the VF's retirement record to be released."""
+    if bound_driver(f"{dev}/physfn", sys_root=sys_root) == "nvidia_rs":
+        raise RuntimeError(
+            f"refusing to bind {dev} to vfio-pci: it is a VF of an nvidia_rs PF; bind it to nvidia_rs_vfio_pci, "
+            "whose probe waits for the VF's retirement"
+        )
+
+
 def validate_vfio_targets(
     bdfs: Sequence[str],
     *,
@@ -478,6 +514,8 @@ def validate_vfio_targets(
         # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
         bindable = bindable_members(bdf, members)
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+        for dev in bindable:
+            validate_not_nvidia_rs_vf(dev, sys_root=sys_root)
 
         # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
         if not force_unbind:
@@ -616,6 +654,21 @@ def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set
     return "missing", None
 
 
+def host_module_load_order(names: Sequence[str], modules_dep: str) -> List[str]:
+    """The `modules.dep` paths that load the host modules `names`, each module's dependencies first."""
+    entries = {}
+    for line in modules_dep.splitlines():
+        path, _, needs = line.partition(":")
+        entries[Path(path).name.split(".ko")[0].replace("-", "_")] = (path, needs.split())
+    order: List[str] = []
+    for name in names:
+        if name.replace("-", "_") not in entries:
+            raise FileNotFoundError(f"Host kernel module {name} is not in modules.dep")
+        path, needs = entries[name.replace("-", "_")]
+        order += [rel for rel in (*reversed(needs), path) if rel not in order]
+    return order
+
+
 def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
     """Stages a raw or compressed kernel module as an uncompressed `.ko` inside the initramfs."""
     if kind == "raw":
@@ -704,6 +757,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+    else:
+        depends = subprocess.run(["modinfo", "-F", "depends", str(ROOT / "kernel-open/nvidia_rs.ko")],
+                                 capture_output=True, text=True, check=True).stdout.strip().split(",")
+        for rel in host_module_load_order([name for name in depends if name], (kbase / "modules.dep").read_text()):
+            ko_name = Path(rel).name.split(".ko")[0] + ".ko"
+            stage_host_kmod(*resolve_host_kmod_kind(kbase, rel.split(".ko")[0] + ".ko"), fs / "kmods" / ko_name)
+            staged_kmods.append(ko_name)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -711,10 +771,6 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
-
-    if not VMLINUZ.exists():
-        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
@@ -809,7 +865,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -1020,7 +1076,7 @@ def build_qemu_cmd(
                 "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
             ]
     qemu_cmd += [
-        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         *extra_args,
         "-kernel", str(vmlinuz),
@@ -1144,6 +1200,49 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. The rust arm stages nvidia_rs.ko's host module dependencies, each one's own dependencies first.
+    modules_dep = "\n".join([
+        "kernel/drivers/iommu/iommufd/iommufd.ko.zst: kernel/drivers/vfio/iova_bitmap.ko.zst",
+        "kernel/drivers/vfio/iova_bitmap.ko.zst:",
+        "kernel/fs/netfs/netfs.ko.zst:",
+    ])
+    _check(host_module_load_order(["iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "module dependencies load first")
+    _check(host_module_load_order(["iova-bitmap", "iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "a module shared by two dependencies loads once")
+    try:
+        host_module_load_order(["absent"], modules_dep)
+        _check(False, "a dependency missing from modules.dep must be reported")
+    except FileNotFoundError:
+        pass
+    # 0. The guest boots the host's kernel image, wherever the distribution installs it.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            host_kernel_image("6.1.0-1", root, Path.exists)
+            _check(False, "a missing kernel image must be reported")
+        except FileNotFoundError:
+            pass
+        (root / "boot").mkdir()
+        (root / "boot/vmlinuz-6.1.0-1").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "boot/vmlinuz-6.1.0-1",
+            "kernel image in /boot",
+        )
+        (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+        (root / "lib/modules/6.1.0-1/vmlinuz").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "lib/modules/6.1.0-1/vmlinuz",
+            "kernel image by module dir",
+        )
+        hidden = root / "boot/vmlinuz-6.1.0-2"
+        _check(
+            host_kernel_image("6.1.0-2", root, lambda p: p == hidden) == hidden,
+            "kernel image found by a privileged lookup",
+        )
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
@@ -1385,6 +1484,19 @@ def run_self_check() -> int:
             except RuntimeError:
                 pass
 
+        # A VF of an nvidia_rs PF is refused a generic vfio-pci bind; a VF of another driver's PF is not.
+        pf, vf = sysfs / "bus/pci/devices/0000:26:00.0", sysfs / "bus/pci/devices/0000:26:00.4"
+        (sysfs / "bus/pci/drivers/nvidia_rs").mkdir(parents=True)
+        vf.mkdir()
+        os.symlink(pf, vf / "physfn")
+        validate_not_nvidia_rs_vf("0000:26:00.4", sys_root=sysfs)
+        os.symlink(sysfs / "bus/pci/drivers/nvidia_rs", pf / "driver")
+        try:
+            validate_not_nvidia_rs_vf("0000:26:00.4", sys_root=sysfs)
+            raise AssertionError("expected rejection for a VF of an nvidia_rs PF")
+        except RuntimeError:
+            pass
+
     print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
     return 0
 
@@ -1467,8 +1579,9 @@ def main() -> int:
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
+    vmlinuz = guest_vmlinuz(os.uname().release)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
 
     qemu_cmd = build_qemu_cmd(
         bdfs,
@@ -1476,7 +1589,7 @@ def main() -> int:
         hole64_gb=hole64_gb,
         root=ROOT,
         extra_args=extra_args,
-        vmlinuz=VMLINUZ,
+        vmlinuz=vmlinuz,
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,

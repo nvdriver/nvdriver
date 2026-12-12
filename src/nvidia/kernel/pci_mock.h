@@ -18,6 +18,10 @@ typedef uint64_t resource_size_t;
 #define IORESOURCE_UNSET 0x20000000UL
 #define IORESOURCE_BUSY 0x80000000UL
 #define PCI_COMMAND 0x04
+#define PCI_EXT_CAP_ID_SRIOV 0x10
+#define PCI_SRIOV_CTRL 0x08
+#define PCI_SRIOV_CTRL_VFE 0x01
+#define NV_RS_MOCK_SRIOV_CAP 0x100
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
 #define PCI_EXP_DEVSTA 0x0a
@@ -67,18 +71,20 @@ static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;};
+struct device {u64 mask,stream;bool locked;const void *driver;};
 static inline bool device_trylock(struct device *d)
 { if (d->locked) return false; d->locked = true; return true; }
 static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
+static inline void device_lock_assert(struct device *d) { assert(d->locked); }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
+enum pci_channel_state { pci_channel_io_normal, pci_channel_io_frozen, pci_channel_io_perm_failure };
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;enum pci_channel_state error_state;bool master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 u32 saved_config_space[16];
 unsigned int saves;
@@ -86,6 +92,13 @@ int command_read_error, device_status_read_error;
 bool ignore_set_master;
 unsigned int master_clears;
 u16 device_status;
+int num_vf, flr_error, sriov_ctrl_read_error;
+bool vf_enable;
+bool is_physfn, is_virtfn, sriov_cap_unreadable;
+struct pci_dev *physfn;
+int vfs_assigned;
+unsigned int sriov_disables;
+unsigned int flrs;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
 #endif
@@ -152,7 +165,7 @@ static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
 #endif
-static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
+static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){if(where==NV_RS_MOCK_SRIOV_CAP+PCI_SRIOV_CTRL){*val=p->vf_enable;return p->sriov_ctrl_read_error;}assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
 static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_cmd_writes++;if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;rebar_pci_cmd=val;return 0;}
 static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
@@ -207,7 +220,8 @@ static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->s
 /* The device's max DMA segment size (the mock maps no scatterlists). */
 static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
-static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
+static bool pci_dev_is_disconnected(struct pci_dev*p){return p->error_state == pci_channel_io_perm_failure;}
+static bool pci_channel_offline(struct pci_dev *p){return p->error_state != pci_channel_io_normal;}
 static void pci_set_master(struct pci_dev*p){if(!p->ignore_set_master)p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;p->master_clears++;}
 static int pci_save_state(struct pci_dev *p)
@@ -218,6 +232,50 @@ static int pci_save_state(struct pci_dev *p)
     p->saves++;
     return 0;
 }
+#define PCI_RESET_DO_RESET 0
+static int pci_find_ext_capability(struct pci_dev *p, int cap)
+{
+    assert(cap == PCI_EXT_CAP_ID_SRIOV);
+    return p->is_physfn && !p->sriov_cap_unreadable ? NV_RS_MOCK_SRIOV_CAP : 0;
+}
+#define PCI_ANY_ID (~0u)
+/* The devices pci_get_device() walks, NULL-terminated. */
+static struct pci_dev *pci_devices[8];
+static inline struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from)
+{
+    unsigned int i = 0;
+
+    assert(device == PCI_ANY_ID);
+    if (from) {
+        while (pci_devices[i] != from)
+            i++;
+        i++;
+        pci_dev_put(from);
+    }
+    for (; pci_devices[i]; i++)
+        if (pci_devices[i]->vendor == vendor)
+            return pci_dev_get(pci_devices[i]);
+    return NULL;
+}
+static inline struct pci_dev *pci_physfn(struct pci_dev *p) { return p->is_virtfn ? p->physfn : p; }
+static inline int pci_vfs_assigned(struct pci_dev *p) { return p->vfs_assigned; }
+static inline void pci_disable_sriov(struct pci_dev *p)
+{
+    assert(p->dev.locked);
+    p->sriov_disables++;
+    p->num_vf = 0;
+}
+static int pcie_reset_flr(struct pci_dev *p, bool probe)
+{
+    assert(!probe && p->state_saved);
+    p->flrs++;
+    p->master = false;
+    return p->flr_error;
+}
+static void pci_restore_state(struct pci_dev *p)
+{
+    p->master = (p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER) != 0;
+}
 static bool pci_is_pcie(struct pci_dev *p)
 {
     return p->pcie;
@@ -225,6 +283,10 @@ static bool pci_is_pcie(struct pci_dev *p)
 #ifndef NV_RS_PCI_TEST_REBAR
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
+    if (where == NV_RS_MOCK_SRIOV_CAP + PCI_SRIOV_CTRL) {
+        *value = p->vf_enable;
+        return p->sriov_ctrl_read_error;
+    }
     assert(where == PCI_COMMAND);
     *value = p->master ? PCI_COMMAND_MASTER : 0;
     return p->command_read_error;
@@ -254,7 +316,9 @@ static u32 readl(const void *address)
     return *(const u32 *)address;
 #endif
 }
-static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
+/* A register whose writes do not land, as a stuck window selector. */
+static const void *mmio_ignored_write;
+static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);if(address!=mmio_ignored_write)*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}

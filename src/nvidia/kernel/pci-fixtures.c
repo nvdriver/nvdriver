@@ -36,7 +36,7 @@ int main(void){
  CHECK(mmio_reads==0&&mmio_writes==0);
  CHECK(nv_rs_pci_bar0_info(lease,NULL,&physical,&extent)==-EINVAL);
  CHECK(nv_rs_pci_bar0_info(NULL,&mapped,&physical,&extent)==-EINVAL);
- p.disconnected=true;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);p.disconnected=false;
+ p.error_state = pci_channel_io_perm_failure;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);p.error_state = pci_channel_io_normal;
  /* Lookup never acquires resources or changes another driver's device. */
  struct pci_dev target=initial();target.driver=&other;target.domain=0x12345;target.bus=255;target.slot=31;target.function=7;lookup_device=&target;
  bool present=true;unsigned int queries=lookup_calls;
@@ -44,7 +44,7 @@ int main(void){
  CHECK(target.references==1&&lookup_gets==1&&lookup_puts==1&&target.enables==0&&target.region==0&&target.mappings==0&&target.driver==&other);
  CHECK(mmio_reads==0&&mmio_writes==0);
  CHECK(!nv_rs_pci_function_present(lease,target.domain,target.bus,target.slot,6,&present)&&!present);CHECK(lookup_calls==queries+2&&lookup_gets==1&&lookup_puts==1);
- target.disconnected=true;CHECK(!nv_rs_pci_function_present(lease,target.domain,target.bus,target.slot,target.function,&present)&&!present);CHECK(target.references==1&&lookup_gets==lookup_puts);target.disconnected=false;
+ target.error_state = pci_channel_io_perm_failure;CHECK(!nv_rs_pci_function_present(lease,target.domain,target.bus,target.slot,target.function,&present)&&!present);CHECK(target.references==1&&lookup_gets==lookup_puts);target.error_state = pci_channel_io_normal;
  queries=lookup_calls;
  const u32 bad[][4]={{0x80000000u,0,0,0},{UINT32_MAX,0,0,0},{0,256,0,0},{0,0,32,0},{0,0,0,8}};
  for(unsigned int i=0;i<sizeof bad/sizeof bad[0];i++){present=true;CHECK(nv_rs_pci_function_present(lease,bad[i][0],bad[i][1],bad[i][2],bad[i][3],&present)==-EINVAL&&!present);}
@@ -55,7 +55,7 @@ int main(void){
  CHECK(!nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,target.function,0xffc,&cfg)&&cfg==UINT32_MAX);
  CHECK(target.references==1&&lookup_gets==lookup_puts&&config_reads==1);
  cfg=123;CHECK(nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,6,0,&cfg)==-ENOENT&&cfg==0);
- target.disconnected=true;cfg=123;CHECK(nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,target.function,0,&cfg)==-ENODEV&&cfg==0);target.disconnected=false;
+ target.error_state = pci_channel_io_perm_failure;cfg=123;CHECK(nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,target.function,0,&cfg)==-ENODEV&&cfg==0);target.error_state = pci_channel_io_normal;
  config_read_error=0x86;cfg=123;CHECK(nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,target.function,0,&cfg)==-EIO&&cfg==0);config_read_error=0;
  CHECK(target.references==1&&lookup_gets==lookup_puts);
  queries=lookup_calls;CHECK(nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,target.function,1,&cfg)==-EINVAL);CHECK(nv_rs_pci_read_config32(lease,target.domain,target.bus,target.slot,target.function,0x1000,&cfg)==-ERANGE);
@@ -91,6 +91,9 @@ int main(void){
  nv_rs_pci_revoke_bus_master_for_suspend(lease);
  CHECK(nv_rs_pci_is_suspend_dma_revoked(lease) && !p.master);
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 1);
+ nv_rs_pci_pramin_lock(lease);
+ CHECK(nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2) == -EIO);
+ nv_rs_pci_pramin_unlock(lease);
  CHECK(nv_rs_pci_bus_master(lease, true) == -EACCES && !p.master);
  CHECK(!nv_rs_pci_bus_master(lease, false) && !p.master);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(NULL, 4, 0xdeadbeef) == -EINVAL);
@@ -111,6 +114,20 @@ int main(void){
  CHECK(nv_rs_pci_suspend_dma_gen(lease) == generation + 2);
  CHECK(nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation) == -ESTALE && slot_state == 1);
  CHECK(!nv_rs_pci_store_u32_release_for_gen(lease, &slot_state, 2, generation + 2) && slot_state == 2);
+ CHECK(!nv_rs_pci_write32(lease, 0x80, 1));
+ CHECK(!nv_rs_pci_write32(lease, 0x84, 2));
+ CHECK(!nv_rs_pci_write32(lease, 0x88, 3));
+ nv_rs_pci_pramin_lock(lease);
+ mmio_ignored_write = (char *)mmio + 0x40;
+ CHECK(nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2) == -EIO);
+ CHECK(!nv_rs_pci_read32(lease, 0x80, &v) && v == 1);
+ mmio_ignored_write = NULL;
+ CHECK(!nv_rs_pci_pramin_zero(lease, 0x40, 3, 0x80, 2));
+ nv_rs_pci_pramin_unlock(lease);
+ CHECK(!nv_rs_pci_read32(lease, 0x40, &v) && v == 3);
+ CHECK(!nv_rs_pci_read32(lease, 0x80, &v) && v == 0);
+ CHECK(!nv_rs_pci_read32(lease, 0x84, &v) && v == 0);
+ CHECK(!nv_rs_pci_read32(lease, 0x88, &v) && v == 3);
  CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
  unsigned int master_clears = p.master_clears;
  CHECK(nv_rs_pci_bus_master_disable_for_gen(lease, generation) == -ESTALE);
@@ -164,9 +181,9 @@ int main(void){
  p.device_status_read_error = 0;
  p.pcie = false;
  CHECK(nv_rs_pci_quiesce_dma(lease) == -ENODEV);
- p.disconnected = true;
+ p.error_state = pci_channel_io_perm_failure;
  CHECK(nv_rs_pci_quiesce_dma(lease) == 0);
- p.disconnected = false;
+ p.error_state = pci_channel_io_normal;
  CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);CHECK(nv_rs_pci_get(lease));nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_is_removed(lease));CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV);CHECK(nv_rs_pci_write32(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease,0,0)==-ENODEV);CHECK(nv_rs_pci_call_unless_suspend_revoked(lease,record_call_unless_revoked,&ready_calls)==-ENODEV&&ready_calls==1);CHECK(nv_rs_pci_store_u32_release_unless_suspend_revoked(lease,&shared_wptr,13)==-ENODEV&&shared_wptr==9u);CHECK(nv_rs_pci_dma_acquire(lease,32)==-ENODEV);CHECK(nv_rs_pci_bus_master(lease,true)==-ENODEV);
  queries=lookup_calls;present=true;CHECK(nv_rs_pci_function_present(lease,0,0,0,0,&present)==-ENODEV&&!present&&lookup_calls==queries);
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
@@ -214,6 +231,24 @@ int main(void){
  CHECK(!nv_rs_pci_open(&p,&second_lease));
  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
 
+ /* Probe drains the old binding under its device lock before any reset
+  * cleanup check, so the unbound worker's trylock no longer gates reprobe. */
+ p=initial();p.pcie=true;p.dev.locked=true;
+ CHECK(!nv_rs_pci_drain_retained(&p));
+ p.dev.locked=false;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_devinit_dma(lease);
+ p.dev.locked=true;p.master=true;
+ CHECK(nv_rs_pci_drain_retained(&p)==-EBUSY&&p.master);
+ p.pending_timeout=true;
+ nv_rs_pci_mark_removed(lease);
+ CHECK(nv_rs_pci_drain_retained(&p)==-ETIMEDOUT);
+ p.pending_timeout=false;
+ CHECK(!nv_rs_pci_drain_retained(&p)&&!p.master);
+ CHECK(!nv_rs_pci_drain_retained(&p));
+ CHECK(!nv_rs_pci_drain_removed_dma(lease));
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+
  p=initial();p.pcie=true;
  CHECK(!nv_rs_pci_open(&p,&lease));
  CHECK(nv_rs_pci_get(lease));
@@ -257,7 +292,7 @@ int main(void){
      } else {
          CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO);
          CHECK(p.region==1&&p.mappings==1);
-         p.disconnected=true;
+         p.error_state = pci_channel_io_perm_failure;
          CHECK(!nv_rs_pci_drain_removed_dma(lease));
      }
      CHECK(fixture_pci_module_refs==1);
@@ -271,8 +306,52 @@ int main(void){
  CHECK(!nv_rs_pci_open(&p,&lease));
  nv_rs_pci_retain_devinit_dma(lease);nv_rs_pci_mark_removed(lease);p.driver=NULL;
  CHECK(nv_rs_pci_drain_removed_dma(lease)==-EIO&&fixture_pci_module_refs==1);
- p.disconnected=true;
+ p.error_state = pci_channel_io_perm_failure;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ /* Same-PF re-probe: FLR only a removed binding's PF, only once its SR-IOV control reads VF Enable clear, Bus Master kept off. */
+ {
+     u32 boot0=0,v=0;
+     p=initial();p.pcie=true;
+     CHECK(!nv_rs_pci_open(&p,&lease));
+     CHECK(!nv_rs_pci_bus_master(lease,true)&&p.master);
+     CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENODEV&&p.flrs==0&&p.master);
+     nv_rs_pci_mark_removed(lease);
+     p.is_physfn=true;p.vf_enable=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EBUSY&&p.flrs==0);
+     p.sriov_cap_unreadable=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0);
+     p.sriov_cap_unreadable=false;
+     p.vf_enable=false;p.sriov_ctrl_read_error=-EIO;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0);
+     p.sriov_ctrl_read_error=0;
+     p.save_corrupts_command=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-EIO&&p.flrs==0&&!p.master);
+     p.save_corrupts_command=false;
+     p.flr_error=-ENOTTY;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ENOTTY&&p.flrs==1);
+     CHECK(nv_rs_pci_reset_read32(lease,0,&v)==-ENODEV);
+     p.flr_error=0;mmio[0]=0x1b7000a1;
+     p.pending_timeout=true;CHECK(nv_rs_pci_reset_removed_pf(lease,&boot0)==-ETIMEDOUT&&p.flrs==2&&!lease->removed_dma_drained);
+     p.pending_timeout=false;p.flrs=1;
+     CHECK(!lease->removed_dma_drained);
+     CHECK(!nv_rs_pci_reset_removed_pf(lease,&boot0)&&boot0==0x1b7000a1&&p.flrs==2&&!p.master&&lease->removed_dma_drained);
+     CHECK(!nv_rs_pci_reset_read32(lease,0,&v)&&v==0x1b7000a1);
+     CHECK(nv_rs_pci_reset_read32(lease,2,&v)==-EINVAL&&nv_rs_pci_reset_read32(lease,sizeof mmio,&v)==-ERANGE);
+     CHECK(nv_rs_pci_read32(lease,0,&v)==-ENODEV&&nv_rs_pci_write32(lease,0,0)==-ENODEV);
+     p.error_state=pci_channel_io_perm_failure;CHECK(nv_rs_pci_reset_read32(lease,0,&v)==-ENODEV);
+     nv_rs_pci_put(lease);clean(&p);mmio[0]=0;
+ }
+ /* sriov_numvfs=0 disables SR-IOV under the PF's device lock only while no VF is assigned or bound, touching no VF. */
+ {
+     struct pci_dev pf=initial(),vf0=initial(),vf1=initial(),other_pf=initial(),other_vf=initial();
+     pf.is_physfn=true;pf.num_vf=2;other_pf.is_physfn=true;pf.dev.locked=true;
+     vf0.is_virtfn=vf1.is_virtfn=other_vf.is_virtfn=true;vf0.physfn=vf1.physfn=&pf;other_vf.physfn=&other_pf;
+     pci_devices[0]=&other_pf;pci_devices[1]=&other_vf;pci_devices[2]=&pf;pci_devices[3]=&vf0;pci_devices[4]=&vf1;
+     other_vf.dev.driver=&other;pf.vfs_assigned=1;
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&pf.num_vf==2);pf.vfs_assigned=0;
+     vf1.dev.driver=&other;
+     CHECK(nv_rs_pci_disable_sriov(&pf)==-EBUSY&&pf.sriov_disables==0&&pf.num_vf==2);
+     CHECK(vf0.references==1&&vf1.references==1&&!vf0.dev.locked&&!vf1.dev.locked&&vf1.dev.driver==&other);
+     vf1.dev.driver=NULL;
+     CHECK(!nv_rs_pci_disable_sriov(&pf)&&pf.sriov_disables==1&&pf.num_vf==0&&pf.dev.locked);
+     CHECK(vf0.references==1&&vf1.references==1&&other_vf.references==1&&allocations==0);
+     pci_devices[0]=NULL;
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }
