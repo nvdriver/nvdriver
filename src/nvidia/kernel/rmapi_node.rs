@@ -2775,6 +2775,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             facts.vram_total_bytes = total_vram;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
+            let mut vbios_pwr_limits = None;
             if let Some((bver, oem)) = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd) {
                 facts.bios_version = bver;
                 facts.bios_oem_version = oem;
@@ -2783,6 +2784,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+                vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
             } else {
                 // Keep BAR0 P0 clock and ECC facts when `read_prom_bios_version(&rd)` fails
                 // (their BIT tokens do not require the `0x42` version token) unless the ACPI
@@ -2868,6 +2870,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         facts.vbios_volt_pwm = acpi_volt.or_else(|| {
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
                         });
+                        let acpi_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(
+                            |addr| acpi_cache.read32(addr, acpi_fetch),
+                        );
+                        let acpi_pwr = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_pwr
+                        };
+                        vbios_pwr_limits = acpi_pwr.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd)
+                        });
                         let acpi_oc = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(
                             |addr| acpi_cache.read32(addr, acpi_fetch),
                         );
@@ -2893,7 +2906,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                     facts.vbios_volt_pwm =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+                    vbios_pwr_limits =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                 }
+            }
+            let has_user_override = gpu_power_limit_mw(gpu_id) != 0;
+            if let Some(limits) = vbios_pwr_limits {
+                facts.set_vbios_pwr_limits(limits, has_user_override);
+                set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
+            } else {
+                facts.clear_vbios_pwr_limits(has_user_override);
+                clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
             }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 // Set on every activation: an unreadable SKU must not keep the one an earlier

@@ -519,6 +519,7 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 struct PromPerfTables {
     clocks_table_raw: u32,
     perf_table_raw: u32,
+    pwr_policy_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
     perf_token_size: u32,
@@ -536,6 +537,7 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
 
     let mut clocks_table_raw = 0u32;
     let mut perf_table_raw = 0u32;
+    let mut pwr_policy_raw = 0u32;
     let mut vpstate_raw = 0u32;
     let mut perf_token_ptr = 0u32;
     let mut perf_token_size = 0u32;
@@ -563,6 +565,9 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
             perf_table_raw = prom_u32(rd32, dptr);
             perf_token_ptr = dptr;
             perf_token_size = tsize;
+            if tsize >= 0x30 {
+                pwr_policy_raw = prom_u32(rd32, dptr + 0x2c);
+            }
             if tsize >= 0x3c {
                 vpstate_raw = prom_u32(rd32, dptr + 0x38);
             }
@@ -572,6 +577,7 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
     Some(PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
+        pwr_policy_raw,
         vpstate_raw,
         perf_token_ptr,
         perf_token_size,
@@ -866,6 +872,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
+        pwr_policy_raw: _,
         vpstate_raw,
         perf_token_ptr: _,
         perf_token_size: _,
@@ -3295,6 +3302,46 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
     None
 }
 
+/// Reads the Total GPU Power (TGP) policy envelope `(min_mw, default_mw, max_mw)` from
+/// PROM VBIOS Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
+/// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
+/// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`).
+#[inline(never)]
+pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+    let tables = prom_perf_tables(&mut rd32)?;
+    let ptr = adjust_prom_ptr(
+        tables.pwr_policy_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    let ver = prom_u8(&mut rd32, ptr);
+    if !(0x30..0x40).contains(&ver) {
+        return None;
+    }
+    let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
+    let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
+    let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
+    if hdr_sz <= 0x0a || ent_sz < 14 || ent_cnt == 0 || ent_cnt > 32 {
+        return None;
+    }
+    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + 0x0a));
+    if tgp_idx >= ent_cnt {
+        return None;
+    }
+    let entry = ptr
+        .checked_add(hdr_sz)?
+        .checked_add(tgp_idx.checked_mul(ent_sz)?)?;
+    if entry.checked_add(14)? > PROM_BYTES {
+        return None;
+    }
+    let limits = PwrLimits {
+        min_mw: prom_u32(&mut rd32, entry + 2),
+        default_mw: prom_u32(&mut rd32, entry + 6),
+        max_mw: prom_u32(&mut rd32, entry + 10),
+    };
+    (limits.is_ordered() && limits.max_mw <= 1_000_000).then_some(limits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4841,5 +4888,46 @@ mod tests {
             fan_cooler_get_status(Some(0x8000), &mut st),
             status::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn read_prom_vbios_pwr_limits_parses_gm200_980ti_policy30() {
+        let mut prom = prom_with_tokens(8, &[(0x50, 2, 0x30, 0x300)]);
+        bit_header_at(&mut prom, 0x1b0, 12, 8, 1, true);
+        prom[0x400 + 0x43] = 0;
+        prom[0x500 + 0x43] = 0;
+        // BIT 'P' +0x2c -> Power Policy Table 3.0 at 0x380.
+        prom[0x300 + 0x2c..0x300 + 0x30].copy_from_slice(&0x0380u32.to_le_bytes());
+        // Header from physical MSI GeForce GTX 980 Ti (GM200, 1462:3232, VBIOS 84.00.36.00.07):
+        // ver=0x30, hdr_sz=31, ent_sz=46, ent_cnt=15, tgpPolicyIdx=5.
+        prom[0x380] = 0x30;
+        prom[0x381] = 31;
+        prom[0x382] = 46;
+        prom[0x383] = 15;
+        prom[0x38a] = 5;
+        let e5 = 0x380 + 31 + 5 * 46;
+        prom[e5] = 0x21;
+        prom[e5 + 1] = 0x03;
+        prom[e5 + 2..e5 + 6].copy_from_slice(&150_000u32.to_le_bytes());
+        prom[e5 + 6..e5 + 10].copy_from_slice(&275_000u32.to_le_bytes());
+        prom[e5 + 10..e5 + 14].copy_from_slice(&300_000u32.to_le_bytes());
+
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 150_000,
+                default_mw: 275_000,
+                max_mw: 300_000,
+            })
+        );
+
+        // Out-of-range tgpPolicyIdx (0xff) yields None.
+        prom[0x38a] = 0xff;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+
+        // Non-3.x version yields None.
+        prom[0x38a] = 5;
+        prom[0x380] = 0x20;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
     }
 }
