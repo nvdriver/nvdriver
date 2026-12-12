@@ -2500,7 +2500,13 @@ pub(crate) unsafe fn update_live_telemetry(
             let profile =
                 profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
             let live_mclk_khz = match profile.map(|p| p.id) {
-                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
+                Some(
+                    ChipId::Gm107
+                    | ChipId::Gm108
+                    | ChipId::Gm200
+                    | ChipId::Gm204
+                    | ChipId::Gm206,
+                ) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
                     let mut v = 0;
                     (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
                 }),
