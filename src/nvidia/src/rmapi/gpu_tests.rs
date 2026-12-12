@@ -226,6 +226,66 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
 }
 
 #[test]
+fn vulkan_framebuffer_list_reports_the_per_gpu_cache_only_mode() {
+    let mut gpu = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    gpu.facts().bars = Some(PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 16 << 30,
+        bar2: 0,
+        bar2_size: 0,
+    });
+    gpu.facts().vram_total_bytes = 16 << 30;
+    let call = Call {
+        caller: gpu.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    // Both 620.85.02 Vulkan ICDs request this list through the legacy control.
+    let indices = [0x0bu32, 0x3a, 0x18, 0x36, 0x24, 0x1b, 0x07];
+    for (flag, expected) in [(None, 0), (Some(0x80), 1), (Some(0), 0)] {
+        if let Some(value) = flag {
+            poke(&mut gpu.node, "gpu", 0x52fc, value);
+        }
+        let mut inline = [0u8; 1028];
+        inline[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+        for (entry, index) in inline[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+            entry[..4].copy_from_slice(&index.to_le_bytes());
+            entry[4..].fill(0xa5);
+        }
+        let mut nested = inline[4..4 + indices.len() * 8].to_vec();
+        let mut top = [0; 16];
+        top[..4].copy_from_slice(&inline[..4]);
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        for (cmd, params, extra) in [
+            (CMD_FB_INFO_V1, &mut top[..], &mut nested[..]),
+            (CMD_FB_INFO_V2, &mut inline[..], &mut [][..]),
+        ] {
+            assert_eq!(
+                capability_control(
+                    &mut gpu.node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [gpu.client, gpu.subdevice],
+                    cmd,
+                    params,
+                    extra,
+                ),
+                status::OK.0,
+                "control {cmd:#x}"
+            );
+        }
+        assert_eq!(nested, inline[4..4 + nested.len()]);
+        let values = [4096, 0, 0, 0, expected, 6 << 20, 16 << 20];
+        for (i, index) in indices.iter().enumerate() {
+            assert_eq!(word(&nested, i * 8), *index);
+            assert_eq!(word(&nested, i * 8 + 4), values[i], "index {index:#x}");
+        }
+    }
+}
+
+#[test]
 fn vulkan_bus_capability_list_uses_the_gpu_va_width_in_both_layouts() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -680,6 +740,7 @@ fn poke(node: &mut Node, target: &str, offset: u64, value: u64) {
         0x90e => props.simulation[3] = flag,
         0x4de2 => props.simulation[4] = flag,
         0xd38 => props.subrevision = value as u8,
+        0x52fc => props.cache_only_mode = value != 0,
         0x541f => props.byte_541f = value as u8,
         0x1e2c => props.compute_mode_rules = value as u32,
         0x1e34 => props.compute_reservation = value as u32,
