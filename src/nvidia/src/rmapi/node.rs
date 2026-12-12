@@ -7906,7 +7906,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -8686,7 +8686,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn map_video(

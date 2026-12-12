@@ -418,11 +418,18 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    /// Counts the request, then retires the GPU's L2 lines of system memory where that is implemented
+    /// (`gsp_route::ga10x_retire_sysmem_cache`).
+    fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus> {
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::gsp_route::ga10x_retire_sysmem_cache(gpu);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            Ok(())
+        }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
@@ -1530,6 +1537,14 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
         gpu_id,
         dev_ptr as usize,
     ))
+}
+
+/// Emergency retention keeps both DMA counters and conflict-scan entries intact.
+/// The caller holds nv_rs_rmapi_alloc_lock and has withdrawn the allocation token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_retain_for_alloc(alloc_ptr: *mut c_void) -> usize {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    DmaMapLedger::retain_for_alloc(slots.as_mut_slice(), alloc_ptr as usize)
 }
 
 #[unsafe(no_mangle)]
