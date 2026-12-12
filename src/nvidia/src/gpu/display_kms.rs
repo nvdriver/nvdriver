@@ -1,10 +1,13 @@
 //! Physical Display / KMS / DRM (`NVDisplay` + `0x402c` I2C/EDID + vblank IRQ).
 //!
 //! Provides hardware EDID 1.4 parsing over `NV40_I2C` (`0x402c`) DDC address `0x50`,
-//! `NVDisplay` head vblank interrupt arming/acknowledgment, and core/window channel
-//! flip commit helpers for physical monitor output on Turing–Blackwell–Volta.
+//! `NVDisplay` head vblank interrupt arming/acknowledgment (`[BIN-580]` `_nv023442rm`,
+//! `_nv041492rm`, `_nv041500rm`), and core/window channel flip commit helpers for
+//! physical monitor output on Volta–Turing–Ampere–Blackwell.
 
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registers::RegisterIo;
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 /// Standard DDC2B I2C 7-bit address for monitor EDID EEPROM.
@@ -12,11 +15,21 @@ pub const DDC_EDID_I2C_ADDR: u8 = 0x50;
 /// Standard EDID 1.4 base block length.
 pub const EDID_BLOCK_BYTES: usize = 128;
 
-/// `NVDisplay` head timing event status & enable registers (`head = 0..4`).
+/// `NVDisplay` head timing event status & RM interrupt registers (`head = 0..8`, `[BIN-580]`).
+///
+/// - `0x0061_1800 + h * 4`: `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(h)` (W1C raw status)
+/// - `0x0061_1C00 + h * 4`: `NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING(h)` (RO RM-masked status)
+/// - `0x0061_1D80 + h * 4`: `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(h)` (RW RM interrupt enable;
+///   NOTE: `0x0061_1A00` is read-only `NV_PDISP_FE_EVT_DISPATCH`!)
 pub const NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE: u32 = 0x0061_1800;
-pub const NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE: u32 = 0x0061_1a00;
-pub const HEAD_TIMING_LAST_DATA_BIT: u32 = 1 << 0; // vblank / end-of-active-scanout
-pub const HEAD_TIMING_RG_LINE_A_BIT: u32 = 1 << 1;
+pub const NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING_BASE: u32 = 0x0061_1c00;
+pub const NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING_BASE: u32 = 0x0061_1d80;
+/// `HEAD_TIMING` bitfields (`[BIN-580]` `_nv041500rm`).
+pub const HEAD_TIMING_LOADV_BIT: u32 = 1 << 0; // 0x01
+pub const HEAD_TIMING_LAST_DATA_BIT: u32 = 1 << 1; // 0x02 (RM vblank / end-of-active-scanout)
+pub const HEAD_TIMING_VBLANK_BIT: u32 = 1 << 2; // 0x04
+pub const HEAD_TIMING_RG_LINE_A_BIT: u32 = 1 << 5; // 0x20
+pub const HEAD_TIMING_RG_LINE_B_BIT: u32 = 1 << 6; // 0x40
 
 /// `NVDisplay` Core channel pushbuffer PUT/GET registers (`_nv040100rm`: `0x0068_0000`).
 pub const NV_PDISP_CORE_PUT: u32 = 0x0068_0000;
@@ -42,7 +55,7 @@ pub struct EdidMode {
 /// decodes the first Detailed Timing Descriptor (DTD) at bytes `54..72`.
 pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMode, NvStatus> {
     const HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
-    if edid[0..8] != HEADER {
+    if !le::idx::eq(&edid[0..8], &HEADER) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
     let mut sum = 0u8;
@@ -55,11 +68,11 @@ pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMo
         return Err(NvStatus(0x25));
     }
 
-    let manufacturer_id = u16::from_be_bytes([edid[8], edid[9]]);
-    let product_code = u16::from_le_bytes([edid[10], edid[11]]);
+    let manufacturer_id = (u16::from(edid[8]) << 8) | u16::from(edid[9]);
+    let product_code = le::idx::u16(edid, 10);
 
     // Detailed Timing Descriptor #1 at offset 54.
-    let pclk_10khz = u16::from_le_bytes([edid[54], edid[55]]) as u32;
+    let pclk_10khz = u32::from(le::idx::u16(edid, 54));
     if pclk_10khz == 0 {
         return Err(NvStatus(0x25));
     }
@@ -96,7 +109,11 @@ pub fn parse_edid_preferred_mode(edid: &[u8; EDID_BLOCK_BYTES]) -> Result<EdidMo
     })
 }
 
-/// Arms or disarms hardware vblank interrupts for `NVDisplay` `head` (`0..4`).
+/// Arms or disarms hardware vblank (`LAST_DATA`, bit 1) interrupts for `NVDisplay`
+/// `head` (`0..4`) via `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(head)` (`0x611D80 + h * 4`).
+///
+/// Matches `[BIN-580]` `_nv041500rm`: W1C clears pending `LAST_DATA` in `0x611800 + h * 4`
+/// before enabling bit 1 in `0x611D80 + h * 4`.
 pub fn set_head_vblank_irq(
     io: &mut impl RegisterIo,
     head: u8,
@@ -105,31 +122,37 @@ pub fn set_head_vblank_irq(
     if head >= 4 {
         return Err(NvStatus(0x1f));
     }
-    let reg = NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE + (head as u32) * 4;
-    let cur = io.read32(reg)?;
-    if cur == u32::MAX {
+    let en_reg = NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING_BASE + (head as u32) * 4;
+    let cur = io.read32(en_reg)?;
+    if is_pri_fault_word(cur) {
         return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
+    }
+    if enable {
+        let stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
+        io.write32(stat_reg, HEAD_TIMING_LAST_DATA_BIT)?;
     }
     let next = if enable {
         cur | HEAD_TIMING_LAST_DATA_BIT
     } else {
         cur & !HEAD_TIMING_LAST_DATA_BIT
     };
-    io.write32(reg, next)
+    io.write32(en_reg, next)
 }
 
-/// Services and clears pending `NVDisplay` vblank interrupts across all 4 heads.
-/// Returns a bitmask of heads that fired vblank.
+/// Services and clears pending `NVDisplay` vblank (`LAST_DATA`, bit 1) interrupts across
+/// all 4 heads using `[BIN-580]` `RM_INTR_STAT_HEAD_TIMING` (`0x611C00 + h * 4`) and W1C
+/// `EVT_STAT_HEAD_TIMING` (`0x611800 + h * 4`). Returns a bitmask of heads that fired vblank.
 pub fn service_vblank_irqs(io: &mut impl RegisterIo) -> Result<u8, NvStatus> {
     let mut fired = 0u8;
     for head in 0u8..4 {
-        let stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
-        let stat = io.read32(stat_reg)?;
-        if stat == u32::MAX {
+        let rm_stat_reg = NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
+        let stat = io.read32(rm_stat_reg)?;
+        if is_pri_fault_word(stat) {
             return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
         }
         if (stat & HEAD_TIMING_LAST_DATA_BIT) != 0 {
-            io.write32(stat_reg, HEAD_TIMING_LAST_DATA_BIT)?;
+            let evt_stat_reg = NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (head as u32) * 4;
+            io.write32(evt_stat_reg, HEAD_TIMING_LAST_DATA_BIT)?;
             fired |= 1u8 << head;
         }
     }
@@ -149,31 +172,40 @@ mod tests {
     use super::*;
 
     struct MockDispRegs {
-        stat: [u32; 4],
-        en: [u32; 4],
+        evt_stat: [u32; 4],
+        rm_en: [u32; 4],
         put: u32,
+        lost: bool,
     }
 
     impl RegisterIo for MockDispRegs {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.lost {
+                return Ok(u32::MAX);
+            }
             for h in 0..4usize {
                 if offset == NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (h as u32) * 4 {
-                    return Ok(self.stat[h]);
+                    return Ok(self.evt_stat[h]);
                 }
-                if offset == NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE + (h as u32) * 4 {
-                    return Ok(self.en[h]);
+                if offset == NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING_BASE + (h as u32) * 4 {
+                    return Ok(self.evt_stat[h] & self.rm_en[h]);
+                }
+                if offset == NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING_BASE + (h as u32) * 4 {
+                    return Ok(self.rm_en[h]);
                 }
             }
             Ok(0)
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            // 0x611A00 is read-only EVT_DISPATCH — catch any accidental write to it!
+            assert_ne!(offset & !0x1f, 0x0061_1a00);
             for h in 0..4usize {
                 if offset == NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE + (h as u32) * 4 {
-                    self.stat[h] &= !value;
+                    self.evt_stat[h] &= !value;
                     return Ok(());
                 }
-                if offset == NV_PDISP_FE_EVT_EN_HEAD_TIMING_BASE + (h as u32) * 4 {
-                    self.en[h] = value;
+                if offset == NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING_BASE + (h as u32) * 4 {
+                    self.rm_en[h] = value;
                     return Ok(());
                 }
             }
@@ -182,6 +214,18 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn head_timing_registers_and_bits_match_bin580() {
+        assert_eq!(NV_PDISP_FE_EVT_STAT_HEAD_TIMING_BASE, 0x0061_1800);
+        assert_eq!(NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING_BASE, 0x0061_1c00);
+        assert_eq!(NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING_BASE, 0x0061_1d80);
+        assert_eq!(HEAD_TIMING_LOADV_BIT, 0x01);
+        assert_eq!(HEAD_TIMING_LAST_DATA_BIT, 0x02);
+        assert_eq!(HEAD_TIMING_VBLANK_BIT, 0x04);
+        assert_eq!(HEAD_TIMING_RG_LINE_A_BIT, 0x20);
+        assert_eq!(HEAD_TIMING_RG_LINE_B_BIT, 0x40);
     }
 
     #[test]
@@ -205,15 +249,31 @@ mod tests {
         assert_eq!(mode.refresh_hz, 60);
 
         let mut regs = MockDispRegs {
-            stat: [HEAD_TIMING_LAST_DATA_BIT, 0, HEAD_TIMING_LAST_DATA_BIT, 0],
-            en: [0; 4],
+            evt_stat: [HEAD_TIMING_LAST_DATA_BIT, 0, HEAD_TIMING_LAST_DATA_BIT, 0],
+            rm_en: [0; 4],
             put: 0,
+            lost: false,
         };
+        // Arming head 0 clears stale LAST_DATA first, then enables RM_INTR_EN (0x611D80).
         set_head_vblank_irq(&mut regs, 0, true).unwrap();
-        assert_eq!(regs.en[0], HEAD_TIMING_LAST_DATA_BIT);
+        assert_eq!(regs.rm_en[0], HEAD_TIMING_LAST_DATA_BIT);
+        assert_eq!(regs.evt_stat[0], 0);
+        set_head_vblank_irq(&mut regs, 2, true).unwrap();
+
+        // Now raise fresh LAST_DATA on heads 0 & 2 (plus unrelated LOADV bit 0 on head 1).
+        regs.evt_stat[0] = HEAD_TIMING_LAST_DATA_BIT;
+        regs.evt_stat[1] = HEAD_TIMING_LOADV_BIT;
+        regs.evt_stat[2] = HEAD_TIMING_LAST_DATA_BIT;
+
         let fired = service_vblank_irqs(&mut regs).unwrap();
         assert_eq!(fired, 0b0101);
-        assert_eq!(regs.stat[0], 0);
+        assert_eq!(regs.evt_stat[0], 0);
+        assert_eq!(regs.evt_stat[1], HEAD_TIMING_LOADV_BIT);
+        assert_eq!(regs.evt_stat[2], 0);
+
+        set_head_vblank_irq(&mut regs, 0, false).unwrap();
+        assert_eq!(regs.rm_en[0], 0);
+
         commit_core_flip(&mut regs, 0x40).unwrap();
         assert_eq!(regs.put, 0x40);
         assert_eq!(NV_PDISP_CORE_PUT, 0x0068_0000);
@@ -230,9 +290,10 @@ mod tests {
         assert_eq!(parse_edid_preferred_mode(&edid), Err(NvStatus(0x25)));
 
         let mut lost = MockDispRegs {
-            stat: [u32::MAX; 4],
-            en: [u32::MAX; 4],
+            evt_stat: [0; 4],
+            rm_en: [0; 4],
             put: 0,
+            lost: true,
         };
         assert_eq!(service_vblank_irqs(&mut lost), Err(NvStatus(0x0f)));
         assert_eq!(set_head_vblank_irq(&mut lost, 0, true), Err(NvStatus(0x0f)));
