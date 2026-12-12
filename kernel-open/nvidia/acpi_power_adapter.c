@@ -804,10 +804,15 @@ static u32 nv_rs_acpi_extract(const union acpi_object *obj, u8 *buf, u32 cap, u3
         memcpy(buf, obj->buffer.pointer, *len);
         return NV_RS_ST_OK;
     case ACPI_TYPE_PACKAGE:
+        /* Stock's nv_acpi_extract_package, bounded: each element reports the bytes it wrote, and
+         * the cursor never passes the end of the buffer. */
         *len = 0;
         for (i = 0; i < obj->package.count; i++) {
+            if (element > cap)
+                return NV_RS_ST_BUFFER_TOO_SMALL;
             buf += element;
             cap -= element;
+            element = 0;
             st = nv_rs_acpi_extract(&obj->package.elements[i], buf, cap, &element);
             if (st != NV_RS_ST_OK)
                 break;
@@ -815,7 +820,8 @@ static u32 nv_rs_acpi_extract(const union acpi_object *obj, u8 *buf, u32 cap, u3
         }
         return st;
     case ACPI_TYPE_ANY:
-        /* An uninitialized object is no error; it carries no data. */
+        /* An uninitialized object, as ACPICA reports an empty package slot: no error, no data. */
+        *len = 0;
         return NV_RS_ST_OK;
     default:
         return NV_RS_ST_NOT_SUPPORTED;

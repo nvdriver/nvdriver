@@ -9,6 +9,8 @@ use std::vec::Vec;
 struct Firmware {
     replies: Vec<(u32, u32, Result<Vec<u8>, NvStatus>)>,
     calls: Vec<(u32, u32, Vec<u8>)>,
+    /// A bridge that reports more bytes than the block holds, as an unbounded flattening could.
+    overstate: Option<u16>,
 }
 
 impl Firmware {
@@ -47,7 +49,7 @@ impl Acpi for Firmware {
                     return status::BUFFER_TOO_SMALL;
                 }
                 data[..bytes.len()].copy_from_slice(bytes);
-                *size = bytes.len() as u16;
+                *size = self.overstate.unwrap_or(bytes.len() as u16);
                 status::OK
             }
             Err(st) => *st,
@@ -474,4 +476,35 @@ fn the_parameter_block_ends_where_the_c_struct_does() {
         off::SYS_PWR_GET_INFO + 32 * off::SYS_PWR_ENTRY_SIZE
     );
     assert_eq!(off::CPU_TDP_CONTROL_TYPE + 4, PARAMS_SIZE);
+}
+
+#[test]
+fn a_reply_longer_than_its_block_is_refused_before_any_parser_reads_it() {
+    // Thirty-two entries claimed in a 245-byte block, and a bridge that says it wrote 1024 bytes:
+    // trusted, the entry loop would read past the block.
+    let mut reply = vec![0x22, 0x05, 0x10, 0x1c, 0x20];
+    reply.extend_from_slice(&[0u8; 16]);
+    let mut fw = firmware_2x().reply(DSM_REV_2X, DSM_2X_GET_DYNAMIC_PARAMS, &reply);
+    let mut cache = probed(&mut fw);
+    fw.overstate = Some(DSM_PARAM_MAX);
+    let mut p = params(CASE_2X_GET_DYNAMIC, 0x100);
+    p[off::VERSION] = 0x22;
+    let st = get_power_mode_info(
+        &mut fw,
+        Some(&mut cache),
+        true,
+        &mut p,
+        &mut [0u8; SCRATCH_SIZE],
+    );
+    assert_ne!(st, status::OK);
+}
+
+#[test]
+fn an_overstated_get_supported_reply_fails_the_probe_without_caching_it() {
+    // Trusted, a 1024-byte length would cache past the 8-byte bitmap block.
+    let mut fw = firmware_2x();
+    fw.overstate = Some(DSM_PARAM_MAX);
+    let cache = probed(&mut fw);
+    assert_eq!(cache.nvpcf_2x.status, SupportStatus::Failed);
+    assert_eq!(cache.nvpcf_2x.len, 0);
 }

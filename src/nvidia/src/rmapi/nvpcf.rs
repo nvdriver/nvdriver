@@ -255,7 +255,14 @@ impl DsmSupport {
         if *size > DSM_PARAM_MAX || usize::from(*size) > data.len() {
             return status::INVALID_ARGUMENT;
         }
+        let cap = *size;
         let st = acpi.nvpcf_dsm(rev, subfunc, data, size);
+        // A reply never outgrows the block it was read into: a larger length is the bridge's fault,
+        // never a length the parsers may trust.
+        if *size > cap {
+            *size = 0;
+            return status::BUFFER_TOO_SMALL;
+        }
         if st == status::OK && subfunc == DSM_GET_SUPPORTED {
             self.cache(data, *size);
         }
