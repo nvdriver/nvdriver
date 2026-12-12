@@ -1241,6 +1241,7 @@ pub(crate) fn run_runtime_hold(
                 if mapped.is_some() { map_bytes } else { 0 },
                 use_dynamic,
                 computed.usable,
+                computed.display_instance_memory(),
                 nvlink_ready,
                 golden,
                 plan,

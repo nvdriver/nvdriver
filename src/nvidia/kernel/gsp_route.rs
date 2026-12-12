@@ -773,6 +773,11 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
+/// Returns the GPU ID of a mirrored object (not a client root) via O(1) hash lookup.
+pub(crate) fn object_gpu(client: u32, object: u32) -> Option<u32> {
+    find(client, object).map(|m| m.gpu)
+}
+
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
     let t = table();
@@ -6769,17 +6774,6 @@ fn disp_channel_num(node: &Node, client: u32, h_channel: u32) -> Option<u32> {
     nvdisp_v0300_channel_num(dc, inst, 0xff, 0xffff_ffff).ok()
 }
 
-/// Computes the 10-bit Display Instance Memory hash table index matching 580.178.04
-/// `instmemHashFunc_v03_00` (`0x1a9f80`).
-#[inline]
-fn disp_instmem_hash(client: u32, h_ctxdma: u32, chn_num: u32) -> u32 {
-    let d = ((client << 2) & 0x3fc) | (h_ctxdma >> 30);
-    let c = ((chn_num << 6) & 0x3c0) | ((client >> 8) & 0x3f);
-    let r8_hi = (chn_num >> 4) & 7;
-    let x = ((h_ctxdma >> 20) ^ (h_ctxdma >> 10) ^ h_ctxdma) & 0x3ff;
-    (c ^ d ^ r8_hi ^ x) & 0x3ff
-}
-
 /// Binds an `NV01_CONTEXT_DMA` (`h_ctxdma`) to a display channel (`h_channel`) in the 64 KiB
 /// VRAM display instance memory (`disp_instmem_pa`, registered via `0x2080_0a49`), matching
 /// 580.178.04 `instmemBindContextDma_IMPL` / `instmemCommitContextDma_v03_00` (`0x1aa030`).
@@ -6947,36 +6941,25 @@ fn disp_instmem_bind_raw(
         .iter()
         .find(|b| b.used && b.client == client && b.ctxdma == h_ctxdma)
         .map(|b| b.inst_32b_idx);
+    use nv_rs_core::gpu::nvdisp_instmem;
     let inst_32b_idx = if let Some(idx) = existing_idx {
         idx
     } else {
-        let mut cand = g.disp_next_inst_idx.max(0x100);
-        let mut found = None;
-        for _ in 0..0x700u16 {
-            if cand >= 0x800 {
-                cand = 0x100;
-            }
-            let c = usize::from(cand);
-            if (g.disp_inst_used[c >> 6] & (1u64 << (c & 63))) == 0 {
-                found = Some(cand);
-                break;
-            }
-            cand = cand.wrapping_add(1);
-        }
-        let Some(idx) = found else {
+        let Some(idx) =
+            nvdisp_instmem::alloc_inst_32b_slot(&g.disp_inst_used, &mut g.disp_next_inst_idx)
+        else {
             return ST_NO_MEMORY;
         };
-        g.disp_next_inst_idx = if idx + 1 >= 0x800 { 0x100 } else { idx + 1 };
         // Commit 5-dword descriptor at disp_instmem_pa + (idx << 5) (`instmemCommitContextDma_v03_00`).
-        let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
-        let end = phys_addr.saturating_add(limit);
-        let w0 =
-            target | if !read_only { 0x4 } else { 0 } | if block_linear { 0x10_0000 } else { 0 };
-        let w1 = (phys_addr >> 8) as u32;
-        let w2 = (phys_addr >> 40) as u32;
-        let w3 = (end >> 8) as u32;
-        let w4 = (end >> 40) as u32;
-        g.mem.wr32_words(desc_pa, &[w0, w1, w2, w3, w4]);
+        let desc_pa = g.disp_instmem_pa + nvdisp_instmem::descriptor_offset(idx);
+        let desc = nvdisp_instmem::encode_ctxdma_descriptor(
+            phys_addr,
+            limit,
+            target,
+            block_linear,
+            read_only,
+        );
+        g.mem.wr32_words(desc_pa, &desc);
         idx
     };
     // Find a free tracking slot in g.disp_binds.
@@ -6984,27 +6967,17 @@ fn disp_instmem_bind_raw(
         return ST_NO_MEMORY;
     };
     // O(1) linear probe of the 1024-entry hash table via `disp_hash_used` bitmask.
-    let base_hash = disp_instmem_hash(client, h_ctxdma, chn_num);
-    let mut hash_slot = None;
-    for probe in 0..1024u32 {
-        let s = ((base_hash + probe) & 0x3ff) as usize;
-        if (g.disp_hash_used[s >> 6] & (1u64 << (s & 63))) == 0 {
-            hash_slot = Some(s as u32);
-            break;
-        }
-    }
-    let Some(slot) = hash_slot else {
+    let Some(slot) =
+        nvdisp_instmem::probe_free_hash_slot(&g.disp_hash_used, client, h_ctxdma, chn_num)
+    else {
         return ST_NO_MEMORY;
     };
-    let word1 =
-        (client & 0x3fff) | ((u32::from(inst_32b_idx) << 14) & 0x01ff_c000) | (chn_num << 25);
-    let ht_pa = g.disp_instmem_pa + u64::from(slot) * 8;
-    g.mem.wr32_words(ht_pa, &[h_ctxdma, word1]);
+    let entry = nvdisp_instmem::encode_hash_entry(client, h_ctxdma, chn_num, inst_32b_idx);
+    let ht_pa = g.disp_instmem_pa + nvdisp_instmem::hash_slot_offset(slot);
+    g.mem.wr32_words(ht_pa, &entry);
     let _ = g.mem.fb_flush();
-    let iu = usize::from(inst_32b_idx);
-    g.disp_inst_used[iu >> 6] |= 1u64 << (iu & 63);
-    let hs = slot as usize;
-    g.disp_hash_used[hs >> 6] |= 1u64 << (hs & 63);
+    nvdisp_instmem::mark_inst_used(&mut g.disp_inst_used, inst_32b_idx);
+    nvdisp_instmem::mark_hash_used(&mut g.disp_hash_used, slot);
     g.disp_binds[bind_slot] = crate::ga10x::DispInstBind {
         used: true,
         client,
@@ -7027,14 +7000,14 @@ fn disp_instmem_bind_raw(
 }
 
 fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) {
+    use nv_rs_core::gpu::nvdisp_instmem;
     let b = g.disp_binds[i];
     if !b.used {
         return;
     }
-    let ht_pa = g.disp_instmem_pa + u64::from(b.hash_slot) * 8;
+    let ht_pa = g.disp_instmem_pa + nvdisp_instmem::hash_slot_offset(u32::from(b.hash_slot));
     g.mem.wr32_words(ht_pa, &[0, 0]);
-    let hs = usize::from(b.hash_slot);
-    g.disp_hash_used[hs >> 6] &= !(1u64 << (hs & 63));
+    nvdisp_instmem::clear_hash_used(&mut g.disp_hash_used, u32::from(b.hash_slot));
     g.disp_binds[i].used = false;
     let mut hi = usize::from(g.disp_binds_hi);
     while hi > 0 && !g.disp_binds[hi - 1].used {
@@ -7045,8 +7018,7 @@ fn clear_disp_bind_slot(g: &mut Ga10xGpu, i: usize) {
         .iter()
         .any(|o| o.used && o.inst_32b_idx == b.inst_32b_idx)
     {
-        let iu = usize::from(b.inst_32b_idx);
-        g.disp_inst_used[iu >> 6] &= !(1u64 << (iu & 63));
+        nvdisp_instmem::clear_inst_used(&mut g.disp_inst_used, b.inst_32b_idx);
     }
 }
 
@@ -7138,12 +7110,15 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
     else {
         return 0;
     };
+    use nv_rs_core::gpu::nvdisp_instmem;
     let flags = rd(params, 0x20);
-    let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
-    let old_base =
-        (u64::from(g.mem.rd32(desc_pa + 4)) << 8) | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
-    let old_end =
-        (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
+    let desc_pa = g.disp_instmem_pa + nvdisp_instmem::descriptor_offset(idx);
+    let (old_base, old_end) = nvdisp_instmem::decode_ctxdma_addr_range([
+        g.mem.rd32(desc_pa + 4),
+        g.mem.rd32(desc_pa + 8),
+        g.mem.rd32(desc_pa + 12),
+        g.mem.rd32(desc_pa + 16),
+    ]);
     let mut base = old_base;
     let mut end = old_end;
     if flags & 1 != 0 {
@@ -7157,15 +7132,8 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
         let lim = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
         end = base.saturating_add(lim);
     }
-    g.mem.wr32_words(
-        desc_pa + 4,
-        &[
-            (base >> 8) as u32,
-            (base >> 40) as u32,
-            (end >> 8) as u32,
-            (end >> 40) as u32,
-        ],
-    );
+    let words = nvdisp_instmem::encode_ctxdma_addr_range(base, end);
+    g.mem.wr32_words(desc_pa + 4, &words);
     let _ = g.mem.fb_flush();
     0
 }
@@ -7184,6 +7152,7 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     purge_deferred_kcbs(client, handle);
+    crate::ga10x_events::gv100_cancel_kcb(client, handle);
     if let Some(g) = ga10x::get(gpu) {
         g.ev.cancel_kernel_cb(client, handle);
     } else {
@@ -7195,6 +7164,7 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
 #[inline(never)]
 fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     purge_deferred_kcbs(client, 0);
+    crate::ga10x_events::gv100_cancel_kcb(client, 0);
     ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(client, 0);
     });
@@ -7675,11 +7645,13 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
 /// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
+    crate::ga10x_events::gv100_wait_cancelled_kcbs();
     ga10x::each_active(|g| {
         if g.ev.has_pending_kcb() {
             g.ev.dispatch_kernel_cbs();
         }
     });
+    crate::ga10x_events::gv100_dispatch_all_kcbs();
 }
 
 /// Dispatches snapshotted modeset VBLANK/hotplug work outside `nv_rs_rmapi_lock`.
@@ -7736,6 +7708,7 @@ unsafe fn gpu_events(
         }
         let events = &node.classes.events;
         let mut kcb_ring_full = false;
+        let mut schedule_retry = false;
         if let Some(g) = ga10x::get(gpu) {
             if mask & (1 << crate::ga10x_events::SLOT_GSP) != 0 {
                 let _ = g.drain_gsp_msgq();
@@ -7926,6 +7899,119 @@ unsafe fn gpu_events(
                     }
                 }
             }
+        } else if (mask & (1 << crate::ga10x_events::SLOT_DISP)) != 0 {
+            let work = crate::ga10x_events::gv100_take_disp_work(gpu);
+            let mut requeue_sv = 0u8;
+            let (mut requeue_exc_win, mut requeue_exc_winim, mut requeue_exc_other) =
+                (0u32, 0u32, 0u32);
+            let mut requeue_exc_restarts = false;
+            if work.sv_mask != 0
+                || (work.exc_win | work.exc_winim | work.exc_other) != 0
+                || work.retry_exc_restarts
+                || (work.aux_plug | work.aux_unplug | work.aux_irq) != 0
+            {
+                let outcome = crate::rmapi_node::with_live_engines_locked(|engines| {
+                    if let Some(eng) = engines.by_gpu_mut(gpu) {
+                        crate::gv100_display::service_deferred_disp_irqs(eng, work, 0)
+                    } else {
+                        crate::gv100_display::DeferredDispOutcome::default()
+                    }
+                });
+                requeue_sv = outcome.requeue_sv;
+                requeue_exc_win = outcome.requeue_exc_win;
+                requeue_exc_winim = outcome.requeue_exc_winim;
+                requeue_exc_other = outcome.requeue_exc_other;
+                requeue_exc_restarts = outcome.requeue_exc_restarts;
+                if outcome.plug_dpy != 0 || outcome.unplug_dpy != 0 || outcome.aux_irq_dpy != 0 {
+                    crate::ga10x_events::gv100_queue_hotplug(
+                        gpu,
+                        outcome.plug_dpy,
+                        outcome.unplug_dpy,
+                        outcome.aux_irq_dpy,
+                    );
+                }
+            }
+            let awaken_core = work.awaken_other & 1;
+            let mut awaken_paused = false;
+            if work.awaken_win != 0 || awaken_core != 0 {
+                for (slot_idx, slot) in events
+                    .events
+                    .iter()
+                    .enumerate()
+                    .skip(work.awaken_resume_idx as usize)
+                {
+                    let Some(e) = slot else {
+                        continue;
+                    };
+                    if e.gpu_id != gpu || (e.notify_index & 0xffff) != 0 {
+                        continue;
+                    }
+                    let Some(src_obj) = node.server.object(e.client, e.source) else {
+                        continue;
+                    };
+                    let Some(src_en) = node.classes.find(e.client, e.source) else {
+                        continue;
+                    };
+                    if src_en.gpu_id != gpu {
+                        continue;
+                    }
+                    let win_hit = src_obj.class == 0xc37e
+                        && src_en.instance < 32
+                        && (work.awaken_win & (1 << src_en.instance)) != 0;
+                    let core_hit = src_obj.class == 0xc37d && awaken_core != 0;
+                    if !(win_hit || core_hit) {
+                        continue;
+                    }
+                    if e.callback_fn != 0 {
+                        let cb = crate::ga10x_events::PendingKernelCb {
+                            client: e.client,
+                            class: e.class,
+                            h_event: e.handle,
+                            data: 0,
+                            status: 0,
+                            callback_fn: e.callback_fn,
+                            callback_arg: e.callback_arg,
+                            ev_data: [0, 0],
+                            ev_data_words: 0,
+                        };
+                        if !crate::ga10x_events::gv100_queue_kcb(gpu, cb) {
+                            // Ring filled mid-pass: record this listener's slab slot so the
+                            // retry resumes here once callbacks drain outside the RM lock,
+                            // instead of restarting the channel's listener sequence from slot 0.
+                            crate::ga10x_events::gv100_save_awaken_resume(
+                                gpu,
+                                slot_idx as u32,
+                                work.awaken_win,
+                                awaken_core,
+                            );
+                            awaken_paused = true;
+                            schedule_retry = true;
+                            break;
+                        }
+                    } else if let Some(os) =
+                        events.os.iter().flatten().find(|o| o.serial == e.record)
+                    {
+                        nv_rs_rmapi_file_post(os.file);
+                    }
+                }
+            }
+            let kick_more_awaken = work.has_more_awaken && !awaken_paused;
+            if requeue_sv != 0
+                || (requeue_exc_win | requeue_exc_winim | requeue_exc_other) != 0
+                || requeue_exc_restarts
+                || kick_more_awaken
+            {
+                crate::ga10x_events::gv100_requeue_disp_work(
+                    gpu,
+                    requeue_sv,
+                    requeue_exc_win,
+                    requeue_exc_winim,
+                    requeue_exc_other,
+                    requeue_exc_restarts,
+                    kick_more_awaken,
+                );
+                schedule_retry = true;
+            }
         }
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
@@ -7961,7 +8047,7 @@ unsafe fn gpu_events(
                 nv_rs_rmapi_file_post(os.file);
             }
         }
-        if kcb_ring_full {
+        if kcb_ring_full || schedule_retry {
             unsafe extern "C" {
                 fn nv_rs_rmapi_engine_events_later();
             }
@@ -9157,6 +9243,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             };
             if op_type <= 2 {
                 node.classes.memory.insert(memory_object(h_virt)).unwrap();

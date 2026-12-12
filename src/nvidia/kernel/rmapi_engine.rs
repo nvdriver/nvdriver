@@ -296,6 +296,8 @@ const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GV100_DISP: u32 = 0x4453_0001;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -968,6 +970,15 @@ pub struct LiveEngine {
     /// subsequent `activate()` / `activate_legacy()` refuses to reset and reuse the VRAM
     /// allocation window after unconfirmed teardown.
     pub pt_quiescence_unconfirmed: bool,
+    /// Per-GPU Volta GV100 NvDisplay `v03_00` hardware runtime state (heap-allocated only
+    /// on display-equipped SKUs where `disp_instmem_pa` is `Some`; null on headless V100).
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) gv100_display: *mut crate::gv100_display::Gv100DisplayState,
+    /// True when display initialization (`init_on_engine`) failed for a display-present GV100
+    /// so native display allocations fail closed (`INVALID_STATE`) and `modeset_ffi` never
+    /// falls back to the synthetic `DisplayEngineState`.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) gv100_display_init_failed: bool,
 }
 
 struct CheckedBar0Io<'a>(&'a mut LiveEngine);
@@ -1158,6 +1169,10 @@ impl LiveEngine {
             unresolved_pd_migrations: KernelVec::new(),
             external_pd_roots: KernelVec::new(),
             pt_quiescence_unconfirmed: false,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_display: core::ptr::null_mut(),
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_display_init_failed: false,
         }
     }
 
@@ -1223,6 +1238,14 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline]
+    pub(crate) fn record_bringup_note(&self, code: u32, value: u32) {
+        if !self.pci.is_null() {
+            unsafe { nv_rs_bringup_note(self.pci, code, value) };
+        }
+    }
+
     fn clear_runtime_vecs_preserving_unconfirmed(
         &mut self,
         clear_gr_state: bool,
@@ -1252,6 +1275,8 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        let _ = crate::gv100_display::teardown_on_engine(self);
         self.unresolved_pt_detaches.clear_and_free();
         self.clear_runtime_vecs_preserving_unconfirmed(true, true, true);
         self.dyn_bar1.clear_and_free();
@@ -1636,7 +1661,7 @@ impl LiveEngine {
         restore.map_err(|st| (st, true))
     }
 
-    fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+    pub(crate) fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -1659,6 +1684,55 @@ impl LiveEngine {
         let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
         res?;
         restore
+    }
+
+    /// Writes `words` sequentially to VRAM physical address `phys` through the BAR0 PRAMIN
+    /// window (`0x1700` / `0x700000`), saving and restoring `PRAMIN_WIN_REG`.
+    pub(crate) fn pramin_write_words_checked(
+        &self,
+        phys: u64,
+        words: &[u32],
+    ) -> Result<(), NvStatus> {
+        let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
+        if saved == u32::MAX {
+            return Err(status::INVALID_STATE);
+        }
+        let res = (|| {
+            let mut cur_win = u32::MAX;
+            let mut idx = 0usize;
+            while idx < words.len() {
+                let addr = phys.wrapping_add((idx as u64) * 4);
+                let win = (addr >> 16) as u32;
+                if win != cur_win {
+                    self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
+                    cur_win = win;
+                }
+                self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), words[idx])?;
+                idx += 1;
+            }
+            Ok(())
+        })();
+        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        res?;
+        restore
+    }
+
+    /// Resolves the DMA physical address of page `page_index` inside RM sysmem allocation `token`.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn sysmem_page_dma(&self, token: u64, page_index: u64) -> Option<u64> {
+        let mut phys = 0u64;
+        if unsafe { nv_rs_rmapi_os_page_dma(self.gpu_id, token, page_index, &mut phys) } == 0 {
+            Some(phys)
+        } else {
+            None
+        }
+    }
+
+    /// Busy-waits for `microseconds` using the kernel OS timer primitive (`nv_rs_os_busy_us`).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline]
+    pub(crate) fn os_busy_us(microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
     }
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
@@ -5128,7 +5202,7 @@ impl LiveEngine {
         Err(status::TIMEOUT)
     }
 
-    fn flush_bus_checked(&self) -> Result<(), NvStatus> {
+    pub(crate) fn flush_bus_checked(&self) -> Result<(), NvStatus> {
         self.flush_bus_mask_checked(1)
     }
 
@@ -5198,6 +5272,8 @@ impl LiveEngine {
         bar1_bytes: u64,
         use_dynamic_bar1: bool,
         vram_usable: u64,
+        disp_instmem_pa: Option<u64>,
+        populate_board: Option<&mut dyn FnMut(&mut nv_rs_core::gpu::display_outputs::BoardDisplayInfo)>,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
         runlists: &dyn RunlistOwner,
@@ -5369,6 +5445,26 @@ impl LiveEngine {
         if !use_dynamic_bar1 {
             self.extend_bar1_identity_map(vram_usable);
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if let Some(instmem_pa) = disp_instmem_pa {
+                let mut cb = populate_board;
+                let st = crate::gv100_display::init_on_engine(self, instmem_pa, |board| {
+                    if let Some(f) = cb.as_deref_mut() {
+                        f(board);
+                    }
+                });
+                let code = match st {
+                    Ok(()) => 0,
+                    Err(e) => e.0,
+                };
+                unsafe { nv_rs_bringup_note(pci, NOTE_GV100_DISP, code) };
+            } else {
+                crate::gv100_display::set_init_failed(self, false);
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (disp_instmem_pa, populate_board);
         Ok(())
     }
 
@@ -6996,13 +7092,26 @@ impl LiveEngine {
         clean
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_available(&self) -> bool {
+        self.available()
+    }
+
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn set_test_removing_pci(&mut self, pci: *mut c_void) {
+        self.removing_pci = pci;
+    }
+
     fn available(&self) -> bool {
         !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
     }
 
     fn has_retirement_work(&self) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
-        if self.deferred_bar1.is_some() || !self.removing_pci.is_null() {
+        if self.deferred_bar1.is_some()
+            || !self.removing_pci.is_null()
+            || crate::gv100_display::has_pending_retirement(self)
+        {
             return true;
         }
         self.pt_quiescence_unconfirmed()
@@ -7015,6 +7124,7 @@ impl LiveEngine {
         if !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
+            && !crate::gv100_display::has_pending_retirement(self)
         {
             return true;
         }
@@ -7025,6 +7135,10 @@ impl LiveEngine {
 
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        let gv100_disp_clean = crate::gv100_display::teardown_on_engine(self);
+        #[cfg(nv_rs_edu_guest)]
+        let gv100_disp_clean = true;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
@@ -7339,7 +7453,7 @@ impl LiveEngine {
             && self.unresolved_pd_migrations.is_empty()
             && self.external_pd_roots.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
-        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean;
+        let hw_clean = quiesced && gv100_bar1_clean && bar2_method_bufs_clean && gv100_disp_clean;
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
@@ -7354,7 +7468,8 @@ impl LiveEngine {
                         .saturating_add(usize::from(!runlist_clean))
                         .saturating_add(usize::from(!gr_idle_clean))
                         .saturating_add(usize::from(!gv100_bar1_clean))
-                        .saturating_add(usize::from(!bar2_method_bufs_clean)) as u32;
+                        .saturating_add(usize::from(!bar2_method_bufs_clean))
+                        .saturating_add(usize::from(!gv100_disp_clean)) as u32;
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
                 }
@@ -9992,6 +10107,99 @@ impl Engine for LiveEngine {
         }
         LiveEngine::visit_bar1_pinned_vram(self, visit)
     }
+
+    fn bind_display_context_dma(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        channel: u32,
+        ctx_dma: u32,
+    ) -> NvStatus {
+        if !self.active || self.gpu_id != gpu {
+            return status::NOT_SUPPORTED;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            NvStatus(crate::gv100_display::bind_ctxdma_for_handle(
+                self, None, client, channel, ctx_dma,
+            ))
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (client, channel, ctx_dma);
+            status::NOT_SUPPORTED
+        }
+    }
+
+    fn display_runtime_ready(&self, gpu: u32) -> Result<(), NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if self.gpu_id == gpu && crate::gv100_display::is_failed_or_pending_retirement(self) {
+                return Err(status::INVALID_STATE);
+            }
+            if !self.active || self.gpu_id != gpu || !crate::gv100_display::is_active(self) {
+                return Err(status::NOT_READY);
+            }
+            Ok(())
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            Ok(())
+        }
+    }
+
+    fn destruct_display_object(&mut self, gpu: u32, client: u32, handle: u32, class: u32) {
+        if self.gpu_id != gpu {
+            return;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gv100_display::destruct_display_object(self, client, handle, class);
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (client, handle, class);
+    }
+
+    fn display_memory_busy(&mut self, gpu: u32, client: u32, handle: u32) -> bool {
+        if self.gpu_id != gpu {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gv100_display::memory_has_active_display_ref(self, client, handle, None)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (client, handle);
+            false
+        }
+    }
+
+    fn display_vram_busy(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        if self.gpu_id != gpu {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::gv100_display::memory_has_active_display_ref(
+                self,
+                client,
+                handle,
+                Some((offset, bytes)),
+            )
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (client, handle, offset, bytes);
+            false
+        }
+    }
 }
 
 /// Maximum number of concurrently active live GPUs supported by `LiveEnginePool`.
@@ -10100,6 +10308,42 @@ impl LiveEnginePool {
         }
     }
 
+    /// Looks up any engine slot owned by `gpu_id`, including inactive slots retained for
+    /// pending display retirement or DMA recovery.
+    pub(crate) fn retained_by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveEngine> {
+        if gpu_id == 0 {
+            return None;
+        }
+        self.engines.iter_mut().find(|e| e.gpu_id == gpu_id)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn for_each_retained_mut(&mut self, mut f: impl FnMut(&mut LiveEngine)) {
+        for e in self.engines.iter_mut() {
+            if e.active || e.gpu_id != 0 {
+                f(e);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_slot(&self, idx: usize) -> &LiveEngine {
+        &self.engines[idx]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_slot_mut(&mut self, idx: usize) -> &mut LiveEngine {
+        &mut self.engines[idx]
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn has_failed_gv100_display(&self, gpu_id: u32) -> bool {
+        gpu_id != 0
+            && self
+                .engines
+                .iter()
+                .any(|e| e.gpu_id == gpu_id && crate::gv100_display::is_failed_or_pending_retirement(e))
+    }
     pub fn any_fault_buffer_enabled(&self) -> bool {
         self.engines
             .iter()
@@ -10154,6 +10398,8 @@ impl LiveEnginePool {
         bar1_bytes: u64,
         use_dynamic_bar1: bool,
         vram_usable: u64,
+        disp_instmem_pa: Option<u64>,
+        populate_board: Option<&mut dyn FnMut(&mut nv_rs_core::gpu::display_outputs::BoardDisplayInfo)>,
         golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
         bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
         runlists: &dyn RunlistOwner,
@@ -10175,6 +10421,8 @@ impl LiveEnginePool {
             bar1_bytes,
             use_dynamic_bar1,
             vram_usable,
+            disp_instmem_pa,
+            populate_board,
             golden,
             bar2_plan,
             runlists,
@@ -10453,6 +10701,7 @@ impl LiveEnginePool {
             if let Some(mut bar1) = engine.deferred_bar1.take() {
                 bar1.retire_removed();
             }
+            crate::gv100_display::force_free_on_engine(engine);
             engine.clear_and_free();
             engine.bar1_ext_pdb = 0;
             engine.bar1_ext_pde1 = 0;
@@ -12558,6 +12807,61 @@ impl Engine for LiveEnginePool {
         {
             let _ = (gpu, pdb_phys, space_id);
             false
+        }
+    }
+
+    fn bind_display_context_dma(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        channel: u32,
+        ctx_dma: u32,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.bind_display_context_dma(gpu, client, channel, ctx_dma),
+            None => status::NOT_SUPPORTED,
+        }
+    }
+
+    fn display_runtime_ready(&self, gpu: u32) -> Result<(), NvStatus> {
+        if let Some(e) = self.by_gpu(gpu) {
+            return e.display_runtime_ready(gpu);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if self.has_failed_gv100_display(gpu) {
+                return Err(status::INVALID_STATE);
+            }
+            return Err(status::NOT_READY);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        Ok(())
+    }
+
+    fn destruct_display_object(&mut self, gpu: u32, client: u32, handle: u32, class: u32) {
+        if let Some(e) = self.retained_by_gpu_mut(gpu) {
+            e.destruct_display_object(gpu, client, handle, class);
+        }
+    }
+
+    fn display_memory_busy(&mut self, gpu: u32, client: u32, handle: u32) -> bool {
+        match self.retained_by_gpu_mut(gpu) {
+            Some(e) => e.display_memory_busy(gpu, client, handle),
+            None => false,
+        }
+    }
+
+    fn display_vram_busy(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        offset: u64,
+        bytes: u64,
+    ) -> bool {
+        match self.retained_by_gpu_mut(gpu) {
+            Some(e) => e.display_vram_busy(gpu, client, handle, offset, bytes),
+            None => false,
         }
     }
 }
@@ -16334,6 +16638,8 @@ mod tests {
                 0,
                 false,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -16582,6 +16888,8 @@ mod tests {
                 0,
                 false,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -16616,6 +16924,8 @@ mod tests {
                 0,
                 false,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -16717,6 +17027,8 @@ mod tests {
                 0,
                 false,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -19202,6 +19514,7 @@ mod tests {
             let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
             node.classes.memory.insert(memory::Object {
                 client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, duped: false,
+                display_pin: (0, 0),
                 backing: memory::Backing::Video {
                     offset: userd_address, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0,
                 },
@@ -20527,6 +20840,7 @@ mod tests {
                     size: 0x1000,
                     p2p: 0,
                     duped: false,
+                    display_pin: (0, 0),
                     backing: memory::Backing::Video {
                         offset: userd_address,
                         bytes: 0x1000,
@@ -22195,6 +22509,8 @@ mod tests {
             0,
             false,
             12 * 1024 * 1024,
+            None,
+            None,
             &golden,
             &bar2_plan,
             &runlists,
@@ -22246,6 +22562,8 @@ mod tests {
             0,
             true,
             0x4_0000_0000,
+            None,
+            None,
             &golden,
             &bar2_plan,
             &runlists,
@@ -22267,6 +22585,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -22617,6 +22937,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -22647,6 +22969,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -22663,6 +22987,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -22743,6 +23069,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -22785,6 +23113,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,
@@ -22835,6 +23165,8 @@ mod tests {
                 0,
                 true,
                 0x4_0000_0000,
+                None,
+                None,
                 &golden,
                 &bar2_plan,
                 &runlists,

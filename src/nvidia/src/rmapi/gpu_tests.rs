@@ -12339,6 +12339,10 @@ mod pr10_tests {
         bar1_can_retire: bool,
         disp_bind_status: Option<nv_rs_abi::NvStatus>,
         disp_bind_calls: Vec<(u32, u32, u32, u32)>,
+        disp_runtime_err: Option<nv_rs_abi::NvStatus>,
+        disp_destruct_calls: Vec<(u32, u32, u32, u32)>,
+        disp_busy_mem: Vec<(u32, u32, u32)>,
+        disp_busy_queries: Vec<(u32, u32, u32)>,
     }
 
     impl TestEngine {
@@ -12660,6 +12664,19 @@ mod pr10_tests {
         ) -> nv_rs_abi::NvStatus {
             self.disp_bind_calls.push((gpu, client, channel, ctx_dma));
             self.disp_bind_status.unwrap_or(status::NOT_SUPPORTED)
+        }
+        fn display_runtime_ready(&self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            match self.disp_runtime_err {
+                Some(st) => Err(st),
+                None => Ok(()),
+            }
+        }
+        fn destruct_display_object(&mut self, gpu: u32, client: u32, handle: u32, class: u32) {
+            self.disp_destruct_calls.push((gpu, client, handle, class));
+        }
+        fn display_memory_busy(&mut self, gpu: u32, client: u32, handle: u32) -> bool {
+            self.disp_busy_queries.push((gpu, client, handle));
+            self.disp_busy_mem.contains(&(gpu, client, handle))
         }
         fn unmap_space(
             &mut self,
@@ -19216,6 +19233,7 @@ mod pr10_tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .is_ok());
         // Fixed DMA_MAP overlapping the quarantined extent must be rejected.
@@ -22393,6 +22411,511 @@ mod pr10_tests {
             }
         }
     }
+
+    #[test]
+    fn gv100_display_control_admission_runtime_ready_and_destruct_pinning() {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0, 0x3b);
+        facts.display_fuse = Some(DisplayFuse { fuse: 0, jtag: 0 });
+        facts.video = Some(crate::rmapi::memory::VideoRegion {
+            base: 0,
+            last: 0x0fff_ffff,
+        });
+        g.facts = Some(facts);
+        let gpu_id = g.card.gpu_id;
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(0, true, 1);
+        let cl = root(&mut node, &who);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let mut dev_p = device_block(cl);
+        dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, status::OK.0);
+        let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_common) = alloc(&mut node, &who, dev, 0x0073, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_disp) = alloc(&mut node, &who, dev, 0xc370, &[]);
+        assert_eq!(st, status::OK.0);
+
+        // `Server::admits_control` enforces target class hierarchy, active ABI method tables,
+        // and serialized/rejected flag checks (so flags=4 falls through to LIB_RM_VERSION_MISMATCH).
+        assert!(node.server.admits_control(cl, h_common, 0x0073_0102, 0));
+        assert!(node.server.admits_control(cl, h_common, 0x0073_1343, 0));
+        assert!(node.server.admits_control(cl, h_disp, 0x5070_0457, 0));
+        assert!(node.server.admits_control(cl, h_disp, 0xc370_0104, 0));
+        assert!(!node.server.admits_control(cl, h_common, 0x0073_0102, 4));
+        assert!(!node.server.admits_control(cl, h_common, 0x0073_0102, 1));
+        assert!(!node.server.admits_control(cl, dev, 0x0073_0102, 0));
+        assert!(!node.server.admits_control(cl, sub, 0x0073_0102, 0));
+        assert!(!node.server.admits_control(cl, h_common, 0x5070_0457, 0));
+        assert!(!node.server.admits_control(cl, h_disp, 0x0073_0102, 0));
+
+        // Verify `0x0073_0102` with `flags = 4` (CONTROL_FLAG_SERIALIZED) and a valid 12-byte
+        // parameter block returns `LIB_RM_VERSION_MISMATCH` via `Server::control_with_version`.
+        let mut ser_ctrl = [0u8; 32];
+        ser_ctrl[0..4].copy_from_slice(&cl.to_le_bytes());
+        ser_ctrl[4..8].copy_from_slice(&h_common.to_le_bytes());
+        ser_ctrl[8..12].copy_from_slice(&0x0073_0102u32.to_le_bytes());
+        ser_ctrl[12..16].copy_from_slice(&4u32.to_le_bytes()); // CONTROL_FLAG_SERIALIZED
+        ser_ctrl[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        ser_ctrl[24..28].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut ser_ctrl,
+                &mut [0u8; 12],
+            ),
+            status::LIB_RM_VERSION_MISMATCH.0
+        );
+
+        // When native GV100 display initialization failed (`display_runtime_ready` returns
+        // `INVALID_STATE`), channel allocation must fail closed without creating a register window.
+        let core_sz = crate::rmapi::abi::parameter_size(0xc37d, true).unwrap() as usize;
+        let win_sz = crate::rmapi::abi::parameter_size(0xc37e, true).unwrap() as usize;
+        eng.disp_runtime_err = Some(status::INVALID_STATE);
+        let h_bad_core = 0x7700_0010u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                h_disp,
+                h_bad_core,
+                0xc37d,
+                &mut vec![0u8; core_sz],
+            ),
+            status::INVALID_STATE.0
+        );
+        assert!(node.classes.find(cl, h_bad_core).is_none());
+
+        // Once the runtime is ready, channel allocation succeeds and freeing `0xc370` invokes
+        // `destruct_display_object` on child display channels and the `0xc370` root itself.
+        eng.disp_runtime_err = None;
+        let h_core = 0x7700_0011u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                h_disp,
+                h_core,
+                0xc37d,
+                &mut vec![0u8; core_sz],
+            ),
+            status::OK.0
+        );
+        let h_win0 = 0x7700_0012u32;
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                h_disp,
+                h_win0,
+                0xc37e,
+                &mut vec![0u8; win_sz],
+            ),
+            status::OK.0
+        );
+
+        // Allocate backing VRAM, mark it busy in `display_memory_busy`, and free it: the
+        // backing MUST stay pinned as an orphan rather than being released to the allocator.
+        let mem_h = 0x7700_0001u32;
+        let mut heap = [0u8; 0xb8];
+        heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        heap[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes());
+        heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        heap[0x2c..0x30].copy_from_slice(&mem_h.to_le_bytes());
+        heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+        heap[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut heap,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let backing = node.classes.memory.find(cl, mem_h).unwrap().backing;
+        eng.disp_busy_mem.push((gpu_id, cl, mem_h));
+        let mut free_mem = [0u8; 16];
+        free_mem[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_mem[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_mem[8..12].copy_from_slice(&mem_h.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_mem,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert!(node.classes.memory.find(cl, mem_h).is_none());
+        assert!(
+            node.classes.memory.has_backing_ref(gpu_id, backing),
+            "busy display backing must remain pinned as an orphan"
+        );
+        assert!(node.classes.memory.has_display_orphan());
+        // USERD video orphan helper must not confuse or drop a display-pinned video orphan.
+        if let crate::rmapi::memory::Backing::Video { offset, .. } = backing {
+            node.classes.memory.drop_video_orphan(gpu_id, offset);
+            assert!(node.classes.memory.has_backing_ref(gpu_id, backing));
+        }
+
+        // Also allocate system memory + an unrelated USERD system orphan, mark the display
+        // sysmem busy, free it, verify in-place pin does not grow `objects.len()`, and confirm
+        // `take_system_orphan` leaves the display orphan untouched while `release_display_orphans`
+        // reclaims both display-pinned VRAM and sysmem once display is no longer busy without
+        // disturbing the unrelated USERD orphan.
+        // Create an explicit vacant slot BEFORE `sys_h` so a remove-and-reinsert implementation
+        // would both reuse `vacant_slot` and bump `object_slot_ops` / `slot_object_id`.
+        let dummy_h = 0x7700_00ffu32;
+        node.classes
+            .memory
+            .insert(crate::rmapi::memory::Object {
+                client: cl,
+                handle: dummy_h,
+                gpu: gpu_id,
+                size: 0x1000,
+                backing: crate::rmapi::memory::Backing::System {
+                    pages: 0xfeed_face_0000,
+                    contiguous: true,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+                display_pin: (0, 0),
+            })
+            .unwrap();
+        let vacant_slot = node
+            .classes
+            .memory
+            .objects
+            .iter()
+            .position(|s| s.is_some_and(|o| o.client == cl && o.handle == dummy_h))
+            .unwrap();
+
+        let sys_h = 0x7700_0002u32;
+        let mut sys_heap = [0u8; 0xb8];
+        sys_heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        sys_heap[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        sys_heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+        sys_heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        sys_heap[0x2c..0x30].copy_from_slice(&sys_h.to_le_bytes());
+        sys_heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+        sys_heap[0x38..0x3c].copy_from_slice(&0x0200_0000u32.to_le_bytes()); // LOCATION_PCI
+        sys_heap[0x58..0x60].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut sys_heap,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let sys_slot = node
+            .classes
+            .memory
+            .objects
+            .iter()
+            .position(|s| s.is_some_and(|o| o.client == cl && o.handle == sys_h))
+            .unwrap();
+        assert!(vacant_slot < sys_slot);
+
+        let sys_backing = node.classes.memory.find(cl, sys_h).unwrap().backing;
+        let sys_pages = match sys_backing {
+            crate::rmapi::memory::Backing::System { pages, .. } => pages,
+            other => panic!("expected system backing, got {other:?}"),
+        };
+        let userd_pages = 0xdead_beef_0000u64;
+        node.classes
+            .memory
+            .insert(crate::rmapi::memory::Object {
+                client: 0,
+                handle: 0,
+                gpu: gpu_id,
+                size: 0x1000,
+                backing: crate::rmapi::memory::Backing::System {
+                    pages: userd_pages,
+                    contiguous: true,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                },
+                p2p: 0,
+                duped: false,
+                display_pin: (0, 0),
+            })
+            .unwrap();
+        // Now free `dummy_h` right before pinning `sys_h` so `vacant_slot < sys_slot` is empty.
+        let _ = node.classes.memory.remove(cl, dummy_h).unwrap();
+        assert!(node.classes.memory.objects[vacant_slot].is_none());
+        eng.disp_busy_mem.push((gpu_id, cl, sys_h));
+        let slots_before_pin = node.classes.memory.objects.len();
+        let slot_ops_before_pin = node.classes.memory.object_slot_ops;
+        let sys_obj_id_before_pin = node.classes.memory.slot_object_id(sys_slot);
+        let mut free_sys = [0u8; 16];
+        free_sys[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_sys[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_sys[8..12].copy_from_slice(&sys_h.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_sys,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        // True in-place conversion: zero slot alloc/clear operations, earlier vacant slot untouched,
+        // same slab index, and identical object_id.
+        assert_eq!(node.classes.memory.objects.len(), slots_before_pin);
+        assert_eq!(node.classes.memory.object_slot_ops, slot_ops_before_pin);
+        assert_eq!(
+            node.classes.memory.slot_object_id(sys_slot),
+            sys_obj_id_before_pin
+        );
+        assert!(node.classes.memory.objects[vacant_slot].is_none());
+        let pinned = node.classes.memory.objects[sys_slot].unwrap();
+        assert_eq!(
+            (pinned.client, pinned.handle, pinned.display_pin),
+            (0, 0, (cl, sys_h))
+        );
+        assert!(node.classes.memory.has_backing_ref(gpu_id, sys_backing));
+        assert!(!node.classes.memory.has_system_orphan(sys_pages));
+        assert!(node.classes.memory.take_system_orphan(sys_pages).is_none());
+        assert!(!os.freed_pages.contains(&sys_pages));
+
+        // Software-only `NoEngine` / `NoOs` allocation rollback (such as `gv100_display::post_escape`
+        // freeing a failed display-channel handle) must NOT sweep unrelated busy display orphans.
+        let h_rollback_win = 0x5000_0099u32;
+        let mut win1_params = vec![0u8; win_sz];
+        win1_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                h_disp,
+                h_rollback_win,
+                0xc37e,
+                &mut win1_params,
+            ),
+            status::OK.0
+        );
+        let mut free_rb = [0u8; 16];
+        free_rb[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_rb[4..8].copy_from_slice(&h_disp.to_le_bytes());
+        free_rb[8..12].copy_from_slice(&h_rollback_win.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut crate::rmapi::memory::NoOs,
+                &mut crate::rmapi::channel::NoEngine,
+                who,
+                escape::RM_FREE,
+                &mut free_rb,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert!(node.classes.memory.has_display_orphan());
+        assert!(node.classes.memory.has_backing_ref(gpu_id, backing));
+        assert!(node.classes.memory.has_backing_ref(gpu_id, sys_backing));
+        // Direct calls with either `NoEngine` or `NoOs` also refuse to sweep display orphans.
+        node.release_display_orphans(&mut os, &mut crate::rmapi::channel::NoEngine);
+        node.release_display_orphans(&mut crate::rmapi::memory::NoOs, &mut eng);
+        assert!(node.classes.memory.has_backing_ref(gpu_id, backing));
+        assert!(node.classes.memory.has_backing_ref(gpu_id, sys_backing));
+
+        // Forward cursor check: keep earlier VRAM orphan (`mem_h`) busy while later sysmem orphan
+        // (`sys_h`) becomes idle. A single sweep must query `mem_h` at most ONCE while reclaiming
+        // `sys_h` cleanly.
+        eng.disp_busy_mem.retain(|&x| x != (gpu_id, cl, sys_h));
+        eng.disp_busy_queries.clear();
+        node.release_display_orphans(&mut os, &mut eng);
+        assert_eq!(
+            eng.disp_busy_queries
+                .iter()
+                .filter(|&&q| q == (gpu_id, cl, mem_h))
+                .count(),
+            1,
+            "busy earlier orphan must be checked at most once per sweep"
+        );
+        assert!(node.classes.memory.has_backing_ref(gpu_id, backing));
+        assert!(!node.classes.memory.has_backing_ref(gpu_id, sys_backing));
+        assert!(os.freed_pages.contains(&sys_pages));
+        assert!(node.classes.memory.has_display_orphan());
+
+        // Once the remaining display orphan retires, sweeping reclaims its VRAM backing while
+        // leaving the unrelated USERD system orphan intact.
+        eng.disp_busy_mem.clear();
+        node.release_display_orphans(&mut os, &mut eng);
+        assert!(!node.classes.memory.has_display_orphan());
+        assert!(!node.classes.memory.has_backing_ref(gpu_id, backing));
+        assert_eq!(node.classes.memory.video_allocated_bytes(gpu_id), Ok(0));
+        assert!(node.classes.memory.has_system_orphan(userd_pages));
+
+        let mut free_disp = [0u8; 16];
+        free_disp[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_disp[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_disp[8..12].copy_from_slice(&h_disp.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_disp,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert!(eng
+            .disp_destruct_calls
+            .contains(&(gpu_id, cl, h_core, 0xc37d)));
+        assert!(eng
+            .disp_destruct_calls
+            .contains(&(gpu_id, cl, h_win0, 0xc37e)));
+        assert!(eng
+            .disp_destruct_calls
+            .contains(&(gpu_id, cl, h_disp, 0xc370)));
+    }
+
+    #[test]
+    fn native_gp104_rejects_unimplemented_evo_display_channel_classes() {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        g.card.pci_info.device_id = 0x1b80; // GeForce GTX 1080 (GP104)
+        let mut facts = GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0, 0xa2);
+        facts.display_fuse = Some(DisplayFuse { fuse: 0, jtag: 0 });
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let who = caller(77, true, 1);
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, status::OK.0);
+        let (st, subdev) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, status::OK.0);
+        // Pre-GSP Pascal GP104 has no native display runtime yet: display root (`0x9870`),
+        // DisplayCommon (`0x0073`), and DispSfUser (`0x9571`, parent=subdevice) must all fail
+        // closed with `NOT_SUPPORTED` instead of allocating silent `BinaryApi` stubs.
+        for (idx, (parent, evo_cls)) in [(dev, 0x9870u32), (dev, 0x0073), (subdev, 0x9571)]
+            .into_iter()
+            .enumerate()
+        {
+            let psz = crate::rmapi::abi::parameter_size(evo_cls, true).unwrap_or(0) as usize;
+            let mut pbuf = vec![0u8; psz];
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    parent,
+                    0x5100_0010 + idx as u32,
+                    evo_cls,
+                    &mut pbuf,
+                ),
+                status::NOT_SUPPORTED.0,
+                "native GP104 must reject EVO display class 0x{evo_cls:04x}"
+            );
+        }
+
+        // Contrast: on a GSP-RM GPU (Ada AD102, 0x1920_00a1), display channel classes without a
+        // local register-window constructor (`0xc77f` NVC77F_ANY_CHANNEL_DMA) must still be
+        // admitted as `BinaryApi` so GSP-RM RPC forwarding succeeds.
+        let mut gsp_node = Box::new(Node::new());
+        let mut ada = v100(0);
+        ada.card.pci_info.device_id = 0x2684; // RTX 4090 (AD102)
+        ada.facts = Some(GpuFacts::new(0x1920_00a1, 0x2684_10de, 0, 0xa2));
+        gsp_node.gpus.add(ada).unwrap();
+        gsp_node.gpu_open(0).unwrap();
+        let gsp_cl = root(&mut gsp_node, &who);
+        let mut gsp_dev_p = device_block(gsp_cl);
+        gsp_dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, gsp_dev) = alloc(&mut gsp_node, &who, gsp_cl, CLASS_DEVICE, &gsp_dev_p);
+        assert_eq!(st, status::OK.0);
+        let h_ada_disp = 0x5200_0001u32;
+        assert_eq!(
+            alloc_with(
+                &mut gsp_node,
+                &mut os,
+                &mut eng,
+                who,
+                gsp_cl,
+                gsp_dev,
+                h_ada_disp,
+                0xc770,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let any_sz = crate::rmapi::abi::parameter_size(0xc77f, true).unwrap_or(40) as usize;
+        assert_eq!(
+            alloc_with(
+                &mut gsp_node,
+                &mut os,
+                &mut eng,
+                who,
+                gsp_cl,
+                h_ada_disp,
+                0x5200_0002,
+                0xc77f,
+                &mut vec![0u8; any_sz],
+            ),
+            status::OK.0,
+            "GSP-RM Ada must still admit 0xc77f for GSP forwarding"
+        );
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
@@ -22542,4 +23065,80 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+}
+
+#[test]
+fn pre_gsp_maxwell_and_pascal_refuse_display_rm_objects_without_native_runtime() {
+    // Display-present Maxwell GM107 (`0x1170_00a2`, `display_fuse = 0`).
+    let mut gm_node = Box::new(Node::new());
+    let mut gm = v100(0);
+    gm.card.pci_info.device_id = 0x1391;
+    let mut gm_facts = GpuFacts::new(0x1170_00a2, 0x1391_10de, 0x178d_1043, 0xa2);
+    gm_facts.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+    assert!(!gm_facts.uses_gsp_rm());
+    assert!(!gm_facts.is_gv100());
+    assert!(!gm_facts.allows_display_rm_objects());
+    assert!(!gm_facts.allows_display_rm_class(0x0073));
+    assert!(!gm_facts.allows_display_rm_class(0x9470));
+    assert!(!gm_facts.allows_display_rm_class(0x9471));
+    gm.facts = Some(gm_facts);
+    gm_node.gpus.add(gm).unwrap();
+    gm_node.gpu_open(0).unwrap();
+
+    let who = caller(0, true, 1);
+    let cl_gm = root(&mut gm_node, &who);
+    let (rc, dev_gm) = alloc(
+        &mut gm_node,
+        &who,
+        cl_gm,
+        CLASS_DEVICE,
+        &device_block(cl_gm),
+    );
+    assert_eq!(rc, 0);
+    let (rc, subdev_gm) = alloc(&mut gm_node, &who, dev_gm, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let (rc, _) = alloc(&mut gm_node, &who, dev_gm, 0x9470, &[]);
+    assert_eq!(rc, status::NOT_SUPPORTED.0);
+    let (rc, _) = alloc(&mut gm_node, &who, subdev_gm, 0x9471, &[]);
+    assert_eq!(rc, status::NOT_SUPPORTED.0);
+    let (rc, _) = alloc(&mut gm_node, &who, dev_gm, 0x0073, &[]);
+    assert_eq!(rc, status::NOT_SUPPORTED.0);
+
+    // Display-present Pascal GP104 (`0x1340_00a1`, `display_fuse = 0`).
+    let mut gp_node = Box::new(Node::new());
+    let mut gp = v100(0);
+    gp.card.pci_info.device_id = 0x1b80;
+    let mut gp_facts = GpuFacts::new(0x1340_00a1, 0x1b80_10de, 0x119e_10de, 0xa1);
+    gp_facts.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+    assert!(!gp_facts.uses_gsp_rm());
+    assert!(!gp_facts.is_gv100());
+    assert!(!gp_facts.allows_display_rm_objects());
+    assert!(!gp_facts.allows_display_rm_class(0x0073));
+    assert!(!gp_facts.allows_display_rm_class(0x9870));
+    assert!(!gp_facts.allows_display_rm_class(0x9571));
+    gp.facts = Some(gp_facts);
+    gp_node.gpus.add(gp).unwrap();
+    gp_node.gpu_open(0).unwrap();
+
+    let cl_gp = root(&mut gp_node, &who);
+    let (rc, dev_gp) = alloc(
+        &mut gp_node,
+        &who,
+        cl_gp,
+        CLASS_DEVICE,
+        &device_block(cl_gp),
+    );
+    assert_eq!(rc, 0);
+    let (rc, subdev_gp) = alloc(&mut gp_node, &who, dev_gp, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let (rc, _) = alloc(&mut gp_node, &who, dev_gp, 0x9870, &[]);
+    assert_eq!(rc, status::NOT_SUPPORTED.0);
+    let (rc, _) = alloc(&mut gp_node, &who, subdev_gp, 0x9571, &[]);
+    assert_eq!(rc, status::NOT_SUPPORTED.0);
+
+    // Control: GSP-RM Ada AD102 (`0x1920_00a1`) preserves GSP display admission.
+    let ada_facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x165b_10de, 0xa1);
+    assert!(ada_facts.uses_gsp_rm());
+    assert!(ada_facts.allows_display_rm_objects());
+    assert!(ada_facts.allows_display_rm_class(0xc77f));
 }
