@@ -642,6 +642,23 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
+	/* A GPU whose teardown recorded that the firmware was confirmed stopped has no server
+	 * left to ask.  The client handle died with it, so a retry could only report a missing
+	 * object or, worse, name a number a successor already owns.  The stop verdict is the
+	 * positive evidence the free would have given, and it settles the buffers here without
+	 * touching the firmware.  Without that verdict they stay parked for the next attempt. */
+	if (nv_rs_dma_gpu_quiesced(gpu_id)) {
+		list_for_each_entry_safe(r, tmp, &todo, link) {
+			list_del(&r->link);
+			pr_info("nvidia_rs: released the parked buffer of client 0x%x, its GPU was confirmed stopped\n",
+				r->h_client);
+			nv_rs_modeset_dma_free(&r->buf);
+			kfree(r);
+			released++;
+		}
+		return released;
+	}
+
 	/* One free covers the whole client, so the retry runs client by client: each pass takes
 	 * one distinct handle out of `todo`, sends it to the firmware once and settles every buffer
 	 * parked for it.  A client whose free is refused goes back on the parked list, but this

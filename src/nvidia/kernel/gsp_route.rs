@@ -979,8 +979,12 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
 }
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
-    if find_root(g.gpu_id, client).is_some() {
-        return true;
+    if let Some(root) = find_root(g.gpu_id, client) {
+        // A root whose firmware free was refused keeps its mirror after the native object is gone,
+        // and native RM is free to hand the same number to another file.  Approving the new file's
+        // device allocation from that mirror alone would submit it under the old firmware identity.
+        // Only the owner that the mirror records may continue it.
+        return root.owner == owner;
     }
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);
@@ -3605,9 +3609,10 @@ pub(crate) fn post(
                 return;
             }
             if object == root {
-                // Authorize by the file that owns this root: the mirror is the only thing that says
-                // whose client this handle is.
-                let owner = find_root_by_client(root).map_or(0, |m| m.owner);
+                // Authorize by the file that asked for this free, not by a mirror found by number.
+                // A retained mirror of another file can hold the same number, and taking its owner
+                // would run the firmware and scheduler cleanup for that other client while leaving
+                // the caller's own records behind.  The escape already authenticated the caller.
                 let st = free_client(&mut node.gpu_nice, root, owner);
                 // The status word is what the caller reads to decide whether the firmware released
                 // the client: a discarded failure would let the display code free DMA buffers the
