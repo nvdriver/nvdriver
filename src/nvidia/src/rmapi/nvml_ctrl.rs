@@ -3484,6 +3484,9 @@ mod tests {
             (405u16, 0x4000 | 900u16, 900_000u32),
             (405, 2600, 2_600_000),
             (405, 2700, 2_700_000),
+            // MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232, VBIOS 84.00.36.00.07):
+            // P-state Table 4.0 P0 domain 3 word is 0x4db1 (low 14 bits = 3505 MHz).
+            (405, 0x4000 | 3505, 3_505_000),
         ] {
             let prom = prom_with_pstate40(0x40, 9, &[(0x07, p8), (0x0f, p0)]);
             assert_eq!(

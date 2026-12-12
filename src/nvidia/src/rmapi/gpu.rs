@@ -3146,18 +3146,14 @@ impl GpuFacts {
     }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then the larger of that rating (or the architecture default) and
-    /// the live clock. On Maxwell the rating comes from P-state Table 4.0 clock domain 3, which
-    /// is established for GM10x (`0x110`) only, so GM20x (`0x120`) keeps the default (#1251).
+    /// the live clock. On Maxwell (`GM10x` / `GM20x`) the rating comes from P-state Table 4.0
+    /// clock domain 3 (`_nv058431rm` -> `_nv050458rm` -> `_nv050425rm`; #1251, #1314).
     ///
     /// Kept out of line so the control handler's stack frame stays within the kernel object's
     /// 1,024-byte limit (`tools/check_kernel_module.py`).
     #[inline(never)]
     pub fn vp_mclk_khz(&self) -> u32 {
-        let [architecture, _, _] = self.arch();
-        let rating = match self.vbios_clocks {
-            Some(c) if architecture != 0x120 => c.p0_mclk_khz,
-            _ => 0,
-        };
+        let rating = self.vbios_clocks.map_or(0, |c| c.p0_mclk_khz);
         if !self.live_mclk_observed && rating != 0 {
             return rating;
         }

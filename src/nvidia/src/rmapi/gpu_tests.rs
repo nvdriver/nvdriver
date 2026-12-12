@@ -22522,18 +22522,21 @@ fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
     }
 }
 
-/// GM20x, which the evidence does not cover, keeps its architecture default memory clock even
-/// if a P-state 4.0 value was parsed.
+/// GM20x uses the same VBIOS P-state Table 4.0 clock domain 3 MCLK path (`_nv058431rm` ->
+/// `_nv050458rm` -> `_nv050425rm`) and reports its P0 memory clock (e.g., 3,505,000 kHz on
+/// MSI GeForce GTX 980 Ti, GM200, VBIOS 84.00.36.00.07).
 #[test]
-fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
+fn maxwell_pstate40_p0_mclk_is_reported_on_gm20x() {
     let clocks = super::nvml_ctrl::VbiosP0Clocks {
         base_gpc_khz: 0,
         boost_gpc_khz: 0,
         cuda_max_gpc_khz: 0,
-        p0_mclk_khz: 900_000,
+        p0_mclk_khz: 3_505_000,
     };
-    let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
-    assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+    for (boot0, device_id) in [(0x1200_80a1u32, 0x17c8u16), (0x1240_00a1, 0x13c2)] {
+        let got = maxwell_vp_clocks(boot0, device_id, clocks, &[0x0000_0400, 0x0001_0000]);
+        assert!(got.iter().all(|&(_, mclk)| mclk == 3_505_000), "{got:?}");
+    }
 }
 
 /// `0x20801227` on a GM107 returns the table stock 580.196.11 answers on a GTX 850M [O], not the
