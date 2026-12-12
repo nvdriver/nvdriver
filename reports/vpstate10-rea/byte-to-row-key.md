@@ -1,7 +1,7 @@
 # GM107 Virtual P-state 1.0: header bytes are row indexes, and which byte feeds which vP-state
 
 Date: 2026-12-12  
-Evidence types: `[D]` static REA of NVIDIA Linux driver 580.178.04; `[O]` offline reading of VBIOS images (no hardware run). Anything not read in the binary is marked "not verified".
+Evidence types: `[D]` static REA of NVIDIA Linux driver 580.178.04; `[O]` offline VBIOS data (no hardware run). The 750 Ti byte dump is source-supplied in a public comment; its posted ranges are rehashed here, but the raw image was not independently read from disk. Anything not read in the binary is marked "not verified".
 
 This extends `byte16-to-0x400.md`. That report left open how stock resolves a nonzero header byte; this one reads the lookup (`_nv013015rm`) and the parser fields it compares, and lifts the "key 0 only" limit of that report.
 
@@ -42,7 +42,7 @@ Row stride is `k2 + k3*k4` (header bytes 2, 3, 4): entry size, sub-entry size, s
 
 ## 4. What this gives for the images published so far `[D]` + `[O]`
 
-- **GTX 750 Ti** (`10de:1380`, ROM SHA-256 `6c9672475620452426d2bc538cc5a05cec39eb0e52b5e28bc0a7dd87d9ee1733`, as published on #1337): header bytes 15/16/17 = `02 00 01`, rows 0..2 start with `0f`, rows 3..29 with `0xff`. So `0x200` → row 2, `0x400` → row 0, `0x800` → row 1; no earlier row is skipped, so ordinal equals row index.
+- **GTX 750 Ti** (`10de:1380`, ROM SHA-256 `6c9672475620452426d2bc538cc5a05cec39eb0e52b5e28bc0a7dd87d9ee1733`, source-supplied on #1337/#1361): header bytes 15/16/17 = `02 00 01`; rows 0..2 start with `0x0f` and carry 2169/2039/2039 MHz, rows 3..29 start with `0xff`. So `0x200` → row 2, `0x400` → row 0, `0x800` → row 1; no earlier row is skipped, so ordinal equals row index.
 - **GTX 850M** (`10de:1391`, VBIOS 82.07.47.00.05, 102,912-byte ROM, SHA-256 `ec63acf8bd50fe84c4058e1c0fad172d0eb8ec984a3c2cf12bfe6a7dd6fd39e1`): bytes 15/16/17 = `00 00 00`; rows 0 and 1 start with `0f` (clock fields 1803 and 270), rows 2..40 with `0xff`. All three states → row 0.
 - On both images, bytes 15 and 17 select rows that carry the same clock (750 Ti: rows 2 and 1, both 2039; 850M: both row 0), so the clock values cannot tell the two bytes apart. They do select different virtual states (`0x200` and `0x800`). No stock capture of `0x800` exists for either board, so what stock returns for `0x800` remains open.
 
@@ -80,7 +80,20 @@ This section extends the static REA with NVIDIA Linux 580.178.04 `nv-kernel.o_bi
 - **Writer correction.** `_nv013040rm` writes the candidate `+0x3b4` values into a temporary 0x680-byte performance entry, not the VBIOS object. The BIT `P` token v2 parser `_nv037435rm` writes P-data dword 0 to `vbios+0x3b4` and P-data dword 12 to `vbios+0x404`. In this single-image 850M ROM, those tables start at image offsets `0x74bb` and `0x7604`; the related quantiser table at `vbios+0x408` starts at `0x766a`.
 - **First class-2 domain.** The 850M domain table at `0x74bb` has its first class-2 entry at `0x75ec`, bytes `00 0a 00 00`. The decoded type is `0x0d`, and `_nv021164rm` maps its type bit to domain ID `0x1000`. This establishes the entry's type and ID, not its public name. No driver-internal evidence found in this REA names ID `0x1000` as GPC/GPC2CLK; that label remains an external assumption `[A]`.
 - **850M init clamp.** `_nv000243rm` reads the step table at `0x7604`; its class-2 type-`0x0d` ranges have low 270 MHz and highs 810 MHz or 2,169 MHz, keyed by the slot-`0x10` P-state order byte. The quantiser table at `0x766a` comes from VBIOS and populates `gpu+0x1ba8`. For the three order keys present in the 850M tables, input 1,803,000 kHz remains 1,803,000 kHz through the clamp/quantiser path (including the cap-and-add branch). This is a static result for the 850M table, not a direct `0x2080a026` capture.
-- **750 Ti limits.** The 750 Ti ROM was not available to this REA. For 2,039,000 and 2,169,000 kHz the report establishes conditions under which those inputs would remain unchanged; it does not establish its step/quantiser tables or the clamp result on that board.
-- **Still open.** The slot-`0x10` P-state order byte at `pstate_entry+0x30`; full decoding of `_nv058542rm`, `_nv051013rm` and `_nv050523rm`; byte-level confirmation of the `_nv020154rm` stub assignment to `gpu+0x140`; and the GPC/GPC2CLK name. These do not change the 850M 1,803,000 kHz result above. The 750 Ti outcomes require its ROM or an equivalent direct observation.
+- **750 Ti VBIOS tables `[O]` and slice hashes.** h4rm0n1c supplied the EVGA GTX 750 Ti (GM107, VBIOS `82.07.32.00.50`) image digest and byte slices on [#1361 comment 7642937088](https://github.com/nvdriver/nvdriver/pull/1361#issuecomment-7642937088). The comment states that offsets are inside the first `0xf600`-byte image of a 166,912-byte ROM. Reassembling the posted hex by its offsets gives the stated SHA-256 for each range:
+
+  | P-data | Image range | Bytes | SHA-256 |
+  |---|---:|---:|---|
+  | dword 12 (`vbios+0x404`) | `0x6ec6`–`0x6fbb` | 246 | `7661d9f9384615a1d9b7371227a95b89b40032d8f44bf3271268aac5c9c95cec` |
+  | dword 13 (`vbios+0x408`) | `0x6fbc`–`0x7127` | 364 | `9e793614cde5c11e5ef6a0a9f55503ede5c6eb5f981e0d21da3bb5b676ea9cd7` |
+  | dword 14 (Virtual P-state 1.0) | `0x7128`–`0x7210` | 233 | `17303f54dacd40a21178e9031ae2549cb2c00838400460e09909783af498047b` |
+
+  **Step table.** Dword 12 header `11 06 06 06 09 04` declares four base rows, each with nine subentries. For class 2/type `0x0d`, row at `0x6ecc` has encoded word `0x00e0`, order key 8 (`0x080d`), and range 270–810 MHz; row at `0x6f08` has `0x01e0`, order key 0 (`0x000d`), and range 270–2613 MHz. The other two base rows have word `0x0210` (type `0x10`) and are skipped by this parser.
+
+  **Quantiser table.** Dword 13 header `10 07 08 04 05 41 00` declares four index rows and 65 five-byte entries. The 8-byte index records use packed ROM fields (`w`, `b1`, `b2`, then padding); the parser expands fields into dword-spaced object offsets, so those parsed offsets are not raw ROM byte offsets. At `0x6fc3`, `e0 00 00 00 00 00 00 00` maps key `0x080d` to `[0,1)`. At `0x6fcb`, `e0 01 01 3f 00 00 00 00` maps key `0x000d` to `[1,64)`. For the latter range, threshold index 42 is 2,039 MHz and index 47 is 2,169 MHz; both entries have quantum 0.
+
+  **Conditional clamp arithmetic `[D]`.** For key `0x000d`, both requested values are within the 270–2613 MHz step range and are exact quantiser thresholds in `[1,64)`. With quantum 0, `_nv051015rm` rounds each input to its equal threshold, so the analyzed path retains it without the earlier claimed `0x0d` threshold-miss error. For key `0x080d`, the step high is 810 MHz and its quantiser range contains only the 810 MHz threshold. With a zero cap, the requested input cannot be reached and the stored value is left unchanged on error; with a nonzero cap, the path reduces to 810 MHz, quantises to 810, then adds the excess back, yielding the original input. The cap path may emit its existing error log if the excess is greater than the cap. Thus 2,039,000 and 2,169,000 kHz are retained on either populated key under the analyzed branches, though the zero-cap `0x080d` branch can return an error. The header and row bytes independently show that the slot-`0x10` selector value 1 addresses row 1, whose raw vP-state clock is 2,039,000 kHz.
+
+- **Still open.** Which step key is actually selected from `pstate_entry+0x30`, and the exact `_nv051079rm` init status/cap behavior on this board, have not been proved. The calculation above is table arithmetic under the REA5 control-flow reading, not a stock-driver or hardware observation. Also open: full decoding of `_nv058542rm`, `_nv051013rm` and `_nv050523rm`; byte-level confirmation of the `_nv020154rm` stub assignment to `gpu+0x140`; and the GPC/GPC2CLK name. These do not change the 850M 1,803,000 kHz result above.
 
 No code or hardware was touched for this report; the added evidence is static REA plus offline ROM decoding only.
