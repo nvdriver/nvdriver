@@ -2401,20 +2401,20 @@ fn poll_legacy_ina3221(
     cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
-        ina3221_read_board_power, INA3221_DIE_ID_3221, INA3221_MFG_ID_TI,
+        ina3221_read_board_power_fxp8_8, INA3221_DIE_ID_3221, INA3221_MFG_ID_TI,
     };
 
     let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
         return LegacyIna3221Poll::Unavailable;
     };
-    let Ok(reading) = ina3221_read_board_power(
+    let Ok(reading) = ina3221_read_board_power_fxp8_8(
         &mut regs,
         u32::from(cfg.port),
         cfg.addr_7bit,
         [
-            u32::from(cfg.shunts_mohm[0]),
-            u32::from(cfg.shunts_mohm[1]),
-            u32::from(cfg.shunts_mohm[2]),
+            u32::from(cfg.shunts_fxp8_8[0]),
+            u32::from(cfg.shunts_fxp8_8[1]),
+            u32::from(cfg.shunts_fxp8_8[2]),
         ],
         |us| unsafe { nv_rs_os_busy_us(us) },
     ) else {

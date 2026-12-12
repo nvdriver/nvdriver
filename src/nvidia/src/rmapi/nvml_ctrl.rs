@@ -3368,12 +3368,15 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
 
 /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` slot `0x28`
 /// Power Sensors v2.0 + `DCB+0x12` I2C Devices + `DCB+0x04` I2C Port table), verified
-/// against 580.178.04 `_nv013039rm` (`1b5d`, type `0x4e`).
+/// against 580.178.04 `_nv013039rm` (`1b5d`, type `0x4e`) and `_nv053413rm` (`bUseFx8_8`).
+///
+/// `shunts_fxp8_8` stores each channel's shunt resistance normalized to UFXP8.8 milliohms
+/// (`1/256 mOhm`, e.g., `0x0500` = `5.0 mOhm`, `0x0100` = `1.0 mOhm`, `0` = disabled).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosIna3221 {
     pub port: u8,
     pub addr_7bit: u8,
-    pub shunts_mohm: [u16; 3],
+    pub shunts_fxp8_8: [u16; 3],
 }
 
 /// Reads the primary TI INA3221 power monitor's PMGR I2C port, 7-bit address, and
@@ -3512,18 +3515,39 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
             else {
                 continue;
             };
-            let shunts_mohm = [
+            // `_nv013039rm` `0x296f7d` / `_nv053413rm` `0x97ba1e..0x97bab2`: bit 8 of `d0`
+            // (`entry[2] & 0x01`) selects UFXP8.8 mOhm (`1/256 mOhm`, Pascal/Volta) vs
+            // integer mOhm (`0`, Maxwell). Normalize both encodings to UFXP8.8 mOhm.
+            let use_fxp8_8 = (prom_u8(&mut rd32, eo + 2) & 0x01) != 0;
+            let raw_shunts = [
                 prom_u16(&mut rd32, eo + 5),
                 prom_u16(&mut rd32, eo + 7),
                 prom_u16(&mut rd32, eo + 9),
             ];
-            let has_nonzero = shunts_mohm.iter().any(|&s| s > 0);
-            let all_sane = shunts_mohm.iter().all(|&s| s <= 100);
-            if has_nonzero && all_sane {
+            let mut shunts_fxp8_8 = [0u16; 3];
+            let mut valid = true;
+            let mut c = 0usize;
+            while c < 3 {
+                let raw = raw_shunts[c];
+                if use_fxp8_8 {
+                    if raw > 100u16 << 8 {
+                        valid = false;
+                    }
+                    shunts_fxp8_8[c] = raw;
+                } else {
+                    if raw > 100 {
+                        valid = false;
+                    }
+                    shunts_fxp8_8[c] = raw.wrapping_shl(8);
+                }
+                c += 1;
+            }
+            let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
+            if valid && has_nonzero {
                 return Some(VbiosIna3221 {
                     port,
                     addr_7bit,
-                    shunts_mohm,
+                    shunts_fxp8_8,
                 });
             }
         }
@@ -5172,7 +5196,22 @@ mod tests {
             Some(VbiosIna3221 {
                 port: 2,
                 addr_7bit: 0x40,
-                shunts_mohm: [5, 5, 5],
+                shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
+            })
+        );
+
+        // Pascal Tesla P40 (GP102, 10de:1b38) Power Sensors v2.0 entry: `entry[2] = 0x01`
+        // (`bUseFx8_8 = true`) with UFXP8.8 shunts `[0x0500, 0x0500, 0x0500]` (5.0 mOhm).
+        prom[0x408..0x41d].copy_from_slice(&[
+            0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x05, 0x00, 0x05, 0x07, 0x74, 0x00,
+            0x30, 0xcb, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert_eq!(
+            read_prom_vbios_ina3221(prom_reader(&prom)),
+            Some(VbiosIna3221 {
+                port: 2,
+                addr_7bit: 0x40,
+                shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
             })
         );
 
@@ -5184,7 +5223,7 @@ mod tests {
             Some(VbiosIna3221 {
                 port: 1,
                 addr_7bit: 0x40,
-                shunts_mohm: [5, 5, 5],
+                shunts_fxp8_8: [0x0500, 0x0500, 0x0500],
             })
         );
         prom[0x245] = 0x0f;
