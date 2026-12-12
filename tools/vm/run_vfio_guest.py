@@ -14,14 +14,16 @@ Run `--self-check` for the offline unit test suite (touches no GPU or sysfs).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import gzip
 import json
 import lzma
 import os
 import re
-import select
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,7 +34,6 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
-VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
@@ -120,6 +121,33 @@ def pci_class(bdf: str, sys_root: Path = Path("/sys")) -> int | None:
 
 
 _BDF_RE = re.compile(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
+
+
+def privileged_exists(path: Path) -> bool:
+    """Whether `path` exists, looked up as root: /boot may be searchable only by root."""
+    cmd = ["test", "-e", str(path)] if os.geteuid() == 0 else ["sudo", "-n", "test", "-e", str(path)]
+    return subprocess.run(cmd, check=False).returncode == 0
+
+
+def host_kernel_image(kver: str, root: Path = Path("/"), exists=privileged_exists) -> Path:
+    """The running kernel's image, in its module directory or in /boot; `root` and `exists` are injectable for tests."""
+    images = (root / f"lib/modules/{kver}/vmlinuz", root / f"boot/vmlinuz-{kver}")
+    image = next((image for image in images if exists(image)), None)
+    if image is None:
+        raise FileNotFoundError(f"No kernel image for {kver}: none of {', '.join(map(str, images))}")
+    return image
+
+
+def guest_vmlinuz(kver: str) -> Path:
+    """The host kernel's image staged for the guest, one per release, so a host kernel change stages its own."""
+    staged = ROOT / f"target/vm/vmlinuz-{kver}"
+    if not staged.exists():
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=staged.parent) as tmp:
+            partial = Path(tmp) / staged.name
+            sh(f"sudo -n cat {shlex.quote(str(host_kernel_image(kver)))} > {shlex.quote(str(partial))}")
+            partial.replace(staged)
+    return staged
 
 
 def parent_bdf(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
@@ -450,6 +478,55 @@ def validate_nvidia_gpu_device(
                 )
 
 
+MEDIATED_STOCK_VERSION = "580.178.04"
+STOCK_MODULES = ("nvidia.ko", "nvidia-uvm.ko")
+
+
+def kmod_version(path: Path) -> str:
+    return subprocess.run(["modinfo", "-F", "version", str(path)], text=True, capture_output=True,
+                          check=True).stdout.strip()
+
+
+def host_stock_kmods(kbase: Path, required: str | None) -> list[Tuple[str, Path]] | None:
+    """The host's DKMS stock modules to stage, or None to load target/stock-580-kmods. A `required` version is
+    met by one of the two or refused before the guest starts."""
+    host = [resolve_host_kmod_kind(kbase, f"updates/dkms/{name}") for name in STOCK_MODULES]
+    present = all(src is not None for _, src in host)
+    if present and (required is None or all(kmod_version(src) == required for _, src in host)):
+        return host
+    local = [ROOT / "target/stock-580-kmods" / name for name in STOCK_MODULES]
+    if required is not None and not all(path.exists() and kmod_version(path) == required for path in local):
+        raise RuntimeError(f"no stock {required} nvidia.ko/nvidia-uvm.ko in updates/dkms or target/stock-580-kmods")
+    return None
+
+
+def guest_driver(mediated_vf: bool, requested: str | None) -> str:
+    """The guest driver: a mediated VF boots only under stock 580, which takes the guest vGPU path."""
+    if not mediated_vf:
+        return requested or "rust"
+    if requested == "rust":
+        raise ValueError("--mediated-vf needs the stock guest driver: nvidia_rs would boot the VF as a bare PF")
+    return "stock"
+
+
+def require_own_iommu_group(bdf: str, *, sys_root: Path = Path("/sys")) -> None:
+    """A mediated VF is handed to QEMU alone, so its IOMMU group must hold only that VF."""
+    group = sys_root / "bus/pci/devices" / bdf / "iommu_group/devices"
+    members = {p.name for p in group.iterdir()} if group.is_dir() else set()
+    if members != {bdf}:
+        raise RuntimeError(f"{bdf} needs its own IOMMU group (members: {sorted(members)})")
+
+
+def validate_not_nvidia_rs_vf(dev: str, sys_root: Path = Path("/sys")) -> None:
+    """Refuse a generic vfio-pci bind of a VF whose PF nvidia_rs drives: only nvidia_rs_vfio_pci's probe waits for
+    the VF's retirement record to be released."""
+    if bound_driver(f"{dev}/physfn", sys_root=sys_root) == "nvidia_rs":
+        raise RuntimeError(
+            f"refusing to bind {dev} to vfio-pci: it is a VF of an nvidia_rs PF; bind it to nvidia_rs_vfio_pci, "
+            "whose probe waits for the VF's retirement"
+        )
+
+
 def validate_vfio_targets(
     bdfs: Sequence[str],
     *,
@@ -478,6 +555,8 @@ def validate_vfio_targets(
         # on its own driver (normally pcieport); passthrough only needs the GPU's slot.
         bindable = bindable_members(bdf, members)
         validate_nvidia_gpu_device(bdf, bindable, sys_root=sys_root)
+        for dev in bindable:
+            validate_not_nvidia_rs_vf(dev, sys_root=sys_root)
 
         # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
         if not force_unbind:
@@ -616,6 +695,21 @@ def resolve_host_kmod_kind(kbase: Path, rel_ko: str, builtin_lines: Optional[set
     return "missing", None
 
 
+def host_module_load_order(names: Sequence[str], modules_dep: str) -> List[str]:
+    """The `modules.dep` paths that load the host modules `names`, each module's dependencies first."""
+    entries = {}
+    for line in modules_dep.splitlines():
+        path, _, needs = line.partition(":")
+        entries[Path(path).name.split(".ko")[0].replace("-", "_")] = (path, needs.split())
+    order: List[str] = []
+    for name in names:
+        if name.replace("-", "_") not in entries:
+            raise FileNotFoundError(f"Host kernel module {name} is not in modules.dep")
+        path, needs = entries[name.replace("-", "_")]
+        order += [rel for rel in (*reversed(needs), path) if rel not in order]
+    return order
+
+
 def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
     """Stages a raw or compressed kernel module as an uncompressed `.ko` inside the initramfs."""
     if kind == "raw":
@@ -635,13 +729,21 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
-def build_vfio_device_arg(bdf: str, bus: str, *, rombar_off: bool = False, romfile: Optional[str] = None) -> str:
-    """Constructs the QEMU `-device vfio-pci,...` argument."""
+PCI_ID_PROPERTIES = ("device-id", "sub-vendor-id", "sub-device-id")
+
+
+def build_vfio_device_arg(
+    bdf: str, bus: str, *, rombar_off: bool = False, romfile: str | None = None,
+    pci_ids: dict[str, int] | None = None,
+) -> str:
+    """Construct the QEMU VFIO device argument."""
     parts = ["vfio-pci", f"host={bdf}", f"bus={bus}"]
     if rombar_off:
         parts.append("rombar=0")
     if romfile:
         parts.append(f"romfile={romfile.replace(',', ',,')}")
+    if pci_ids:
+        parts.extend(f"x-pci-{name}={value:#06x}" for name, value in pci_ids.items())
     return ",".join(parts)
 
 
@@ -667,7 +769,7 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, stock_version: str | None = None) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -704,6 +806,13 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+    else:
+        depends = subprocess.run(["modinfo", "-F", "depends", str(ROOT / "kernel-open/nvidia_rs.ko")],
+                                 capture_output=True, text=True, check=True).stdout.strip().split(",")
+        for rel in host_module_load_order([name for name in depends if name], (kbase / "modules.dep").read_text()):
+            ko_name = Path(rel).name.split(".ko")[0] + ".ko"
+            stage_host_kmod(*resolve_host_kmod_kind(kbase, rel.split(".ko")[0] + ".ko"), fs / "kmods" / ko_name)
+            staged_kmods.append(ko_name)
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -712,16 +821,17 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
-        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
-
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
+        stock_paths = host_stock_kmods(kbase, stock_version)
+        stock_dir = "/repo/target/stock-580-kmods"
+        if stock_paths:
+            for name, (kind, src) in zip(STOCK_MODULES, stock_paths, strict=True):
+                stage_host_kmod(kind, src, fs / "kmods" / name)
+            stock_dir = "/kmods"
         load_block = f"""
-STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
-[ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
+STOCK_DIR="{stock_dir}"
 {stock_drm_preload_line(kver)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
@@ -809,7 +919,7 @@ echo "NV_RS_VFIO_BOOT_OK"
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
 {mount_block}
-mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
+mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64"
 
@@ -983,6 +1093,7 @@ def build_qemu_cmd(
     rombar_off: bool = False,
     romfile: Optional[str] = None,
     pcie_switch: bool = True,
+    pci_ids: dict[str, int] | None = None,
 ) -> list[str]:
     """Assemble the QEMU argument list. Pure (no syscalls) so the shape is unit-testable."""
     qemu_cmd = [
@@ -1010,17 +1121,17 @@ def build_qemu_cmd(
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"xio3130-downstream,id=sw_dn{idx},bus=sw_up,slot={slot},chassis={slot + 1}",
-                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", build_vfio_device_arg(bdf, f"sw_dn{idx}", rombar_off=rombar_off, romfile=romfile, pci_ids=pci_ids),
             ]
     else:
         for idx, bdf in enumerate(bdfs):
             slot = idx + 1
             qemu_cmd += [
                 "-device", f"pcie-root-port,id=rp{idx},slot={slot},chassis={slot}",
-                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile),
+                "-device", build_vfio_device_arg(bdf, f"rp{idx}", rombar_off=rombar_off, romfile=romfile, pci_ids=pci_ids),
             ]
     qemu_cmd += [
-        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none",
+        "-virtfs", f"local,path={root},mount_tag=repo,security_model=none,readonly=on",
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         *extra_args,
         "-kernel", str(vmlinuz),
@@ -1030,23 +1141,70 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def resume_with_profile(listener: socket.socket, active_profile: Path, expected: str, deadline: float) -> None:
+    def remaining() -> float:
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("QEMU profile handshake deadline expired")
+        return budget
+
+    listener.settimeout(remaining())
+    connection, _ = listener.accept()
+    with connection, connection.makefile("rwb") as qmp:
+        def receive() -> dict:
+            connection.settimeout(remaining())
+            line = qmp.readline()
+            if not line:
+                raise RuntimeError("QEMU disconnected from its QMP monitor")
+            return json.loads(line)
+
+        if "QMP" not in receive():
+            raise RuntimeError("QEMU did not start its QMP monitor")
+
+        def execute(command: str) -> dict:
+            connection.settimeout(remaining())
+            qmp.write(json.dumps({"execute": command}).encode() + b"\n")
+            qmp.flush()
+            while "return" not in (response := receive()):
+                if "error" in response:
+                    raise RuntimeError(f"QEMU rejected {command}: {response['error']['desc']}")
+            return response["return"]
+
+        execute("qmp_capabilities")
+        if execute("query-status").get("status") != "prelaunch":
+            raise RuntimeError("QEMU did not pause before guest execution")
+        if active_profile.read_text(encoding="ascii").strip() != expected:
+            raise RuntimeError("The opened VF has a different profile generation")
+        execute("cont")
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
     timeout: float,
+    *,
+    profile: tuple[Path, str] | None = None,
 ) -> Tuple[str, Optional[int], bool]:
     """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
-    survives a mid-VM host panic or power loss."""
+    survives a mid-VM host panic or power loss. A reader drains the pipe from the moment
+    QEMU starts until it exits, so QEMU never blocks on output during the QMP handshake or
+    the run. The reader is always joined once QEMU is gone, and a failure persisting the
+    log stops QEMU and is raised to the caller."""
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
-    deadline = time.monotonic() + timeout
-    with log_out.open("wb", buffering=0) as log_f:
-        proc = subprocess.Popen(
-            list(cmd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+    with ExitStack() as stack:
+        listener = None
+        if profile is not None:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="nvrs-qmp-"))
+            endpoint = str(Path(directory) / "qmp")
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            listener.bind(endpoint)
+            listener.listen(1)
+            cmd = [*cmd, "-S", "-qmp", f"unix:{endpoint},server=off"]
+        log_f = stack.enter_context(log_out.open("wb", buffering=0))
+        proc = subprocess.Popen(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + timeout
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
 
@@ -1059,81 +1217,44 @@ def run_qemu_streaming(
                 view = view[written:]
             os.fsync(log_f.fileno())
 
-        def _drain_available(
-            wait_s: float = 0.0,
-            stop_at: Optional[float] = None,
-        ) -> bool:
-            """Read and fsync any available bytes from `fd`; return False on EOF."""
-            while True:
-                if stop_at is not None:
-                    rem = stop_at - time.monotonic()
-                    if rem <= 0.0:
-                        return True
-                    wait_s = min(wait_s, rem)
-                r, _, _ = select.select([fd], [], [], wait_s)
-                if not r:
-                    return True
-                data = os.read(fd, 4096)
-                if not data:
-                    return False
-                chunks.append(data)
-                _write_all(data)
-                wait_s = 0.0
-
-        def _stop_and_drain(drain_output: bool) -> None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                term_deadline = time.monotonic() + 5.0
-                while proc.poll() is None and time.monotonic() < term_deadline:
-                    if drain_output:
-                        if not _drain_available(
-                            min(0.1, max(0.0, term_deadline - time.monotonic())),
-                            stop_at=term_deadline,
-                        ):
-                            break
-                    else:
-                        try:
-                            proc.wait(timeout=max(0.0, term_deadline - time.monotonic()))
-                        except subprocess.TimeoutExpired:
-                            pass
-                        break
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            if drain_output:
-                _drain_available(0.0)
-
-        try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    _stop_and_drain(drain_output=True)
-                    break
-                ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
-                if ready:
-                    data = os.read(fd, 4096)
-                    if not data:
-                        break
+        def _pump() -> None:
+            try:
+                while data := os.read(fd, 4096):
                     chunks.append(data)
                     _write_all(data)
-                elif proc.poll() is not None:
-                    _drain_available(0.0)
-                    break
+            except BaseException:
+                proc.kill()
+                raise
+
+        reader = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="qemu-output"))
+        output = reader.submit(_pump)
+
+        def _stop() -> None:
+            for signal_proc in (proc.terminate, proc.kill):
+                if proc.poll() is not None:
+                    return
+                try:
+                    signal_proc()
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+        try:
+            if profile is not None and listener is not None:
+                try:
+                    resume_with_profile(listener, *profile, min(deadline, time.monotonic() + 30.0))
+                except (OSError, RuntimeError, ValueError):
+                    _stop()
+                    raise
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
         finally:
-            if proc.poll() is None:
-                _stop_and_drain(drain_output=False)
+            _stop()
+            output.result()
             proc.stdout.close()
-        rc = None if timed_out else proc.wait(timeout=5)
+        rc = None if timed_out else proc.returncode
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
@@ -1144,6 +1265,108 @@ def _check(cond: bool, msg: str) -> None:
 
 def run_self_check() -> int:
     """Offline unit test suite verifying VFIO runner helpers without touching any GPU (-O safe)."""
+    # 0. A mediated VF must be alone in its IOMMU group.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        group = root / "bus/pci/devices/0000:01:00.4/iommu_group/devices"
+        group.mkdir(parents=True)
+        (group / "0000:01:00.4").touch()
+        require_own_iommu_group("0000:01:00.4", sys_root=root)
+        (group / "0000:01:00.5").touch()
+        try:
+            require_own_iommu_group("0000:01:00.4", sys_root=root)
+            _check(False, "shared VF group accepted")
+        except RuntimeError:
+            pass
+    # 0b. A failed profile handshake keeps what QEMU printed before it stopped.
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "serial.log"
+        fake_qemu = ["sh", "-c", "echo 'qemu: profile refused' >&2; sleep 5", "qemu"]
+        try:
+            run_qemu_streaming(fake_qemu, log, 1.0, profile=(Path(tmp) / "active", "0 0 0 x"))
+            _check(False, "handshake without QMP accepted")
+        except OSError:
+            pass
+        _check("qemu: profile refused" in log.read_text(), "QEMU diagnostics lost on handshake failure")
+    # 0c. QEMU output is drained while the runner waits for QMP: more than a pipe holds before it connects.
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "serial.log"
+        active = Path(tmp) / "active"
+        active.write_text("0 0 0 x\n", encoding="ascii")
+        flood = 1 << 20
+        fake_qemu = [sys.executable, "-c", f"""
+import json, socket, sys
+sys.stdout.buffer.write(b"q" * {flood})
+sys.stdout.flush()
+qmp = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+qmp.connect(sys.argv[sys.argv.index("-qmp") + 1].removeprefix("unix:").split(",")[0])
+stream = qmp.makefile("rwb")
+replies = {{"qmp_capabilities": {{}}, "query-status": {{"status": "prelaunch"}}, "cont": {{}}}}
+stream.write(json.dumps({{"QMP": {{}}}}).encode() + b"\\n")
+stream.flush()
+for line in stream:
+    command = json.loads(line)["execute"]
+    stream.write(json.dumps({{"return": replies[command]}}).encode() + b"\\n")
+    stream.flush()
+    if command == "cont":
+        break
+print("resumed")
+"""]
+        started = time.monotonic()
+        out, rc, timed_out = run_qemu_streaming(fake_qemu, log, 20.0, profile=(active, "0 0 0 x"))
+        _check(rc == 0 and not timed_out and out.endswith("resumed\n"), "QMP handshake blocked on a full output pipe")
+        _check(out.count("q") == flood and time.monotonic() - started < 10.0, "QEMU output lost or drained late")
+    # 0d. A log that cannot be written stops QEMU and fails the run instead of returning a partial result.
+    if Path("/dev/full").exists():
+        started = time.monotonic()
+        try:
+            run_qemu_streaming(["sh", "-c", "echo qemu; sleep 10"], Path("/dev/full"), 20.0)
+            _check(False, "unwritable serial log accepted")
+        except OSError:
+            pass
+        _check(time.monotonic() - started < 10.0, "QEMU kept running after its log failed")
+    # 0e. The rust arm stages nvidia_rs.ko's host module dependencies, each one's own dependencies first.
+    modules_dep = "\n".join([
+        "kernel/drivers/iommu/iommufd/iommufd.ko.zst: kernel/drivers/vfio/iova_bitmap.ko.zst",
+        "kernel/drivers/vfio/iova_bitmap.ko.zst:",
+        "kernel/fs/netfs/netfs.ko.zst:",
+    ])
+    _check(host_module_load_order(["iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "module dependencies load first")
+    _check(host_module_load_order(["iova-bitmap", "iommufd"], modules_dep)
+           == ["kernel/drivers/vfio/iova_bitmap.ko.zst", "kernel/drivers/iommu/iommufd/iommufd.ko.zst"],
+           "a module shared by two dependencies loads once")
+    try:
+        host_module_load_order(["absent"], modules_dep)
+        _check(False, "a dependency missing from modules.dep must be reported")
+    except FileNotFoundError:
+        pass
+    # 0f. The guest boots the host's kernel image, wherever the distribution installs it.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        try:
+            host_kernel_image("6.1.0-1", root, Path.exists)
+            _check(False, "a missing kernel image must be reported")
+        except FileNotFoundError:
+            pass
+        (root / "boot").mkdir()
+        (root / "boot/vmlinuz-6.1.0-1").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "boot/vmlinuz-6.1.0-1",
+            "kernel image in /boot",
+        )
+        (root / "lib/modules/6.1.0-1").mkdir(parents=True)
+        (root / "lib/modules/6.1.0-1/vmlinuz").touch()
+        _check(
+            host_kernel_image("6.1.0-1", root, Path.exists) == root / "lib/modules/6.1.0-1/vmlinuz",
+            "kernel image by module dir",
+        )
+        hidden = root / "boot/vmlinuz-6.1.0-2"
+        _check(
+            host_kernel_image("6.1.0-2", root, lambda p: p == hidden) == hidden,
+            "kernel image found by a privileged lookup",
+        )
     # 1. IOMMU group validation: single-device V100 and consumer multifunction GPU pass; unrelated fails.
     _check(validate_iommu_group("0000:b3:00.0", ["0000:b3:00.0"]) == ["0000:b3:00.0"], "single V100 group")
     _check(
@@ -1385,7 +1608,30 @@ def run_self_check() -> int:
             except RuntimeError:
                 pass
 
-    print(json.dumps({"self_check": "PASS", "checks": 7}, indent=2))
+        # A VF of an nvidia_rs PF is refused a generic vfio-pci bind; a VF of another driver's PF is not.
+        pf, vf = sysfs / "bus/pci/devices/0000:26:00.0", sysfs / "bus/pci/devices/0000:26:00.4"
+        (sysfs / "bus/pci/drivers/nvidia_rs").mkdir(parents=True)
+        vf.mkdir()
+        os.symlink(pf, vf / "physfn")
+        validate_not_nvidia_rs_vf("0000:26:00.4", sys_root=sysfs)
+        os.symlink(sysfs / "bus/pci/drivers/nvidia_rs", pf / "driver")
+        try:
+            validate_not_nvidia_rs_vf("0000:26:00.4", sys_root=sysfs)
+            raise AssertionError("expected rejection for a VF of an nvidia_rs PF")
+        except RuntimeError:
+            pass
+
+
+    # 8. A mediated VF boots under the stock guest driver, and a rust guest on one is refused.
+    _check(guest_driver(False, None) == "rust" and guest_driver(False, "stock") == "stock", "bare-metal default")
+    _check(guest_driver(True, None) == "stock" and guest_driver(True, "stock") == "stock", "mediated VF default")
+    try:
+        guest_driver(True, "rust")
+        _check(False, "a rust guest on a mediated VF must be refused")
+    except ValueError:
+        pass
+
+    print(json.dumps({"self_check": "PASS", "checks": 8}, indent=2))
     return 0
 
 
@@ -1398,7 +1644,12 @@ def main() -> int:
         default=None,
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
-    ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--mediated-vf", action="store_true", help="Use one VF already bound to nvidia_rs_vfio_pci")
+    ap.add_argument("--profile-snapshot", help="Start only with this committed VF profile and generation")
+    for name in PCI_ID_PROPERTIES:
+        ap.add_argument(f"--pci-{name}", type=lambda value: int(value, 0), help="Override a mediated VF's guest PCI ID")
+    ap.add_argument("--driver", choices=("rust", "stock"),
+                    help="Driver to load inside the VM (default: rust, or stock with --mediated-vf)")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",
@@ -1427,6 +1678,18 @@ def main() -> int:
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+    pci_ids = {name: value for name in PCI_ID_PROPERTIES
+               if (value := getattr(args, f"pci_{name.replace('-', '_')}")) is not None}
+    if args.mediated_vf and (not args.bdf or len(bdfs) != 1 or not _BDF_RE.fullmatch(bdfs[0])):
+        ap.error("--mediated-vf requires one explicit VF BDF")
+    if args.profile_snapshot and not args.mediated_vf:
+        ap.error("--profile-snapshot requires --mediated-vf")
+    if pci_ids and (not args.mediated_vf or any(not 0 < value < 0xffff for value in pci_ids.values())):
+        ap.error("PCI ID overrides require --mediated-vf and IDs between 0x0001 and 0xfffe")
+    try:
+        args.driver = guest_driver(args.mediated_vf, args.driver)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
@@ -1467,8 +1730,20 @@ def main() -> int:
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
-    ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    vmlinuz = guest_vmlinuz(os.uname().release)
+    stock_version = MEDIATED_STOCK_VERSION if args.mediated_vf else None
+    if args.mediated_vf:
+        bdf = bdfs[0]
+        if bound_driver(bdf) != "nvidia_rs_vfio_pci" or not (Path("/sys/bus/pci/devices") / bdf / "physfn").is_symlink():
+            ap.error(f"{bdf} must be an SR-IOV VF bound to nvidia_rs_vfio_pci")
+        try:
+            require_own_iommu_group(bdf)
+        except RuntimeError as error:
+            ap.error(str(error))
+    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk),
+                    stock_version)
+    if not args.mediated_vf:
+        ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
 
     qemu_cmd = build_qemu_cmd(
         bdfs,
@@ -1476,15 +1751,22 @@ def main() -> int:
         hole64_gb=hole64_gb,
         root=ROOT,
         extra_args=extra_args,
-        vmlinuz=VMLINUZ,
+        vmlinuz=vmlinuz,
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
         pcie_switch=use_pcie_switch(bdfs),
+        pci_ids=pci_ids,
     )
 
+    profile = None
+    if args.profile_snapshot:
+        profile = (Path("/sys/bus/pci/devices") / bdfs[0] / "vgpu_active_profile", args.profile_snapshot)
     t0 = time.monotonic()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
+    try:
+        out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout), profile=profile)
+    except (OSError, RuntimeError, ValueError) as error:
+        ap.error(str(error))
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     suite_json = None

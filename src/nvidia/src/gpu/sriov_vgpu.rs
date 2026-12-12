@@ -189,6 +189,10 @@ impl VmmuGeometry {
         self.segment_bytes
     }
 
+    pub fn framebuffer_bytes(self) -> u64 {
+        u64::from(self.segments_per_gfid) * self.segment_bytes
+    }
+
     pub fn read(io: &mut impl RegisterIo, family: ArchFamily) -> Result<Self, NvStatus> {
         let turing_registers = vmmu_uses_turing_regs(family);
         let reg = if turing_registers {

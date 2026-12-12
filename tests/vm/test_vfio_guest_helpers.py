@@ -210,6 +210,55 @@ class TestVfioGuestHelpers(unittest.TestCase):
                     )
 
 
+class StockKmodSelectionTests(unittest.TestCase):
+    def select(self, versions: dict, required: str | None):
+        with tempfile.TemporaryDirectory() as td:
+            kbase, root = Path(td) / "mods", Path(td) / "repo"
+            for path in versions:
+                full = Path(td) / path
+                full.parent.mkdir(parents=True, exist_ok=True)
+                full.write_bytes(b"ko")
+            version = lambda path: versions[str(Path(path).relative_to(td))]
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "kmod_version", side_effect=version):
+                picked = vfio.host_stock_kmods(kbase, required)
+            return picked and [src.relative_to(td).as_posix() for _, src in picked]
+
+    def test_a_mediated_guest_skips_host_dkms_modules_of_another_version(self) -> None:
+        versions = {f"mods/updates/dkms/{n}": "620.1" for n in vfio.STOCK_MODULES}
+        versions |= {f"repo/target/stock-580-kmods/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
+        self.assertIsNone(self.select(versions, "580.178.04"))
+        self.assertEqual(self.select(versions, None), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
+
+    def test_a_mediated_guest_without_a_matching_module_is_refused(self) -> None:
+        versions = {f"repo/target/stock-580-kmods/{n}": "620.1" for n in vfio.STOCK_MODULES}
+        with self.assertRaises(RuntimeError):
+            self.select(versions, "580.178.04")
+
+    def test_matching_host_dkms_modules_are_staged(self) -> None:
+        versions = {f"mods/updates/dkms/{n}": "580.178.04" for n in vfio.STOCK_MODULES}
+        self.assertEqual(self.select(versions, "580.178.04"), [f"mods/updates/dkms/{n}" for n in vfio.STOCK_MODULES])
+
+
+class GuestVmlinuzTests(unittest.TestCase):
+    def test_overlapping_stagings_each_publish_the_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            calls = []
+
+            def fake_sh(cmd: str):
+                Path(vfio.shlex.split(cmd)[-1]).write_bytes(b"kernel")
+                calls.append(cmd)
+                if len(calls) == 1:
+                    vfio.guest_vmlinuz("6.0-test")
+
+            with mock.patch.object(vfio, "ROOT", Path(td)), \
+                    mock.patch.object(vfio, "host_kernel_image", return_value=Path("/boot/vmlinuz")), \
+                    mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                staged = vfio.guest_vmlinuz("6.0-test")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(staged.read_bytes(), b"kernel")
+            self.assertEqual(sorted(p.name for p in staged.parent.iterdir()), [staged.name])
+
+
 class BoundDriverTests(unittest.TestCase):
     """`ensure_vfio_bind` must cope with a host that has never loaded vfio-pci.
 
@@ -631,7 +680,7 @@ class BuildQemuCmdTests(unittest.TestCase):
         self.assertIn("-kernel /repo/target/vm/vmlinuz", joined)
         self.assertIn("-initrd /repo/target/vm-vfio/initramfs.cpio.gz", joined)
         self.assertIn("console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc", joined)
-        self.assertIn("local,path=/repo,mount_tag=repo", joined)
+        self.assertIn("local,path=/repo,mount_tag=repo,security_model=none,readonly=on", joined)
         self.assertIn("local,path=/usr,mount_tag=hostusr", joined)
 
     def test_extra_args_are_appended_before_kernel(self) -> None:
@@ -649,6 +698,29 @@ class StockLoadBlockTests(unittest.TestCase):
         self.assertIn("2>/dev/null || true", line)
         # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE).
         self.assertNotIn("&&", line)
+
+
+class MainOrderTests(unittest.TestCase):
+    def test_an_initramfs_that_cannot_be_built_leaves_the_gpu_binding_untouched(self) -> None:
+        read_text = Path.read_text
+
+        def untainted(path: Path, *args, **kwargs) -> str:
+            return "0\n" if path == Path("/proc/sys/kernel/tainted") else read_text(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(Path, "read_text", untainted), mock.patch.object(
+            vfio, "OUT", Path(td)
+        ), mock.patch.object(vfio, "hole64_gb_for", return_value=0), mock.patch.object(
+            vfio, "check_host_aperture"
+        ), mock.patch.object(
+            vfio, "guest_vmlinuz", return_value=Path(td) / "vmlinuz"
+        ), mock.patch.object(
+            vfio, "build_initramfs", side_effect=FileNotFoundError("modinfo")
+        ), mock.patch.object(vfio, "ensure_all_vfio_bound") as bind, mock.patch.object(
+            sys, "argv", ["run_vfio_guest.py", "--bdf", "0000:00:00.0"]
+        ):
+            with self.assertRaises(FileNotFoundError):
+                vfio.main()
+        bind.assert_not_called()
 
 
 class StageBusyboxTests(unittest.TestCase):

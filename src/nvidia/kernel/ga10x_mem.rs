@@ -24,6 +24,9 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
+    fn nv_rs_pci_pramin_lock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_unlock(pci: *mut c_void);
+    fn nv_rs_pci_pramin_zero(pci: *mut c_void, reg: u32, window: u32, offset: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
         pci: *mut c_void,
@@ -104,6 +107,75 @@ pub(crate) const SPARSE_PDE: u64 = 0x8;
 /// MMU v2 sparse PTE (`make_sparse_pte_pascal` / `NV_MMU_VER2_PTE`): `VALID = FALSE (0)`,
 /// `VOL = TRUE (1 << 3)`. Reads return 0 and writes are silently dropped without MMU fault.
 pub(crate) const SPARSE_PTE: u64 = 0x8;
+
+/// Writes `words` to the registers from `base` on, then reads each back: `Err(EIO)` when one did not land.
+fn confirm_words(
+    base: u32,
+    words: &[u32],
+    wr: impl Fn(u32, u32) -> Result<(), i32>,
+    rd: impl Fn(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    let regs = || (base..).step_by(4).zip(words.iter().copied());
+    regs().try_for_each(|(r, w)| wr(r, w))?;
+    regs().try_for_each(|(r, w)| if rd(r)? == w { Ok(()) } else { Err(EIO) })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pramin {
+    regs: Regs,
+    selector: u32,
+}
+
+pub(crate) struct PraminGuard(Pramin);
+
+impl Pramin {
+    pub(crate) fn lock(self) -> PraminGuard {
+        unsafe { nv_rs_pci_pramin_lock(self.regs.0) };
+        PraminGuard(self)
+    }
+
+    fn address(fb: u64) -> (u32, u32) {
+        ((fb >> 16) as u32, PRAMIN + (fb & 0xffff) as u32)
+    }
+}
+
+impl PraminGuard {
+    fn window(&self, fb: u64) -> u32 {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.rd(selector) != window {
+            regs.wr(selector, window);
+            let _ = regs.rd(selector);
+        }
+        offset
+    }
+
+    /// Selects `fb`'s window and confirms the selector reads it back before any access goes through it.
+    fn window_confirmed(&self, fb: u64) -> Result<u32, i32> {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        if regs.rd_checked(selector)? != window {
+            regs.wr_checked(selector, window)?;
+            if regs.rd_checked(selector)? != window {
+                return Err(EIO);
+            }
+        }
+        Ok(offset)
+    }
+
+    pub(crate) fn zero(&self, fb: u64, bytes: u64) -> bool {
+        let (window, offset) = Pramin::address(fb);
+        let Pramin { regs, selector } = self.0;
+        fb >> 16 <= 0x00ff_ffff
+            && unsafe { nv_rs_pci_pramin_zero(regs.0, selector, window, offset, (bytes / 4) as u32) == 0 }
+    }
+}
+
+impl Drop for PraminGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_pci_pramin_unlock(self.0.regs.0) };
+    }
+}
 
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
@@ -224,28 +296,20 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
-    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
-    fn window(&self, fb: u64) -> u32 {
-        let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
-        let reg = if self.v3 {
-            XAL_EP_BAR0_WINDOW
-        } else {
-            PBUS_BAR0_WINDOW
-        };
-        if self.regs.rd(reg) != want {
-            self.regs.wr(reg, want);
-            let _ = self.regs.rd(reg);
-        }
-        PRAMIN + (fb & 0xffff) as u32
+    pub(crate) fn pramin(&self) -> Pramin {
+        let selector = if self.v3 { XAL_EP_BAR0_WINDOW } else { PBUS_BAR0_WINDOW };
+        Pramin { regs: self.regs, selector }
     }
 
     pub fn rd32(&self, fb: u64) -> u32 {
-        let a = self.window(fb);
+        let pramin = self.pramin().lock();
+        let a = pramin.window(fb);
         self.regs.rd(a)
     }
 
     pub fn wr32(&self, fb: u64, v: u32) {
-        let a = self.window(fb);
+        let pramin = self.pramin().lock();
+        let a = pramin.window(fb);
         self.regs.wr(a, v);
     }
 
@@ -262,10 +326,18 @@ impl Ga10xMem {
                 return;
             }
         }
-        let a = self.window(fb);
+        let pramin = self.pramin().lock();
+        let a = pramin.window(fb);
         for (i, &w) in words.iter().enumerate() {
             self.regs.wr(a + (i as u32) * 4, w);
         }
+    }
+
+    /// Writes `words` through the BAR0 window and reads each back, so an entry the GPU acts on is known to hold them.
+    pub fn wr32_words_confirmed(&self, fb: u64, words: &[u32]) -> Result<(), i32> {
+        let pramin = self.pramin().lock();
+        let a = pramin.window_confirmed(fb)?;
+        confirm_words(a, words, |r, w| self.regs.wr_checked(r, w), |r| self.regs.rd_checked(r))
     }
 
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
@@ -295,7 +367,8 @@ impl Ga10xMem {
                 }
             }
         }
-        let a = self.window(fb);
+        let pramin = self.pramin().lock();
+        let a = pramin.window(fb);
         u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
     }
 
@@ -307,7 +380,8 @@ impl Ga10xMem {
                 }
             }
         }
-        let a = self.window(fb);
+        let pramin = self.pramin().lock();
+        let a = pramin.window(fb);
         self.regs.wr(a, v as u32);
         self.regs.wr(a + 4, (v >> 32) as u32);
     }
@@ -331,7 +405,8 @@ impl Ga10xMem {
             }
         }
         while bytes > 0 {
-            let a = self.window(fb);
+            let pramin = self.pramin().lock();
+            let a = pramin.window(fb);
             let n = bytes.min(0x10_0000 - (fb & 0xffff));
             let rc =
                 unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), v, (n / 4) as u32) };
@@ -373,7 +448,8 @@ impl Ga10xMem {
                 return Ok(());
             }
         }
-        let pt_bar0 = self.window(pt);
+        let pramin = self.pramin().lock();
+        let pt_bar0 = pramin.window(pt);
         let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
         let rc = unsafe {
             nv_rs_ga10x_bar0_write_vram_ptes(
@@ -419,7 +495,8 @@ impl Ga10xMem {
                 return Ok(());
             }
         }
-        let pt_bar0 = self.window(pt);
+        let pramin = self.pramin().lock();
+        let pt_bar0 = pramin.window(pt);
         let a = u64::from(pt_bar0 + (start_idx as u32) * 8);
         let rc = unsafe {
             nv_rs_ga10x_bar0_write_sysmem_ptes(self.regs.0, a, dmas.as_ptr(), flags, count as u32)
@@ -442,7 +519,8 @@ impl Ga10xMem {
                 return;
             }
         }
-        let pt_bar0 = self.window(pt);
+        let pramin = self.pramin().lock();
+        let pt_bar0 = pramin.window(pt);
         let a = pt_bar0 + (start_idx as u32) * 8;
         let _ =
             unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), 0, (count as u32) * 2) };
@@ -1747,4 +1825,48 @@ impl Ga10xMem {
 /// A heap buffer for one GSP-RM parameter block (kept off the stack).
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {
     Bytes::zeroed(len.max(16))
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+    use core::cell::{Cell, RefCell};
+
+    #[test]
+    fn a_confirmed_write_fails_unless_every_word_reads_back() {
+        let words = [0x1111_0000, 0x2222_0000, 0x3333_0000];
+        let regs = RefCell::new([0u32; 3]);
+        let (drop_at, write_error, read_error) = (Cell::new(None), Cell::new(None), Cell::new(None));
+        let run = || {
+            regs.borrow_mut().fill(0);
+            confirm_words(
+                0x70_0010,
+                &words,
+                |r, w| {
+                    let i = (r - 0x70_0010) as usize / 4;
+                    if write_error.get() == Some(i) {
+                        return Err(ETIMEDOUT);
+                    }
+                    if drop_at.get() != Some(i) {
+                        regs.borrow_mut()[i] = w;
+                    }
+                    Ok(())
+                },
+                |r| {
+                    let i = (r - 0x70_0010) as usize / 4;
+                    if read_error.get() == Some(i) { Err(EINVAL) } else { Ok(regs.borrow()[i]) }
+                },
+            )
+        };
+        assert_eq!(run(), Ok(()));
+        assert_eq!(*regs.borrow(), words);
+        drop_at.set(Some(2));
+        assert_eq!(run(), Err(EIO));
+        drop_at.set(None);
+        write_error.set(Some(1));
+        assert_eq!(run(), Err(ETIMEDOUT));
+        write_error.set(None);
+        read_error.set(Some(0));
+        assert_eq!(run(), Err(EINVAL));
+    }
 }
