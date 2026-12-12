@@ -42,8 +42,8 @@ class CoreBoundsTests(unittest.TestCase):
         calls = re.findall(r"nvdisp_pb_push1\(.*?\);", detach + "\n" + commit, re.S)
         selected = [call for call in calls if any(method in call for method in (
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
-            "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
-        self.assertEqual(len(selected), 4)
+            "NVDISP_HEAD_SET_USAGE_BOUNDS"))]
+        self.assertEqual(len(selected), 3)
         selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
@@ -54,7 +54,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
     u32 hbase = 0x2000, win = 0;
     (void)m;
 """ + selects + "\n" + "\n".join(selected) + r"""
-    if (method == 0) {
+    if (method == 0 || method == hbase + NVDISP_HEAD_SET_CTRL_CURSOR) {
         kms_hw_push_cursor_core(dev, hbase, &commit);
         method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
     }

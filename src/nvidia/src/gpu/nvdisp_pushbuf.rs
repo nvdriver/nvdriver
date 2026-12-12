@@ -874,6 +874,25 @@ pub const WIN_SET_SURFACE_ADDR_LO_ISO_0: u32 = 0x0670;
 /// Bit 18 (`0x4_0000`) of `WIN_SET_PARAMS`: `CLAMP_BEFORE_BLEND_ENABLE` (bit 19 is `SWAP_UV`).
 pub const WIN_PARAMS_CLAMP_LIMITED_RANGE: u32 = 0x0004_0000;
 
+/// `NVC37E/NVC67E/NVC97E_UPDATE_RELEASE_ELV_TRUE` (bit 0 of `WIN_UPDATE` `0x0200`).
+pub const WIN_UPDATE_RELEASE_ELV_TRUE: u32 = 0x0000_0001;
+/// `NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL` (`0x0308`) bitfields (`clc67e.h:279-290`).
+pub const WIN_PRESENT_CONTROL_MIN_INTERVAL_1: u32 = 0x0000_0001;
+pub const WIN_PRESENT_CONTROL_BEGIN_NON_TEARING: u32 = 0x0 << 4;
+pub const WIN_PRESENT_CONTROL_BEGIN_IMMEDIATE: u32 = 0x1 << 4;
+
+/// Encodes `NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL` (`0x0308`) matching stock
+/// `nvidia-drm-crtc.c:1812-1823` and `nvkms-evo3.c:3811-3844`:
+/// - Synchronized flip (`tearing == false`): `MIN_PRESENT_INTERVAL=1 | BEGIN_MODE_NON_TEARING`.
+/// - Async / tearing flip (`tearing == true`): `MIN_PRESENT_INTERVAL=0 | BEGIN_MODE_IMMEDIATE`.
+pub const fn pack_win_present_control(tearing: bool) -> u32 {
+    if tearing {
+        WIN_PRESENT_CONTROL_BEGIN_IMMEDIATE
+    } else {
+        WIN_PRESENT_CONTROL_MIN_INTERVAL_1 | WIN_PRESENT_CONTROL_BEGIN_NON_TEARING
+    }
+}
+
 /// Helper to construct a little-endian DRM fourcc code (`fourcc_code(a, b, c, d)`).
 pub const fn drm_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
     (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
@@ -1722,6 +1741,48 @@ mod tests {
         assert_eq!(find_win(WIN_SET_STORAGE), Some(0x00));
         assert_eq!(find_win(WIN_SET_CTX_DMA_ISO_0), Some(0x0003_0042));
         assert_eq!(find_win(WIN_SET_OFFSET_ISO_0), Some(0x0010_0000 >> 8));
+    }
+
+    #[test]
+    fn ada_c67e_present_control_and_update_encoding() {
+        // clc67e.h:279-290 + nvkms-evo3.c:3811-3844 + nvidia-drm-crtc.c:1812-1823
+        assert_eq!(pack_win_present_control(false), 0x0000_0001);
+        assert_eq!(pack_win_present_control(true), 0x0000_0010);
+        assert_eq!(WIN_UPDATE_RELEASE_ELV_TRUE, 0x0000_0001);
+
+        for (tearing, expected_ctrl) in [(false, 0x0000_0001u32), (true, 0x0000_0010u32)] {
+            let mut win_buf = [0u32; 32];
+            let mut win_pb = PushBuf::new(&mut win_buf);
+            let flip = WindowFlip {
+                width: 2560,
+                height: 1440,
+                cropped_w: 2560,
+                cropped_h: 1440,
+                out_w: 2560,
+                out_h: 1440,
+                drm_fourcc: DRM_FORMAT_XRGB8888,
+                block_linear: false,
+                log2_gobs_per_block_y: 4,
+                pitch_bytes_or_blocks: 2560 * 4,
+                ctx_dma_iso: 0x000a_0001,
+                surface_addr: 0,
+                aperture: C9_ADDR_LO_APERTURE_SYSMEM_COH,
+                clamp_limited_range: false,
+                control: pack_win_present_control(tearing),
+                update_flags: WIN_UPDATE_RELEASE_ELV_TRUE,
+            };
+            encode_window_flip(&mut win_pb, ArchFamily::Ada, &flip).unwrap();
+            let wwords = win_pb.written();
+            let find_win = |off: u32| -> Option<u32> {
+                wwords
+                    .windows(2)
+                    .find(|p| p[0] == inc_method_hdr(off, 1))
+                    .map(|p| p[1])
+            };
+            assert_eq!(find_win(WIN_SET_CONTROL), Some(expected_ctrl));
+            assert_eq!(find_win(WIN_UPDATE), Some(WIN_UPDATE_RELEASE_ELV_TRUE));
+            assert_eq!(find_win(WIN_SET_CTX_DMA_ISO_0), Some(0x000a_0001));
+        }
     }
 
     #[test]

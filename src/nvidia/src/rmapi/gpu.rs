@@ -6447,6 +6447,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot].as_mut()
     }
+    /// Updates the stored `(offset, limit)` range of an existing `Kind::ContextDma` entry.
+    pub fn update_ctxdma_range(
+        &mut self,
+        client: u32,
+        handle: u32,
+        offset: u64,
+        limit: u64,
+    ) -> bool {
+        let Some(entry) = self.find_mut(client, handle) else {
+            return false;
+        };
+        if entry.kind != Kind::ContextDma {
+            return false;
+        }
+        entry.ctxdma_offset = offset;
+        entry.dma_offset = offset;
+        entry.ctxdma_limit = limit;
+        entry.dma_limit = limit;
+        true
+    }
     /// The control cache's GPU attribute of an object.
     pub fn cache_instance(&self, client: u32, handle: u32) -> Option<u8> {
         self.find(client, handle)?.cache_instance

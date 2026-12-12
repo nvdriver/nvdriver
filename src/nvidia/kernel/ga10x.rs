@@ -253,6 +253,20 @@ pub(crate) struct DispInstBind {
     pub chn_num: u32,
     pub hash_slot: u16,
     pub inst_32b_idx: u16,
+    /// Committed 5-dword hardware descriptor `[w0..w4]` for collision detection.
+    pub desc: [u32; 5],
+}
+
+impl DispInstBind {
+    /// Element-wise descriptor comparison (avoids lowering slice `==` to `memcmp`).
+    #[inline]
+    pub(crate) fn matches_desc(&self, d: &[u32; 5]) -> bool {
+        self.desc[0] == d[0]
+            && self.desc[1] == d[1]
+            && self.desc[2] == d[2]
+            && self.desc[3] == d[3]
+            && self.desc[4] == d[4]
+    }
 }
 
 /// Overflow NVENC resource-lock (`0x2080_8163`) slot held by a client beyond GSP-RM's
@@ -873,8 +887,9 @@ impl Ga10xGpu {
         }
     }
 
-    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
-    /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01` on R580/615, `rpc_alloc_memory_v30_0A` on R620+,
+    /// `func::ALLOC_MEMORY = 0x04`): registers a contiguous physical/DMA memory descriptor with
+    /// GSP-RM, returning the RM status.
     /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
     /// `(hdr.client, hdr.memory)` before registering a new firmware object under that key.
     #[inline(never)]
@@ -886,9 +901,17 @@ impl Ga10xGpu {
         if hdr.memory != 0 {
             crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
         }
-        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let ver = if self.gmc() {
+            nv_rs_core::gpu::gsp_rpc::AllocMemoryVersion::from_driver_version(
+                nv_rs_core::profile::active().map(|p| p.version),
+            )
+        } else {
+            nv_rs_core::gpu::gsp_rpc::AllocMemoryVersion::V13_01
+        };
+        let len = ver.header_bytes() + 8;
         let b = self.scratch(len)?;
-        hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
+        hdr.encode_versioned(ver, &[phys_addr], b)
+            .map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
         Ok(res)
     }

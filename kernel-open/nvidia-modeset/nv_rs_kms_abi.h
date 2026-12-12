@@ -8,8 +8,11 @@
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
+#ifdef __KERNEL__
+#include <linux/errno.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#endif
 
 struct sg_table;
 struct module;
@@ -137,10 +140,12 @@ struct nv_rs_modeset_dma_buf {
 	void *os_handle;
 };
 
+#ifdef __KERNEL__
 struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
 	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
 };
+#endif
 
 struct nv_rs_kms_memory {
 	u64 handle_id;
@@ -154,11 +159,15 @@ struct nv_rs_kms_memory {
 	u64 vram_token;
 	u64 bar1_phys;
 	u64 bar1_cookie;
+#ifdef __KERNEL__
+	/* Kernel-only dynamic BAR1 revocation state (#1272); userspace ABI probes
+	 * include this header without <linux/list.h> / <linux/mutex.h>. */
 	struct mutex bar1_lock;
 	bool bar1_revoked;
 	bool bar1_zap_done;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
+#endif
 	u32 rm_mem_handle;
 	u32 rm_ctxdma_handle;
 	u64 sysmem_pin_token;
@@ -206,6 +215,8 @@ struct nv_rs_kms_drm_callbacks {
 	void (*vblank)(u32 gpu_id, u32 head);
 };
 
+#define NV_RS_KMS_OPS_ABI_VERSION 3U
+
 struct nv_rs_kms_ops {
 	u32 (*enumerate_gpus)(u32 *gpu_ids, u32 max_gpus);
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
@@ -242,8 +253,10 @@ struct nv_rs_kms_ops {
 				    void (*release_fn)(void *),
 				    void *release_priv,
 				    struct module *release_owner);
-	void (*free_memory)(struct nv_rs_kms_device *dev,
-			    struct nv_rs_kms_memory *mem);
+	/* Returns 0 when RM handles and host tracking are released, or -EBUSY
+	 * when GSP-RM refused RM_FREE (entry and RM handle remain live for retry). */
+	int (*free_memory)(struct nv_rs_kms_device *dev,
+			   struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
@@ -277,8 +290,64 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+
+	/* ABI v2 extensions (appended to preserve v1 prefix offsets): */
+	u32 abi_version;
+	u32 ops_size;
+	/* Authoritative read-only probe flag from nvidia_rs_modeset.readonly_probe. */
+	u8  readonly_probe;
+	u8  abi_pad[7];
+	/* Binds a contiguous foreign PRIME DMA-BUF bus address as host-side
+	 * sysmem NV01_CONTEXT_DMA (0x0002) for Volta-Ada (< C97E) scanout.
+	 * If ContextDma allocation or channel bind fails AND rollback RM_FREE
+	 * fails, returns a cleanup-only entry with `no_scanout = 1` so DRM can
+	 * transfer the entry and GEM reference to its retained cleanup list
+	 * without permitting scanout. */
+	struct nv_rs_kms_memory *(*import_dmabuf_dma)(struct nv_rs_kms_device *dev,
+						      u64 dma_addr, u64 size,
+						      u8 block_linear);
+	/* Emergency hardware teardown during device unplug/unload when a head
+	 * disable or PRIME RM_FREE still failed: stops display channels and
+	 * destroys the GSP RM client while keeping host mem_list intact so
+	 * subsequent free_memory() calls release remaining entries cleanly.
+	 * Returns 0 only when RM client destruction is confirmed, or -EBUSY
+	 * when root RM_FREE failed (caller MUST keep DMA/GEM refs pinned). */
+	int (*quiesce_device)(struct nv_rs_kms_device *dev);
+	/* Waits until any pending primary/cursor flip kicked off by
+	 * commit_head() on `head` has latched in hardware ARMED state
+	 * (or returns 0 immediately when no physical display channels are
+	 * active). Returns -EBUSY if hardware has not latched or PCI/teardown
+	 * state is unconfirmed. */
+	int (*wait_head_latched)(struct nv_rs_kms_device *dev, u32 head);
+	/* Like free_memory(), but when RM_FREE fails (-EBUSY) hands ownership
+	 * of `mem` to the modeset device's deferred retry worker instead of
+	 * leaving it caller-owned on mem_list. */
+	void (*abandon_memory)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
+	/* Bitmask of heads ready for primary scanout (all heads on synthetic
+	 * devices; heads with ready Window pushbuffers on physical hardware). */
+	u32 (*get_ready_head_mask)(struct nv_rs_kms_device *dev);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,
+			 struct nv_rs_kms_ops *out_ops);
+
+#ifdef __KERNEL__
+static inline int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
+{
+	int ret;
+
+	if (!out_ops)
+		return -EINVAL;
+	ret = nv_rs_kms_get_ops_v2(NV_RS_KMS_OPS_ABI_VERSION,
+				   (u32)sizeof(*out_ops), out_ops);
+	if (ret)
+		return ret;
+	if (out_ops->abi_version != NV_RS_KMS_OPS_ABI_VERSION ||
+	    out_ops->ops_size != (u32)sizeof(*out_ops))
+		return -EPROTO;
+	return 0;
+}
+#endif
 
 #endif /* _NV_RS_KMS_ABI_H_ */

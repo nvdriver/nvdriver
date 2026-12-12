@@ -10,6 +10,7 @@ pub mod state;
 pub const EINVAL: i32 = -22;
 pub const EPERM: i32 = -1;
 pub const EBUSY: i32 = -16;
+pub const ENOTTY: i32 = -25;
 pub const ENOSPC: i32 = -28;
 pub const EOPNOTSUPP: i32 = -95;
 
@@ -35,6 +36,33 @@ pub const fn param_size_580(cmd: u32) -> u32 {
     } else {
         0
     }
+}
+
+/// Checks whether a NUL-terminated `NvKmsAllocDeviceRequest::versionString` targets
+/// the 580.x NVKMS UAPI implemented by `/dev/nvidia-modeset` (rejecting R620+ callers
+/// whose enum ordinals after `SET_LUT` and `AllocDeviceParams` size shifted).
+pub const fn is_580_version_string(ver: &[u8]) -> bool {
+    let mut n = 0usize;
+    while n < ver.len() && ver[n] != 0 {
+        n += 1;
+    }
+    if n < 3 {
+        return false;
+    }
+    if ver[0] != b'5' || ver[1] != b'8' || ver[2] != b'0' {
+        return false;
+    }
+    n == 3 || ver[3] == b'.'
+}
+
+/// Validates that an `/dev/nvidia-modeset` ioctl command and payload size match the
+/// 580.x NVKMS ABI (returning `Err(ENOTTY)` for shifted R620+ ordinals/sizes).
+pub const fn check_580_ioctl_abi(cmd: u32, size: u32) -> Result<(), i32> {
+    let expected = param_size_580(cmd);
+    if expected == 0 || size != expected {
+        return Err(ENOTTY);
+    }
+    Ok(())
 }
 
 /// Validates `NVKMS_IOCTL_ALLOC_DEVICE` (`cmd = 0`) request parameters.
@@ -2533,5 +2561,39 @@ mod tests {
     fn test_580_cmd_64() {
         assert_eq!(validate_580_cmd_64(0x1000, 12, 1), Ok(()));
         assert_eq!(validate_580_cmd_64(0x1000, 12, 0), Err(EINVAL));
+    }
+
+    #[test]
+    fn test_620_nvkms_abi_guard() {
+        // 580.x versions pass; R620/R621/empty/malformed versions are rejected.
+        assert!(is_580_version_string(b"580.178.04\0"));
+        assert!(is_580_version_string(b"580.196.07\0"));
+        assert!(is_580_version_string(b"580"));
+        assert!(!is_580_version_string(b"620.85.02\0"));
+        assert!(!is_580_version_string(b"620.73.04\0"));
+        assert!(!is_580_version_string(b"621.73.03\0"));
+        assert!(!is_580_version_string(b"5800.0.0\0"));
+        assert!(!is_580_version_string(b"\0"));
+        assert!(!is_580_version_string(b""));
+
+        // Exact 580 ALLOC_DEVICE (1512 B) passes; 620 ALLOC_DEVICE (1440 B) returns ENOTTY.
+        assert_eq!(check_580_ioctl_abi(0, 1512), Ok(()));
+        assert_eq!(check_580_ioctl_abi(0, 1440), Err(ENOTTY));
+
+        // Shifted R620 ordinals fail with ENOTTY rather than mis-decoding 580 commands:
+        // - R620 SET_MODE (cmd 9, 190880 B) vs 580 SET_MODE (171936 B)
+        // - R620 IDLE_BASE_CHANNEL (cmd 13, 36 B) vs 580 CHECK_LUT_NOTIFIER (20 B)
+        // - R620 FLIP (cmd 14, 3104 B) vs 580 IDLE_BASE_CHANNEL (36 B)
+        // - R620 FBCON_DISABLED (cmd 62, 8 B) vs 580 ACCEL_VBLANK_SEM_CONTROLS (16 B)
+        // - R620 REGISTER_VBLANK_INTR_CALLBACK (cmd 63, 40 B) vs 580 cmd 63 (16 B)
+        // - R620 UNREGISTER_VBLANK_INTR_CALLBACK (cmd 64, 20 B) vs 580 cmd 64 (12 B)
+        // - Out-of-range cmd 66
+        assert_eq!(check_580_ioctl_abi(9, 190_880), Err(ENOTTY));
+        assert_eq!(check_580_ioctl_abi(13, 36), Err(ENOTTY));
+        assert_eq!(check_580_ioctl_abi(14, 3104), Err(ENOTTY));
+        assert_eq!(check_580_ioctl_abi(62, 8), Err(ENOTTY));
+        assert_eq!(check_580_ioctl_abi(63, 40), Err(ENOTTY));
+        assert_eq!(check_580_ioctl_abi(64, 20), Err(ENOTTY));
+        assert_eq!(check_580_ioctl_abi(66, 8), Err(ENOTTY));
     }
 }

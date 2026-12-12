@@ -227,7 +227,7 @@ restore_module() {
             fi
             ;;
         nvidia_rs_drm)
-            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || true
+            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 "${SAVED_DRM_ARGS[@]}" || true
             ;;
     esac
 }
@@ -292,10 +292,19 @@ done
 REMOVED_MODS=()
 UNBOUND_NVIDIA_RS=0
 SAVED_MODESET_ARGS=()
-if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
-    case "$(cat /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat 2>/dev/null || true)" in
-        Y|y|1) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=1") ;;
-        N|n|0) SAVED_MODESET_ARGS+=("modeset_sysfs_compat=0") ;;
+for p in modeset_sysfs_compat readonly_probe; do
+    if [ -r "/sys/module/nvidia_rs_modeset/parameters/${p}" ]; then
+        case "$(cat "/sys/module/nvidia_rs_modeset/parameters/${p}" 2>/dev/null || true)" in
+            Y|y|1) SAVED_MODESET_ARGS+=("${p}=1") ;;
+            N|n|0) SAVED_MODESET_ARGS+=("${p}=0") ;;
+        esac
+    fi
+done
+SAVED_DRM_ARGS=()
+if [ -r /sys/module/nvidia_rs_drm/parameters/readonly_probe ]; then
+    case "$(cat /sys/module/nvidia_rs_drm/parameters/readonly_probe 2>/dev/null || true)" in
+        Y|y|1) SAVED_DRM_ARGS+=("readonly_probe=1") ;;
+        N|n|0) SAVED_DRM_ARGS+=("readonly_probe=0") ;;
     esac
 fi
 echo "=== 2. Unloading Stage 1/2 modules ==="

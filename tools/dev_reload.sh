@@ -60,7 +60,7 @@ v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
 if [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
     RELOAD_MODESET=1
-    for p in virtual_display modeset_sysfs_compat; do
+    for p in virtual_display modeset_sysfs_compat readonly_probe; do
         v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
         [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
     done
@@ -73,7 +73,7 @@ fi
 if [ -e /sys/module/nvidia_rs_drm ]; then
     [ -f "$DRM_KO" ] || { echo "missing $DRM_KO (needed to reload loaded nvidia_rs_drm)"; exit 2; }
     RELOAD_DRM=1
-    for p in modeset fbdev compat_drm_name; do
+    for p in modeset fbdev compat_drm_name readonly_probe; do
         v=$(read_bool_param "/sys/module/nvidia_rs_drm/parameters/$p")
         [ -n "$v" ] && DRM_ARGS="$DRM_ARGS $p=$v"
     done

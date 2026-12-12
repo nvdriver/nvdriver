@@ -921,8 +921,16 @@ impl DupObjectPayload {
 
 /// Fixed payload byte size of `ALLOC_ROOT` (`func::ALLOC_ROOT = 0x02`, `_nv054434rm`).
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
-/// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
+/// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `rpc_alloc_memory_v13_01`, `_nv054409rm`).
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
+/// Fixed header byte size of `rpc_alloc_memory_v30_02` (`g_rpc-structures.h:95-108`).
+pub const ALLOC_MEMORY_V30_02_HEADER_BYTES: usize = 0x38;
+/// Fixed header byte size of `rpc_alloc_memory_v30_0A` (`g_rpc-structures.h:110-124`, R620+ `VGX 0x30.0C`).
+pub const ALLOC_MEMORY_V30_0A_HEADER_BYTES: usize = 0x40;
+/// `RM_PAGE_SIZE` stored in `pageArrayGranularity` (`+0x2c`) for `v30_02` / `v30_0A`.
+pub const ALLOC_MEMORY_RM_PAGE_SIZE: u32 = 0x1000;
+/// `NV0000_CTRL_NO_NUMA_NODE` (`-1`, `ctrl0000gpu.h:79`) stored in `numaNode` (`+0x30`) for `v30_0A`.
+pub const ALLOC_MEMORY_NO_NUMA_NODE: i32 = -1;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
 pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 0x38;
 /// Extended payload byte size of `UNLOADING_GUEST_DRIVER` (`func::UNLOADING_GUEST_DRIVER = 0x2f`, `_nv054924rm`).
@@ -976,13 +984,72 @@ impl AllocRootPayload {
     }
 }
 
-/// Exact `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`) header matching `_nv054409rm` + `_nv013889rm` `[A]`.
+/// Wire layout revision of `NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY` (`0x04`, `g_rpc_private.h:3085-3090`):
+/// - `V13_01` (`0x13010000..=0x3001FFFF`): 580.x and 615.71.09 (`device_info_entry_bytes == 0x68`, pre-`v30_01`).
+/// - `V30_02` (`0x30020000..=0x3009FFFF`): adds `+0x2c pageArrayGranularity` (`0x1000`), `pteDesc` stays at `+0x30`.
+/// - `V30_0A` (`0x300A0000..=0xFFFFFFFF`): R620+ (`620.70.06`/`620.73.04`/`620.85.02`/`621.73.03`, `VGX 0x30.0C`),
+///   adds `+0x2c pageArrayGranularity` (`0x1000`) and `+0x30 numaNode` (`-1`), shifting `pteDesc` to `+0x38` and
+///   `pte_pde[0]` to `+0x40`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocMemoryVersion {
+    V13_01,
+    V30_02,
+    V30_0A,
+}
+
+impl AllocMemoryVersion {
+    pub const fn header_bytes(self) -> usize {
+        match self {
+            Self::V13_01 => ALLOC_MEMORY_HEADER_BYTES,
+            Self::V30_02 => ALLOC_MEMORY_V30_02_HEADER_BYTES,
+            Self::V30_0A => ALLOC_MEMORY_V30_0A_HEADER_BYTES,
+        }
+    }
+
+    pub const fn pte_desc_offset(self) -> usize {
+        match self {
+            Self::V13_01 | Self::V30_02 => 0x30,
+            Self::V30_0A => 0x38,
+        }
+    }
+
+    /// Selects the wire revision for a driver profile version (`None` = R580 path).
+    pub const fn from_driver_version(version: Option<&str>) -> Self {
+        let Some(ver) = version else {
+            return Self::V13_01;
+        };
+        let bytes = ver.as_bytes();
+        let mut major: u32 = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'.' {
+                break;
+            }
+            if b < b'0' || b > b'9' {
+                return Self::V13_01;
+            }
+            major = major.saturating_mul(10).saturating_add((b - b'0') as u32);
+            i += 1;
+        }
+        if major >= 620 {
+            Self::V30_0A
+        } else {
+            Self::V13_01
+        }
+    }
+}
+
+/// Exact `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`) header matching `_nv054409rm` + `_nv013889rm`
+/// (`v13_01`) and `ogkm-620.73.04` `rpc.c:3715-3858` (`v30_02`, `v30_0A`) `[A]`.
 ///
 /// Wire layout (payload after `0x20` RPC header):
 /// - `+0x00`: `client`, `+0x04`: `device`, `+0x08`: `memory`, `+0x0c`: `class`
 /// - `+0x10`: `flags`, `+0x14`: `pte_adjust`, `+0x18`: `format`, `+0x20`: `length` (u64)
 /// - `+0x28`: `page_count` (u32)
-/// - `+0x30`: `pte_desc` (`+0x30`: `idr_flags & 0xfc`, `+0x32`: `num_ptes: u16`, `+0x38..`: `[u64; page_count]` PFNs `pa >> 12`)
+/// - `v13_01`: `+0x30`: `pte_desc` (`+0x32`: `num_ptes: u16`), `+0x38..`: PFNs `pa >> 12`
+/// - `v30_02`: `+0x2c`: `pageArrayGranularity = 0x1000`, `+0x30`: `pte_desc`, `+0x38..`: PFNs `pa >> 12`
+/// - `v30_0A`: `+0x2c`: `pageArrayGranularity = 0x1000`, `+0x30`: `numaNode = -1`, `+0x38`: `pte_desc` (`+0x3a`: `num_ptes: u16`), `+0x40..`: PFNs `pa >> 12`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocMemoryHeader {
     pub client: u32,
@@ -997,20 +1064,24 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
-    /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
-    /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`).
-    pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
+    /// Encodes header + PTE descriptor + `page_addrs` (`pa >> 12`) in the requested RPC wire revision.
+    pub fn encode_versioned(
+        &self,
+        version: AllocMemoryVersion,
+        page_addrs: &[u64],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
         if self.page_count as usize != page_addrs.len() || page_addrs.len() > u16::MAX as usize {
             return Err(Error::BadLength);
         }
+        let hdr_bytes = version.header_bytes();
+        let pte_off = version.pte_desc_offset();
         let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = ALLOC_MEMORY_HEADER_BYTES
-            .checked_add(pte_bytes)
-            .ok_or(Error::BadLength)?;
+        let total = hdr_bytes.checked_add(pte_bytes).ok_or(Error::BadLength)?;
         if out.len() < total {
             return Err(Error::BufferTooSmall);
         }
-        idx::zero(&mut out[..ALLOC_MEMORY_HEADER_BYTES]);
+        idx::zero(&mut out[..hdr_bytes]);
         idx::put_u32(out, 0x00, self.client);
         idx::put_u32(out, 0x04, self.device);
         idx::put_u32(out, 0x08, self.memory);
@@ -1020,18 +1091,37 @@ impl AllocMemoryHeader {
         idx::put_u32(out, 0x18, self.format);
         idx::put_u64(out, 0x20, self.length);
         idx::put_u32(out, 0x28, self.page_count);
-        // PTE descriptor at +0x30 (RPC +0x50): idr=0 (& 0xfc), numPtes at +0x32 (u16).
-        let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[0x32] = num_ptes[0];
-        out[0x33] = num_ptes[1];
+        match version {
+            AllocMemoryVersion::V13_01 => {}
+            AllocMemoryVersion::V30_02 => {
+                idx::put_u32(out, 0x2c, ALLOC_MEMORY_RM_PAGE_SIZE);
+            }
+            AllocMemoryVersion::V30_0A => {
+                idx::put_u32(out, 0x2c, ALLOC_MEMORY_RM_PAGE_SIZE);
+                idx::put_u32(out, 0x30, ALLOC_MEMORY_NO_NUMA_NODE as u32);
+            }
+        }
+        // PTE descriptor at `pte_off`: idr=0 (& 0xfc), numPtes at `pte_off + 2` (u16).
+        idx::put_u16(out, pte_off + 2, page_addrs.len() as u16);
         for (i, &pa) in page_addrs.iter().enumerate() {
-            idx::put_u64(out, ALLOC_MEMORY_HEADER_BYTES + i * 8, pa >> 12);
+            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
         Ok(total)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
-        if bytes.len() < ALLOC_MEMORY_HEADER_BYTES {
+    /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
+    /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`) in R580 `v13_01` format.
+    pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
+        self.encode_versioned(AllocMemoryVersion::V13_01, page_addrs, out)
+    }
+
+    pub fn decode_versioned(
+        version: AllocMemoryVersion,
+        bytes: &[u8],
+    ) -> Result<(Self, usize), Error> {
+        let hdr_bytes = version.header_bytes();
+        let pte_off = version.pte_desc_offset();
+        if bytes.len() < hdr_bytes {
             return Err(Error::BufferTooSmall);
         }
         let hdr = Self {
@@ -1045,14 +1135,18 @@ impl AllocMemoryHeader {
             length: idx::u64(bytes, 0x20),
             page_count: idx::u32(bytes, 0x28),
         };
-        let num_ptes = u16::from_le_bytes([bytes[0x32], bytes[0x33]]) as usize;
-        let total = ALLOC_MEMORY_HEADER_BYTES
+        let num_ptes = idx::u16(bytes, pte_off + 2) as usize;
+        let total = hdr_bytes
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
         if total > bytes.len() {
             return Err(Error::BadLength);
         }
         Ok((hdr, num_ptes))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {
+        Self::decode_versioned(AllocMemoryVersion::V13_01, bytes)
     }
 }
 
@@ -2119,5 +2213,97 @@ mod tests {
         let mut short_body = [0u8; RM_ALLOC_HEADER_BYTES];
         idx::put_u32(&mut short_body, 0x14, 16);
         assert_eq!(RmAllocHeader::decode(&short_body), Err(Error::BadLength));
+    }
+
+    #[test]
+    fn alloc_memory_versioned_v13_01_v30_02_and_v30_0a_match_stock_620() {
+        assert_eq!(
+            AllocMemoryVersion::from_driver_version(None),
+            AllocMemoryVersion::V13_01
+        );
+        assert_eq!(
+            AllocMemoryVersion::from_driver_version(Some("580.178.04")),
+            AllocMemoryVersion::V13_01
+        );
+        assert_eq!(
+            AllocMemoryVersion::from_driver_version(Some("615.71.09")),
+            AllocMemoryVersion::V13_01
+        );
+        assert_eq!(
+            AllocMemoryVersion::from_driver_version(Some("620.85.02")),
+            AllocMemoryVersion::V30_0A
+        );
+        assert_eq!(
+            AllocMemoryVersion::from_driver_version(Some("621.73.03")),
+            AllocMemoryVersion::V30_0A
+        );
+
+        let hdr = AllocMemoryHeader {
+            client: 0xc1d0_0001,
+            device: 0x0000_0080,
+            memory: 0x0009_0001,
+            class: 0x0082,
+            flags: 0x4000_0200,
+            pte_adjust: 0,
+            format: 0x06,
+            length: 0x00e1_0000,
+            page_count: 1,
+        };
+        let pa = 0x0001_2345_6000u64;
+
+        // R580 / 615.71.09: rpc_alloc_memory_v13_01 (0x38 B header + 1*8B PFN = 0x40 B)
+        let mut buf_580 = [0xaa; 0x50];
+        let n_580 = hdr
+            .encode_versioned(AllocMemoryVersion::V13_01, &[pa], &mut buf_580)
+            .unwrap();
+        assert_eq!(n_580, 0x40);
+        assert_eq!(idx::u32(&buf_580, 0x2c), 0); // pad before pteDesc
+        assert_eq!(idx::u16(&buf_580, 0x30), 0); // idr=0
+        assert_eq!(idx::u16(&buf_580, 0x32), 1); // pteDesc.length=1
+        assert_eq!(idx::u64(&buf_580, 0x38), pa >> 12);
+        assert_eq!(
+            AllocMemoryHeader::decode_versioned(AllocMemoryVersion::V13_01, &buf_580[..n_580]),
+            Ok((hdr, 1))
+        );
+
+        // Intermediate v30_02: 0x38 B header, +0x2c pageArrayGranularity=0x1000, +0x30 pteDesc
+        let mut buf_3002 = [0xbb; 0x50];
+        let n_3002 = hdr
+            .encode_versioned(AllocMemoryVersion::V30_02, &[pa], &mut buf_3002)
+            .unwrap();
+        assert_eq!(n_3002, 0x40);
+        assert_eq!(idx::u32(&buf_3002, 0x2c), 0x1000);
+        assert_eq!(idx::u16(&buf_3002, 0x32), 1);
+        assert_eq!(idx::u64(&buf_3002, 0x38), pa >> 12);
+        assert_eq!(
+            AllocMemoryHeader::decode_versioned(AllocMemoryVersion::V30_02, &buf_3002[..n_3002]),
+            Ok((hdr, 1))
+        );
+
+        // R620+: rpc_alloc_memory_v30_0A (0x40 B header + 1*8B PFN = 0x48 B)
+        let mut buf_620 = [0xcc; 0x50];
+        let n_620 = hdr
+            .encode_versioned(AllocMemoryVersion::V30_0A, &[pa], &mut buf_620)
+            .unwrap();
+        assert_eq!(n_620, 0x48);
+        assert_eq!(idx::u32(&buf_620, 0x28), 1); // pageCount
+        assert_eq!(idx::u32(&buf_620, 0x2c), 0x1000); // pageArrayGranularity
+        assert_eq!(idx::u32(&buf_620, 0x30), 0xffff_ffff); // numaNode = -1
+        assert_eq!(idx::u32(&buf_620, 0x34), 0); // alignment pad
+        assert_eq!(idx::u16(&buf_620, 0x38), 0); // pteDesc.idr = 0
+        assert_eq!(idx::u16(&buf_620, 0x3a), 1); // pteDesc.length = 1
+        assert_eq!(idx::u32(&buf_620, 0x3c), 0); // pte_pde[] 8-byte alignment pad
+        assert_eq!(idx::u64(&buf_620, 0x40), pa >> 12);
+        assert_eq!(
+            AllocMemoryHeader::decode_versioned(AllocMemoryVersion::V30_0A, &buf_620[..n_620]),
+            Ok((hdr, 1))
+        );
+
+        // BufferTooSmall rejected for v30_0A when only v13_01 bytes (0x40) are provided.
+        let mut small = [0u8; 0x40];
+        assert_eq!(
+            hdr.encode_versioned(AllocMemoryVersion::V30_0A, &[pa], &mut small),
+            Err(Error::BufferTooSmall)
+        );
     }
 }
