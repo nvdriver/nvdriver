@@ -519,7 +519,6 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 struct PromPerfTables {
     clocks_table_raw: u32,
     perf_table_raw: u32,
-    pwr_policy_raw: u32,
     vpstate_raw: u32,
     perf_token_ptr: u32,
     perf_token_size: u32,
@@ -537,7 +536,6 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
 
     let mut clocks_table_raw = 0u32;
     let mut perf_table_raw = 0u32;
-    let mut pwr_policy_raw = 0u32;
     let mut vpstate_raw = 0u32;
     let mut perf_token_ptr = 0u32;
     let mut perf_token_size = 0u32;
@@ -565,9 +563,6 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
             perf_table_raw = prom_u32(rd32, dptr);
             perf_token_ptr = dptr;
             perf_token_size = tsize;
-            if tsize >= 0x30 {
-                pwr_policy_raw = prom_u32(rd32, dptr + 0x2c);
-            }
             if tsize >= 0x3c {
                 vpstate_raw = prom_u32(rd32, dptr + 0x38);
             }
@@ -577,7 +572,6 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
     Some(PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
-        pwr_policy_raw,
         vpstate_raw,
         perf_token_ptr,
         perf_token_size,
@@ -872,7 +866,6 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
-        pwr_policy_raw: _,
         vpstate_raw,
         perf_token_ptr: _,
         perf_token_size: _,
@@ -3308,12 +3301,38 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
-    let tables = prom_perf_tables(&mut rd32)?;
-    let ptr = adjust_prom_ptr(
-        tables.pwr_policy_raw,
-        tables.image0_end,
-        tables.expansion_delta,
-    )?;
+    const TOKEN_PERF: u8 = 0x50;
+    const PWR_POLICY_SLOT: u32 = 0x2c;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
+
+    let mut pwr_policy_raw = 0u32;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
+            continue;
+        }
+        let tsize = u32::from(prom_u16(&mut rd32, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if tsize > PROM_BYTES - dptr || tsize < PWR_POLICY_SLOT + 4 {
+            continue;
+        }
+        pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
+    }
+
+    let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
+    if ptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
     let ver = prom_u8(&mut rd32, ptr);
     if !(0x30..0x40).contains(&ver) {
         return None;
@@ -3321,7 +3340,12 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
     let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
     let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
     let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
-    if hdr_sz <= 0x0a || ent_sz < 14 || ent_cnt == 0 || ent_cnt > 32 {
+    if hdr_sz <= 0x0a
+        || ent_sz < 14
+        || ent_cnt == 0
+        || ent_cnt > 32
+        || ptr.checked_add(hdr_sz)? > PROM_BYTES
+    {
         return None;
     }
     let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + 0x0a));
