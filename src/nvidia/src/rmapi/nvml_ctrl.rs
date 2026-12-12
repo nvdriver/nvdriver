@@ -3596,18 +3596,33 @@ mod tests {
             Some(1_084_500)
         );
 
-        // A Table 1.0 header may declare more than 64 rows. This compact fixture selects row 0
-        // from an 80-row table; the unused trailing rows are zero-filled.
-        let eighty_rows: [u8; 0x17] = [
+        // Quadro M2000M (10de:13b0, Dell 1028:06d9), VBIOS 82.07.8F.00.1B. Source:
+        // ruckc's ROM slice and SHA-256 in nvdriver issue #1337, comment 7640719623.
+        // The supplied 44-byte slice has an 80-row header and three populated rows; rows 3..79
+        // are the reported 0xff placeholders. The full table SHA-256 is
+        // c6fc55826a167d30723ace5247e4fdf671fe105bfa3047dc64998af504a9c2fd.
+        let m2000m: [u8; 0x17] = [
             0x10, 0x17, 0x05, 0x02, 0x01, 0x50, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
             0xff, 0x01, 0x00, 0x01, 0xff, 0xff, 0x00, 0xff, 0x02,
         ];
-        let prom =
-            prom_with_vpstate_v10(&eighty_rows, &[[0x0f, 0x00, 0x00, 0x00, 0x00, 0xe2, 0x08]]);
+        let mut rows = [[0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]; 80];
+        rows[0] = [0x0f, 0x00, 0x00, 0x00, 0x00, 0xe2, 0x08]; // 2274 => 1,137,000 kHz
+        rows[1] = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x94, 0x08]; // 2196 => 1,098,000 kHz
+        rows[2] = [0x0f, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x01]; // 270 => 135,000 kHz
+        let prom = prom_with_vpstate_v10(&m2000m, &rows);
         assert_eq!(
             read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
             Some(1_137_000)
         );
+        for (row, expected_khz) in [(1, 1_098_000), (2, 135_000)] {
+            let mut selected = m2000m;
+            selected[16] = row;
+            let prom = prom_with_vpstate_v10(&selected, &rows);
+            assert_eq!(
+                read_prom_vbios_clocks(prom_reader(&prom)).map(|c| c.boost_gpc_khz),
+                Some(expected_khz)
+            );
+        }
     }
 
     /// An absent/out-of-range row, invalid P-state byte and clock outside the GPU range leave
