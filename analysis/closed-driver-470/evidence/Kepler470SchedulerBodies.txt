@@ -1,0 +1,175 @@
+What the 470's Kepler scheduler bodies touch
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  size:   42732736
+
+  The 470 reaches the device's registers through a generic
+  dispatcher that takes the register offset as an argument, loaded
+  into an argument register immediately before the call.  Kepler's
+  scheduler bodies do not use that path: they read and write the
+  device's software state and compare a per-device field against
+  an architecture value before acting.  The hardware programming
+  happens later, when the context is committed.
+
+  What this establishes, and what it does not:
+
+  * It establishes which state the body touches and which
+    architecture value it checks against.
+  * It does **not** establish the register sequence.  That needs
+    the callee decomposition, which is the next step and is not
+    done here.
+
+=== _nv020248rm @ 0x3f8c60, 1122 bytes ===
+  state accessed, by base register and displacement:
+    r13     +0x120      x1
+    r13     +0x124      x1
+    r13     +0x148      x1
+    r13     +0x1a0      x1
+    r14     +0xd04      x1
+    r14     +0xe38      x1
+    r15     +0xa0       x2
+    r15     +0xab3      x2
+    r15     +0xe38      x1
+    r15     +0x21b0     x2
+    rax     +0x0        x1
+    rax     +0x8        x1
+    rax     +0x68       x2
+    rax     +0xcf4      x2
+    rax     +0xf90      x2
+    rbp     +0x4        x11
+    rbp     +0x8        x7
+    rbp     +0x1c       x4
+    rbx     +0x508      x1
+    rbx     +0x7b0      x1
+    rbx     +0x820      x1
+    rdi     +0x120      x2
+    rdi     +0x138      x1
+    rdi     +0x140      x1
+    rdi     +0xd04      x1
+  immediate comparisons:
+    0x20         x2
+    0x2          x1
+  functions called:
+    _nv023631rm (9), _nv023635rm (5), _nv023587rm (4), _nv023586rm (2), _nv023556rm (2), _nv023551rm (2), _nv032177rm (2), _nv031507rm (2), _nv023605rm (1), _nv020411rm (1)
+
+=== _nv020303rm @ 0x3ee070, 2714 bytes ===
+  state accessed, by base register and displacement:
+    r12     +0x170      x10
+    r12     +0xf6e      x1
+    r12     +0xf74      x1
+    r12     +0xfc8      x1
+    r12     +0xfd0      x1
+    r13     +0x1        x1
+    r14     +0x80       x1
+    r14     +0x170      x1
+    r14     +0xd04      x1
+    r15     +0x3c0      x1
+    r15     +0x738      x5
+    r15     +0x7c0      x3
+    r15     +0x7c8      x2
+    r15     +0x7e8      x1
+    r15     +0x7f0      x1
+    rax     +0x0        x3
+    rax     +0x68       x1
+    rax     +0x80       x1
+    rax     +0xe0       x1
+    rax     +0x140      x1
+    rax     +0x170      x3
+    rax     +0x1b0      x1
+    rax     +0x230      x1
+    rax     +0x250      x1
+    rax     +0xcf4      x1
+    rbp     +0x4        x6
+    rbp     +0x8        x4
+    rbp     +0xc        x5
+    rbp     +0x10       x17
+    rbp     +0x18       x6
+    rbp     +0x20       x7
+    rbp     +0x28       x8
+    rbp     +0x30       x6
+    rbp     +0x38       x8
+    rbp     +0x3f       x2
+    rbp     +0x48       x2
+    rbp     +0x4c       x5
+    rbp     +0x50       x5
+    rbp     +0x54       x5
+    rbp     +0x58       x5
+    rbp     +0x5c       x3
+    rbp     +0x60       x13
+    rbp     +0x61       x1
+    rbp     +0x62       x1
+    rbp     +0x68       x4
+    rbp     +0x70       x1
+    rbp     +0x78       x3
+    rbx     +0x1        x1
+    rbx     +0xa0       x2
+    rbx     +0xab3      x1
+    rbx     +0x1fb0     x1
+    rbx     +0x1fb8     x1
+    rbx     +0x1fc8     x1
+    rcx     +0x68       x1
+    rcx     +0x170      x1
+    rdi     +0x40       x1
+    rdi     +0x108      x1
+    rdi     +0x110      x1
+    rdi     +0x120      x1
+    rdi     +0x2c0      x1
+    rdi     +0x2e8      x1
+    rdi     +0x338      x1
+    rdi     +0x440      x1
+    rdx     +0x1        x1
+    rdx     +0x10       x1
+    rsi     +0x2b8      x1
+    rsi     +0x3e8      x1
+    rsi     +0x410      x1
+    rsi     +0x7f8      x1
+    rsi     +0x888      x2
+    rsi     +0x890      x2
+    rsi     +0xcb8      x1
+    rsi     +0xcc0      x2
+    rsi     +0xd40      x1
+    rsi     +0xd98      x1
+    rsi     +0xec0      x1
+  immediate comparisons:
+    0xd334df     x1
+    0xa          x1
+    0x20         x1
+    0x57         x1
+  functions called:
+    _nv032177rm (11), _nv031507rm (6), _nv023631rm (5), _nv029622rm (5), _nv023635rm (3), _nv029593rm (2), _nv040116rm (2), _nv023587rm (2), _nv023551rm (2), _nv031509rm (2), _nv002491rm (1), _nv023605rm (1), _nv029576rm (1), _nv029563rm (1), _nv040118rm (1), _nv019017rm (1), _nv023586rm (1), _nv029564rm (1), _nv040119rm (1), _nv000299rm (1), _nv023556rm (1)
+
+=== _nv020861rm @ 0x3fb270, 1103 bytes ===
+  state accessed, by base register and displacement:
+    r12     +0x8        x1
+    r14     +0xd04      x1
+    r15     +0xc0       x4
+    r15     +0x120      x1
+    r15     +0x128      x2
+    r15     +0x148      x2
+    rax     +0x0        x2
+    rax     +0x1        x1
+    rax     +0x170      x1
+    rax     +0xcf4      x1
+    rbp     +0x4        x4
+    rbp     +0x8        x6
+    rbp     +0xc        x7
+    rbp     +0x10       x5
+    rbp     +0x18       x2
+    rbp     +0x22       x3
+    rbp     +0x23       x2
+    rbp     +0x24       x2
+    rbp     +0x28       x8
+    rbp     +0x3c       x2
+    rbx     +0xa0       x1
+    rbx     +0xab3      x1
+    rdi     +0xd0       x2
+    rdi     +0xd8       x2
+    rdi     +0x120      x1
+    rdx     +0x8        x1
+    rdx     +0x128      x1
+    rsi     +0x958      x1
+  immediate comparisons:
+    0x20         x1
+  functions called:
+    _nv023631rm (5), _nv023605rm (5), _nv032177rm (5), _nv031507rm (4), _nv023635rm (3), _nv023587rm (2), _nv023586rm (1), _nv020411rm (1), _nv035325rm (1), _nv023556rm (1), _nv023551rm (1), _nv035313rm (1)
+
