@@ -380,6 +380,28 @@ mod tests {
         ];
         let clocks = live_core_clocks_khz(|reg| lookup(&regs, reg));
         assert_eq!(clocks.gpc_khz, Some(930_234));
+
+        // EVGA GTX 750 Ti (GM107, 10de:1380) stock 580.178.04 State B with negative signed SDM
+        // (`0x137004 = 0x12908`, `0x13700c = 0x0200_f4f4`, `0x137014 = 0xe600_1e00`, `0x137100 = 5`):
+        // M=8, N=41, P=1, SDM=-12<<8=-3072 -> N_eff = 41 + 0.5 - 0.375 = 41.125 ->
+        // 405_000 * 41.125 / 8 = 2_081_953 kHz (2x) -> 1_040_976 kHz (1x) base PLL+SDM frequency
+        // prior to dynamic NAPLL DFS droop compensation.
+        let state_b = [
+            (CRYSTAL_STRAP, 0x8040_009a),
+            (SEL_VCO, 0x0000_0005),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (GPC2CLK.ref_src, 0x0000_0003),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x0001_2908),
+            (0x13_700c, 0x0200_f4f4),
+            (0x13_7014, 0xe600_1e00),
+        ];
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&state_b, reg)).gpc_khz,
+            Some(1_040_976)
+        );
     }
 
     #[test]
