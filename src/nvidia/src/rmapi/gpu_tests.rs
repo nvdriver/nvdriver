@@ -22774,11 +22774,21 @@ mod pr10_tests {
             );
         }
 
-        // 4. GSP-RM GPU (device 4) keeps BinaryApi fallback for legacy EVO 0x927c allocations.
+        // 4. GSP-RM GPU (device 4) keeps BinaryApi fallback for legacy EVO 0x927c and 0x9571
+        //    instead of mapping an unverified EVO BAR0 aperture on an NvDisplay GPU.
         let mut dev4_p = device_block(cl);
         dev4_p[0..4].copy_from_slice(&4u32.to_le_bytes());
         let (st, dev4) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev4_p);
         assert_eq!(st, status::OK.0);
+        let (st, sub4) = alloc(&mut node, &who, dev4, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_gsp_evo_sf) = alloc(&mut node, &who, sub4, 0x9571, &[]);
+        assert_eq!(st, status::OK.0);
+        assert_eq!(
+            node.classes.find(cl, h_gsp_evo_sf).map(|e| e.kind),
+            Some(Kind::BinaryApi)
+        );
+        assert!(node.classes.memory.find(cl, h_gsp_evo_sf).is_none());
         let (st, h_disp4) = alloc(&mut node, &who, dev4, 0x9870, &[]);
         assert_eq!(st, status::OK.0);
         let (st, h_gsp_base) = alloc_inst(&mut node, h_disp4, 0x927c, 0);
@@ -22787,6 +22797,7 @@ mod pr10_tests {
             node.classes.find(cl, h_gsp_base).map(|e| e.kind),
             Some(Kind::BinaryApi)
         );
+        assert!(node.classes.memory.find(cl, h_gsp_base).is_none());
     }
 }
 

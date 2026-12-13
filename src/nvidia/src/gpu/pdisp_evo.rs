@@ -298,6 +298,9 @@ pub fn connect_evo_dma_channel<R: RegisterIo, D: FnMut(u32)>(
     delay_us: u32,
     delay: D,
 ) -> Result<u32, NvStatus> {
+    if max_iters == 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
     let pb = evo_dma_pb_regs(class, instance).ok_or(NvStatus(NV_ERR_INVALID_ARGUMENT))?;
     let (_, user_area) =
         evo_channel_user_area(family, class, instance, head_mask).map_err(NvStatus)?;
@@ -358,6 +361,9 @@ pub fn allocate_evo_pio_channel<R: RegisterIo, D: FnMut(u32)>(
     delay_us: u32,
     delay: D,
 ) -> Result<u32, NvStatus> {
+    if max_iters == 0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
     if !matches!(
         class,
         DispChannelClass::OverlayImm | DispChannelClass::CursorImm
@@ -706,6 +712,44 @@ mod tests {
             ),
             Err(GPU_IS_LOST)
         );
+
+        // Zero polling budget fails closed with INVALID_ARGUMENT before any MMIO write.
+        let mut bar0 = MockBar0::new();
+        assert_eq!(
+            connect_evo_dma_channel(
+                &mut bar0,
+                ArchFamily::Pascal,
+                DispChannelClass::Core,
+                0,
+                0x0f,
+                EvoDmaConnectConfig {
+                    pbbase: 0x0000_3101,
+                    pbsubdev: 0x0001_0000,
+                    pbclient: 0x0000_000b,
+                    chnctl_connect: 0x0100_0013,
+                },
+                0,
+                5,
+                |_| {},
+            ),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert!(bar0.writes.is_empty());
+
+        let mut bar0 = MockBar0::new();
+        assert_eq!(
+            allocate_evo_pio_channel(
+                &mut bar0,
+                DispChannelClass::CursorImm,
+                0,
+                0x0f,
+                0,
+                5,
+                |_| {},
+            ),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert!(bar0.writes.is_empty());
     }
 
     #[test]

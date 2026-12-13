@@ -9700,11 +9700,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         st
     }
 
-    fn ancestor_allows_display_class(&mut self, object: &ObjectRef) -> bool {
-        self.classes
-            .ancestor_device(object.client, object.parent)
-            .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-            .is_some_and(|f| f.allows_display_rm_class(object.class))
+    /// Checks whether the ancestor device admits `object.class`, returning `None` when refused
+    /// or `Some(matches_fixed_aperture)` indicating whether the GPU's `DisplayProfile` implements
+    /// the local fixed BAR0 aperture for `object.class`.
+    fn ancestor_display_fixed_aperture(&mut self, object: &ObjectRef) -> Option<bool> {
+        let d = self.classes.ancestor_device(object.client, object.parent)?;
+        let f = self.gpus.facts_mut(d.gpu_id)?;
+        if !f.allows_display_rm_class(object.class) {
+            return None;
+        }
+        let is_evo = crate::gpu::display::DisplayProfile::is_evo_sf_user_class(object.class);
+        let matches_profile = f.display_profile().is_some_and(|p| {
+            if is_evo {
+                !p.is_nvdisplay
+            } else {
+                p.is_nvdisplay
+            }
+        });
+        Some(matches_profile)
     }
 }
 
@@ -10014,12 +10027,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // Fixed 4 KiB display BAR0 windows: EVO `DispSfUser` (0x690000 `_nv040108rm`),
             // NvDisplay `DispSfUser` (0x6f0000 `_nv040109rm`), and NvDisplay `DispCapabilities`
-            // (0x640000).
+            // (0x640000). If a GSP-RM GPU requests a mismatched family's window (e.g. EVO
+            // `DispSfUser` on an NvDisplay GPU), preserve the non-mappable `BinaryApi` path.
             cls if crate::gpu::display::DisplayProfile::fixed_register_window_base(cls)
                 .is_some() =>
             {
-                if !self.ancestor_allows_display_class(object) {
+                let Some(matches_profile) = self.ancestor_display_fixed_aperture(object) else {
                     return status::NOT_SUPPORTED;
+                };
+                if !matches_profile {
+                    return self.child(object, Kind::BinaryApi);
                 }
                 let base =
                     crate::gpu::display::DisplayProfile::fixed_register_window_base(cls).unwrap();
