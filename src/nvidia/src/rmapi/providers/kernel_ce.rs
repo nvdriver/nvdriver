@@ -34,7 +34,7 @@
 //! Not modelled: the MIG filter `_nv041750rm` and the decompression-engine substitution
 //! `_nv039783rm` of the handler, neither of which changed an entry in the executed cases.
 use super::class_db::{self, DisplayFuse, Stage};
-use crate::rmapi::status;
+use crate::{le, rmapi::status};
 use nv_rs_abi::NvStatus;
 
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
@@ -443,9 +443,141 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     status::OK
 }
 
+/// Engine list returned by the NVIDIA driver on the Quadro P2000 Mobile, GTX 1050 Ti and Quadro P620.
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool) -> NvStatus {
+    const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = ENGINES.len() - usize::from(!encoder_ready);
+    le::set::u32(params, 0, count as u32);
+    for (index, &engine) in ENGINES
+        .iter()
+        .filter(|&&engine| encoder_ready || engine != 0x1b)
+        .enumerate()
+    {
+        le::idx::put_u32_opaque(params, 4 + index * 4, engine);
+    }
+    status::OK
+}
+
+// Stock 580.196.07 on 10de:1b06: https://github.com/nvdriver/nvdriver/issues/371.
+pub(crate) fn gtx_1080_ti_engines(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 10] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    le::set::u32(params, 0, ENGINES.len() as u32);
+    for (index, &engine) in ENGINES.iter().enumerate() {
+        le::idx::put_u32_opaque(params, 4 + index * 4, engine);
+    }
+    status::OK
+}
+
+// Stock 580.178.04 on a P106-100 (10de:1c07): no 0x13 or 0x1b, recorded with dcr000's
+// CE caps shim on nvdriver/nvdriver#358. The GTX 1070 (10de:1b81) returned the same list
+// as the GTX 1080 Ti above, so it uses `gtx_1080_ti_engines`.
+pub(crate) fn p106_100_engines(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 7] = [1, 9, 10, 11, 12, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    le::set::u32(params, 0, ENGINES.len() as u32);
+    for (index, &engine) in ENGINES.iter().enumerate() {
+        le::idx::put_u32_opaque(params, 4 + index * 4, engine);
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p106_100_engines_rejects_short_buffer_without_writes() {
+        let mut params = [0xa5; ENGINES_BYTES - 1];
+        assert_eq!(p106_100_engines(&mut params), status::INVALID_PARAM_STRUCT);
+        assert_eq!(params, [0xa5; ENGINES_BYTES - 1]);
+    }
+
+    /// The recorded GP107 and P106-100 lists must encode through the same helpers as
+    /// `gtx_1080_ti_engines`. `copy_from_slice` / `to_le_bytes` in this module lower to
+    /// `memcpy`, which the kernel object must not call.
+    #[test]
+    fn recorded_engine_lists_encode_words_with_the_shared_le_helpers() {
+        let src = include_str!("kernel_ce.rs");
+        let body = |start: &str, end: &str| {
+            let rest = src.split_once(start).expect(start);
+            rest.1.split_once(end).expect(end).0
+        };
+        for (start, end) in [
+            ("fn gp107_four_copy_engine_list", "fn gtx_1080_ti_engines"),
+            ("fn p106_100_engines", "#[cfg(test)]"),
+        ] {
+            let body = body(start, end);
+            assert!(body.contains("le::set::u32(params, 0,"));
+            assert!(body.contains("le::idx::put_u32_opaque(params, 4 + index * 4, engine)"));
+            assert!(!body.contains("copy_from_slice"));
+            assert!(!body.contains("to_le_bytes"));
+        }
+    }
+
+    #[test]
+    fn gp107_and_p106_recorded_lists_keep_count_words_and_the_tail() {
+        let word = |block: &[u8], index: usize| {
+            u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap())
+        };
+
+        let mut short = [0xa5u8; ENGINES_BYTES - 1];
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut short, true),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xa5u8; ENGINES_BYTES - 1]);
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut short, false),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xa5u8; ENGINES_BYTES - 1]);
+
+        let mut ready = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut ready, true), status::OK);
+        assert_eq!(word(&ready, 0), 9);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|index| word(&ready, index)),
+            [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]
+        );
+        assert_eq!(word(&ready, 10), 0xa5a5_a5a5);
+
+        let mut skipped = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut skipped, false), status::OK);
+        assert_eq!(word(&skipped, 0), 8);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7, 8].map(|index| word(&skipped, index)),
+            [1, 9, 10, 11, 12, 0x13, 0x22, 0x26]
+        );
+        assert_eq!(word(&skipped, 9), 0xa5a5_a5a5);
+
+        let mut p106 = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(p106_100_engines(&mut p106), status::OK);
+        assert_eq!(word(&p106, 0), 7);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(|index| word(&p106, index)),
+            [1, 9, 10, 11, 12, 0x22, 0x26]
+        );
+        assert_eq!(word(&p106, 8), 0xa5a5_a5a5);
+    }
+
+    #[test]
+    fn gtx_1080_ti_engines_rejects_short_buffer_without_writes() {
+        let mut params = [0xa5; ENGINES_BYTES - 1];
+        assert_eq!(
+            gtx_1080_ti_engines(&mut params),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(params, [0xa5; ENGINES_BYTES - 1]);
+    }
+
     #[test]
     fn tegra194_keeps_the_legacy_video_engine_list() {
         let mut block = [0xa5; ENGINES_BYTES];
