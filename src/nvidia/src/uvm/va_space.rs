@@ -185,6 +185,8 @@ pub struct ChannelResource {
 pub struct ChannelInfo {
     /// Backend name of the retained channel.
     pub token: u64,
+    /// Native engine lifetime observed at retain, or zero when unavailable.
+    pub engine_lifetime: u64,
     pub runlist_id: u32,
     /// `tsgId` when `bTsgChannel`.
     pub tsg: Option<u32>,
@@ -246,6 +248,23 @@ pub fn map_external_host_pages(
             }
             done += PAGE_SIZE_4K;
         }
+    }
+    Ok(())
+}
+
+/// Takes a managed range's pages away from one GPU (`UVM_MIGRATE` to the CPU, `UVM_DISCARD`).
+/// A managed page has one backing page that the CPU and the GPUs map, so the unmap moves no
+/// data; it only makes the next GPU access fault. Where nothing services that fault
+/// ([`Backend::managed_gpu_faults_serviced`]) the PTEs stay: an unserviced replayable fault
+/// stalls the channel for good.
+fn unmap_managed_from_gpu(
+    backend: &mut impl Backend,
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
+) -> Result<(), Unavailable> {
+    if backend.managed_gpu_faults_serviced(gpu_va_space) {
+        backend.managed_unmap_gpu(gpu_va_space, base, length)?;
     }
     Ok(())
 }
@@ -347,6 +366,7 @@ pub trait Backend {
     /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -354,6 +374,14 @@ pub trait Backend {
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        _engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        self.stop_channel(channel, immediate)
+    }
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -414,6 +442,11 @@ pub trait Backend {
         _length: u64,
     ) -> Result<(), Unavailable> {
         Ok(())
+    }
+    /// Whether a GPU access to an unmapped page of a managed range is serviced in this GPU VA
+    /// space (replayable fault, then `FaultPageMapper` maps the page again).
+    fn managed_gpu_faults_serviced(&mut self, _gpu_va_space: u64) -> bool {
+        true
     }
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
@@ -608,6 +641,7 @@ struct Channel {
     client: u32,
     object: u32,
     token: u64,
+    engine_lifetime: u64,
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
@@ -1135,7 +1169,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     ProcessorId::Cpu => {
                         for gpu in self.gpus.iter().flatten() {
                             if let Some(token) = gpu.va_space {
-                                backend.managed_unmap_gpu(token, start, len)?;
+                                unmap_managed_from_gpu(backend, token, start, len)?;
                             }
                         }
                         true
@@ -1220,6 +1254,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             backend.release_gpu(properties.id)?;
             return Ok(status::INVALID_DEVICE);
         }
+        // NVIDIA sets the atomics policy bit when a faultable GPU registers.
+        // The bit records the policy requested for managed mappings.
         let system_wide_atomics_enabled =
             properties.replayable_faults_supported && !properties.scoped_atomics_supported;
         self.gpus[slot] = Some(Gpu {
@@ -1406,14 +1442,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         gpu: u8,
     ) -> Result<bool, Unavailable> {
         for index in 0..C {
-            let Some(channel) = self.channels[index]
+            let Some((channel, engine_lifetime)) = self.channels[index]
                 .as_ref()
                 .filter(|channel| channel.gpu == gpu)
-                .map(|channel| channel.token)
+                .map(|channel| (channel.token, channel.engine_lifetime))
             else {
                 continue;
             };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_retained_channel(
+                channel,
+                engine_lifetime,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }
@@ -1992,6 +2032,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let mut info = ChannelInfo {
             token: 0,
+            engine_lifetime: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource {
@@ -2056,6 +2097,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             client: rm.client,
             object: rm.object,
             token: info.token,
+            engine_lifetime: info.engine_lifetime,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
         };
@@ -2095,6 +2137,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 client: channel.client,
                 object: channel.object,
                 token: channel.token,
+                engine_lifetime: channel.engine_lifetime,
                 ranges: [0; MAX_CHANNEL_RESOURCES],
                 resource_count: channel.resource_count,
             });
@@ -2130,7 +2173,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if result == status::OK {
-            result = backend.bind_channel(info.token, &bindings[..count])?;
+            result = backend.bind_channel(token, info.token, &bindings[..count])?;
         }
         Ok(result)
     }
@@ -2312,8 +2355,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_retained_channel(
+                channel.token,
+                channel.engine_lifetime,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }
@@ -2675,7 +2721,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             } else {
                 for gpu in self.gpus.iter().flatten() {
                     if let Some(token) = gpu.va_space {
-                        backend.managed_unmap_gpu(token, base, length)?;
+                        unmap_managed_from_gpu(backend, token, base, length)?;
                     }
                 }
             }
@@ -2738,7 +2784,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             } else {
                 for gpu in self.gpus.iter().flatten() {
                     if let Some(token) = gpu.va_space {
-                        backend.managed_unmap_gpu(token, range.start, length)?;
+                        unmap_managed_from_gpu(backend, token, range.start, length)?;
                     }
                 }
             }
@@ -3440,7 +3486,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if flags == 1 {
                         for gpu in self.gpus.iter().flatten() {
                             if let Some(token) = gpu.va_space {
-                                backend.managed_unmap_gpu(token, base, length)?;
+                                unmap_managed_from_gpu(backend, token, base, length)?;
                             }
                         }
                     }
