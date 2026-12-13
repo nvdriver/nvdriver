@@ -1122,6 +1122,7 @@ def _signal_process_tree(
     use_sudo: bool,
     extra_descendants: Sequence[Tuple[int, str]] = (),
     proc_root: Path = Path("/proc"),
+    discovered: Optional[List[Tuple[int, str]]] = None,
 ) -> Optional[str]:
     """Signal process group `pgid` and every live descendant PID. Returns error text on failure."""
     live_targets: List[int] = []
@@ -1132,6 +1133,8 @@ def _signal_process_tree(
         if _still_same_live_process(pid, starttime, proc_root=proc_root):
             seen.add(pid)
             live_targets.append(pid)
+            if discovered is not None:
+                discovered.append((pid, starttime))
 
     if use_sudo:
         sig_name = signal.Signals(sig).name.removeprefix("SIG")
@@ -1240,24 +1243,38 @@ def run_qemu_streaming(
                 wait_s = 0.0
 
         def _stop_and_drain(drain_output: bool) -> None:
-            tracked = _descendant_pids(proc.pid)
+            tracked: Dict[int, str] = dict(_descendant_pids(proc.pid))
+
+            def _refresh_surviving() -> List[Tuple[int, str]]:
+                for pid, st in _descendant_pids(proc.pid):
+                    tracked[pid] = st
+                surviving_now: List[Tuple[int, str]] = []
+                for pid, st in list(tracked.items()):
+                    if _still_same_live_process(pid, st):
+                        surviving_now.append((pid, st))
+                    else:
+                        tracked.pop(pid, None)
+                return surviving_now
+
             reap_errors: List[str] = []
             eof_seen = not drain_output
             if proc.poll() is None or tracked:
+                term_discovered: List[Tuple[int, str]] = []
                 err = _signal_process_tree(
                     proc.pid,
                     signal.SIGTERM,
                     use_sudo=need_sudo_kill,
-                    extra_descendants=tracked,
+                    extra_descendants=list(tracked.items()),
+                    discovered=term_discovered,
                 )
+                for pid, st in term_discovered:
+                    tracked[pid] = st
                 if err:
                     reap_errors.append(f"SIGTERM: {err}")
                 term_deadline = time.monotonic() + grace_seconds
                 while time.monotonic() < term_deadline:
                     parent_alive = proc.poll() is None
-                    surviving = [
-                        (pid, st) for pid, st in tracked if _still_same_live_process(pid, st)
-                    ]
+                    surviving = _refresh_surviving()
                     if not parent_alive and not surviving:
                         break
                     rem = max(0.0, term_deadline - time.monotonic())
@@ -1271,18 +1288,21 @@ def run_qemu_streaming(
                             pass
                     else:
                         time.sleep(min(0.05, rem))
-            surviving = [
-                (pid, st) for pid, st in tracked if _still_same_live_process(pid, st)
-            ]
+            surviving = _refresh_surviving()
             if proc.poll() is None or surviving:
+                kill_discovered: List[Tuple[int, str]] = []
                 err = _signal_process_tree(
                     proc.pid,
                     signal.SIGKILL,
                     use_sudo=need_sudo_kill,
                     extra_descendants=surviving,
+                    discovered=kill_discovered,
                 )
+                for pid, st in kill_discovered:
+                    tracked[pid] = st
                 if err:
                     reap_errors.append(f"SIGKILL: {err}")
+                kill_deadline = time.monotonic() + grace_seconds
                 if proc.poll() is None:
                     try:
                         proc.wait(timeout=grace_seconds)
@@ -1290,6 +1310,16 @@ def run_qemu_streaming(
                         reap_errors.append(
                             f"process did not exit within {grace_seconds}s after SIGKILL"
                         )
+                unreaped = _refresh_surviving()
+                while unreaped and time.monotonic() < kill_deadline:
+                    rem = max(0.0, kill_deadline - time.monotonic())
+                    time.sleep(min(0.05, rem))
+                    unreaped = _refresh_surviving()
+                if unreaped:
+                    reap_errors.append(
+                        "descendants did not exit after SIGKILL: "
+                        + ", ".join(str(pid) for pid, _ in unreaped)
+                    )
             if drain_output and not eof_seen:
                 _drain_available(0.0)
             if reap_errors:

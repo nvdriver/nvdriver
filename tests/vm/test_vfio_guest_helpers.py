@@ -1105,6 +1105,113 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
             self.assertIn("WARNING: failed to reap timed-out process 626262", log_out.read_text(encoding="utf-8"))
             fake_proc.wait.assert_called_with(timeout=0.05)
 
+    def test_late_descendant_discovered_during_term_gets_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 636363
+            fake_proc.stdout = fake_stdout
+
+            parent_alive = {"v": True}
+            child_alive = {"v": True}
+            desc_calls = {"n": 0}
+            signals: list[tuple[int, int]] = []
+
+            def fake_descendants(_pid: int, *, proc_root: Path = Path("/proc")) -> list[tuple[int, str]]:
+                desc_calls["n"] += 1
+                # First snapshot (before TERM) is empty; second snapshot (inside TERM pass)
+                # discovers late child 636364, after which wrapper exits and reparents child.
+                if desc_calls["n"] == 2:
+                    return [(636364, "999")]
+                return []
+
+            def fake_killpg(_pgid: int, sig: int) -> None:
+                if sig == signal.SIGTERM:
+                    parent_alive["v"] = False
+
+            def fake_kill(pid: int, sig: int) -> None:
+                signals.append((pid, sig))
+                if pid == 636364 and sig == signal.SIGKILL:
+                    child_alive["v"] = False
+
+            fake_proc.poll.side_effect = lambda: None if parent_alive["v"] else 0
+
+            try:
+                with (
+                    mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(vfio, "_descendant_pids", side_effect=fake_descendants),
+                    mock.patch.object(
+                        vfio,
+                        "_still_same_live_process",
+                        side_effect=lambda pid, st, **_kw: pid == 636364 and st == "999" and child_alive["v"],
+                    ),
+                    mock.patch.object(vfio.os, "killpg", side_effect=fake_killpg),
+                    mock.patch.object(vfio.os, "kill", side_effect=fake_kill),
+                ):
+                    out, rc, timed_out = vfio.run_qemu_streaming(
+                        ["qemu-system-x86_64"],
+                        log_out,
+                        timeout=0.05,
+                        grace_seconds=0.05,
+                    )
+            finally:
+                os.close(w_fd)
+
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertIn((636364, signal.SIGTERM), signals)
+            self.assertIn((636364, signal.SIGKILL), signals)
+            self.assertNotIn("WARNING: failed to reap", out)
+
+    def test_descendant_surviving_sigkill_after_wrapper_exit_logs_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 646464
+            fake_proc.stdout = fake_stdout
+
+            parent_alive = {"v": True}
+            fake_proc.poll.side_effect = lambda: None if parent_alive["v"] else 0
+
+            def fake_killpg(_pgid: int, sig: int) -> None:
+                if sig == signal.SIGTERM:
+                    parent_alive["v"] = False
+
+            try:
+                with (
+                    mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(
+                        vfio,
+                        "_descendant_pids",
+                        side_effect=lambda _pid, **_kw: [(646465, "888")] if parent_alive["v"] else [],
+                    ),
+                    mock.patch.object(
+                        vfio,
+                        "_still_same_live_process",
+                        side_effect=lambda pid, st, **_kw: pid == 646465 and st == "888",
+                    ),
+                    mock.patch.object(vfio.os, "killpg", side_effect=fake_killpg),
+                    mock.patch.object(vfio.os, "kill"),
+                ):
+                    out, rc, timed_out = vfio.run_qemu_streaming(
+                        ["qemu-system-x86_64"],
+                        log_out,
+                        timeout=0.05,
+                        grace_seconds=0.05,
+                    )
+            finally:
+                os.close(w_fd)
+
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertIn("WARNING: failed to reap timed-out process 646464", out)
+            self.assertIn("descendants did not exit after SIGKILL: 646465", out)
+            self.assertIn("descendants did not exit after SIGKILL: 646465", log_out.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
