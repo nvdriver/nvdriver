@@ -39,6 +39,8 @@ pub mod r620_nonreplay;
 pub mod r620_poll;
 pub mod r620_service;
 pub mod range_cursor;
+pub mod range_tree;
+pub mod rb_tree;
 pub mod replayable_faults;
 pub mod status;
 pub mod va_space;
