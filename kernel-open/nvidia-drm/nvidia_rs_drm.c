@@ -434,6 +434,7 @@ struct nv_rs_drm_crtc {
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	struct drm_pending_vblank_event *pending_event;
 };
 
 struct nv_rs_drm_connector {
@@ -4186,6 +4187,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 			return -EINVAL;
 		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
 			return -EINVAL;
+		if (new_state->src_x != 0U || new_state->src_y != 0U)
+			return -EINVAL;
 
 		is_bl = (mod == 0ULL) ? false :
 			(((mod >> 56) == 0x03ULL) ?
@@ -4552,6 +4555,8 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 {
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
+	struct drm_pending_vblank_event *pending = NULL;
+	unsigned long flags;
 
 	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
@@ -4575,6 +4580,12 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	}
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	pending = nv_crtc->pending_event;
+	nv_crtc->pending_event = NULL;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (pending)
+		drm_event_cancel_free(crtc->dev, &pending->base);
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;
@@ -4691,8 +4702,10 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
-
 	int commit_rc = 0;
+	bool is_phys_evo = nv_dev->has_physical_connectors &&
+			   nv_dev->caps.disp_class != 0U &&
+			   nv_dev->caps.disp_class < 0xc370U;
 
 	if (kms && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -4806,15 +4819,39 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	if (crtc_state && crtc_state->event) {
+	if (is_phys_evo && commit_rc != 0) {
+		if (crtc_state && crtc_state->event) {
+			struct drm_pending_vblank_event *old_pending;
+
+			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			old_pending = nv_crtc->pending_event;
+			nv_crtc->pending_event = crtc_state->event;
+			crtc_state->event = NULL;
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			if (old_pending)
+				drm_event_cancel_free(crtc->dev, &old_pending->base);
+		}
+	} else {
+		struct drm_pending_vblank_event *deferred = NULL;
+
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		else if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		crtc_state->event = NULL;
+		deferred = nv_crtc->pending_event;
+		nv_crtc->pending_event = NULL;
+		if (deferred) {
+			if (drm_crtc_vblank_get(crtc) == 0)
+				drm_crtc_arm_vblank_event(crtc, deferred);
+			else
+				drm_crtc_send_vblank_event(crtc, deferred);
+		}
+		if (crtc_state && crtc_state->event) {
+			if (crtc_state->async_flip && commit_rc == 0)
+				drm_crtc_send_vblank_event(crtc, crtc_state->event);
+			else if (drm_crtc_vblank_get(crtc) == 0)
+				drm_crtc_arm_vblank_event(crtc, crtc_state->event);
+			else
+				drm_crtc_send_vblank_event(crtc, crtc_state->event);
+			crtc_state->event = NULL;
+		}
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
@@ -4948,8 +4985,10 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 						       struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
+	bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
 
-	if (force && kms) {
+	if ((force || is_evo) && kms) {
 		struct nv_rs_kms_connector_info *conns;
 		u32 count = 0, i;
 
@@ -5230,7 +5269,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			goto err_cleanup;
 		}
 		drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-		nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
+		nv_conn->base.polled = (nv_dev->caps.disp_class != 0U &&
+					nv_dev->caps.disp_class < 0xc370U)
+					       ? (DRM_CONNECTOR_POLL_CONNECT |
+						  DRM_CONNECTOR_POLL_DISCONNECT)
+					       : DRM_CONNECTOR_POLL_HPD;
 		nv_conn->base.status = conns[i].connected
 					       ? connector_status_connected
 					       : connector_status_disconnected;
