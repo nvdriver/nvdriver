@@ -125,7 +125,8 @@ Partly, and the boundary is now measured rather than assumed:
 
 - **Driver API**: already 11.4 (the maximum this branch can offer). No newer branch supports
   Kepler at all.
-- **Toolkit**: 10.2 is the hard floor for emitting sm_30 SASS; CUDA 11.0 deleted sm_30/sm_32.
+- **Toolkit**: CUDA 10.2 is the latest toolkit that can emit `sm_30` SASS; CUDA
+  11.0 deleted `sm_30`/`sm_32`.
 - **JIT**: the driver compiles PTX up to ISA 7.4. Anything newer is refused with error 222.
 
 So "newer CUDA" for the GTX 770 tops out at **CUDA 10.2 SASS + PTX ISA 7.4 JIT**. Going
@@ -195,22 +196,31 @@ Suggested first slice, in the project's own style:
 2. Generate the 470 RM control table + per-chip class DB, alongside the existing
    `tools/build_parity_ledger.py` flow.
 3. Add a `v470_256_02` driver profile with an `Abi::R470` legacy-RM variant.
-4. Bring up GK104 to `nvidia-smi` parity against stock 470 on the target host.
-5. Validate with the repo's own `tools/validate_all.sh` (36/36) and the kernel-module gate.
+4. Run the repository's offline validation and kernel-module gates on a quiet
+   tree: `tools/validate_all.sh` must pass 36/36, including the kernel-module
+   gate. Do not touch the GPU if validation fails.
+5. Only after that gate passes, bring up GK104 to `nvidia-smi` parity against
+   stock 470 on the target host.
 
 Value delivered: a maintained, open driver for the last Kepler generation, with CUDA
-support that outlives NVIDIA's EOL branch — and, unlike the closed driver, the option to
-raise the JIT ceiling (see 8).
+support that outlives NVIDIA's EOL branch — and, with the companion CUDA-userspace
+JIT work described below, the option to raise the JIT ceiling (see 8).
 
 ### 7.3 What a new Kepler driver would unlock that 470 cannot
 
-The measured PTX ISA 7.4 ceiling lives in the closed driver's embedded JIT compiler. A
-clean-room Rust driver controls its own JIT (or delegates to a modern LLVM/NVPTX path), so
-it could accept **PTX ISA 8.x**. That lifts the driver's JIT-ISA restriction, but it does
-**not** make the CUDA 12 toolkit target Kepler: CUDA 12 removed `sm_30` support, so a
-CUDA 12 workload still needs separate compiler, library, and toolkit work (or a custom
-sm_30 toolchain). This is the strongest technical argument for the project beyond "keep
-the card alive", but it is not a claim that stock CUDA 12 `nvcc` can target the card.
+The measured PTX ISA 7.4 ceiling lives in NVIDIA's proprietary CUDA userspace
+JIT (`libcuda.so`), not in the kernel module. Replacing only the kernel driver
+therefore leaves the PTX-ISA ceiling unchanged. Lifting it requires separate
+CUDA-userspace work: a replacement JIT, either owned by the project or
+delegated to a modern LLVM/NVPTX path. Conditional on that work, the userspace
+JIT could accept **PTX ISA 8.x** and lift the ISA restriction.
+
+Even then, it does **not** make the CUDA 12 toolkit target Kepler: CUDA 12
+removed `sm_30` support, so a CUDA 12 workload still needs separate compiler,
+library, and toolkit work (or a custom `sm_30` toolchain). This remains the
+strongest technical argument for the project beyond "keep the card alive", but
+neither the PTX ISA 8.x claim nor CUDA 12 `sm_30` support follows from a
+kernel-driver replacement alone.
 
 ## 8. Evidence index
 

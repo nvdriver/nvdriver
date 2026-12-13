@@ -47,6 +47,31 @@ REPO_580 = {
     "Volta": ("0xc3c0", "0xc397", "0xc36f", "0xc3b5"),
 }
 
+# The shared MMU V1 conclusion.  The forbidden strings are the old, false
+# synthesis which claimed that Kepler had one level and Maxwell had 16-byte
+# entries.  The verifier must reject that claim rather than merely accepting
+# whatever the current generator happens to emit.
+MMU_REQUIRED = (
+    "geometry:   the same.",
+    "two-level (depth 0 PDE, depth 1 PTE)",
+    "use 8-byte entries, and have a 40-bit VA",
+    "PDE construction:  the same.",
+    "PTE construction:  the same.",
+    "GM000 (Maxwell1) and GM200 (Maxwell2) inherit",
+    "Kepler's mmu_mode_hal",
+    "repository format tag: MmuFormat::Ver1",
+    "it is not a claim about a separate formal NVIDIA GMMU",
+    "plan decision:     `reuse`, with interface [1, 0]",
+    "normalized source bodies match: yes",
+)
+MMU_FORBIDDEN = (
+    "geometry:   different.",
+    "one level with 8-byte entries",
+    "two levels with 16-byte entries",
+    "different implementation.",
+    "MmuFormat::Ver0",
+)
+
 
 def read(name):
     path = EVIDENCE / name
@@ -131,15 +156,47 @@ def main(argv=None):
         else:
             print(f"ok  580 {family:<9} quad {' '.join(quad)}")
 
-    # 3. The Kepler row itself must be in the repository with the same values.
-    found = primary_row("Kepler")
-    expected = ("0xa0c0", "0xa097", "0xa06f", "0xa0b5")
-    if found is None:
-        failures.append("no Kepler row in chip_arch.rs")
-    elif found != expected:
-        failures.append(f"Kepler row in chip_arch.rs is {found}, expected {expected}")
-    else:
-        print(f"ok  repo Kepler  quad {' '.join(expected)}")
+    # 3. The Kepler class sets must preserve the per-chip 470 IDs.
+    kepler_rows = {
+        "GenerationA": ("0xa0c0", "0xa097", "0xa06f", "0xa0b5"),
+        "GenerationB": ("0xa1c0", "0xa197", "0xa16f", "0xa0b5"),
+        "GenerationBWithGenerationAChannel": ("0xa1c0", "0xa197", "0xa06f", "0xa0b5"),
+    }
+    for class_set, expected in kepler_rows.items():
+        match = re.search(
+            rf"KeplerClassSet::{class_set}\s*=>\s*"
+            r"(?:\{\s*)?PrimaryClasses::new\(([^)]*)\)",
+            repo,
+        )
+        if match is None:
+            failures.append(f"no {class_set} Kepler class row in chip_arch.rs")
+            continue
+        found = tuple(
+            f"0x{int(x, 0):04x}"
+            for x in re.findall(r"0x[0-9a-fA-F]+", match.group(1))
+        )
+        if found != expected:
+            failures.append(
+                f"{class_set} Kepler class row in chip_arch.rs is {found}, expected {expected}"
+            )
+        else:
+            print(f"ok  repo Kepler {class_set:<34} quad {' '.join(expected)}")
+
+    per_chip_classes = read("Kepler470PerChipClasses.txt")
+    for expected in (
+        "B with A channel   GK208B    0xa1c0  0xa197   0xa06f   0xa0b5",
+        "B (GK110):         compute 0xa1c0, graphics 0xa197, channel 0xa16f, copy 0xa0b5",
+        "B/A-channel (GK208B/GK208):",
+        "A:                 compute 0xa0c0, graphics 0xa097, channel 0xa06f, copy 0xa0b5",
+        "DISP021X: display 0x9170, base 0x917c, core 0x917d",
+        "DISP022X: display 0x9270, base 0x927c, core 0x927d",
+        "0f4e7318f75010da2a1c7a257813775245e1072ff8800c825f8dee0edeab5784",
+        "0b542b02e17d6cd59e3676ce270ed6bbefdea6fc33d9ff041f268ac26f13e65d",
+    ):
+        if expected not in per_chip_classes:
+            failures.append(f"the per-chip Kepler class evidence is missing: {expected}")
+    if not failures:
+        print("ok  per-chip classes A/B/GK208 and DISP021X/DISP022X")
 
     # 4. The 470's per-chip HAL table.  It has 142 populated 8-byte slots at
     #    irregular displacements; the displacement is NOT the legacy
@@ -215,7 +272,7 @@ def main(argv=None):
                   "(19 replacing, 13 its own)")
 
     # 6. The 470 supported-chip table: Kepler at boot42 architecture 0x10,
-    #    implementation 8 (GK208) and 6 (GK106).
+    #    implementation 8 (GK208) and 6 (GK208B).
     chip_table = read("Kepler470ChipTable.txt")
     kepler_rows = re.findall(r"row\s+\d+:\s+arch=0x10\s+impl=0x([0-9a-f]+)", chip_table)
     if sorted(kepler_rows) != ["6", "8"]:
@@ -223,7 +280,7 @@ def main(argv=None):
             f"the 470 chip table's Kepler rows are {kepler_rows}, expected ['6', '8']"
         )
     else:
-        print("ok  470 chip table  arch 0x10 impl 6, 8 (GK104, GK208)")
+        print("ok  470 chip table  arch 0x10 impl 6, 8 (GK208B, GK208)")
 
     # 7. The three Kepler architecture values: GK100, GK110 and GK200 sit at
     #    chip-tuple architectures 0x0e, 0x0f and 0x10, and the legacy boot0
@@ -353,8 +410,38 @@ def main(argv=None):
     if not failures:
         print("ok  commit path     owners and exact GRAPHICS binding recorded")
 
-    # 10. The plan: the memory domain's decision is the first the evidence
-    #     supports, and the upstream checker must accept the plan.
+    # 10. The shared MMU V1 conclusion.  The committed evidence must state
+    #     the source-backed geometry and must not retain the old false
+    #     "one level vs two / 16-byte Maxwell entries" synthesis.
+    mmu_failure_start = len(failures)
+    geometry = read("Kepler470MmuGeometry.txt")
+    for expected in MMU_REQUIRED:
+        if expected not in geometry:
+            failures.append(f"the shared-V1 MMU evidence is missing: {expected}")
+    for forbidden in MMU_FORBIDDEN:
+        if forbidden in geometry:
+            failures.append(f"the shared-V1 MMU evidence retains the false claim: {forbidden}")
+
+    # Check the generators and the narrative too: otherwise a later edit could
+    # emit or restore the old conclusion while the currently committed evidence
+    # still passes.
+    for source in (
+        ROOT / "tools/compare_kepler_mmu_geometry.py",
+        ROOT / "tools/build_kepler_plan.py",
+        ROOT / "KEPLER_FACTS.md",
+    ):
+        text = source.read_text(errors="replace")
+        for forbidden in MMU_FORBIDDEN:
+            if forbidden in text:
+                failures.append(
+                    f"{source.name} retains the false MMU claim: {forbidden}"
+                )
+    if len(failures) == mmu_failure_start:
+        print("ok  MMU geometry    shared two-level V1; old false synthesis rejected")
+
+    # 11. The plan: the memory domain reuses the shared MMU V1 interface, and
+    #     the upstream checker must accept the plan.
+    plan_failure_start = len(failures)
     plan_path = ROOT.parents[1] / "analysis/generation-review/kepler-gk208-plan.json"
     if not plan_path.is_file():
         failures.append("the Kepler generation-integration plan is missing")
@@ -362,15 +449,34 @@ def main(argv=None):
         plan = json.loads(plan_path.read_text())
         decisions = {c["kind"]: c for c in plan["components"]}
         memory = decisions.get("memory", {})
-        if memory.get("decision") != "changed":
+        if memory.get("decision") != "reuse":
             failures.append(
-                f"the plan's memory decision is {memory.get('decision')}, expected changed")
-        if memory.get("interface") != [0, 0]:
+                f"the plan's memory decision is {memory.get('decision')}, expected reuse")
+        if memory.get("interface") != [1, 0]:
             failures.append(
-                f"the plan's memory interface is {memory.get('interface')}, expected [0, 0]")
+                f"the plan's memory interface is {memory.get('interface')}, expected [1, 0]")
         if memory.get("reference_interface") != [1, 0]:
             failures.append(
-                "the plan's memory reference interface is not [1, 0] (MmuFormat Ver1)")
+                "the plan's memory reference interface is not [1, 0] (shared MMU V1)")
+        memory_note = memory.get("note", "")
+        for expected in (
+            "same two-level, 8-byte-entry, 40-bit V1 page-table format",
+            "not a claim about a separate formal NVIDIA GMMU version number",
+        ):
+            if expected not in memory_note:
+                failures.append(f"the plan's memory note is missing: {expected}")
+        for forbidden in MMU_FORBIDDEN:
+            if forbidden in memory_note:
+                failures.append(f"the plan's memory note retains the false claim: {forbidden}")
+        for evidence in memory.get("evidence", []):
+            path = ROOT.parents[1] / evidence["path"]
+            if not path.is_file():
+                failures.append(f"memory evidence file is missing: {evidence['path']}")
+                continue
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest != evidence.get("sha256"):
+                failures.append(
+                    f"memory evidence digest is stale for {evidence['path']}")
         interconnect = decisions.get("interconnect", {})
         if interconnect.get("decision") != "absent":
             failures.append(
@@ -382,8 +488,15 @@ def main(argv=None):
         if unknown:
             failures.append(
                 f"the plan still has {len(unknown)} unknown domains: {unknown}")
+        counts = {
+            decision: sum(c["decision"] == decision for c in decisions.values())
+            for decision in ("reuse", "changed", "absent", "unknown")
+        }
+        if counts != {"reuse": 4, "changed": 6, "absent": 1, "unknown": 0}:
+            failures.append(f"the plan's decision counts are {counts}, expected "
+                            "4 reuse, 6 changed, 1 absent")
         expected = {
-            "memory": ("changed", [0, 0], [1, 0]),
+            "memory": ("reuse", [1, 0], [1, 0]),
             "scheduler": ("changed", [2, 0], [1, 0]),
             "graphics": ("changed", [2, 0], [1, 0]),
             "copy": ("changed", [2, 0], [1, 0]),
@@ -409,8 +522,8 @@ def main(argv=None):
                 failures.append(
                     f"the plan's {kind} reference interface is "
                     f"{component.get('reference_interface')}, expected {reference}")
-        if not failures:
-            print("ok  plan           all 11 domains decided; 3 reuse, 7 changed, "
+        if len(failures) == plan_failure_start:
+            print("ok  plan           all 11 domains decided; 4 reuse, 6 changed, "
                   "1 absent")
 
     print()

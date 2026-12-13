@@ -4,8 +4,10 @@ Date: 2026-12-09
 Host: `amdsrv`, `192.168.4.5`, Ubuntu 24.04.2, kernel `6.8.0-58-generic`, bare metal.
 Author: this session (agent).
 
-**Status: host unreachable; needs a physical/IPMI power cycle.** All 14 docker
-containers, ollama, netdata and the rest of the service set are down until it returns.
+**Status: historical; recovered on 2026-12-10.** The host was physically
+power-cycled after the incident. It returned to service, and the later
+measurements in `ZONOS3_DEVICE_SELECTION.md` record the host and ZONOS3
+running. This is an incident record, not current recovery guidance.
 
 ## What I did
 
@@ -68,37 +70,34 @@ reboot may hang because systemd cannot stop a session holding the driver.
 
 ## Recovery
 
-Nothing was available to me remotely:
+At the time of the incident, nothing was available to me remotely:
 
-- `ping`/`ssh` to `192.168.4.5` fail ("No route to host"); ARP entry is
-  `FAILED`. The machine is powered (fan running) but the network stack is not
-  answering.
-- The local network is healthy: `192.168.4.4` and `192.168.4.6` both respond,
-  and `192.168.5.1/22` covers the `192.168.4.0/24` range, so this is the target
-  host itself, not a routing problem.
-- No BMC/IPMI: port 623 refused or unreachable on every address tried
-  (`.5`, `.5:623`, `.100`-.175`, `.4`, `.6`, `.245`, `.254`, `.240`, `10.0.0.5`).
-  `ipmitool` is not installed locally either.
-- Not a local guest: `virsh list --all` on this host shows only
-  `macOS/vm1/win10/win11/win7`, all shut off.
-- `192.168.4.4` refuses SSH with a **host-key mismatch** (its RSA key changed
-  versus the one in `known_hosts`). I did not bypass that check.
+- `ping`/`ssh` to `192.168.4.5` failed ("No route to host"), and the ARP entry
+  was `FAILED`. The machine was powered (fan running) but the network stack
+  was not answering.
+- The local network was healthy: `192.168.4.4` and `192.168.4.6` both
+  responded, and `192.168.5.1/22` covers the `192.168.4.0/24` range, so this
+  was the target host itself, not a routing problem.
+- No BMC/IPMI was available: port 623 was refused or unreachable on every
+  address tried. `ipmitool` was not installed locally either.
+- The host was not a local guest: `virsh list --all` showed only shut-off
+  macOS, Windows, and Windows 7 guests.
+- `192.168.4.4` refused SSH with a **host-key mismatch** (its RSA key had
+  changed versus the one in `known_hosts`). I did not bypass that check.
 
-**A physical power cycle of `amdsrv` is required.** The repository's
-`tools/emergency_reboot.sh` needs a root shell on the machine and explicitly
-says agents must not run it; it is also written for a host that still answers.
+The host was physically power-cycled on **2026-12-10**. It returned to
+service; `ZONOS3_DEVICE_SELECTION.md` records the subsequent Kaveri/RADV runs
+and the final host state. The blocked userspace submission did not persist
+across that power cycle.
 
-## Expected state after it returns
+## Observed state after recovery
 
-- The 470 driver should reload cleanly. The blocked channel was in a userspace
-  Vulkan submission; it does not persist across a reboot.
-- The GRUB cmdline from this session persists:
+- The GRUB cmdline from this session persisted:
   `radeon.cik_support=0 radeon.si_support=0 amdgpu.cik_support=1 amdgpu.si_support=1`,
-  so the AMD iGPU will come back on `amdgpu` with RADV Vulkan 1.3 and Rusticl
+  so the AMD iGPU returned on `amdgpu` with RADV Vulkan 1.3 and Rusticl
   OpenCL 3.0.
-- Docker containers carry `unless-stopped`/`always` policies, so they should
-  return on their own. `ollama`, `netdata` and the pm* services are systemd
-  units and will restart normally.
+- Docker containers, `ollama`, `netdata`, and the other services returned; the
+  later ZONOS3 measurements show the workload running on the Kaveri.
 - **Do not use the proprietary NVIDIA Vulkan path on this card.** A
   capability gate can prevent the known timeline-semaphore submit, but it
   cannot make the driver's already-observed close-path deadlock safe. Keep

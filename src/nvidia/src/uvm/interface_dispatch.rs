@@ -1416,7 +1416,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     user_va_space: 0,
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
-                    // Exact Maxwell–Blackwell NV_USERMODE_TIME_0 / TIME_1 (REA _nv029315rm).
+                    // Exact per-family NV_USERMODE_TIME_0 / TIME_1 offsets:
+                    // 470 Kepler _nv021754rm; 580 Maxwell–Blackwell _nv029315rm.
                     let (t0, t1) = usermode_time_bar0_offsets(g.family);
                     (
                         (g.bar0_vaddr + t0 as usize) as *mut u32,
@@ -3842,8 +3843,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 }
 
-/// Returns the exact bare-metal BAR0 offsets for `(TIME_0, TIME_1)` matching `_nv029315rm`:
-/// - Maxwell / Pascal (`arch < 0x140`): `(0x9400, 0x9410)` (`NV_PTIMER_TIME_0/1`)
+/// Returns the exact bare-metal BAR0 offsets for `(TIME_0, TIME_1)`.
+/// - Kepler (470 RM architectures `0xe0`, `0xf0`, `0x100`): `(0x9400, 0x9410)`.
+///   The 470 `_nv021754rm` legacy branch returns that pair; its `_nv028464rm`
+///   (`arch > 0x15f`) and `_nv028465rm` (`arch > 0x13f`) predicates are both
+///   false for Kepler. See `analysis/closed-driver-470/evidence/Kepler470UsermodeTimeOffsets.txt`.
+/// - Maxwell / Pascal (580 `arch < 0x140`): `(0x9400, 0x9410)`
+///   (`NV_PTIMER_TIME_0/1`, matching 580 `_nv029315rm`).
 /// - Volta (`0x140 <= arch < 0x160`): `(0x81_0080, 0x81_0084)` (`VOLTA_USERMODE_A + 0x80/0x84`)
 /// - Turing / Ampere / Ada / Hopper / Blackwell (`arch >= 0x160`):
 ///   `(0x00bb_0080, 0x00bb_0084)` (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0xb8_0000) + 0x30080/0x30084`).
@@ -4297,6 +4303,15 @@ mod tests {
         assert_eq!(
             reg.query_copy_engines_caps_into(0x9999, &mut out),
             NV_ERR_INVALID_OBJECT_HANDLE
+        );
+    }
+
+    #[test]
+    fn kepler_usermode_time_bar0_offsets_match_nv021754rm() {
+        // 470's legacy branch, not the Maxwell value copied by assumption.
+        assert_eq!(
+            usermode_time_bar0_offsets(ArchFamily::Kepler),
+            (0x9400, 0x9410)
         );
     }
 

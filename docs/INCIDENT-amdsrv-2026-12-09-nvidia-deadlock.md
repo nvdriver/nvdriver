@@ -114,49 +114,45 @@ the operation that fails.
 
 Options, in order of preference:
 
-1. **Do not probe. Gate on the entry points only.** ggml already has the
-   information it needs: if the driver does not expose
-   `vkGetDeviceProcAddr(dev, "vkWaitSemaphores")`, the feature cannot be used.
-   RADV does not expose it, so ggml takes the binary-semaphore path; NVIDIA does
-   expose it, so ggml takes the timeline path. This is exactly the distinction
-   that already makes RADV work.
-   - Does not help NVIDIA: NVIDIA *does* expose the entry points and they are
-     broken. But it avoids issuing the failing submit.
-2. **Probe the entry points and the feature bit, never the behaviour.** Use
-   `vkGetPhysicalDeviceFeatures2` with a chained
-   `VkPhysicalDeviceTimelineSemaphoreFeatures` and inspect its
-   `timelineSemaphore` member. Also check the presence of the device-level
-   entry points. No submit, no wait, no risk.
-   - **This is not sufficient on its own.** On the NVIDIA 470 driver both
-     checks *pass*: it reports `timelineSemaphore=true` from
-     `VkPhysicalDeviceTimelineSemaphoreFeatures` and it does export the
-     device-level entry points. A gate built only on those two
-     would therefore admit this very driver, and the next timeline submit
-     would reproduce the device loss and the close-path deadlock.
-   - The gate needs a **driver-identity exclusion ahead of the capability
-     checks**, so that this driver can never reach a timeline submit or wait
-     at all. PCI vendor and device ID select the physical card, but do not
-     identify the driver: the same GTX 770 also runs NVK. Use the driver's
-     self-reported identity and version instead -- for example
+1. **Exclude proprietary NVIDIA 470 by driver identity before any capability
+   or entry-point check.** This exclusion is mandatory for NVIDIA 470: the
+   driver exposes `vkWaitSemaphores`, so an entry-point-only gate selects the
+   timeline path and a later submit can reproduce the device loss and
+   close-path deadlock. The identity check must therefore happen first and
+   must stop the NVIDIA 470 path before any timeline submit or wait.
+   - PCI vendor and device ID select the physical card, but do not identify
+     the driver: the same GTX 770 also runs NVK. Use the driver's self-reported
+     identity and version instead -- for example
      `VkPhysicalDeviceDriverProperties.driverName`, `driverInfo`, and
      `VkPhysicalDeviceProperties.driverVersion` obtained through
-     `vkGetPhysicalDeviceProperties2` -- before consulting the feature bit
-     or the entry points.
+     `vkGetPhysicalDeviceProperties2`.
+2. **Only after the identity exclusion, use non-behavioural capability
+   checks for other drivers.** Use `vkGetPhysicalDeviceFeatures2` with a
+   chained `VkPhysicalDeviceTimelineSemaphoreFeatures` and inspect its
+   `timelineSemaphore` member. Also check the presence of the device-level
+   entry points. No submit, no wait, no behavioural probe.
+   - **These checks are not sufficient on their own.** On the NVIDIA 470
+     driver both checks *pass*: it reports `timelineSemaphore=true` from
+     `VkPhysicalDeviceTimelineSemaphoreFeatures` and it does export the
+     device-level entry points. A gate built only from those two would admit
+     this very driver. The identity exclusion in option 1 is therefore not
+     optional for NVIDIA 470; it must precede the capability and entry-point
+     checks.
 3. **Do not issue a behavioural probe on the production host.** A scratch
    queue does not make the broken submit safe, and a fenced timeout only
    bounds the observer's wait; it neither cancels the submission nor unblocks
    the queue. The submit itself is the poisoning step, and the driver
    deadlocks on *close*, not on the wait.
 
-**Conclusion: option 2, extended with a driver-identity exclusion, is the
-right fix.** The NVIDIA 470 Kepler driver must be treated as "timeline
-semaphores unusable" without ever issuing a timeline submit, which means the
-decision has to be made from non-behavioural metadata: driver identity and
-version first, then capability information. On this driver the capability
-information alone is not enough -- it reports `timelineSemaphore=true` and
-exports the entry points -- so the
-driver must additionally be excluded by identity before those checks are
-consulted, and it must never reach a timeline submit or wait.
+**Conclusion: options 1 and 2, in that order, are the right fix.** The NVIDIA
+470 Kepler driver must be treated as "timeline semaphores unusable" without
+ever issuing a timeline submit. The decision must therefore start with
+non-behavioural driver identity and version metadata; capability and
+entry-point information may be consulted only after that exclusion. On this
+driver the capability information alone is not enough -- it reports
+`timelineSemaphore=true` and exports the entry points -- so the driver must be
+excluded by identity before those checks are consulted, and it must never
+reach a timeline submit or wait.
 
 Additional consideration for the NVIDIA case specifically: even with a correct
 gate, the 470 driver's `nvidia_close` path can deadlock, so any NVIDIA Vulkan

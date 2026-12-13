@@ -64,7 +64,10 @@ python3 tools/ioctl_capture/replay_diff.py diff \
 Updating a baseline accepts the current differences and leaves the golden
 unchanged. The comparator checks the normalized ioctl sequence and statuses.
 Parameter size is part of alignment and the extra or missing step signatures
-for `RM_CONTROL` and `RM_ALLOC`; RM baseline entries are matched exactly.
+for `RM_CONTROL` and `RM_ALLOC`; RM baseline entries are matched by exact
+label string. With `--diff-payload`, payload-mismatch labels omit parameter
+size, so an accepted payload mismatch can also suppress a new mismatch for the
+same command at a different size.
 Generic ioctl steps compare their normalized node kind, request number, and status.
 For aligned UVM calls that succeeded, the comparator also checks the embedded
 RM status when the stock trace recorded it.

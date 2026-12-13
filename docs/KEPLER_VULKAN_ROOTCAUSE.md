@@ -110,8 +110,12 @@ The earlier argument — "the proprietary driver's Vulkan compute is wrong" —
 - the **function-pointer 470 HAL**, whose per-chip bodies are REA-able from the
   470 oracle but are not published as source (the 470 `.run` ships the kernel
   interface and the UVM, not `resman`);
-- the firmware's arrival through the **userspace** driver rather than the
-  kernel object, so a self-contained driver needs its own firmware route.
+- the per-chip **falcon/PMU firmware**, whose images are supplied by the
+  `linux-firmware` distribution in the standard `/lib/firmware/nvidia/gk20a`
+  directory. A clean-room kernel driver can request those images through the
+  Linux firmware loader; no proprietary-userspace delivery path or separate
+  firmware route is required. The proprietary 470 stack does not consume these
+  files and instead carries its own encrypted netlists.
 
 Those are concrete, bounded targets. "The proprietary driver drops work" is
 not one of them.

@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "baseline_commit": "26000434fea3ba7eb7f471dbb4e5549aef8d5889",
+ "baseline_commit": "4da3b978382309ee9652929d8232541cee7d32ec",
  "baseline_sha256": {
   "abi/hardware/chip-tuples.json": "da500258801cbd7be5d7a7ce66ab295743e324624a929d0f3507763983f53a64",
   "abi/hardware/product-matrix.json": "1dd424c2e0706f286980cd5cd80ab81b69acefaaafe09e8822c41ddb689137a8",
@@ -15,9 +15,9 @@
   {
    "kind": "memory",
    "instance": 0,
-   "decision": "changed",
+   "decision": "reuse",
    "interface": [
-    0,
+    1,
     0
    ],
    "requires": [],
@@ -36,10 +36,10 @@
     },
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470MmuGeometry.txt",
-     "sha256": "20bc8bae8a9fe3817c9fce2971f8231e81132e2b35d43a28b201888c12173a2e"
+     "sha256": "2341f4f9aff98fff4fb1269f6cfc8b8812feb2c6fbc9e8e594058f0d80aa4c05"
     }
    ],
-   "note": "Kepler has its own MMU geometry, not Maxwell1's MMU v1: 8-byte entries, one level, a 40-bit VA, and 64 KiB / 128 KiB big pages (index_bits_kepler_64 = 14/14/10, index_bits_kepler_128 = 13/15/10). Carried in the code as MmuFormat::Ver0. The decision is changed: the interface is the same one the repository already implements. The 470 UVM carries the per-architecture MMU as the uvm_mmu_mode_hal_struct vtable, with fourteen operations, and Kepler fills it twice (64 KiB and 128 KiB big pages); the repository's src/nvidia/src/uvm/mmu_v1.rs is Maxwell1's instance of that same interface. The 470 UVM's architecture chain makes Kepler the root -- GK100 -> GK110 -> GK200 -> GM000 -> GM200 -> GP100 -> GV100 -> TU100 -> GA100 -- with each architecture inheriting its parent's unset operations, so Maxwell1 takes its MMU geometry from Kepler in this driver vintage and Pascal, Volta, Turing and Ampere each override it. So: the same interface, a different implementation.",
+   "note": "Kepler and Maxwell1 use the same two-level, 8-byte-entry, 40-bit V1 page-table format. The 470 UVM's Kepler encoder and the shipped 580 Maxwell encoder have the same PDE/PTE construction, entry width, index widths, page-table depth, page sizes, and VA width. The 470 UVM's architecture chain makes Kepler the root -- GK100 -> GK110 -> GK200 -> GM000 -> GM200 -> GP100 -> GV100 -> TU100 -> GA100 -- and Maxwell1 inherits Kepler's mmu_mode_hal, so the 470 driver itself uses Kepler's implementation for Maxwell1 as well as Kepler. The repository's src/nvidia/src/uvm/mmu_v1.rs is Maxwell1's instance of that shared interface. The memory decision is therefore reuse, with interface [1, 0] matching the Maxwell1 reference interface [1, 0]. This is the repository's page-table format classification; it is not a claim about a separate formal NVIDIA GMMU version number for Kepler.",
    "reference_interface": [
     1,
     0
@@ -91,9 +91,13 @@
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
      "sha256": "303a928eb3f878a9870409bfcb6f1fb2cc8be1ea46eccf5a7fae06a4d9e4dc60"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470PerChipClasses.txt",
+     "sha256": "872e51de8184e8c38031e56e637fce58d9eae9e45908e0f723e4daf75a119603"
     }
    ],
-   "note": "Kepler contributes no per-chip HAL body for the compute domain: the 46 per-chip names the 470 carries are all bus, fifo, flcn, sec, rc, dma, gr, lpwr and memmgr, and none of them is a compute body.  The compute HAL is therefore the common implementation every chip shares, and the repository's existing compute interface serves Kepler with one difference: the class ID.  Kepler's compute class is 0xa0c0 against the Maxwell1 reference's 0xb0c0, and the repository already parameterises the primary class quad per family.  The decision is reuse: the interface is unchanged and the implementation is reused.  The interface version [1, 0] is the repository's current compute interface, the same one the reference uses.",
+   "note": "Kepler contributes no per-chip HAL body for the compute domain: the 46 per-chip names the 470 carries are all bus, fifo, flcn, sec, rc, dma, gr, lpwr and memmgr, and none of them is a compute body.  The compute HAL is therefore the common implementation every chip shares, and the repository's existing compute interface serves Kepler with one difference: the class ID.  The plan's GK208 target uses KEPLER_COMPUTE_B (0xa1c0), while the earlier GK104/GK106/GK107 family uses KEPLER_COMPUTE_A (0xa0c0); the Maxwell1 reference uses 0xb0c0.  The repository already parameterises the primary class quad per supported-chip tuple.  The decision is reuse: the interface is unchanged and the implementation is reused.  The interface version [1, 0] is the repository's current compute interface, the same one the reference uses.",
    "reference_interface": [
     1,
     0
@@ -116,9 +120,13 @@
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
      "sha256": "b73f506756bc74efef3a24a3321d548470c4eb54ae52977cb2684f1da60aaf57"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470PerChipClasses.txt",
+     "sha256": "872e51de8184e8c38031e56e637fce58d9eae9e45908e0f723e4daf75a119603"
     }
    ],
-   "note": "Kepler's graphics domain has per-chip bodies: grWaitIdle_GK104 (_nv025373rm, slot 0xde0) and grWaitIdleForSwMethod_GK104 (_nv025371rm, slot 0xde8), installed by _nv003060rm.  Neither slot is covered by the common map, so the graphics HAL is per-chip in the 470 and a Kepler graphics implementation has to be written against the 470's bodies rather than reused from Maxwell1.  The operation shape remains recognizable, but the plan marks the Kepler implementation as interface revision [2, 0] against the reference's [1, 0]: the decision is changed, with new per-chip implementations.",
+   "note": "Kepler's graphics domain has per-chip bodies: grWaitIdle_GK104 (_nv025373rm, slot 0xde0) and grWaitIdleForSwMethod_GK104 (_nv025371rm, slot 0xde8), installed by _nv003060rm.  Neither slot is covered by the common map, so the graphics HAL is per-chip in the 470 and a Kepler graphics implementation has to be written against the 470's bodies rather than reused from Maxwell1.  The plan's GK208 target also selects KEPLER_B graphics class 0xa197; the earlier GK104 family selects KEPLER_A class 0xa097.  The operation shape remains recognizable, but the plan marks the Kepler implementation as interface revision [2, 0] against the reference's [1, 0]: the decision is changed, with new per-chip implementations.",
    "reference_interface": [
     1,
     0
@@ -170,9 +178,13 @@
     {
      "path": "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
      "sha256": "303a928eb3f878a9870409bfcb6f1fb2cc8be1ea46eccf5a7fae06a4d9e4dc60"
+    },
+    {
+     "path": "analysis/closed-driver-470/evidence/Kepler470PerChipClasses.txt",
+     "sha256": "872e51de8184e8c38031e56e637fce58d9eae9e45908e0f723e4daf75a119603"
     }
    ],
-   "note": "Kepler's display class is 0x9170 and its channel classes are 0xa06f (GPFIFO A) and 0xa16f (GPFIFO B), the latter two confirmed by NVIDIA's own header names KEPLER_CHANNEL_GPFIFO_A/B and the former by the 470 driver's per-chip display-class table.  Kepler contributes no per-chip HAL body for the display domain: the 470 gives Kepler the shared display class and no display body of its own, so the display HAL is the common implementation every chip shares and the repository's existing display interface serves Kepler unchanged.  The decision is reuse, with the repository's current display interface [1, 0], the same one the reference uses.",
+   "note": "The plan's GK208 target selects DISP022X: display class 0x9270, base channel 0x927c, and core channel 0x927d.  The earlier GK104 family selects DISP021X: display 0x9170, base 0x917c, and core 0x917d.  NVIDIA's published EVO class table makes that per-chip split explicit, and the 470 module carries both layouts.  GK208's GPFIFO class is 0xa06f; GK110 uses 0xa16f.  Kepler contributes no per-chip HAL body for the display domain: the 470 gives Kepler the shared display implementation and no display body of its own, so the repository's existing display interface serves Kepler unchanged.  The decision is reuse, with the repository's current display interface [1, 0], the same one the reference uses.",
    "reference_interface": [
     1,
     0

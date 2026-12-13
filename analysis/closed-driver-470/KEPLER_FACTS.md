@@ -134,7 +134,7 @@ rows are:
 |---|---|---|
 | `0x0e` | 4, 6, 7 | GK100 (Kepler) |
 | `0x0f` | 0, 1, 2 | GK110 (Kepler) |
-| **`0x10`** | **8, 6** | **GK208 / GK104 (Kepler)** |
+| **`0x10`** | **8, 6** | **GK208 / GK208B (Kepler)** |
 | `0x11` | 7, 8 | GM107, GM108 (Maxwell1) |
 | `0x12` | 0, 4, 6 | GM20x (Maxwell2) |
 | `0x13` | 0, 2, 4, 6, 7, 8 | GP10x (Pascal) |
@@ -303,24 +303,39 @@ already calls `0xa16f` **KEPLER_CHANNEL_GPFIFO_B** for 580's Maxwell1, and the
 the Kepler-era channel class IDs, still carried by the 580 driver because
 Maxwell inherited them.
 
-### 2.4 The Kepler class quad, and where each value comes from
+### 2.4 The per-chip Kepler class sets
 
-The Kepler classes are confirmed by three independent readings:
+Kepler does not have one class quad for every chip.  The 470 supported-chip
+tuple selects the A or B class set, with one deliberate exception: GK208B
+and GK208 use the B compute and graphics classes but retain the A channel
+class.
 
-| Role | Class ID | Independent sources |
-|---|---|---|
-| compute | `0xa0c0` | `_nv020953rm`, `_nv025566rm`, `_nv038176rm` (kernel module immediates) |
-| graphics | `0xa097` | `_nv011384rm`, `_nv023851rm`, `_nv025566rm`, `_nv038176rm` |
-| channel | `0xa06f` | `host_table` entry (UVM), `_nv000076rm`, `_nv035877rm`, `_nv037228rm` |
-| channel (GPFIFO B) | `0xa16f` | `host_table` entry (UVM), `uvm_hal_kepler_host_wait_for_idle_a16f` |
-| copy | `0xa0b5` | `ce_table` entry (UVM), `_nv008841rm`, `_nv011356rm`, `_nv020953rm` |
+| Class set | Chips | compute | graphics | channel | copy |
+|---|---|---|---|---|---|
+| A | GK104/GK106/GK107 | `0xa0c0` | `0xa097` | `0xa06f` | `0xa0b5` |
+| B | GK110/GK110B | `0xa1c0` | `0xa197` | `0xa16f` | `0xa0b5` |
+| B with A channel | GK208B/GK208 | `0xa1c0` | `0xa197` | `0xa06f` | `0xa0b5` |
 
-The UVM and the kernel module agree, and the UVM additionally names the class
-in the symbol itself (`uvm_hal_kepler_host_wait_for_idle_a06f`).
+The 470 tuple table identifies the earlier family as architecture `0x0e`
+with implementations 4/6/7, GK110/GK110B as architecture `0x0f` with
+implementations 0/1/2, and GK208B/GK208 as architecture `0x10` with
+implementations 6/8.  NVIDIA's
+published 3D table assigns `KEPLER_A` (`0xa097`) to GK104/GK106/GK107 and
+`KEPLER_B` (`0xa197`) to GK110/GK208.  The local Nouveau sources independently
+select compute A for GK104, compute B for GK110/GK208, channel A for
+GK104/GK208B/GK208, and channel B for GK110.
 
-**NVIDIA's own 470 headers confirm two of them by name.**  The `.run`'s
-`kernel/nvidia-uvm/` carries one header per RM class, and the Kepler ones are
-named after the family:
+The complete source excerpts, digests, URLs, and proprietary 470
+cross-checks are recorded in
+`evidence/Kepler470PerChipClasses.txt`.  The proprietary module itself
+contains all of the IDs: the A0 class scan is
+`evidence/Kepler470KernelClassIdA0.txt`; the A1 channel/compute entries are in
+`evidence/Kepler470ClassTable.txt`; and the `0xa197` graphics comparison is
+in `evidence/Kepler470Instr011384rm.txt`.
+
+**NVIDIA's own 470 headers confirm the channel and copy names.**  The
+`.run`'s `kernel/nvidia-uvm/` carries one header per RM class, and the
+Kepler ones are named after the family:
 
 | Header | Definition |
 |---|---|
@@ -328,10 +343,9 @@ named after the family:
 | `cla16f.h` | `#define KEPLER_CHANNEL_GPFIFO_B (0x0000A16F)` |
 | `cla0b5.h` | `#define KEPLER_DMA_COPY_A (0x0000A0B5)` |
 
-So the channel and copy class IDs derived from the binary are the ones NVIDIA
-itself calls `KEPLER_*`, which settles the family assignment independently of
-the role-byte argument.  (The compute, 3D, NVDEC and NVENC classes are not
-among the UVM's headers, because the UVM does not use them.)
+The UVM additionally names channel A in the symbol
+`uvm_hal_kepler_host_wait_for_idle_a06f` and channel B in
+`uvm_hal_kepler_host_wait_for_idle_a16f`.
 
 ### 2.4a The class-ID inheritance chains, from NVIDIA's own source
 
@@ -392,14 +406,20 @@ The compare chain in `_nv028841rm` is `0x9470` -> 2, `0x9770` -> 4,
 `0x9870` -> 5, `0x9570` -> 3, `0x9170` -> 0, `0x9270` -> 1, which matches the
 table exactly. The table's own class-ID column is one slot *ahead* of the
 compare chain's index for the first entry (`0x9170` is at index 0 but appears
-in the table word at index 1), so the row that selects Kepler's display
-configuration is the one whose class column reads `0x9170`.
+in the table word at index 1).  The rows whose class columns read `0x9170`
+and `0x9270` are the two Kepler display configurations; the later rows are
+the Maxwell/Pascal EVO layouts.
 
-**Kepler's display class is `0x9170`**, the lowest of the six, matching the
-generations in order: Kepler `0x9170`, then the EVO families `0x9270`
-(Maxwell1), `0x9470` (Maxwell2), `0x9570` (Pascal), `0x9770`, `0x9870`.
+**Kepler has two per-chip display layouts.**  NVIDIA's published EVO
+class table assigns DISP021X (`0x9170`, base `0x917c`, core `0x917d`) to
+GK104/GK106/GK107 and DISP022X (`0x9270`, base `0x927c`, core `0x927d`) to
+GK110/GK208B/GK208.  The cursor, overlay-immediate, and overlay classes remain
+`0x917a`, `0x917b`, and `0x917e` in both.  The local Nouveau sources and the
+470 module independently carry both layouts; see
+`evidence/Kepler470PerChipClasses.txt` and
+`evidence/Kepler470KernelDisplayRoles.txt`.
 
-The 580 driver carries the same six display classes and the same ordering
+The 580 driver carries the same display-class namespace
 (`src/nvidia/src/gpu/display.rs`: Maxwell1 `0x9470`, Maxwell2 `0x9570`,
 Pascal `0x9870`, and `0x9770` for the GB20x Tegra variant), which is another
 confirmation that the class-ID namespace is shared across generations.
@@ -724,8 +744,10 @@ cannot carry the 580's slot numbering over.
 > and the UVM, but not `resman`, so the 42 Kepler HAL bodies and the RM
 > control table remain binary-only.
 
-The 470 UVM module carries a **dedicated Kepler page-table implementation**, with
-Pascal-shaped but distinct function names:
+The 470 UVM module carries a **dedicated Kepler-named page-table
+implementation**.  Its geometry and entry encoding are the same as the
+repository's Maxwell1 MMU V1 implementation; the distinct function names do
+not denote a distinct format:
 
 ```
 entry_offset_kepler        entry_size_kepler
@@ -743,7 +765,7 @@ page_sizes_kepler_64       page_sizes_kepler_128
 |---|---|---|
 | `entry_size_kepler(depth)` | `8` | **8 bytes per page-table entry** (`depth < 2`) |
 | `num_va_bits_kepler()` | `40` | **40-bit VA** |
-| `page_table_depth_kepler(page_size)` | `1` | **1** level |
+| `page_table_depth_kepler(page_size)` | `1` | leaf depth **1**; two levels: depth 0 PDE + depth 1 PTE |
 | `page_sizes_kepler_64()` | `64K \| 4K` | 64 KiB big pages plus 4 KiB |
 | `page_sizes_kepler_128()` | `128K \| 4K` | 128 KiB big pages plus 4 KiB |
 | `index_bits_kepler_64(depth, page_size)` | depth 0 → **14**; depth 1 → **14** (4 KiB) / **10** (64 KiB) | |
@@ -764,18 +786,23 @@ index_bits_kepler_128:  depth == 0 ? 13 : (page_size == 4K ? 15 : 10)
 which is exactly the source.  The entry size, VA width, depth and page-size
 sets of the earlier reading were correct.
 
-So Kepler is a **new page-table format**, not Maxwell's "MMU v1": 8-byte entries (the
-project's Ver1 uses 8-byte PDB/PTD entries too, but with a different level structure and
-no 64/128 KiB big-page variants), and it supports 64 KiB and 128 KiB pages with 10 and 14
-index bits respectively.
+Kepler therefore uses the **same page-table format as Maxwell1's MMU
+V1**: two levels (depth 0 PDE, depth 1 PTE), 8-byte entries, and a 40-bit
+VA.  The 64 KiB index widths are 14/14/10 and the 128 KiB widths are
+13/15/10 in both; both support 64 KiB and 128 KiB big pages plus 4 KiB
+pages.  The shipped 580 Maxwell C encoder and the repository's
+`src/nvidia/src/uvm/mmu_v1.rs` have the same PDE/PTE construction as the
+470 Kepler encoder.
 
-Its VA width, however, is the same as Maxwell's: `num_va_bits_kepler` = 0x28 = **40
-bits**, which is why `bus_gart_info` treats `MmuFormat::Ver0` like `Ver1` when it shifts
-the maximum GMMU VA size right by 20.
+The 470 UVM's architecture chain independently proves the sharing:
+Kepler is the root, and Maxwell1 inherits Kepler's `mmu_mode_hal`.  Thus in
+this driver vintage Maxwell1 and Kepler literally use the same UVM MMU
+implementation.
 
-`MmuFormat` in `src/nvidia/src/gpu/chip_arch.rs` currently has Ver1/Ver2/Ver3 and its
-`match` is exhaustive, so a Kepler arm has to be added. The evidence says Kepler needs
-its own variant, not a reuse of Ver1.
+Accordingly, Kepler's repository format tag is `MmuFormat::Ver1`, the same
+as Maxwell1's.  This is the repository's page-table format classification;
+it is not a claim about a separate formal NVIDIA GMMU version number for
+Kepler.
 
 ### 4.1 The Kepler page-table entry format
 
@@ -833,12 +860,11 @@ index_bits  num_va_bits  allocation_size  page_table_depth  page_sizes
 
 Kepler fills it twice -- once for 64 KiB big pages and once for 128 KiB --
 and the generic walk in `uvm_mmu.c` uses it.  The repository's
-`src/nvidia/src/uvm/mmu_v1.rs` is Maxwell1's instance of the same interface,
-so **Kepler's MMU is the same interface with a different implementation**:
-one level and 8-byte entries (one entry packs the big and small halves),
-against Maxwell1's two levels and 16-byte entries.  The index bit counts are
-the same numbers (14/13 at the top, 14/15 and 10 below), the VA is 40 bits
-in both, and both support 64 KiB and 128 KiB big pages.
+`src/nvidia/src/uvm/mmu_v1.rs` is Maxwell1's instance of the same interface.
+The two implementations agree on the complete format: two levels (depth 0
+PDE, depth 1 PTE), 8-byte entries (one entry packs the big and small
+halves), the same index bit counts (14/13 at the top, 14/15 and 10 below), a
+40-bit VA, and the same 64 KiB / 128 KiB big-page variants.
 
 **And the 470 UVM's architecture chain makes Kepler the root.**  The chain is
 a *parent* chain -- `ops_init_from_parent` copies each architecture's unset
@@ -884,10 +910,11 @@ architectural difference is Kepler's extra `+0x4c98` property and the
 variants. Pascal then diverges: it adds `+0x4cc4`, `+0x4cc8` and `+0x4cb4`,
 and sets `+0x4cb0` from `uvm_force_prefetch_fault_support`.
 
-That is the same structural split the project already encodes as
-`MmuFormat::Ver1` (Maxwell) / `Ver2` (Pascal and later), with Kepler needing
-its own variant because it has the big-page support Maxwell lacks but not
-Pascal's five-level 49-bit VA.
+Those architecture-property differences do not change the page-table
+format.  The repository's `MmuFormat::Ver1` covers the shared Kepler/Maxwell
+format, while Pascal and later use `Ver2`; the UVM source comparison and
+the 470 inheritance chain establish that split without assigning Kepler a
+separate format tag.
 
 ## 5. The kernel module only carries UVM stubs
 
@@ -1094,11 +1121,13 @@ per-chip directories come from `linux-firmware`, not from the installer.
   the project's `tools/build_parity_ledger.py` reports 2,107 controls for
   580; 470 will differ, and the 470 module's control names are the source.
 - The **page-table interface** is no longer open: section 4.1a settles it.
-  Kepler uses the same per-architecture MMU vtable as Maxwell1 -- the one the
-  repository's `src/nvidia/src/uvm/mmu_v1.rs` already implements -- with
-  Kepler's own geometry.  The plan's `memory` domain is therefore recorded
-  as `changed` with interface version `[0, 0]` (the repository's `MmuFormat`
-  Ver0) against the reference's `[1, 0]` (Ver1).
+  Kepler and Maxwell1 use the same two-level, 8-byte-entry, 40-bit V1
+  page-table format and the same PDE/PTE construction.  The 470 UVM's
+  architecture chain makes Maxwell1 inherit Kepler's MMU implementation.
+  The plan's `memory` domain is therefore recorded as `reuse`, with
+  interface `[1, 0]` matching the Maxwell1 reference interface `[1, 0]`.
+  This is the repository's format classification, not a separate formal
+  NVIDIA GMMU version-number claim for Kepler.
 - The **interconnect** is no longer open either.  Kepler has no link, and
   neither does the reference chip: the link was introduced with the Pascal
   Tesla P100, the 470's architecture ladder puts Kepler three generations
@@ -1126,13 +1155,12 @@ per-chip directories come from `linux-firmware`, not from the installer.
   | `interrupt_reset` | `changed` | four `rc` watchdog bodies are per-chip |
 
   The plan is therefore **complete**: `planning_complete` is true and
-  upstream's checker reports three `reuse`, seven `changed`, one `absent`
-  and no `unknown` domains.  The interface version convention is recorded in
+  upstream's checker reports four `reuse`, six `changed`, one `absent` and
+  no `unknown` domains.  The interface version convention is recorded in
   the plan's builder: `[1, 0]` is the repository's current component
-  interface, `[2, 0]` the revision Kepler requires, and the memory domain
-  uses the repository's own `MmuFormat` generation pair (Ver0 for Kepler,
-  Ver1 for the Maxwell1 reference), because there the page-table format
-  *is* the interface.
+  interface and `[2, 0]` is the revision required by the changed domains.
+  The memory domain uses `[1, 0]` for both Kepler and the Maxwell1
+  reference because they share the repository's MMU V1 page-table interface.
 
   What a decision is not is a support claim: upstream's own document says so
   ("A decision is unknown, reuse, changed, new or absent; it is not a
@@ -1163,6 +1191,18 @@ analyzeHeadless analysis/closed-driver-470/projects/kepler470 kepler470 \
 
 python3 analysis/closed-driver-470/tools/kepler_rea.py \
     --project analysis/closed-driver-470/projects/kepler470
+```
+
+The shared MMU V1 evidence and its generation plan are reproducible with:
+
+```sh
+python3 analysis/closed-driver-470/tools/compare_kepler_mmu_geometry.py \
+    --uvm-src <470 kernel/nvidia-uvm dir> \
+    --repo "$PWD" \
+    --out analysis/closed-driver-470/evidence/Kepler470MmuGeometry.txt
+python3 analysis/closed-driver-470/tools/build_kepler_plan.py \
+    --out analysis/generation-review/kepler-gk208-plan.json
+python3 analysis/closed-driver-470/tools/verify_kepler_claims.py
 ```
 
 The Ghidra project and the two `.ko` files are build products and are not committed;

@@ -754,9 +754,10 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         };
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         let arch_id = (boot0 >> 20) & 0x1ff;
-        let boot42_impl = (boot0 >> 20) & 0xf;
+        let boot42_arch = (arch_id & 0x1f0) >> 4;
+        let boot42_impl = arch_id & 0xf;
         let family = arch_family_from_boot0(boot0);
-        let prof = DisplayProfile::for_chip(family, boot42_impl);
+        let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
         let is_turing_plus = matches!(
             family,
             ArchFamily::Turing

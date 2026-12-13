@@ -10,17 +10,16 @@ unknown/reuse/changed/new/absent, a rationale, and evidence references
 Upstream's guidance is explicit: "The initial plan exits nonzero on check
 because all eleven core domains are unknown. Keep it that way until evidence
 exists."  Every domain now has evidence for a decision, so the plan is
-complete: three `reuse`, seven `changed`, one `absent`, no `unknown`.
+complete: four `reuse`, six `changed`, one `absent`, no `unknown`.
 
-The *memory* domain uses the same per-architecture MMU interface as Maxwell1
-with a different implementation, so it is `changed`, with the interface
-versions the repository's own `MmuFormat` generation carries (Ver0 for
-Kepler, Ver1 for the Maxwell1 reference).  The *interconnect* domain is
-`absent`: Kepler has no link, and neither does the reference chip.  The
-other nine follow from the HAL recovery: Kepler contributes no per-chip body
-for compute, media or display, so those are `reuse`; and it contributes
-per-chip bodies for the scheduler, graphics, copy, power and thermal,
-firmware and interrupt and reset, so those are `changed`.
+The *memory* domain reuses Maxwell1's shared MMU V1 page-table interface:
+Kepler and Maxwell1 have the same two-level, 8-byte-entry, 40-bit format.
+The *interconnect* domain is `absent`: Kepler has no link, and neither does
+the reference chip.  The other nine follow from the HAL recovery: Kepler
+contributes no per-chip body for compute, media or display, so those are
+`reuse`; and it contributes per-chip bodies for the scheduler, graphics,
+copy, power and thermal, firmware and interrupt and reset, so those are
+`changed`.
 
 A decision is not a support claim: upstream's document says so, and the
 plan's own scope line says the same.  Nothing here admits a Kepler card.
@@ -45,19 +44,17 @@ REFERENCE = "11:7"
 TARGET = "10:8"
 
 # The domains whose decision the evidence now supports, and the interface
-# version each one carries.  The interface version is the repository's own
-# `MmuFormat` generation for the memory domain: Ver0 for Kepler, Ver1 for
-# Maxwell1, which is the reference chip.  A `changed` decision needs an
-# exact [major, minor] interface version; the checker verifies the format and
-# that a `reuse` decision's reference interface matches.
+# version each one carries.  A `changed` decision needs an exact
+# [major, minor] interface version; the checker verifies the format and that
+# a `reuse` decision's reference interface matches.
 # The interface version convention this plan uses.  [1, 0] is the
 # repository's current component interface for the domain; [2, 0] is the
-# revision Kepler requires; [0, 0] is the memory domain's own version line,
-# the repository's `MmuFormat` generation (Ver0 for Kepler, Ver1 for the
-# Maxwell1 reference), because there the page-table format *is* the
-# interface.  The checker verifies the shape and that a `reuse` decision's
-# reference interface matches; it cannot check that a caller-assigned version
-# is the right one, so each note says what the version means.
+# revision Kepler requires.  The memory domain uses [1, 0] for both Kepler
+# and the Maxwell1 reference because they share the repository's MMU V1
+# page-table interface.  The checker verifies the shape and that a `reuse`
+# decision's reference interface matches; it cannot check that a
+# caller-assigned version is the right one, so each note says what the version
+# means.
 CURRENT = [1, 0]
 REVISED = [2, 0]
 
@@ -79,13 +76,8 @@ def reuse():
 
 
 DOMAIN_DECISIONS = {
-    # The page-table format differs, and the repository versions that
-    # interface itself: MmuFormat Ver0 for Kepler, Ver1 for Maxwell1.
-    "memory": {
-        "decision": "changed",
-        "interface": [0, 0],
-        "reference_interface": [1, 0],
-    },
+    # Kepler and Maxwell1 share the repository's MMU V1 page-table interface.
+    "memory": reuse(),
     "scheduler": changed(),
     "graphics": changed(),
     "copy": changed(),
@@ -106,22 +98,20 @@ DOMAIN_DECISIONS = {
 # Per-domain notes and the committed evidence that backs them.
 DOMAIN_EVIDENCE = {
     "memory": (
-        "Kepler has its own MMU geometry, not Maxwell1's MMU v1: 8-byte "
-        "entries, one level, a 40-bit VA, and 64 KiB / 128 KiB big pages "
-        "(index_bits_kepler_64 = 14/14/10, index_bits_kepler_128 = "
-        "13/15/10). Carried in the code as MmuFormat::Ver0. The decision is "
-        "changed: the interface is the same one the repository already "
-        "implements. The 470 UVM carries the per-architecture MMU as the "
-        "uvm_mmu_mode_hal_struct vtable, with fourteen operations, and "
-        "Kepler fills it twice (64 KiB and 128 KiB big pages); the "
-        "repository's src/nvidia/src/uvm/mmu_v1.rs is Maxwell1's instance of "
-        "that same interface. The 470 UVM's architecture chain makes Kepler "
-        "the root -- GK100 -> GK110 -> GK200 -> GM000 -> GM200 -> GP100 -> "
-        "GV100 -> TU100 -> GA100 -- with each architecture inheriting its "
-        "parent's unset operations, so Maxwell1 takes its MMU geometry from "
-        "Kepler in this driver vintage and Pascal, Volta, Turing and Ampere "
-        "each override it. So: the same interface, a different "
-        "implementation.",
+        "Kepler and Maxwell1 use the same two-level, 8-byte-entry, 40-bit V1 "
+        "page-table format. The 470 UVM's Kepler encoder and the shipped 580 "
+        "Maxwell encoder have the same PDE/PTE construction, entry width, "
+        "index widths, page-table depth, page sizes, and VA width. The 470 "
+        "UVM's architecture chain makes Kepler the root -- GK100 -> GK110 -> "
+        "GK200 -> GM000 -> GM200 -> GP100 -> GV100 -> TU100 -> GA100 -- and "
+        "Maxwell1 inherits Kepler's mmu_mode_hal, so the 470 driver itself "
+        "uses Kepler's implementation for Maxwell1 as well as Kepler. The "
+        "repository's src/nvidia/src/uvm/mmu_v1.rs is Maxwell1's instance "
+        "of that shared interface. The memory decision is therefore reuse, "
+        "with interface [1, 0] matching the Maxwell1 reference interface "
+        "[1, 0]. This is the repository's page-table format classification; "
+        "it is not a claim about a separate formal NVIDIA GMMU version number "
+        "for Kepler.",
         [
             "analysis/closed-driver-470/evidence/Kepler470UvmKeplerGeometry.txt",
             "analysis/closed-driver-470/evidence/Kepler470UvmKeplerPageTables.txt",
@@ -145,13 +135,18 @@ DOMAIN_EVIDENCE = {
         "dma, gr, lpwr and memmgr, and none of them is a compute body.  The "
         "compute HAL is therefore the common implementation every chip "
         "shares, and the repository's existing compute interface serves "
-        "Kepler with one difference: the class ID.  Kepler's compute class is "
-        "0xa0c0 against the Maxwell1 reference's 0xb0c0, and the repository "
-        "already parameterises the primary class quad per family.  The "
-        "decision is reuse: the interface is unchanged and the implementation "
-        "is reused.  The interface version [1, 0] is the repository's current "
-        "compute interface, the same one the reference uses.",
-        ["analysis/closed-driver-470/evidence/Kepler470HalBodies.txt"],
+        "Kepler with one difference: the class ID.  The plan's GK208 target "
+        "uses KEPLER_COMPUTE_B (0xa1c0), while the earlier GK104/GK106/GK107 family "
+        "uses KEPLER_COMPUTE_A (0xa0c0); the Maxwell1 reference uses "
+        "0xb0c0.  The repository already parameterises the primary class quad "
+        "per supported-chip tuple.  The decision is reuse: the "
+        "interface is unchanged and the implementation is reused.  The "
+        "interface version [1, 0] is the repository's current compute "
+        "interface, the same one the reference uses.",
+        [
+            "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+            "analysis/closed-driver-470/evidence/Kepler470PerChipClasses.txt",
+        ],
     ),
     "graphics": (
         "Kepler's graphics domain has per-chip bodies: grWaitIdle_GK104 "
@@ -159,13 +154,16 @@ DOMAIN_EVIDENCE = {
         "(_nv025371rm, slot 0xde8), installed by _nv003060rm.  Neither slot "
         "is covered by the common map, so the graphics HAL is per-chip in the "
         "470 and a Kepler graphics implementation has to be written against "
-        "the 470's bodies rather than reused from Maxwell1.  The operation "
+        "the 470's bodies rather than reused from Maxwell1.  The plan's GK208 "
+        "target also selects KEPLER_B graphics class 0xa197; the earlier "
+        "GK104 family selects KEPLER_A class 0xa097.  The operation "
         "shape remains recognizable, but the plan marks the Kepler "
         "implementation as interface revision [2, 0] against the reference's "
         "[1, 0]: the decision is changed, with new per-chip implementations.",
         [
             "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+            "analysis/closed-driver-470/evidence/Kepler470PerChipClasses.txt",
         ],
     ),
     "media": (
@@ -183,20 +181,22 @@ DOMAIN_EVIDENCE = {
         ],
     ),
     "display": (
-        "Kepler's display class is 0x9170 and its channel classes are 0xa06f "
-        "(GPFIFO A) and 0xa16f (GPFIFO B), the latter two confirmed by "
-        "NVIDIA's own header names KEPLER_CHANNEL_GPFIFO_A/B and the former "
-        "by the 470 driver's per-chip display-class table.  Kepler "
-        "contributes no per-chip HAL body for the display domain: the 470 "
-        "gives Kepler the shared display class and no display body of its "
-        "own, so the display HAL is the common implementation every chip "
-        "shares and the repository's existing display interface serves Kepler "
-        "unchanged.  The decision is reuse, with the repository's current "
-        "display interface [1, 0], the same one the reference uses.",
+        "The plan's GK208 target selects DISP022X: display class 0x9270, base "
+        "channel 0x927c, and core channel 0x927d.  The earlier GK104 family "
+        "selects DISP021X: display 0x9170, base 0x917c, and core 0x917d.  "
+        "NVIDIA's published EVO class table makes that per-chip split "
+        "explicit, and the 470 module carries both layouts.  GK208's GPFIFO "
+        "class is 0xa06f; GK110 uses 0xa16f.  Kepler contributes no per-chip "
+        "HAL body for the display domain: the 470 gives Kepler the shared "
+        "display implementation and no display body of its own, so the "
+        "repository's existing display interface serves Kepler unchanged.  "
+        "The decision is reuse, with the repository's current display "
+        "interface [1, 0], the same one the reference uses.",
         [
             "analysis/closed-driver-470/evidence/Kepler470DisplayClassIndexTable.txt",
             "analysis/closed-driver-470/evidence/Kepler470UvmHalTables.txt",
             "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
+            "analysis/closed-driver-470/evidence/Kepler470PerChipClasses.txt",
         ],
     ),
     "firmware": (

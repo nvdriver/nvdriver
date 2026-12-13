@@ -71,7 +71,18 @@ reboot. Plan the switch accordingly.
 
 ### Verification
 
+Build the correctness probe and the exact shader path it reads before running
+it. From this `nvdriver` repository checkout:
+
 ```sh
+cd analysis/closed-driver-470
+
+glslangValidator -V probes/probe.comp -o /tmp/probe.spv
+gcc -O2 -o /tmp/execprobe probes/execprobe.c -lvulkan -ldl
+
+# Run from /tmp so the command below is independent of the checkout layout.
+cd /tmp
+
 # NVK enumerates the card
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json vulkaninfo --summary
 #   deviceName = GeForce GTX 770 (NVK GK104)
@@ -79,7 +90,7 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json vulkaninfo --summary
 
 # and computes correctly
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json \
-    ./execprobe 0x10de 0x1184 12
+    /tmp/execprobe 0x10de 0x1184 12
 #   12/12 correct
 ```
 

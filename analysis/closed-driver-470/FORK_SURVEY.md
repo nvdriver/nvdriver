@@ -74,6 +74,11 @@ the 580's Maxwell1 `0x11`.
 Both encodings agree, because the boot0 architecture field is the same value
 scaled: boot0 `0x100` = boot42 `0x10`.
 
+One chip name in the quoted fork report is wrong: local Nouveau's chipset
+table maps boot0 chipset `0x106` to **GK208B**, not GK106.  The tuple itself,
+`(0x10, 0x06)`, is correct; `evidence/Kepler470PerChipClasses.txt` records the
+corrected per-chip class mapping.
+
 ## What this changes for the plan
 
 1. **The admission path is not a new mechanism.**  It is the existing

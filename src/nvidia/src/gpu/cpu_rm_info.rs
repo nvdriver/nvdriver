@@ -86,7 +86,7 @@ pub const fn bus_gart_info(index: u32, family: Option<ArchFamily>) -> Option<u32
         // `_nv029319rm` shifts the maximum GMMU VA size right by 20 for a
         // 40-bit VA.  Kepler is 40-bit (`num_va_bits_kepler` = 0x28 in the
         // 470.256.02 UVM), the same width as Maxwell's.
-        MmuFormat::Ver0 | MmuFormat::Ver1 => 40,
+        MmuFormat::Ver1 => 40,
         MmuFormat::Ver2 => 49,
         MmuFormat::Ver3 => 57,
     };
