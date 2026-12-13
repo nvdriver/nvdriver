@@ -62,9 +62,27 @@ const EMPTY: Node = Node {
     red: false,
 };
 
+/// What a slot is doing.
+///
+/// The links alone cannot say it: a live single-node tree (black root, no children, no list
+/// neighbours) is byte-for-byte the same `Node` as a reserved slot, so inferring "reserved" from
+/// the links let `release_slot` overwrite a live node. The state is tracked beside the nodes
+/// instead of derived from them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// On the free list.
+    Free,
+    /// Taken by [`RbTree::reserve`]: not in the tree and not on the free list.
+    Reserved,
+    /// In the tree.
+    Live,
+}
+
 /// A red-black tree of unique `u64` keys with O(1) ordered iteration.
 pub struct RbTree<const N: usize> {
     nodes: [Node; N],
+    /// What each slot is doing; see [`Slot`].
+    state: [Slot; N],
     /// Head of the free list, threaded through [`Node::left`] of released nodes.
     free: u32,
     root: u32,
@@ -92,6 +110,7 @@ impl<const N: usize> RbTree<N> {
         }
         Self {
             nodes,
+            state: [Slot::Free; N],
             free: if N == 0 { NIL } else { 0 },
             root: NIL,
             first: NIL,
@@ -194,30 +213,36 @@ impl<const N: usize> RbTree<N> {
     }
 
     /// Insert `key` in a slot obtained from [`Self::reserve`].
+    ///
+    /// The slot must be one this tree handed out. An index carries no owner, so what is checked is
+    /// this tree's slot of that number: a `Free` or `Live` one is refused rather than overwritten,
+    /// and a slot number from another tree names whatever this tree's slot is doing. A duplicate
+    /// key leaves the slot reserved, so the caller can key it differently or release it.
     pub fn insert_with_slot(&mut self, slot: u32, key: u64) -> Result<(), InsertError> {
-        debug_assert!(self.is_reserved(slot), "slot is not a reserved node");
+        if !self.is_reserved(slot) {
+            return Err(InsertError::InUse);
+        }
         let parent = self.search_parent(key)?;
         self.link_new(slot, parent, key);
         Ok(())
     }
 
     /// Return a reserved slot to the free list without inserting it.
-    pub fn release_slot(&mut self, slot: u32) {
-        debug_assert!(self.is_reserved(slot), "slot is not a reserved node");
+    ///
+    /// Returns false, without touching the tree or the free list, unless this tree holds `slot`
+    /// reserved. As with [`Self::insert_with_slot`], the check is on this tree's slot of that
+    /// number and cannot tell one tree's reservation from another's.
+    pub fn release_slot(&mut self, slot: u32) -> bool {
+        if !self.is_reserved(slot) {
+            return false;
+        }
         self.release(slot);
+        true
     }
 
-    /// True for a slot that is neither in the tree nor in the free list.
+    /// True for a slot taken by [`Self::reserve`] and not yet linked or released.
     fn is_reserved(&self, slot: u32) -> bool {
-        (slot as usize) < N && {
-            let node = &self.nodes[slot as usize];
-            node.left == NIL
-                && node.right == NIL
-                && node.parent == NIL
-                && node.next == NIL
-                && node.prev == NIL
-                && !node.red
-        }
+        (slot as usize) < N && self.state[slot as usize] == Slot::Reserved
     }
 
     /// Where `key` belongs, or [`InsertError::InUse`] if it is already there.
@@ -246,6 +271,7 @@ impl<const N: usize> RbTree<N> {
             red: true,
             ..EMPTY
         };
+        self.state[z as usize] = Slot::Live;
 
         if parent == NIL {
             // Empty tree: the new node is the root and the whole list.
@@ -272,7 +298,15 @@ impl<const N: usize> RbTree<N> {
     }
 
     /// Remove `index` from the tree and release its slot (`uvm_rb_tree_remove`).
+    ///
+    /// `index` must be a live node, as for [`Self::key`]: a reserved or released slot has no
+    /// links, so removing one would transplant nothing over the root, unlink it from a list it is
+    /// not on and decrement the count, leaving the live nodes unreachable.
     pub fn remove(&mut self, index: u32) {
+        assert!(
+            self.is_live(index),
+            "remove of a slot that is not a live node"
+        );
         let left = self.nodes[index as usize].left;
         let right = self.nodes[index as usize].right;
         // `y` is the node the fixup starts from: the removed node itself, or the successor that
@@ -337,6 +371,7 @@ impl<const N: usize> RbTree<N> {
         }
         self.free = self.nodes[index as usize].left;
         self.nodes[index as usize] = EMPTY;
+        self.state[index as usize] = Slot::Reserved;
         Some(index)
     }
 
@@ -347,6 +382,7 @@ impl<const N: usize> RbTree<N> {
             ..EMPTY
         };
         self.free = index;
+        self.state[index as usize] = Slot::Free;
     }
 
     fn link_before(&mut self, index: u32, anchor: u32) {
@@ -836,6 +872,30 @@ mod tests {
         check(&tree);
         let keys: Vec<u64> = tree.iter().map(|i| tree.key(i)).collect();
         assert_eq!(keys, [7, 9]);
+    }
+
+    #[test]
+    fn a_live_singleton_cannot_be_released_as_a_reservation() {
+        // A black root with no children has the same links as a reserved slot, so a link-based
+        // check accepted it and `release_slot` overwrote the live node while `len` stayed 1.
+        let mut tree = RbTree::<1>::new();
+        let live = tree.insert(7).expect("one key fits");
+        assert!(!tree.release_slot(live));
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree.find(7), Some(live));
+        assert_eq!(tree.first(), Some(live));
+    }
+
+    #[test]
+    fn a_duplicate_keeps_the_reservation_usable() {
+        let mut tree = RbTree::<2>::new();
+        tree.insert(7).unwrap();
+        let slot = tree.reserve().expect("one slot left");
+        assert_eq!(tree.insert_with_slot(slot, 7), Err(InsertError::InUse));
+        // Still reserved, so it can take a different key; the refusal did not link it.
+        assert_eq!(tree.insert_with_slot(slot, 9), Ok(()));
+        assert_eq!(tree.find(9), Some(slot));
+        assert_eq!(tree.len(), 2);
     }
 
     #[test]

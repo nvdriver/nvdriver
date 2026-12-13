@@ -169,8 +169,10 @@ impl<const N: usize> RangeTree<N> {
     }
 
     /// Return a reserved node to the free list without adding a range.
-    pub fn release_slot(&mut self, slot: u32) {
-        self.tree.release_slot(slot);
+    ///
+    /// False if `slot` was not reserved, in which case nothing changes.
+    pub fn release_slot(&mut self, slot: u32) -> bool {
+        self.tree.release_slot(slot)
     }
 
     /// Add `[start, end]` in a slot obtained from [`Self::reserve`] (`uvm_range_tree_add`).
@@ -337,8 +339,11 @@ impl<const N: usize> RangeTree<N> {
         }
     }
 
-    /// Previous node before `index` while it still intersects the start of the window
+    /// Previous node before `index` while its **start** is inside the window
     /// (`uvm_range_tree_iter_prev`).
+    ///
+    /// Stock tests `prev->start >= start`, not the predecessor's end: a range that starts below the
+    /// window but extends into it ends the iteration. That is stock's contract, reproduced here.
     pub fn iter_prev(&self, index: u32, start: u64) -> Option<u32> {
         let prev = self.tree.prev(index)?;
         if self.bounds[prev as usize].start >= start {

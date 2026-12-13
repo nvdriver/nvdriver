@@ -23,13 +23,17 @@
 //! `uvm_range_allocator.c` is byte-identical in 580.178.04 and 620.73.04 (`cmp`), so this is one 580
 //! behaviour with no `DriverProfile` gate.
 //!
-//! Deviations, both at the allocator boundary: the node the stock allocation pre-allocates with
+//! Deviations, all at the allocator boundary: the node the stock allocation pre-allocates with
 //! `uvm_kvmalloc` is a slot reserved from the fixed arena here, so exhaustion of that arena is
-//! [`AllocError::NoMemory`] where stock would only see a `kvmalloc` failure; and the `UVM_ASSERT`s
-//! of the stock source become `debug_assert!`s or typed errors, since they state caller contracts.
-//! All locking is up to the caller here, as in stock.
+//! [`AllocError::NoMemory`] where stock would only see a `kvmalloc` failure; every [`Allocation`]
+//! carries the identity of the allocator that issued it, so [`RangeAllocator::free`] refuses a
+//! token from another instance where stock would insert into the wrong pool (stock's callers
+//! always pass the matching allocator, so this is unreachable misuse there); and the `UVM_ASSERT`s
+//! of the stock source become typed errors, since they state caller contracts. All locking is up
+//! to the caller here, as in stock.
 
 use super::range_tree::{AddError, RangeTree};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Why an allocation or initialization was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +48,13 @@ pub enum AllocError {
     /// The arena has no node to pre-allocate for the allocation (`NV_ERR_NO_MEMORY`).
     NoMemory,
 }
+
+/// Source of allocator identities.
+///
+/// Stock has no such field: `uvm_range_allocator_free` trusts its caller to pass a range that came
+/// from this allocator, and a range returned to the wrong one corrupts both pools. The arena here
+/// carries the identity instead, so a misdirected return is refused and the caller keeps its token.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// A successful allocation.
 ///
@@ -61,6 +72,8 @@ pub struct Allocation {
     free_end: u64,
     /// Reserved range-tree node, used by `free`.
     slot: u32,
+    /// Allocator this allocation came from; a return to any other one is refused.
+    instance: u64,
 }
 
 impl Allocation {
@@ -79,6 +92,8 @@ impl Allocation {
 pub struct RangeAllocator<const N: usize> {
     tree: RangeTree<N>,
     size: u64,
+    /// Identity carried by every [`Allocation`] this allocator issues.
+    instance: u64,
 }
 
 impl<const N: usize> RangeAllocator<N> {
@@ -89,7 +104,11 @@ impl<const N: usize> RangeAllocator<N> {
         }
         let mut tree = RangeTree::new();
         match tree.add(0, size - 1) {
-            Ok(_) => Ok(Self { tree, size }),
+            Ok(_) => Ok(Self {
+                tree,
+                size,
+                instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            }),
             Err(AddError::Full) => Err(AllocError::NoMemory),
             // An empty tree cannot overlap anything, and `size > 0` rules out the inverted range.
             Err(_) => Err(AllocError::InvalidSize),
@@ -177,6 +196,7 @@ impl<const N: usize> RangeAllocator<N> {
                 free_start: start,
                 free_end: aligned_end,
                 slot,
+                instance: self.instance,
             };
 
             if aligned_end < end {
@@ -189,13 +209,23 @@ impl<const N: usize> RangeAllocator<N> {
             return Ok(allocation);
         }
 
-        self.tree.release_slot(slot);
+        debug_assert!(
+            self.tree.release_slot(slot),
+            "the trial slot was reserved here"
+        );
         Err(AllocError::AddressInUse)
     }
 
     /// Return an allocation to the free pool (`uvm_range_allocator_free`), merging it with its
     /// neighbours.
-    pub fn free(&mut self, allocation: Allocation) {
+    ///
+    /// An allocation issued by a different allocator is returned to the caller unchanged
+    /// (`Err`), because releasing it here would hand out addresses this pool still owns: two
+    /// allocators number their slots the same way, and the ranges need not overlap.
+    pub fn free(&mut self, allocation: Allocation) -> Result<(), Allocation> {
+        if allocation.instance != self.instance {
+            return Err(allocation);
+        }
         let Allocation {
             free_start,
             free_end,
@@ -211,6 +241,7 @@ impl<const N: usize> RangeAllocator<N> {
         // `uvm_kvfree(adjacent_node)`; the slot is already back on the free list.
         let _ = self.tree.merge_prev(slot);
         let _ = self.tree.merge_next(slot);
+        Ok(())
     }
 }
 
@@ -271,11 +302,11 @@ mod tests {
         check(&allocator, &[(138, 999)]);
 
         // Freeing in a different order than allocation merges everything back, prefixes included.
-        allocator.free(second);
+        allocator.free(second).unwrap();
         check(&allocator, &[(10, 73), (138, 999)]);
-        allocator.free(first);
+        allocator.free(first).unwrap();
         check(&allocator, &[(0, 73), (138, 999)]);
-        allocator.free(third);
+        allocator.free(third).unwrap();
         check(&allocator, &[(0, 999)]);
         assert_eq!(allocator.free_range_count(), 1);
     }
@@ -294,7 +325,7 @@ mod tests {
         );
         let zero_aligned = allocator.alloc(4, 0).unwrap();
         assert_eq!(zero_aligned.aligned_start(), 0);
-        allocator.free(zero_aligned);
+        allocator.free(zero_aligned).unwrap();
     }
 
     #[test]
@@ -309,7 +340,7 @@ mod tests {
         assert_eq!(whole.owned_range(), (0, 99));
         assert_eq!(allocator.free_range_count(), 0);
         assert_eq!(allocator.alloc(1, 1).unwrap_err(), AllocError::AddressInUse);
-        allocator.free(whole);
+        allocator.free(whole).unwrap();
         assert_eq!(allocator.free_range_count(), 1);
     }
 
@@ -317,18 +348,26 @@ mod tests {
     fn alignment_that_would_wrap_is_skipped() {
         // A free range at the very top of the address space cannot be aligned upwards, and a
         // request whose aligned range would wrap must be skipped rather than handed out.
-        let mut allocator = RangeAllocator::<4>::new(u64::MAX).unwrap();
+        // Three slots: the free node, `top`, and the trial reservation the next two calls make.
+        let mut allocator = RangeAllocator::<3>::new(u64::MAX).unwrap();
         let top = allocator
             .alloc(u64::MAX - 1024, 1)
             .expect("most of the space fits");
         assert_eq!(top.owned_range(), (0, u64::MAX - 1025));
         assert_eq!(allocator.free_range_count(), 1);
+        // Rounding the free range's start up to 2048 overflows u64, so this must be skipped. The
+        // trial slot it takes has to come back, or the successful allocation below runs out and
+        // returns NoMemory instead of a range.
+        assert_eq!(
+            allocator.alloc(1, 2048).unwrap_err(),
+            AllocError::AddressInUse
+        );
         // The remaining free range is the last 1024 addresses. Its start is not 64-aligned, so the
         // alignment rounds up inside it rather than wrapping.
         let tail = allocator.alloc(64, 64).unwrap();
         assert_eq!(tail.aligned_start(), align_up(u64::MAX - 1024, 64).unwrap());
-        allocator.free(tail);
-        allocator.free(top);
+        allocator.free(tail).unwrap();
+        allocator.free(top).unwrap();
         assert_eq!(allocator.free_range_count(), 1);
     }
 
@@ -346,16 +385,35 @@ mod tests {
         // Freeing one slot at address 0..7 makes exactly that much room again.
         let recycled = live.remove(0);
         assert_eq!(recycled.aligned_start(), 0);
-        allocator.free(recycled);
+        allocator.free(recycled).unwrap();
         assert_eq!(allocator.free_range_count(), 1);
         let again = allocator.alloc(1, 1).unwrap();
         assert_eq!(again.aligned_start(), 0);
-        allocator.free(again);
+        allocator.free(again).unwrap();
         for allocation in live {
-            allocator.free(allocation);
+            allocator.free(allocation).unwrap();
         }
         assert_eq!(allocator.free_range_count(), 1);
         allocator.deinit();
+    }
+
+    #[test]
+    fn an_allocation_from_another_allocator_is_refused() {
+        let mut a = RangeAllocator::<4>::new(100).unwrap();
+        let mut b = RangeAllocator::<4>::new(100).unwrap();
+        let from_a = a.alloc(10, 1).unwrap();
+        let from_b = b.alloc(20, 1).unwrap();
+        // Both pools number their slots the same way, and a's [0, 9] does not overlap b's ranges,
+        // so nothing inside b can notice: only the identity can.
+        let returned = b.free(from_a).expect_err("b must refuse a's allocation");
+        let next = b.alloc(10, 1).unwrap();
+        assert_eq!(next.aligned_start(), 20, "b's live range is untouched");
+        b.free(next).unwrap();
+        // The refused token goes back to its owner and both pools end up whole.
+        a.free(returned).unwrap();
+        b.free(from_b).unwrap();
+        assert_eq!(a.free_range_count(), 1);
+        assert_eq!(b.free_range_count(), 1);
     }
 
     #[test]
@@ -381,7 +439,7 @@ mod tests {
             if !live.is_empty() && (next() % 3 == 0 || live.len() >= 40) {
                 let position = (next() as usize) % live.len();
                 let (allocation, owned_start, owned_end) = live.remove(position);
-                allocator.free(allocation);
+                allocator.free(allocation).unwrap();
                 // Model: insert the owned range back and merge neighbours.
                 let position = model
                     .iter()
@@ -468,7 +526,7 @@ mod tests {
 
         check(&allocator, &model);
         for (allocation, _, _) in live {
-            allocator.free(allocation);
+            allocator.free(allocation).unwrap();
         }
         assert_eq!(allocator.free_range_count(), 1);
         allocator.deinit();
