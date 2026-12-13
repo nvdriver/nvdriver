@@ -22428,6 +22428,366 @@ mod pr10_tests {
             }
         }
     }
+
+    #[test]
+    fn pascal_gp104_and_maxwell_gm107_evo_display_rm_windows_and_bind() {
+        use crate::rmapi::providers::class_db::DisplayFuse;
+
+        let mut node = Box::new(Node::new());
+
+        // GPU 0 (minor 0): display-present Pascal GP104 (GTX 1070, EVO v02_08).
+        let mut g0 = v100(0);
+        g0.card.pci_info.bus = 0x26;
+        g0.card.pci_info.device_id = 0x1b81;
+        g0.card.gpu_id = 0x2600;
+        let id0 = g0.card.gpu_id;
+        let mut f0 = GpuFacts::new(0x1340_00a1, 0x1b81_10de, 0x1435_19da, 0xa1);
+        f0.display_fuse = Some(DisplayFuse {
+            jtag: 0x0a,
+            fuse: 0,
+        });
+        f0.video = Some(crate::rmapi::memory::VideoRegion {
+            base: 0,
+            last: 0x0fff_ffff,
+        });
+        g0.facts = Some(f0);
+        node.gpus.add(g0).unwrap();
+        node.gpu_open(0).unwrap();
+
+        // GPU 1 (minor 1): display-present Maxwell1 GM107 (EVO v02_01).
+        let mut g1 = v100(1);
+        g1.card.pci_info.bus = 0x27;
+        g1.card.pci_info.device_id = 0x1391;
+        g1.card.gpu_id = 0x2700;
+        let mut f1 = GpuFacts::new(0x1170_00a2, 0x1391_10de, 0x178d_1043, 0xa2);
+        f1.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+        g1.facts = Some(f1);
+        node.gpus.add(g1).unwrap();
+        node.gpu_open(1).unwrap();
+
+        // GPU 2 (minor 2): headless GP104 (fused off).
+        let mut g2 = v100(2);
+        g2.card.pci_info.bus = 0x28;
+        g2.card.pci_info.device_id = 0x1bb3;
+        g2.card.gpu_id = 0x2800;
+        let mut f2 = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0x11d8_10de, 0xa1);
+        f2.display_fuse = Some(DisplayFuse {
+            jtag: 0x0a,
+            fuse: 1,
+        });
+        g2.facts = Some(f2);
+        node.gpus.add(g2).unwrap();
+        node.gpu_open(2).unwrap();
+
+        // GPU 3 (minor 3): PRI-fault fuse GP104 (must stay fail-closed).
+        let mut g3 = v100(3);
+        g3.card.pci_info.bus = 0x29;
+        g3.card.pci_info.device_id = 0x1b81;
+        g3.card.gpu_id = 0x2900;
+        let mut f3 = GpuFacts::new(0x1340_00a1, 0x1b81_10de, 0x1435_19da, 0xa1);
+        f3.display_fuse = Some(DisplayFuse {
+            jtag: 0,
+            fuse: 0xbadf_1000,
+        });
+        g3.facts = Some(f3);
+        node.gpus.add(g3).unwrap();
+        node.gpu_open(3).unwrap();
+
+        // GPU 4 (minor 4): GSP-RM GA102 (verifies legacy 0x927c keeps BinaryApi fallback on GSP-RM).
+        let mut g4 = v100(4);
+        g4.card.pci_info.bus = 0x2a;
+        g4.card.pci_info.device_id = 0x2206;
+        g4.card.gpu_id = 0x2a00;
+        g4.facts = Some(GpuFacts::new(0x1720_00a1, 0x2206_10de, 0x1467_10de, 0xa1));
+        node.gpus.add(g4).unwrap();
+        node.gpu_open(4).unwrap();
+
+        let who = caller(1, true, 0b11111);
+        let cl = root(&mut node, &who);
+
+        // 1. Pascal GP104 (device 0): EVO v02_08 BAR0 windows and class admission.
+        let mut dev0_p = device_block(cl);
+        dev0_p[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, dev0) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev0_p);
+        assert_eq!(st, status::OK.0);
+        let (st, sub0) = alloc(&mut node, &who, dev0, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+
+        let (st, h_common) = alloc(&mut node, &who, dev0, 0x0073, &[]);
+        assert_eq!(st, status::OK.0);
+        assert_ne!(h_common, 0);
+
+        // Cross-architecture OBJDISP / DispSw classes under device must fail with NOT_SUPPORTED.
+        for wrong_cls in [0x9470u32, 0x9570, 0x9770, 0xc370, 0xc372] {
+            let (st, _) = alloc(&mut node, &who, dev0, wrong_cls, &[]);
+            assert_eq!(
+                st,
+                status::NOT_SUPPORTED.0,
+                "GP104 must reject wrong-arch display class 0x{wrong_cls:x}"
+            );
+        }
+        // Cross-architecture DispSfUser classes under subdevice must fail with NOT_SUPPORTED.
+        for wrong_sf in [0x9471u32, 0xc371] {
+            assert_eq!(
+                alloc(&mut node, &who, sub0, wrong_sf, &[]).0,
+                status::NOT_SUPPORTED.0
+            );
+        }
+
+        let (st, h_disp) = alloc(&mut node, &who, dev0, 0x9870, &[]);
+        assert_eq!(st, status::OK.0);
+        // Cross-architecture EVO core channels fail the DisplayProfile gate (NOT_SUPPORTED),
+        // while NvDisplay classes under an EVO OBJDISP parent fail resources.rs parent validation.
+        for wrong_core in [0x947du32, 0x957d, 0x977d] {
+            assert_eq!(
+                alloc(&mut node, &who, h_disp, wrong_core, &[0u8; 40]).0,
+                status::NOT_SUPPORTED.0
+            );
+        }
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc373, &[]).0,
+            status::INVALID_OBJECT_PARENT.0
+        );
+        assert_eq!(
+            alloc(&mut node, &who, h_disp, 0xc37d, &[0u8; 40]).0,
+            status::INVALID_OBJECT_PARENT.0
+        );
+
+        let (st, h_sf) = alloc(&mut node, &who, sub0, 0x9571, &[]);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl, h_sf).map(|m| m.backing),
+            Some(Backing::Register {
+                offset: 0x69_0000,
+                bytes: 0x1000,
+                ..
+            })
+        ));
+
+        let alloc_inst = |node: &mut Node, parent: u32, class: u32, inst: u32| -> (u32, u32) {
+            if matches!(class, 0x917a | 0x917b) {
+                let mut p = [0u8; 16];
+                p[0..4].copy_from_slice(&inst.to_le_bytes());
+                alloc(node, &who, parent, class, &p)
+            } else {
+                let mut p = [0u8; 40];
+                p[0..4].copy_from_slice(&inst.to_le_bytes());
+                alloc(node, &who, parent, class, &p)
+            }
+        };
+        let (st, h_core) = alloc_inst(&mut node, h_disp, 0x987d, 0);
+        assert_eq!(st, status::OK.0);
+        let (st, h_base0) = alloc_inst(&mut node, h_disp, 0x927c, 0);
+        assert_eq!(st, status::OK.0);
+        let (st, h_base3) = alloc_inst(&mut node, h_disp, 0x927c, 3);
+        assert_eq!(st, status::OK.0);
+        let (st, h_ovly3) = alloc_inst(&mut node, h_disp, 0x917e, 3);
+        assert_eq!(st, status::OK.0);
+        let (st, h_ovly_imm0) = alloc_inst(&mut node, h_disp, 0x917b, 0);
+        assert_eq!(st, status::OK.0);
+        let (st, h_curs3) = alloc_inst(&mut node, h_disp, 0x917a, 3);
+        assert_eq!(st, status::OK.0);
+
+        for (h, expected_off, expected_inst) in [
+            (h_core, 0x64_0000u64, 0u32),
+            (h_base0, 0x64_1000, 0),
+            (h_base3, 0x64_4000, 3),
+            (h_ovly3, 0x64_8000, 3),
+            (h_ovly_imm0, 0x64_d000, 0),
+            (h_curs3, 0x65_4000, 3),
+        ] {
+            assert!(
+                matches!(
+                    node.classes.memory.find(cl, h).map(|m| m.backing),
+                    Some(Backing::Register {
+                        offset,
+                        bytes: 0x1000,
+                        ..
+                    }) if offset == expected_off
+                ),
+                "handle 0x{h:x} expected BAR0 offset 0x{expected_off:x}"
+            );
+            let entry = node.classes.find(cl, h).unwrap();
+            assert_eq!(entry.instance, expected_inst);
+            assert!(entry.is_notifier);
+        }
+
+        // Out-of-architecture instance (>= 4) on Pascal returns NV_ERR_INVALID_ARGUMENT (0x1f).
+        for cls in [0x927cu32, 0x917e, 0x917b, 0x917a] {
+            assert_eq!(
+                alloc_inst(&mut node, h_disp, cls, 4).0,
+                status::INVALID_ARGUMENT.0
+            );
+        }
+
+        // RM_BIND_CONTEXT_DMA delegates EVO OBJDISP (0x9870) and EVO channels to the runtime provider.
+        let mut os = TestOs::default();
+        let mut no_eng = NoEngine;
+        let mem_h = 0x6600_0001u32;
+        let mut heap = [0u8; 0xb8];
+        heap[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        heap[0x04..0x08].copy_from_slice(&dev0.to_le_bytes());
+        heap[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes());
+        heap[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+        heap[0x2c..0x30].copy_from_slice(&mem_h.to_le_bytes());
+        heap[0x34..0x38].copy_from_slice(&0x0000_4000u32.to_le_bytes());
+        heap[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut heap,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let ctx_h = 0x6600_0002u32;
+        let mut ctx_req = [0u8; 0x38];
+        ctx_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        ctx_req[0x04..0x08].copy_from_slice(&dev0.to_le_bytes());
+        ctx_req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+        ctx_req[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+        ctx_req[0x18..0x1c].copy_from_slice(&mem_h.to_le_bytes());
+        ctx_req[0x28..0x30].copy_from_slice(&0xffffu64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                who,
+                escape::RM_ALLOC_CONTEXT_DMA2,
+                &mut ctx_req,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let bind_with =
+            |node: &mut Node, os: &mut TestOs, eng: &mut dyn Engine, target: u32| -> u32 {
+                let mut req = [0u8; 0x10];
+                req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+                req[0x04..0x08].copy_from_slice(&target.to_le_bytes());
+                req[0x08..0x0c].copy_from_slice(&ctx_h.to_le_bytes());
+                run_escape(
+                    node,
+                    os,
+                    eng,
+                    who,
+                    escape::RM_BIND_CONTEXT_DMA,
+                    &mut req,
+                    &mut [],
+                )
+            };
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut no_eng, h_disp),
+            status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            bind_with(&mut node, &mut os, &mut no_eng, h_core),
+            status::NOT_SUPPORTED.0
+        );
+        let mut live_eng = TestEngine {
+            disp_bind_status: Some(status::OK),
+            ..TestEngine::default()
+        };
+        for target in [h_disp, h_core, h_base0, h_curs3] {
+            assert_eq!(
+                bind_with(&mut node, &mut os, &mut live_eng, target),
+                status::OK.0
+            );
+        }
+        assert_eq!(
+            live_eng.disp_bind_calls,
+            vec![
+                (id0, cl, h_disp, ctx_h),
+                (id0, cl, h_core, ctx_h),
+                (id0, cl, h_base0, ctx_h),
+                (id0, cl, h_curs3, ctx_h),
+            ]
+        );
+
+        // 2. Maxwell1 GM107 (device 1): EVO v02_01 BAR0 offsets and NV_ERR_GENERIC on inst >= 4.
+        let mut dev1_p = device_block(cl);
+        dev1_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let (st, dev1) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev1_p);
+        assert_eq!(st, status::OK.0);
+        let (st, sub1) = alloc(&mut node, &who, dev1, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+        // Check wrong-arch EVO class before allocating single-instance 0x9470.
+        assert_eq!(
+            alloc(&mut node, &who, dev1, 0x9870, &[]).0,
+            status::NOT_SUPPORTED.0
+        );
+        let (st, h_disp1) = alloc(&mut node, &who, dev1, 0x9470, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_sf1) = alloc(&mut node, &who, sub1, 0x9471, &[]);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl, h_sf1).map(|m| m.backing),
+            Some(Backing::Register {
+                offset: 0x69_0000,
+                bytes: 0x1000,
+                ..
+            })
+        ));
+        let (st, h_core1) = alloc_inst(&mut node, h_disp1, 0x947d, 0);
+        assert_eq!(st, status::OK.0);
+        let (st, h_ovly_imm1) = alloc_inst(&mut node, h_disp1, 0x917b, 0);
+        assert_eq!(st, status::OK.0);
+        let (st, h_curs1) = alloc_inst(&mut node, h_disp1, 0x917a, 3);
+        assert_eq!(st, status::OK.0);
+        for (h, expected_off) in [
+            (h_core1, 0x64_0000u64),
+            (h_ovly_imm1, 0x64_9000),
+            (h_curs1, 0x65_0000),
+        ] {
+            assert!(matches!(
+                node.classes.memory.find(cl, h).map(|m| m.backing),
+                Some(Backing::Register {
+                    offset,
+                    bytes: 0x1000,
+                    ..
+                }) if offset == expected_off
+            ));
+        }
+        assert_eq!(alloc_inst(&mut node, h_disp1, 0x917a, 4).0, 0xffff);
+
+        // 3. Headless (device 2) and PRI-fault fuse (device 3) GP104 stay fail-closed.
+        for dev_inst in [2u32, 3u32] {
+            let mut dev_p = device_block(cl);
+            dev_p[0..4].copy_from_slice(&dev_inst.to_le_bytes());
+            let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+            assert_eq!(st, status::OK.0);
+            let (st, sub) = alloc(&mut node, &who, dev, CLASS_SUBDEVICE, &[0u8; 4]);
+            assert_eq!(st, status::OK.0);
+            for cls in [0x0073u32, 0x9870] {
+                assert_eq!(
+                    alloc(&mut node, &who, dev, cls, &[]).0,
+                    status::NOT_SUPPORTED.0
+                );
+            }
+            assert_eq!(
+                alloc(&mut node, &who, sub, 0x9571, &[]).0,
+                status::NOT_SUPPORTED.0
+            );
+        }
+
+        // 4. GSP-RM GPU (device 4) keeps BinaryApi fallback for legacy EVO 0x927c allocations.
+        let mut dev4_p = device_block(cl);
+        dev4_p[0..4].copy_from_slice(&4u32.to_le_bytes());
+        let (st, dev4) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev4_p);
+        assert_eq!(st, status::OK.0);
+        let (st, h_disp4) = alloc(&mut node, &who, dev4, 0x9870, &[]);
+        assert_eq!(st, status::OK.0);
+        let (st, h_gsp_base) = alloc_inst(&mut node, h_disp4, 0x927c, 0);
+        assert_eq!(st, status::OK.0);
+        assert_eq!(
+            node.classes.find(cl, h_gsp_base).map(|e| e.kind),
+            Some(Kind::BinaryApi)
+        );
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
