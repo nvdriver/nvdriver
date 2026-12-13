@@ -48,7 +48,7 @@ for this repository:
   from the 580 `nv-kernel.o_binary`) is the closest structural precedent: same
   pre-GSP architecture family, different release vintage and different chip.
 
-## Class-name overlap with the 580 oracle
+## Symbol-name overlap with the 580 oracle
 
 Measured by intersecting this repository's `_nv*rm` references against the 470 module's
 symbol table:
@@ -58,23 +58,13 @@ symbol table:
 | `_nv*rm` names referenced by this repo (580 vintage) | 4,542 |
 | ...of which also present in the 470 module | **2,180** |
 | `_nv*rm` symbols in the 470 module (unique) | 38,565 |
-| Present only in 470 (Kepler-era delta) | 36,385 |
+| Present only in 470 | 36,385 |
 
-**2,180 of 4,542 class names carry over.** The RM class-id space is largely stable across
-the 580 -> 470 span, so the existing class-id knowledge transfers substantially and the
-work is the *delta*, not a from-scratch re-derivation.
-
-Shape of the 470-only delta, by class-id range:
-
-| Range | Count | Reading |
-|---|---|---|
-| < 2000 | 1,366 | Classic low-numbered RM classes (device, memory, etc.) that 580 renamed or dropped |
-| 2000 - 10000 | 7,462 | Core RM classes |
-| 10000 - 100000 | 0 | — |
-| >= 100000 | 27,557 | Per-chip / per-object classes added after the 470 vintage |
-
-The `>= 100000` bulk is the modern per-chip class database (the same shape as 580's
-`gpuBuildClassDB`), so it is a per-chip enumeration problem rather than a naming problem.
+These are **symbol names, not RM class IDs**.  The numeric suffixes on
+`_nv*rm` names are internal identifiers and do not form the RM class-ID
+space, so this overlap does not establish class-ID reuse.  The actual Kepler
+class IDs are recovered separately from the 470 class tables and UVM sources
+and are recorded in `KEPLER_FACTS.md`.
 
 ## What the closed driver enforces (measured, not inferred)
 
@@ -84,13 +74,17 @@ The single most important measured constraint for the GTX 770, from
 - `ptxas` from CUDA 10.2 **can** target `sm_30` (CUDA 11.0 removed sm_30/sm_32 from the
   toolkit entirely, so 10.2 is the last toolkit able to emit sm_30 SASS).
 - The 470 driver's embedded JIT accepts PTX ISA **up to 7.4** and rejects 7.5+ with
-  `CUDA_ERROR_INVALID_PTX` (222) "the provided PTX was compiled with an unsupported
-  toolchain". PTX ISA 7.4 == CUDA 11.4, matching the driver's advertised CUDA version.
+  `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` (222) "the provided PTX was compiled with an
+  unsupported toolchain". PTX ISA 7.4 == CUDA 11.4, matching the driver's advertised
+  CUDA version.
 
 So the closed driver caps CUDA userspace at 11.4-equivalent PTX. **A clean-room Rust
-driver owns its own JIT and can accept PTX ISA 8.x**, which would let CUDA 12.x-class
-toolkits target the card. That is the strongest technical argument for this project
-beyond keeping Kepler alive.
+driver owns its own JIT and can accept PTX ISA 8.x**, lifting that JIT-ISA restriction.
+This does not make the CUDA 12 toolkit target Kepler, however: CUDA 12 removed `sm_30`
+support, so CUDA 12 workloads still require separate compiler, library, and toolkit work
+(or a custom `sm_30` toolchain). That is the strongest technical argument for this
+project beyond keeping Kepler alive, but it is not a claim that stock CUDA 12 `nvcc` can
+target the card.
 
 ## Rules
 

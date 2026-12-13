@@ -60,8 +60,11 @@ reboot may hang because systemd cannot stop a session holding the driver.
   fragile.** The root cause was already proven by `tlsprobe`/`tlscheck` and the
   ZONOS3 reproductions. The extra `semtest` matrix added little and carried the
   whole risk.
-- **Used a fenced, timed wait everywhere**, so a driver that mishandles the
-  wait costs a timeout rather than a wedged GPU.
+- **Never submitted work that waited on a semaphore which was never
+  signalled.** A fenced, timed wait bounds only the observer's wait. It does
+  not cancel the submission or prevent the queue from remaining blocked.
+  Section C should have been omitted; if it is essential to a diagnostic,
+  run it only on an isolated, sacrificial host that can be power-cycled.
 
 ## Recovery
 
@@ -96,18 +99,23 @@ says agents must not run it; it is also written for a host that still answers.
 - Docker containers carry `unless-stopped`/`always` policies, so they should
   return on their own. `ollama`, `netdata` and the pm* services are systemd
   units and will restart normally.
-- **The NVIDIA Vulkan path should be considered unusable until the ggml
-  timeline-semaphore gate is applied** (see
-  `KEPLER_VULKAN_ROOTCAUSE.md` section 4). Do not run ZONOS3 with
-  `ZONOS3_VK_DEVICE=0` before that patch is in place.
+- **Do not use the proprietary NVIDIA Vulkan path on this card.** A
+  capability gate can prevent the known timeline-semaphore submit, but it
+  cannot make the driver's already-observed close-path deadlock safe. Keep
+  ZONOS3 on the Kaveri/RADV path. See
+  `INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` and
+  `KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## Prevention
 
 - Any probe against a closed driver must use only **fenced, time-bounded**
-  waits. `vkQueueWaitIdle` and `vkDeviceWaitIdle` are unbounded and are not
-  safe on a driver that can mis-handle a wait.
+  waits and must not create work whose prerequisites can never be met.
+  `vkQueueWaitIdle` and `vkDeviceWaitIdle` are unbounded and are not safe on
+  a driver that can mis-handle a wait. A fence timeout bounds the wait; it
+  does not cancel the submission or unblock the queue.
 - The probe suite now lives in `/tmp/opencode/kepler-470/` with this caveat
-  recorded; `semtest.c` section C must not be run as written.
+  recorded; `semtest.c` section C is disabled by default and must not be
+  enabled on the production host.
 - The general lesson for the driver project: a closed driver's Vulkan
   implementation can wedge the whole machine, and the same applies to the
   clean-room driver's own wait paths. Wait handling needs to be bounded and

@@ -1,15 +1,13 @@
 /* Does a ggml Vulkan compute graph actually execute on the NVIDIA 470 driver?
  *
- * The ZONOS3 ZAC decode on the GTX 770 takes 5 s and grows 2 s per iteration,
- * while nvidia-smi reports the GPU idle in P8 with utilization [N/A]. The
- * question this answers is narrow and decisive: does a ggml-style graph
- * (compute dispatch + readback) produce correct results on this driver at
- * all, or does it silently do nothing and burn CPU time instead?
+ * This answers a narrow, decisive question: does a ggml-style graph
+ * (compute dispatch + readback) produce correct results on this driver?
+ * It does not diagnose the separate ZONOS3 ZAC-decode segfault.
  *
  * The check is a correctness check, not a timing check: the kernel writes a
- * recognisable value, the result is read back, and it is compared. If the
- * result is wrong or absent, the GPU path is not working and the observed
- * "decode time" is CPU fallback, not GPU work.
+ * recognisable value, the result is read back, and it is compared. A failed
+ * submit, a failed fence wait, or a wrong/absent result makes the iteration
+ * fail.
  */
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -194,10 +192,11 @@ int main(int argc, char **argv) {
       uint32_t want = i * 3u + 7u;
       if (host[i] != want) { wrong = 1; break; }
     }
+    int failed = wrong || res_qs != VK_SUCCESS || r != VK_SUCCESS;
     printf("  iter %2d: %8.2f ms submit=0x%x fence=%d  result=%s\n", it, t1 - t0, res_qs, r,
-           wrong ? "WRONG (GPU did not execute!)" : "correct");
+           failed ? "WRONG (submit, wait, or output failed)" : "correct");
     fflush(stdout);
-    if (wrong) bad++;
+    if (failed) bad++;
   }
   printf("\n%s\n", bad ? "GPU COMPUTE IS BROKEN on this device" : "GPU compute correct on this device");
   printf("DONE\n");

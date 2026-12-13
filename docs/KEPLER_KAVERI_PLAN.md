@@ -91,7 +91,7 @@ The 470 driver's embedded JIT accepts PTX ISA up to **7.4** and rejects newer:
 | PTX ISA | Result |
 |---|---|
 | 6.3, 7.0, 7.1, 7.2, 7.3, **7.4** | JIT OK, kernel PASS |
-| **7.5, 7.6, 7.7, 7.8, 8.3** | `CUDA_ERROR_INVALID_PTX` (222) "unsupported toolchain" |
+| **7.5, 7.6, 7.7, 7.8, 8.3** | `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` (222) "unsupported toolchain" |
 
 PTX ISA 7.4 == CUDA 11.4, exactly the CUDA version `nvidia-smi` advertises.
 
@@ -178,10 +178,12 @@ working with a measured JIT ceiling. No new driver code required.
 The project's 7-step REA-first loop applies to the GTX 770 if the oracle is **470.256.02**
 instead of 580.178.04. Evidence that this is tractable:
 
-- The 470 module is unstripped with 38,640 RM symbols — the same REA workflow applies.
-- **2,180 of this repo's 4,542 known 580 RM class names also exist in the 470 module.**
-  The class-id knowledge transfers substantially; the delta is the Kepler-era surface
-  (36,385 additional classes, dominated by low classic class IDs plus the >= 100000 range).
+- The 470 module is unstripped with 38,640 `_nv*rm` symbol entries (38,565
+  unique names) — the same REA workflow applies.
+- **2,180 of this repo's 4,542 `_nv*rm` names also exist in the 470 module.**
+  This is a symbol-name overlap, not a class-ID comparison. The 470-only
+  delta is 36,385 symbol names; the actual Kepler class IDs are recovered
+  separately from the class tables and UVM sources.
 - The 470 module contains **no GMCAPI/GSP-RM** (0 hits for `gmcapi`), i.e. it is the
   pre-GSP legacy-RM architecture. That means Kepler needs a *legacy* profile, not the
   GSP-RM path, and it cannot reuse the 580 GSP-RM profile machinery
@@ -204,8 +206,11 @@ raise the JIT ceiling (see 8).
 
 The measured PTX ISA 7.4 ceiling lives in the closed driver's embedded JIT compiler. A
 clean-room Rust driver controls its own JIT (or delegates to a modern LLVM/NVPTX path), so
-it could accept **PTX ISA 8.x**, which would let CUDA 12.x-class toolkits target the card.
-That is the single strongest technical argument for the project beyond "keep the card alive".
+it could accept **PTX ISA 8.x**. That lifts the driver's JIT-ISA restriction, but it does
+**not** make the CUDA 12 toolkit target Kepler: CUDA 12 removed `sm_30` support, so a
+CUDA 12 workload still needs separate compiler, library, and toolkit work (or a custom
+sm_30 toolchain). This is the strongest technical argument for the project beyond "keep
+the card alive", but it is not a claim that stock CUDA 12 `nvcc` can target the card.
 
 ## 8. Evidence index
 

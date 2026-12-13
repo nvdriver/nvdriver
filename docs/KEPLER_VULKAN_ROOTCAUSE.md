@@ -21,9 +21,12 @@ so a readback that happened too early was indistinguishable from a dropped
 dispatch.
 
 Both probes now reset the fence before every submit
-(`vkResetFences`), check the submit and wait results, and classify a
-device-to-host visibility failure separately. Re-measured on the same host,
-same card, same driver:
+(`vkResetFences`) and check the submit and wait results. `execprobe` counts a
+failed submit or wait as a failed iteration. `coherency` distinguishes an
+ambiguous case -- successful submit and wait, but neither GPU-written value
+visible -- from a device-to-host visibility failure. The probe has no
+independent execution signal, so it cannot prove whether that ambiguous
+dispatch ran. Re-measured on the same host, same card, same driver:
 
 ```
 NVIDIA 470 / GTX 770, coherency (10 cycles):
@@ -31,7 +34,7 @@ NVIDIA 470 / GTX 770, coherency (10 cycles):
   ...
   iter  9: submit=0x0 wait=0x0 v[0]=12345678 v[1]=12345679 v[2]=a5a5a5a5 -> correct
 
-correct=10 dispatch_missing=0 host_to_dev_broken=0 dev_to_host_broken=0
+correct=10 ambiguous=0 host_to_dev_broken=0 dev_to_host_broken=0
          submit_failed=0 wait_failed=0
 
 NVIDIA 470 / GTX 770, execprobe (10 dispatch+readback cycles):
@@ -102,7 +105,7 @@ The earlier argument — "the proprietary driver's Vulkan compute is wrong" —
 **does not hold**. What remains is:
 
 - the PTX ISA 7.4 ceiling, which a driver owning its own JIT lifts;
-- the **name-based 470 HAL**, whose per-chip bodies are REA-able from the
+- the **function-pointer 470 HAL**, whose per-chip bodies are REA-able from the
   470 oracle but are not published as source (the 470 `.run` ships the kernel
   interface and the UVM, not `resman`);
 - the firmware's arrival through the **userspace** driver rather than the
@@ -136,5 +139,6 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
 
 `coherency.c` and `marker.comp` are the pair that classifies a failure;
 `execprobe.c` is the simpler correctness check. Both reset the fence and
-check the submit and wait results, so a "dispatch missing" verdict now
-requires a *successful* submit and a *successful* wait.
+check the submit and wait results. A successful submit and wait with no
+GPU-written value visible is reported as **ambiguous**, not as proof that the
+dispatch was dropped.

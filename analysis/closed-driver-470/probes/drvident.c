@@ -1,7 +1,8 @@
 /* Which NVIDIA driver versions expose the timeline-semaphore submit path?
  *
  * The NVIDIA 470 driver (Kepler) exposes the device-level timeline entry
- * points and advertises VK_FEATURE_TIMELINE_SEMAPHORE, but a submit that
+ * points and reports timelineSemaphore=true from
+ * VkPhysicalDeviceTimelineSemaphoreFeatures, but a submit that
  * signals a timeline semaphore fails with VK_ERROR_DEVICE_LOST and the driver
  * then deadlocks in nvidia_close. RADV, by contrast, does not expose the
  * device-level entry points at all.

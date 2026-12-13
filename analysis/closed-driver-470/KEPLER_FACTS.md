@@ -853,7 +853,7 @@ the separate `nvidia-uvm.ko`. A Kepler target therefore needs **both** modules a
 
 | Artifact | Size | Symbols | Contains |
 |---|---:|---:|---|
-| `nvidia.ko` | 42.7 MB | 38,640 `_nv*rm` | RM classes, the Kepler HAL bodies, boot/id decode |
+| `nvidia.ko` | 42.7 MB | 38,640 `_nv*rm` | RM implementation, the Kepler HAL bodies, boot/id decode |
 | `nvidia-uvm.ko` | 2.6 MB | 3,379 functions | the page-table implementation, VA-space setup |
 
 `nvidia-uvm.ko` is also unstripped, and its 470 tree carries the `nvidia-uvm` source

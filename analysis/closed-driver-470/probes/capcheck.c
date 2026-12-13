@@ -1,7 +1,8 @@
 /* Which capability does the NVIDIA 470 Kepler driver actually advertise?
  *
  * The ggml capability gate asks two questions:
- *   1. does the device advertise VK_FEATURE_TIMELINE_SEMAPHORE?
+ *   1. does vkGetPhysicalDeviceFeatures2 report
+ *      VkPhysicalDeviceTimelineSemaphoreFeatures.timelineSemaphore?
  *   2. does the driver expose the device-level timeline entry points?
  *
  * This prints the answers for every device so the gate's verdict can be

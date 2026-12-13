@@ -6,6 +6,11 @@
  * unambiguous.
  */
 #define VK_NO_PROTOTYPES
+/* Section C submits work that can never retire.  A fence timeout only ends
+ * the observer's wait; it neither cancels that submission nor unblocks the
+ * queue.  Keep this disabled by default and use an isolated sacrificial host
+ * if a diagnostic genuinely requires it. */
+#define RUN_UNSATISFIABLE_SEMAPHORE_TEST 0
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -128,13 +133,14 @@ int main(int argc, char **argv) {
    * submissions carry no semaphore wait. Never call it after a wait on an
    * unsignalled semaphore. */
 
+#if RUN_UNSATISFIABLE_SEMAPHORE_TEST
   /* --- C: submit WAITING on a plain BINARY semaphore (never signalled) ---
    *
-   * NOTE: never follow this with vkQueueWaitIdle/vkDeviceWaitIdle. Those take
-   * no timeout, and this submission can never retire, so an unbounded wait
-   * wedges the channel, keeps the GPU in P0 and (on the NVIDIA 470 Kepler
-   * driver) blocks the whole host behind the driver's internal locks. Use a
-   * fence with a finite timeout instead, as below.
+   * DANGER: this submission can never retire.  A fence timeout only ends the
+   * observer's wait; it neither cancels the submission nor unblocks the queue.
+   * The NVIDIA 470 Kepler driver can keep the GPU in P0 and block the whole
+   * host behind its internal locks.  This section is disabled by default and
+   * must only be enabled on an isolated sacrificial host.
    */
   printf("=== C: submit WAITING on an unsignalled binary semaphore (fenced, 2s timeout) ===\n");
   VkSemaphoreCreateInfo bsci2 = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -158,6 +164,7 @@ int main(int argc, char **argv) {
            r, t1 - t0, VK_TIMEOUT);
     fflush(stdout);
   }
+#endif
 
   /* --- D: timeline semaphore submit --- */
   printf("=== D: submit signalling a TIMELINE semaphore ===\n");

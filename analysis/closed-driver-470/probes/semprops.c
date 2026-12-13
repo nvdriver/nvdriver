@@ -1,9 +1,10 @@
 /* Why does the NVIDIA 470 Kepler driver fail a timeline-semaphore submit
  * while RADV succeeds?
  *
- * Both drivers advertise VK_FEATURE_TIMELINE_SEMAPHORE and expose the
- * device-level entry points (NVIDIA does; RADV does not). ggml therefore
- * uses the timeline path on NVIDIA and the binary-semaphore path on RADV.
+ * The NVIDIA driver reports timelineSemaphore=true from
+ * VkPhysicalDeviceTimelineSemaphoreFeatures and exposes the device-level
+ * entry points; RADV exposes neither. ggml therefore uses the timeline path
+ * on NVIDIA and the binary-semaphore path on RADV.
  *
  * This probe compares the two on the properties that distinguish a broken
  * timeline implementation from a working one, using only operations that do

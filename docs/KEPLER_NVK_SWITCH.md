@@ -8,7 +8,7 @@ Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30).
 
 | Stack on the GTX 770 | Vulkan device | Compute correctness | ZONOS3 ZAC decode | Growth |
 |---|---|---|---|---|
-| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **10/10 correct** (corrected probe) | 5.11 s, 7.11 s, 9.11 s, 11.12 s | **+2.00 s/iteration**, then segfaults |
+| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **10/10 correct** (corrected probe) | segfaults | mechanism unexplained |
 | **Mesa NVK 25.2.8 + nouveau** | `GeForce GTX 770 (NVK GK104)` | **12/12 correct** | 31.73 s, 31.74 s, 31.80 s, 31.81 s | **flat** |
 | AMD Kaveri / RADV (control) | `AMD Radeon R7 Graphics (RADV KAVERI)` | 8/8 correct | 2.11 s, 2.11 s, 2.13 s, 2.18 s | flat |
 
@@ -16,7 +16,7 @@ The proprietary driver's simple Vulkan compute path is **correct** (the earlier
 "4/10, 6 dispatches silently dropped" result was a probe artifact -- it
 reused a signalled fence without resetting it, so the readback raced the
 dispatch; see `KEPLER_VULKAN_ROOTCAUSE.md`). What is still wrong on it is the
-**ZAC decode path**, which degrades by 2 s per iteration and then segfaults,
+**ZAC decode path**, which segfaults with its mechanism still unexplained,
 and the timeline-semaphore path, which can deadlock the host. NVK on the same
 card, same host, same workload, is **correct and stable**, but 15x slower than
 the Kaveri.
@@ -37,8 +37,10 @@ sudo modprobe drm_gpuvm
 sudo modprobe mxm-wmi
 sudo insmod "$(modinfo -F filename nouveau)"     # modprobe nouveau fails on this host
 
-# 3. Use NVK rather than the proprietary ICD.
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json
+# 3. Use NVK rather than the proprietary ICD.  Scope the override to the
+#    command so a later Kaveri run can still discover RADV.
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json \
+  ./run-remote.sh --gtx770
 ```
 
 `modprobe nouveau` fails on this host with
@@ -113,8 +115,8 @@ That still makes the 470 line worth REA, for a different reason. The 470
 module is unstripped with 38,640 `_nv*rm` symbols and analyses cleanly, and
 the 470 `.run` ships the complete **UVM** source, including Kepler's page-table
 implementation and the `hwref/kepler/gk104/dev_mmu.h` bit layout, while the
-per-chip HAL is name-based rather than a vtable. So a Kepler HAL is a bounded
-REA target with a published oracle for half of it.
+per-chip HAL is a function-pointer table whose bodies carry diagnostic names.
+So a Kepler HAL is a bounded REA target with a published oracle for half of it.
 
 Two points for the clean-room driver:
 
@@ -134,7 +136,7 @@ Two points for the clean-room driver:
 | Path | What |
 |---|---|
 | `analysis/closed-driver-470/probes/execprobe.c` | correctness check (dispatch + readback + compare) |
-| `analysis/closed-driver-470/probes/coherency.c` + `marker.comp` | classifies a failure as dispatch-missing vs coherency |
+| `analysis/closed-driver-470/probes/coherency.c` + `marker.comp` | classifies successful-but-invisible output as ambiguous rather than claiming a missing dispatch |
 | `docs/KEPLER_VULKAN_ROOTCAUSE.md` | full root-cause analysis, with the corrections |
 | `docs/INCIDENT-amdsrv-2026-12-09.md` | first incident (my unbounded wait) |
 | `docs/INCIDENT-amdsrv-2026-12-09-nvidia-deadlock.md` | second incident (driver deadlock on close) |

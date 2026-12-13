@@ -182,7 +182,7 @@ int main(int argc, char **argv) {
   const uint32_t MARKER = 0xA5A5A5A5;
 
   printf("\n=== %d cycles: classify each failure ===\n", iters);
-  int ok = 0, dispatch_missing = 0, host_to_dev = 0, dev_to_host = 0;
+  int ok = 0, ambiguous = 0, host_to_dev = 0, dev_to_host = 0;
   int submit_failed = 0, wait_failed = 0;
   for (int it = 0; it < iters; it++) {
     host[0] = INPUT;
@@ -228,29 +228,37 @@ int main(int argc, char **argv) {
     } else if (res_wait != VK_SUCCESS) {
       verdict = "WAIT FAILED";
       wait_failed++;
-    } else if (host[1] == INPUT + 1 && host[2] != MARKER) {
+    } else if (host[1] == INPUT + 1 && host[2] == MARKER) {
+      verdict = "correct";
+      ok++;
+    } else if (host[1] == 0 && host[2] == 0) {
+      /* No GPU-written value is visible.  The dispatch may never have run,
+       * or both writes may have been lost on their way to the host.  This
+       * probe has no independent execution signal, so it cannot distinguish
+       * those causes and must not call it a missing dispatch. */
+      verdict = "AMBIGUOUS (dispatch may not have run, or D2H visibility failed)";
+      ambiguous++;
+    } else if (host[1] == INPUT + 1) {
       /* The shader ran (it consumed the input) but the marker it wrote is not
        * visible to the host: a device-to-host visibility failure, not a
        * missing dispatch. */
       verdict = "DEVICE->HOST broken (shader ran, marker not visible)";
       dev_to_host++;
-    } else if (host[2] != MARKER) {
-      verdict = "DISPATCH MISSING (GPU did not run the shader)";
-      dispatch_missing++;
-    } else if (host[1] != INPUT + 1) {
+    } else if (host[2] == MARKER) {
+      /* The marker proves that the shader ran, but it read the wrong input. */
       verdict = "HOST->DEVICE broken (GPU read the wrong input)";
       host_to_dev++;
     } else {
-      verdict = "correct";
-      ok++;
+      verdict = "AMBIGUOUS (unexpected visible values)";
+      ambiguous++;
     }
     printf("  iter %2d: submit=0x%x wait=0x%x v[0]=%08x v[1]=%08x v[2]=%08x -> %s\n",
            it, res_qs, res_wait, host[0], host[1], host[2], verdict);
     fflush(stdout);
   }
-  printf("\ncorrect=%d dispatch_missing=%d host_to_dev_broken=%d dev_to_host_broken=%d"
+  printf("\ncorrect=%d ambiguous=%d host_to_dev_broken=%d dev_to_host_broken=%d"
          " submit_failed=%d wait_failed=%d\n",
-         ok, dispatch_missing, host_to_dev, dev_to_host, submit_failed, wait_failed);
+         ok, ambiguous, host_to_dev, dev_to_host, submit_failed, wait_failed);
   printf("DONE\n");
   return 0;
 }

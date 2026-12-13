@@ -141,9 +141,10 @@ sudo modprobe drm_gpuvm
 sudo modprobe mxm-wmi
 sudo insmod "$(modinfo -F filename nouveau)"   # modprobe nouveau fails on this host
 
-# 3. Use NVK rather than the proprietary ICD.
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json
-./run-remote.sh --gtx770
+# 3. Use NVK rather than the proprietary ICD.  Scope the override to this
+#    command so a later Kaveri run can still discover RADV.
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json \
+  ./run-remote.sh --gtx770
 ```
 
 `modprobe nouveau` fails on this host with

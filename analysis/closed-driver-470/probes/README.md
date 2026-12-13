@@ -10,15 +10,19 @@ these probes caused.
 
 ## Safety rules for these probes
 
-**Every wait must be fenced and time-bounded.** `vkQueueWaitIdle` and
-`vkDeviceWaitIdle` take no timeout parameter and are unbounded.
+**Every wait that can be blocked by unsatisfied prerequisites must be fenced
+and time-bounded.** `vkQueueWaitIdle` and `vkDeviceWaitIdle` take no timeout
+parameter and are unbounded; they are safe only after work that has no
+unsatisfiable semaphore dependency.
 
-Never issue a submission that waits on a semaphore which is never signalled and
-then call an unbounded wait. That submission can never retire: the driver keeps
-the channel outstanding, the GPU stays in P0 at full clocks (audible fan), and
-the driver holds internal locks that other processes block behind. On the NVIDIA
-470 Kepler driver this took the whole host down. `semtest.c` section C originally
-did exactly this; it now uses a fence with a 2 s timeout instead.
+Never issue a submission that waits on a semaphore which is never signalled.
+That submission can never retire: the driver keeps the channel outstanding,
+the GPU stays in P0 at full clocks (audible fan), and the driver holds
+internal locks that other processes block behind. On the NVIDIA 470 Kepler
+driver this took the whole host down. A fence timeout bounds only the
+observer's wait; it neither cancels the submission nor unblocks the queue.
+`semtest.c` section C is therefore disabled by default and must only be
+enabled on an isolated sacrificial host.
 
 Probes against a closed driver should be treated as potentially destabilising:
 run the smallest test that answers the question, and prefer a bounded wait.
@@ -27,8 +31,8 @@ run the smallest test that answers the question, and prefer a bounded wait.
 
 | File | What it establishes |
 |---|---|
-| `coherency.c` + `marker.comp` | **The decisive one.** Classifies a failed Vulkan compute dispatch as "dispatch missing" vs "host→device broken" vs "device→host broken". On the NVIDIA 470 Kepler driver the dispatch is missing: the fence signals success and the output buffer is untouched. |
-| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. Reports "GPU COMPUTE IS BROKEN" on NVIDIA, correct on RADV. |
+| `coherency.c` + `marker.comp` | Classifies a Vulkan compute iteration as correct, host→device broken, device→host broken, or ambiguous. A successful submit and wait with neither GPU-written value visible is ambiguous: the dispatch may not have run, or device-to-host visibility may have failed. |
+| `execprobe.c` | Simpler correctness check: N dispatch+readback cycles, each compared against expected values. A failed submit, failed fence wait, or wrong output makes the iteration fail. |
 | `vkprobe.c` | Compute pipeline: create device, allocate, bind, dispatch, read back, verify bit-exact. Proves the pipeline *construction* is healthy. Also times repeated submit+wait cycles to detect per-submission state accumulation. |
 | `semtest.c` | Semaphore path matrix: plain submit, binary-semaphore signal, binary-semaphore wait, timeline-signal submit, timeline wait. Isolates which path the driver mishandles. |
 | `tlsprobe.c` | Timeline-semaphore stages timed separately: host signal, counter read, submit-with-signal, queue idle, counter read, wait. Shows exactly which stage fails and how long the failure takes. |
@@ -96,14 +100,16 @@ also ignored the submit and wait results and never incremented its
 dispatch.
 
 Both probes now reset the fence before every submit
-(`vkResetFences`), check the submit and wait results, and classify a
-device-to-host visibility failure separately. Re-measured on the same host,
-card and driver, the 470 driver's simple Vulkan compute path is **correct**:
-`coherency` 10/10, `execprobe` 10/10 at 0.03-0.30 ms per dispatch.
+(`vkResetFences`) and check the submit and wait results. `execprobe` counts a
+failed submit or wait as a failed iteration. `coherency` reports the
+successful-but-invisible case as ambiguous rather than claiming a missing
+dispatch. Re-measured on the same host, card and driver, the 470 driver's
+simple Vulkan compute path is **correct**: `coherency` 10/10, `execprobe`
+10/10 at 0.03-0.30 ms per dispatch.
 
 **Conclusion: the 470 driver's simple Vulkan compute path is correct on
 Kepler**, as are its OpenCL and CUDA paths. What remains wrong on it is the
-**ZAC decode path** (which degrades by 2 s per iteration and then segfaults)
-and the **timeline-semaphore path** (which fails with `VK_ERROR_DEVICE_LOST`
-and can deadlock the host on close). See
+**ZAC decode path** (which still segfaults; its mechanism is unexplained) and
+the **timeline-semaphore path** (which fails with `VK_ERROR_DEVICE_LOST` and
+can deadlock the host on close). See
 `../../../docs/KEPLER_VULKAN_ROOTCAUSE.md`.

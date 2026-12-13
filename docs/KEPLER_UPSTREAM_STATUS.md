@@ -101,8 +101,8 @@ Real interest, with **people offering test hardware**:
 This matches the argument in this investigation: **nouveau/NVK is correct but
 leaves performance on the table** (31.7 s per decode against the Kaveri's
 1.71-2.09 s). The 470 proprietary driver is faster and its simple Vulkan
-compute path is correct, but its ZAC decode path degrades by 2 s per iteration
-and then segfaults, and its timeline-semaphore path can deadlock the host — see
+compute path is correct, but its ZAC decode path segfaults with its mechanism
+still unexplained, and its timeline-semaphore path can deadlock the host — see
 `KEPLER_VULKAN_ROOTCAUSE.md`.
 
 ## What a Kepler target would actually require
@@ -117,9 +117,9 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    slots. That is a second oracle alongside 580, not a variant of it.
    - The 470 module is REA-able: unstripped, 38,640 `_nv*rm` symbols, parses
      cleanly under REA (`analysis/closed-driver-470/`).
-   - 2,180 of this repo's 4,542 known 580 RM class names also exist in 470, so
-     the class-id knowledge transfers substantially; the delta is the
-     Kepler-era surface.
+   - 2,180 of this repo's 4,542 `_nv*rm` names also exist in 470. This is a
+     symbol-name overlap, not a class-ID comparison; the Kepler class IDs
+     are recovered separately from the 470 class tables and UVM sources.
 2. **A legacy-RM profile family.** The 470 module has **no GMCAPI/GSP-RM** (zero
    `gmcapi` symbols), so it is the old pre-GSP Resource Manager. The existing
    `v615_71_09`/`v620_85_02`/`v621_73_03` profiles are all GSP-RM and cannot be
