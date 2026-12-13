@@ -2469,8 +2469,10 @@ pub(crate) unsafe fn update_live_telemetry(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
-        let raw_temp = rd(0x2_0400);
-        let bar0_ok = (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX;
+        let mut raw_temp = 0u32;
+        let bar0_ok = nv_rs_pci_read32(pci, 0x2_0400, &mut raw_temp) == 0
+            && (raw_temp >> 20) != 0xbad
+            && raw_temp != u32::MAX;
         if bar0_ok {
             let c = (raw_temp & 0x1ff) as i32;
             if (1..=125).contains(&c) {
