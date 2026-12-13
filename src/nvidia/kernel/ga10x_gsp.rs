@@ -4255,6 +4255,10 @@ impl Ga10xGsp {
         }
     }
 
+    pub(crate) fn pending_hbm_baseline(&self) -> u32 {
+        self.ga100_hbm_baseline
+    }
+
     /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
     /// PCI bus-master shutdown is verified (otherwise `bus_master` and DMA backing are preserved: a
     /// leak rather than a device writing into reused pages), then the flush register and DMA context.
@@ -4305,9 +4309,12 @@ impl Ga10xGsp {
                 self.dma_open = false;
             }
         }
-        self.release_os();
+        let dma_closed = quiesced && !self.dma_open;
+        if dma_closed {
+            self.release_os();
+        }
         FiniStatus {
-            dma_closed: quiesced && !self.dma_open,
+            dma_closed,
             pending_hbm_baseline: self.ga100_hbm_baseline,
         }
     }
@@ -4324,6 +4331,7 @@ impl Ga10xGsp {
         }
         self.radix3.abandon_pci();
         self.ucodes_radix3.abandon_pci();
+        self.release_os();
         true
     }
 }
@@ -5392,6 +5400,35 @@ pub(crate) fn gmc_active() -> bool {
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     unsafe { Heap::<Ga10xGsp>::zeroed() }
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_state(pci: *mut c_void) -> Heap<Ga10xGsp> {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.pci = pci;
+    gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.unwrap();
+    gsp.dma_open = true;
+    gsp.vbios = alloc_zeroed(4096);
+    gsp.elem = alloc_zeroed(fw::MAX_ELEMENT_BYTES);
+    assert!(!gsp.vbios.is_null() && !gsp.elem.is_null());
+    state
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_hbm(gsp: &mut Ga10xGsp, baseline: u32) {
+    gsp.ga100_hbm_baseline = baseline;
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_dma_enabled(gsp: &mut Ga10xGsp) {
+    unsafe { gsp.bus_master.enable(gsp.pci) }.unwrap();
+    gsp.boot.alloc_into(&mut gsp.dma, 4096).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_os_live(gsp: &Ga10xGsp) -> bool {
+    !gsp.vbios.is_null() && !gsp.elem.is_null()
 }
 
 #[cfg(test)]

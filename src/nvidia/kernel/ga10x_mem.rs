@@ -142,6 +142,18 @@ pub(crate) struct Ga10xMem {
 }
 
 impl Ga10xMem {
+    /// Exercise the real page allocator against the CPU fixture's bounded WC aperture.
+    #[cfg(test)]
+    pub(crate) fn test_pool(&mut self, bitmap: &mut [u64], pci: *mut c_void) {
+        assert!(self.map.is_null());
+        self.regs = Regs(pci);
+        self.map = bitmap.as_mut_ptr();
+        self.int_pages = bitmap.len() * 64;
+        self.int_floor = 0x1_0000;
+        self.int_top = self.int_floor + ((self.int_pages as u64) << 12);
+        self.pt_wc = true;
+    }
+
     #[inline(never)]
     pub fn init(
         &mut self,
