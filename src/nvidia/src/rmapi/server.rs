@@ -629,6 +629,14 @@ pub fn gsp_host_side_control(cmd: u32) -> bool {
     )
 }
 
+fn active_internal_class(active: abi::Abi, object: &ObjectRef) -> u32 {
+    match active {
+        abi::Abi::R580 => object.internal_class,
+        abi::Abi::Gmc => abi::resource_in(active, object.class)
+            .map_or(object.internal_class, |d| d.internal_class),
+    }
+}
+
 fn find_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     let methods = t.methods;
     if let Some(method) = methods
@@ -1192,6 +1200,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::RESOURCE_LOST);
         }
         Ok(object)
+    }
+
+    /// Returns `true` when `(client, object)` exists, `flags` carries neither rejected bits nor
+    /// `CONTROL_FLAG_SERIALIZED`, and the object's NVOC class hierarchy in the active ABI admits
+    /// RM control `cmd` (matching [`Self::control_plan`] and [`Self::control_with_version`]).
+    pub fn admits_control(&self, client: u32, object: u32, cmd: u32, flags: u32) -> bool {
+        if (flags & (CONTROL_FLAGS_REJECTED | CONTROL_FLAG_SERIALIZED)) != 0 {
+            return false;
+        }
+        let Ok(obj) = self.control_target(client, object) else {
+            return false;
+        };
+        let active = abi::current();
+        let tables = abi::tables(active);
+        let internal = active_internal_class(active, &obj);
+        object_method(&tables, internal, cmd).is_some()
     }
     fn object_exists(&self, client: u32, handle: u32) -> bool {
         handle == client || self.resource_slot(client, handle).is_some()
@@ -2099,11 +2123,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
         let tables = abi::tables(active);
-        let internal = match active {
-            abi::Abi::R580 => object.internal_class,
-            abi::Abi::Gmc => abi::resource_in(active, object.class)
-                .map_or(object.internal_class, |d| d.internal_class),
-        };
+        let internal = active_internal_class(active, &object);
         let method = if let Some(method) = object_method(&tables, internal, request.cmd) {
             method
         } else if request.cmd == 0x0000_3d0f

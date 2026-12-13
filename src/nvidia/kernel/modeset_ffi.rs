@@ -179,6 +179,29 @@ unsafe fn any_vblank_listener(gpu_id: u32, head: u32) -> bool {
 /// Takes ownership of `LockGuard` so the removal path can release `nv_rs_rm_api_lock` and wait
 /// for any in-flight vblank callback on the removed slot before returning `NV_OK`.
 #[inline(never)]
+/// Shared last-listener hardware vblank disarm helper for both `NVOS61` and modeset IRQ slot
+/// removal paths: keeps any failed GV100 hardware disarm recorded in `vblank_disarm_pending_mask`
+/// for retry while the head has no listeners, retries any other pending disarms on the GPU, and
+/// returns the hardware disarm status (`Ok(())` or `Err(nv_status)`).
+///
+/// Caller must hold `nv_rs_rm_api_lock` and MUST NOT hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn disarm_head_vblank_after_last_listener(gpu_id: u32, head: u32) -> Result<(), u32> {
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            crate::ga10x_events::set_vblank_intr(g, head, false);
+            Ok(())
+        } else if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+            let res = crate::rmapi_node::gv100_set_head_vblank_irq(gpu_id, head, false);
+            crate::rmapi_node::gv100_retry_pending_vblank_disarms(gpu_id);
+            res
+        } else {
+            Ok(())
+        }
+    }
+}
+
 unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
     unsafe {
         let h_client = ptr::read_unaligned(nvos61.add(0x00) as *const u32);
@@ -236,6 +259,20 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
                 if let Some(g) = crate::ga10x::get(gpu_id) {
                     crate::ga10x_events::set_vblank_intr(g, head, true);
                     crate::ga10x_events::arm(g);
+                } else if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+                    if let Err(st) =
+                        crate::rmapi_node::gv100_set_head_vblank_irq(gpu_id, head, true)
+                    {
+                        cbs[idx].active = false;
+                        cbs[idx].p_proc = 0;
+                        ptr::write_unaligned(status_ptr, st);
+                        return;
+                    }
+                } else if crate::rmapi_node::gpu_has_failed_gv100_display(gpu_id) {
+                    cbs[idx].active = false;
+                    cbs[idx].p_proc = 0;
+                    ptr::write_unaligned(status_ptr, 0x40); // NV_ERR_INVALID_STATE
+                    return;
                 }
             }
             ptr::write_unaligned(status_ptr, NV_OK);
@@ -251,11 +288,14 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
                 }
             }
             #[cfg(not(nv_rs_edu_guest))]
+            let mut disarm_status = NV_OK;
+            #[cfg(nv_rs_edu_guest)]
+            let disarm_status = NV_OK;
+            #[cfg(not(nv_rs_edu_guest))]
             if let Some((_, rem_gpu, rem_head)) = removed {
                 if !any_vblank_listener(rem_gpu, rem_head) {
-                    let _node_guard = RmapiNodeLockGuard::acquire();
-                    if let Some(g) = crate::ga10x::get(rem_gpu) {
-                        crate::ga10x_events::set_vblank_intr(g, rem_head, false);
+                    if let Err(st) = disarm_head_vblank_after_last_listener(rem_gpu, rem_head) {
+                        disarm_status = st;
                     }
                 }
             }
@@ -266,7 +306,7 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
                     core::hint::spin_loop();
                 }
             }
-            ptr::write_unaligned(status_ptr, NV_OK);
+            ptr::write_unaligned(status_ptr, disarm_status);
         }
     }
 }
@@ -433,6 +473,29 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
                     crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
                 }
                 crate::ga10x_events::arm(g);
+            } else if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+                let arm_err = if ev == DispIrqEventKind::Vblank {
+                    match crate::rmapi_node::gv100_set_head_vblank_irq(
+                        gpu_id,
+                        head_or_dpy_mask,
+                        true,
+                    ) {
+                        Ok(()) => 0,
+                        Err(0x1f) => -22, // -EINVAL (head out of live HW caps)
+                        Err(_) => -5,     // -EIO (HW/PMC arming failed)
+                    }
+                } else if crate::rmapi_node::gv100_arm_hotplug_irq(gpu_id) {
+                    0
+                } else {
+                    -5
+                };
+                if arm_err != 0 {
+                    let _ = irqs_mut().unregister(slot as usize);
+                    return arm_err;
+                }
+            } else if crate::rmapi_node::gpu_has_failed_gv100_display(gpu_id) {
+                let _ = irqs_mut().unregister(slot as usize);
+                return -5;
             }
         }
         slot
@@ -454,10 +517,10 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
                     if cb.kind == DispIrqEventKind::Vblank as u32
                         && !any_vblank_listener(cb.gpu_id, cb.head_or_dpy_mask)
                     {
-                        let _node_guard = RmapiNodeLockGuard::acquire();
-                        if let Some(g) = crate::ga10x::get(cb.gpu_id) {
-                            crate::ga10x_events::set_vblank_intr(g, cb.head_or_dpy_mask, false);
-                        }
+                        // Callback stays detached; any failed hardware disarm is recorded in
+                        // `vblank_disarm_pending_mask` and retried while no listeners exist.
+                        let _ =
+                            disarm_head_vblank_after_last_listener(cb.gpu_id, cb.head_or_dpy_mask);
                     }
                 }
             }
@@ -472,6 +535,96 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
             }
         }
         removed
+    }
+}
+
+/// Collects up to `batch.len()` matching registered IRQ slots starting at `*start_slot` under
+/// `nv_rs_rm_api_lock`, advancing `*start_slot` past the scanned prefix and marking collected
+/// slots in-flight. Shared by `nv_rs_modeset_dispatch_irq` and `dispatch_dp_hpd_irq`.
+unsafe fn collect_irq_slots(
+    irqs: &DispIrqRegistry,
+    ev: DispIrqEventKind,
+    gpu_id: u32,
+    head_or_dpy: u32,
+    extra_unplug_mask: u32,
+    start_slot: &mut usize,
+    batch: &mut [IrqDispatchItem; 4],
+) -> usize {
+    let mut count = 0usize;
+    while *start_slot < MAX_DISP_IRQ_CALLBACKS && count < batch.len() {
+        let slot = *start_slot;
+        *start_slot += 1;
+        if let Some(s) = irqs.slot_info(slot) {
+            if s.active && s.kind == ev as u32 && s.gpu_id == gpu_id {
+                let matched = match ev {
+                    DispIrqEventKind::Hotplug => {
+                        (s.head_or_dpy_mask & (head_or_dpy | extra_unplug_mask)) != 0
+                    }
+                    DispIrqEventKind::Vblank | DispIrqEventKind::RgLine => {
+                        s.head_or_dpy_mask == head_or_dpy
+                    }
+                };
+                if matched {
+                    IRQ_SLOT_INFLIGHT[slot].fetch_add(1, Ordering::AcqRel);
+                    batch[count] = IrqDispatchItem {
+                        slot: slot as u8,
+                        callback_fn: s.callback_fn,
+                        user_data: s.user_data,
+                    };
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+unsafe fn invoke_irq_slots(batch: &[IrqDispatchItem; 4], count: usize, head_or_dpy: u32) {
+    let mut i = 0;
+    while i < count {
+        if batch[i].callback_fn != 0 {
+            let cb: extern "C" fn(usize, u32) =
+                unsafe { core::mem::transmute(batch[i].callback_fn) };
+            cb(batch[i].user_data, head_or_dpy);
+        }
+        IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
+        i += 1;
+    }
+}
+
+/// Dispatches DisplayPort HPD IRQ (short-pulse attention) notifications to ALL matching registered
+/// hotplug listeners (across all `MAX_DISP_IRQ_CALLBACKS` slots in bounded 4-slot batches)
+/// WITHOUT recording synthetic plug/unplug edge bits in `DISP_IRQS`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn dispatch_dp_hpd_irq(gpu_id: u32, dpy_mask: u32) -> u32 {
+    if dpy_mask == 0 {
+        return 0;
+    }
+    unsafe {
+        let mut total = 0u32;
+        let mut next_slot = 0usize;
+        let mut batch = [IrqDispatchItem::default(); 4];
+        while next_slot < MAX_DISP_IRQ_CALLBACKS {
+            let count = {
+                let _guard = LockGuard::acquire();
+                collect_irq_slots(
+                    irqs_mut(),
+                    DispIrqEventKind::Hotplug,
+                    gpu_id,
+                    dpy_mask,
+                    0,
+                    &mut next_slot,
+                    &mut batch,
+                )
+            };
+            if count == 0 {
+                break;
+            }
+            invoke_irq_slots(&batch, count, dpy_mask);
+            total += count as u32;
+        }
+        total
     }
 }
 
@@ -496,9 +649,10 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
         let mut vb_batch =
             [core::mem::MaybeUninit::<VblankDispatchItem>::uninit(); MAX_NVOS61_VBLANK_CBS];
         let mut vb_slots = [0u8; MAX_NVOS61_VBLANK_CBS];
-        let mut count = 0usize;
+        let mut next_slot = 0usize;
+        let mut total = 0usize;
         let mut vb_count = 0usize;
-        {
+        let first_count = {
             let _guard = LockGuard::acquire();
             match ev {
                 DispIrqEventKind::Hotplug => {
@@ -525,41 +679,46 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
                 }
                 DispIrqEventKind::RgLine => {}
             }
-            let irqs = irqs_mut();
-            let mut slot = 0usize;
-            while slot < MAX_DISP_IRQ_CALLBACKS && count < batch.len() {
-                if let Some(s) = irqs.slot_info(slot) {
-                    if s.active && s.kind == ev as u32 && s.gpu_id == gpu_id {
-                        let matched = match ev {
-                            DispIrqEventKind::Hotplug => {
-                                (s.head_or_dpy_mask & (head_or_dpy | extra_unplug_mask)) != 0
-                            }
-                            DispIrqEventKind::Vblank | DispIrqEventKind::RgLine => {
-                                s.head_or_dpy_mask == head_or_dpy
-                            }
-                        };
-                        if matched {
-                            IRQ_SLOT_INFLIGHT[slot].fetch_add(1, Ordering::AcqRel);
-                            batch[count] = IrqDispatchItem {
-                                slot: slot as u8,
-                                callback_fn: s.callback_fn,
-                                user_data: s.user_data,
-                            };
-                            count += 1;
-                        }
-                    }
+            let count = collect_irq_slots(
+                irqs_mut(),
+                ev,
+                gpu_id,
+                head_or_dpy,
+                extra_unplug_mask,
+                &mut next_slot,
+                &mut batch,
+            );
+            #[cfg(not(nv_rs_edu_guest))]
+            if ev == DispIrqEventKind::Vblank && count == 0 && vb_count == 0 {
+                // Retry any previously failed GV100 hardware vblank disarm when a vblank arrives
+                // for a head with no remaining listeners.
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+                    crate::rmapi_node::gv100_retry_pending_vblank_disarms(gpu_id);
                 }
-                slot += 1;
             }
-        }
-        let mut i = 0;
-        while i < count {
-            if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+            count
+        };
+        invoke_irq_slots(&batch, first_count, head_or_dpy);
+        total += first_count;
+        while first_count == batch.len() && next_slot < MAX_DISP_IRQ_CALLBACKS {
+            let count = {
+                let _guard = LockGuard::acquire();
+                collect_irq_slots(
+                    irqs_mut(),
+                    ev,
+                    gpu_id,
+                    head_or_dpy,
+                    extra_unplug_mask,
+                    &mut next_slot,
+                    &mut batch,
+                )
+            };
+            if count == 0 {
+                break;
             }
-            IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
-            i += 1;
+            invoke_irq_slots(&batch, count, head_or_dpy);
+            total += count;
         }
         let mut j = 0;
         while j < vb_count {
@@ -571,7 +730,7 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
             NVOS61_VBLANK_INFLIGHT[vb_slots[j] as usize].fetch_sub(1, Ordering::Release);
             j += 1;
         }
-        (count + vb_count) as u32
+        (total + vb_count) as u32
     }
 }
 
@@ -724,14 +883,26 @@ pub struct NvRsKmsGpuCaps {
     pub os_device_ptr: usize,
 }
 
-#[inline(always)]
-fn has_live_gsp_display() -> bool {
+/// Returns `true` when `ops_cmd` targets a GPU backed by a live hardware display engine
+/// (GSP-RM or pre-GSP Volta GV100 NvDisplay `v03_00`). Headless, EDU, and mock GPUs return
+/// `false` so only they use the fallback synthetic `DisplayEngineState`.
+#[inline(never)]
+unsafe fn op_uses_live_hw_display(op_raw: u32, ops_cmd: *const core::ffi::c_void) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        crate::ga10x::any_active() || crate::gsp_bringup::any_active_session()
+        if !crate::ga10x::any_active()
+            && !crate::gsp_bringup::any_active_session()
+            && !crate::gv100_display::any_active_or_failed()
+        {
+            return false;
+        }
+        // Strict lock order: caller holds `nv_rs_rm_api_lock`; acquire `nv_rs_rmapi_lock` briefly.
+        let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+        unsafe { crate::rmapi_node::resolve_kernel_op_live_hw_display(op_raw, ops_cmd) }
     }
     #[cfg(nv_rs_edu_guest)]
     {
+        let _ = (op_raw, ops_cmd);
         false
     }
 }
@@ -832,14 +1003,13 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
             handle_nvos61_vblank_cb((ops_cmd as *mut u8).add(8), guard);
             return;
         }
-        let _guard = guard;
         // Set when this op frees the RM client root; the client's local display
         // slots must be retired after the generic free succeeds.
         let mut retire_client = 0u32;
-        // On live GSP-RM GPUs (Turing–Blackwell desktop), route Display RM allocs,
-        // NV0073 controls, and frees directly through execute_kernel_rmapi_op -> GSP-RM
-        // so GSP firmware drives real physical connectors, EDID, SORs, and heads.
-        if !has_live_gsp_display() {
+        // Per-GPU hardware display dispatch: GSP-RM GPUs route through `gsp_route`/`gsp_bringup`,
+        // live display-equipped Volta GV100 GPUs route through `gv100_display`, and ONLY headless,
+        // EDU, or host-mock GPUs use the synthetic fallback `DISP_ENGINE`.
+        if !op_uses_live_hw_display(op_raw, ops_cmd) {
             match RmKernelOp::from_u32(op_raw) {
                 Some(RmKernelOp::Control) => {
                     // NVOS54_PARAMETERS at ops_cmd + 8:
@@ -946,6 +1116,11 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
                 }
             }
         }
+        // Release `nv_rs_rm_api_lock` BEFORE waiting on any cancelled in-flight GV100 AWAKEN
+        // callback so a callback acquiring RM locks cannot deadlock against teardown.
+        drop(guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_events::gv100_wait_cancelled_kcbs();
     }
 }
 
@@ -1214,20 +1389,29 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let rc = crate::gsp_route::modeset_gsp_register_mem(
-            gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
-        );
-        if rc == 0 && (h_class == 0 || h_class == 0x0040) {
-            let _ = crate::rmapi_node::register_modeset_video_mem(
-                h_client,
-                h_device,
-                h_memory,
-                gpu_id,
-                phys_addr,
-                size,
-                pte_kind as u8,
+        let rc = if crate::ga10x::get(gpu_id).is_some() {
+            let rc = crate::gsp_route::modeset_gsp_register_mem(
+                gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
             );
-        }
+            if rc == 0 && (h_class == 0 || h_class == 0x0040) {
+                let _ = crate::rmapi_node::register_modeset_video_mem(
+                    h_client,
+                    h_device,
+                    h_memory,
+                    gpu_id,
+                    phys_addr,
+                    size,
+                    pte_kind as u8,
+                );
+            }
+            rc
+        } else if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+            crate::rmapi_node::gv100_modeset_register_mem(
+                gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
+            )
+        } else {
+            0x56
+        };
         rc
     }
     #[cfg(nv_rs_edu_guest)]
@@ -1261,17 +1445,25 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_alloc_ctxdma(
-            gpu_id,
-            h_client,
-            h_device,
-            h_subdevice,
-            h_ctxdma,
-            h_memory,
-            flags,
-            offset,
-            limit,
-        )
+        if crate::ga10x::get(gpu_id).is_some() {
+            crate::gsp_route::modeset_gsp_alloc_ctxdma(
+                gpu_id,
+                h_client,
+                h_device,
+                h_subdevice,
+                h_ctxdma,
+                h_memory,
+                flags,
+                offset,
+                limit,
+            )
+        } else if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+            crate::rmapi_node::gv100_modeset_alloc_ctxdma(
+                gpu_id, h_client, h_device, h_ctxdma, h_memory, flags, offset, limit,
+            )
+        } else {
+            0x56
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -1306,12 +1498,101 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+        if crate::ga10x::get(gpu_id).is_some() {
+            crate::gsp_route::modeset_gsp_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+        } else if crate::rmapi_node::gpu_has_live_gv100_display(gpu_id) {
+            crate::rmapi_node::gv100_modeset_bind_ctxdma(gpu_id, h_client, h_channel, h_ctxdma)
+        } else {
+            0x56
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, h_client, h_channel, h_ctxdma);
         0x56
+    }
+}
+
+/// Confirms exact channel and PRAMIN hash-entry retirement for a modeset-owned coherent DMA
+/// buffer on a live or retained GV100 display engine, retrying pending channel deallocation and
+/// exact hash cleanup first. Returns `true` iff the GV100 runtime confirms BOTH the specified
+/// channel and the exact `(h_client, h_ctxdma, h_mem)` hash/backing reference are retired.
+/// Updates `*out_hash_busy` when non-null and a GV100 display runtime owns `gpu_id`.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+/// Captures the active monotonic display client-instance generation for `(gpu_id, h_client)`
+/// before freeing `h_client`, binding deferred PB reclamation to the original client and GPU
+/// display runtime lifetime (`0` when no GV100 display client exists).
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_display_client_gen(gpu_id: u32, h_client: u32) -> u64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::gv100_display_client_gen(gpu_id, h_client)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, h_client);
+        0
+    }
+}
+
+/// Retries pending hardware channel deallocation and exact PRAMIN ContextDMA hash cleanup for a
+/// modeset-owned coherent DMA buffer bound to `(client_gen, h_client)` on a live or retained
+/// GV100 display engine.
+///
+/// Returns:
+/// - `1`: matching GV100 display runtime confirmed both channel and PRAMIN hash are retired.
+/// - `0`: matching GV100 display runtime confirmed retirement is still pending (`*out_hash_busy`
+///   updated).
+/// - `-1`: no matching GV100 display runtime lifetime owns `(gpu_id, client_gen)` (caller may
+///   fall back to BAR0 / PCI quiescence checks).
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nv_rs_modeset_confirm_pb_retired(
+    gpu_id: u32,
+    client_gen: u64,
+    h_client: u32,
+    h_ctxdma: u32,
+    h_mem: u32,
+    ch_class: u32,
+    ch_inst: u32,
+    out_hash_busy: *mut bool,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        if let Some((retired, hash_busy)) = crate::rmapi_node::gv100_confirm_pb_retired(
+            gpu_id, client_gen, h_client, h_ctxdma, h_mem, ch_class, ch_inst,
+        ) {
+            if !out_hash_busy.is_null() {
+                *out_hash_busy = hash_busy;
+            }
+            return if retired { 1 } else { 0 };
+        }
+        -1
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (
+            gpu_id,
+            client_gen,
+            h_client,
+            h_ctxdma,
+            h_mem,
+            ch_class,
+            ch_inst,
+            out_hash_busy,
+        );
+        -1
     }
 }
 
@@ -3721,5 +4002,61 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU32;
+
+    static DP_IRQ_CALLS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+
+    extern "C" fn dp_irq_cb(idx: usize, dpy_mask: u32) {
+        if idx < DP_IRQ_CALLS.len() && dpy_mask == 0x0001_0000 {
+            DP_IRQ_CALLS[idx].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn dispatch_dp_hpd_irq_delivers_to_all_matching_listeners_beyond_four() {
+        const TEST_GPU: u32 = 0x0055_0001;
+        const TEST_DPY: u32 = 0x0001_0000;
+        for c in DP_IRQ_CALLS.iter() {
+            c.store(0, Ordering::Relaxed);
+        }
+        let mut slots = [0i32; 6];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = unsafe {
+                nv_rs_modeset_register_irq_callback(
+                    1,
+                    TEST_GPU,
+                    TEST_DPY,
+                    0,
+                    dp_irq_cb as *const () as usize,
+                    i,
+                )
+            };
+            assert!(*slot >= 0, "listener {i} registration must succeed");
+        }
+        let delivered = unsafe { dispatch_dp_hpd_irq(TEST_GPU, TEST_DPY) };
+        assert_eq!(delivered, 6);
+        for (i, c) in DP_IRQ_CALLS.iter().enumerate() {
+            assert_eq!(
+                c.load(Ordering::Relaxed),
+                1,
+                "DP HPD IRQ listener {i} must be notified"
+            );
+        }
+        // DP HPD IRQ attention must NOT fabricate plug/unplug edge bits in DISP_IRQS.
+        let (plug, unplug) = unsafe {
+            let _guard = LockGuard::acquire();
+            irqs_mut().take_hotplug_state()
+        };
+        assert_eq!((plug, unplug), (0, 0));
+
+        for &slot in slots.iter() {
+            assert!(unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) });
+        }
     }
 }

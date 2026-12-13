@@ -65,6 +65,8 @@ mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
+#[cfg(not(nv_rs_edu_guest))]
+mod gv100_display;
 #[allow(dead_code)]
 mod gv11b_platform;
 #[allow(dead_code)]
