@@ -955,6 +955,42 @@ pub trait Engine {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+
+    /// Returns `Ok(())` when `gpu`'s native pre-GSP display runtime is ready to accept hardware
+    /// display channel allocations, or `Err(status::INVALID_STATE)` when display initialization
+    /// failed or teardown/retirement is still pending.
+    fn display_runtime_ready(&self, _gpu: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    /// Retires native pre-GSP display hardware state owned by `(client, handle)` of RM class
+    /// `class` during `Objects::destruct` (channels, `0xc370` display root, or `0x0002` ContextDMA).
+    fn destruct_display_object(&mut self, _gpu: u32, _client: u32, _handle: u32, _class: u32) {}
+
+    /// Returns `true` when backing memory `(client, handle)` on `gpu` is still referenced by an
+    /// active or unconfirmed-retirement display channel or ContextDMA binding and must stay pinned.
+    fn display_memory_busy(&mut self, _gpu: u32, _client: u32, _handle: u32) -> bool {
+        false
+    }
+
+    /// Extent-aware variant of [`Self::display_memory_busy`] for VRAM orphans whose `[offset,
+    /// offset + bytes)` range can be checked directly (such as `MODESET_VRAM_CLIENT` tokens).
+    fn display_vram_busy(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        _offset: u64,
+        _bytes: u64,
+    ) -> bool {
+        self.display_memory_busy(gpu, client, handle)
+    }
+
+    /// Returns `true` when this engine provider can accurately confirm display retirement for
+    /// display-pinned memory orphans (`false` for software-only `NoEngine` rollback).
+    fn tracks_display_memory(&self) -> bool {
+        self.has_engine()
+    }
 }
 
 /// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
@@ -6593,6 +6629,7 @@ mod unit_tests {
                 size: 0x1000,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
                 backing: Backing::System {
                     pages: 0x77,
                     contiguous: false,
@@ -6612,6 +6649,7 @@ mod unit_tests {
                 size: 0x1000,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
                 backing: Backing::Video {
                     offset: 0x88_0000,
                     bytes: 0x1000,

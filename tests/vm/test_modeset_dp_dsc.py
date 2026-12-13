@@ -1867,6 +1867,73 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 }
 """
 
+KMS_CLOSE_HANDLE_MACROS = r"""
+#define NV_KMS_H_CORE_PB_MEM     0x00080008U
+#define NV_KMS_H_CORE_PB_CTX     0x00080009U
+#define NV_KMS_H_WIN_PB_MEM_BASE 0x00080010U
+#define NV_KMS_H_WIN_PB_CTX_BASE 0x00080018U
+#define NV_KMS_H_CORE_CH         0x00080020U
+#define NV_KMS_H_WIN_CH_BASE     0x00080030U
+#define NV_KMS_H_CURSOR_CH_BASE  0x00080040U
+#define NV_KMS_H_CRC_MEM_BASE    0x00080050U
+struct nv_rs_retained_pb_entry;
+"""
+
+KMS_CLOSE_RECLAIM_SHIMS = r"""
+static u64 nv_rs_modeset_display_client_gen(u32 gpu_id, u32 h_client) {
+    (void)gpu_id;
+    (void)h_client;
+    return 0ULL;
+}
+static int nv_rs_modeset_confirm_pb_retired(u32 gpu_id, u64 client_gen,
+                                            u32 h_client, u32 h_ctxdma,
+                                            u32 h_mem, u32 ch_class,
+                                            u32 ch_inst, bool *out_hash_busy) {
+    (void)gpu_id;
+    (void)client_gen;
+    (void)h_client;
+    (void)h_ctxdma;
+    (void)h_mem;
+    (void)ch_class;
+    (void)ch_inst;
+    (void)out_hash_busy;
+    return -1;
+}
+static void kms_free_dma_with_reclaim(struct nv_rs_modeset_dma_buf *buf,
+                                      struct nv_rs_retained_pb_entry **slot) {
+    if (buf && buf->os_handle)
+        nv_rs_modeset_dma_free(buf);
+    if (slot && *slot) {
+        kfree(*slot);
+        *slot = NULL;
+    }
+}
+static void kms_retain_unconfirmed_pb(u32 gpu_id, u64 client_gen, u32 h_client,
+                                      u32 h_ctxdma, u32 h_mem, u32 ch_class,
+                                      u32 ch_inst, bool hash_busy,
+                                      struct nv_rs_modeset_dma_buf *pb,
+                                      struct nv_rs_retained_pb_entry **slot) {
+    (void)gpu_id;
+    (void)client_gen;
+    (void)h_client;
+    (void)h_ctxdma;
+    (void)h_mem;
+    (void)ch_class;
+    (void)ch_inst;
+    (void)hash_busy;
+    (void)pb;
+    if (slot && *slot) {
+        kfree(*slot);
+        *slot = NULL;
+    }
+}
+static u32 kms_rm_free(u32 root, u32 parent, u32 old) {
+    if ((parent == 0U && old == root) || old == NV_KMS_H_NVDISPLAY)
+        return kms_rm_free_status(root, parent, old);
+    return 0U;
+}
+"""
+
 
 def extract_block(source: str, start_marker: str, end_marker: str) -> str:
     start = source.index(start_marker)
@@ -2312,6 +2379,7 @@ typedef int64_t s64;
 #define NV_RS_KMS_MAX_HEADS   4U
 #define NV_KMS_H_DEVICE       0x00080001U
 #define NV_KMS_H_NVDISPLAY    0x00080004U
+{KMS_CLOSE_HANDLE_MACROS}
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_HEAD_SET_CTRL_CURSOR   0x009cU
@@ -2386,8 +2454,10 @@ struct nv_rs_kms_head_state {{
     u32  hw_dpy_id;
     bool hw_dsc_enabled;
     bool crc_notifier_ready;
+    bool crc_notifier_mem_registered;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
+    struct nv_rs_retained_pb_entry *crc_notifier_reclaim;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
@@ -2397,11 +2467,15 @@ struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_open;
     bool hw_channels_ready;
-    struct {{ u32 core_channel_class; u32 disp_class; }} caps;
+    struct {{ u32 core_channel_class; u32 window_channel_class; u32 disp_class; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
+    struct nv_rs_retained_pb_entry *core_pb_reclaim;
     u32 core_put;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_retained_pb_entry *win_pb_reclaim[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    bool cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -2515,6 +2589,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     return true;
 }}
 
+{KMS_CLOSE_RECLAIM_SHIMS}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -3010,6 +3085,7 @@ typedef int64_t s64;
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DEVICE 0x00080001U
 #define NV_KMS_H_NVDISPLAY 0x00080004U
+{KMS_CLOSE_HANDLE_MACROS}
 #define NV_UDISP_NVDISP_CORE_BASE 0x680000ULL
 
 struct list_head {{ struct list_head *next, *prev; }};
@@ -3095,7 +3171,7 @@ struct nv_rs_kms_retained_session {{
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
-    u32 core_channel_class, disp_class;
+    u32 core_channel_class, window_channel_class, disp_class;
     u8 display_present;
     u64 bar0_phys, bar0_size;
 }};
@@ -3108,8 +3184,10 @@ struct nv_rs_kms_head_state {{
     int vblank_work;
     struct list_head vblank_waiters;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool crc_notifier_mem_registered;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
+    struct nv_rs_retained_pb_entry *crc_notifier_reclaim;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
@@ -3119,8 +3197,12 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_gpu_caps caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
+    struct nv_rs_retained_pb_entry *core_pb_reclaim;
     u32 core_put;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_retained_pb_entry *win_pb_reclaim[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    bool cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
@@ -3237,6 +3319,12 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     return true;
 }}
 
+static void kms_reap_retained_pbs(u32 gpu_id_filter, bool exiting) {{
+    (void)gpu_id_filter;
+    (void)exiting;
+}}
+
+{KMS_CLOSE_RECLAIM_SHIMS}
 {retain_block}
 {retain_masks_fn}
 {retain_fn}

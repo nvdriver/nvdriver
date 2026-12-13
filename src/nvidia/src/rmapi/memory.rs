@@ -2396,11 +2396,19 @@ pub trait OsMemory {
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
     fn post_os_event_file(&mut self, _file: u64) {}
+    /// Returns `true` when this OS provider can actually release pinned host backing pages
+    /// (`false` for software-only `NoOs` rollback).
+    fn can_release_memory(&self) -> bool {
+        true
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
 pub struct NoOs;
 impl OsMemory for NoOs {
+    fn can_release_memory(&self) -> bool {
+        false
+    }
     fn alloc_pages(
         &mut self,
         _: u32,
@@ -2562,6 +2570,28 @@ pub struct Object {
     pub p2p: u32,
     /// True when created via `NV_ESC_RM_DUP_OBJECT`; freeing does not release backing storage.
     pub duped: bool,
+    /// Non-zero `(orig_client, orig_handle)` when converted in place (`handle == 0`) to a
+    /// display-pinned orphan awaiting hardware retirement; `(0, 0)` for all other objects.
+    pub display_pin: (u32, u32),
+}
+
+impl Object {
+    /// Returns `true` when this slot is a display-pinned orphan (`handle == 0` with non-zero
+    /// original `(client, handle)` owner), distinct from compute-channel USERD orphans.
+    #[inline]
+    pub const fn is_display_orphan(&self) -> bool {
+        self.handle == 0 && self.display_pin.0 != 0 && self.display_pin.1 != 0
+    }
+
+    /// Original `(client, handle)` owner of a display-pinned orphan, if this slot is one.
+    #[inline]
+    pub const fn display_pin_owner(&self) -> Option<(u32, u32)> {
+        if self.is_display_orphan() {
+            Some(self.display_pin)
+        } else {
+            None
+        }
+    }
 }
 
 /// How a video memory object counts in `NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA`.
@@ -2685,8 +2715,12 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// Number of display-pinned orphan entries currently stored in `objects` (O(1) sweep guard).
+    display_orphan_count: u32,
     #[cfg(test)]
     pub pin_export_calls: usize,
+    #[cfg(test)]
+    pub object_slot_ops: usize,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -2765,8 +2799,11 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            display_orphan_count: 0,
             #[cfg(test)]
             pin_export_calls: 0,
+            #[cfg(test)]
+            object_slot_ops: 0,
         }
     }
 
@@ -4011,6 +4048,13 @@ impl<A: RmAlloc> Table<A> {
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         self.object_ids.assign(slot)?;
         self.objects[slot] = Some(object);
+        #[cfg(test)]
+        {
+            self.object_slot_ops += 1;
+        }
+        if object.is_display_orphan() {
+            self.display_orphan_count = self.display_orphan_count.saturating_add(1);
+        }
         self.obj_index.insert(object.client, object.handle, slot);
         if !self.dma_refs_disabled {
             while self.dma_refs.len() <= slot {
@@ -4037,8 +4081,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
     }
-    pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
-        let obj_slot = self.obj_slot(client, handle);
+    fn clear_dma_mappings_for(&mut self, client: u32, handle: u32, obj_slot: Option<usize>) {
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
         if need_dma_scan {
@@ -4050,8 +4093,91 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+    }
+
+    /// Converts live memory entry `(client, handle)` IN PLACE into a tagged display-pinned
+    /// orphan (`client = 0`, `handle = 0`, `display_pin = (client, handle)`). Zero allocation:
+    /// cannot fail even when the memory table is at capacity, preserves `video_cache` and
+    /// `has_backing_ref`, stays distinct from USERD orphans, and is reclaimed by
+    /// [`Self::take_reclaimable_display_orphan`] once the display runtime is no longer busy.
+    pub fn pin_display_orphan(&mut self, client: u32, handle: u32) -> bool {
+        let obj_slot = self.obj_slot(client, handle);
+        self.clear_dma_mappings_for(client, handle, obj_slot);
+        let Some(slot) = obj_slot else {
+            return false;
+        };
+        let Some(obj) = self.objects[slot].as_mut() else {
+            return false;
+        };
+        self.obj_index.remove(client, handle, slot);
+        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
+            self.dma_refs[slot] = 0;
+        }
+        obj.client = 0;
+        obj.handle = 0;
+        obj.p2p = 0;
+        obj.duped = false;
+        if !obj.is_display_orphan() {
+            self.display_orphan_count = self.display_orphan_count.saturating_add(1);
+        }
+        obj.display_pin = (client, handle);
+        true
+    }
+
+    /// Returns the internal identity assigned to object slab slot `slot` (test-only helper to
+    /// verify in-place mutation leaves both slot index and identity unchanged).
+    #[cfg(test)]
+    pub fn slot_object_id(&self, slot: usize) -> u64 {
+        self.object_ids.get(slot)
+    }
+
+    /// Returns `true` when at least one display-pinned orphan currently resides in the table (O(1)).
+    pub const fn has_display_orphan(&self) -> bool {
+        self.display_orphan_count != 0
+    }
+
+    /// Removes and returns the next display-pinned orphan at or after `*cursor` for which
+    /// `is_busy(gpu, orig_client, orig_handle, backing)` is `false`, advancing `*cursor`
+    /// monotonically so each pending orphan is checked at most once per sweep.
+    pub fn take_reclaimable_display_orphan(
+        &mut self,
+        cursor: &mut usize,
+        mut is_busy: impl FnMut(u32, u32, u32, Backing) -> bool,
+    ) -> Option<Object> {
+        let len = self.objects.len();
+        while *cursor < len {
+            let i = *cursor;
+            *cursor += 1;
+            if let Some(obj) = self.objects[i] {
+                if let Some((orig_client, orig_handle)) = obj.display_pin_owner() {
+                    if !is_busy(obj.gpu, orig_client, orig_handle, obj.backing) {
+                        let obj = self.objects.clear_slot(i)?;
+                        #[cfg(test)]
+                        {
+                            self.object_slot_ops += 1;
+                        }
+                        self.display_orphan_count = self.display_orphan_count.saturating_sub(1);
+                        self.video_cache_on_remove(obj.gpu, obj.backing);
+                        return Some(obj);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        let obj_slot = self.obj_slot(client, handle);
+        self.clear_dma_mappings_for(client, handle, obj_slot);
         let slot = obj_slot?;
         let removed = self.objects.clear_slot(slot)?;
+        #[cfg(test)]
+        {
+            self.object_slot_ops += 1;
+        }
+        if removed.is_display_orphan() {
+            self.display_orphan_count = self.display_orphan_count.saturating_sub(1);
+        }
         self.obj_index.remove(client, handle, slot);
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
@@ -4139,7 +4265,7 @@ impl<A: RmAlloc> Table<A> {
         let mut released = None;
         for i in 0..self.objects.len() {
             if let Some(object) = self.objects[i] {
-                if object.gpu == gpu && object.handle == 0 {
+                if object.gpu == gpu && object.handle == 0 && !object.is_display_orphan() {
                     if let Backing::Video {
                         offset: base,
                         scatter_id,
@@ -4171,6 +4297,7 @@ impl<A: RmAlloc> Table<A> {
         pages != 0
             && self.objects.iter().flatten().any(|object| {
                 object.handle == 0
+                    && !object.is_display_orphan()
                     && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
             })
     }
@@ -4183,6 +4310,7 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.objects.iter().position(|slot| {
             slot.is_some_and(|object| {
                 object.handle == 0
+                    && !object.is_display_orphan()
                     && matches!(object.backing, Backing::System { pages: p, .. } if p == pages)
             })
         })?;
@@ -4899,6 +5027,7 @@ mod tests {
             backing: shared,
             p2p: 0,
             duped: false,
+            display_pin: (0, 0),
         };
         let mut table: Table = Table::new();
         table.insert(object(10)).unwrap();
@@ -4954,6 +5083,7 @@ mod tests {
                 backing: backing_a,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         // Duped/IPC alias pointing at the same physical range on the same GPU.
@@ -4966,6 +5096,7 @@ mod tests {
                 backing: backing_a,
                 p2p: 0,
                 duped: true,
+                display_pin: (0, 0),
             })
             .unwrap();
         // Distinct range on the same GPU, plus a range on another GPU.
@@ -4978,6 +5109,7 @@ mod tests {
                 backing: backing_b,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         table
@@ -4989,6 +5121,7 @@ mod tests {
                 backing: backing_a,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
 
@@ -5011,6 +5144,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         table
@@ -5028,6 +5162,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: true,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0x0580_0000));
@@ -5075,6 +5210,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         table
@@ -5086,6 +5222,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: true,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert_eq!(
@@ -5109,6 +5246,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert_eq!(
@@ -5132,6 +5270,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert_eq!(
@@ -5286,6 +5425,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         table
@@ -5297,6 +5437,7 @@ mod tests {
                 backing: mid,
                 p2p: 0,
                 duped: true,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0x1000_0000));
@@ -5319,6 +5460,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert_eq!(table.video_allocated_bytes(7), Ok(0x1400_0000));
@@ -5362,6 +5504,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
 
@@ -5409,6 +5552,7 @@ mod tests {
             },
             p2p: 0,
             duped: false,
+            display_pin: (0, 0),
         };
         table.insert(scatter_obj).unwrap();
 
@@ -5526,6 +5670,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
 
@@ -5557,6 +5702,7 @@ mod tests {
             },
             p2p: 0,
             duped: false,
+            display_pin: (0, 0),
         };
         assert_eq!(
             table.video_phys_at(&rev_obj, 0),
@@ -5631,6 +5777,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
 
@@ -5653,6 +5800,7 @@ mod tests {
             backing,
             p2p: 0,
             duped: false,
+            display_pin: (0, 0),
         };
         table.insert(obj).unwrap();
         // Add a duped handle and two export pins referencing the exact same scatter_id.
@@ -5661,6 +5809,7 @@ mod tests {
                 client: 2,
                 handle: 3,
                 duped: true,
+                display_pin: (0, 0),
                 ..obj
             })
             .unwrap();
@@ -5727,6 +5876,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         let mut blk = make_video_block(0x00a0_0000, 3, 0, 0);
@@ -5748,6 +5898,7 @@ mod tests {
                 backing,
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         assert!(table.pin_export(5, backing));
@@ -5823,6 +5974,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         table
@@ -5840,6 +5992,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: true,
+                display_pin: (0, 0),
             })
             .unwrap();
 
@@ -5878,6 +6031,7 @@ mod tests {
             backing,
             p2p: 0,
             duped,
+            display_pin: (0, 0),
         };
         let mut table: Table = Table::new();
         let shared = video(0x2000_0000, 0x0100_0000);
@@ -6079,6 +6233,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                display_pin: (0, 0),
             })
             .unwrap();
         // A 20 MiB explicit NONCONTIGUOUS(1) request must prefer the contiguous 56 MiB span
@@ -6100,6 +6255,7 @@ mod tests {
             gpu,
             size: bytes,
             duped: false,
+            display_pin: (0, 0),
             p2p: 0,
             backing: Backing::Video {
                 offset,
@@ -6218,6 +6374,7 @@ mod tests {
             gpu: 0,
             size,
             duped: false,
+            display_pin: (0, 0),
             p2p: 0,
             backing: Backing::Virtual {
                 space,

@@ -13,6 +13,7 @@ use crate::gpu::registers::RegisterIo;
 use crate::gpu::stage::GPU_IS_LOST;
 use crate::le;
 use crate::rmapi::status::TIMEOUT;
+use nv_rs_abi::NvStatus;
 
 /// Standard DDC2B 7-bit I2C address for monitor EDID EEPROM.
 pub const DDC_EDID_ADDR: u8 = 0x50;
@@ -92,6 +93,43 @@ pub enum I2cError {
     NoAck,
     Timeout,
     BusBusy,
+    /// BAR0 returned a PRI-fault word (`0xbadf*` / `0xffff_ffff`) or `GPU_IS_LOST`.
+    GpuLost,
+    /// Bit-bang STOP generation or override release failed, so the bus may still be held.
+    StopFailed,
+}
+
+#[inline]
+fn map_io_err(st: NvStatus) -> I2cError {
+    if st == GPU_IS_LOST {
+        I2cError::GpuLost
+    } else {
+        I2cError::BusError
+    }
+}
+
+#[inline]
+fn read32_checked<R: RegisterIo>(regs: &mut R, reg: u32) -> Result<u32, I2cError> {
+    let v = regs.read32(reg).map_err(map_io_err)?;
+    if is_bad_read(v) {
+        Err(I2cError::GpuLost)
+    } else {
+        Ok(v)
+    }
+}
+
+#[inline]
+fn combine_bb_result(
+    res: Result<(), I2cError>,
+    stop_res: Result<(), I2cError>,
+) -> Result<(), I2cError> {
+    match (res, stop_res) {
+        (Err(I2cError::GpuLost), _) | (_, Err(I2cError::GpuLost)) => Err(I2cError::GpuLost),
+        (_, Err(I2cError::StopFailed)) => Err(I2cError::StopFailed),
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(e)) => Err(e),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +160,7 @@ fn poll_reg_until<R: RegisterIo, P: FnMut(u32) -> bool, D: FnMut(u32)>(
         max_iters,
         delay_step_us,
         || {
-            let v = regs.read32(reg).map_err(|_| GPU_IS_LOST)?;
+            let v = regs.read32(reg)?;
             if is_bad_read(v) {
                 Err(GPU_IS_LOST)
             } else {
@@ -136,7 +174,7 @@ fn poll_reg_until<R: RegisterIo, P: FnMut(u32) -> bool, D: FnMut(u32)>(
         if st == TIMEOUT {
             I2cError::Timeout
         } else {
-            I2cError::BusError
+            map_io_err(st)
         }
     })
 }
@@ -147,13 +185,10 @@ pub fn snapshot_port<R: RegisterIo>(regs: &mut R, port: u32) -> Result<I2cPortSn
     let timing_reg = port_reg(port, OFF_TIMING).ok_or(I2cError::InvalidPort)?;
     let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
 
-    let cntl = regs.read32(cntl_reg).map_err(|_| I2cError::BusError)?;
-    let addr = regs.read32(addr_reg).map_err(|_| I2cError::BusError)?;
-    let timing = regs.read32(timing_reg).map_err(|_| I2cError::BusError)?;
-    let override_reg = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(cntl) || is_bad_read(override_reg) {
-        return Err(I2cError::BusError);
-    }
+    let cntl = read32_checked(regs, cntl_reg)?;
+    let addr = regs.read32(addr_reg).map_err(map_io_err)?;
+    let timing = regs.read32(timing_reg).map_err(map_io_err)?;
+    let override_reg = read32_checked(regs, ovr_reg)?;
     Ok(I2cPortSnapshot {
         port,
         cntl,
@@ -195,18 +230,14 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
 
     wait_idle(regs, cntl_reg, &mut delay_us)?;
     // Clear bit-bang override enable (bit 2) so HW I2C controller owns the bus (`_nv036630rm`).
-    let ovr = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(ovr) {
-        return Err(I2cError::BusError);
-    }
+    let ovr = read32_checked(regs, ovr_reg)?;
     if (ovr & OVERRIDE_SIGNALS_ENABLE) != 0 {
         regs.write32(ovr_reg, ovr & !OVERRIDE_SIGNALS_ENABLE)
-            .map_err(|_| I2cError::BusError)?;
+            .map_err(map_io_err)?;
     }
 
     let addr_val = (u32::from(addr_7bit) & ADDR_DAB_MASK) | (u32::from(reg) << ADDR_RAB_SHIFT);
-    regs.write32(addr_reg, addr_val)
-        .map_err(|_| I2cError::BusError)?;
+    regs.write32(addr_reg, addr_val).map_err(map_io_err)?;
 
     // START + RAB (write 1-byte register pointer) + repeated START + READ 2 bytes + STOP.
     let cmd = CNTL_GEN_START
@@ -214,8 +245,7 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
         | CNTL_CMD_READ
         | CNTL_GEN_RAB
         | (2u32 << CNTL_BURST_SIZE_SHIFT);
-    regs.write32(cntl_reg, cmd)
-        .map_err(|_| I2cError::BusError)?;
+    regs.write32(cntl_reg, cmd).map_err(map_io_err)?;
 
     let status_word = wait_idle(regs, cntl_reg, &mut delay_us)?;
     let status = (status_word & CNTL_STATUS_MASK) >> CNTL_STATUS_SHIFT;
@@ -227,10 +257,7 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
         _ => return Err(I2cError::BusError),
     }
 
-    let raw = regs.read32(data_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(raw) {
-        return Err(I2cError::BusError);
-    }
+    let raw = read32_checked(regs, data_reg)?;
     let msb = (raw & 0xff) as u16;
     let lsb = ((raw >> 8) & 0xff) as u16;
     Ok((msb << 8) | lsb)
@@ -271,7 +298,7 @@ fn bb_set<R: RegisterIo, D: FnMut(u32)>(
     let v = OVERRIDE_SIGNALS_ENABLE
         | if scl { OVERRIDE_SCL_OUT } else { 0 }
         | if sda { OVERRIDE_SDA_OUT } else { 0 };
-    regs.write32(ovr_reg, v).map_err(|_| I2cError::BusError)?;
+    regs.write32(ovr_reg, v).map_err(map_io_err)?;
     delay_us(BB_DELAY_US);
     Ok(())
 }
@@ -315,11 +342,16 @@ fn bb_stop<R: RegisterIo, D: FnMut(u32)>(
         bb_set(regs, ovr_reg, true, true, delay_us)
     })();
     // Always attempt to release bit-bang override back to HW idle even if an earlier
-    // STOP step failed, and report any STOP or release failure to the caller.
+    // STOP step failed, and report GPU loss or STOP/release failure distinctly so callers
+    // never treat a held bus as cleanly closed.
     let release_res = regs
         .write32(ovr_reg, OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT)
-        .map_err(|_| I2cError::BusError);
-    seq_res.and(release_res)
+        .map_err(map_io_err);
+    match (seq_res, release_res) {
+        (Err(I2cError::GpuLost), _) | (_, Err(I2cError::GpuLost)) => Err(I2cError::GpuLost),
+        (Err(_), _) | (_, Err(_)) => Err(I2cError::StopFailed),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 fn bb_write_byte<R: RegisterIo, D: FnMut(u32)>(
@@ -339,10 +371,7 @@ fn bb_write_byte<R: RegisterIo, D: FnMut(u32)>(
     bb_set(regs, ovr_reg, false, true, delay_us)?;
     bb_set(regs, ovr_reg, true, true, delay_us)?;
     bb_wait_scl_high(regs, ovr_reg, delay_us)?;
-    let ack = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(ack) {
-        return Err(I2cError::BusError);
-    }
+    let ack = read32_checked(regs, ovr_reg)?;
     bb_set(regs, ovr_reg, false, true, delay_us)?;
     if (ack & OVERRIDE_SDA_IN) != 0 {
         return Err(I2cError::NoAck);
@@ -361,10 +390,7 @@ fn bb_read_byte<R: RegisterIo, D: FnMut(u32)>(
         bb_set(regs, ovr_reg, false, true, delay_us)?;
         bb_set(regs, ovr_reg, true, true, delay_us)?;
         bb_wait_scl_high(regs, ovr_reg, delay_us)?;
-        let s = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-        if is_bad_read(s) {
-            return Err(I2cError::BusError);
-        }
+        let s = read32_checked(regs, ovr_reg)?;
         val <<= 1;
         if (s & OVERRIDE_SDA_IN) != 0 {
             val |= 1;
@@ -396,10 +422,7 @@ pub fn i2c_bitbang_read_bytes<R: RegisterIo, D: FnMut(u32)>(
         return Ok(());
     }
     let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
-    let init = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(init) {
-        return Err(I2cError::BusError);
-    }
+    let _ = read32_checked(regs, ovr_reg)?;
     let res = (|| {
         if let Some(seg) = segment
             && seg != 0
@@ -422,7 +445,7 @@ pub fn i2c_bitbang_read_bytes<R: RegisterIo, D: FnMut(u32)>(
         Ok(())
     })();
     let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
-    res.and(stop_res)
+    combine_bb_result(res, stop_res)
 }
 
 /// Writes `data` to 8-bit register `reg` on 7-bit I2C device `addr_7bit` via
@@ -436,10 +459,7 @@ pub fn i2c_bitbang_write_bytes<R: RegisterIo, D: FnMut(u32)>(
     mut delay_us: D,
 ) -> Result<(), I2cError> {
     let ovr_reg = port_reg(port, OFF_OVERRIDE).ok_or(I2cError::InvalidPort)?;
-    let init = regs.read32(ovr_reg).map_err(|_| I2cError::BusError)?;
-    if is_bad_read(init) {
-        return Err(I2cError::BusError);
-    }
+    let _ = read32_checked(regs, ovr_reg)?;
     let res = (|| {
         bb_start(regs, ovr_reg, &mut delay_us)?;
         bb_write_byte(regs, ovr_reg, addr_7bit << 1, &mut delay_us)?;
@@ -452,7 +472,7 @@ pub fn i2c_bitbang_write_bytes<R: RegisterIo, D: FnMut(u32)>(
         Ok(())
     })();
     let stop_res = bb_stop(regs, ovr_reg, &mut delay_us);
-    res.and(stop_res)
+    combine_bb_result(res, stop_res)
 }
 
 /// Reads a single 128-byte EDID / CTA-861 extension `block` (`0..=7`) over PMGR DDC I2C,
@@ -490,12 +510,17 @@ pub fn i2c_read_edid<R: RegisterIo, D: FnMut(u32)>(
     let mut blk = 1usize;
     while blk < max_blocks {
         let mut ext = [0u8; EDID_BLOCK_BYTES];
-        if i2c_read_edid_block(regs, port, blk as u8, &mut ext, &mut delay_us).is_err() {
-            break;
+        match i2c_read_edid_block(regs, port, blk as u8, &mut ext, &mut delay_us) {
+            Ok(()) => {
+                le::idx::copy(&mut out[total..total + EDID_BLOCK_BYTES], &ext);
+                total += EDID_BLOCK_BYTES;
+                blk += 1;
+            }
+            // Propagate GPU loss and unconfirmed STOP/override-release failures rather than
+            // returning a truncated EDID while the bus may still be held or the GPU is gone.
+            Err(e @ (I2cError::GpuLost | I2cError::StopFailed)) => return Err(e),
+            Err(_) => break,
         }
-        le::idx::copy(&mut out[total..total + EDID_BLOCK_BYTES], &ext);
-        total += EDID_BLOCK_BYTES;
-        blk += 1;
     }
     Ok(total)
 }
@@ -640,19 +665,19 @@ mod tests {
     }
 
     #[test]
-    fn i2c_detects_lost_gpu_ff_reads_as_bus_error() {
+    fn i2c_detects_lost_gpu_ff_reads_as_gpu_lost() {
         let mut regs = MockBar0::new();
         regs.set(0x0000_d04c, u32::MAX); // DATA returns 0xffff_ffff
         assert_eq!(
             i2c_read_reg16_be(&mut regs, 2, 0x40, 0x01, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::GpuLost)
         );
 
         let mut regs = MockBar0::new();
         regs.set(0x0000_d054, u32::MAX); // OVERRIDE returns 0xffff_ffff
         assert_eq!(
             i2c_read_reg16_be(&mut regs, 2, 0x40, 0x01, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::GpuLost)
         );
     }
 
@@ -660,32 +685,33 @@ mod tests {
     fn bitbang_ddc_and_scdc_propagate_mock_bar0_faults_and_timeouts() {
         let ovr_reg = port_reg(3, OFF_OVERRIDE).unwrap();
 
-        // 1. PRI-fault readback (0xbadf_5040) aborts immediately with BusError.
+        // 1. PRI-fault readback (0xbadf_5040) aborts immediately with GpuLost.
         let mut bar0 = MockBar0::new().with_default(0xbadf_5040);
         let mut edid = [0u8; 128];
         assert_eq!(
             i2c_read_edid(&mut bar0, 3, &mut edid, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::GpuLost)
         );
         assert_eq!(
             i2c_scdc_configure_tmds(&mut bar0, 3, true, true, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::GpuLost)
         );
 
-        // 2. Transport read Err aborts with BusError.
+        // 2. Transport GPU_IS_LOST aborts with GpuLost.
         let mut bar0 = MockBar0::new();
         bar0.fail_reads(ovr_reg, GPU_IS_LOST);
         assert_eq!(
             i2c_read_edid(&mut bar0, 3, &mut edid, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::GpuLost)
         );
 
-        // 3. SCL stuck low (OVERRIDE_SCL_IN never asserted) times out cleanly.
+        // 3. SCL stuck low (OVERRIDE_SCL_IN never asserted): both START and STOP fail to see
+        //    SCL release, so the unconfirmed bus close reports StopFailed.
         let mut bar0 = MockBar0::new();
         bar0.set(ovr_reg, 0).set_read_only(ovr_reg);
         assert_eq!(
             i2c_scdc_configure_tmds(&mut bar0, 3, true, false, |_| {}),
-            Err(I2cError::Timeout)
+            Err(I2cError::StopFailed)
         );
 
         // 4. Out-of-range port and undersized EDID buffer are rejected cleanly.
@@ -719,7 +745,9 @@ mod tests {
         edid: [u8; 384],
         scdc_reg: u8,
         scdc_writes: std::vec::Vec<(u8, u8)>,
-        fail_override_release: bool,
+        fail_override_release_status: Option<NvStatus>,
+        fail_override_release_on_attempt: u32,
+        nack_ext_offset: Option<u8>,
         release_attempts: u32,
     }
 
@@ -742,7 +770,9 @@ mod tests {
                 edid: [0u8; 384],
                 scdc_reg: 0,
                 scdc_writes: std::vec::Vec::new(),
-                fail_override_release: false,
+                fail_override_release_status: None,
+                fail_override_release_on_attempt: 0,
+                nack_ext_offset: None,
                 release_attempts: 0,
             }
         }
@@ -777,8 +807,11 @@ mod tests {
             }
             if (value & OVERRIDE_SIGNALS_ENABLE) == 0 {
                 self.release_attempts += 1;
-                if self.fail_override_release {
-                    return Err(GPU_IS_LOST);
+                if let Some(st) = self.fail_override_release_status
+                    && (self.fail_override_release_on_attempt == 0
+                        || self.release_attempts == self.fail_override_release_on_attempt)
+                {
+                    return Err(st);
                 }
                 return Ok(());
             }
@@ -867,7 +900,10 @@ mod tests {
                         }
                     }
                     2 => {
-                        self.sda_drive_low = self.bit_idx == 8;
+                        let nack_this_offset = self.addr == DDC_EDID_ADDR
+                            && self.rx_count == 0
+                            && self.nack_ext_offset == Some(self.cur_byte);
+                        self.sda_drive_low = self.bit_idx == 8 && !nack_this_offset;
                     }
                     3 if self.bit_idx < 8 => {
                         let bit = (self.cur_byte >> (7 - self.bit_idx)) & 1;
@@ -926,32 +962,61 @@ mod tests {
     }
 
     #[test]
-    fn bitbang_propagates_override_release_error_and_preserves_transfer_error() {
-        // 1. Payload succeeds on the wire, but the final override-disable write fails -> BusError.
+    fn bitbang_propagates_override_release_error_and_distinguishes_extension_errors() {
+        // 1. Payload succeeds on the wire, non-GPU-lost override release fails -> StopFailed.
         let mut bus = MockBitbangBus::new(3);
-        bus.fail_override_release = true;
+        bus.fail_override_release_status = Some(crate::rmapi::status::INVALID_STATE);
         assert_eq!(
             i2c_scdc_configure_tmds(&mut bus, 3, true, true, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::StopFailed)
         );
         assert_eq!(bus.scdc_writes, std::vec![(0x20, 0x03)]);
         assert_eq!(bus.release_attempts, 1);
 
-        // 2. Read payload succeeds on the wire, but final override-disable write fails -> BusError.
+        // 2. Read payload succeeds on the wire, GPU_IS_LOST override release -> GpuLost.
+        bus.fail_override_release_status = Some(GPU_IS_LOST);
         let mut blk0 = [0u8; EDID_BLOCK_BYTES];
         assert_eq!(
             i2c_read_edid_block(&mut bus, 3, 0, &mut blk0, |_| {}),
-            Err(I2cError::BusError)
+            Err(I2cError::GpuLost)
         );
         assert_eq!(bus.release_attempts, 2);
 
-        // 3. Transfer fails first with NoAck (unknown slave 0x42), and release also fails:
-        //    override release is still attempted, and the original NoAck error is preserved.
+        // 3. Transfer fails first with NoAck (unknown slave 0x42), and release fails with
+        //    INVALID_STATE -> override release is attempted and StopFailed wins so callers
+        //    do not mistake a held bus for a clean bus close.
+        bus.fail_override_release_status = Some(crate::rmapi::status::INVALID_STATE);
         let mut buf = [0u8; 2];
         assert_eq!(
             i2c_bitbang_read_bytes(&mut bus, 3, 0x42, None, 0, &mut buf, |_| {}),
-            Err(I2cError::NoAck)
+            Err(I2cError::StopFailed)
         );
         assert_eq!(bus.release_attempts, 3);
+
+        // 4. Clean-close NoAck on extension block returns a short 128-byte EDID, whereas
+        //    StopFailed or GpuLost on the extension block propagates as an error!
+        let mut clean_ext = MockBitbangBus::new(3);
+        clean_ext.edid[126] = 1;
+        clean_ext.nack_ext_offset = Some(128);
+        let mut edid = [0u8; 256];
+        assert_eq!(i2c_read_edid(&mut clean_ext, 3, &mut edid, |_| {}), Ok(128));
+
+        let mut stop_fail_ext = MockBitbangBus::new(3);
+        stop_fail_ext.edid[126] = 1;
+        stop_fail_ext.fail_override_release_status = Some(crate::rmapi::status::INVALID_STATE);
+        stop_fail_ext.fail_override_release_on_attempt = 2; // block 0 closes cleanly, block 1 fails release
+        assert_eq!(
+            i2c_read_edid(&mut stop_fail_ext, 3, &mut edid, |_| {}),
+            Err(I2cError::StopFailed)
+        );
+
+        let mut lost_ext = MockBitbangBus::new(3);
+        lost_ext.edid[126] = 1;
+        lost_ext.fail_override_release_status = Some(GPU_IS_LOST);
+        lost_ext.fail_override_release_on_attempt = 2;
+        assert_eq!(
+            i2c_read_edid(&mut lost_ext, 3, &mut edid, |_| {}),
+            Err(I2cError::GpuLost)
+        );
     }
 }
