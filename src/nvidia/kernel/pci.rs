@@ -742,8 +742,18 @@ impl LinuxPci {
         unsafe { status(nv_rs_pci_write32_irq(self.raw.as_ptr(), offset, value)) }
     }
     pub fn try_lease(&self) -> Result<Self, i32> {
-        if unsafe { nv_rs_pci_get(self.raw.as_ptr()) } {
-            Ok(Self { raw: self.raw })
+        // Safety: this owning lease pins the raw handle throughout acquisition.
+        unsafe { Self::lease_from_owned_raw(self.raw.as_ptr()) }
+    }
+    /// Acquire a separate resource lease before releasing DMA/IRQ owners that
+    /// currently keep this PCI handle alive. This does not establish D0 or DMA
+    /// quiescence and must not be used as a hardware-readiness token.
+    /// # Safety
+    /// A live owner must pin `raw` for the duration of this call.
+    pub(crate) unsafe fn lease_from_owned_raw(raw: *mut c_void) -> Result<Self, i32> {
+        let raw = NonNull::new(raw).ok_or(-19)?;
+        if unsafe { nv_rs_pci_get(raw.as_ptr()) } {
+            Ok(Self { raw })
         } else {
             Err(-19)
         }

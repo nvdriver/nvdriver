@@ -276,6 +276,10 @@ pub(crate) struct Ga10xGpu {
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
+    /// Confirmed whole-firmware retirement survives private-pool close retries.
+    /// A retry must not issue unload/reset again after that confirmation.
+    firmware_retired: bool,
+    retirement_hbm_baseline: u32,
     pub gr_size: [u32; GR_ENGINE_IDS],
     pub gr_align: [u32; GR_ENGINE_IDS],
     /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCTX_COUNT` (`0x20800a2a` engine 0 offset `0x164`).
@@ -721,30 +725,39 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
+        self.rm_alloc_staged(client, parent, object, class, params)
+            .map_err(|(e, _)| e)
+    }
+
+    /// A received but incomplete or inconsistent reply cannot prove that the
+    /// firmware object was not created. Preserve publication for its owner.
+    #[inline(never)]
+    pub fn rm_alloc_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
         if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)?;
+            crate::ga10x_objects::reconcile_retained_vas(self, client, object)
+                .map_err(|e| (e, false))?;
         }
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        let bytes = h.checked_add(len).ok_or((EINVAL, false))?;
+        let b = self.scratch(bytes).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, parent)?;
         w(b, 8, object)?;
         w(b, 12, class)?;
         w(b, 20, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_ALLOC, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, bytes)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 16).unwrap_or(0x40)
-        };
-        if len > 0 && n >= h + len {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok(st)
+        rm_alloc_reply(res, b.get(..n).ok_or((EIO, true))?, params)
     }
 
     #[inline(never)]
@@ -758,16 +771,17 @@ impl Ga10xGpu {
     ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let bytes = h.checked_add(len).ok_or((EINVAL, false))?;
+        let b = self.scratch(bytes).map_err(|e| (e, false))?;
         let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, object)?;
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, bytes)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
+        rm_control_reply(res, b.get(..n).ok_or((EIO, true))?, cmd, params, header)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
@@ -788,6 +802,8 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
+    /// Required controls confirm success only with the complete flat response
+    /// shape. Malformed success remains a published, unconfirmed operation.
     #[inline(never)]
     pub fn rm_control_with_copyback_staged(
         &mut self,
@@ -896,19 +912,26 @@ impl Ga10xGpu {
     /// `FREE` (`rpc_free_v03_00`): the RM status.
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
-        let b = self.scratch(FREE_PAYLOAD_BYTES)?;
+        self.rm_free_staged(client, parent, object).map_err(|(e, _)| e)
+    }
+
+    /// Checked status from the received FREE payload, retaining publication on
+    /// transport or reply failure for the session's idempotent retirement.
+    #[inline(never)]
+    pub fn rm_free_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+    ) -> Result<u32, (i32, bool)> {
+        let b = self.scratch(FREE_PAYLOAD_BYTES).map_err(|e| (e, false))?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
-        if res != 0 {
-            return Ok(res);
-        }
-        if n < FREE_PAYLOAD_BYTES {
-            return Err(EIO);
-        }
+        let (res, n) = self.rpc_scratch_staged(function::FREE, FREE_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(fw::rd32(b, 12).unwrap_or(0x40))
+        rm_reply_status(res, b.get(..n).ok_or((EIO, true))?, FREE_PAYLOAD_BYTES, 12)
+            .ok_or((EIO, true))
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
@@ -924,10 +947,27 @@ impl Ga10xGpu {
         src_object: u32,
         flags: u32,
     ) -> Result<u32, i32> {
+        self.rm_dup_object_staged(dst_client, dst_parent, dst_object, src_client, src_object, flags)
+            .map_err(|(e, _)| e)
+    }
+
+    /// The retained destination cannot be discarded when the duplicate's
+    /// publication or response is uncertain, including an absent status word.
+    #[inline(never)]
+    pub fn rm_dup_object_staged(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, (i32, bool)> {
         if dst_object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)
+                .map_err(|e| (e, false))?;
         }
-        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
+        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES).map_err(|e| (e, false))?;
         for (o, v) in [
             (0usize, dst_client),
             (4, dst_parent),
@@ -937,15 +977,12 @@ impl Ga10xGpu {
             (20, flags),
             (24, 0),
         ] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch_staged(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
+        rm_reply_status(res, b.get(..n).ok_or((EIO, true))?, DUP_OBJECT_PAYLOAD_BYTES, 24)
+            .ok_or((EIO, true))
     }
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
@@ -2247,85 +2284,108 @@ impl Ga10xGpu {
         )
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
-    /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
-    /// recoverable HBM baseline restore failures.
+    /// Stop callbacks, firmware and PCI DMA before releasing private backing.
+    /// Returns `(owner_retained, pending_hbm_baseline)`. A failed step keeps its
+    /// complete remaining owner; confirmed progress is not repeated on retry.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
-        // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
-        // only logged); the buffer itself is the RM API node's, released when the GPU goes
-        if self.rusd_linked {
-            let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
-            let _ =
-                self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
-            self.rusd_linked = false;
+        if !self.firmware_retired && !self.gsp.is_null() {
+            // IRQ/PCI refusal must not lose the existing GA100 clock baseline
+            // when the outer slot subsequently quarantines this owner.
+            self.retirement_hbm_baseline = unsafe { &*self.gsp }.pending_hbm_baseline();
         }
-        crate::ga10x_events::stop(self, true);
-        crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+        let Ok(_pci_lease) = self.retirement_pci_lease() else {
+            return (true, self.retirement_hbm_baseline);
+        };
+        if !crate::ga10x_events::stop(self, true) {
+            return (true, self.retirement_hbm_baseline);
         }
-        if self.disp_instmem_pa != 0 {
-            self.mem.free(self.disp_instmem_pa, 0x1_0000);
-            self.disp_instmem_pa = 0;
-        }
-        self.mem.fini();
-        let mut dma_leaked = false;
-        let mut pending_hbm_baseline = 0u32;
-        if !self.gsp.is_null() {
-            let gsp = unsafe { &mut *self.gsp };
-            let fini = gsp.fini();
-            if fini.dma_closed {
-                // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
-                dma_leaked = !self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
-                self.gsp = ptr::null_mut();
-            } else {
-                dma_leaked = true;
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
-                    0,
-                    0,
-                    0,
-                    0,
+        if !self.firmware_retired {
+            // Preserve the upstream RUSD unlink while firmware is still live.
+            if self.rusd_linked {
+                let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
+                let _ = self.internal_control(
+                    nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p,
                 );
+                self.rusd_linked = false;
             }
-            if fini.pending_hbm_baseline != 0 {
-                pending_hbm_baseline = fini.pending_hbm_baseline;
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
-                    u64::from(fini.pending_hbm_baseline),
-                    0,
-                    0,
-                    0,
-                );
+            if !self.gsp.is_null() {
+                let fini = unsafe { &mut *self.gsp }.fini();
+                self.retirement_hbm_baseline = fini.pending_hbm_baseline;
+                if !fini.dma_closed {
+                    ga10x_gsp::error(
+                        self.pci,
+                        b"GSP-RM retirement incomplete: native owner and backing retained\0",
+                        0, 0, 0, 0,
+                    );
+                    return (true, self.retirement_hbm_baseline);
+                }
+                if fini.pending_hbm_baseline != 0 {
+                    ga10x_gsp::error(
+                        self.pci,
+                        b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
+                        u64::from(fini.pending_hbm_baseline), 0, 0, 0,
+                    );
+                }
             }
+            // No GSP is the pre-boot, never-exposed case. Otherwise fini above
+            // verified the existing generation-bound shutdown and DMA drain.
+            self.firmware_retired = true;
         }
-        ga10x_gsp::free(self.scratch);
-        self.scratch = ptr::null_mut();
-        (dma_leaked, pending_hbm_baseline)
+        if !unsafe { self.sys.close_after_dma_stop() } {
+            return (true, self.retirement_hbm_baseline);
+        }
+        self.release_retired_host();
+        (false, self.retirement_hbm_baseline)
     }
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
-        crate::ga10x_events::stop(self, false);
-        self.mem.fini();
-        if !self.gsp.is_null() {
-            unsafe { &mut *self.gsp }.release_os();
-        }
-        ga10x_gsp::free(self.scratch);
-        self.scratch = ptr::null_mut();
+        // No firmware access on a lost/suspend-revoked instance. Keep all host
+        // ownership until abandon_dma confirms both IRQ and DMA retirement.
+        let _ = crate::ga10x_events::stop(self, false);
     }
 
     fn abandon_dma(&mut self) -> bool {
-        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
+        let Ok(_pci_lease) = self.retirement_pci_lease() else {
+            return false;
+        };
+        if !crate::ga10x_events::stop(self, false) {
+            return false;
+        }
+        if !self.gsp.is_null() && !unsafe { &mut *self.gsp }.abandon_dma_pci() {
+            return false;
+        }
+        if !self.sys.abandon_pci() {
+            return false;
+        }
+        // C abandonment verified PCI quiescence, retained all DMA allocations
+        // with its module pin, and released their PCI leases. Only CPU metadata
+        // can be freed here; this is not successful firmware teardown.
+        self.release_retired_host();
+        true
+    }
+
+    fn retirement_pci_lease(&self) -> Result<Option<crate::pci::LinuxPci>, i32> {
+        if self.pci.is_null() {
+            return Ok(None); // zeroed, never-attached host-only state
+        }
+        // DMA/IRQ owners (or the caller before boot) still pin this handle.
+        // Keep a separate lease through BAR unmapping and CPU metadata cleanup,
+        // even when closing/abandoning those contexts drops their last leases.
+        unsafe { crate::pci::LinuxPci::lease_from_owned_raw(self.pci) }.map(Some)
+    }
+
+    fn release_retired_host(&mut self) {
+        crate::ga10x_objects::release_retired_host(self);
+        self.mem.fini();
+        if !self.gsp.is_null() {
+            unsafe { &mut *self.gsp }.release_os();
             drop(unsafe { Heap::from_raw(self.gsp) });
             self.gsp = ptr::null_mut();
         }
-        self.sys.abandon_pci() && self.gsp.is_null()
+        ga10x_gsp::free(self.scratch);
+        self.scratch = ptr::null_mut();
     }
 }
 
@@ -2926,11 +2986,47 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
-fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+fn rm_reply_status(res: u32, reply: &[u8], bytes: usize, offset: usize) -> Option<u32> {
     if res != 0 {
         return Some(res);
     }
-    reply.get(..RM_CONTROL_HEADER_BYTES).and_then(|header| fw::rd32(header, 12).ok())
+    reply.get(..bytes).and_then(|header| fw::rd32(header, offset).ok())
+}
+
+fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+    rm_reply_status(res, reply, RM_CONTROL_HEADER_BYTES, 12)
+}
+
+/// A flat successful reply must identify and contain the whole requested shape.
+/// COPYOUT_ON_ERROR is valid control metadata; serialized or unknown flags are
+/// not evidence that a flat request completed with usable output.
+fn flat_reply_output(
+    reply: &[u8],
+    header: usize,
+    expected: usize,
+    size_offset: usize,
+    flags_offset: usize,
+    allowed_flags: u32,
+) -> Result<&[u8], (i32, bool)> {
+    if fw::rd32(reply, size_offset).ok().map(|n| n as usize) != Some(expected)
+        || fw::rd32(reply, flags_offset).ok().is_none_or(|flags| flags & !allowed_flags != 0)
+    {
+        return Err((EIO, true));
+    }
+    reply.get(header..).and_then(|body| body.get(..expected)).ok_or((EIO, true))
+}
+
+/// Flat allocations use exactly the requested parameter shape. A successful
+/// header alone is insufficient: serialized output or missing bytes cannot be
+/// substituted with the original request left in the scratch buffer.
+fn rm_alloc_reply(res: u32, reply: &[u8], params: &mut [u8]) -> Result<u32, (i32, bool)> {
+    let status = rm_reply_status(res, reply, RM_ALLOC_HEADER_BYTES, 16).ok_or((EIO, true))?;
+    if status != 0 {
+        return Ok(status);
+    }
+    let output = flat_reply_output(reply, RM_ALLOC_HEADER_BYTES, params.len(), 20, 24, 0)?;
+    fw::copy(params, output);
+    Ok(0)
 }
 
 fn rm_control_reply(
@@ -2951,6 +3047,13 @@ fn rm_control_reply(
         return Err((ga10x_gsp::ETIMEDOUT, true));
     }
     let len = params.len();
+    if status == 0 && matches!(header, ControlHeader::Required | ControlHeader::PageDirectory) {
+        // rpc_gsp_rm_control_v03_00: paramsSize +16, rmapiRpcFlags +20;
+        // RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR is bit 0 in both R580 and R620.
+        let output = flat_reply_output(reply, RM_CONTROL_HEADER_BYTES, len, 16, 20, 1)?;
+        fw::copy(params, output);
+        return Ok((0, len != 0));
+    }
     let has_full_payload = len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
     let copied_back = status == 0 && has_full_payload;
     if copied_back || (has_full_payload && fw::control_copies_params_on_error(cmd, status)) {
@@ -3007,6 +3110,154 @@ mod tests {
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
 
+    #[test]
+    fn ownership_reply_allocation_rejects_an_empty_reply_instead_of_request_status() {
+        let result = crate::ga10x_gsp::with_test_rm_replies(
+            &[(function::GSP_RM_ALLOC, &[])],
+            |gsp| with_test_control_gpu(0x711, gsp, || {
+                let mut params = [0xa5; 4];
+                let status = get(0x711).unwrap().rm_alloc(1, 2, 3, 0xc574, &mut params);
+                assert_eq!(params, [0xa5; 4]);
+                status
+            }),
+        );
+        assert_eq!(result, Err(EIO));
+    }
+
+    #[test]
+    fn ownership_reply_duplication_rejects_an_empty_reply_instead_of_request_status() {
+        let result = crate::ga10x_gsp::with_test_rm_replies(
+            &[(function::DUP_OBJECT, &[])],
+            |gsp| with_test_control_gpu(0x711, gsp, || {
+                get(0x711).unwrap().rm_dup_object(1, 2, 3, 4, 5, 0)
+            }),
+        );
+        assert_eq!(result, Err(EIO));
+    }
+
+    fn ownership_reply_staged(function: u32, payload: &[u8], params: &mut [u8]) -> Result<u32, (i32, bool)> {
+        crate::ga10x_gsp::with_test_rm_replies(&[(function, payload)], |gsp| {
+            with_test_control_gpu(0x711, gsp, || {
+                ownership_operation(get(0x711).unwrap(), function, params)
+            })
+        })
+    }
+
+    fn ownership_operation(g: &mut Ga10xGpu, function: u32, params: &mut [u8]) -> Result<u32, (i32, bool)> {
+        match function {
+            function::GSP_RM_ALLOC => g.rm_alloc_staged(1, 2, 3, 0xc574, params),
+            function::FREE => g.rm_free_staged(1, 2, 3),
+            function::DUP_OBJECT => g.rm_dup_object_staged(1, 2, 3, 4, 5, 0),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn ownership_reply_allocation_checks_each_header_body_boundary_before_copyback() {
+        let mut packet = [0; RM_ALLOC_HEADER_BYTES + 4];
+        fw::wr32(&mut packet, 20, 4).unwrap();
+        packet[RM_ALLOC_HEADER_BYTES..].copy_from_slice(&[1, 2, 3, 4]);
+        for n in 0..packet.len() {
+            let mut out = [0xa5; 4];
+            assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet[..n], &mut out), Err((EIO, true)), "{n}");
+            assert_eq!(out, [0xa5; 4]);
+        }
+        let mut out = [0xa5; 4];
+        assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet, &mut out), Ok(0));
+        assert_eq!(out, [1, 2, 3, 4]);
+        let mut padded = [0; RM_ALLOC_HEADER_BYTES + 8];
+        padded[..packet.len()].copy_from_slice(&packet);
+        out = [0xa5; 4];
+        assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &padded, &mut out), Ok(0));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &[0; RM_ALLOC_HEADER_BYTES], &mut []), Ok(0));
+    }
+
+    #[test]
+    fn ownership_reply_allocation_rejects_inconsistent_size_or_serialized_success() {
+        for (offset, value) in [(20, 0), (20, 3), (20, 5), (20, u32::MAX), (24, 1), (24, 2)] {
+            let mut packet = [0; RM_ALLOC_HEADER_BYTES + 4];
+            fw::wr32(&mut packet, 20, 4).unwrap();
+            fw::wr32(&mut packet, offset, value).unwrap();
+            packet[RM_ALLOC_HEADER_BYTES..].copy_from_slice(&[1, 2, 3, 4]);
+            let mut out = [0xa5; 4];
+            assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet, &mut out), Err((EIO, true)));
+            assert_eq!(out, [0xa5; 4]);
+        }
+    }
+
+    #[test]
+    fn ownership_reply_allocation_preserves_params_on_explicit_rejection() {
+        for status in [0x1f, 0x40, 0x56, 0x65] {
+            let mut packet = [0; RM_ALLOC_HEADER_BYTES + 4];
+            fw::wr32(&mut packet, 16, status).unwrap();
+            // Rejection does not require success-sized or deserializable output.
+            fw::wr32(&mut packet, 20, 0xffff).unwrap();
+            fw::wr32(&mut packet, 24, 1).unwrap();
+            for bytes in [RM_ALLOC_HEADER_BYTES, packet.len()] {
+                let mut out = [0xa5; 4];
+                assert_eq!(ownership_reply_staged(function::GSP_RM_ALLOC, &packet[..bytes], &mut out), Ok(status));
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_fixed_retirement_replies_require_complete_status() {
+        for (function, len) in [(function::FREE, FREE_PAYLOAD_BYTES), (function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)] {
+            let mut packet = [0; DUP_OBJECT_PAYLOAD_BYTES];
+            for bytes in 0..len {
+                assert_eq!(ownership_reply_staged(function, &packet[..bytes], &mut []), Err((EIO, true)), "{function}:{bytes}");
+            }
+            for status in [0, 0x1f, 0x40, 0x65] {
+                fw::wr32(&mut packet, len - 4, status).unwrap();
+                let result = ownership_reply_staged(function, &packet[..len], &mut []);
+                assert_eq!(result, Ok(status));
+                assert_eq!(is_ga10x_ambiguous_staged(result), status == 0x65);
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_outer_status_takes_precedence_without_copyback() {
+        for status in [0x1f, 0x40, 0x56, 0x65] {
+            for payload in [&[][..], &[0; RM_ALLOC_HEADER_BYTES + 4][..]] {
+                let mut out = [0xa5; 4];
+                assert_eq!(rm_alloc_reply(status, payload, &mut out), Ok(status));
+                assert_eq!(out, [0xa5; 4]);
+                for len in [FREE_PAYLOAD_BYTES, DUP_OBJECT_PAYLOAD_BYTES] {
+                    assert_eq!(rm_reply_status(status, payload, len, len - 4), Some(status));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_staged_operations_preserve_actual_transport_publication() {
+        for published in [false, true] {
+            for function in [function::GSP_RM_ALLOC, function::FREE, function::DUP_OBJECT] {
+                let mut out = [0xa5; 4];
+                let result = crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                    with_test_control_gpu(0x711, gsp, || ownership_operation(get(0x711).unwrap(), function, &mut out))
+                });
+                assert_eq!(result, Err((ENODEV, published)));
+                assert_eq!(out, [0xa5; 4]);
+                assert_eq!(is_ga10x_ambiguous_staged(result), published);
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_reply_oversized_alloc_is_unpublished_without_transport() {
+        let mut params = std::vec![0xa5; SCRATCH_BYTES];
+        let result = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(0x711, gsp, || {
+                ownership_operation(get(0x711).unwrap(), function::GSP_RM_ALLOC, &mut params)
+            })
+        });
+        assert_eq!(result, Err((EINVAL, false)));
+        assert!(params.iter().all(|&b| b == 0xa5));
+    }
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {
         let mut reply = [0; RM_CONTROL_HEADER_BYTES - 1];
@@ -3280,5 +3531,436 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_fail_context_closes(count: u32);
+        fn fixture_live_dma() -> u32;
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_retirement_irq_failures(count: u32);
+        fn fixture_retirement_irq_calls() -> u32;
+        fn fixture_fail_force_closes(count: u32);
+        fn fixture_force_close_count() -> u32;
+        fn fixture_context_close_calls() -> u32;
+        fn fixture_quiesce_error(error: i32);
+        fn fixture_register_reset();
+        fn fixture_register_accesses() -> u32;
+        fn fixture_fail_pci_gets(count: u32);
+        fn fixture_pci_refs(pci: *mut c_void) -> u32;
+    }
+
+    fn retirement_gpu(pci: *mut c_void) -> Heap<Ga10xGpu> {
+        let mut owner = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = owner.get();
+        gpu.pci = pci;
+        gpu.gsp = ga10x_gsp::test_retirement_state(pci).into_raw();
+        gpu.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+        assert!(!gpu.scratch.is_null());
+        gpu.sys.open(pci).unwrap();
+        owner
+    }
+
+    #[test]
+    fn retirement_failed_gsp_close_keeps_native_scratch_pool_and_os_owner() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        g.sys.write(pa, &[1, 2, 3, 4]).unwrap();
+        unsafe { fixture_fail_context_closes(1) };
+        let first = g.teardown();
+        let retained = g.scratch == scratch && g.gsp == gsp
+            && ga10x_gsp::test_retirement_os_live(unsafe { &*gsp })
+            && g.sys.read_u32(pa) == Some(0x04030201);
+        let second = g.teardown();
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+        assert_eq!(first, (true, 0));
+        assert_eq!(second, (false, 0));
+        assert!(retained, "failed close discarded retry ownership before final retirement");
+    }
+
+    #[test]
+    fn retirement_failed_irq_close_keeps_firmware_and_native_owner() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(1) };
+        let first = g.teardown();
+        let retained = g.scratch == scratch && g.gsp == gsp
+            && g.sys.read_u32(pa).is_some()
+            && crate::ga10x_events::test_retirement_irq_live(g);
+        let second = g.teardown();
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+        assert_eq!(first, (true, 0), "IRQ callback owner must prevent successful teardown");
+        assert_eq!(second, (false, 0));
+        assert!(retained);
+    }
+    #[test]
+    fn retirement_pool_failure_retains_progress_and_never_walks_old_roots() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let pa = g.sys.alloc(4096).unwrap();
+        g.sys.write(pa, &[8, 7, 6, 5]).unwrap();
+        crate::ga10x_objects::test_retirement_root(g);
+        let close_before = unsafe { fixture_context_close_calls() };
+        let force_before = unsafe { fixture_force_close_count() };
+        unsafe { fixture_register_reset(); fixture_fail_force_closes(2) };
+        for _ in 0..2 {
+            assert_eq!(g.teardown(), (true, 0));
+            assert!(g.firmware_retired);
+            assert_eq!(g.scratch, scratch);
+            assert_eq!(g.sys.read_u32(pa), Some(0x05060708));
+            assert_eq!(unsafe { fixture_context_close_calls() }, close_before + 1);
+        }
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_context_close_calls() }, close_before + 1);
+        assert_eq!(unsafe { fixture_force_close_count() }, force_before + 3);
+        assert_eq!(unsafe { fixture_register_accesses() }, 0);
+        assert_eq!(g.sys.read_u32(pa), None);
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_force_close_count() }, force_before + 3);
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_dma_drain_failure_keeps_both_arenas_and_retries_checked_stop() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        ga10x_gsp::test_retirement_dma_enabled(unsafe { &mut *g.gsp });
+        let pa = g.sys.alloc(4096).unwrap();
+        let live = unsafe { fixture_live_dma() };
+        let force_before = unsafe { fixture_force_close_count() };
+        unsafe { fixture_quiesce_error(-16) };
+        for _ in 0..2 {
+            assert_eq!(g.teardown(), (true, 0));
+            assert!(!g.firmware_retired);
+            assert_eq!(g.scratch, scratch);
+            assert!(ga10x_gsp::test_retirement_os_live(unsafe { &*g.gsp }));
+            assert!(g.sys.read_u32(pa).is_some());
+            assert_eq!(unsafe { fixture_live_dma() }, live);
+            assert_eq!(unsafe { fixture_force_close_count() }, force_before);
+        }
+        unsafe { fixture_quiesce_error(0) };
+        assert_eq!(g.teardown(), (false, 0));
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_lost_path_keeps_owner_on_irq_or_dma_abandon_failure() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(3); fixture_register_reset() };
+        let irq_before = unsafe { fixture_retirement_irq_calls() };
+        g.quarantine_skipped_teardown();
+        for _ in 0..2 {
+            assert!(!g.abandon_dma());
+            assert_eq!(g.gsp, gsp);
+            assert_eq!(g.scratch, scratch);
+            assert!(g.sys.read_u32(pa).is_some());
+        }
+        assert_eq!(unsafe { fixture_retirement_irq_calls() }, irq_before + 3);
+        unsafe { fixture_quiesce_error(-16) };
+        assert!(!g.abandon_dma());
+        assert!(!crate::ga10x_events::test_retirement_irq_live(g));
+        assert!(ga10x_gsp::test_retirement_os_live(unsafe { &*gsp }));
+        assert_eq!(g.scratch, scratch);
+        assert_eq!(unsafe { fixture_register_accesses() }, 0);
+        unsafe { fixture_quiesce_error(0) };
+        // Clean this fake device through checked teardown; no intentionally
+        // leaked DMA set is introduced into the shared CPU test process.
+        assert_eq!(g.teardown(), (false, 0));
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_lost_irq_must_close_before_host_only_owner_is_released() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let mut owner = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let g = owner.get();
+        g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+        let scratch = g.scratch;
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(2) };
+        for _ in 0..2 {
+            assert!(!g.abandon_dma());
+            assert_eq!(g.scratch, scratch);
+        }
+        assert!(g.abandon_dma());
+        assert!(g.scratch.is_null());
+        assert!(g.abandon_dma());
+        drop(owner);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_pci_lease_failure_precedes_owner_changes() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let refs = unsafe { fixture_pci_refs(pci) };
+        let close_before = unsafe { fixture_context_close_calls() };
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        let irq_before = unsafe { fixture_retirement_irq_calls() };
+        unsafe { fixture_fail_pci_gets(2) };
+        assert_eq!(g.teardown(), (true, 0));
+        assert!(!g.abandon_dma());
+        assert_eq!(g.scratch, scratch);
+        assert_eq!(g.gsp, gsp);
+        assert_eq!(unsafe { fixture_pci_refs(pci) }, refs);
+        assert_eq!(unsafe { fixture_context_close_calls() }, close_before);
+        assert_eq!(unsafe { fixture_retirement_irq_calls() }, irq_before);
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_pci_refs(pci) }, 1);
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_preserves_hbm_baseline_across_early_refusal_and_pool_retries() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let baseline = 0x12345678;
+        ga10x_gsp::test_retirement_hbm(unsafe { &mut *g.gsp }, baseline);
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_fail_pci_gets(1); fixture_retirement_irq_failures(1) };
+        assert_eq!(g.teardown(), (true, baseline));
+        assert_eq!(g.teardown(), (true, baseline));
+        unsafe { fixture_fail_force_closes(1) };
+        assert_eq!(g.teardown(), (true, baseline));
+        assert!(g.firmware_retired);
+        assert_eq!(g.teardown(), (false, baseline));
+        assert_eq!(g.teardown(), (false, baseline));
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+}
+
+#[cfg(test)]
+mod control_reply_tests {
+    use super::*;
+
+    fn control_reply_packet(status: u32, declared: u32, flags: u32, body: &[u8]) -> std::vec::Vec<u8> {
+        let mut out = std::vec![0; RM_CONTROL_HEADER_BYTES + body.len()];
+        fw::wr32(&mut out, 8, 0x2080_0a38).unwrap();
+        fw::wr32(&mut out, 12, status).unwrap();
+        fw::wr32(&mut out, 16, declared).unwrap();
+        fw::wr32(&mut out, 20, flags).unwrap();
+        out[RM_CONTROL_HEADER_BYTES..].copy_from_slice(body);
+        out
+    }
+
+    fn staged_control_reply(reply: &[u8], params: &mut [u8], directory: bool) -> Result<u32, (i32, bool)> {
+        crate::ga10x_gsp::with_test_rm_replies(&[(function::GSP_RM_CONTROL, reply)], |gsp| {
+            with_test_control_gpu(0x718, gsp, || {
+                let g = get(0x718).unwrap();
+                if directory {
+                    g.rm_page_directory_control(1, 2, 0x0080_1813, params)
+                } else {
+                    g.rm_control_staged(1, 2, 0x2080_0a38, params)
+                }
+            })
+        })
+    }
+
+    #[test]
+    fn required_control_reply_rejects_success_without_output() {
+        let reply = control_reply_packet(0, 4, 0, &[]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_rejects_inconsistent_output_size() {
+        let reply = control_reply_packet(0, 3, 0, &[1, 2, 3, 4]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_rejects_serialized_output_for_flat_request() {
+        let reply = control_reply_packet(0, 4, 2, &[1, 2, 3, 4]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_checks_each_header_and_body_boundary() {
+        let packet = control_reply_packet(0, 4, 0, &[1, 2, 3, 4]);
+        for directory in [false, true] {
+            for n in 0..packet.len() {
+                let mut out = [0xa5; 4];
+                let result = staged_control_reply(&packet[..n], &mut out, directory);
+                assert_eq!(result, Err((EIO, true)), "directory={directory} bytes={n}");
+                assert!(is_ga10x_ambiguous_staged(result));
+                assert_eq!(out, [0xa5; 4]);
+                if directory {
+                    assert_eq!(crate::rmapi_node::PageDirectoryUpdate::from_gsp(result),
+                        crate::rmapi_node::PageDirectoryUpdate::Unconfirmed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_rejects_wrong_shape_before_copyback() {
+        for directory in [false, true] {
+            for (declared, flags) in [(0, 0), (3, 0), (5, 0), (u32::MAX, 0), (4, 2), (4, 3), (4, 4), (4, u32::MAX)] {
+                let packet = control_reply_packet(0, declared, flags, &[1, 2, 3, 4]);
+                let mut out = [0xa5; 4];
+                assert_eq!(staged_control_reply(&packet, &mut out, directory), Err((EIO, true)));
+                assert_eq!(out, [0xa5; 4]);
+            }
+            let packet = control_reply_packet(0, 4, 0, &[]);
+            assert_eq!(staged_control_reply(&packet, &mut [], directory), Err((EIO, true)));
+        }
+    }
+
+    #[test]
+    fn required_control_reply_accepts_complete_flat_copyout_metadata_and_padding() {
+        for directory in [false, true] {
+            for flags in [0, 1] {
+                for padding in [0, 4] {
+                    let mut packet = control_reply_packet(0, 4, flags, &[1, 2, 3, 4]);
+                    packet.resize(packet.len() + padding, 0xcc);
+                    let mut out = [0xa5; 4];
+                    assert_eq!(staged_control_reply(&packet, &mut out, directory), Ok(0));
+                    assert_eq!(out, [1, 2, 3, 4]);
+                }
+                let empty = control_reply_packet(0, 0, flags, &[]);
+                assert_eq!(staged_control_reply(&empty, &mut [], directory), Ok(0));
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_preserves_explicit_rejections_and_timeout_classification() {
+        for directory in [false, true] {
+            for status in [0x1f, 0x40, 0x56, 0x65] {
+                let packet = control_reply_packet(status, u32::MAX, u32::MAX, &[1, 2, 3, 4]);
+                for size in [RM_CONTROL_HEADER_BYTES, packet.len()] {
+                    let mut out = [0xa5; 4];
+                    let expected = if directory && status == 0x65 {
+                        Err((ga10x_gsp::ETIMEDOUT, true))
+                    } else { Ok(status) };
+                    assert_eq!(staged_control_reply(&packet[..size], &mut out, directory), expected);
+                    assert_eq!(out, [0xa5; 4]);
+                }
+            }
+        }
+        for header in [ControlHeader::Required, ControlHeader::PageDirectory] {
+            for status in [0x1f, 0x40, 0x56, 0x65] {
+                let mut out = [0xa5; 4];
+                let expected = if matches!(header, ControlHeader::PageDirectory) && status == 0x65 {
+                    Err((ga10x_gsp::ETIMEDOUT, true))
+                } else { Ok((status, false)) };
+                assert_eq!(rm_control_reply(status, &[], 0x2080_0a38, &mut out, header), expected);
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_keeps_optional_probe_and_aux_retry_contracts() {
+        let short = control_reply_packet(0, 4, 0, &[]);
+        let mut out = [0xa5; 4];
+        assert_eq!(rm_control_reply(0, &short, 0x2080_0a48, &mut out, ControlHeader::Optional), Ok((0, false)));
+        assert_eq!(out, [0xa5; 4]);
+        let complete = control_reply_packet(0, 4, 0, &[1, 2, 3, 4]);
+        assert_eq!(rm_control_reply(0, &complete, 0x2080_0a48, &mut out, ControlHeader::Optional), Ok((0, true)));
+        assert_eq!(out, [1, 2, 3, 4]);
+        for status in [nv_rs_core::rmapi::status::BUSY_RETRY.0, nv_rs_core::rmapi::status::TIMEOUT_RETRY.0] {
+            let packet = control_reply_packet(status, 4, 1, &[5, 6, 7, 8]);
+            for header in [ControlHeader::Optional, ControlHeader::Required, ControlHeader::PageDirectory] {
+                out = [0xa5; 4];
+                assert_eq!(rm_control_reply(0, &packet, 0x0073_1341, &mut out, header), Ok((status, false)));
+                assert_eq!(out, [5, 6, 7, 8]);
+                out = [0xa5; 4];
+                assert_eq!(rm_control_reply(0, &packet[..RM_CONTROL_HEADER_BYTES + 3], 0x0073_1341, &mut out, header), Ok((status, false)));
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_preserves_transport_publication_and_preflight_failure() {
+        for published in [false, true] {
+            for directory in [false, true] {
+                let mut out = [0xa5; 4];
+                let result = crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                    with_test_control_gpu(0x718, gsp, || {
+                        let g = get(0x718).unwrap();
+                        if directory { g.rm_page_directory_control(1, 2, 0x0080_1813, &mut out) }
+                        else { g.rm_control_staged(1, 2, 0x2080_0a38, &mut out) }
+                    })
+                });
+                assert_eq!(result, Err((ENODEV, published)));
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+        let mut out = std::vec![0xa5; SCRATCH_BYTES];
+        let result = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(0x718, gsp, || get(0x718).unwrap().rm_control_staged(1, 2, 0x2080_0a38, &mut out))
+        });
+        assert_eq!(result, Err((EINVAL, false)));
+        assert!(out.iter().all(|&byte| byte == 0xa5));
     }
 }

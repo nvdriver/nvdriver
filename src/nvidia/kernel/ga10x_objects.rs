@@ -495,16 +495,16 @@ impl SysPool {
             false
         }
     }
+    /// Retire the complete private arena without walking old GPU page tables.
+    /// # Safety
+    /// All hardware users are stopped and PCI DMA has been drained. Client and
+    /// peer backing outside this private context is not retired by this call.
     #[inline(never)]
-    pub fn close(&mut self) -> bool {
+    pub unsafe fn close_after_dma_stop(&mut self) -> bool {
         if !self.open {
             return true;
         }
-        let (chunks, dma) = (&mut self.chunks, &mut self.dma);
-        for c in chunks.iter_mut() {
-            c.free(dma);
-        }
-        if self.dma.close_in_place().is_ok() {
+        if unsafe { self.dma.force_close() }.is_ok() {
             self.open = false;
         }
         !self.open
@@ -809,7 +809,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     if !remaining && !g.objs.unretired_vas_oom {
         // Keep pre-reserved quarantine capacity while VA roots may still be live so a later
-        // failed invalidation never needs a heap allocation; `release_all` frees the buffer.
+        // failed invalidation never needs a heap allocation; `release_retired_host` frees the buffer.
         g.objs.unretired_vas.clear();
     }
     matched.then_some(true)
@@ -2822,42 +2822,13 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     }
 }
 
-/// The GPU's GSP-RM session ends: all kernel-side object state goes.
+/// Only host metadata is released here, after the entire private DMA/VRAM
+/// arena has been retired or safely abandoned. Never walk GPU page tables after
+/// firmware teardown: their contents and translation state may no longer exist.
 #[inline(never)]
-pub(crate) fn release_all(g: &mut Ga10xGpu) {
-    for i in 0..MAX_CHAN {
-        if g.objs.chan[i].handle != 0 {
-            chan_release(g, i);
-        }
-    }
-    for i in 0..MAX_TSG {
-        if g.objs.tsg[i].handle != 0 {
-            tsg_release(g, i);
-        }
-    }
-    for i in 0..MAX_SHARE {
-        if g.objs.share[i].handle != 0 {
-            g.objs.share[i].handle = 0;
-        }
-    }
-    for i in 0..MAX_VAS {
-        if g.objs.vas[i].handle != 0 {
-            vas_release(g, i);
-        }
-    }
-    let unretired_n = g.objs.unretired_vas.len();
-    for i in 0..unretired_n {
-        let r = g.objs.unretired_vas.as_slice()[i].0;
-        if r != 0 {
-            g.objs.unretired_vas.as_mut_slice()[i] = (0, 0);
-            free_space(g, r);
-        }
-    }
+pub(crate) fn release_retired_host(g: &mut Ga10xGpu) {
     g.objs.unretired_vas.clear_and_free();
     g.objs.unretired_vas_oom = false;
-    let fecs = g.gr_global_pa[9];
-    g.sys.free(fecs, g.gr_global_size[9]);
-    g.gr_global_pa[9] = 0;
 }
 
 #[cfg(test)]
@@ -2924,8 +2895,9 @@ mod tests {
         //    and lets the replacement `rm_alloc` succeed with 0x00.
         let mut free_reply = [0u8; 16];
         fw::wr32(&mut free_reply, 12, ST_OBJECT_NOT_FOUND).unwrap();
-        let mut alloc_reply = [0u8; 24];
+        let mut alloc_reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES + 0x38];
         fw::wr32(&mut alloc_reply, 16, 0).unwrap();
+        fw::wr32(&mut alloc_reply, 20, 0x38).unwrap();
 
         let (res, entry_cleared) = crate::ga10x_gsp::with_test_rm_replies(
             &[
@@ -3030,4 +3002,13 @@ mod tests {
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_root(g: &mut Ga10xGpu) {
+    // Marker-only addresses: teardown must retire the whole arena and must not
+    // dereference a prior GPU page table, even when it was quarantined earlier.
+    g.objs.vas[0].handle = 0x51;
+    g.objs.vas[0].root = 0x12345000;
+    assert!(g.objs.unretired_vas.push((0x54321000, 7)).is_some());
 }
