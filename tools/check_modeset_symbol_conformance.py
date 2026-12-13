@@ -211,6 +211,18 @@ def parse_symvers(path: Path) -> dict[str, str]:
     return out
 
 
+def derive_verdict(passed: bool, skipped_exact_gate: bool) -> str:
+    """Three-valued outcome for the report.
+
+    A skipped exact gate is not conformance: it only shows that the bridge and
+    nvidia_rs.ko agree with each other. Reporting "passed" for that run let a
+    cross-release comparison read as reference-driver conformance.
+    """
+    if not passed:
+        return "failed"
+    return "not_comparable" if skipped_exact_gate else "passed"
+
+
 def evaluate_conformance(
     *,
     stock_modeset_ko: str,
@@ -348,9 +360,12 @@ def evaluate_conformance(
     }
     checks = {**exact_checks, **internal_checks}
     passed = all(internal_checks.values()) if skipped_exact_gate else all(checks.values())
+    verdict = derive_verdict(passed, skipped_exact_gate)
 
     return {
         "passed": passed,
+        "verdict": verdict,
+        "exact_conformance": passed and not skipped_exact_gate,
         "modversions_enabled": modversions_enabled,
         "reference_driver_version": reference_driver_version,
         "stock_nvidia_version": stock_nvidia_version,
@@ -553,6 +568,7 @@ def main() -> int:
     report_out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({
         "passed": passed,
+        "verdict": report["verdict"],
         "modversions_enabled": report["modversions_enabled"],
         "reference_driver_version": reference_version,
         "stock_nvidia_version": stock_nvidia_version,
