@@ -39,7 +39,12 @@ MOD = _load_module()
 class _ClearOverrides:
     """Config and discovery tests must not inherit an override from the caller's shell."""
 
-    VARIABLES = ("NV_RS_KERNEL_RETHUNK", "NV_RS_OBJTOOL", "NV_RS_RETURN_SITES_REBUILD")
+    VARIABLES = (
+        "NV_RS_KERNEL_RETHUNK",
+        "NV_RS_KERNEL_RETPOLINE",
+        "NV_RS_OBJTOOL",
+        "NV_RS_RETURN_SITES_REBUILD",
+    )
 
     def setUp(self):
         self._saved = {name: os.environ.pop(name, None) for name in self.VARIABLES}
@@ -68,6 +73,30 @@ class RethunkDetectionTest(_ClearOverrides, unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / ".config").write_text("CONFIG_X86_64=y\n")
             self.assertFalse(MOD.rethunk_enabled(pathlib.Path(tmp), release="nonexistent"))
+
+
+class RetpolineDetectionTest(_ClearOverrides, unittest.TestCase):
+    """utils.mk enables retpoline independently of return thunks."""
+
+    def test_both_config_symbols_are_recognised(self):
+        for symbol in ("CONFIG_MITIGATION_RETPOLINE=y", "CONFIG_RETPOLINE=y"):
+            with tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / ".config").write_text(f"{symbol}\n")
+                self.assertTrue(
+                    MOD.retpoline_enabled(pathlib.Path(tmp), release="nonexistent")
+                )
+
+    def test_environment_override_wins(self):
+        os.environ["NV_RS_KERNEL_RETPOLINE"] = "1"
+        self.assertTrue(MOD.retpoline_enabled(None, release="nonexistent"))
+        os.environ["NV_RS_KERNEL_RETPOLINE"] = "0"
+        self.assertFalse(MOD.retpoline_enabled(None, release="nonexistent"))
+
+    def test_mitigation_admits_retpoline_without_rethunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / ".config").write_text("CONFIG_MITIGATION_RETPOLINE=y\n")
+            self.assertFalse(MOD.rethunk_enabled(pathlib.Path(tmp), release="nonexistent"))
+            self.assertTrue(MOD.mitigation_enabled(pathlib.Path(tmp), release="nonexistent"))
 
     def test_environment_override_wins(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -248,6 +277,40 @@ class ObjtoolFormTest(unittest.TestCase):
         self.assertEqual(report["command"][1], "check")
         self.assertEqual(after["missing_return_sites"], 0)
 
+    def test_relative_objtool_path_is_resolved_before_invocation(self):
+        # `Path("./local-objtool")` prints as `local-objtool`, which execvp then looks up on
+        # PATH instead of in the working directory.
+        script = (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  --help|"") printf "%s" "@USAGE@"; exit 0 ;;\n'
+            "esac\n"
+            "for last; do :; done\n"
+            'cp "$FAKE_REPAIRED" "$last"\n'
+        )
+        root = pathlib.Path(self._tmp.name)
+        tool = root / "local-objtool"
+        tool.write_text(script.replace("@USAGE@", self.USAGE))
+        tool.chmod(0o755)
+        obj = root / "blob.o"
+        obj.write_bytes(_synthetic_elf(extended=False, repaired=False))
+        repaired = root / "repaired.o"
+        repaired.write_bytes(_synthetic_elf(extended=False, repaired=True))
+        old_repaired = os.environ.get("FAKE_REPAIRED")
+        old_cwd = os.getcwd()
+        os.environ["FAKE_REPAIRED"] = str(repaired)
+        try:
+            os.chdir(root)
+            report = MOD.annotate(obj, pathlib.Path("./local-objtool"))
+        finally:
+            os.chdir(old_cwd)
+            if old_repaired is None:
+                os.environ.pop("FAKE_REPAIRED", None)
+            else:
+                os.environ["FAKE_REPAIRED"] = old_repaired
+        self.assertTrue(pathlib.Path(report["objtool"]).is_absolute())
+        self.assertEqual(MOD.coverage(obj)["missing_return_sites"], 0)
+
 
 def _synthetic_elf(
     *, extended: bool, thunk_rela: bool = False, repaired: bool = True
@@ -411,7 +474,13 @@ class MitigationSiteGateTest(_ClearOverrides, unittest.TestCase):
             0,
         )
 
-    def test_ensure_annotates_a_blob_whose_only_gap_is_the_indirect_table(self):
+    def test_more_than_the_measured_deficit_fails_the_gate(self):
+        # objtool is measured to drop one indirect site, so anything above that is a lost
+        # registration rather than the tolerated deficit.
+        self.assertEqual(self._check(retpoline_sites=335, missing_retpoline_sites=2), 1)
+
+    def _repair(self, config_text: str):
+        """Run `ensure` over a blob whose only gap is the missing indirect table."""
         short = dict(
             self.MEASURED,
             retpoline_sites=0,
@@ -420,40 +489,52 @@ class MitigationSiteGateTest(_ClearOverrides, unittest.TestCase):
         )
         complete = dict(self.MEASURED, retpoline_sites=337, missing_retpoline_sites=0)
         state = {"annotated": False}
-        with tempfile.TemporaryDirectory() as tmp:
-            kernel_output = pathlib.Path(tmp)
-            (kernel_output / ".config").write_text("CONFIG_MITIGATION_RETHUNK=y\n")
-            module = self._module(tmp)
-            obj = kernel_output / "nv-rust.o_binary"
-            obj.write_bytes(b"")
-            real_coverage, real_locate, real_annotate = (
-                MOD.coverage,
-                MOD.locate_objtool,
-                MOD.annotate,
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        kernel_output = pathlib.Path(tmp.name)
+        (kernel_output / ".config").write_text(config_text)
+        module = self._module(tmp.name)
+        obj = kernel_output / "nv-rust.o_binary"
+        obj.write_bytes(b"")
+        real_coverage, real_locate, real_annotate = (
+            MOD.coverage,
+            MOD.locate_objtool,
+            MOD.annotate,
+        )
+
+        def fake_coverage(path):
+            if pathlib.Path(path).name == module.name:
+                return dict(complete if state["annotated"] else short)
+            return dict(short)
+
+        def fake_annotate(_object, _objtool):
+            state["annotated"] = True
+            return {"return_sites_added": 0, "retpoline_sites_added": 337}
+
+        MOD.coverage = fake_coverage
+        MOD.locate_objtool = lambda *_: pathlib.Path("/bin/true")
+        MOD.annotate = fake_annotate
+        try:
+            status = MOD.ensure(module, obj, None, kernel_output, True)
+        finally:
+            MOD.coverage, MOD.locate_objtool, MOD.annotate = (
+                real_coverage,
+                real_locate,
+                real_annotate,
             )
+        return status, state
 
-            def fake_coverage(path):
-                if pathlib.Path(path).name == module.name:
-                    return dict(complete if state["annotated"] else short)
-                return dict(short)
+    def test_ensure_annotates_a_blob_whose_only_gap_is_the_indirect_table(self):
+        status, state = self._repair("CONFIG_MITIGATION_RETHUNK=y\n")
+        self.assertEqual(status, 0)
+        self.assertTrue(state["annotated"], "the repair skipped a blob with no indirect table")
 
-            def fake_annotate(_object, _objtool):
-                state["annotated"] = True
-                return {"return_sites_added": 0, "retpoline_sites_added": 337}
-
-            MOD.coverage = fake_coverage
-            MOD.locate_objtool = lambda *_: pathlib.Path("/bin/true")
-            MOD.annotate = fake_annotate
-            try:
-                status = MOD.ensure(module, obj, None, kernel_output, True)
-            finally:
-                MOD.coverage, MOD.locate_objtool, MOD.annotate = (
-                    real_coverage,
-                    real_locate,
-                    real_annotate,
-                )
-            self.assertEqual(status, 0)
-            self.assertTrue(state["annotated"], "the repair skipped a blob with no indirect table")
+    def test_repair_runs_when_only_retpoline_is_enabled(self):
+        # utils.mk:84-92 enables retpoline on its own, so an indirect-only deficit must still
+        # reach the repair instead of skipping on "no return thunks".
+        status, state = self._repair("CONFIG_MITIGATION_RETPOLINE=y\n")
+        self.assertEqual(status, 0)
+        self.assertTrue(state["annotated"], "the repair skipped a retpoline-only kernel")
 
 
 class ElfTableTest(unittest.TestCase):

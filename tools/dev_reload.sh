@@ -39,6 +39,14 @@ set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+# Existing on disk is not the same as passed: --ensure deletes a candidate it rejected only
+# best effort, and a copy that survived the failed build must never reach a GPU. Audit the
+# file itself before anything is unbound or inserted (#678).
+if [ -f tools/check_return_sites.py ] &&
+    ! python3 tools/check_return_sites.py --check "$KO" >/dev/null; then
+    echo "refusing: $KO fails the return-site audit (#678); rebuild with make modules" >&2
+    exit 2
+fi
 
 RELOAD_MODESET=0
 RELOAD_DRM=0

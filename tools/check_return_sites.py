@@ -210,15 +210,16 @@ def coverage(path: pathlib.Path) -> dict:
 def sites_complete(report: dict) -> bool:
     """Can a mitigated kernel patch every mitigation site this module carries?
 
-    Return sites are compared exactly. The indirect table is required to exist once the module
-    makes indirect thunk calls, but not to cover all of them: the measured objtool deficit is
-    one site, and holding the build to zero would fail builds as complete as objtool makes
-    them. An absent or empty table is not that deficit, it is the missing registration #678
-    reports, so it fails the gate.
+    Return sites are compared exactly. The indirect table must exist once the module makes
+    indirect thunk calls, and it may leave at most the one site objtool is measured to drop:
+    an absent or empty table is the missing registration #678 reports, and a larger deficit
+    means entries were lost even though some survived, which is the same silent gap.
     """
     if report.get("missing_return_sites"):
         return False
-    return not (report.get("indirect_thunk_sites") and not report.get("retpoline_sites"))
+    if report.get("indirect_thunk_sites") and not report.get("retpoline_sites"):
+        return False
+    return report.get("missing_retpoline_sites", 0) <= 1
 
 
 def stock_blobs(
@@ -265,9 +266,14 @@ def stock_baseline(
     return out
 
 
-def rethunk_enabled(kernel_output: pathlib.Path | None, release: str | None = None) -> bool:
-    """Mirror utils.mk: explicit override first, then the kernel config."""
-    override = os.environ.get("NV_RS_KERNEL_RETHUNK")
+def _config_enabled(
+    env_name: str,
+    symbols: tuple[str, ...],
+    kernel_output: pathlib.Path | None,
+    release: str | None,
+) -> bool:
+    """Mirror one utils.mk switch: explicit override first, then the kernel config."""
+    override = os.environ.get(env_name)
     if override == "1":
         return True
     if override == "0":
@@ -283,8 +289,35 @@ def rethunk_enabled(kernel_output: pathlib.Path | None, release: str | None = No
             text = cfg.read_text(errors="ignore")
         except OSError:
             continue
-        return "CONFIG_MITIGATION_RETHUNK=y" in text or "CONFIG_RETHUNK=y" in text
+        return any(f"{symbol}=y" in text for symbol in symbols)
     return False
+
+
+def rethunk_enabled(kernel_output: pathlib.Path | None, release: str | None = None) -> bool:
+    """`NV_RS_KERNEL_RETHUNK` / CONFIG_MITIGATION_RETHUNK, as utils.mk reads them."""
+    return _config_enabled(
+        "NV_RS_KERNEL_RETHUNK",
+        ("CONFIG_MITIGATION_RETHUNK", "CONFIG_RETHUNK"),
+        kernel_output,
+        release,
+    )
+
+
+def retpoline_enabled(kernel_output: pathlib.Path | None, release: str | None = None) -> bool:
+    """`NV_RS_KERNEL_RETPOLINE` / CONFIG_MITIGATION_RETPOLINE, as utils.mk reads them."""
+    return _config_enabled(
+        "NV_RS_KERNEL_RETPOLINE",
+        ("CONFIG_MITIGATION_RETPOLINE", "CONFIG_RETPOLINE"),
+        kernel_output,
+        release,
+    )
+
+
+def mitigation_enabled(
+    kernel_output: pathlib.Path | None, release: str | None = None
+) -> bool:
+    """utils.mk enables retpoline independently of return thunks, so repair needs either."""
+    return rethunk_enabled(kernel_output, release) or retpoline_enabled(kernel_output, release)
 
 
 def locate_objtool(kernel_output: pathlib.Path | None) -> pathlib.Path | None:
@@ -319,6 +352,9 @@ def annotate(object_path: pathlib.Path, objtool: pathlib.Path) -> dict:
     reported on), require the `check` command. Every form runs on a private copy, and the
     first one that succeeds replaces the object.
     """
+    # `Path("./local-objtool")` prints as `local-objtool`, which execvp resolves through PATH
+    # instead of the working directory. Resolve once, before any argv is built.
+    objtool = pathlib.Path(os.path.abspath(str(objtool)))
     # objtool prints its usage on stderr.
     help_text = "".join(
         p.stdout + p.stderr
@@ -488,8 +524,13 @@ def ensure(
             payload["stock_baseline"] = baseline
         return payload
 
-    if not rethunk_enabled(kernel_output):
-        _emit(with_baseline({"skipped": True, "reason": "kernel has no return thunks"}), as_json)
+    if not mitigation_enabled(kernel_output):
+        _emit(
+            with_baseline(
+                {"skipped": True, "reason": "kernel has no return thunks or retpoline"}
+            ),
+            as_json,
+        )
         return 0
     if not module.is_file():
         # The kbuild step precedes this one; a missing module means that step failed, and
@@ -500,26 +541,7 @@ def ensure(
     if sites_complete(report):
         _emit(with_baseline({"ok": True, "annotated": False, "coverage": report}), as_json)
         return 0
-    if os.environ.get("NV_RS_RETURN_SITES_REBUILD") == "1":
-        # The relink already ran inside --rebuild; report instead of recursing through the
-        # Makefile hook that started it.
-        print(
-            f"check_return_sites: {report['missing_return_sites']} of "
-            f"{report['return_thunk_sites']} return-thunk sites are still unregistered "
-            f"in {module} after annotating {object_path.name}. The kernel's objtool pass may "
-            "be replacing the annotated table; report this on #678 rather than loading "
-            "the module.",
-            file=sys.stderr,
-        )
-        return 1
-    if not object_path.is_file():
-        print(
-            f"check_return_sites: {module} is missing {report['missing_return_sites']} "
-            f"return sites and {object_path} does not exist",
-            file=sys.stderr,
-        )
-        return 1
-    obj_report = coverage(object_path)
+    obj_report = coverage(object_path) if object_path.is_file() else None
     payload: dict = with_baseline({"annotated": False, "coverage_before": report})
     original: bytes | None = None
 
@@ -547,6 +569,42 @@ def ensure(
             print(f"check_return_sites: could not remove {module}: {exc}", file=sys.stderr)
             return
         print(f"check_return_sites: removed the rejected {module}", file=sys.stderr)
+
+    def unregistered(gaps_report: dict) -> str:
+        gaps = []
+        if gaps_report["missing_return_sites"]:
+            gaps.append(
+                f"{gaps_report['missing_return_sites']} of "
+                f"{gaps_report['return_thunk_sites']} return-thunk sites"
+            )
+        if gaps_report["indirect_thunk_sites"] and not gaps_report["retpoline_sites"]:
+            gaps.append(
+                f"no {RETPOLINE_SITES} entry for "
+                f"{gaps_report['indirect_thunk_sites']} indirect-thunk sites"
+            )
+        return " and ".join(gaps) or "no registered mitigation sites"
+
+    if os.environ.get("NV_RS_RETURN_SITES_REBUILD") == "1":
+        # The relink already ran inside --rebuild; report instead of recursing through the
+        # Makefile hook that started it. The candidate is still short, so it leaves the reload
+        # path here too: the caller's cleanup runs after this exit, not instead of it.
+        print(
+            f"check_return_sites: {module} is still short after annotating "
+            f"{object_path.name}: {unregistered(report)}. The kernel's objtool pass may be "
+            "replacing the annotated table; report this on #678 rather than loading the "
+            "module.",
+            file=sys.stderr,
+        )
+        discard_module()
+        return 1
+    if obj_report is None:
+        print(
+            f"check_return_sites: {module} is short ({unregistered(report)}) and "
+            f"{object_path} does not exist",
+            file=sys.stderr,
+        )
+        discard_module()
+        return 1
 
     # A blob that carries return sites but no indirect table is still short: annotating it is
     # what registers the Rust indirect sites on a per-object-objtool kernel.
