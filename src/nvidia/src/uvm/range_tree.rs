@@ -98,9 +98,13 @@ impl<const N: usize> RangeTree<N> {
     }
 
     /// Number of addresses in `index`'s range (`uvm_range_tree_node_size`).
+    ///
+    /// Stock computes `end - start + 1` in unsigned arithmetic, so the whole address space
+    /// `[0, u64::MAX]` reports 0 rather than panicking. The arithmetic wraps here for the same
+    /// result; overflow checks are on in this build, so a plain `+ 1` would be a kernel oops.
     pub fn node_size(&self, index: u32) -> u64 {
         let bounds = &self.bounds[index as usize];
-        bounds.end - bounds.start + 1
+        bounds.end.wrapping_sub(bounds.start).wrapping_add(1)
     }
 
     /// Lowest address in the tree.
@@ -464,6 +468,22 @@ mod tests {
         assert_eq!((tree.start(far), tree.end(far)), (0, next_end));
         check(&tree);
         assert_eq!(tree.len(), 1);
+    }
+
+    #[test]
+    fn node_size_wraps_like_stock_for_the_whole_address_space() {
+        let mut tree = RangeTree::<4>::new();
+        let whole = tree
+            .add(0, u64::MAX)
+            .expect("an empty tree takes any range");
+        // Stock's unsigned `end - start + 1` reports 0 here; overflow checks are on in this build,
+        // so a plain `+ 1` would panic instead.
+        assert_eq!(tree.node_size(whole), 0);
+        tree.remove(whole);
+        let single = tree.add(5, 5).unwrap();
+        assert_eq!(tree.node_size(single), 1);
+        let span = tree.add(7, 11).unwrap();
+        assert_eq!(tree.node_size(span), 5);
     }
 
     #[test]
