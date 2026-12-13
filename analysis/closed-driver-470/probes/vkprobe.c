@@ -205,7 +205,9 @@ int main(int argc, char **argv) {
   printf("got queue\n"); fflush(stdout);
 
   const uint32_t N = 256;
-  VkDeviceSize bytes = N * sizeof(uint32_t);
+  /* The first word is the stable element count read by the shader; the N
+   * output words follow it. */
+  VkDeviceSize bytes = (N + 1) * sizeof(uint32_t);
   VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
   bci.size = bytes; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -284,7 +286,7 @@ int main(int argc, char **argv) {
 
   uint32_t *host = NULL;
   VK(pvkMapMemory(dev, mem, 0, bytes, 0, (void **)&host));
-  host[0] = N; host[1] = N;
+  host[0] = N;
 
   VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpi.queueFamilyIndex = qf;
@@ -312,7 +314,7 @@ int main(int argc, char **argv) {
   int ok = 1;
   for (uint32_t i = 0; i < N; i++) {
     uint32_t want = i * 3u + 7u;
-    if (host[i] != want) { printf("FAIL host[%u]=%u want=%u\n", i, host[i], want); ok = 0; break; }
+    if (host[i + 1] != want) { printf("FAIL host[%u]=%u want=%u\n", i + 1, host[i + 1], want); ok = 0; break; }
   }
   printf("compute result: %s\n", ok ? "PASS" : "FAIL");
   pvkUnmapMemory(dev, mem);

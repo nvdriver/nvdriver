@@ -45,7 +45,7 @@ run the smallest test that answers the question, and prefer a bounded wait.
 | `pipeprobe.c` | Times repeated pipeline compile+destroy: shows pipeline compilation does not get slower. |
 | `clprobe.c` | OpenCL vector-add over every platform: verifies compute actually executes, not merely enumerates. |
 | `sm30driver.c` | CUDA Driver API: loads either a prebuilt `sm_30` cubin or PTX that the driver JITs at runtime, then executes and verifies. Establishes the CUDA support envelope without involving CUDA 10.2's frontend. |
-| `probe.comp` | GLSL source for the compute probe. Compile with `glslangValidator -V probe.comp -o /tmp/probe.spv`; hand-written SPIR-V is easy to get malformed. |
+| `probe.comp` | GLSL source for the compute probe. The buffer's first word is the stable element count; the N output words follow it, so no invocation can race on the loop bound. Compile with `glslangValidator -V probe.comp -o /tmp/probe.spv`; hand-written SPIR-V is easy to get malformed. |
 | `marker.comp` | GLSL source for the coherency probe. Compile with `glslangValidator -V marker.comp -o /tmp/marker.spv`. |
 | `vadd.ptx` | Hand-written sm_30 PTX kernel, used to bracket the driver's PTX JIT acceptance ceiling. |
 
@@ -106,6 +106,14 @@ successful-but-invisible case as ambiguous rather than claiming a missing
 dispatch. Re-measured on the same host, card and driver, the 470 driver's
 simple Vulkan compute path is **correct**: `coherency` 10/10, `execprobe`
 10/10 at 0.03-0.30 ms per dispatch.
+
+**Correction (2026-12-13).** The original `probe.comp` used `v[1]` as its
+loop bound while invocation 1 also wrote `v[1]`, so a concurrent invocation
+could observe the new value and skip work. The shader now keeps the count in
+a separate first word and writes only the following output words. That race
+could turn a correct dispatch into a false failure; it could not manufacture
+a false success. The corrected probe has been compiled and shader-validated,
+but has not been re-run on the proprietary NVIDIA host in this session.
 
 **Conclusion: the 470 driver's simple Vulkan compute path is correct on
 Kepler**, as are its OpenCL and CUDA paths. What remains wrong on it is the

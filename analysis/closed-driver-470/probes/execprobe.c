@@ -103,7 +103,9 @@ int main(int argc, char **argv) {
   if (mt == UINT32_MAX) { printf("no host-visible memory\n"); return 1; }
 
   const uint32_t N = 1024;
-  VkDeviceSize bytes = N * 4;
+  /* The first word is the stable element count read by the shader; the N
+   * output words follow it. */
+  VkDeviceSize bytes = (N + 1) * 4;
   VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
   bci.size = bytes; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   VkBuffer buf;
@@ -168,8 +170,8 @@ int main(int argc, char **argv) {
   int bad = 0;
   for (int it = 0; it < iters; it++) {
     double t0 = now_ms();
-    host[0] = N; host[1] = N;
-    for (uint32_t i = 0; i < N; i++) host[i] = 0xdeadbeef;
+    host[0] = N;
+    for (uint32_t i = 0; i < N; i++) host[i + 1] = 0xdeadbeef;
 
     /* The fence is reused, so it must be reset to the unsignaled state before
      * every submit: Vulkan requires the fence passed to vkQueueSubmit to be
@@ -190,7 +192,7 @@ int main(int argc, char **argv) {
     int wrong = 0;
     for (uint32_t i = 0; i < N; i++) {
       uint32_t want = i * 3u + 7u;
-      if (host[i] != want) { wrong = 1; break; }
+      if (host[i + 1] != want) { wrong = 1; break; }
     }
     int failed = wrong || res_qs != VK_SUCCESS || r != VK_SUCCESS;
     printf("  iter %2d: %8.2f ms submit=0x%x fence=%d  result=%s\n", it, t1 - t0, res_qs, r,

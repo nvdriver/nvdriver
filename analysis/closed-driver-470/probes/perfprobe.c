@@ -139,7 +139,9 @@ int main(int argc, char **argv) {
 
   /* One buffer, host visible, used as storage. */
   const uint32_t N = 4096;
-  VkDeviceSize bytes = N * 4;
+  /* The first word is the stable element count read by the shader; the N
+   * output words follow it. */
+  VkDeviceSize bytes = (N + 1) * 4;
   VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
   bci.size = bytes; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   VkBuffer buf; VKX(cbuf(dev, &bci, (const VkAllocationCallbacks *)0, &buf));
@@ -160,13 +162,14 @@ int main(int argc, char **argv) {
   uint32_t *host = NULL;
   VKX(mapmem(dev, mem, 0, bytes, 0, (void **)&host));
 
-  /* Minimal compute shader: v[i] = i*3+7 */
+  /* Minimal compute shader: values[i] = i*3+7, with a stable count
+   * header before the output words. */
   static const char *src =
     "#version 450\n"
     "layout(local_size_x = 64) in;\n"
-    "layout(set = 0, binding = 0) buffer B { uint v[]; };\n"
+    "layout(set = 0, binding = 0) buffer B { uint count; uint values[]; };\n"
     "void main() { uint i = gl_GlobalInvocationID.x;\n"
-    "  if (i < v[1]) v[i] = i * 3u + 7u; }\n";
+    "  if (i < count) values[i] = i * 3u + 7u; }\n";
 
   VkDescriptorSetLayoutBinding b = { 0 };
   b.binding = 0; b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -216,7 +219,7 @@ int main(int argc, char **argv) {
   VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
   VkFence fence; VKX(ccf(dev, &fci, (const VkAllocationCallbacks *)0, &fence));
 
-  host[0] = N; host[1] = N;
+  host[0] = N;
 
   printf("\n=== 1: one dispatch per submit, %d iterations (fenced, 10s timeout) ===\n", iters);
   for (int it = 0; it < iters; it++) {

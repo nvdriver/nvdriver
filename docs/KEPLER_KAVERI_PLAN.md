@@ -196,11 +196,13 @@ Suggested first slice, in the project's own style:
 2. Generate the 470 RM control table + per-chip class DB, alongside the existing
    `tools/build_parity_ledger.py` flow.
 3. Add a `v470_256_02` driver profile with an `Abi::R470` legacy-RM variant.
-4. Run the repository's offline validation and kernel-module gates on a quiet
-   tree: `tools/validate_all.sh` must pass 36/36, including the kernel-module
-   gate. Do not touch the GPU if validation fails.
-5. Only after that gate passes, bring up GK104 to `nvidia-smi` parity against
-   stock 470 on the target host.
+4. Run `tools/validate_all.sh --offline` first on a quiet tree. Do not run the
+   full/live gate or touch the GPU if any offline check fails.
+5. Only after the offline checks pass, run the full `tools/validate_all.sh`
+   gate required by the bring-up guide, including the kernel-module gate
+   (36/36).
+6. Only after that full gate passes, bring up GK104 to `nvidia-smi` parity
+   against stock 470 on the target host.
 
 Value delivered: a maintained, open driver for the last Kepler generation, with CUDA
 support that outlives NVIDIA's EOL branch — and, with the companion CUDA-userspace
