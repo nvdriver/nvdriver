@@ -1085,7 +1085,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     pub fn release_session_completions(&mut self) {
         for slot in self.sessions.iter_mut().flatten() {
             if let SessionState::Retiring { acknowledge } = &mut slot.state {
-                *acknowledge = false;            }
+                *acknowledge = false;
+            }
         }
         self.session_completions.clear();
     }
