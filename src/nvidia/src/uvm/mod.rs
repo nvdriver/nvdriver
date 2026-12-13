@@ -38,6 +38,7 @@ pub mod r620_irq;
 pub mod r620_nonreplay;
 pub mod r620_poll;
 pub mod r620_service;
+pub mod range_allocator;
 pub mod range_cursor;
 pub mod range_tree;
 pub mod rb_tree;

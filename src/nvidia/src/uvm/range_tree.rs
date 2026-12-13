@@ -36,7 +36,7 @@
 //! The `UVM_ASSERT`s of the stock source are `debug_assert!`s here: they state a contract to the
 //! caller (a split point inside the range, a shrink that really shrinks), not a runtime outcome.
 
-use super::rb_tree::{InsertError, RbTree};
+use super::rb_tree::RbTree;
 
 /// Why a range operation was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,13 +155,46 @@ impl<const N: usize> RangeTree<N> {
     /// contained `start` and the first search would have found it), which is the assertion stock
     /// makes there. The same three tests are made here, in the same order.
     pub fn add(&mut self, start: u64, end: u64) -> Result<u32, AddError> {
+        self.check_add(start, end)?;
+        let slot = self.tree.reserve().ok_or(AddError::Full)?;
+        self.put_reserved(slot, start, end)
+    }
+
+    /// Reserve a node for a range that will be added later without the insert being able to fail.
+    ///
+    /// The range allocator holds one per live allocation, which is what stock's pre-allocated
+    /// `uvm_range_tree_node_t` is for: freeing an allocation must not need memory.
+    pub fn reserve(&mut self) -> Option<u32> {
+        self.tree.reserve()
+    }
+
+    /// Return a reserved node to the free list without adding a range.
+    pub fn release_slot(&mut self, slot: u32) {
+        self.tree.release_slot(slot);
+    }
+
+    /// Add `[start, end]` in a slot obtained from [`Self::reserve`] (`uvm_range_tree_add`).
+    pub fn put(&mut self, slot: u32, start: u64, end: u64) -> Result<u32, AddError> {
+        self.check_add(start, end)?;
+        self.put_reserved(slot, start, end)
+    }
+
+    fn put_reserved(&mut self, slot: u32, start: u64, end: u64) -> Result<u32, AddError> {
+        self.tree
+            .insert_with_slot(slot, start)
+            .map_err(|_| AddError::AddressInUse)?;
+        self.bounds[slot as usize] = Bounds { start, end };
+        Ok(slot)
+    }
+
+    /// The three overlap tests of `add`, in stock's order.
+    fn check_add(&self, start: u64, end: u64) -> Result<(), AddError> {
         if start > end {
             return Err(AddError::InvalidRange);
         }
         if self.find(start).is_some() {
             return Err(AddError::AddressInUse);
         }
-
         let prev = self.tree.find_le(start);
         if let Some(prev) = prev {
             if self.bounds[prev as usize].end >= start {
@@ -177,13 +210,7 @@ impl<const N: usize> RangeTree<N> {
                 return Err(AddError::AddressInUse);
             }
         }
-
-        let index = self.tree.insert(start).map_err(|error| match error {
-            InsertError::InUse => AddError::AddressInUse,
-            InsertError::Full => AddError::Full,
-        })?;
-        self.bounds[index as usize] = Bounds { start, end };
-        Ok(index)
+        Ok(())
     }
 
     /// Remove `index` from the tree (`uvm_range_tree_remove`).
@@ -408,6 +435,22 @@ mod tests {
         assert_eq!(tree.add(10, 5), Err(AddError::InvalidRange));
         assert_eq!(tree.first(), tree.find(0));
         assert_eq!(tree.last(), tree.find(200));
+    }
+
+    #[test]
+    fn a_reserved_slot_takes_a_range() {
+        let mut tree = RangeTree::<4>::new();
+        tree.add(0, 99).unwrap();
+        let slot = tree.reserve().expect("room for one more range");
+        assert_eq!(tree.len(), 1);
+        tree.put(slot, 200, 299).unwrap();
+        check(&tree);
+        assert_eq!(tree.find(250), Some(slot));
+        // A reserved slot is still subject to the overlap rules.
+        let spare = tree.reserve().unwrap();
+        assert_eq!(tree.put(spare, 50, 150), Err(AddError::AddressInUse));
+        tree.release_slot(spare);
+        check(&tree);
     }
 
     #[test]

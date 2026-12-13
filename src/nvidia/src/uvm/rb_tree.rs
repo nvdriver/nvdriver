@@ -176,6 +176,52 @@ impl<const N: usize> RbTree<N> {
 
     /// Insert `key` and return its node (`uvm_rb_tree_insert`).
     pub fn insert(&mut self, key: u64) -> Result<u32, InsertError> {
+        let parent = self.search_parent(key)?;
+        let z = self.alloc().ok_or(InsertError::Full)?;
+        self.link_new(z, parent, key);
+        Ok(z)
+    }
+
+    /// Take a node out of the free list without keying it.
+    ///
+    /// This is the arena's form of stock's `uvm_kvmalloc` at a point where the insert must not be
+    /// able to fail later: the range allocator reserves one node per allocation so that freeing it
+    /// can always re-insert (stock does the same, and says so in `uvm_range_allocator_alloc`).
+    /// Hand the slot back with [`Self::insert_with_slot`], or to the free list with
+    /// [`Self::release_slot`].
+    pub fn reserve(&mut self) -> Option<u32> {
+        self.alloc()
+    }
+
+    /// Insert `key` in a slot obtained from [`Self::reserve`].
+    pub fn insert_with_slot(&mut self, slot: u32, key: u64) -> Result<(), InsertError> {
+        debug_assert!(self.is_reserved(slot), "slot is not a reserved node");
+        let parent = self.search_parent(key)?;
+        self.link_new(slot, parent, key);
+        Ok(())
+    }
+
+    /// Return a reserved slot to the free list without inserting it.
+    pub fn release_slot(&mut self, slot: u32) {
+        debug_assert!(self.is_reserved(slot), "slot is not a reserved node");
+        self.release(slot);
+    }
+
+    /// True for a slot that is neither in the tree nor in the free list.
+    fn is_reserved(&self, slot: u32) -> bool {
+        (slot as usize) < N && {
+            let node = &self.nodes[slot as usize];
+            node.left == NIL
+                && node.right == NIL
+                && node.parent == NIL
+                && node.next == NIL
+                && node.prev == NIL
+                && !node.red
+        }
+    }
+
+    /// Where `key` belongs, or [`InsertError::InUse`] if it is already there.
+    fn search_parent(&self, key: u64) -> Result<u32, InsertError> {
         let mut parent = NIL;
         let mut cur = self.root;
         while cur != NIL {
@@ -190,10 +236,16 @@ impl<const N: usize> RbTree<N> {
                 node.right
             };
         }
+        Ok(parent)
+    }
 
-        let z = self.alloc().ok_or(InsertError::Full)?;
-        self.nodes[z as usize].key = key;
-        self.nodes[z as usize].red = true;
+    /// Link an already-allocated node under `parent` and rebalance.
+    fn link_new(&mut self, z: u32, parent: u32, key: u64) {
+        self.nodes[z as usize] = Node {
+            key,
+            red: true,
+            ..EMPTY
+        };
 
         if parent == NIL {
             // Empty tree: the new node is the root and the whole list.
@@ -217,7 +269,6 @@ impl<const N: usize> RbTree<N> {
 
         self.insert_fixup(z);
         self.len += 1;
-        Ok(z)
     }
 
     /// Remove `index` from the tree and release its slot (`uvm_rb_tree_remove`).
@@ -761,6 +812,30 @@ mod tests {
         let model_keys: Vec<u64> = model.iter().map(|(k, _)| *k).collect();
         let tree_keys: Vec<u64> = tree.iter().map(|i| tree.key(i)).collect();
         assert_eq!(tree_keys, model_keys);
+    }
+
+    #[test]
+    fn a_reserved_slot_inserts_and_releases() {
+        let mut tree = RbTree::<4>::new();
+        let reserved = tree.reserve().expect("a fresh tree has a slot");
+        assert!(tree.is_empty());
+        tree.insert_with_slot(reserved, 7).unwrap();
+        assert_eq!(tree.find(7), Some(reserved));
+        check(&tree);
+
+        // A duplicate is refused without consuming the reservation.
+        let spare = tree.reserve().expect("one slot left");
+        assert_eq!(tree.insert_with_slot(spare, 7), Err(InsertError::InUse));
+        tree.release_slot(spare);
+        assert_eq!(tree.len(), 1);
+        check(&tree);
+
+        // A released slot can be handed out again.
+        let again = tree.reserve().expect("the released slot came back");
+        tree.insert_with_slot(again, 9).unwrap();
+        check(&tree);
+        let keys: Vec<u64> = tree.iter().map(|i| tree.key(i)).collect();
+        assert_eq!(keys, [7, 9]);
     }
 
     #[test]
