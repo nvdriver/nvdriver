@@ -21,9 +21,12 @@ use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::mmu::compr_pte;
+use nv_rs_core::rmapi::memory::is_turing_compressible_kind;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
+    fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
         pci: *mut c_void,
@@ -139,7 +142,15 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// How compressible PTEs get their comptagline (`COMPTAG_*`); 0 until GSP-RM's memory system
+    /// configuration is read, and then no compressible mapping is written.
+    pub comptag_mode: u8,
 }
+
+/// `bOneToOneComptagLineAllocation`: the comptagline follows the page's address.
+pub(crate) const COMPTAG_ONE_TO_ONE: u8 = 1;
+/// `bUseRawModeComptaglineAllocation`: the hardware keeps the tags.
+pub(crate) const COMPTAG_RAW: u8 = 2;
 
 impl Ga10xMem {
     #[inline(never)]
@@ -482,6 +493,23 @@ impl Ga10xMem {
 
     #[inline(never)]
     fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool) -> Option<u64> {
+        let pa = self.reserve_inner(size, align, top_down)?;
+        if self.fill(pa, 0, fw::align_up(size, 0x1000)).is_err() {
+            self.free(pa, size);
+            return None;
+        }
+        Some(pa)
+    }
+
+    /// Reserve internal VRAM without exposing it. Caller must finish clearing before
+    /// giving the address to GSP or a client; retain it if a GPU clear is unconfirmed.
+    #[inline(never)]
+    pub(crate) fn reserve_uninitialized(&mut self, size: u64, align: u64) -> Option<u64> {
+        self.reserve_inner(size, align, false)
+    }
+
+    #[inline(never)]
+    fn reserve_inner(&mut self, size: u64, align: u64, top_down: bool) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -545,10 +573,6 @@ impl Ga10xMem {
             self.int_used += (n as u64) << 12;
             self.int_peak = self.int_peak.max(self.int_used);
             let pa = self.int_floor + ((i as u64) << 12);
-            if self.fill(pa, 0, (n as u64) << 12).is_err() {
-                self.free(pa, size);
-                return None;
-            }
             return Some(pa);
         }
         crate::ga10x_gsp::error(
@@ -623,23 +647,6 @@ impl Ga10xMem {
         )
     }
 
-    fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
-        self.wr64(root, entry);
-        if !turing {
-            let _ = self.rd32(root);
-            return self.tlb_invalidate(0);
-        }
-
-        // Drain the PRAMIN writes and verify the root before invalidating BAR1.
-        if self.rd64(root) != entry {
-            return Err(EIO);
-        }
-        VfTlbInvalidate::TuringBar1(root).issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
-        )
-    }
-
     // ---- page-table entries ----
 
     /// A directory entry to a table in video memory.
@@ -706,7 +713,8 @@ impl Ga10xMem {
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
-    pub fn bar1_identity(&mut self, turing: bool) -> Result<(), i32> {
+    pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
+        let kind = fw::Bar1Invalidate::from_boot(chip);
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -726,7 +734,7 @@ impl Ga10xMem {
         };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
-        if turing && (old as u32 == u32::MAX || (old >> 32) as u32 == u32::MAX) {
+        if !kind.root_entry_readable(old) {
             crate::ga10x_gsp::error(
                 self.regs.0,
                 b"BAR1 root: unreadable entry (root, entry)\0",
@@ -785,11 +793,10 @@ impl Ga10xMem {
             small = Some(pt);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
-        let r = self
-            .update_bar1_root(root, entry, turing)
-            .and_then(|()| self.bar1_check(vram));
-        if let Err(e) = r {
-            let rollback = self.update_bar1_root(root, old, turing);
+        let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
+            self.bar1_check(vram)
+        });
+        if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
             if rollback.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
@@ -1077,14 +1084,68 @@ impl Ga10xMem {
         }
     }
 
+    /// The PTE kind `va` is mapped with, from its 2 MiB, 64 KiB or 4 KiB entry; `None` when unmapped.
+    #[inline(never)]
+    pub fn leaf_kind(&self, root: u64, va: u64) -> Option<u8> {
+        let pd0 = self.find_pd0(root, va)?;
+        let slot_off = ((va >> 21) & 0xff) * 16;
+        let table = |pde: u64| ((pde >> 1) & 3 != 0).then_some(((pde >> 8) & ((1 << 46) - 1)) << 12);
+        let low = self.rd64(pd0 + slot_off);
+        let mut entry = low;
+        if (low & 1) == 0 {
+            entry = table(low).map_or(0, |big_pt| self.rd64(big_pt + ((va >> 16) & 0x1f) * 8));
+            if (entry & 1) == 0 {
+                entry = table(self.rd64(pd0 + slot_off + 8))
+                    .map_or(0, |small_pt| self.rd64(small_pt + ((va >> 12) & 0x1ff) * 8));
+            }
+        }
+        ((entry & 1) != 0).then_some((entry >> 56) as u8)
+    }
+
+    /// Writes `count` valid video PTEs of one page size at `pt[start_idx..]` from `entry` (every bit but
+    /// the address). A compressible kind carries a comptagline per page, so those are written one by one.
+    #[inline(never)]
+    fn write_vram_run(
+        &self,
+        pt: u64,
+        start_idx: u64,
+        base_pa: u64,
+        step_bytes: u64,
+        entry: u64,
+        count: u64,
+    ) -> Result<(), i32> {
+        let kind = (entry >> 56) as u8;
+        if !is_turing_compressible_kind(kind) {
+            return self.write_vram_ptes(pt, start_idx, base_pa, step_bytes, entry, count);
+        }
+        for i in 0..count {
+            let pa = base_pa + i * step_bytes;
+            self.wr64(
+                pt + (start_idx + i) * 8,
+                (pa >> 4) | entry | compr_pte::comptag_field_mode(kind, pa, self.comptag_mode == COMPTAG_RAW),
+            );
+        }
+        Ok(())
+    }
+
+    /// A compressible entry is never split into 4 KiB pages (`dmaUpdateVASpace_GM107`).
+    #[inline(never)]
+    fn refuse_4k_split(entry: u64) -> Result<(), i32> {
+        if (entry & 1) != 0 && is_turing_compressible_kind((entry >> 56) as u8) {
+            return Err(EINVAL);
+        }
+        Ok(())
+    }
+
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 4 KiB Small-PT at `pd0 + slot_off + 8`.
     #[inline(never)]
     fn demote_2m_to_4k(&mut self, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
+        Self::refuse_4k_split(low)?;
         let small_pt = self.pde_child(pd0, slot_off + 8, false).ok_or(ENOMEM)?;
         if (low & 1) != 0 {
-            let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
-            let flags = low & !0x003f_ffff_ffff_ff00u64;
+            let base_pa = compr_pte::vram_pte_addr(low);
+            let flags = low & !compr_pte::PTE_ADDR_COMPTAG_MASK;
             self.write_vram_ptes(small_pt, 0, base_pa, 0x1000, flags, 512)?;
             self.wr64(pd0 + slot_off, 0);
         }
@@ -1097,9 +1158,9 @@ impl Ga10xMem {
         let low = self.rd64(pd0 + slot_off);
         let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
         if (low & 1) != 0 {
-            let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
-            let flags = low & !0x003f_ffff_ffff_ff00u64;
-            if let Err(e) = self.write_vram_ptes(big_pt, 0, base_pa, 0x1_0000, flags, 32) {
+            let base_pa = compr_pte::vram_pte_addr(low);
+            let flags = low & !compr_pte::PTE_ADDR_COMPTAG_MASK;
+            if let Err(e) = self.write_vram_run(big_pt, 0, base_pa, 0x1_0000, flags, 32) {
                 self.free(big_pt, 0x1000);
                 return Err(e);
             }
@@ -1112,9 +1173,10 @@ impl Ga10xMem {
     #[inline(never)]
     fn demote_64k_to_4k(&self, big_pt: u64, small_pt: u64, big_idx: u64) -> Result<(), i32> {
         let entry = self.rd64(big_pt + big_idx * 8);
+        Self::refuse_4k_split(entry)?;
         if (entry & 1) != 0 {
-            let base_pa = ((entry >> 8) & ((1 << 46) - 1)) << 12;
-            let flags = entry & !0x003f_ffff_ffff_ff00u64;
+            let base_pa = compr_pte::vram_pte_addr(entry);
+            let flags = entry & !compr_pte::PTE_ADDR_COMPTAG_MASK;
             self.write_vram_ptes(small_pt, big_idx * 16, base_pa, 0x1000, flags, 16)?;
             self.wr64(big_pt + big_idx * 8, 0);
         }
@@ -1260,13 +1322,7 @@ impl Ga10xMem {
         volatile: bool,
     ) -> Result<(), i32> {
         self.map4k_range_vram_flags_tracked(
-            root,
-            va,
-            phys_start,
-            pages_n,
-            kind,
-            read_only,
-            volatile,
+            root, va, phys_start, pages_n, kind, read_only, volatile,
         )
         .map_err(|(e, _)| e)
     }
@@ -1293,6 +1349,22 @@ impl Ga10xMem {
         if read_only {
             flags |= 1 << 6;
         }
+        // A compressible surface is mapped with 64 KiB or 2 MiB pages only, each with its comptagline.
+        let compr = is_turing_compressible_kind(kind);
+        if compr
+            && (self.comptag_mode == 0
+                || compr_pte::check_span(va, phys_start, pages_n << 12) != nv_rs_core::rmapi::status::OK)
+        {
+            return Err((EINVAL, 0));
+        }
+        let raw = self.comptag_mode == COMPTAG_RAW;
+        let pte_of = |pa: u64| {
+            if compr {
+                (pa >> 4) | flags | compr_pte::comptag_field_mode(kind, pa, raw)
+            } else {
+                (pa >> 4) | flags
+            }
+        };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
@@ -1321,7 +1393,7 @@ impl Ga10xMem {
                 && high == 0
                 && (low == 0 || low == SPARSE_PDE || (low & 1) != 0)
             {
-                self.wr64(pd0 + slot_off, (cur_pa >> 4) | flags);
+                self.wr64(pd0 + slot_off, pte_of(cur_pa));
                 done += 512;
                 continue;
             }
@@ -1343,7 +1415,7 @@ impl Ga10xMem {
                     self.wr64(pd0 + slot_off, pde_vid(p));
                     p
                 };
-                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
+                self.write_vram_run(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
                     .map_err(|e| (e, done))?;
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
@@ -1353,6 +1425,9 @@ impl Ga10xMem {
                 continue;
             }
 
+            if compr {
+                return Err((EINVAL, done));
+            }
             // Path 3: 4 KiB small pages (if VA/PA share 64 KiB alignment phase, align up to next 64 KiB boundary).
             let chunk = if ((cur_va ^ cur_pa) & 0xffff) == 0 && (pt_idx & 0xf) != 0 {
                 slot_rem.min(16 - (pt_idx & 0xf))
@@ -1614,6 +1689,32 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// Refuses, before any write, a range whose unaligned end lies in a compressible entry:
+    /// `unmap4k_range_opt` would clear what precedes that end and then fail the 4 KiB split.
+    #[inline(never)]
+    pub(crate) fn unmap_split_check(&self, root: u64, va: u64, pages_n: u64) -> Result<(), i32> {
+        if pages_n == 0 {
+            return Ok(());
+        }
+        let last = va + ((pages_n - 1) << 12);
+        for (edge, page) in [(va, va), (last + 0x1000, last)] {
+            if edge & 0xffff == 0 {
+                continue;
+            }
+            let Some(pd0) = self.find_pd0(root, page) else {
+                continue;
+            };
+            let low = self.rd64(pd0 + ((page >> 21) & 0xff) * 16);
+            if (low & 1) != 0 {
+                Self::refuse_4k_split(low)?;
+            } else if (low >> 1) & 3 != 0 {
+                let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+                Self::refuse_4k_split(self.rd64(big_pt + ((page >> 16) & 0x1f) * 8))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
     /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps). When
     /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
@@ -1627,6 +1728,7 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        self.unmap_split_check(root, va, pages_n)?;
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
@@ -1651,6 +1753,14 @@ impl Ga10xMem {
                 if (low & 1) != 0 {
                     if pt_idx == 0 && chunk == 512 {
                         self.wr64(pd0 + slot_off, fill_val);
+                    } else if is_turing_compressible_kind((low >> 56) as u8)
+                        && (pt_idx | chunk) & 0xf == 0
+                    {
+                        // A compressible leaf splits into 64 KiB entries, each with its comptagline.
+                        let big_pt = self.demote_2m_to_64k(pd0, slot_off)?;
+                        for bi in pt_idx >> 4..(pt_idx + chunk) >> 4 {
+                            self.wr64(big_pt + bi * 8, if high == 0 { fill_val } else { 0 });
+                        }
                     } else {
                         let small_pt = self.demote_2m_to_4k(pd0, slot_off)?;
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
@@ -1747,4 +1857,38 @@ impl Ga10xMem {
 /// A heap buffer for one GSP-RM parameter block (kept off the stack).
 pub(crate) fn params(len: usize) -> Result<Bytes, i32> {
     Bytes::zeroed(len.max(16))
+}
+
+impl fw::Bar1RootIo for Ga10xMem {
+    fn read_reg(&self, reg: u32) -> u32 {
+        self.regs.rd(reg)
+    }
+
+    fn write_reg(&self, reg: u32, value: u32) {
+        self.regs.wr(reg, value)
+    }
+
+    fn flush_writes(&self) {
+        unsafe { nv_rs_pci_context_wc_flush() }
+    }
+
+    fn read_fb32(&self, addr: u64) -> u32 {
+        self.rd32(addr)
+    }
+
+    fn read_root(&self, addr: u64) -> u64 {
+        self.rd64(addr)
+    }
+
+    fn write_root(&self, addr: u64, entry: u64) {
+        self.wr64(addr, entry)
+    }
+
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool {
+        crate::ga10x_gsp::poll_busy(200_000, done)
+    }
+
+    fn invalidate_wait(&self) -> Result<(), i32> {
+        Ga10xMem::invalidate_wait(self)
+    }
 }

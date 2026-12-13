@@ -12203,8 +12203,35 @@ impl Engine for LiveEnginePool {
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
-            None => status::OK,
+            // Heap facts can outlive a clean GSP shutdown while an fd stays open.
+            // No active clearing engine must never certify an uninitialized grant.
+            None => status::INVALID_STATE,
         }
+    }
+
+    /// A compressible kind is scrubbed through the scrubber-kind window of a GA10x GPU; `NOT_SUPPORTED`
+    /// (the caller grants an uncompressed kind) wherever that is not available.
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        if !nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind) {
+            return self.scrub_video_memory(gpu, offset, bytes, runlists);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            use crate::ga10x_objects::clear::Scrub;
+            match crate::gsp_route::zero_video_compressible(gpu, offset, bytes) {
+                Some(Scrub::Done) => return status::OK,
+                Some(Scrub::Failed) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+                Some(Scrub::Unsupported) | None => {}
+            }
+        }
+        status::NOT_SUPPORTED
     }
 
     fn retry_bar1_pending_unmaps(&mut self, gpu: u32) {
