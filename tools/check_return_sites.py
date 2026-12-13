@@ -210,16 +210,18 @@ def coverage(path: pathlib.Path) -> dict:
 def sites_complete(report: dict) -> bool:
     """Can a mitigated kernel patch every mitigation site this module carries?
 
-    Return sites are compared exactly. The indirect table must exist once the module makes
-    indirect thunk calls, and it may leave at most the one site objtool is measured to drop:
-    an absent or empty table is the missing registration #678 reports, and a larger deficit
-    means entries were lost even though some survived, which is the same silent gap.
+    Return sites are compared exactly. The indirect table is required to exist once the module
+    makes indirect thunk calls, but its offset diff is not a coverage count: the table's
+    relocations are rewritten by the relink, so an annotated blob and the module built from it
+    report differing (section, offset) pairs even when every entry is present. Measured on
+    fully registered modules: 386/386 entries with an offset diff of 1 on one host and 6 on
+    the 6.8 runner, so no bound on that diff distinguishes registration from a layout shift.
+    An absent or empty table is the missing registration #678 reports, so it fails the gate;
+    the exact per-site check runs on the object, where the audit can compare one file.
     """
     if report.get("missing_return_sites"):
         return False
-    if report.get("indirect_thunk_sites") and not report.get("retpoline_sites"):
-        return False
-    return report.get("missing_retpoline_sites", 0) <= 1
+    return not (report.get("indirect_thunk_sites") and not report.get("retpoline_sites"))
 
 
 def stock_blobs(
@@ -473,8 +475,9 @@ def _emit(payload: dict, as_json: bool) -> None:
     if payload["coverage"]["missing_return_sites"]:
         line += f"  MISSING {payload['coverage']['missing_return_sites']}"
     if payload["coverage"]["missing_retpoline_sites"]:
-        # Gated by presence only: one indirect site stays unregistered on measured builds.
-        line += f"  indirect missing {payload['coverage']['missing_retpoline_sites']}"
+        # A relink rewrites the table's relocations, so this offset diff is reported for
+        # diagnosis but not gated: the gate is the table's presence (see sites_complete).
+        line += f"  indirect offsets differ {payload['coverage']['missing_retpoline_sites']}"
     if payload["coverage"]["indirect_thunk_sites"] and not payload["coverage"]["retpoline_sites"]:
         line += f"  no {RETPOLINE_SITES} entry"
     print(line)
