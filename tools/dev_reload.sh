@@ -39,6 +39,30 @@ set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+# Existing on disk is not the same as passed: --ensure deletes a candidate it rejected only
+# best effort, and a copy that survived the failed build must never reach a GPU (#678).
+# Audit and insert one artifact, not one pathname: insmod reopens the path after teardown, so a
+# build running alongside this script could replace or remove the candidate in between. The audit
+# below covers a private copy, and that copy is what gets inserted.
+ROOT_DIR=$(git rev-parse --show-toplevel 2>/dev/null)
+[ -n "$ROOT_DIR" ] || ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
+STAGE_DIR="$ROOT_DIR/tmp/dev_reload"
+mkdir -p "$STAGE_DIR" || { echo "cannot create $STAGE_DIR" >&2; exit 2; }
+# One directory per invocation: two reloads of the same module basename would otherwise share one
+# path, and the second one's rejected candidate would delete the first one's audited copy before
+# its insmod, or replace it so the first inserts bytes it never audited.
+KO_STAGE_DIR=$(mktemp -d "$STAGE_DIR/run.XXXXXX") || {
+    echo "cannot create a staging directory under $STAGE_DIR" >&2
+    exit 2
+}
+trap 'rm -rf "$KO_STAGE_DIR"' 0
+KO_STAGE="$KO_STAGE_DIR/$(basename "$KO")"
+cp "$KO" "$KO_STAGE" || { echo "failed to stage $KO" >&2; exit 2; }
+if [ -f tools/check_return_sites.py ] &&
+    ! python3 tools/check_return_sites.py --check "$KO_STAGE" >/dev/null; then
+    echo "refusing: $KO fails the return-site audit (#678); rebuild with make modules" >&2
+    exit 2
+fi
 
 RELOAD_MODESET=0
 RELOAD_DRM=0
@@ -214,7 +238,8 @@ if [ -e /sys/module/nvidia_rs ]; then
     rmmod_wait nvidia_rs || exit 1
 fi
 
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo insmod "$KO_STAGE" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+rm -rf "$KO_STAGE_DIR"
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 restore_persistence() {
@@ -248,6 +273,7 @@ restore_persistence() {
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
+    rm -rf "$KO_STAGE_DIR"
     restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
     exit "$reload_rc"
 }
