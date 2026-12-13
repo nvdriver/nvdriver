@@ -91,6 +91,8 @@ mod nvdec_bringup;
 mod page_tables;
 #[allow(dead_code)]
 mod pci;
+#[cfg(not(nv_rs_edu_guest))]
+mod pci_rebar;
 #[allow(dead_code)]
 mod pf_software;
 mod pmu_bringup;

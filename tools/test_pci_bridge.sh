@@ -14,10 +14,21 @@ fi
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
 python3 tests/offline/test_rmapi_workqueues.py
-cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
-"$TASK_OUT/rebar-fixture-video"
-cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"
-"$TASK_OUT/rebar-fixture-vga"
+"$RUSTC" --edition=2024 --crate-type=lib --emit=obj -C panic=abort -C opt-level=2 \
+    --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" -L dependency="$HOST_RLIB_DIR" \
+    tests/pci-mock/rebar.rs -o "$TASK_OUT/rebar.o"
+# Exercise the legacy and exclude_bars PCI APIs with both primary display guards.
+run_rebar_fixture() {
+    binary="$TASK_OUT/rebar-fixture-$1"
+    shift
+    cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE "$@" \
+        -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c "$TASK_OUT/rebar.o" -o "$binary"
+    "$binary"
+}
+run_rebar_fixture video -DCONFIG_VIDEO=1
+run_rebar_fixture vga
+run_rebar_fixture video-exclude -DCONFIG_VIDEO=1 -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
+run_rebar_fixture vga-exclude -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 cc -fPIC -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel -c tests/pci-mock/ffi.c -o "$TASK_OUT/c-adapter.o"

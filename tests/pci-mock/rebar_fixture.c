@@ -2,6 +2,7 @@
 #define NV_RS_PCI_HOST_FIXTURE
 #define NV_RS_PCI_TEST_REBAR
 #include "../../../kernel-open/nvidia/pci_adapter.c"
+#undef pci_resize_resource
 #include <stdio.h>
 
 static struct pci_driver own = {"nvidia_rs"};
@@ -51,6 +52,13 @@ static struct pci_dev gb202_rebar_dev(void)
 static void reset_rebar_mocks(struct pci_dev *p)
 {
     current = p;
+    lookup_device = p;
+    mock_guest = mock_drop_override = mock_bad_mask = false;
+    mock_override_writes = 0;
+    mock_tu104_busy_window = false;
+    mock_usb = NULL;
+    mock_usb_move = tu104_quiesced_usb = false;
+    tu104_bar1_override = false;
     rebar_possible_sizes = (1UL << 8) | (1UL << 12) | (1UL << 14); /* 256M, 4G, 16G */
     rebar_host_bridge.preserve_config = false;
     rebar_vga_default = NULL;
@@ -76,11 +84,262 @@ static void reset_rebar_mocks(struct pci_dev *p)
     dev_errs = 0;
 }
 
+static void tu104_fixture(struct pci_dev *p)
+{
+    *p = base_rebar_dev();
+    reset_rebar_mocks(p);
+    p->device = 0x1e84;
+    p->subsystem_vendor = 0x1458;
+    p->subsystem_device = 0x4001;
+    p->pcie = true;
+    p->resource[1].start = 0x1200000000ULL;
+    set_bar_len(&p->resource[1], 256ULL << 20);
+    p->resource[3].start = 0x11fe000000ULL;
+    set_bar_len(&p->resource[3], 32ULL << 20);
+    p->resource[3].flags |= IORESOURCE_MEM_64;
+    rebar_pci_cmd = PCI_COMMAND_MEMORY;
+    tu104_bar1_override = true;
+    rebar_possible_sizes = 0x1c0;
+    config_space[0x600/4] = 0x9001000b;
+    config_space[0x604/4] = 0x02410001;
+    config_space[0x60c/4] = 0x1801;
+    config_space[0x610/4] = 0x1001;
+    config_space[0xbb8/4] = 0x460;
+    config_space[0xbbc/4] = 0x1c00;
+    config_space[0xbc0/4] = 0x801;
+    config_space[0x14/4] = 0xc;
+    config_space[0x18/4] = 0x12;
+    config_space[0x1c/4] = 0xfe00000c;
+    config_space[0x20/4] = 0x11;
+}
+
+static void tu104_firmware_layout(struct pci_dev *p)
+{
+    tu104_fixture(p);
+    p->resource[1].start = 0xf800000000ULL;
+    p->resource[3].start = 0xf810000000ULL;
+    set_bar_len(&p->resource[1], 256ULL << 20);
+    set_bar_len(&p->resource[3], 32ULL << 20);
+    config_space[0x18/4] = config_space[0x20/4] = 0xf8;
+    config_space[0x1c/4] = 0x1000000c;
+    rebar_pci_cmd = 3;
+}
+
+static void test_tu104(void)
+{
+    struct pci_dev p;
+    struct nv_rs_pci *lease = NULL;
+
+    tu104_fixture(&p);
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(mock_override_writes == 1 && config_space[0x610/4] == 0x1b81);
+    CHECK(rebar_resize_calls == 1 && rebar_resize_history[0] == 13);
+    CHECK(pci_resource_len(&p, 1) == (8ULL << 30));
+    CHECK(rebar_pci_cmd == PCI_COMMAND_MEMORY);
+    nv_rs_pci_put(lease);
+
+    for (int i = 0; i < 13; i++) {
+        tu104_fixture(&p);
+        switch (i) {
+        case 0: tu104_bar1_override = false; break;
+        case 1: p.subsystem_device++; break;
+        case 2: mock_guest = true; break;
+        case 3: rebar_vga_default = &p; break;
+        case 4: rebar_host_bridge.preserve_config = true; break;
+        case 5: config_space[0x604/4]++; break;
+        case 6: config_space[0x610/4] |= 0x800; break;
+        case 7: config_space[0x60c/4] = 0; break;
+        case 8: config_space[0xbc0/4] = 0x803; break;
+        case 9: rebar_pci_cmd |= PCI_COMMAND_MASTER; break;
+        case 10: config_space[0x18/4]++; break;
+        case 11: p.resource[3].child = &p.resource[1]; break;
+        case 12: p.devfn = 1; break;
+        }
+        CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(!mock_override_writes && !rebar_releases && !rebar_resize_calls);
+        CHECK(rebar_pci_cmd & PCI_COMMAND_MEMORY);
+        nv_rs_pci_put(lease);
+    }
+
+    for (int i = 0; i < 4; i++) {
+        tu104_fixture(&p);
+        switch (i) {
+        case 0: mock_drop_override = true; break;
+        case 1: mock_bad_mask = true; break;
+        case 2: rebar_enospc_above_size = 12; break;
+        case 3: rebar_assign_fail_once = rebar_assign_leaves_bar3_unset = true; break;
+        }
+        CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(mock_override_writes == 2 && config_space[0x610/4] == 0x1001);
+        CHECK(rebar_resize_calls == (i < 2 ? 0u : i - 1u));
+        CHECK(pci_resource_len(&p, 1) == (256ULL << 20));
+        CHECK(rebar_pci_cmd == PCI_COMMAND_MEMORY);
+        nv_rs_pci_put(lease);
+    }
+
+    /* Physical 1458:4001 layout. Size programming succeeds but assignment fails. */
+    tu104_firmware_layout(&p);
+    mock_tu104_busy_window = rebar_assign_fail_once = rebar_assign_zeroes_bar1_flags = true;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 2 && rebar_assign_calls == 2);
+    CHECK(rebar_resize_history[0] == 13 && rebar_resize_history[1] == 8);
+    CHECK(rebar_possible_sizes == 0x1c0 && config_space[0x610/4] == 0x1001);
+    CHECK(rebar_pci_cmd == 3 && config_space[0xbc0/4] == 0x801);
+    CHECK(p.resource[1].start == 0xf800000000ULL && p.resource[1].end == 0xf80fffffffULL);
+    CHECK(p.resource[3].start == 0xf810000000ULL && p.resource[3].end == 0xf811ffffffULL);
+    nv_rs_pci_put(lease);
+
+    tu104_fixture(&p);
+    rebar_assign_leaves_bar1_unset = true;
+    CHECK(nv_rs_pci_open(&p, &lease) == -EIO);
+    CHECK(!(rebar_pci_cmd & PCI_COMMAND_MEMORY));
+}
+
+static void tu104_usb_fixture(struct pci_dev *p, struct pci_dev *usb)
+{
+    int i;
+
+    tu104_firmware_layout(p);
+    p->resource[1].parent = p->resource[3].parent = &mock_window;
+    *usb = (struct pci_dev){
+        .vendor = 0x10de, .device = 0x1ad8, .class = 0x0c0330,
+        .subsystem_vendor = 0x1458, .subsystem_device = 0x4001,
+        .references = 1, .devfn = 2,
+    };
+    for (i = 0; i < 2; ++i) {
+        int bar = i ? 3 : 0;
+        struct resource *r = &usb->resource[bar];
+
+        r->parent = &mock_window;
+        r->flags = IORESOURCE_MEM | IORESOURCE_MEM_64 | IORESOURCE_PREFETCH;
+        r->start = 0xf812000000ULL + (i ? 0x40000 : 0);
+        set_bar_len(r, i ? 0x10000 : 0x40000);
+        mock_usb_config[4+bar] = (u32)r->start | 0xc;
+        mock_usb_config[5+bar] = (u32)(r->start >> 32);
+    }
+    tu104_quiesced_usb = true;
+    mock_usb = usb;
+    mock_usb_cmd = PCI_COMMAND_MEMORY;
+    mock_usb_releases = mock_usb_assigns = 0;
+    mock_usb_writes = mock_usb_write_fail_at = 0;
+    mock_usb_stuck_bar = mock_usb_fail_bar = -1;
+}
+
+static void test_tu104_usb(void)
+{
+    struct pci_dev p, usb;
+    struct nv_rs_pci *lease = NULL;
+    int i;
+
+    tu104_usb_fixture(&p, &usb);
+    mock_usb_move = true;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(mock_usb_releases == 2 && mock_usb_assigns == 2);
+    CHECK(usb.resource[0].start == 0x11fdf00000ULL && usb.resource[3].start == 0x11fdf40000ULL);
+    CHECK(usb.references == 1 && !usb.dev.locked && mock_usb_cmd == PCI_COMMAND_MEMORY);
+    CHECK(config_space[0xbc0/4] == 0xd01);
+    CHECK(config_space[0x18/4] == 0x12 && config_space[0x14/4] == 0xc);
+    CHECK(config_space[0x20/4] == 0x11 && config_space[0x1c/4] == 0xfe00000c);
+    CHECK(nv_rs_pci_tu104_bar1_expanded(lease));
+    CHECK(p.resource[1].start == 0x1200000000ULL && p.resource[1].end == 0x13ffffffffULL);
+    CHECK(p.resource[3].start == 0x11fe000000ULL && p.resource[3].end == 0x11ffffffffULL);
+    CHECK(rebar_pci_cmd == 3 && rebar_possible_sizes == 0x3fc0);
+    nv_rs_pci_put(lease);
+
+    /* Enabling sibling handling alone must never acquire or change that device. */
+    tu104_usb_fixture(&p, &usb);
+    tu104_bar1_override = false;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!nv_rs_pci_tu104_bar1_expanded(lease));
+    CHECK(!mock_override_writes && !mock_usb_writes && !rebar_cmd_writes);
+    CHECK(!mock_usb_releases && !mock_usb_assigns && !rebar_resize_calls);
+    CHECK(usb.references == 1 && !usb.dev.locked);
+    nv_rs_pci_put(lease);
+
+    for (i = 0; i < 15; i++) {
+        tu104_usb_fixture(&p, &usb);
+        switch (i) {
+        case 0: mock_usb = NULL; break;
+        case 1: usb.driver = &own; break;
+        case 2: usb.enables = 1; break;
+        case 3: usb.dev.locked = true; break;
+        case 4: mock_usb_cmd |= PCI_COMMAND_MASTER; break;
+        case 5: usb.current_state = 3; break;
+        case 6: usb.resource[3].child = &usb.resource[0]; break;
+        case 7: usb.disconnected = true; break;
+        case 8: usb.device++; break;
+        case 9: usb.resource[0].parent = NULL; break;
+        case 10: mock_usb_config[4] = 0; break;
+        case 11: usb.resource[0].flags |= IORESOURCE_BUSY; break;
+        case 12: usb.subsystem_device++; break;
+        case 13: usb.resource[3].parent = &p.resource[0]; break;
+        case 14: usb.is_virtfn = true; break;
+        }
+        CHECK(!nv_rs_pci_open(&p, &lease));
+        CHECK(!mock_usb_releases && !rebar_resize_calls);
+        CHECK(!nv_rs_pci_tu104_bar1_expanded(lease));
+        CHECK(usb.references == 1 && usb.dev.locked == (i == 3));
+        CHECK(rebar_possible_sizes == 0x1c0 && rebar_pci_cmd == 3);
+        nv_rs_pci_put(lease);
+    }
+
+    /* Partial release, failure to grow, and failure to restore the second BAR. */
+    for (i = 0; i < 3; i++) {
+        tu104_usb_fixture(&p, &usb);
+        rebar_enospc_above_size = 8;
+        if (i == 0)
+            mock_usb_stuck_bar = 3;
+        if (i == 2)
+            mock_usb_fail_bar = 3;
+        CHECK(nv_rs_pci_open(&p, &lease) == (i == 2 ? -EIO : 0));
+        CHECK(usb.references == 1 && !usb.dev.locked);
+        CHECK(mock_usb_assigns == (i ? 2 : 1));
+        CHECK(rebar_resize_calls == (i ? 1 : 0));
+        CHECK(mock_usb_cmd == (i == 2 ? 0 : PCI_COMMAND_MEMORY));
+        CHECK(rebar_pci_cmd == (i == 2 ? 1 : 3) && rebar_possible_sizes == 0x1c0);
+        if (i != 2)
+            nv_rs_pci_put(lease);
+    }
+    /* Fail disable or restore of USB decode, then fail the first of two
+     * reassignments. Always release the lock and reference, and try BAR3. */
+    for (i = 0; i < 3; ++i) {
+        tu104_usb_fixture(&p, &usb);
+        rebar_enospc_above_size = 8;
+        if (i == 2)
+            mock_usb_fail_bar = 0;
+        else
+            mock_usb_write_fail_at = i + 1;
+        CHECK(nv_rs_pci_open(&p, &lease) == (i == 0 ? 0 : -EIO));
+        CHECK(usb.references == 1 && !usb.dev.locked);
+        CHECK(mock_usb_releases == (i == 0 ? 0 : 2));
+        CHECK(mock_usb_assigns == (i == 0 ? 0 : 2));
+        CHECK(usb.resource[3].parent == &mock_window);
+        CHECK(rebar_possible_sizes == 0x1c0 && config_space[0x610/4] == 0x1001);
+        CHECK(mock_usb_cmd == (i == 0 ? PCI_COMMAND_MEMORY : 0));
+        CHECK(rebar_pci_cmd == (i == 0 ? 3 : 1));
+        if (i == 0)
+            nv_rs_pci_put(lease);
+        else
+            CHECK(!lease);
+    }
+
+    tu104_usb_fixture(&p, &usb);
+    tu104_quiesced_usb = false;
+    rebar_enospc_above_size = 8;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(!mock_usb_releases && !mock_usb_assigns && usb.references == 1);
+    nv_rs_pci_put(lease);
+    mock_usb = NULL;
+}
+
 int main(void)
 {
     struct pci_dev p;
     struct nv_rs_pci *lease = NULL;
     struct resource child_fb = {0};
+
+    test_tu104();
+    test_tu104_usb();
 
     /* 1. Default VGA primary GPU: never disables PCI_COMMAND_MEMORY or releases BAR1/BAR3. */
     p = base_rebar_dev();

@@ -70,6 +70,7 @@ void nv_rs_pci_bar2_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar2_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_bar2_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar1_bytes(struct nv_rs_pci *pci, u64 *bytes);
+bool nv_rs_pci_tu104_bar1_expanded(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);

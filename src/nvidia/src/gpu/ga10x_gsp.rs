@@ -600,6 +600,19 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
     }
 }
 
+/// Check the upper half of a newly expanded TU104 aperture using the same
+/// scratch-page rules as the initial probe, before the heap goes live.
+pub const fn bar1_upper_probe_va(
+    client_base: u64,
+    client_last: u64,
+    mapped_len: u64,
+) -> Option<u64> {
+    match client_base.checked_add(1 << 32) {
+        Some(base) => bar1_probe_va(base, client_last, mapped_len),
+        None => None,
+    }
+}
+
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 pub enum VfTlbInvalidate {
@@ -4966,6 +4979,22 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn bar1_upper_probe_obeys_client_and_aperture_bounds() {
+        let base = 0x1f8_0000;
+        let upper = base + (1 << 32);
+        let full = 8u64 << 30;
+        assert_eq!(
+            bar1_upper_probe_va(base, full - 1, full),
+            Some(upper + 4096)
+        );
+        assert_eq!(bar1_upper_probe_va(base, upper + 4095, full), Some(upper));
+        assert_eq!(bar1_upper_probe_va(base, upper + 4094, full), None);
+        assert_eq!(bar1_upper_probe_va(base, full - 1, 256 << 20), None);
+        assert_eq!(bar1_upper_probe_va(base + 1, full - 1, full), None);
+        assert_eq!(bar1_upper_probe_va(u64::MAX, u64::MAX, u64::MAX), None);
     }
 
     #[test]

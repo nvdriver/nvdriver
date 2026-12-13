@@ -74,7 +74,7 @@ static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
 #ifdef NV_RS_PCI_TEST_REBAR
-struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
+struct resource {struct resource *child,*parent; resource_size_t start,end; unsigned long flags;};
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}
 struct pci_host_bridge {bool preserve_config;};
 #endif
@@ -88,6 +88,9 @@ unsigned int master_clears;
 u16 device_status;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
+unsigned int device, subsystem_vendor, subsystem_device, hdr_type;
+bool is_virtfn;
+unsigned int devfn, current_state;
 #endif
 };
 static int fail_at,allocations,warnings;
@@ -118,15 +121,41 @@ static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,un
  if(!lookup_device || lookup_device->domain!=(unsigned int)domain || lookup_device->bus!=bus || PCI_DEVFN(lookup_device->slot,lookup_device->function)!=devfn)return NULL;
  lookup_gets++;return pci_dev_get(lookup_device);
 }
+#ifdef NV_RS_PCI_TEST_REBAR
+#define PCI_D0 0
+#define PCI_SLOT(d) (((d) >> 3) & 31)
+#define PCI_FUNC(d) ((d) & 7)
+#define IORESOURCE_PREFETCH 0x2000UL
+static struct pci_dev *mock_usb;
+static struct resource mock_window;
+static u32 mock_usb_config[16];
+static u16 mock_usb_cmd;
+static int mock_usb_releases, mock_usb_assigns, mock_usb_stuck_bar, mock_usb_fail_bar;
+static bool mock_usb_move;
+static int mock_usb_writes, mock_usb_write_fail_at;
+static struct pci_dev *pci_get_slot(unsigned int bus, unsigned int devfn)
+{
+    assert(bus == current->bus && devfn == PCI_DEVFN(PCI_SLOT(current->devfn), 2));
+    return mock_usb ? pci_dev_get(mock_usb) : NULL;
+}
+static bool pci_is_enabled(struct pci_dev *p) { return p->enables != 0; }
+#endif
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
+#ifdef NV_RS_PCI_TEST_REBAR
+ if(p==mock_usb){
+  assert(p->dev.locked && offset<sizeof mock_usb_config);
+  *value=mock_usb_config[offset/4];
+  return 0;
+ }
+#endif
  assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
 #ifdef NV_RS_PCI_TEST_REBAR
-static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:p->resource[bar].flags;}
-static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==0?p->start:p->resource[bar].start;}
+static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0 && p!=mock_usb?p->flags:p->resource[bar].flags;}
+static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==0 && p!=mock_usb?p->start:p->resource[bar].start;}
 /* As in Linux: a resource whose end is 0 has no length. */
-static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
+static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0 && p!=mock_usb?p->length:(p->resource[bar].end?resource_size(&p->resource[bar]):0);}
 static unsigned long rebar_possible_sizes;
 static struct pci_host_bridge rebar_host_bridge;
 static struct pci_dev *rebar_vga_default;
@@ -143,8 +172,27 @@ static bool rebar_assign_leaves_bar3_unset;
 static bool rebar_assign_fail_once;
 static bool rebar_assign_zeroes_bar1_flags,rebar_assign_zeroes_bar3_flags;
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
-static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
-static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
+#define PCI_HEADER_TYPE_NORMAL 0
+#define PCI_EXT_CAP_ID_REBAR 0x15
+#define X86_FEATURE_HYPERVISOR 1
+static bool mock_guest, mock_drop_override, mock_bad_mask, mock_tu104_busy_window;
+static unsigned int mock_override_writes;
+static bool boot_cpu_has(int feature){assert(feature==X86_FEATURE_HYPERVISOR);return mock_guest;}
+static int pci_find_vsec_capability(struct pci_dev *p,int vendor,int id){
+ assert(p==current && vendor==0x10de && id==1);return 0x600;
+}
+static int pci_find_ext_capability(struct pci_dev *p,int id){
+ assert(p==current && id==PCI_EXT_CAP_ID_REBAR);return 0xbb0;
+}
+static int pci_write_config_dword(struct pci_dev *p,int offset,u32 val){
+ assert(p==current && offset==0x610 && !(rebar_pci_cmd & (PCI_COMMAND_MEMORY|PCI_COMMAND_MASTER)));
+ mock_override_writes++;
+ if(!mock_drop_override){
+  config_space[offset/4]=val;
+  rebar_possible_sizes=(val & 0x800)?(mock_bad_mask?0x2000:0x3fc0):0x1c0;
+ }
+ return 0;
+}
 static unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p,int bar){(void)p;(void)bar;return rebar_possible_sizes;}
 static int pci_rebar_bytes_to_size(u64 bytes){if(bytes<(1ULL<<20))return -1;int s=0;u64 sz=1ULL<<20;while(sz<bytes&&s<30){sz<<=1;s++;}return sz==bytes?s:-1;}
 static struct pci_host_bridge *pci_find_host_bridge(unsigned int bus){(void)bus;return &rebar_host_bridge;}
@@ -152,9 +200,66 @@ static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
 #endif
-static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);if(rebar_cmd_read_fail)return -EIO;*val=rebar_pci_cmd;return 0;}
-static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_cmd_writes++;if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;rebar_pci_cmd=val;return 0;}
-static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
+static int pci_read_config_word(struct pci_dev *p,int where,u16 *val)
+{
+    assert(where==PCI_COMMAND);
+    if (p==mock_usb) {
+        assert(p->dev.locked);
+        *val=mock_usb_cmd;
+        return 0;
+    }
+    if(rebar_cmd_read_fail)return -EIO;
+    *val=rebar_pci_cmd;
+    return 0;
+}
+static int pci_write_config_word(struct pci_dev *p,int where,u16 val)
+{
+    assert(where==PCI_COMMAND);
+    if (p==mock_usb) {
+        assert(p->dev.locked && !p->driver && !p->enables);
+        if (++mock_usb_writes == mock_usb_write_fail_at)
+            return -EIO;
+        mock_usb_cmd=val;
+        return 0;
+    }
+    rebar_cmd_writes++;
+    if(rebar_cmd_writes==rebar_cmd_write_fail_at)return -EIO;
+    rebar_pci_cmd=val;
+    return 0;
+}
+static void pci_release_resource(struct pci_dev *p,int bar)
+{
+    if (p==mock_usb) {
+        assert(p->dev.locked && !(mock_usb_cmd & (PCI_COMMAND_MASTER|PCI_COMMAND_MEMORY)));
+        mock_usb_releases++;
+        if (bar==mock_usb_stuck_bar)
+            return;
+        p->resource[bar].parent=NULL;
+        p->resource[bar].end=resource_size(&p->resource[bar])-1;
+        p->resource[bar].start=0;
+    } else {
+        rebar_releases++;
+        rebar_release_mask|=(1u<<bar);
+    }
+    p->resource[bar].flags|=IORESOURCE_UNSET;
+}
+static int pci_assign_resource(struct pci_dev *p,int bar)
+{
+    struct resource *r=&p->resource[bar];
+    resource_size_t len=resource_size(r);
+    assert(p==mock_usb && p->dev.locked && !r->parent && (bar==0 || bar==3));
+    assert(!(mock_usb_cmd & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER)));
+    mock_usb_assigns++;
+    if (bar==mock_usb_fail_bar)
+        return -ENOSPC;
+    r->start=(mock_usb_move ? 0x11fdf00000ULL : 0xf812000000ULL)+(bar==3 ? 0x40000 : 0);
+    r->end=r->start+len-1;
+    r->parent=&mock_window;
+    r->flags&=~IORESOURCE_UNSET;
+    mock_usb_config[4+bar]=(u32)r->start | 0xc;
+    mock_usb_config[5+bar]=(u32)(r->start>>32);
+    return 0;
+}
 static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
  rebar_resize_calls++;
@@ -162,14 +267,52 @@ static int pci_resize_resource(struct pci_dev *p,int bar,int size){
  if(!(p->resource[bar].flags&IORESOURCE_UNSET))return -EBUSY;
  if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
  if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
+ if(mock_override_writes)config_space[0xbc0/4]=(size<<8)|1;
  p->resource[bar].end=p->resource[bar].start+((1ULL<<20)<<size)-1;
  return 0;
 }
+#ifdef NV_RS_PCI_RESIZE_EXCLUDE_BARS
+/* Only the adapter sees the new API. Keep the three-argument mock available
+ * to tests exercising its preconditions directly. */
+static int mock_resize_exclude_bars(struct pci_dev *p, int bar, int size, int exclude)
+{
+    assert(exclude == 0);
+    /* The four-argument API can release an assigned BAR during rollback. */
+    p->resource[bar].flags |= IORESOURCE_UNSET;
+    return pci_resize_resource(p, bar, size);
+}
+#define pci_resize_resource mock_resize_exclude_bars
+#endif
 static void pci_assign_unassigned_bus_resources(unsigned int bus){
  (void)bus;rebar_assign_calls++;
  bool fail_this = !rebar_assign_fail_once || rebar_assign_calls == 1;
  /* Index-aware, so the 64-bit BAR0 layout (BAR1 = resource 2, BAR3 = resource 4) is covered too. */
  int bar1=nv_rs_pci_bar_index(current,1),bar3=nv_rs_pci_bar_index(current,2);
+ /* Reproduce the Linux assignments from the physical 8 GiB trial. */
+ if (mock_usb_move && mock_usb && mock_usb_releases==2) {
+  current->resource[bar1].start=0x1200000000ULL;
+  current->resource[bar1].end=0x13ffffffffULL;
+  current->resource[bar3].start=0x11fe000000ULL;
+  current->resource[bar3].end=0x11ffffffffULL;
+  config_space[0x18/4]=0x12;
+  config_space[0x1c/4]=0xfe00000c;
+  config_space[0x20/4]=0x11;
+  assert(!pci_assign_resource(mock_usb,0));
+  assert(!pci_assign_resource(mock_usb,3));
+ }
+ /* TU104 with USB-C resources pinning the bridge: Linux temporarily puts BAR3
+  * at the base of the window, then restores both BARs on rollback. */
+ if(mock_tu104_busy_window){
+  resource_size_t base=0xf800000000ULL;
+  resource_size_t offset=rebar_assign_calls==1 ? 0 : (256ULL<<20);
+  current->resource[bar3].start=base+offset;
+  current->resource[bar3].end=base+offset+(32ULL<<20)-1;
+  config_space[0x1c/4]=(u32)offset|0xc;
+  if(rebar_assign_calls==2){
+   current->resource[bar1].start=base;
+   current->resource[bar1].end=base+(256ULL<<20)-1;
+  }
+ }
  if(fail_this && rebar_assign_zeroes_bar1_flags){
   /* Linux 6.18+ resets a BAR it fails to assign: start, size and flags all become 0. */
   current->resource[bar1]=(struct resource){0};

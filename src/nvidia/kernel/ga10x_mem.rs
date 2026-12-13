@@ -40,6 +40,7 @@ unsafe extern "C" {
         flags: u64,
         count: u32,
     ) -> i32;
+    fn nv_rs_pci_tu104_bar1_expanded(pci: *mut c_void) -> bool;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -857,6 +858,27 @@ impl Ga10xMem {
     #[inline(never)]
     fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
         let va = fw::bar1_probe_va(self.client_base, self.client_last, mapped_len).ok_or(EINVAL)?;
+        self.check_bar1_page(va)?;
+        // Probe before publishing the client heap. A 4 GiB displacement keeps the
+        // low 32 bits identical, including if a broken aperture truncates addresses.
+        // Respect a deliberately capped client heap and never probe reserved VRAM.
+        if unsafe { nv_rs_pci_tu104_bar1_expanded(self.regs.0) }
+            && let Some(high) = fw::bar1_upper_probe_va(self.client_base, self.client_last, mapped_len)
+        {
+            self.check_bar1_page(high)?;
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"TU104 BAR1 upper page verified (offset, mapped bytes)\0",
+                high,
+                mapped_len,
+                0,
+                0,
+            );
+        }
+        Ok(())
+    }
+
+    fn check_bar1_page(&self, va: u64) -> Result<(), i32> {
         let pci = self.regs.0;
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
@@ -864,9 +886,12 @@ impl Ga10xMem {
         self.wr32(va, 0x6a10_2b1a);
         let (mut got, mut flush) = (0u32, 0u32);
         unsafe {
-            nv_rs_pci_bar1_read32(pci, 0, &mut got);
-            nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1);
-            nv_rs_pci_bar1_read32(pci, 4, &mut flush);
+            if nv_rs_pci_bar1_read32(pci, 0, &mut got) == 0
+                && got == 0x6a10_2b1a
+                && nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1) == 0
+            {
+                nv_rs_pci_bar1_read32(pci, 4, &mut flush);
+            }
             nv_rs_pci_bar1_unmap(pci);
         }
         let back = self.rd32(va + 4);
@@ -880,7 +905,7 @@ impl Ga10xMem {
             0,
             0,
         );
-        if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+        if got == 0x6a10_2b1a && back == 0x51de_0ba1 && flush == back {
             Ok(())
         } else {
             Err(EIO)
