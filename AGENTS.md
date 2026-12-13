@@ -108,6 +108,16 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 - **Primary reviewer (CodeRabbit):** Wait for CodeRabbit to complete its review (never merge while CodeRabbit is `Review in progress`, unreviewed, or has unresolved actionable findings).
 - **Rate-limit fallback (Greptile):** When CodeRabbit is `Review rate limited`, do not merge unreviewed — either wait for CodeRabbit quota to refill (`@coderabbitai review`) **or** trigger `@greptileai` and confirm a completed Greptile review on the latest head commit with all actionable findings resolved before merging.
 
+### Ported items
+
+Every item ported from stock (a function, a struct, a subsystem) carries these five checks before its PR asks for review, and the PR body records each one. The body, not the commit message, is what the reviewer reads.
+
+1. **580 parity.** Say what 580.178.04 does for the same item and whether it was compared. For a straight port the source is usually identical: name the files and say so. Where the port differs, the difference is either fixed or explained as a deliberate boundary with the reason.
+2. **Issues.** Search open *and* closed issues for the subsystem and note the ones this touches or unblocks. A port that closes nothing is fine; one that silently leaves a matching issue open is not.
+3. **Dependencies.** Name any PR that must merge first, and whether the branch already contains that work. A branch stacked on an unmerged PR that reports `base: master` must say so, or a reviewer merges the same commits twice.
+4. **Neighbouring PRs.** Note open and closed PRs that touch the same files, so the reviewer knows the merge order and the conflicts to expect.
+5. **Local CodeRabbit.** Run the installed CLI on the pushed diff *before* asking for review: `coderabbit review --base master --committed --agent`. Record the finding count and fix or answer every finding in the same PR. The free allowance is a few reviews per rolling hour, so spend it on the diff carrying the most logic. A finding the hosted reviewer then reports is a gate we skipped, not a discovery.
+
 ---
 
 ## 4. No duplicate code without a stated reason
