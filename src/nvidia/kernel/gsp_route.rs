@@ -3836,9 +3836,7 @@ fn prepare_ga10x_dma_map(
         return Err((ST_INVALID_ARGUMENT, None));
     }
     let va = raw_va & !0xfff;
-    if (flags & 0x0008_0008) == 0x0008_0008 {
-        return Err((ST_INVALID_ARGUMENT, None));
-    }
+    let conflicting_kind_flags = (flags & 0x0008_0008) == 0x0008_0008;
     let (explicit_vas, virt_range, dma_pte_kind, dma_sparse) =
         match node.classes.memory.find(client, h_dma).map(|m| m.backing) {
             Some(nv_rs_core::rmapi::memory::Backing::Virtual {
@@ -3880,10 +3878,17 @@ fn prepare_ga10x_dma_map(
         }
     };
     let Some((root, space_id)) = objs::vas_root_and_space_id(g, client, space) else {
-        return Ok(None);
+        return if conflicting_kind_flags {
+            Err((ST_INVALID_ARGUMENT, None))
+        } else {
+            Ok(None)
+        };
     };
     let binding = (root, space_id, dev_default_handle);
     let avail = mem.size - mem_offset;
+    if req_len > avail {
+        return Err((nv_rs_core::rmapi::status::INVALID_BASE.0, Some(binding)));
+    }
     let raw_len = if let Some(range) = virt_range {
         let Some(va_adj) = va.checked_add(page_off) else {
             return Err((ST_INVALID_ARGUMENT, Some(binding)));
@@ -3893,12 +3898,12 @@ fn prepare_ga10x_dma_map(
         }
         let range_avail = range.last.saturating_sub(va_adj).saturating_add(1);
         if req_len != 0 {
-            req_len.min(avail).min(range_avail)
+            req_len.min(range_avail)
         } else {
             avail.min(range_avail)
         }
     } else if req_len != 0 {
-        req_len.min(avail)
+        req_len
     } else {
         avail
     };
@@ -3917,7 +3922,11 @@ fn prepare_ga10x_dma_map(
         map_len = map_len.min(committed);
     }
     if map_len < 0x1000 {
-        return Ok(None);
+        return if conflicting_kind_flags {
+            Err((ST_INVALID_ARGUMENT, Some(binding)))
+        } else {
+            Ok(None)
+        };
     }
     let pages = if matches!(mem.backing, Backing::Video { .. })
         && !nv_rs_core::rmapi::memory::backing_is_empty(mem.backing)
@@ -3949,22 +3958,11 @@ fn prepare_ga10x_dma_map(
     }))
 }
 
-/// The PTE kind `g`'s MMU accepts for `kind`: GB20x maps only PITCH and GENERIC_MEMORY kinds
-/// (`memmgrGetUncompressedKind_GB202`), so Z/S kinds from a Turing-style surface become GMK there.
-#[inline]
-fn gpu_pte_kind(g: &Ga10xGpu, kind: u8) -> u8 {
-    if g.gmk_only_kinds() {
-        nv_rs_core::rmapi::memory::gmk_only_kind(kind)
-    } else {
-        kind
-    }
-}
-
 /// Publishes the prepared mapping only after FB flush and TLB invalidation. On failure,
 /// reports the touched prefix and whether its rollback was confirmed.
 #[inline(never)]
 fn map_dma_ga10x(
-    node: &Node,
+    node: &mut Node,
     g: &mut Ga10xGpu,
     map: &Ga10xDmaMap,
     h_mem: u32,
@@ -3982,32 +3980,49 @@ fn map_dma_ga10x(
         space,
         ..
     } = *map;
+    let kind_arch = g.pte_kind_arch();
     let pages_n = map_len >> 12;
     let mut mapped_pages = 0u64;
     let mut written_pages = 0u64;
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
+            // `virtual_mem.c:1304-1329` / `mem_mapper.c:108`: after backing and range admission,
+            // bit 30 latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM before
+            // kind-selector / `PAGE_KIND_OVERRIDE` validation (no-op for empty or uncompressed
+            // backings).
+            if (flags & nv_rs_core::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
+                && let Err(st) = node
+                    .classes
+                    .memory
+                    .latch_force_compressed_map(mem.gpu, mem.backing)
+            {
+                return Err((st.0, 0, true));
+            }
+            let latched = node
+                .classes
+                .memory
+                .is_force_compressed_map(mem.gpu, mem.backing);
             let Ok((kind, read_only, volatile)) =
-                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
-                    true,
+                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs_for_arch(
+                    kind_arch,
                     flags,
                     kind_override,
                     false,
                     true,
                     pte_kind,
                     dma_pte_kind,
+                    latched,
                 )
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
-            let kind = gpu_pte_kind(g, kind);
             let empty_backing = nv_rs_core::rmapi::memory::backing_is_empty(mem.backing);
             // An empty backing names no frames, so its only valid PTE is the SMSKED_MESSAGE kind
             // whose address the GPU ignores. An explicit or virtual kind override that resolves
             // to any other kind would map physical VRAM page 0, which the caller does not own.
             if empty_backing
-                && !nv_rs_core::rmapi::memory::empty_backing_kind_ok(
-                    true,
+                && !nv_rs_core::rmapi::memory::empty_backing_kind_ok_for_arch(
+                    kind_arch,
                     flags,
                     kind_override,
                     pte_kind,
@@ -4070,19 +4085,19 @@ fn map_dma_ga10x(
             ..
         } => {
             let Ok((kind, read_only, volatile)) =
-                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
-                    true,
+                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs_for_arch(
+                    kind_arch,
                     flags,
                     kind_override,
                     true,
                     gpu_cacheable,
                     pte_kind,
                     dma_pte_kind,
+                    false,
                 )
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
-            let kind = gpu_pte_kind(g, kind);
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
             let eff_ro = read_only || shared || node.classes.rusd.is_buffer(mem.gpu, pages);
             let start_pg = aligned_off >> 12;
@@ -4122,19 +4137,19 @@ fn map_dma_ga10x(
         }
         nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
             let Ok((kind, read_only, volatile)) =
-                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
-                    true,
+                nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs_for_arch(
+                    kind_arch,
                     flags,
                     kind_override,
                     true,
                     false,
                     0,
                     dma_pte_kind,
+                    false,
                 )
             else {
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
-            let kind = gpu_pte_kind(g, kind);
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -4170,7 +4185,12 @@ fn map_dma_ga10x(
             }
             r
         }
-        _ => return Ok(false),
+        _ => {
+            if (flags & 0x0008_0008) == 0x0008_0008 {
+                return Err((ST_INVALID_ARGUMENT, 0, true));
+            }
+            return Ok(false);
+        }
     };
     if let Err(st) = res.and_then(|()| sync_dma_vas(g, root)) {
         let rollback_confirmed = written_pages == 0 || {

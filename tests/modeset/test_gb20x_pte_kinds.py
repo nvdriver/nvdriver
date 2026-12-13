@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Host test: on GB20x every DMA mapping's PTE kind goes through the GMK-only filter.
+"""Host test: on GB20x/GB20B every DMA mapping resolves its PTE kind via `g.pte_kind_arch()`.
 
-The GB20x MMU supports only PITCH, GENERIC_MEMORY and the compressible GENERIC_MEMORY kinds
-(NVIDIA open RM `memmgrChooseKindZ_GB202` / `memmgrGetUncompressedKind_GB202`). nvdriver picks
-Turing Z/S kinds for depth/stencil surfaces (`resources_for_arch`), and `map_dma_ga10x()` wrote
-them into GB20x PTEs unchanged. On an RTX 5070 Ti (GB203) the first depth-tested draw then faulted
-(GSP-RM RC on GR, `mmuFaultType` 0xc = UNSUPPORTED_KIND, in a kind-3 S8Z24 mapping) and
-eglgears/KWin rendered nothing.
+The discrete GB20x MMU supports only PITCH, GENERIC_MEMORY, compressible GENERIC_MEMORY, and
+SMSKED_MESSAGE (`memmgrChooseKindZ_GB202`, `memmgrGetUncompressedKind_GB202`,
+`memmgrGetCompressedKind_GB202`, `gb202/kind_macros.h`). Integrated GB20B/GB20C additionally keep
+Z16 and S8 (`mem_mgr_gb20b.c`, `gb20b/kind_macros.h`).
 
 The kernel crate (`src/nvidia/kernel`) is not built by `cargo test`, so this checks the routing
-in source: each of the three backings in `map_dma_ga10x()` (Video, System, UserPages) must pass
-its resolved kind through `gpu_pte_kind()`, which applies `gmk_only_kind()` on GB20x.
+in source:
+  - Each of the three backings in `map_dma_ga10x()` (Video, System, UserPages) passes
+    `kind_arch = g.pte_kind_arch()` into `resolve_mapping_pte_attrs_for_arch()`.
+  - Video backings read `is_force_compressed_map()` and reserve a latch slot before touching PTEs,
+    and both `post_map_memory_dma()` and `exec_mm_map()` latch on success.
+  - `Ga10xGpu::pte_kind_arch()` maps `ArchFamily::Blackwell2` to `Blackwell2Igpu` for
+    `boot42_impl` `0xb | 0xc` (`GB20B`/`GB20C`) and `Blackwell2Gmk` for discrete `GB20x`.
 """
 import re
 import unittest
@@ -35,8 +38,9 @@ class Gb20xPteKinds(unittest.TestCase):
 
     def test_map_dma_found(self):
         self.assertTrue(self.map_dma)
+        self.assertIn("let kind_arch = g.pte_kind_arch();", self.map_dma)
 
-    def test_every_backing_filters_its_kind(self):
+    def test_every_backing_resolves_for_kind_arch(self):
         arms = re.split(r"nv_rs_core::rmapi::memory::Backing::", self.map_dma)[1:]
         names = [a.split(" ", 1)[0].split("{", 1)[0] for a in arms]
         for want in ("Video", "System", "UserPages"):
@@ -44,27 +48,61 @@ class Gb20xPteKinds(unittest.TestCase):
         for name, arm in zip(names, arms):
             if name not in ("Video", "System", "UserPages"):
                 continue
-            resolved = arm.find("resolve_mapping_pte_attrs(")
-            filtered = arm.find("let kind = gpu_pte_kind(g, kind);")
-            self.assertNotEqual(resolved, -1, name)
-            self.assertNotEqual(filtered, -1, f"{name}: kind not filtered for GB20x")
-            self.assertLess(resolved, filtered, name)
+            m = re.search(r"resolve_mapping_pte_attrs_for_arch\((.*?)\)", arm, re.S)
+            self.assertIsNotNone(m, f"{name}: missing resolve_mapping_pte_attrs_for_arch")
+            args = [a.strip() for a in m.group(1).split(",") if a.strip()]
+            self.assertEqual(args[0], "kind_arch", f"{name}: first arg must be kind_arch")
 
     def test_system_backing_resolves_from_its_own_kind(self):
         arm = self.map_dma.split("nv_rs_core::rmapi::memory::Backing::System", 1)[1]
-        m = re.search(r"resolve_mapping_pte_attrs\((.*?)\)", arm, re.S)
+        m = re.search(r"resolve_mapping_pte_attrs_for_arch\((.*?)\)", arm, re.S)
         assert m is not None, "System arm does not resolve its kind"
         args = [a.strip() for a in m.group(1).split(",") if a.strip()]
         self.assertEqual(args[5], "pte_kind", "backing kind of a system memory map")
 
-    def test_filter_is_gmk_only_on_gb20x(self):
-        helper = fn_body(self.route, "gpu_pte_kind")
-        self.assertIn("g.gmk_only_kinds()", helper)
-        self.assertIn("gmk_only_kind(kind)", helper)
+    def test_force_compressed_latch_wired_in_ga10x_and_dmabuf_unpin(self):
+        video_arm = self.map_dma.split("nv_rs_core::rmapi::memory::Backing::Video", 1)[1]
+        latch_idx = video_arm.find("latch_force_compressed_map(mem.gpu, mem.backing)")
+        resolve_idx = video_arm.find("resolve_mapping_pte_attrs_for_arch(")
+        self.assertNotEqual(latch_idx, -1)
+        self.assertNotEqual(resolve_idx, -1)
+        self.assertLess(
+            latch_idx,
+            resolve_idx,
+            "latch must precede kind override validation (virtual_mem.c:1304-1329)",
+        )
+        self.assertIn("is_force_compressed_map(mem.gpu, mem.backing)", video_arm)
+        rmapi_node = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text()
+        unpin = re.search(
+            r"pub unsafe extern \"C\" fn nv_rs_rmapi_dmabuf_unpin\(.*?\n\}",
+            rmapi_node,
+            re.S,
+        )
+        self.assertIsNotNone(unpin)
+        self.assertIn("clear_force_compressed_map(p.gpu, backing)", unpin.group(0))
+
+    def test_pte_kind_arch_splits_gb20x_and_gb20b(self):
         ga10x = GA10X.read_text()
-        m = re.search(r"pub fn gmk_only_kinds\(&self\) -> bool \{(.*?)\n    \}", ga10x, re.S)
-        assert m is not None, "gmk_only_kinds() not found"
-        self.assertIn("ArchFamily::Blackwell2", m.group(1))
+        m = re.search(
+            r"pub fn pte_kind_arch\(&self\) -> nv_rs_core::rmapi::memory::PteKindArch \{(.*?)\n    \}",
+            ga10x,
+            re.S,
+        )
+        assert m is not None, "pte_kind_arch() not found"
+        body = m.group(1)
+        self.assertIn("ArchFamily::Blackwell2", body)
+        self.assertIn("PteKindArch::for_blackwell2_impl", body)
+        mem = MEMORY.read_text()
+        m2 = re.search(
+            r"pub const fn for_blackwell2_impl\(implementation: u32\) -> Self \{(.*?)\n    \}",
+            mem,
+            re.S,
+        )
+        assert m2 is not None, "for_blackwell2_impl() not found"
+        body2 = m2.group(1)
+        self.assertIn("Self::Blackwell2Gmk", body2)
+        self.assertIn("Self::Blackwell2Igpu", body2)
+        self.assertRegex(body2, r"0xb\s*\|\s*0xc")
 
     def test_kind_table(self):
         mem = MEMORY.read_text()

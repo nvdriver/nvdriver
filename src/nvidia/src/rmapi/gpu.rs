@@ -3148,6 +3148,12 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// PTE kind architecture matching `g_mem_mgr_nvoc.c` (`GB20B`/`GB20C` vs discrete `GB20x`
+    /// vs `TU102`..`GB112` vs pre-Turing).
+    pub fn pte_kind_arch(&self) -> memory::PteKindArch {
+        let [architecture, implementation, _] = self.arch();
+        memory::PteKindArch::from_arch_impl(architecture, implementation, self.is_gv100())
+    }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then the larger of that rating (or the architecture default) and
     /// the live clock. On Maxwell the rating comes from P-state Table 4.0 clock domain 3, which
@@ -5164,6 +5170,26 @@ pub(crate) fn choose_turing_vram_kind(alloc_kind: u32, attr: u32) -> u8 {
     }
 }
 
+/// Architecture-aware uncompressed VRAM/virtual PTE kind matching `memmgrChooseKind_TU102`
+/// dispatched to `memmgrChooseKindZ_{TU102,GB202,GB20B}` (`g_mem_mgr_nvoc.c:924-940`).
+pub(crate) fn choose_vram_kind_for_arch(
+    kind_arch: memory::PteKindArch,
+    alloc_kind: u32,
+    attr: u32,
+) -> u8 {
+    match kind_arch {
+        memory::PteKindArch::Blackwell2Gmk => 0x06,
+        memory::PteKindArch::Blackwell2Igpu => match choose_turing_vram_kind(alloc_kind, attr) {
+            0x01 => 0x01,
+            0x02 => 0x02,
+            _ => 0x06,
+        },
+        memory::PteKindArch::Turing | memory::PteKindArch::Legacy => {
+            choose_turing_vram_kind(alloc_kind, attr)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct P2pLinkEntry {
     client: u32,
@@ -5572,6 +5598,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if self.memory.has_backing_ref(gpu, backing) {
             return;
         }
+        self.memory.clear_force_compressed_map(gpu, backing);
         if let Backing::Video {
             offset,
             bytes,
@@ -8153,11 +8180,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => {
-                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
-            }
-            _ => (None, false),
+        let (region, kind_arch) = match self.gpus.facts_mut(device.gpu_id) {
+            Some(facts) if facts.boot0 != 0 => (facts.video, facts.pte_kind_arch()),
+            _ => (None, memory::PteKindArch::Legacy),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -8169,12 +8194,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let compr_req = (get(params, 24) >> 12) & 3;
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let granted = match self.classes.memory.video_alloc_for_arch_with_engine(
+        let granted = match self.classes.memory.video_alloc_for_kind_arch_with_engine(
             self.engine,
             device.gpu_id,
             &mut reply,
             &region,
-            turing_plus,
+            kind_arch,
         ) {
             Ok(granted) => granted,
             Err(status) => return status,
@@ -8204,7 +8229,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         // Optional compression (`COMPR_ANY` / `DISABLE_PLC_ANY`, i.e. `compr_req != 1`):
         // when the engine cannot perform compression-aware scrubbing (`NOT_SUPPORTED`),
-        // fall back to the matching uncompressed Turing+ kind, clear the granted compression
+        // fall back to the matching uncompressed architecture kind, clear the granted compression
         // and ZBC flags in `reply`, and scrub with the uncompressed kind.
         // `COMPR_REQUIRED` (`compr_req == 1`) continues to fail closed.
         if scrub_res == Err(status::NOT_SUPPORTED)
@@ -8213,7 +8238,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24) & !(3 << 12);
-            pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            pte_kind = choose_vram_kind_for_arch(kind_arch, alloc_kind, out_attr);
             reply[24..28].copy_from_slice(&out_attr.to_le_bytes());
             reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
             let out_attr2 = get(&reply, 28);
@@ -8247,9 +8272,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return scrub_status;
         }
         // On Turing+ (GSP-RM) GPUs, select exact uncompressed VRAM PTE kind matching
-        // 580.196.07 `memmgrChooseKind_TU102` (0x23d030) / `memmgrChooseKindZ_TU102` (0x23cf50):
-        // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
-        // (`NV_MMU_PTE_KIND_GENERIC_MEMORY`, even when `attr` does not set block-linear).
+        // `memmgrChooseKind_TU102` + arch `memmgrChooseKindZ_{TU102,GB202,GB20B}`.
         if (pte_kind == 0 || pte_kind == 0xfe)
             && self
                 .gpus
@@ -8258,7 +8281,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
-            pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            pte_kind = choose_vram_kind_for_arch(kind_arch, alloc_kind, out_attr);
             reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
         }
         let rc = self.memory_entry(
@@ -8295,13 +8318,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let turing_plus = self
+        let kind_arch = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or(memory::PteKindArch::Legacy, |f| f.pte_kind_arch());
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system_for_arch(&mut reply, turing_plus) {
+        let request = match memory::system_for_kind_arch(&mut reply, kind_arch) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -8504,10 +8527,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let turing_plus = self
+        let kind_arch = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or(memory::PteKindArch::Legacy, |f| f.pte_kind_arch());
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
@@ -8555,12 +8578,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         } else {
             Some((device.gpu_id, target_space_pdb, target_space_id))
         };
-        let range = match memory.virtual_alloc_reserved_matching_with_pending(
+        let range = match memory.virtual_alloc_reserved_matching_with_pending_for_kind_arch(
             &mut reply,
             &heap,
             gsp_reserved,
             kernel_ctx_reserved,
-            turing_plus,
+            kind_arch,
             target_hw_space,
             |obj_client, obj_handle, obj_gpu, owner| {
                 if obj_client == 0 || (obj_gpu != 0 && obj_gpu != device.gpu_id) {
@@ -8647,9 +8670,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
-        // On Turing+ (GSP-RM) GPUs, record the virtual surface's PTE kind (`memmgrChooseKind_TU102`)
-        // so Vulkan `NV_ESC_RM_MAP_MEMORY_DMA` with `flags & 0x8` (`virtmemMapTo_IMPL` 0x300210)
-        // programs the image's depth/generic kind instead of the backing slab's kind.
+        // On Turing+ (GSP-RM) GPUs, record the virtual surface's PTE kind
+        // (`memmgrChooseKind_TU102` + arch `memmgrChooseKindZ_{TU102,GB202,GB20B}`) so Vulkan
+        // `NV_ESC_RM_MAP_MEMORY_DMA` with `flags & 0x8` programs the image's depth/generic kind.
         if (virt_kind == 0 || virt_kind == 0xfe)
             && self
                 .gpus
@@ -8658,7 +8681,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
-            virt_kind = choose_turing_vram_kind(alloc_kind, out_attr);
+            virt_kind = choose_vram_kind_for_arch(kind_arch, alloc_kind, out_attr);
             reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;

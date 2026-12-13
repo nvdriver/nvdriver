@@ -599,12 +599,19 @@ impl Ga10xGpu {
         ]
     }
 
-    /// GB20x (Blackwell 2): PTEs may only carry PITCH / GENERIC_MEMORY(_COMPRESSIBLE) kinds
-    /// (`memmgrChooseKindZ_GB202`); see [`nv_rs_core::rmapi::memory::gmk_only_kind`].
-    pub fn gmk_only_kinds(&self) -> bool {
-        self.boot_id()
-            .profile()
-            .is_some_and(|p| p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+    /// PTE kind architecture for this GSP-RM GPU (`g_mem_mgr_nvoc.c:924-1044`):
+    /// discrete Blackwell 2 (`GB202`/`GB203`/`GB205`/`GB206`/`GB207`) uses GMK-only kinds,
+    /// integrated Blackwell 2 (`GB20B`/`GB20C`) keeps `Z16`/`S8` plus GMK, and Turing..Blackwell 1
+    /// use the full Turing Z/S + GMK table.
+    pub fn pte_kind_arch(&self) -> nv_rs_core::rmapi::memory::PteKindArch {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        use nv_rs_core::rmapi::memory::PteKindArch;
+        match self.boot_id().profile() {
+            Some(p) if p.family == ArchFamily::Blackwell2 => {
+                PteKindArch::for_blackwell2_impl(u32::from(p.boot42_impl))
+            }
+            _ => PteKindArch::Turing,
+        }
     }
 
     /// Returns `(gpfifo_channel_class, gr_3d_class)` for golden context capture across all GSP-RM

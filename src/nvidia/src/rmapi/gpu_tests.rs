@@ -22666,6 +22666,724 @@ mod pr10_tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell2_gb203_vid_heap_depth_kinds_and_force_compressed_dma_latch() {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        g.card.pci_info.device_id = 0x2c02;
+        let mut facts = GpuFacts::new(0x1b30_00a1, 0x2c02_10de, 0, 0xa1);
+        facts.video = Some(crate::rmapi::memory::VideoRegion {
+            base: 0x0010_0000,
+            last: 0x0fff_ffff,
+        });
+        let gpu_id = g.card.gpu_id;
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        assert_eq!(
+            node.gpus.facts(gpu_id).unwrap().pte_kind_arch(),
+            crate::rmapi::memory::PteKindArch::Blackwell2Gmk
+        );
+
+        let who = caller(0, false, 1);
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0; // single default VA space
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, status::OK.0);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        // Helper: NV_ESC_RM_VID_HEAP_CONTROL FUNC_ALLOC_SIZE (2).
+        let vid_heap_alloc = |node: &mut Node,
+                              os: &mut TestOs,
+                              eng: &mut TestEngine,
+                              h_mem: u32,
+                              alloc_type: u32,
+                              flags: u32,
+                              attr: u32,
+                              size: u64|
+         -> (u32, u32, u32, u64) {
+            let mut req = [0u8; 0xb8];
+            req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+            req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+            req[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes()); // ALLOC_SIZE
+            req[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // owner
+            req[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes());
+            req[0x30..0x34].copy_from_slice(&alloc_type.to_le_bytes());
+            req[0x34..0x38].copy_from_slice(&flags.to_le_bytes());
+            req[0x38..0x3c].copy_from_slice(&attr.to_le_bytes());
+            req[0x58..0x60].copy_from_slice(&size.to_le_bytes());
+            let st = run_escape(
+                node,
+                os,
+                eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut req,
+                &mut [],
+            );
+            let out_attr = word(&req, 0x38);
+            let out_fmt = word(&req, 0x3c);
+            let out_off = u64::from_le_bytes(req[0x68..0x70].try_into().unwrap());
+            (st, out_attr, out_fmt, out_off)
+        };
+
+        // 1. All 5 Vulkan depth/stencil virtual allocations on GB203 return format 0x06 (GMK),
+        //    matching stock 610.43.03 `memmgrChooseKindZ_GB202` (not Turing 0x01..0x05).
+        let depth_attrs = [
+            0x013a_0002u32, // D16_UNORM
+            0x010a_0004,    // D24_UNORM_S8_UINT
+            0x0116_0004,    // D32_SFLOAT
+            0x012e_0005,    // D32_SFLOAT_S8_UINT
+            0x0102_0001,    // S8_UINT
+        ];
+        for (i, &attr) in depth_attrs.iter().enumerate() {
+            let h = 0x6000_0010 + i as u32;
+            let (st, _, fmt, _) = vid_heap_alloc(
+                &mut node,
+                &mut os,
+                &mut eng,
+                h,
+                1,
+                crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+                attr,
+                0x1_0000,
+            );
+            assert_eq!(st, status::OK.0, "depth format #{i}");
+            assert_eq!(fmt, 0x06, "GB203 depth format #{i} must return GMK 0x06");
+        }
+
+        // 2. Depth physical allocation with COMPR_ANY falls back to 0x06 (not 0x05) when the
+        //    engine rejects compressible scrubbing, and grants 0x08 (not 0x0e) when allowed.
+        eng.reject_compressible_scrub = true;
+        let (st, out_attr, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0020,
+            1,
+            0x4000,
+            0x010a_0004 | (2 << 12), // D24S8 + COMPR_ANY
+            0x1_0000,
+        );
+        assert_eq!((st, (out_attr >> 12) & 3, fmt), (status::OK.0, 0, 0x06));
+
+        eng.reject_compressible_scrub = false;
+        let (st, out_attr, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0021,
+            1,
+            0x4000,
+            0x010a_0004 | (2 << 12), // D24S8 + COMPR_ANY
+            0x1_0000,
+        );
+        assert_eq!((st, (out_attr >> 12) & 3, fmt), (status::OK.0, 1, 0x08));
+
+        // 3. Replay live RTX 5080 MAP_MEMORY_DMA sequence:
+        //    - compressible physical VRAM (0x08) mapped into uncompressed virtual (0x06):
+        //      (a) flags=0x00000208 -> PTE kind 0x06 (uncompressed)
+        //      (b) flags=0x40000208 (remap) -> PTE kind 0x08 + sticky latch
+        //      (c) follow-up flags=0x00000008 into depth virtual -> PTE kind 0x08 via latch
+        //      (d) duped physical handle mapped with flags=0x00000008 -> PTE kind 0x08 via latch
+        let h_virt_main = 0x6000_0100u32;
+        let h_virt_dup = 0x6000_0101u32;
+        let h_phys = 0x6000_0102u32;
+        let h_phys_dup = 0x6000_0103u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_main,
+            0,
+            crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+            2 << 23, // PAGE_64K, uncompressed
+            0x2_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x06));
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_dup,
+            0,
+            crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+            2 << 23,
+            0x2_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x06));
+        let (st, _, fmt, phys_orig_off) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys,
+            0,
+            0x4000,
+            (2 << 23) | (2 << 12), // PAGE_64K + COMPR_ANY -> 0x08
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x08));
+
+        let map_dma = |node: &mut Node,
+                       os: &mut TestOs,
+                       eng: &mut TestEngine,
+                       h_dma: u32,
+                       h_mem: u32,
+                       flags: u32,
+                       kind_override: u32,
+                       va: u64|
+         -> (u32, u64) {
+            let mut req = [0u8; 64];
+            req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+            req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+            req[0x08..0x0c].copy_from_slice(&h_dma.to_le_bytes());
+            req[0x0c..0x10].copy_from_slice(&h_mem.to_le_bytes());
+            req[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            req[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+            req[0x28..0x2c].copy_from_slice(&kind_override.to_le_bytes());
+            req[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+            let st = run_escape(node, os, eng, who, 0x57, &mut req, &mut []);
+            (st, u64::from_le_bytes(req[0x30..0x38].try_into().unwrap()))
+        };
+
+        // Zero-length map (offset == mem.size, req_len == 0) with bit 30 installs no PTEs
+        // and must NOT latch the physical backing.
+        let mut zero_req = [0u8; 64];
+        zero_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        zero_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        zero_req[0x08..0x0c].copy_from_slice(&h_virt_main.to_le_bytes());
+        zero_req[0x0c..0x10].copy_from_slice(&h_phys.to_le_bytes());
+        zero_req[0x10..0x18].copy_from_slice(&0x1_0000u64.to_le_bytes()); // offset == mem.size
+        zero_req[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // req_len == 0 -> map_len == 0
+        zero_req[0x20..0x24].copy_from_slice(
+            &(crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208).to_le_bytes(),
+        );
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut zero_req,
+                &mut []
+            ),
+            status::OK.0
+        );
+        let h_phys_backing = node.classes.memory.find(cl, h_phys).unwrap().backing;
+        assert!(
+            !node
+                .classes
+                .memory
+                .is_force_compressed_map(gpu_id, h_phys_backing),
+            "zero-span DMA map must not latch force_compressed"
+        );
+
+        // Oversized physical range (68 KiB on 64 KiB backing) with bit 30 must fail with
+        // INVALID_BASE (`virtual_mem.c:1244`) BEFORE latching force_compressed.
+        let maps_before_oversized = eng.vram_maps.len();
+        let mut oversized_req = [0u8; 64];
+        oversized_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        oversized_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        oversized_req[0x08..0x0c].copy_from_slice(&h_virt_main.to_le_bytes());
+        oversized_req[0x0c..0x10].copy_from_slice(&h_phys.to_le_bytes());
+        oversized_req[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        oversized_req[0x18..0x20].copy_from_slice(&0x1_1000u64.to_le_bytes());
+        oversized_req[0x20..0x24].copy_from_slice(
+            &(crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208).to_le_bytes(),
+        );
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut oversized_req,
+                &mut []
+            ),
+            status::INVALID_BASE.0
+        );
+        assert_eq!(eng.vram_maps.len(), maps_before_oversized);
+        assert!(
+            !node
+                .classes
+                .memory
+                .is_force_compressed_map(gpu_id, h_phys_backing),
+            "oversized physical range must reject before latching force_compressed"
+        );
+
+        // (a) Initial map without bit 30 -> uncompressed 0x06.
+        let (st, va_main) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_main,
+            h_phys,
+            0x0000_0208,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x06);
+
+        // Unsupported Turing Z24S8 override (0x05) with bit 30 on a fresh compressible backing
+        // returns INVALID_ARGUMENT with zero PTE writes while preserving the source descriptor
+        // latch (`virtual_mem.c:1304-1329`), so a follow-up PAGE_KIND_VIRTUAL map upgrades to 0x08.
+        let h_phys_ovr = 0x6000_0106u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys_ovr,
+            0,
+            0x4000,
+            (2 << 23) | (2 << 12),
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x08));
+        let maps_before_ovr = eng.vram_maps.len();
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0010,
+            h_phys_ovr,
+            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x8_0000,
+            0x05,
+            0,
+        );
+        assert_eq!(st, status::INVALID_ARGUMENT.0);
+        assert_eq!(eng.vram_maps.len(), maps_before_ovr);
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0010,
+            h_phys_ovr,
+            0x0000_0008,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+
+        // Conflicting kind selectors (PAGE_KIND_OVERRIDE | PAGE_KIND_VIRTUAL = 0x0008_0008) with
+        // bit 30 on a fresh compressible backing also fail with INVALID_ARGUMENT and zero PTE
+        // writes while keeping the source descriptor latch (`virtual_mem.c:1304-1317`), and a
+        // zero-length request convention (offset=0, req_len=0) still maps the full backing.
+        let h_virt_conflict = 0x6000_0015u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_conflict,
+            0,
+            crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+            0,
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x06));
+        let h_phys_conflict = 0x6000_0107u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys_conflict,
+            0,
+            0x4000,
+            (2 << 23) | (2 << 12),
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x08));
+        let maps_before_conflict = eng.vram_maps.len();
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_conflict,
+            h_phys_conflict,
+            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0008_0008,
+            0x06,
+            0,
+        );
+        assert_eq!(st, status::INVALID_ARGUMENT.0);
+        assert_eq!(eng.vram_maps.len(), maps_before_conflict);
+        let mut whole_req = [0u8; 64];
+        whole_req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+        whole_req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+        whole_req[0x08..0x0c].copy_from_slice(&h_virt_conflict.to_le_bytes());
+        whole_req[0x0c..0x10].copy_from_slice(&h_phys_conflict.to_le_bytes());
+        whole_req[0x10..0x18].copy_from_slice(&0u64.to_le_bytes());
+        whole_req[0x18..0x20].copy_from_slice(&0u64.to_le_bytes()); // req_len == 0 -> map full 64 KiB
+        whole_req[0x20..0x24].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut whole_req,
+                &mut []
+            ),
+            status::OK.0
+        );
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+
+        // (b) Remap at the same VA with ENABLE_FORCE_COMPRESSED_MAP_TRUE (0x4000_0208) -> 0x08.
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_main,
+            h_phys,
+            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
+            0,
+            va_main,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+
+        // (c) Subsequent map into depth virtual handle without bit 30 -> 0x08 via sticky latch.
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0011, // D24_S8 virtual handle
+            h_phys,
+            0x0000_0008,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+
+        // (d) Duped physical handle shares the same latch.
+        let mut dup_req = [0u8; 28];
+        dup_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        dup_req[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_req[8..12].copy_from_slice(&h_phys_dup.to_le_bytes());
+        dup_req[12..16].copy_from_slice(&cl.to_le_bytes());
+        dup_req[16..20].copy_from_slice(&h_phys.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup_req,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_virt_dup,
+            h_phys_dup,
+            0x0000_0008,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x08);
+
+        // 4. PLC-disabled compressible backing (0x09) upgrades to 0x09 on bit 30 and follow-up.
+        let h_phys_noplc = 0x6000_0104u32;
+        let (st, _, fmt, _) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys_noplc,
+            0,
+            0x4000,
+            (2 << 23) | (3 << 12), // COMPR_DISABLE_PLC_ANY -> 0x09
+            0x1_0000,
+        );
+        assert_eq!((st, fmt), (status::OK.0, 0x09));
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0012, // D32_SFLOAT virtual handle
+            h_phys_noplc,
+            crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x0208,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x09);
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0013, // D32_SFLOAT_S8 virtual handle
+            h_phys_noplc,
+            0x0000_0008,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x09);
+
+        // 5. Freeing h_phys while h_phys_dup (or an export pin) still references the backing
+        //    preserves the latch; freeing the last reference clears it *before* reallocation.
+        let orig_backing = node.classes.memory.find(cl, h_phys).unwrap().backing;
+        assert!(node
+            .classes
+            .memory
+            .is_force_compressed_map(gpu_id, orig_backing));
+        let free_handle = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, h: u32| {
+            let mut req = [0u8; 16];
+            req[0..4].copy_from_slice(&cl.to_le_bytes());
+            req[4..8].copy_from_slice(&dev.to_le_bytes());
+            req[8..12].copy_from_slice(&h.to_le_bytes());
+            assert_eq!(
+                run_escape(node, os, eng, who, escape::RM_FREE, &mut req, &mut []),
+                status::OK.0
+            );
+        };
+        assert!(node.classes.memory.pin_export(gpu_id, orig_backing));
+        free_handle(&mut node, &mut os, &mut eng, h_phys);
+        assert!(
+            node.classes
+                .memory
+                .is_force_compressed_map(gpu_id, orig_backing),
+            "latch must persist while dup handle and export pin hold the backing"
+        );
+        free_handle(&mut node, &mut os, &mut eng, h_phys_dup);
+        assert!(
+            node.classes
+                .memory
+                .is_force_compressed_map(gpu_id, orig_backing),
+            "latch must persist while export pin holds the backing"
+        );
+        node.classes
+            .unpin_and_release_backing(&mut os, &mut eng, gpu_id, 0x1_0000, orig_backing);
+        assert!(
+            !node
+                .classes
+                .memory
+                .is_force_compressed_map(gpu_id, orig_backing),
+            "release_backing_if_unreferenced must clear latch immediately when last ref drops"
+        );
+        let h_phys_reused = 0x6000_0105u32;
+        let (st, _, fmt, phys_reused_off) = vid_heap_alloc(
+            &mut node,
+            &mut os,
+            &mut eng,
+            h_phys_reused,
+            0,
+            0x4000,
+            (2 << 23) | (2 << 12),
+            0x1_0000,
+        );
+        assert_eq!(
+            (st, fmt, phys_reused_off),
+            (status::OK.0, 0x08, phys_orig_off)
+        );
+        let (st, _) = map_dma(
+            &mut node,
+            &mut os,
+            &mut eng,
+            0x6000_0014, // S8_UINT virtual handle
+            h_phys_reused,
+            0x0000_0008,
+            0,
+            0,
+        );
+        assert_eq!(st, status::OK.0);
+        assert_eq!(
+            eng.vram_maps.last().unwrap().4,
+            0x06,
+            "fresh VRAM allocation reusing a previously latched offset must start unlatched"
+        );
+    }
+
+    #[test]
+    fn blackwell2_igpu_gb20b_preserves_s8_z16_and_maps_other_zs_to_gmk() {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(0x1bb0_00a1, 0x2c00_10de, 0, 0xa1);
+        facts.video = Some(crate::rmapi::memory::VideoRegion {
+            base: 0x0010_0000,
+            last: 0x0fff_ffff,
+        });
+        let gpu_id = g.card.gpu_id;
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        assert_eq!(
+            node.gpus.facts(gpu_id).unwrap().pte_kind_arch(),
+            crate::rmapi::memory::PteKindArch::Blackwell2Igpu
+        );
+
+        let who = caller(0, false, 1);
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, status::OK.0);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let vid_heap = |node: &mut Node,
+                        os: &mut TestOs,
+                        eng: &mut TestEngine,
+                        h_mem: u32,
+                        alloc_type: u32,
+                        flags: u32,
+                        attr: u32|
+         -> (u32, u32) {
+            let mut req = [0u8; 0xb8];
+            req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+            req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+            req[0x08..0x0c].copy_from_slice(&2u32.to_le_bytes());
+            req[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+            req[0x2c..0x30].copy_from_slice(&h_mem.to_le_bytes());
+            req[0x30..0x34].copy_from_slice(&alloc_type.to_le_bytes());
+            req[0x34..0x38].copy_from_slice(&flags.to_le_bytes());
+            req[0x38..0x3c].copy_from_slice(&attr.to_le_bytes());
+            req[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            let st = run_escape(
+                node,
+                os,
+                eng,
+                who,
+                escape::RM_VID_HEAP_CONTROL,
+                &mut req,
+                &mut [],
+            );
+            (st, word(&req, 0x3c))
+        };
+
+        // GB20B preserves S8 (0x02/0x0a) and Z16 (0x01/0x0b), and collapses S8Z24/Z24S8/Z32F/ZF32_X24S8
+        // to GMK (0x06/0x08), including NVOS32_TYPE_STENCIL (16) and scrub-fallback paths.
+        assert_eq!(
+            vid_heap(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7001,
+                1,
+                crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+                0x013a_0002
+            ),
+            (status::OK.0, 0x01) // Z16
+        );
+        assert_eq!(
+            vid_heap(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7002,
+                16,
+                crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+                0x0102_0001
+            ),
+            (status::OK.0, 0x02) // STENCIL S8
+        );
+        assert_eq!(
+            vid_heap(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7003,
+                1,
+                crate::rmapi::memory::FLAG_VIRTUAL | 0x4000,
+                0x010a_0004
+            ),
+            (status::OK.0, 0x06) // D24S8 -> GMK
+        );
+        eng.reject_compressible_scrub = true;
+        assert_eq!(
+            vid_heap(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7004,
+                1,
+                0x4000,
+                0x013a_0002 | (2 << 12)
+            ),
+            (status::OK.0, 0x01) // Z16 scrub fallback preserves 0x01
+        );
+        assert_eq!(
+            vid_heap(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7005,
+                1,
+                0x4000,
+                0x010a_0004 | (2 << 12)
+            ),
+            (status::OK.0, 0x06) // D24S8 scrub fallback collapses to 0x06
+        );
+        eng.reject_compressible_scrub = false;
+        assert_eq!(
+            vid_heap(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7006,
+                0,
+                0x4000,
+                (2 << 23) | (2 << 12)
+            ),
+            (status::OK.0, 0x08) // compressible physical VRAM
+        );
+
+        let map_dma = |node: &mut Node,
+                       os: &mut TestOs,
+                       eng: &mut TestEngine,
+                       h_dma: u32,
+                       h_mem: u32,
+                       flags: u32,
+                       kind_override: u32|
+         -> u32 {
+            let mut req = [0u8; 64];
+            req[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+            req[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+            req[0x08..0x0c].copy_from_slice(&h_dma.to_le_bytes());
+            req[0x0c..0x10].copy_from_slice(&h_mem.to_le_bytes());
+            req[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            req[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+            req[0x28..0x2c].copy_from_slice(&kind_override.to_le_bytes());
+            run_escape(node, os, eng, who, 0x57, &mut req, &mut [])
+        };
+
+        // Z24S8 override (0x05) is unsupported on GB20B, while Z16 virtual + force-compressed
+        // upgrades to 0x0b and follow-up S8 virtual upgrades to 0x0a via the sticky latch.
+        assert_eq!(
+            map_dma(&mut node, &mut os, &mut eng, 0x7003, 0x7006, 0x8_0000, 0x05),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            map_dma(
+                &mut node,
+                &mut os,
+                &mut eng,
+                0x7001,
+                0x7006,
+                crate::rmapi::memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP | 0x08,
+                0,
+            ),
+            status::OK.0
+        );
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x0b);
+        assert_eq!(
+            map_dma(&mut node, &mut os, &mut eng, 0x7002, 0x7006, 0x08, 0),
+            status::OK.0
+        );
+        assert_eq!(eng.vram_maps.last().unwrap().4, 0x0a);
+    }
 }
 
 /// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with

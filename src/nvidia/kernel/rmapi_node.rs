@@ -7711,6 +7711,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const D
         let memory = &mut (&mut *node).classes.memory;
         memory.unpin_export(p.gpu, backing);
         if !memory.has_backing_ref(p.gpu, backing) {
+            memory.clear_force_compressed_map(p.gpu, backing);
             memory.release_video_scatter(backing);
         }
     }

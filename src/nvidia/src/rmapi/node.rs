@@ -282,7 +282,7 @@ struct DmaMapExecPlan {
     flags: u32,
     kind_override: u32,
     virt_kind: u8,
-    turing_plus: bool,
+    kind_arch: memory::PteKindArch,
     dma_sparse: bool,
     mem: memory::Object,
     dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
@@ -1713,16 +1713,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
-        // - bit 19 (`0x0008_0000`): NVOS46_FLAGS_PTE_KIND_OVERRIDE
-        // - bit 3  (`0x0000_0008`): use `hDma` virtual PTE kind (mutually exclusive with bit 19)
+        // - bit 19 (`0x0008_0000`) & bit 3 (`0x0000_0008`): validated in
+        //   `resolve_mapping_pte_attrs_for_arch` after range admission and force-compressed latch
+        //   (`virtual_mem.c:1304-1329`).
         const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
-        const FLAG_PTE_KIND_OVERRIDE: u32 = 0x0008_0000;
-        const FLAG_USE_VIRTUAL_PTE_KIND: u32 = 0x0000_0008;
-        if (flags & (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND))
-            == (FLAG_PTE_KIND_OVERRIDE | FLAG_USE_VIRTUAL_PTE_KIND)
-        {
-            return status::INVALID_ARGUMENT;
-        }
         let dev_handle = word(top, 4);
         let explicit_dma_gpu = self
             .classes
@@ -1764,7 +1758,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
-            Err(st) => return st,
+            Err(st) => {
+                if !engine.has_engine()
+                    && st == status::OBJECT_NOT_FOUND
+                    && self.classes.space(client, va_space_handle).is_some()
+                    && (flags & 0x0008_0008) == 0x0008_0008
+                {
+                    return status::INVALID_ARGUMENT;
+                }
+                return st;
+            }
         };
         let space_id = self
             .classes
@@ -1797,6 +1800,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(avail) = size.checked_sub(eff_offset) else {
             return status::INVALID_LIMIT;
         };
+        // `virtual_mem.c:1244`: reject requests whose physical range exceeds the backing before
+        // VA admission or force-compressed latching (zero `req_len` maps the remaining backing).
+        if req_len > avail {
+            return status::INVALID_BASE;
+        }
         let fixed_va = if let Some(range) = virt_range {
             let candidate = if (flags & FLAG_DMA_OFFSET_FIXED) != 0
                 || (in_va >= range.base && in_va <= range.last)
@@ -1832,16 +1840,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             let range_avail = range.last.saturating_sub(va_adj).saturating_add(1);
             if req_len != 0 {
-                let requested = req_len.min(avail);
-                if requested > range_avail {
+                if req_len > range_avail {
                     return status::INVALID_ARGUMENT;
                 }
-                requested
+                req_len
             } else {
                 avail.min(range_avail)
             }
         } else if req_len != 0 {
-            req_len.min(avail)
+            req_len
         } else {
             avail
         };
@@ -1969,16 +1976,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        let turing_plus = self
+        let kind_arch = self
             .gpus
             .facts_mut(gpu)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or(memory::PteKindArch::Legacy, |f| f.pte_kind_arch());
         // Checked before the VA reservation and the engine call: an empty backing (a compute
         // object's MMIO page) only ever maps as its own SMSKED_MESSAGE kind.
         if let Backing::Video { pte_kind, .. } = backing
             && memory::backing_is_empty(backing)
-            && !memory::empty_backing_kind_ok(
-                turing_plus,
+            && !memory::empty_backing_kind_ok_for_arch(
+                kind_arch,
                 flags,
                 kind_override,
                 pte_kind,
@@ -2040,7 +2047,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             flags,
             kind_override,
             virt_kind,
-            turing_plus,
+            kind_arch,
             dma_sparse,
             mem,
             dma_va_slot,
@@ -2558,15 +2565,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 pte_kind,
                 ..
             } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
-                    plan.flags,
-                    plan.kind_override,
-                    true,
-                    gpu_cacheable,
-                    pte_kind,
-                    plan.virt_kind,
-                ) {
+                if let Ok((pte_kind, read_only, volatile)) =
+                    memory::resolve_mapping_pte_attrs_for_arch(
+                        plan.kind_arch,
+                        plan.flags,
+                        plan.kind_override,
+                        true,
+                        gpu_cacheable,
+                        pte_kind,
+                        plan.virt_kind,
+                        false,
+                    )
+                {
                     engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
@@ -2585,15 +2595,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             Backing::UserPages { pages, .. } => {
-                if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
-                    plan.flags,
-                    plan.kind_override,
-                    true,
-                    false,
-                    0,
-                    plan.virt_kind,
-                ) {
+                if let Ok((pte_kind, read_only, volatile)) =
+                    memory::resolve_mapping_pte_attrs_for_arch(
+                        plan.kind_arch,
+                        plan.flags,
+                        plan.kind_override,
+                        true,
+                        false,
+                        0,
+                        plan.virt_kind,
+                        false,
+                    )
+                {
                     engine.map_space_sysmem_with_flags(
                         plan.gpu,
                         plan.space_pdb,
@@ -2611,47 +2624,71 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
             }
             Backing::Video { pte_kind, .. } => {
-                if let Ok((kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
-                    plan.turing_plus,
-                    plan.flags,
-                    plan.kind_override,
-                    false,
-                    true,
-                    pte_kind,
-                    plan.virt_kind,
-                ) {
-                    if (plan.va_aligned & 0xfff) != 0 || (plan.mem_off_aligned & 0xfff) != 0 {
-                        status::INVALID_ARGUMENT
-                    } else if plan.map_len_aligned != 0
-                        && plan
-                            .va_aligned
-                            .checked_add(plan.map_len_aligned - 1)
-                            .is_none()
-                    {
-                        status::NO_MEMORY
-                    } else if let Backing::Video {
-                        offset,
-                        scatter_id: 0,
-                        ..
-                    } = backing
-                    {
-                        engine.map_space_vram_with_flags(
-                            plan.gpu,
-                            plan.space_pdb,
-                            plan.va_aligned,
-                            offset.saturating_add(plan.mem_off_aligned),
-                            plan.map_len,
-                            kind,
-                            read_only,
-                            volatile,
-                            plan.dma_sparse,
-                        )
-                    } else {
-                        return self
-                            .map_dma_video_scatter(os, engine, plan, kind, read_only, volatile);
-                    }
-                } else {
+                if (plan.va_aligned & 0xfff) != 0 || (plan.mem_off_aligned & 0xfff) != 0 {
                     status::INVALID_ARGUMENT
+                } else if plan.map_len_aligned != 0
+                    && plan
+                        .va_aligned
+                        .checked_add(plan.map_len_aligned - 1)
+                        .is_none()
+                {
+                    status::NO_MEMORY
+                } else {
+                    // `virtual_mem.c:1304-1329`: after backing and range admission (nonzero span),
+                    // bit 30 latches `MEMDESC_FLAGS_MAP_FORCE_COMPRESSED_MAP` on compressible VRAM
+                    // before kind-selector / `PAGE_KIND_OVERRIDE` validation so a rejected request
+                    // writes no PTEs while preserving the source descriptor latch.
+                    if plan.map_len_aligned != 0
+                        && plan.kind_arch.is_turing_plus()
+                        && (plan.flags & memory::DMA_FLAG_ENABLE_FORCE_COMPRESSED_MAP) != 0
+                        && let Err(st) = self
+                            .classes
+                            .memory
+                            .latch_force_compressed_map(plan.phys_gpu, backing)
+                    {
+                        return Ok(st);
+                    }
+                    let latched = self
+                        .classes
+                        .memory
+                        .is_force_compressed_map(plan.phys_gpu, backing);
+                    if let Ok((kind, read_only, volatile)) =
+                        memory::resolve_mapping_pte_attrs_for_arch(
+                            plan.kind_arch,
+                            plan.flags,
+                            plan.kind_override,
+                            false,
+                            true,
+                            pte_kind,
+                            plan.virt_kind,
+                            latched,
+                        )
+                    {
+                        if let Backing::Video {
+                            offset,
+                            scatter_id: 0,
+                            ..
+                        } = backing
+                        {
+                            engine.map_space_vram_with_flags(
+                                plan.gpu,
+                                plan.space_pdb,
+                                plan.va_aligned,
+                                offset.saturating_add(plan.mem_off_aligned),
+                                plan.map_len,
+                                kind,
+                                read_only,
+                                volatile,
+                                plan.dma_sparse,
+                            )
+                        } else {
+                            return self.map_dma_video_scatter(
+                                os, engine, plan, kind, read_only, volatile,
+                            );
+                        }
+                    } else {
+                        status::INVALID_ARGUMENT
+                    }
                 }
             }
             _ => status::INVALID_ARGUMENT,
@@ -3472,18 +3509,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let out_attr = word(&block, 24);
                 let mut out_fmt = word(&block, 32);
                 // On Turing+ (GSP-RM) GPUs, choose exact uncompressed VRAM PTE kind matching
-                // 580.178.04 `memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102`.
+                // `memmgrChooseKind_TU102` + arch `memmgrChooseKindZ_{TU102,GB202,GB20B}`.
                 if st == status::OK
                     && matches!(class, memory::CLASS_VIDEO | memory::CLASS_VIRTUAL)
                     && (out_fmt == 0 || out_fmt == 0xfe)
                 {
-                    let is_turing_plus = self
+                    let kind_arch = self
                         .classes
                         .find(h_root, h_parent)
                         .and_then(|d| self.gpus.facts_mut(d.gpu_id))
-                        .is_some_and(|f| f.uses_gsp_rm());
-                    if is_turing_plus {
-                        let chosen = u32::from(crate::rmapi::gpu::choose_turing_vram_kind(
+                        .filter(|f| f.uses_gsp_rm())
+                        .map(|f| f.pte_kind_arch());
+                    if let Some(kind_arch) = kind_arch {
+                        let chosen = u32::from(crate::rmapi::gpu::choose_vram_kind_for_arch(
+                            kind_arch,
                             word(top, 0x30),
                             out_attr,
                         ));
