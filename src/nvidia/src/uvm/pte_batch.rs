@@ -37,6 +37,14 @@
 //!   effects, where stock memsets first and asserts after.
 //! * A `pte_bits` array too short for `entry_count` is [`PteBatchError::ShortPteBits`]; stock reads past
 //!   the caller's array.
+//! * An entry size the arithmetic cannot express is [`PteBatchError::InvalidEntrySize`]. Stock has the
+//!   same premises unchecked, and they break where the port refuses: an entry larger than
+//!   `UVM_PUSH_INLINE_DATA_MAX_SIZE` makes `max_entries` zero and `write_ptes` loop without progress, an
+//!   entry that is not a whole number of words makes the source pointer advance `entry_size / 8` per
+//!   entry while copying `entry_size` bytes, and an entry below eight bytes wraps the `extra_size`
+//!   subtraction of `uvm_pte_batch_write_consecutive_inline`. UVM's own PTEs are 8 or 16 bytes.
+//! * [`PteBatch`] is neither `Copy` nor `Clone`: the inline fragment belongs to the sink, so a copy holding
+//!   an open fragment would check its own size against another batch's bytes.
 
 /// `UVM_PTE_BATCH_MAX_PTES` (`uvm_pte_batch.h:60`): PTEs queued for memsets before switching to inline.
 pub const PTE_BATCH_MAX_PTES: usize = 4;
@@ -165,15 +173,16 @@ pub trait PushSink {
 pub enum PteBatchError {
     /// `UVM_APERTURE_SYS_NON_COHERENT`: stock asserts UVM's PTEs are never non-coherent.
     NonCoherentPte,
-    /// `entry_size == 0`: stock divides by it (`UVM_PUSH_INLINE_DATA_MAX_SIZE / entry_size`).
+    /// The entry size is 0, below 8 bytes, not a multiple of 8, or larger than one inline fragment:
+    /// stock divides, subtracts and loops on those premises unchecked. See the module header.
     InvalidEntrySize,
     /// `pte_bits` holds fewer words than `entry_count * entry_size` needs; stock reads past the array.
     ShortPteBits,
 }
 
 /// One PTE batch: `struct uvm_pte_batch_struct` without the push and the inline fragment, which the
-/// sink owns.
-#[derive(Clone, Copy, Debug)]
+/// sink owns. Deliberately not `Copy`: see the module header.
+#[derive(Debug)]
 pub struct PteBatch {
     inlining: bool,
     pte_first_address: PhysAddr,
@@ -215,7 +224,7 @@ impl PteBatch {
         if first_pte.aperture == Aperture::SysNonCoherent {
             return Err(PteBatchError::NonCoherentPte);
         }
-        if entry_size == 0 {
+        if !valid_entry_size(entry_size) {
             return Err(PteBatchError::InvalidEntrySize);
         }
         // Checked up front so a short array leaves the sink untouched; stock would read past it.
@@ -269,6 +278,9 @@ impl PteBatch {
     ) -> Result<(), PteBatchError> {
         if pte.aperture == Aperture::SysNonCoherent {
             return Err(PteBatchError::NonCoherentPte);
+        }
+        if !valid_entry_size(pte_size) {
+            return Err(PteBatchError::InvalidEntrySize);
         }
         if pte.aperture == Aperture::Sys {
             self.membar = Membar::Sys;
@@ -449,6 +461,14 @@ pub fn single_write_ptes<S: PushSink>(
     batch.write_ptes(sink, first_pte, pte_bits, entry_size, entry_count)?;
     batch.end(sink);
     Ok(())
+}
+
+/// Whether `entry_size` is one the batch arithmetic can express: at least the 8-byte PTE value, a whole
+/// number of source words, and small enough that one entry fits an inline fragment (`max_entries >= 1`).
+fn valid_entry_size(entry_size: u32) -> bool {
+    entry_size >= 8
+        && entry_size.is_multiple_of(8)
+        && entry_size as usize <= PUSH_INLINE_DATA_MAX_SIZE
 }
 
 /// Copies `dst.len()` bytes of `bits` from word `start`, low byte first. A loop, not `copy_from_slice`,
@@ -774,10 +794,18 @@ mod tests {
             batch.clear_ptes(&mut sink, noncoherent, 0, 8, 1),
             Err(PteBatchError::NonCoherentPte)
         );
-        assert_eq!(
-            batch.write_ptes(&mut sink, vid(0x1000), &[1], 0, 1),
-            Err(PteBatchError::InvalidEntrySize)
-        );
+        // 0 divides, 4 wraps `extra_size`, 12 is not a whole number of words, 32,768 leaves no room
+        // for even one entry in an inline fragment.
+        for size in [0, 4, 12, 32768] {
+            assert_eq!(
+                batch.write_ptes(&mut sink, vid(0x1000), &[1], size, 1),
+                Err(PteBatchError::InvalidEntrySize)
+            );
+            assert_eq!(
+                batch.write_pte(&mut sink, vid(0x1000), 1, size),
+                Err(PteBatchError::InvalidEntrySize)
+            );
+        }
         assert_eq!(
             batch.write_ptes(&mut sink, vid(0x1000), &[1], 8, 2),
             Err(PteBatchError::ShortPteBits)
