@@ -3976,4 +3976,58 @@ mod tests {
         });
         assert_eq!(uv, Some(1_000_000));
     }
+
+    #[test]
+    fn read_prom_vbios_volt_pwm_v50_parses_gm107_and_decodes_stock_vid_duties() {
+        // EVGA GeForce GTX 750 Ti (GM107, 10de:1380, subsystem 3842:3751, VBIOS 82.07.32.00.50).
+        // Voltage Device Table 5.0 header (29 bytes) at ROM 0x77eb, BIT 'P' v2 data 0x2c1,
+        // slot +0x0c. ROM sha256 6c967247...d9ee1733 (166,912 bytes).
+        let mut prom = [0u8; 0x500];
+        let mut bit_p = [0u8; 0x10];
+        bit_p[0x0c..0x10].copy_from_slice(&0x380u32.to_le_bytes());
+        prom[0x280..0x290].copy_from_slice(&bit_p);
+        prom[0x380..0x39d].copy_from_slice(&[
+            0x50, 0x1d, 0x04, 0x08, 0x03, 0x03, 0x88, 0x2a, 0x11, 0xff, 0xc0, 0x27, 0x09, 0x00,
+            0x80, 0x4f, 0x12, 0x00, 0xc0, 0x27, 0x09, 0x01, 0xc0, 0x27, 0x09, 0x00, 0x00, 0x80,
+            0x00,
+        ]);
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x10, 0x00, 0x80, 0x02]);
+
+        let vp = read_prom_vbios_volt_pwm_v50(prom_reader(&prom)).expect("valid v5.0 PWM table");
+        assert_eq!(
+            vp,
+            VbiosVoltPwmV50 {
+                min_uv: 600_000,
+                max_uv: 1_200_000,
+                base_uv: 600_000,
+                offset_scale_uv: 600_000,
+            }
+        );
+
+        // (0x20340, 0x20344) values that stock 580.178.04 read back on this board
+        // (mmiotrace stock-clock.HCQg1REx). 600_000 / 96 = 6_250 uV per duty step, exact.
+        for (period, duty, uv) in [
+            (0x60, 0x36, 937_500),   // before the driver's first write (POST value)
+            (0x60, 0x41, 1_006_250), // first write after load
+            (0x60, 0x3a, 962_500),   // idle
+            (0x60, 0x48, 1_050_000), // P0 step 42
+            (0x60, 0x58, 1_150_000), // P0 step 50
+            (0x60, 0x60, 1_200_000), // P0 step 52: duty == period gives max_uv
+        ] {
+            let got = vp.live_volt_uv(|off| match off {
+                0x2_0340 => period,
+                0x2_0344 => duty,
+                _ => 0,
+            });
+            assert_eq!(got, Some(uv), "period {period:#x} duty {duty:#x}");
+        }
+    }
 }
