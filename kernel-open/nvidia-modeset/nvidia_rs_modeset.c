@@ -3716,7 +3716,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				kms_audio_disable_head(dev, &dev->heads[i], false);
-				if (kms_head_needs_quiesce(&dev->heads[i])) {
+				if (kms_head_needs_quiesce(&dev->heads[i]) ||
+				    (kms_is_evo(dev) && dev->heads[i].hw_active)) {
 					need_quiesce = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
@@ -3805,7 +3806,9 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				if (disp_st == 0U || disp_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
 					dev->hw_channels_ready = false;
 					unquiesced_mask = 0U;
-					evo_detach_unconfirmed = false;
+					/* Parent NV_KMS_H_NVDISPLAY FREE on EVO does not quiesce
+					 * child hardware channels; keep evo_detach_unconfirmed
+					 * set until root RM FREE confirms child teardown. */
 				}
 			}
 
