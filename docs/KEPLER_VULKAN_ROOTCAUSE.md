@@ -64,11 +64,13 @@ investigation. These stand, and they are separate from the probe:
 
 ## What is now unexplained
 
-The **proprietary** driver's ZONOS3 behaviour is no longer explained. The
+The **proprietary** driver's ZONOS3 behaviour is still unexplained. The
 earlier account — "the driver drops dispatches, so the decode produces wrong
-results and the process eventually segfaults" — does not survive the corrected
-probes. The segfault is still real and still unexplained; the dispatch-drop
-mechanism was not it.
+results and the process eventually segfaults" — extrapolated from the
+now-invalid simple-path evidence and is no longer supported. The segfault
+remains real, but its mechanism remains unknown. The corrected simple probes
+do not exercise the separate ZONOS3 decode path, so a dropped dispatch there
+is neither proven nor ruled out.
 
 The open question is what the ZAC decode path does differently from the
 probes' path: more Vulkan features, a different synchronisation pattern,

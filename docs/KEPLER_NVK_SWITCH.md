@@ -8,7 +8,7 @@ Card: GeForce GTX 770, GK104, compute capability 3.0 (sm_30).
 
 | Stack on the GTX 770 | Vulkan device | Compute correctness | ZONOS3 ZAC decode | Growth |
 |---|---|---|---|---|
-| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **10/10 correct** (corrected probe) | segfaults | mechanism unexplained |
+| NVIDIA proprietary 470.256.02 | `NVIDIA GeForce GTX 770` | **10/10 correct** (corrected probe) | segfaults (mechanism unknown) | **+2.00 s/iteration** on the separate ZONOS3 path |
 | **Mesa NVK 25.2.8 + nouveau** | `GeForce GTX 770 (NVK GK104)` | **12/12 correct** | 31.73 s, 31.74 s, 31.80 s, 31.81 s | **flat** |
 | AMD Kaveri / RADV (control) | `AMD Radeon R7 Graphics (RADV KAVERI)` | 8/8 correct | 2.11 s, 2.11 s, 2.13 s, 2.18 s | flat |
 
@@ -42,6 +42,24 @@ sudo insmod "$(modinfo -F filename nouveau)"     # modprobe nouveau fails on thi
 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nouveau_icd.json \
   ./run-remote.sh --gtx770
 ```
+
+`run-remote.sh` is **not** part of upstream ZONOS3-Mini; it is an untracked,
+host-local deployment helper used for these measurements, so it has no
+public URL. On the measurement host it was
+`/mnt/build/src/ai/ZONOS3-Mini/run-remote.sh`. The upstream source is
+[Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini), and its native
+server build and model setup are documented in
+[`servers/ggml/README.md`](https://github.com/Zyphra/ZONOS3-Mini/blob/main/servers/ggml/README.md).
+Run the helper from the deployment checkout that contains it. It expects:
+
+- an upstream checkout with submodules at `$HOME/zonos3`;
+- the Vulkan server built at
+  `$HOME/zonos3/servers/ggml/build-vulkan/zonos3-server`; and
+- the GGUF models at `$HOME/zonos3/zonos3-models/gguf` (or
+  `ZONOS3_MODEL_DIR` pointing to them).
+
+Those are the paths used by the helper on `amdsrv`; override the model
+location with `ZONOS3_MODEL_DIR` when it differs.
 
 `modprobe nouveau` fails on this host with
 `could not find module by name='off'`. That is a kmod alias-expansion quirk
