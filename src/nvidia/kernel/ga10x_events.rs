@@ -924,9 +924,11 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
     );
 }
 
-/// At teardown: the enables off, the handler and the vector freed.
+/// Stop callbacks and retire the IRQ owner. A failed close keeps its handle;
+/// the GPU owner must remain alive until a subsequent checked close succeeds.
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
+#[must_use]
+pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
     e.kcb_stopped.store(true, Ordering::Release);
@@ -983,6 +985,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     if closed {
         e.armed.store(false, Ordering::Release);
     }
+    closed
 }
 
 /// Enables or disables hardware head VBLANK timing interrupts (`NV_PDISP_FE_EVT_EN_HEAD_TIMING`,
@@ -1930,4 +1933,15 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         );
         rc
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_irq(g: &mut Ga10xGpu, irq: *mut c_void) {
+    g.ev.irq.store(irq, Ordering::Release);
+    g.ev.armed.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_irq_live(g: &Ga10xGpu) -> bool {
+    !g.ev.irq.load(Ordering::Acquire).is_null()
 }
