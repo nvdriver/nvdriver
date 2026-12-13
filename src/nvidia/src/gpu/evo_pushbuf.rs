@@ -12,7 +12,7 @@
 //!     indexed by `1 << evo_v0205_channel_num`: `0x1 -> 0x3 -> ... -> 0x3e1ff`)
 //!   - `NV_PDISP_DSI_RM_INTR_SV` (`0x6100ac`: `0x1 = SV1`, `0x2 = SV2`, `0x4 = SV3`, W1C)
 //!     and `NV_PDISP_SUPERVISOR_MAIN` (`0x6101d0`: `W 0x8000_0000` `RESTART`)
-//!   - EVO Core channel ASSY/ARMED method layout (`0x0200 + sor * 0x40`, `0x0400 + head * 0x300`)
+//!   - EVO Core channel ASSY/ARMED method layout (`0x0200 + sor * 0x20`, `0x0400 + head * 0x300`)
 //!     verified against Head 3 1920x1080@60 (`2200x1125`, `148.5 MHz` = `0x08d9_ee20`)
 //!   - `NV917A` CursorImm PIO Head 3 (`W 0x654084` hot-spot point out, `W 0x654080` update)
 //!   - `NV9571_DISP_SF_USER` Head 3 HDMI AVI InfoFrame (`0x690c00..=0x690c18`)
@@ -64,20 +64,21 @@ pub mod irq_regs {
     pub const SF_USER_HEAD_STRIDE: u32 = 0x0400;
     pub const SF_HDMI_AVI_INFOFRAME_CTRL: u32 = 0x00;
     pub const SF_HDMI_AVI_INFOFRAME_CTRL_ENABLE: u32 = 1 << 0;
-    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK0_LOW: u32 = 0x08;
-    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK0_HIGH: u32 = 0x0c;
-    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK1_LOW: u32 = 0x10;
-    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK1_HIGH: u32 = 0x14;
-    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK2_LOW: u32 = 0x18;
+    pub const SF_HDMI_AVI_INFOFRAME_HEADER: u32 = 0x08;
+    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK0_LOW: u32 = 0x0c;
+    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK0_HIGH: u32 = 0x10;
+    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK1_LOW: u32 = 0x14;
+    pub const SF_HDMI_AVI_INFOFRAME_SUBPACK1_HIGH: u32 = 0x18;
 }
 
-/// EVO Core channel (`NV947D`–`NV987D`) and `NV917A` CursorImm PIO method byte offsets.
+/// EVO Core channel (`NV947D`–`NV987D`) and `NV917A` CursorImm PIO method byte offsets
+/// verified against `NVIDIA/open-gpu-doc` `cl987d.h` and `[O]` GP104 `580.196.07` traces.
 pub mod methods {
-    /// Core channel commit method (`NV917D_UPDATE`).
+    /// Core channel commit method (`NV987D_UPDATE`).
     pub const EVO_CORE_UPDATE: u32 = 0x0080;
-    /// Core channel per-SOR control base (`0x0200 + sor * 0x40`).
+    /// Core channel per-SOR control base (`NV987D_SOR_SET_CONTROL`: `0x0200 + sor * 0x20`).
     pub const EVO_SOR_SET_CONTROL_BASE: u32 = 0x0200;
-    pub const EVO_SOR_SET_CONTROL_STRIDE: u32 = 0x0040;
+    pub const EVO_SOR_SET_CONTROL_STRIDE: u32 = 0x0020;
 
     /// Core channel per-head bank base (`0x0400 + head * 0x0300`).
     pub const EVO_HEAD_BASE: u32 = 0x0400;
@@ -100,8 +101,9 @@ pub mod methods {
     pub const EVO_HEAD_SET_PARAMS: u32 = 0x070;
     pub const EVO_HEAD_SET_CONTEXT_DMA_ISO: u32 = 0x074;
     pub const EVO_HEAD_SET_VIEWPORT_SIZE_IN: u32 = 0x0b8;
-    pub const EVO_HEAD_SET_VIEWPORT_SIZE_OUT: u32 = 0x0c4;
-    pub const EVO_HEAD_SET_VIEWPORT_SIZE_OUT_MIN: u32 = 0x0c8;
+    pub const EVO_HEAD_SET_VIEWPORT_SIZE_OUT: u32 = 0x0c0;
+    pub const EVO_HEAD_SET_VIEWPORT_SIZE_OUT_MIN: u32 = 0x0c4;
+    pub const EVO_HEAD_SET_VIEWPORT_SIZE_OUT_MAX: u32 = 0x0c8;
 
     /// Default progressive `HEAD_SET_RASTER_VERT_BLANK2` observed on `[O]` GP104.
     pub const EVO_VERT_BLANK2_PROGRESSIVE: u32 = 0x0000_0001;
@@ -198,6 +200,10 @@ pub fn ack_awaken_irq(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
 /// Checks `NV_PDISP_DSI_RM_INTR_DISPATCH` (`0x610088`) and `NV_PDISP_DSI_RM_INTR_SV` (`0x6100ac`)
 /// for a pending `SV1` / `SV2` / `SV3` supervisor interrupt and W1C-acknowledges only the
 /// returned stage.
+///
+/// Because the hardware interrupt bit is cleared on acknowledgement, the caller must retain
+/// the returned [`EvoSupervisorEvent`] for the current device session until
+/// [`restart_supervisor`] completes rather than relying on a second poll for recovery.
 pub fn poll_and_ack_supervisor(
     io: &mut impl RegisterIo,
 ) -> Result<Option<EvoSupervisorEvent>, NvStatus> {
@@ -234,7 +240,7 @@ pub fn restart_supervisor(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     )
 }
 
-/// Returns the EVO Core channel `SOR_SET_CONTROL(sor)` method byte offset (`0x0200 + sor * 0x40`),
+/// Returns the EVO Core channel `SOR_SET_CONTROL(sor)` method byte offset (`0x0200 + sor * 0x20`),
 /// or `None` when `sor >= 4`.
 pub const fn evo_sor_set_control_off(sor: u32) -> Option<u32> {
     if sor < EVO_MAX_SORS {
@@ -315,7 +321,7 @@ pub struct EvoCoreModeset {
     /// Active input viewport dimensions (`HEAD_SET_VIEWPORT_SIZE_IN`).
     pub viewport_in_w: u16,
     pub viewport_in_h: u16,
-    /// Output viewport dimensions (`HEAD_SET_VIEWPORT_SIZE_OUT` & `OUT_MIN`).
+    /// Output viewport dimensions (`HEAD_SET_VIEWPORT_SIZE_OUT`, `OUT_MIN`, and `OUT_MAX`).
     pub viewport_out_w: u16,
     pub viewport_out_h: u16,
     /// True for interlaced modes (rejected by progressive encoder).
@@ -376,8 +382,8 @@ pub fn encode_evo_core_modeset(
     let sor_off = evo_sor_set_control_off(m.sor).ok_or(EvoEncodeError::InvalidSor)?;
     m.validate_timing()?;
 
-    // 15 base single-dword methods + 5 optional surface methods = 20 max (40 dwords).
-    let method_count = if m.surface.is_some() { 20 } else { 15 };
+    // 16 base single-dword methods + 5 optional surface methods = 21 max (42 dwords).
+    let method_count = if m.surface.is_some() { 21 } else { 16 };
     if pb.remaining_dwords() < method_count * 2 {
         return Err(EvoEncodeError::PushBuf(PushBufError::Full));
     }
@@ -437,17 +443,19 @@ pub fn encode_evo_core_modeset(
         pb.push_one(head_base + methods::EVO_HEAD_SET_STORAGE, surf.storage)?;
         pb.push_one(head_base + methods::EVO_HEAD_SET_PARAMS, surf.params)?;
     }
+    let vp_out = pack_xy15(m.viewport_out_w, m.viewport_out_h);
     pb.push_one(
         head_base + methods::EVO_HEAD_SET_VIEWPORT_SIZE_IN,
         pack_xy15(m.viewport_in_w, m.viewport_in_h),
     )?;
-    pb.push_one(
-        head_base + methods::EVO_HEAD_SET_VIEWPORT_SIZE_OUT,
-        pack_xy15(m.viewport_out_w, m.viewport_out_h),
-    )?;
+    pb.push_one(head_base + methods::EVO_HEAD_SET_VIEWPORT_SIZE_OUT, vp_out)?;
     pb.push_one(
         head_base + methods::EVO_HEAD_SET_VIEWPORT_SIZE_OUT_MIN,
-        pack_xy15(m.viewport_out_w, m.viewport_out_h),
+        vp_out,
+    )?;
+    pb.push_one(
+        head_base + methods::EVO_HEAD_SET_VIEWPORT_SIZE_OUT_MAX,
+        vp_out,
     )?;
     pb.push_one(methods::EVO_CORE_UPDATE, m.update_flags)?;
     Ok(pb.byte_offset())
@@ -480,14 +488,15 @@ pub fn move_evo_cursor_pio(
 }
 
 /// Programs an EVO `NV9571_DISP_SF_USER` HDMI AVI InfoFrame for `head` (`0..4`), matching
-/// `[O]` GP104 Head 3 (`0x690c00`: disable -> write `SUBPACK0_LOW`/`HIGH`/`SUBPACK1_LOW`
-/// -> zero `SUBPACK1_HIGH`/`SUBPACK2_LOW` -> enable).
+/// `cl9571.h` and `[O]` GP104 Head 3 (`0x690c00`: disable -> write `HEADER` (+0x08),
+/// `SUBPACK0_LOW` (+0x0c), `SUBPACK0_HIGH` (+0x10) -> zero `SUBPACK1_LOW`/`HIGH` (+0x14/+0x18)
+/// -> enable).
 pub fn write_evo_hdmi_avi_infoframe(
     io: &mut impl RegisterIo,
     head: u32,
+    header: u32,
     subpack0_low: u32,
     subpack0_high: u32,
-    subpack1_low: u32,
 ) -> Result<(), NvStatus> {
     if head >= EVO_MAX_HEADS {
         return Err(status::INVALID_ARGUMENT);
@@ -501,6 +510,7 @@ pub fn write_evo_hdmi_avi_infoframe(
         base + irq_regs::SF_HDMI_AVI_INFOFRAME_CTRL,
         ctrl & !irq_regs::SF_HDMI_AVI_INFOFRAME_CTRL_ENABLE,
     )?;
+    io.write32(base + irq_regs::SF_HDMI_AVI_INFOFRAME_HEADER, header)?;
     io.write32(
         base + irq_regs::SF_HDMI_AVI_INFOFRAME_SUBPACK0_LOW,
         subpack0_low,
@@ -509,12 +519,8 @@ pub fn write_evo_hdmi_avi_infoframe(
         base + irq_regs::SF_HDMI_AVI_INFOFRAME_SUBPACK0_HIGH,
         subpack0_high,
     )?;
-    io.write32(
-        base + irq_regs::SF_HDMI_AVI_INFOFRAME_SUBPACK1_LOW,
-        subpack1_low,
-    )?;
+    io.write32(base + irq_regs::SF_HDMI_AVI_INFOFRAME_SUBPACK1_LOW, 0)?;
     io.write32(base + irq_regs::SF_HDMI_AVI_INFOFRAME_SUBPACK1_HIGH, 0)?;
-    io.write32(base + irq_regs::SF_HDMI_AVI_INFOFRAME_SUBPACK2_LOW, 0)?;
     io.write32(
         base + irq_regs::SF_HDMI_AVI_INFOFRAME_CTRL,
         ctrl | irq_regs::SF_HDMI_AVI_INFOFRAME_CTRL_ENABLE,
@@ -660,10 +666,16 @@ mod tests {
             }),
             update_flags: 0,
         };
+        assert_eq!(evo_sor_set_control_off(0), Some(0x0200));
+        assert_eq!(evo_sor_set_control_off(1), Some(0x0220));
+        assert_eq!(evo_sor_set_control_off(2), Some(0x0240));
+        assert_eq!(evo_sor_set_control_off(3), Some(0x0260));
+        assert_eq!(evo_sor_set_control_off(4), None);
+
         let mut storage = [0u32; 64];
         let mut pb = PushBuf::new(&mut storage);
         let put = encode_evo_core_modeset(&mut pb, &modeset).unwrap();
-        assert_eq!(put, 40 * 4);
+        assert_eq!(put, 42 * 4);
         let w = pb.written();
         assert_eq!(w[0..2], [inc_method_hdr(0x0200, 1), 0x0000_0108]);
         assert_eq!(w[2..4], [inc_method_hdr(0x0d04, 1), 0x0000_0140]);
@@ -682,12 +694,13 @@ mod tests {
         assert_eq!(w[28..30], [inc_method_hdr(0x0d6c, 1), 0x0000_1e00]);
         assert_eq!(w[30..32], [inc_method_hdr(0x0d70, 1), 0x0000_cf00]);
         assert_eq!(w[32..34], [inc_method_hdr(0x0db8, 1), 0x0438_0780]);
-        assert_eq!(w[34..36], [inc_method_hdr(0x0dc4, 1), 0x0438_0780]);
-        assert_eq!(w[36..38], [inc_method_hdr(0x0dc8, 1), 0x0438_0780]);
-        assert_eq!(w[38..40], [inc_method_hdr(0x0080, 1), 0x0000_0000]);
+        assert_eq!(w[34..36], [inc_method_hdr(0x0dc0, 1), 0x0438_0780]);
+        assert_eq!(w[36..38], [inc_method_hdr(0x0dc4, 1), 0x0438_0780]);
+        assert_eq!(w[38..40], [inc_method_hdr(0x0dc8, 1), 0x0438_0780]);
+        assert_eq!(w[40..42], [inc_method_hdr(0x0080, 1), 0x0000_0000]);
 
         // Undersized buffer fails atomically without writing any dwords.
-        let mut tiny = [0xaaaa_aaaau32; 39];
+        let mut tiny = [0xaaaa_aaaau32; 41];
         let mut pb_tiny = PushBuf::new(&mut tiny);
         assert_eq!(
             encode_evo_core_modeset(&mut pb_tiny, &modeset),
