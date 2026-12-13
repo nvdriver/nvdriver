@@ -1,8 +1,8 @@
 {
-  "passed": true,
-  "stock_modeset_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia-modeset.ko",
-  "stock_drm_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia-drm.ko",
-  "stock_nvidia_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia.ko",
+  "passed": false,
+  "stock_modeset_ko": "/lib/modules/7.3.0-11-generic/updates/dkms/nvidia-modeset.ko",
+  "stock_drm_ko": "/lib/modules/7.3.0-11-generic/updates/dkms/nvidia-drm.ko",
+  "stock_nvidia_ko": "/lib/modules/7.3.0-11-generic/updates/dkms/nvidia.ko",
   "required_from_nvidia": [
     "nvidia_get_rm_ops"
   ],
@@ -18,24 +18,30 @@
   ],
   "required_symbol_count": 1,
   "bridge_exported_count": 1,
-  "exact_crc_match_count": 1,
+  "exact_crc_match_count": 0,
   "rust_ffi_backing_count": 8,
   "symbol_crcs": {
     "nvidia_get_rm_ops": {
-      "stock": "0xfb08ecf0",
-      "bridge": "0xfb08ecf0"
+      "stock": "0x076341e1",
+      "bridge": "0x3f7d91db"
     }
   },
   "checks": {
     "stock_required_nvidia_symbol_count_nonzero": true,
     "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": true,
-    "all_stock_modeset_drm_modversions_crcs_match": true,
+    "all_stock_modeset_drm_modversions_crcs_match": false,
     "all_bridge_rust_ffi_handlers_linked_and_exported": true,
     "bridge_to_nvidia_rs_modversions_crcs_match": true,
     "no_direct_nvidia_get_rm_ops_collision_in_nvidia_rs": true
   },
   "missing_bridge_exports": [],
-  "crc_mismatches": [],
+  "crc_mismatches": [
+    {
+      "symbol": "nvidia_get_rm_ops",
+      "stock_crc": "0x076341e1",
+      "bridge_crc": "0x3f7d91db"
+    }
+  ],
   "missing_rust_defs": [],
   "missing_nv_rs_exports": [],
   "bridge_to_nv_rs_crc_mismatches": [],
