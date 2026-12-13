@@ -36,3 +36,6 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
+
+# Agent runtime session id written into the repository root.
+sessid
