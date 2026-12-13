@@ -429,6 +429,27 @@ mod tests {
     }
 
     #[test]
+    fn split_rolls_back_when_the_tree_is_full() {
+        // Two slots, both taken: the upper half of the split has nowhere to go, so the split has to
+        // put the lower half back together rather than leave it truncated.
+        let mut tree = RangeTree::<2>::new();
+        let lower = tree.add(0, 9).unwrap();
+        let blocker = tree.add(20, 29).unwrap();
+        assert_eq!(tree.split(lower, 5), Err(AddError::Full));
+        check(&tree);
+        assert_eq!((tree.start(lower), tree.end(lower)), (0, 9));
+        assert_eq!(tree.find(9), Some(lower));
+        assert_eq!(tree.len(), 2);
+        // With a slot free the same split goes through.
+        tree.remove(blocker);
+        let upper = tree.split(lower, 5).unwrap();
+        check(&tree);
+        assert_eq!((tree.start(lower), tree.end(lower)), (0, 4));
+        assert_eq!((tree.start(upper), tree.end(upper)), (5, 9));
+        assert_eq!(tree.find(9), Some(upper));
+    }
+
+    #[test]
     fn shrink_updates_both_bounds() {
         let mut tree = RangeTree::<4>::new();
         let node = tree.add(1000, 2000).unwrap();
