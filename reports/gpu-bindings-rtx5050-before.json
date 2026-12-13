@@ -1,0 +1,8 @@
+{
+  "action": "status",
+  "kernel": "7.3.0-11-generic",
+  "replacement_loaded_before": false,
+  "bindings": {
+    "0000:7a:00.0": "nvidia"
+  }
+}
