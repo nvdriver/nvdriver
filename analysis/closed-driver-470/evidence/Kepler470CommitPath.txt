@@ -199,7 +199,26 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   Nouveau writes the full upper word; the proprietary body's
   explicit 0xff high-word mask is read from the 470 binary.
 
-=== 6. what this establishes ===
+=== 6. the RM-control entry into the commit handler ===
+  The generic class handlers recovered by the control-id,
+  subcommand-10 and chip-HAL slot-+0x5e8 instruction patterns are:
+    _nv009899rm
+    _nv023716rm
+    _nv023790rm
+    _nv024620rm
+    _nv024958rm
+    _nv025107rm
+    _nv025133rm
+
+  Each forms a GRAPHICS control identifier by ORing
+  0xd334df00 into an engine-specific value, passes subcommand 10,
+  and calls chip-HAL slot +0x5e8.  For Kepler
+  that slot contains _nv020303rm, the body carrying the
+  diagnostic name fifoCommitEngineContext_GK104.  This is the
+  relevant control entry and handler; the full 470 RM-control
+  catalogue remains a separate, larger recovery.
+
+=== 7. what this establishes ===
   The relocation-only call graph cannot resolve the indirect
   calls: their relocations name an x86-64 thunk, not the HAL
   body.  The relocation-only graph therefore does not establish that the path performs no MMIO.

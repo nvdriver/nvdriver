@@ -309,6 +309,8 @@ def main(argv=None):
                      "The owner chain is now exact",
                      "For GRAPHICS descriptor 0xd334df00",
                      "There is therefore no direct context-pointer MMIO store",
+                     "The relevant RM-control entry is also recovered",
+                     "_nv009899rm",
                      "This recovered sub-operation does not make"):
         if expected not in bodies:
             failures.append(f"the scheduler-body evidence is missing: {expected}")
@@ -342,6 +344,9 @@ def main(argv=None):
                      "low  = (va & 0xfffff000) | 0x4",
                      "no direct BAR2/RAMIN/RAMFC MMIO store",
                      "_nv020876rm: xor eax,eax; ret",
+                     "the RM-control entry into the commit handler",
+                     "_nv009899rm",
+                     "passes subcommand 10",
                      "RAMIN/RAMFC register sequence"):
         if expected not in commit:
             failures.append(f"the commit-path evidence is missing: {expected}")

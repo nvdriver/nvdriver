@@ -668,6 +668,14 @@ and the binding:
 6. The final slot-`0xd40` hook is `_nv020876rm` for Kepler: `xor eax,eax;
    ret`.  It performs no register write.  The non-stub `_nv020875rm`, which
    sets the newer RAMIN target bits, belongs to another constructor branch.
+7. The relevant RM-control entry is recovered as well.  Seven generic class
+   handlers (`_nv009899rm`, `_nv023716rm`, `_nv023790rm`, `_nv024620rm`,
+   `_nv024958rm`, `_nv025107rm`, `_nv025133rm`) form a GRAPHICS control
+   identifier by ORing `0xd334df00` into an engine-specific value, pass
+   subcommand `10`, and call chip-HAL slot `0x5e8`.  For Kepler that slot
+   contains `_nv020303rm`, the body carrying the diagnostic name
+   `fifoCommitEngineContext_GK104`.  The full 470 RM-control catalogue is
+   still a separate, larger recovery.
 
 So Kepler's GRAPHICS context-pointer pair is written to **mapped
 channel-instance memory**, not to BAR2/RAMIN/RAMFC registers.  Nouveau

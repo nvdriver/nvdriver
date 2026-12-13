@@ -71,6 +71,8 @@ OFFSET_MAP = "_nv020226rm"
 OFFSET_MAP_WITH_SEC = "_nv020227rm"
 POINTER_ENCODER = "_nv020225rm"
 KEPLER_D40_BODY = "_nv020876rm"
+GRAPHICS_COMMIT_SLOT = 0x5e8
+GRAPHICS_COMMIT_BODY = "_nv020303rm"
 
 
 def disassemble(module, symbol):
@@ -197,6 +199,33 @@ def stores_by_constructor(elf):
     return out
 
 
+def graphics_commit_handlers(elf):
+    """Class handlers that enter the GRAPHICS commit slot.
+
+    The 470 forms the GRAPHICS control identifier by ORing 0xd334df00 into
+    an engine-specific value, passes subcommand 10, and calls chip-HAL slot
+    +0x5e8.  These three instruction patterns are distinctive in this
+    module and avoid treating every use of the +0x5e8 displacement as an
+    engine-context call.
+    """
+    text = elf.section(".text")
+    data = elf.data[text[4]:text[4] + text[5]]
+    base = text[3]
+    control_ids = (
+        bytes.fromhex("81c900df34d3"),  # or $0xd334df00,%ecx
+        bytes.fromhex("b900df34d3"),    # mov $0xd334df00,%ecx
+    )
+    subcommand_10 = bytes.fromhex("41b80a000000")  # mov $0xa,%r8d
+    commit_slot = bytes.fromhex("e8050000")          # +0x5e8 displacement
+    handlers = []
+    for start, size, name in elf.functions():
+        body = data[start - base:start - base + size]
+        if (any(pattern in body for pattern in control_ids)
+                and subcommand_10 in body and commit_slot in body):
+            handlers.append(name)
+    return sorted(handlers)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("module", help="the built 470 nvidia.ko")
@@ -210,6 +239,7 @@ def main(argv=None):
     direct = direct_calls(elf, TARGET)
     indirect = indirect_calls(lines)
     stores = stores_by_constructor(elf)
+    graphics_handlers = graphics_commit_handlers(elf)
 
     device_self = disassemble(args.module, DEVICE_SELF_INITIALIZER)
     device_slot = disassemble(args.module, DEVICE_SLOT_GETTER)
@@ -376,6 +406,10 @@ def main(argv=None):
         raise SystemExit("the chip-HAL slot +0x888 offset maps were not recovered")
     if KEPLER_D40_BODY not in stores.get(("_nv003105rm", 0xd40), set()):
         raise SystemExit("the Kepler slot-0xd40 body was not recovered")
+    if not graphics_handlers:
+        raise SystemExit("the GRAPHICS commit control handlers were not recovered")
+    if stores.get(("_nv003106rm", GRAPHICS_COMMIT_SLOT)) != {GRAPHICS_COMMIT_BODY}:
+        raise SystemExit("the Kepler GRAPHICS commit-slot body was not recovered")
 
     slots = sorted({load[0] for _, _, load in indirect if load is not None})
     thunks = sum(count for name, count in direct.items()
@@ -500,7 +534,21 @@ def main(argv=None):
     out.append("  Nouveau writes the full upper word; the proprietary body's")
     out.append("  explicit 0xff high-word mask is read from the 470 binary.")
     out.append("")
-    out.append("=== 6. what this establishes ===")
+    out.append("=== 6. the RM-control entry into the commit handler ===")
+    out.append("  The generic class handlers recovered by the control-id,")
+    out.append("  subcommand-10 and chip-HAL slot-+0x5e8 instruction patterns are:")
+    for handler in graphics_handlers:
+        out.append(f"    {handler}")
+    out.append("")
+    out.append("  Each forms a GRAPHICS control identifier by ORing")
+    out.append("  0xd334df00 into an engine-specific value, passes subcommand 10,")
+    out.append(f"  and calls chip-HAL slot +0x{GRAPHICS_COMMIT_SLOT:03x}.  For Kepler")
+    out.append(f"  that slot contains {GRAPHICS_COMMIT_BODY}, the body carrying the")
+    out.append("  diagnostic name fifoCommitEngineContext_GK104.  This is the")
+    out.append("  relevant control entry and handler; the full 470 RM-control")
+    out.append("  catalogue remains a separate, larger recovery.")
+    out.append("")
+    out.append("=== 7. what this establishes ===")
     out.append("  The relocation-only call graph cannot resolve the indirect")
     out.append("  calls: their relocations name an x86-64 thunk, not the HAL")
     out.append(

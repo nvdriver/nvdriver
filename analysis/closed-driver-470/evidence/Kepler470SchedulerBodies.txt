@@ -204,6 +204,15 @@ different objects.  The resolved chip-HAL helpers include:
   slot 0x890  _nv020225rm  encodes the context virtual address
   slot 0xd40  _nv020876rm  Kepler's zero/no-op final hook
 
+The relevant RM-control entry is also recovered.  Seven generic class
+handlers form a GRAPHICS control identifier by ORing 0xd334df00 into an
+engine-specific value, pass subcommand 10, and call chip-HAL slot +0x5e8:
+_nv009899rm, _nv023716rm, _nv023790rm, _nv024620rm, _nv024958rm,
+_nv025107rm and _nv025133rm.  For Kepler, slot +0x5e8 contains
+_nv020303rm, the body carrying the diagnostic name
+fifoCommitEngineContext_GK104.  The full 470 RM-control catalogue remains
+separate and larger.
+
 The owner chain is now exact.  `_nv002882rm` makes device +0xa0 point back
 to the device.  Device-table slot +0x338 is `_nv023017rm`, installed by
 `_nv003116rm`; it returns `*(device + 0x21b0)` (with an exceptional fallback
