@@ -89,9 +89,10 @@ pub(super) fn verify_clock_state(
     state: &ClockState,
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102)?;
-    for (actual, expected) in observed.words.iter().zip(&state.words) {
+    for (index, (actual, expected)) in observed.words.iter().zip(&state.words).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
-        if unsafe { core::ptr::read_volatile(actual) } != *expected {
+        let actual = unsafe { core::ptr::read_volatile(actual) };
+        if !gp107_clock_fll::clock_snapshot_word_matches(index, actual, *expected) {
             return Err(INVALID_STATE);
         }
     }
