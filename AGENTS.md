@@ -194,11 +194,15 @@ agent's own model, so it needs no separate LLM endpoint or API key.
 
 1. `ocr delegate preview --format json` for the review mode and the `reviewable_files` list.
    Account for every entry: each file is reviewed or marked skipped with a concrete reason, so
-   `coverage_rate` is complete. Never drop a file silently.
-2. `ocr delegate rule --format json <paths...>` for the rules that apply to those files, then
-   read each diff with `git --no-pager diff --no-ext-diff --no-textconv --no-color` (workspace
-   mode), `git --no-pager show` (commit mode), or the `merge_base..to` range from `preview`.
-   Untracked files are read directly.
+   `coverage_rate` is complete. Never drop a file silently. Before a push or PR, select the
+   outgoing range explicitly (`ocr delegate preview --from <target-branch> --format json`);
+   workspace mode selects uncommitted changes, not the commits being pushed.
+2. `ocr delegate rule --format json <paths...>` for the rules that apply to those files, and
+   pass it the same range `preview` selected. Read each diff over that range with
+   `git --no-pager diff --no-ext-diff --no-textconv --no-color <merge_base>..<to>`, or with
+   `git --no-pager show` (commit mode), or with both `git --no-pager diff --no-ext-diff
+   --no-textconv --no-color HEAD -- <path>` and its `--cached` twin (workspace mode). Untracked
+   files are read directly.
 3. Fix every Critical and High finding before committing. Fix Medium findings too, or say in
    the commit/PR text why they are left. Report Low findings only when they are clearly worth
    acting on.

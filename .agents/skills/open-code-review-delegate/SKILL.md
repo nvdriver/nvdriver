@@ -69,6 +69,11 @@ The diff commands disable external diff programs, text conversion, and color to 
 git --no-pager diff --no-ext-diff --no-textconv --no-color <merge_base>..<to> -- "<path>"
 ```
 
+A single-path filter can make a rename look like a whole-file addition and hide the old
+contents. If preview reports a path as renamed, pass both sides (`-- "<old-path>" "<new-path>"`)
+so the diff carries the removal as well. `git diff` detects renames by default; keep
+`--find-renames` explicit when a command elsewhere in the run disables it.
+
 **Commit mode**:
 ```bash
 git --no-pager show --no-ext-diff --no-textconv --no-color <commit> -- "<path>"
@@ -78,9 +83,16 @@ git --no-pager show --no-ext-diff --no-textconv --no-color <commit> -- "<path>"
 ```bash
 # Tracked files
 git --no-pager diff --no-ext-diff --no-textconv --no-color HEAD -- "<path>"
+# Staged content: what a commit will contain, which can differ from the worktree
+# when a file is partially staged
+git --no-pager diff --cached --no-ext-diff --no-textconv --no-color HEAD -- "<path>"
 # New untracked files — read directly (entire file is new code)
 cat "<path>"
 ```
+
+Review both sides of a partially staged file: the index is what gets committed, so a finding
+that exists only there is still committed even when the worktree looks correct. Read the
+staged diff and the worktree diff, and report the two separately when they disagree.
 
 To read context:
 
@@ -113,7 +125,7 @@ For large changes, review in bounded batches grouped by shared rules and diff si
 
 While reading each diff, ask which existing caller or user workflow, if any, behaves differently. Reuse the same evidence; follow a caller, contract, or test only when it helps establish a concrete before/after scenario. Compare the sides selected in Step 3 (the new side in workspace mode is the live working tree). Assess behavior changes as you review the diff. Do not run `ocr review --analysis` or pass `--analysis` to `ocr delegate`.
 
-A removed interface may matter even when there are no new lines to review. If preview excludes a file solely as `deleted`, use its old side as context when needed, without counting it as reviewed. Respect all other exclusions when following evidence.
+A removed interface matters even when there are no new lines to review. A file preview excludes solely as `deleted` is a change to review, not context: read its old side (`git --no-pager show <merge_base>:<path>`), assess the removal and every affected caller, and report findings like any other file. Keep it out of `coverage_rate`, which counts only `reviewable_files`, and state in the report how many such deletions you assessed. Respect all other exclusions when following evidence.
 
 ### Step 5: Format Output
 

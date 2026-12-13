@@ -233,4 +233,6 @@ sudo update-initramfs -u -k all
 ```
 
 Remove that line (and the blacklist entry) before any retest after a BIOS
-reflash or a replacement part.
+reflash or a replacement part, then rebuild the initramfs
+(`sudo update-initramfs -u -k all`). The earlier rule is embedded in the
+initramfs, so deleting the file alone leaves it in force.
