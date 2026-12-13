@@ -22708,6 +22708,60 @@ mod pr10_tests {
             ]
         );
 
+        // Second client on the same GP104 cannot steal live EVO channel slots (STATE_IN_USE),
+        // can allocate an unowned slot (Base 1), and can take Base 0 once Client 1 frees it.
+        let who2 = caller(2, true, 0b11111);
+        let cl2 = root(&mut node, &who2);
+        let mut dev0_p2 = device_block(cl2);
+        dev0_p2[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, dev0_2) = alloc_for_client(&mut node, &who2, cl2, cl2, CLASS_DEVICE, &dev0_p2);
+        assert_eq!(st, status::OK.0);
+        let (st, h_disp_2) = alloc_for_client(&mut node, &who2, cl2, dev0_2, 0x9870, &[]);
+        assert_eq!(st, status::OK.0);
+        let alloc_inst2 = |node: &mut Node, class: u32, inst: u32| -> (u32, u32) {
+            let mut p = [0u8; 40];
+            p[0..4].copy_from_slice(&inst.to_le_bytes());
+            alloc_for_client(node, &who2, cl2, h_disp_2, class, &p)
+        };
+        assert_eq!(alloc_inst2(&mut node, 0x987d, 0).0, status::STATE_IN_USE.0);
+        assert_eq!(alloc_inst2(&mut node, 0x927c, 0).0, status::STATE_IN_USE.0);
+        let (st, h_base1_2) = alloc_inst2(&mut node, 0x927c, 1);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl2, h_base1_2).map(|m| m.backing),
+            Some(Backing::Register {
+                offset: 0x64_2000,
+                bytes: 0x1000,
+                ..
+            })
+        ));
+        let mut free_req = [0u8; 16];
+        free_req[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_req[4..8].copy_from_slice(&h_disp.to_le_bytes());
+        free_req[8..12].copy_from_slice(&h_base0.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                who,
+                escape::RM_FREE,
+                &mut free_req,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        let (st, h_base0_2) = alloc_inst2(&mut node, 0x927c, 0);
+        assert_eq!(st, status::OK.0);
+        assert!(matches!(
+            node.classes.memory.find(cl2, h_base0_2).map(|m| m.backing),
+            Some(Backing::Register {
+                offset: 0x64_1000,
+                bytes: 0x1000,
+                ..
+            })
+        ));
+
         // 2. Maxwell1 GM107 (device 1): EVO v02_01 BAR0 offsets and NV_ERR_GENERIC on inst >= 4.
         let mut dev1_p = device_block(cl);
         dev1_p[0..4].copy_from_slice(&1u32.to_le_bytes());

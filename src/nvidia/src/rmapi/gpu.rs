@@ -10103,14 +10103,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 });
                 let st = match area {
-                    Ok(a) if a.size != 0 => self.register_window(
-                        object,
-                        u64::from(a.offset),
-                        u64::from(a.size),
-                        false,
-                        false,
-                        false,
-                    ),
+                    Ok(a) if a.size != 0 => {
+                        let off = u64::from(a.offset);
+                        let sz = u64::from(a.size);
+                        if is_evo
+                            && !is_gsp
+                            && self.classes.memory.has_register_window(d.gpu_id, off, sz)
+                        {
+                            return status::STATE_IN_USE;
+                        }
+                        self.register_window(object, off, sz, false, false, false)
+                    }
                     Ok(_) | Err(_) if is_gsp => self.child(object, Kind::BinaryApi),
                     Ok(_) => return status::INVALID_ARGUMENT,
                     Err(code) => return NvStatus(code),
