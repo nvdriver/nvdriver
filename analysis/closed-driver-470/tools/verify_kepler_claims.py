@@ -306,11 +306,14 @@ def main(argv=None):
     for expected in ("reachability correction: indirect calls make the old result invalid",
                      "22 such calls",
                      "The old direct-only graph is retained only as a statement about direct",
-                     "The exact MMIO sequence and the object that owns it are not yet recovered"):
+                     "The owner chain is now exact",
+                     "For GRAPHICS descriptor 0xd334df00",
+                     "There is therefore no direct context-pointer MMIO store",
+                     "This recovered sub-operation does not make"):
         if expected not in bodies:
             failures.append(f"the scheduler-body evidence is missing: {expected}")
     if not failures:
-        print("ok  scheduler       direct-only reachability withdrawn; indirect calls recorded")
+        print("ok  scheduler       direct-only reachability withdrawn; exact GRAPHICS binding recorded")
 
     # 9d. The class discovery loop: how the 470 picks a chip's class.
     discovery = read("Kepler470ClassDiscovery.txt")
@@ -332,13 +335,18 @@ def main(argv=None):
                      "0x040 0x108 0x110 0x120 0x2b8 0x2c0 0x2e8 0x338 0x3e8 0x410",
                      "0x440 0x7f8 0x888 0x890 0xcb8 0xcc0 0xd40 0xd98 0xec0",
                      "does not establish that the path performs no MMIO",
-                     "_nv020876rm is a stub",
-                     "does not issue the newer RAMIN target update",
-                     "sequence and its owning object remain unresolved"):
+                     "the owning objects are resolved",
+                     "_nv023017rm",
+                     "device +0x21b0",
+                     "the exact GRAPHICS context binding",
+                     "low  = (va & 0xfffff000) | 0x4",
+                     "no direct BAR2/RAMIN/RAMFC MMIO store",
+                     "_nv020876rm: xor eax,eax; ret",
+                     "RAMIN/RAMFC register sequence"):
         if expected not in commit:
             failures.append(f"the commit-path evidence is missing: {expected}")
     if not failures:
-        print("ok  commit path     22 indirect calls and 19 displacements recorded")
+        print("ok  commit path     owners and exact GRAPHICS binding recorded")
 
     # 10. The plan: the memory domain's decision is the first the evidence
     #     supports, and the upstream checker must accept the plan.

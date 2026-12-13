@@ -15,7 +15,8 @@ immediately before the call.  A function that reads `0x100c80`
 But Kepler's scheduler bodies do not use that path.  They read and write the
 device's **software state** -- the per-GPU block and the channel's fields --
 and compare a per-device field against an architecture value before acting.
-The hardware programming happens later, when the context is committed.
+The later context commit is a separate path; its resolved owners and exact
+GRAPHICS binding are recorded by `commit_path.py`.
 
 This script therefore reports, for a named body:
 
@@ -24,8 +25,9 @@ This script therefore reports, for a named body:
     architecture or feature check appears;
   * the functions it calls.
 
-What it does **not** establish is the register sequence: that needs the
-callee decomposition, which is not done here.
+What it does **not** establish is the context-binding sequence.  That needs
+the indirect callee decomposition in `commit_path.py`; this script only
+describes the named setter bodies.
 
 Usage:
     hal_body_registers.py <nvidia.ko> <body> [<body> ...]
@@ -102,16 +104,17 @@ def main(argv=None):
     out.append("  into an argument register immediately before the call.  Kepler's")
     out.append("  scheduler bodies do not use that path: they read and write the")
     out.append("  device's software state and compare a per-device field against")
-    out.append("  an architecture value before acting.  The hardware programming")
-    out.append("  happens later, when the context is committed.")
+    out.append("  an architecture value before acting.  The later context commit")
+    out.append("  is a separate path; its resolved owners and exact GRAPHICS")
+    out.append("  binding are recorded by commit_path.py.")
     out.append("")
     out.append("  What this establishes, and what it does not:")
     out.append("")
     out.append("  * It establishes which state the body touches and which")
     out.append("    architecture value it checks against.")
-    out.append("  * It does **not** establish the register sequence.  That needs")
-    out.append("    the callee decomposition, which is the next step and is not")
-    out.append("    done here.")
+    out.append("  * It does **not** establish the context-binding sequence.  That")
+    out.append("    needs the indirect callee decomposition in commit_path.py;")
+    out.append("    this script only describes the named setter bodies.")
     out.append("")
 
     for name in args.bodies:

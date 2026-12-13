@@ -248,21 +248,30 @@ DOMAIN_EVIDENCE = {
         "per-chip and the implementation has to be written against the 470's "
         "bodies. The 580's HAL slot numbering cannot be carried over: the "
         "470's slots 0x160 and 0x168 are RM-control-message senders where the "
-        "580 has the PRI-FIFO wait and trigger. The exact register sequence "
-        "is not yet recovered. A direct-only relocation graph cannot answer "
-        "that question because the 470 compiles function-pointer calls "
-        "through x86-64 indirect thunks; the commit body alone has 22 such "
-        "calls at 19 displacements. The complete call-site extraction is in "
-        "the commit-path evidence. Kepler's slot-0xd40 body is the no-op "
-        "variant _nv020876rm, so the newer _nv020875rm RAMIN target update "
-        "is ruled out, but the path Kepler actually uses is not yet "
-        "identified. Until the indirect targets and their "
-        "owning objects are resolved, Maxwell1's register path cannot be "
-        "claimed reusable for Kepler and no partial admission path is "
+        "580 has the PRI-FIFO wait and trigger. The exact GRAPHICS context "
+        "binding is now recovered as well. Device +0xa0 is the device self "
+        "pointer; device slot +0x338 (_nv023017rm) returns the embedded "
+        "device-control block held in *(device + 0x21b0), whose +0x170 is "
+        "the chip HAL. GRAPHICS descriptor 0xd334df00 maps through Kepler's "
+        "chip-HAL slot +0x888 body (_nv020226rm) to instance offsets "
+        "0x210/0x214; slot +0x890 encodes the context VA as "
+        "low=(va & 0xfffff000)|4 and high=(va>>32)&0xff; and the commit body "
+        "stores low then high into the CPU mapping of the channel-instance "
+        "allocation. Kepler's final slot +0xd40 body is _nv020876rm, a "
+        "zero/no-op stub. Thus the context-pointer pair has no direct "
+        "BAR2/RAMIN/RAMFC MMIO store; that conclusion is bounded to the pair "
+        "and final hook, not to the whole commit body. Nouveau independently "
+        "corroborates the same channel-instance offsets and address|4 tag. "
+        "The port must "
+        "therefore write mapped instance memory rather than reuse "
+        "Maxwell1's RAMIN/RAMFC register sequence. This recovered "
+        "sub-operation does not complete the rest of the scheduler, so the "
+        "decision remains changed and no partial admission path is "
         "justified.",
         [
             "analysis/closed-driver-470/evidence/Kepler470HalBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470HalLayout.txt",
+            "analysis/closed-driver-470/evidence/Kepler470SchedulerBodies.txt",
             "analysis/closed-driver-470/evidence/Kepler470CommitPath.txt",
         ],
     ),

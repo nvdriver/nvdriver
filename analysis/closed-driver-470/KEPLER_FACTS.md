@@ -1,6 +1,7 @@
 # Kepler bring-up: derived facts from the 470 oracle
 
-Date: 2026-12-10 (class-ID table extended 2026-12-11)
+Date: 2026-12-10 (class-ID table extended 2026-12-11; GRAPHICS context
+binding recovered 2026-12-13)
 Oracle: NVIDIA 470.256.02 `nvidia.ko` (kernel) and `nvidia-uvm.ko` (UVM), both
 from the target host, both unstripped.
 Card: GeForce GTX 770, GK104 (`10de:1184`), 2 GiB.
@@ -626,23 +627,59 @@ shares an implementation for them and each installs its own.  That is the
 quantitative reason a Kepler scheduler is not Maxwell1's scheduler with
 different values.
 
-**The exact MMIO sequence is not yet recovered.**  The setter bodies
-manipulate channel software state, but the commit body
+**The exact GRAPHICS context binding is now recovered, and it is not a
+direct MMIO sequence.**  The setter bodies manipulate channel software
+state, while the later commit body
 `fifoCommitEngineContext_GK104` (`_nv020303rm`) makes 22 calls through
 function pointers.  The 470 compiles those calls to x86-64 indirect thunks,
 so a relocation-only graph stops before the HAL target.  An earlier
 direct-only graph reported that the scheduler did not reach the register
-dispatcher; that was an unsound absence claim and is withdrawn.  The commit
-body calls through at least two different base objects, so an offset alone
-cannot be mapped to a body without the object's identity.  One candidate is
-now ruled out: the constructor branch that installs the named GK104 bus body
-also installs `_nv020876rm` at slot `0xd40`, and that body is a no-op stub.
-The non-stub `_nv020875rm`, which sets the newer RAMIN target bits and calls
-the write path, belongs to another branch.  Kepler therefore does not use
-that slot-`0xd40` RAMIN update in the commit path.  The exact sequence it
-does use, and whether Maxwell1's register path can be reused, remain open
-(`evidence/Kepler470SchedulerBodies.txt`,
-`evidence/Kepler470CommitPath.txt`).
+dispatcher; that was an unsound absence claim and is withdrawn.  REA and the
+instruction-stream checks in `tools/commit_path.py` now resolve the owners
+and the binding:
+
+1. `_nv002882rm` stores the device pointer in the device's own `+0xa0`
+   field.  Device-table slot `+0x338` is `_nv023017rm`, installed by
+   `_nv003116rm`; it returns `*(device + 0x21b0)`.  Its exceptional
+   fallback uses the canonical device's `+0x21b0` field when this device is
+   not canonical and device `+0xac0` is clear.
+2. `_nv015167rm` makes `*(device + 0x21b0)` point to the embedded
+   device-control block at device `+0x2130`, and stores the chip-HAL
+   pointer at control `+0x170`.  The chip HAL is the `0x1218`-byte object
+   constructed by `_nv003584rm`, which stores its own pointer at HAL
+   `+0x170`.
+3. Chip-HAL slot `+0x7f8` (`_nv020410rm`) selects the per-device
+   engine-context state, and `_nv029593rm` maps its backing instance
+   memory.
+4. For Kepler, chip-HAL slot `+0x888` is `_nv020226rm`.  The SEC-capable
+   `_nv020227rm` variant handles `0x28c40800` itself and delegates
+   GRAPHICS to `_nv020226rm`, so both give the same GRAPHICS result.
+   `_nv020226rm` maps GRAPHICS descriptor `0xd334df00` to instance
+   offsets `0x210/0x214`.  The other recovered pairs are
+   `0x28c40800 -> 0x220/0x224`, `0x793ceb00 -> 0x230/0x234`,
+   `0x793ceb01 -> 0x240/0x244`, `0x718b3d00 -> 0x250/0x254`,
+   `0x40446900 -> 0x260/0x264`, `0x70661f00..02 -> 0x270/0x274`, and
+   `0xe97b6c00 -> 0x290/0x294`.
+5. Chip-HAL slot `+0x890` (`_nv020225rm`) encodes the context VA as
+   `low = (va & 0xfffff000) | 4` and `high = (va >> 32) & 0xff`.
+   `_nv020303rm` stores low, then high, into the mapped instance at the
+   selected offsets.  If HAL `+0xf6e` is nonzero, it repeats the same pair
+   after forcing the `0xd334df00` mapping.
+6. The final slot-`0xd40` hook is `_nv020876rm` for Kepler: `xor eax,eax;
+   ret`.  It performs no register write.  The non-stub `_nv020875rm`, which
+   sets the newer RAMIN target bits, belongs to another constructor branch.
+
+So Kepler's GRAPHICS context-pointer pair is written to **mapped
+channel-instance memory**, not to BAR2/RAMIN/RAMFC registers.  Nouveau
+corroborates the ownership, offsets and tag independently:
+`gk104_ectx_bind` writes `chan->inst` at `0x210/0x214` with the context
+address ORed with `4`.  Nouveau writes the full upper word; the
+proprietary body's explicit `0xff` high-word mask is read from the 470
+binary.  The absence of a direct context-pointer MMIO store is bounded to
+that pair of words and the final `0xd40` hook; it does not claim that the
+complete commit body or all binding setup is free of MMIO.  The exact
+evidence and owner chain are in `evidence/Kepler470CommitPath.txt` and
+`evidence/Kepler470SchedulerBodies.txt`.
 
 **The 580's HAL slot numbering does not carry over.**  The repository's
 580-derived legacy HAL names two slots: `0x160` is `_nv040639rm`, which
@@ -1044,9 +1081,10 @@ per-chip directories come from `linux-firmware`, not from the installer.
     implementation)` pair onto its per-chip HAL entry point is still to be
     established: section 1.1 shows the table has 142 populated chip slots,
     and which chip code each slot stands for has not been pinned.
-- The **RM control table** for the 470 line. The project's
-  `tools/build_parity_ledger.py` reports 2,107 controls for 580; 470 will differ, and
-  the 470 module's control names are the source.
+- The **full RM control catalogue** for the 470 line. The relevant
+  GRAPHICS descriptor-to-instance-offset table is now recovered above, but
+  the project's `tools/build_parity_ledger.py` reports 2,107 controls for
+  580; 470 will differ, and the 470 module's control names are the source.
 - The **page-table interface** is no longer open: section 4.1a settles it.
   Kepler uses the same per-architecture MMU vtable as Maxwell1 -- the one the
   repository's `src/nvidia/src/uvm/mmu_v1.rs` already implements -- with

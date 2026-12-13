@@ -4,20 +4,19 @@ module: /tmp/opencode/kepler-470/nvidia.ko
   size:   42732736
 
   The 470 reaches the device's registers through a generic
-  dispatcher that takes the register offset as an argument.  Some
-  of Kepler's setter bodies manipulate software state only, but
-  the commit body makes 22 calls through function pointers.  Those
-  calls compile to x86-64 indirect thunks, so a relocation-only
-  call graph stops before the HAL body and cannot prove that the
-  path performs no MMIO.
+  dispatcher that takes the register offset as an argument.  Kepler's
+  setter bodies do not use that path: they manipulate software state
+  and compare a selected-class-table index.  The later context commit
+  is a separate path; its resolved owners and exact GRAPHICS binding
+  are recorded by tools/commit_path.py and
+  evidence/Kepler470CommitPath.txt.
 
   What this establishes, and what it does not:
 
   * It establishes which state the setter bodies touch and which
     selected-class-table index they check.
-  * It does **not** establish the register sequence.  The commit
-    body's indirect targets and their owning objects are not fully
-    resolved yet.
+  * It does not establish the context-binding sequence by itself.  The
+    indirect callee decomposition in commit_path.py does that.
 
 === _nv020248rm @ 0x3f8c60, 1122 bytes ===
   state accessed, by base register and displacement:
@@ -195,32 +194,51 @@ relocations.  It is not evidence that the scheduler performs no MMIO, and
 the earlier conclusion and plan text derived from it are withdrawn.
 
 The indirect calls are now split by base object.  In the commit body, the
-calls through `%rsi` use the FIFO HAL reached as `object->+0x170`; the calls
-through `%rdi` use a different object.  The same displacement can therefore
-denote different bodies in different objects.  The resolved FIFO-HAL
-helpers include:
+calls through `%rsi` use the chip HAL reached as
+`*(device + 0x21b0) + 0x170`; the calls through `%rdi` use a different
+object.  The same displacement can therefore denote different bodies in
+different objects.  The resolved chip-HAL helpers include:
 
   slot 0x7f8  _nv020410rm  selects an engine-context pointer from state
-  slot 0x888  _nv020226rm  maps RM control identifiers to descriptor offsets
-  slot 0x890  _nv020225rm  extracts a page-aligned address
+  slot 0x888  _nv020226rm  maps descriptors to instance-block offsets
+  slot 0x890  _nv020225rm  encodes the context virtual address
+  slot 0xd40  _nv020876rm  Kepler's zero/no-op final hook
 
-The exact MMIO sequence and the object that owns it are not yet recovered.
-The complete call-site extraction is tools/commit_path.py and
-evidence/Kepler470CommitPath.txt.
+The owner chain is now exact.  `_nv002882rm` makes device +0xa0 point back
+to the device.  Device-table slot +0x338 is `_nv023017rm`, installed by
+`_nv003116rm`; it returns `*(device + 0x21b0)` (with an exceptional fallback
+to the canonical device's field).  `_nv015167rm` makes that value point to
+the embedded device-control block at device +0x2130 and puts the chip-HAL
+pointer at control +0x170.  The chip HAL itself is the 0x1218-byte object
+built by `_nv003584rm`, which stores its own pointer at HAL +0x170.
 
-One candidate is now ruled out.  REA resolves the constructor branches: the
-branch that installs the named GK104 bus body
-`busCreateFbSegment_GK104` (`_nv013792rm`) is the same group-A branch in
-which `_nv003105rm` installs `_nv020876rm` at slot 0xd40.  That body is a
-stub -- it returns zero and performs no MMIO.  The non-stub variant
-`_nv020875rm`, which sets the newer RAMIN target bits and calls the write
-path, belongs to a different branch.  Therefore Kepler's slot-0xd40 call in
-the commit path does not issue that RAMIN update.  This narrows the search;
-it does not identify the path Kepler uses instead.
+For GRAPHICS descriptor 0xd334df00, the exact binding is now recovered:
 
-The consequence for the port is narrower than the withdrawn claim: Kepler's
-scheduler policy is per-chip and the repository needs a Kepler-specific
-implementation, but the port cannot reuse Maxwell1's register path until the
-indirect targets are resolved and the exact sequence is recovered.  No
-partial admission path is justified by the present evidence.
+  * slot 0x888 maps the descriptor to instance offsets 0x210/0x214;
+  * slot 0x890 encodes the context VA as
+    low = (va & 0xfffff000) | 4 and high = (va >> 32) & 0xff;
+  * the commit body stores low, then high, into the CPU mapping of the
+    channel-instance allocation returned by `_nv029593rm`; and
+  * Kepler's slot 0xd40 body is `_nv020876rm`, which only returns zero.
+
+There is therefore no direct context-pointer MMIO store in Kepler's
+GRAPHICS binding: the context pointer is written to mapped instance memory.
+The claim is bounded to that pair of words and the final +0xd40 hook; it does
+not say that the complete commit body or all binding setup is free of MMIO.
+Nouveau independently corroborates the same channel-instance offsets and
+`address | 4` encoding in
+`nvkm/engine/fifo/gk104.c:gk104_ectx_bind`.  Nouveau writes the full upper
+word; the proprietary body's explicit 0xff high-word mask is read from the
+470 binary.
+
+The complete call-site extraction, owner chain and instruction checks are in
+tools/commit_path.py and evidence/Kepler470CommitPath.txt.
+
+The consequence for the port is now narrower than the withdrawn claim.
+Kepler's scheduler policy is still per-chip and needs a Kepler-specific
+implementation, but the GRAPHICS binding itself is exact: the port writes
+the mapped channel-instance block and cannot substitute Maxwell1's
+RAMIN/RAMFC register sequence.  This recovered sub-operation does not make
+the rest of the Kepler scheduler complete, so it still does not justify a
+partial admission path.
 
