@@ -32,6 +32,7 @@ pub mod mmu_v3;
 pub mod objects;
 pub mod pde0_split;
 pub mod perf_heuristics;
+pub mod pte_batch;
 pub mod pushbuffer;
 pub mod r620_faults;
 pub mod r620_irq;
