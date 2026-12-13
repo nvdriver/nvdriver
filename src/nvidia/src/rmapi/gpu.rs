@@ -3288,6 +3288,19 @@ impl GpuFacts {
     pub fn is_volta(&self) -> bool {
         self.is_gv100() || self.is_gv11b()
     }
+    /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
+    /// idle P-state governor flag and live GPC clock (kHz).
+    pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32) -> u32 {
+        if low_power || (live_gpc_khz > 0 && live_gpc_khz < 555_000) {
+            8
+        } else {
+            0
+        }
+    }
+    /// Current performance state index (`0` for `P0`, `8` for `P8`) for this GPU.
+    pub fn current_pstate_index(&self) -> u32 {
+        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz)
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -12885,12 +12898,8 @@ fn perf_get_current_pstate(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return NvStatus(0x3a);
     }
-    let pstate =
-        if gpu.live_pstate_low_power || (gpu.live_gpc_khz > 0 && gpu.live_gpc_khz < 555_000) {
-            0x100 // NV2080_CTRL_PERF_PSTATES_P8
-        } else {
-            0x1 // NV2080_CTRL_PERF_PSTATES_P0
-        };
+    // NV2080_CTRL_PERF_PSTATES_P0 = 0x1, NV2080_CTRL_PERF_PSTATES_P8 = 0x100.
+    let pstate = 1u32 << gpu.current_pstate_index();
     put(params, 0, pstate);
     status::OK
 }

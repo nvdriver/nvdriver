@@ -419,6 +419,21 @@ fn sync_live_pstate_low_power(node: &mut Node) {
     }
 }
 
+/// Lock-free lookup of the latest runtime-worker P8 low-power flag for `gpu_id`, if published.
+#[cfg(not(nv_rs_edu_guest))]
+fn live_pstate_low_power_for(gpu_id: u32) -> Option<bool> {
+    use core::sync::atomic::Ordering;
+    if gpu_id == u32::MAX {
+        return None;
+    }
+    for slot in &LIVE_PSTATE_LOW_POWER_SLOTS {
+        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
+            return Some(slot.low_power.load(Ordering::Acquire));
+        }
+    }
+    None
+}
+
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (`bar1_bringup`'s
 /// initial window — 252 MiB on 256 MiB BAR1 SKUs, 2 GiB - 2 MiB on >= 2 GiB BAR1 SKUs —
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.
@@ -2455,7 +2470,8 @@ pub(crate) unsafe fn update_live_telemetry(
             v
         };
         let raw_temp = rd(0x2_0400);
-        if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
+        let bar0_ok = (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX;
+        if bar0_ok {
             let c = (raw_temp & 0x1ff) as i32;
             if (1..=125).contains(&c) {
                 f.temp_celsius = c;
@@ -2541,28 +2557,23 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         #[cfg(not(test))]
         {
-            unsafe extern "C" {
-                fn nv_rs_hwmon_update(
-                    gpu_id: u32,
-                    temp_c: u32,
-                    power_mw: u32,
-                    volt_uv: u32,
-                    gpc_mhz: u32,
-                    mem_mhz: u32,
-                    gpu_util_pct: u32,
-                    mem_util_pct: u32,
-                );
+            let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
+                Some(f.temp_celsius.max(0) as u32),
+                Some(f.live_power_mw),
+                Some(f.live_gpc_khz),
+                Some(f.live_mclk_khz),
+                Some(f.live_gpu_util_pct),
+                Some(f.live_mem_util_pct),
+            )
+            .with_volt_uv(f.live_volt_uv);
+            if bar0_ok {
+                let low_power = live_pstate_low_power_for(gpu_id).unwrap_or(f.live_pstate_low_power);
+                sample = sample.with_pstate(nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(
+                    low_power,
+                    f.live_gpc_khz,
+                ));
             }
-            nv_rs_hwmon_update(
-                gpu_id,
-                f.temp_celsius.max(0) as u32,
-                f.live_power_mw,
-                f.live_volt_uv,
-                f.live_gpc_khz / 1000,
-                f.live_mclk_khz / 1000,
-                f.live_gpu_util_pct,
-                f.live_mem_util_pct,
-            );
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
     }
 }
