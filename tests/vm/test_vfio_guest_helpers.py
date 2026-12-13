@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import gzip
 import os
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -878,6 +881,229 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 self.assertIn("non-NVIDIA device", str(ctx.exception))
                 mock_sh.assert_not_called()
+
+
+class RunQemuStreamingTimeoutTests(unittest.TestCase):
+    """run_qemu_streaming must reap the entire QEMU process tree on timeout or interrupt."""
+
+    @staticmethod
+    def _is_live_non_zombie(pid: int) -> bool:
+        info = vfio._read_proc_stat(pid)
+        return info is not None and info[0] != "Z"
+
+    def test_normal_exit_streams_and_returns_rc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            out, rc, timed_out = vfio.run_qemu_streaming(
+                ["sh", "-c", "echo out_line; echo err_line >&2; exit 3"],
+                log_out,
+                timeout=5.0,
+            )
+            self.assertFalse(timed_out)
+            self.assertEqual(rc, 3)
+            self.assertIn("out_line", out)
+            self.assertIn("err_line", out)
+            self.assertEqual(log_out.read_text(encoding="utf-8"), out)
+
+    def test_timeout_kills_process_group_and_nested_session_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            same_pg_pid_file = Path(td) / "same_pg.pid"
+            nested_sid_pid_file = Path(td) / "nested_sid.pid"
+            # Spawn two grandchildren that both ignore SIGTERM:
+            # 1) in the same process group, and
+            # 2) in a nested session via setsid (mirroring sudo `Defaults use_pty`).
+            script = (
+                "trap '' TERM; "
+                f"sh -c 'trap \"\" TERM; echo $$ > {shlex.quote(str(same_pg_pid_file))}; sleep 60' >/dev/null 2>&1 & "
+                f"setsid sh -c 'trap \"\" TERM; echo $$ > {shlex.quote(str(nested_sid_pid_file))}; sleep 60' >/dev/null 2>&1 & "
+                f"while [ ! -s {shlex.quote(str(same_pg_pid_file))} ] || [ ! -s {shlex.quote(str(nested_sid_pid_file))} ]; do :; done; "
+                "echo started; sleep 60"
+            )
+            out, rc, timed_out = vfio.run_qemu_streaming(
+                ["sh", "-c", script],
+                log_out,
+                timeout=0.6,
+                grace_seconds=0.25,
+            )
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertIn("started", out)
+            self.assertIn("started", log_out.read_text(encoding="utf-8"))
+
+            for label, pfile in (
+                ("same-pgid grandchild", same_pg_pid_file),
+                ("nested-session grandchild", nested_sid_pid_file),
+            ):
+                self.assertTrue(pfile.exists(), f"{label} pid file should be written before timeout")
+                pid = int(pfile.read_text(encoding="utf-8").strip())
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and self._is_live_non_zombie(pid):
+                    time.sleep(0.05)
+                self.assertFalse(
+                    self._is_live_non_zombie(pid),
+                    f"{label} (pid {pid}) survived timeout reap",
+                )
+
+    def test_sudo_command_uses_sudo_kill_without_pkill_and_preflights_non_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b"boot line\n")
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 424242
+            fake_proc.stdout = fake_stdout
+            # Still running after SIGTERM so escalation to SIGKILL runs, then exits on SIGKILL.
+            poll_state = {"killed": False}
+            fake_proc.poll.side_effect = lambda: 0 if poll_state["killed"] else None
+
+            kill_calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                kill_calls.append(cmd)
+                if "-KILL" in cmd:
+                    poll_state["killed"] = True
+                    os.close(w_fd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(vfio.os, "geteuid", return_value=1000),
+                mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc) as mock_popen,
+                mock.patch.object(vfio.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(
+                    vfio,
+                    "_descendant_pids",
+                    return_value=[(424243, "100"), (424244, "101")],
+                ),
+                mock.patch.object(vfio, "_still_same_live_process", return_value=True),
+            ):
+                out, rc, timed_out = vfio.run_qemu_streaming(
+                    ["sudo", "-n", "qemu-system-x86_64"],
+                    log_out,
+                    timeout=0.05,
+                    grace_seconds=0.05,
+                )
+
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertIn("boot line", out)
+            self.assertTrue(mock_popen.call_args.kwargs.get("start_new_session"))
+            # First call is preflight `sudo -n kill -0 <pid>`, then TERM and KILL using kill (never pkill).
+            self.assertEqual(kill_calls[0][:4], ["sudo", "-n", "kill", "-0"])
+            self.assertIn(["sudo", "-n", "kill", "-TERM", "--", "-424242", "424243", "424244"], kill_calls)
+            self.assertIn(["sudo", "-n", "kill", "-KILL", "--", "-424242", "424243", "424244"], kill_calls)
+            self.assertTrue(all("pkill" not in c for c in kill_calls))
+
+    def test_sudo_preflight_failure_refuses_before_spawning_qemu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            failed = subprocess.CompletedProcess(
+                ["sudo", "-n", "kill", "-0", "1"], 1, "", "sudo: a password is required"
+            )
+            with (
+                mock.patch.object(vfio.os, "geteuid", return_value=1000),
+                mock.patch.object(vfio.subprocess, "run", return_value=failed),
+                mock.patch.object(vfio.subprocess, "Popen") as mock_popen,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    vfio.run_qemu_streaming(
+                        ["sudo", "-n", "qemu-system-x86_64"],
+                        log_out,
+                        timeout=1.0,
+                    )
+            self.assertIn("sudo -n kill", str(ctx.exception))
+            mock_popen.assert_not_called()
+
+    def test_root_invocation_skips_sudo_kill_preflight_and_signals_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            os.close(w_fd)
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 515151
+            fake_proc.stdout = fake_stdout
+            fake_proc.poll.return_value = 0
+            fake_proc.wait.return_value = 0
+
+            with (
+                mock.patch.object(vfio.os, "geteuid", return_value=0),
+                mock.patch.object(vfio.subprocess, "run") as mock_run,
+                mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+            ):
+                out, rc, timed_out = vfio.run_qemu_streaming(
+                    ["sudo", "-n", "qemu-system-x86_64"],
+                    log_out,
+                    timeout=1.0,
+                )
+            self.assertFalse(timed_out)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "")
+            mock_run.assert_not_called()
+
+    def test_keyboard_interrupt_reaps_process_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 616161
+            fake_proc.stdout = fake_stdout
+            poll_state = {"reaped": False}
+            fake_proc.poll.side_effect = lambda: 0 if poll_state["reaped"] else None
+
+            def fake_killpg(_pgid: int, _sig: int) -> None:
+                poll_state["reaped"] = True
+
+            try:
+                with (
+                    mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(vfio.select, "select", side_effect=KeyboardInterrupt),
+                    mock.patch.object(vfio.os, "killpg", side_effect=fake_killpg) as mock_killpg,
+                    mock.patch.object(vfio, "_descendant_pids", return_value=[]),
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        vfio.run_qemu_streaming(["qemu-system-x86_64"], log_out, timeout=5.0)
+            finally:
+                os.close(w_fd)
+            mock_killpg.assert_called_once_with(616161, signal.SIGTERM)
+
+    def test_reap_permission_error_preserves_output_and_logs_warning_with_bounded_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, b"boot partial output\n")
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 626262
+            fake_proc.stdout = fake_stdout
+            fake_proc.poll.return_value = None
+            fake_proc.wait.side_effect = subprocess.TimeoutExpired(["qemu-system-x86_64"], 0.05)
+
+            try:
+                with (
+                    mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(vfio.os, "killpg", side_effect=PermissionError("denied")),
+                    mock.patch.object(vfio, "_descendant_pids", return_value=[]),
+                ):
+                    out, rc, timed_out = vfio.run_qemu_streaming(
+                        ["qemu-system-x86_64"],
+                        log_out,
+                        timeout=0.05,
+                        grace_seconds=0.05,
+                    )
+            finally:
+                os.close(w_fd)
+
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertIn("boot partial output", out)
+            self.assertIn("WARNING: failed to reap timed-out process 626262", out)
+            self.assertIn("denied", out)
+            self.assertIn("WARNING: failed to reap timed-out process 626262", log_out.read_text(encoding="utf-8"))
+            fake_proc.wait.assert_called_with(timeout=0.05)
 
 
 if __name__ == "__main__":

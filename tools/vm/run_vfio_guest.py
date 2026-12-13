@@ -22,6 +22,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1030,13 +1031,162 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def verify_sudo_cleanup_privileges() -> None:
+    """Verify non-interactive `sudo -n kill` works before launching a root-owned QEMU process.
+
+    `build_qemu_cmd()` invokes QEMU under `sudo -n`. When a non-root caller times out or
+    interrupts the runner, signaling the root-owned process group requires `sudo -n kill`.
+    Failing fast here avoids unbinding a GPU or leaking a live QEMU holding `/dev/vfio/<group>`
+    when sudoers only permits `qemu-system-x86_64` and not `kill`.
+    """
+    probe = subprocess.run(
+        ["sudo", "-n", "kill", "-0", str(os.getpid())],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        detail = (probe.stderr or probe.stdout or "").strip()
+        raise RuntimeError(
+            "non-root VFIO runs require passwordless `sudo -n kill` so timed-out QEMU "
+            f"processes can be reaped cleanly (probe failed: {detail or f'rc={probe.returncode}'})"
+        )
+
+
+def _read_proc_stat(pid: int, proc_root: Path = Path("/proc")) -> Optional[Tuple[str, int, str]]:
+    """Return `(state, ppid, starttime)` from `/proc/<pid>/stat`, or None if unreadable."""
+    try:
+        raw = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 20:
+        return None
+    try:
+        return fields[0], int(fields[1]), fields[19]
+    except ValueError:
+        return None
+
+
+def _descendant_pids(root_pid: int, *, proc_root: Path = Path("/proc")) -> List[Tuple[int, str]]:
+    """Return `(pid, starttime)` for all descendants of `root_pid`, deepest-first.
+
+    Walking `/proc` catches grandchildren that created a nested session (for example
+    `sudo -> monitor -> qemu` under `Defaults use_pty`), where signaling only `-root_pid`
+    would not reach the QEMU process. Recording `starttime` prevents signaling a recycled PID.
+    """
+    children_by_ppid: Dict[int, List[Tuple[int, str]]] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        info = _read_proc_stat(pid, proc_root)
+        if info is None:
+            continue
+        state, ppid, starttime = info
+        if state == "Z":
+            continue
+        children_by_ppid.setdefault(ppid, []).append((pid, starttime))
+
+    ordered: List[Tuple[int, str]] = []
+    seen = {root_pid}
+    queue = [root_pid]
+    while queue:
+        parent = queue.pop(0)
+        for child_pid, starttime in children_by_ppid.get(parent, ()):
+            if child_pid in seen:
+                continue
+            seen.add(child_pid)
+            ordered.append((child_pid, starttime))
+            queue.append(child_pid)
+    ordered.reverse()
+    return ordered
+
+
+def _still_same_live_process(pid: int, starttime: str, *, proc_root: Path = Path("/proc")) -> bool:
+    info = _read_proc_stat(pid, proc_root)
+    return info is not None and info[0] != "Z" and info[2] == starttime
+
+
+def _signal_process_tree(
+    pgid: int,
+    sig: int,
+    *,
+    use_sudo: bool,
+    extra_descendants: Sequence[Tuple[int, str]] = (),
+    proc_root: Path = Path("/proc"),
+) -> Optional[str]:
+    """Signal process group `pgid` and every live descendant PID. Returns error text on failure."""
+    live_targets: List[int] = []
+    seen: set[int] = set()
+    for pid, starttime in (*_descendant_pids(pgid, proc_root=proc_root), *extra_descendants):
+        if pid in seen or pid == pgid:
+            continue
+        if _still_same_live_process(pid, starttime, proc_root=proc_root):
+            seen.add(pid)
+            live_targets.append(pid)
+
+    if use_sudo:
+        sig_name = signal.Signals(sig).name.removeprefix("SIG")
+        targets = [f"-{pgid}", *(str(pid) for pid in live_targets)]
+        res = subprocess.run(
+            ["sudo", "-n", "kill", f"-{sig_name}", "--", *targets],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return None
+        err = (res.stderr or res.stdout or "").strip()
+        err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+        if err_lines and all("no such process" in ln.lower() for ln in err_lines):
+            return None
+        return err or f"sudo kill -{sig_name} exited with rc={res.returncode}"
+
+    errors: List[str] = []
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError as exc:
+        errors.append(str(exc))
+    for pid in live_targets:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            errors.append(f"pid {pid}: {exc}")
+    return "; ".join(errors) if errors else None
+
+
 def run_qemu_streaming(
     cmd: Sequence[str],
     log_out: Path,
     timeout: float,
+    *,
+    grace_seconds: float = 5.0,
+    verify_sudo: bool = True,
 ) -> Tuple[str, Optional[int], bool]:
-    """Run QEMU and stream stdout+stderr directly to `log_out` with fsync so guest dmesg
-    survives a mid-VM host panic or power loss."""
+    """Run QEMU in its own session and stream stdout+stderr directly to `log_out` with fsync so
+    guest dmesg survives a mid-VM host panic or power loss.
+
+    On timeout or interrupt, reaps the entire QEMU process group and any nested descendants
+    (SIGTERM -> bounded grace wait -> SIGKILL -> bounded wait) so a wedged guest never leaves
+    QEMU holding `/dev/vfio/<group>` busy for the next run.
+    """
+    uses_sudo = bool(cmd) and os.path.basename(str(cmd[0])) == "sudo"
+    need_sudo_kill = uses_sudo and os.geteuid() != 0
+    if verify_sudo and need_sudo_kill:
+        verify_sudo_cleanup_privileges()
+
     log_out.parent.mkdir(parents=True, exist_ok=True)
     chunks: List[bytes] = []
     timed_out = False
@@ -1046,6 +1196,7 @@ def run_qemu_streaming(
             list(cmd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
@@ -1058,6 +1209,14 @@ def run_qemu_streaming(
                     raise OSError("short write (0 bytes) persisting QEMU serial log")
                 view = view[written:]
             os.fsync(log_f.fileno())
+
+        def _append_warning(msg: str) -> None:
+            data = (msg.rstrip("\n") + "\n").encode("utf-8", errors="replace")
+            chunks.append(data)
+            try:
+                _write_all(data)
+            except OSError:
+                pass
 
         def _drain_available(
             wait_s: float = 0.0,
@@ -1081,36 +1240,62 @@ def run_qemu_streaming(
                 wait_s = 0.0
 
         def _stop_and_drain(drain_output: bool) -> None:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                term_deadline = time.monotonic() + 5.0
-                while proc.poll() is None and time.monotonic() < term_deadline:
-                    if drain_output:
-                        if not _drain_available(
-                            min(0.1, max(0.0, term_deadline - time.monotonic())),
-                            stop_at=term_deadline,
-                        ):
-                            break
-                    else:
+            tracked = _descendant_pids(proc.pid)
+            reap_errors: List[str] = []
+            eof_seen = not drain_output
+            if proc.poll() is None or tracked:
+                err = _signal_process_tree(
+                    proc.pid,
+                    signal.SIGTERM,
+                    use_sudo=need_sudo_kill,
+                    extra_descendants=tracked,
+                )
+                if err:
+                    reap_errors.append(f"SIGTERM: {err}")
+                term_deadline = time.monotonic() + grace_seconds
+                while time.monotonic() < term_deadline:
+                    parent_alive = proc.poll() is None
+                    surviving = [
+                        (pid, st) for pid, st in tracked if _still_same_live_process(pid, st)
+                    ]
+                    if not parent_alive and not surviving:
+                        break
+                    rem = max(0.0, term_deadline - time.monotonic())
+                    if not eof_seen:
+                        if not _drain_available(min(0.1, rem), stop_at=term_deadline):
+                            eof_seen = True
+                    elif parent_alive:
                         try:
-                            proc.wait(timeout=max(0.0, term_deadline - time.monotonic()))
+                            proc.wait(timeout=min(0.05, rem))
                         except subprocess.TimeoutExpired:
                             pass
-                        break
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-            if drain_output:
+                    else:
+                        time.sleep(min(0.05, rem))
+            surviving = [
+                (pid, st) for pid, st in tracked if _still_same_live_process(pid, st)
+            ]
+            if proc.poll() is None or surviving:
+                err = _signal_process_tree(
+                    proc.pid,
+                    signal.SIGKILL,
+                    use_sudo=need_sudo_kill,
+                    extra_descendants=surviving,
+                )
+                if err:
+                    reap_errors.append(f"SIGKILL: {err}")
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=grace_seconds)
+                    except subprocess.TimeoutExpired:
+                        reap_errors.append(
+                            f"process did not exit within {grace_seconds}s after SIGKILL"
+                        )
+            if drain_output and not eof_seen:
                 _drain_available(0.0)
+            if reap_errors:
+                _append_warning(
+                    f"WARNING: failed to reap timed-out process {proc.pid}: {'; '.join(reap_errors)}"
+                )
 
         try:
             while True:
@@ -1133,7 +1318,7 @@ def run_qemu_streaming(
             if proc.poll() is None:
                 _stop_and_drain(drain_output=False)
             proc.stdout.close()
-        rc = None if timed_out else proc.wait(timeout=5)
+        rc = None if timed_out else proc.wait(timeout=grace_seconds)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 
@@ -1467,6 +1652,8 @@ def main() -> int:
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
     if os.environ.get("NV_RS_VM_CPU") is None:
         check_host_aperture(required_guest_phys_bits(ram_mb=ram_mb, hole64_gb=hole64_gb), bdfs)
+    if os.geteuid() != 0:
+        verify_sudo_cleanup_privileges()
     ensure_all_vfio_bound(bdfs, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
@@ -1484,7 +1671,12 @@ def main() -> int:
     )
 
     t0 = time.monotonic()
-    out, rc, timed_out = run_qemu_streaming(qemu_cmd, log_out, float(args.timeout))
+    out, rc, timed_out = run_qemu_streaming(
+        qemu_cmd,
+        log_out,
+        float(args.timeout),
+        verify_sudo=False,
+    )
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     run_rc = None
     suite_json = None
