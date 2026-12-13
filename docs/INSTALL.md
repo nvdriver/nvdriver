@@ -37,6 +37,9 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+Install `xz` if the indexed modules needed for upgrade rollback use the
+`.ko.xz` format. The installer uses it to compare GNU build IDs.
+
 `tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
 sanitizer runtimes must be present even when the kernel build succeeds without
 them. Install the package that matches the compiler's libasan soname: on
@@ -138,6 +141,40 @@ What `./install.sh` does automatically:
 2. Signs the modules if Secure Boot is enabled.
 3. Extracts pre-GSP firmware packs (`gv100.fw`, `gp100.fw`, `gp10x.fw`, `gm20x.fw`) from your installed 580.178.04 `nv-kernel.o_binary` (checking both `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`) and copies GSP firmware blobs (`gsp_*.bin`) to `/lib/firmware/nvidia/`.
 4. Installs the kernel modules into `/lib/modules/$(uname -r)/updates/nvdriver`, writes `/etc/modprobe.d/nvdriver.conf` (blacklisting `nouveau` and stock `nvidia*` with `install nvidia /bin/false`), configures udev rules + `nvdriver-devnodes.service` (Docker/Podman CDI-compatible bind mounts), and loads `nvidia_rs`.
+
+The installer requires a readable, permissive module signature and lockdown
+policy and an unsigned image with a matching loaded-module build ID
+before replacing a loaded companion it might need to restore. The build ID
+does not verify an appended module signature. If the policy is unreadable, make
+the running kernel's policy available, including lockdown status in securityfs.
+If rollback still cannot be verified, use a maintenance boot with the
+affected modules unloaded.
+
+The installer also checks that it can recreate any existing device aliases
+before it starts teardown, even with `UNLOAD_STOCK=1`. If a stock NVIDIA UVM
+or DRM module conflicts with a mounted nvdriver alias, arrange a maintenance
+state with the conflicting module or alias absent before running the installer.
+
+Run the installer in a maintenance window without concurrent PCI bind, unbind,
+or hotplug operations. During rollback the installer checks that the original
+GPU minor is available, then asks the kernel to bind the GPU. A concurrent bind
+can take that minor in between. If the installer reports a different minor,
+verify the PCI binding and native device nodes before restarting clients.
+
+If the installer reports that it left a previously active `nvidia-persistenced`
+stopped, keep it stopped until a retry succeeds and the GPU bindings and device
+nodes are usable again. Then run `sudo systemctl start nvidia-persistenced` and
+verify that `systemctl is-active nvidia-persistenced` reports `active`. A retry
+takes a fresh service snapshot, so it sees the daemon as inactive.
+
+If a bound GPU has a vacant lower minor, the installer aborts before stopping
+services or detaching devices. The kernel assigns the first free minor during
+rollback, so it cannot recreate that inventory after detaching all GPUs. Use a
+maintenance boot without the old bindings to proceed. You also need a
+maintenance boot if multiple functions in the same PCI slot are bound to
+`nvidia_rs` and the installer cannot read their individual minors from the proc
+interface. The RMAPI fallback identifies the slot and cannot distinguish its
+functions.
 
 #### Common `./install.sh` options
 
@@ -265,7 +302,7 @@ After reboot, verify the driver is loaded and bound:
 lsmod | grep nvidia_rs
 dmesg | grep -i nvidia_rs | tail -n 30
 # When stock nvidia.ko is unloaded, run NVML/CUDA clients via the namespace launcher
-# (see Troubleshooting below; find your BDF with `lspci -D | grep -i nvidia`):
+# Use the PCI address and matching GPU minor as described in Troubleshooting below:
 sudo python3 tools/rmapi_namespace_launcher.py \
   --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
   --bdf 0=0000:01:00.0 -- nvidia-smi
@@ -288,20 +325,28 @@ done
 
 Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` owns the major-195 nodes (`/dev/nvidiactl`, `/dev/nvidia0`), through the standard registration or `compat_chardev_major=1` (the Stage 1 desktop scripts), it presents `/sys/module/nvidia` itself as a link to `/sys/module/nvidia_rs`. Check with `cat /sys/module/nvidia/initstate` (prints `live`).
 
-When it does not own those nodes, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
+When nvdriver uses its native nodes, run the workload through
+`tools/rmapi_namespace_launcher.py` to present those nodes and the live module
+state inside a mount namespace. Find the PCI address of the GPU bound to
+`nvidia_rs` and look up its current GPU minor. If nvdriver exposes
+`/proc/driver/nvidia/gpus/<BDF>/information`, use the `Device Minor` there.
+In misc-node mode without that inventory, use
+`sudo timeout -k 1 5 python3 tools/nvdriver_gpu_minor.py <BDF>` from the checkout.
+Check that `/proc/driver/nvidia/version` identifies nvdriver before using
+the procfs mapping. If the lookup fails, verify the mapping before launching.
+Use the same minor
+in the GPU node path and as the index in both arguments. For example, if
+`0000:01:00.0` has minor 1:
 
-1. Make sure `/etc/modprobe.d/nvdriver.conf` contains:
-   ```text
-   install nvidia /bin/false
-   install nvidia_uvm /bin/false
-   ```
-   (A plain `blacklist nvidia` is bypassed by setuid `nvidia-modprobe`.)
-2. Run your workload through `tools/rmapi_namespace_launcher.py`, passing your GPU node and PCI address (find your BDF with `lspci -D | grep -i nvidia`):
-   ```sh
-   sudo python3 tools/rmapi_namespace_launcher.py \
-     --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
-     --bdf 0=0000:01:00.0 -- nvidia-smi
-   ```
+```sh
+sudo python3 tools/rmapi_namespace_launcher.py \
+  --gpu-node 1=/dev/nvidia-rs-rmapi-gpu1 \
+  --bdf 1=0000:01:00.0 -- nvidia-smi
+```
+
+The launcher masks `nvidia-modprobe` inside the namespace. For a standalone
+installation that reserves the GPU for nvdriver, keep the host modprobe rules
+from the installation procedure above.
 
 ### NVIDIA CDI refresh requires PyYAML
 
@@ -326,13 +371,82 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
+
+On GP107, the optional `gp107-nvenc.fw` pack enables the first hardware
+encoder. The extraction command above includes it. Without the pack, CUDA
+remains available and encoder allocations are rejected. The installer
+extracts and installs this pack by default when the matching RM object is
+available. H.264 encoding has been verified only on the Quadro P2000 Mobile.
+A [Quadro P620 report](https://github.com/nvdriver/nvdriver/pull/332#issuecomment-7487612224)
+describes an encoder hang followed by CUDA context creation failures; the
+cause is unresolved. To use CUDA without the optional encoder firmware,
+set `EXTRACT_FIRMWARE=0` when running the installer, supply the other
+required firmware separately, and omit `gp107-nvenc.fw` from both the
+staged `target/firmware/nvidia-rs/` tree and the installed firmware search
+paths. Disabling automatic extraction alone does not prevent the installer
+from copying an already staged pack.
+
+If GP107 initialization stops for insufficient memory, look in the kernel
+log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
+hexadecimal value is usable VRAM in MiB after the driver's VRAM cap. For
+example, a 512 MiB cap reports `00000200` even when the GPU has more memory.
+Check the `vram_limit_mb` setting and any per-device `vram_limit_mb_map` override
+before investigating platform firmware. A zero value without a cap can
+indicate that the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 
 If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
 
 Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
+
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+
+If installation leaves a GPU alias unmounted after failed preparation, unbind,
+or rollback, save the alias command and PCI address printed by the installer.
+For a standalone installation, use
+`sudo bash tools/bind_dev_nodes.sh --list-bound` before retrying to record the
+names of all aliases that are still mounted, including each `nvidiaN` GPU
+alias. Record the PCI address behind each GPU alias using the GPU minor lookup
+in the [namespace launcher instructions](#failed-to-initialize-nvml-gpu-access-blocked-by-the-operating-system).
+Repeat your original installer command
+with `BIND_DEV_NODES=0`, keeping the other options, including
+`EXTRACT_FIRMWARE` and any explicit `pci_target` in `MODPROBE_ARGS`. If
+`MODPROBE_ARGS` was unset, use `runtime_engines=1 pci_target=*` as the retry's
+base arguments. Preserve any explicit `uvm_sysfs_compat` value. Include
+`uvm_sysfs_compat=1` if the original command added it automatically, which
+requires `CONFIGURE_MODPROBE=1`, `BIND_DEV_NODES=1`, and `UNLOAD_STOCK=1`.
+
+After a successful retry with `BIND_DEV_NODES=0`, restore the aliases manually.
+For each saved GPU alias, verify that `nvidia_rs` owns the corresponding PCI
+function and has assigned it the original GPU minor before restoring that alias.
+In the host mount namespace, with no conflicting stock NVIDIA modules
+(`nvidia`, `nvidia_uvm`, or `nvidia_drm`) loaded, run each saved alias command.
+For aliases you recorded with `--list-bound`, use
+`sudo bash tools/bind_dev_nodes.sh --bind --only` followed by the alias names,
+including the verified GPU aliases and shared aliases such as `nvidia-uvm`,
+`nvidiactl`, or `nvidia-modeset`.
+
+For a side-by-side installation, retry with
+`BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and your original
+`MODPROBE_ARGS`, including any explicit `pci_target`, to keep stock NVIDIA
+available for the other GPU. Repeat your original installer command, changing
+only those three flags and keeping every other option, including
+`EXTRACT_FIRMWARE`. Leave the host alias unmounted and run workloads
+using the [namespace launcher command](#failed-to-initialize-nvml-gpu-access-blocked-by-the-operating-system).
+
+If firmware retirement fails and the driver reports that a reboot is required,
+it retains the hardware backing and keeps the module pinned. Reboot before
+trying to bind this GPU again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
