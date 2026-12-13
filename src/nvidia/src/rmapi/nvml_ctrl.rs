@@ -511,11 +511,15 @@ fn prom_pstate40_p0_mclk_khz(
     None
 }
 
+const VBIOS_GPC_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=3_500_000;
+const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_000;
+
 /// BIT `'C'` / `'P'` table pointers shared by the clock decoders.
 struct PromPerfTables {
     clocks_table_raw: u32,
     perf_table_raw: u32,
     vpstate_raw: u32,
+    factory_oc_raw: u32,
     image0_end: u32,
     expansion_delta: u32,
 }
@@ -531,6 +535,7 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
     let mut clocks_table_raw = 0u32;
     let mut perf_table_raw = 0u32;
     let mut vpstate_raw = 0u32;
+    let mut factory_oc_raw = 0u32;
 
     let mut i = 0u32;
     while i < tok_cnt {
@@ -556,6 +561,9 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
             if tsize >= 0x3c {
                 vpstate_raw = prom_u32(rd32, dptr + 0x38);
             }
+            if tsize >= 0x9c {
+                factory_oc_raw = prom_u32(rd32, dptr + 0x98);
+            }
         }
     }
 
@@ -563,22 +571,147 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
         clocks_table_raw,
         perf_table_raw,
         vpstate_raw,
+        factory_oc_raw,
         image0_end,
         expansion_delta,
     })
 }
 
+/// Factory overclock overrides parsed from `BIT 'P'` v2 `+0x98` (v1.0 table).
+///
+/// Observed in stock 580.196.07 on factory-overclocked Pascal boards (e.g. Zotac
+/// GTX 1070 AMP Extreme `19da:1435`, VBIOS `86.04.50.00.98`, verified against the
+/// live PMU supersurface `CLK_DOMAIN` / `VPSTATE` tables and `nvidia-smi -q`):
+/// - Header (6 bytes): `[ver=0x10, hdr_sz>=6, s1_esz>=5, s1_cnt, s2_esz>=5, s2_cnt]`.
+/// - Section 1 (`s1_cnt * s1_esz`): signed kHz deltas `[type: u8, delta_khz: i32]`
+///   for overclockable `MASTER` clock domains in `BIT 'C'` order (e.g. `[0]` GPC2CLK,
+///   `[1]` MCLK), applied to `CLK_DOMAIN+0x24` and P0 MCLK.
+/// - Section 2 (`s2_cnt * s2_esz`): absolute kHz targets `[type: u8, freq_khz: u32]`
+///   for factory-overclocked VPSTATE ratings (`[0]` RATED_TDP / Base, `[1]` TURBO_BOOST /
+///   Boost), stored in GPC2CLK kHz when `gpc_div2` is true and GPCCLK kHz otherwise.
+#[derive(Clone, Copy, Default)]
+struct FactoryOcOverrides {
+    base_gpc_khz: Option<u32>,
+    boost_gpc_khz: Option<u32>,
+    mclk_delta_khz: i32,
+}
+
+#[inline(never)]
+fn read_prom_factory_oc_overrides(
+    rd32: &mut impl FnMut(u64) -> u32,
+    optr: u32,
+    cptr: u32,
+    mclk_idx: u32,
+    gpc_div2: bool,
+) -> FactoryOcOverrides {
+    let mut out = FactoryOcOverrides::default();
+    if optr.saturating_add(6) > PROM_BYTES {
+        return out;
+    }
+    let ver = prom_u8(rd32, optr);
+    let hsz = u32::from(prom_u8(rd32, optr + 1));
+    let s1_esz = u32::from(prom_u8(rd32, optr + 2));
+    let s1_cnt = u32::from(prom_u8(rd32, optr + 3));
+    let s2_esz = u32::from(prom_u8(rd32, optr + 4));
+    let s2_cnt = u32::from(prom_u8(rd32, optr + 5));
+    if ver != 0x10
+        || hsz < 6
+        || s1_cnt > 32
+        || s2_cnt > 32
+        || (s1_cnt > 0 && s1_esz < 5)
+        || (s2_cnt > 0 && s2_esz < 5)
+    {
+        return out;
+    }
+    let Some(s1_start) = optr.checked_add(hsz) else {
+        return out;
+    };
+    let Some(s1_bytes) = s1_cnt.checked_mul(s1_esz) else {
+        return out;
+    };
+    let Some(s2_start) = s1_start.checked_add(s1_bytes) else {
+        return out;
+    };
+    let Some(s2_bytes) = s2_cnt.checked_mul(s2_esz) else {
+        return out;
+    };
+    let Some(end) = s2_start.checked_add(s2_bytes) else {
+        return out;
+    };
+    if end > PROM_BYTES {
+        return out;
+    }
+
+    // Section 1: map overclockable MASTER domains in Clock Domains 3.0/3.5 (`usage == 1`
+    // with non-zero signed 16-bit MHz delta bounds at entry `+3..+7`) to find MCLK's slot.
+    if s1_cnt > 0 {
+        let chsz = u32::from(prom_u8(rd32, cptr + 1));
+        let cesz = u32::from(prom_u8(rd32, cptr + 2));
+        let ccnt = u32::from(prom_u8(rd32, cptr + 3));
+        let cend = cptr
+            .checked_add(chsz)
+            .and_then(|s| s.checked_add(ccnt.checked_mul(cesz)?));
+        if cesz >= 7 && ccnt <= 32 && mclk_idx < ccnt && cend.is_some_and(|e| e <= PROM_BYTES) {
+            let mut oc_slot = 0u32;
+            let mut dom = 0u32;
+            while dom < ccnt {
+                let doff = cptr + chsz + dom * cesz;
+                let usage = prom_u8(rd32, doff) & 0x1f;
+                let dmin_mhz = prom_u16(rd32, doff + 3) as i16;
+                let dmax_mhz = prom_u16(rd32, doff + 5) as i16;
+                if usage == 1 && (dmin_mhz != 0 || dmax_mhz != 0) {
+                    if dom == mclk_idx {
+                        if oc_slot < s1_cnt && dmin_mhz <= dmax_mhz {
+                            let eo = s1_start + oc_slot * s1_esz;
+                            if prom_u8(rd32, eo) == 1 {
+                                let delta_khz = prom_u32(rd32, eo + 1) as i32;
+                                let min_khz = i32::from(dmin_mhz).saturating_mul(1000);
+                                let max_khz = i32::from(dmax_mhz).saturating_mul(1000);
+                                if (min_khz..=max_khz).contains(&delta_khz) {
+                                    out.mclk_delta_khz = delta_khz;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    oc_slot += 1;
+                }
+                dom += 1;
+            }
+        }
+    }
+
+    // Section 2: factory-overclocked VPSTATE targets (`[0]` Base / RATED_TDP, `[1]` Boost / TURBO_BOOST).
+    let mut read_sec2_khz = |idx: u32| -> Option<u32> {
+        if idx >= s2_cnt {
+            return None;
+        }
+        let eo = s2_start + idx * s2_esz;
+        if prom_u8(rd32, eo) != 1 {
+            return None;
+        }
+        let raw_khz = prom_u32(rd32, eo + 1);
+        let scaled = if gpc_div2 { raw_khz / 2 } else { raw_khz };
+        VBIOS_GPC_KHZ_RANGE.contains(&scaled).then_some(scaled)
+    };
+    out.base_gpc_khz = read_sec2_khz(0);
+    out.boost_gpc_khz = read_sec2_khz(1);
+    out
+}
+
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
 /// (`BIT 'C'` Clock Domains 3.0/3.5 `_nv013024rm`/`_nv059905rm`, `BIT 'P'` P-state 5.0
-/// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, and Virtual P-state 2.0 `_nv013055rm`)
-/// through 32-bit BAR0 reads with no stack ROM buffer. A Maxwell P-state 4.0 table yields
-/// only `p0_mclk_khz`; the graphics clocks stay 0, which means "not provided".
+/// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, Virtual P-state 2.0 `_nv013055rm`, and
+/// `BIT 'P'` `+0x98` Factory OC v1.0 overrides) through 32-bit BAR0 reads with no stack ROM
+/// buffer. A Maxwell P-state 4.0 table yields only `p0_mclk_khz`; the graphics clocks stay 0,
+/// which means "not provided".
 #[inline(never)]
 pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
     let PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
         vpstate_raw,
+        factory_oc_raw,
         image0_end,
         expansion_delta,
     } = prom_perf_tables(&mut rd32)?;
@@ -611,12 +744,11 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let clocks_hal = prom_u8(&mut rd32, cptr + 4);
     let (gpc_idx, gpc_div2, mclk_idx) = match clocks_hal {
         0 | 1 => (0u32, true, 3u32), // GP100/GP102/GP104/GP106: clk[0]=GPC2CLK, clk[3]=MCLK
-        2 => (0u32, true, 2u32),     // GP107/GP108: clk[0]=GPC2CLK, clk[2]=MCLK
+        2 => (0u32, true, 2u32),     // GP102/GP104/GP107/GP108: clk[0]=GPC2CLK, clk[2]=MCLK
         3..=9 => (0u32, false, 2u32), // GV100+: clk[0]=GPCCLK, clk[2]=MCLK
         _ => return None,
     };
     let gpc_scale = if gpc_div2 { 500u32 } else { 1000u32 };
-    let gpc_khz_range = 100_000..=3_500_000;
 
     // 2. Parse P-state Table 5.0 (`0x50`) for P0 (`level == 0x0f`).
     let mut p0_gpc_nom = 0u32;
@@ -676,6 +808,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
     let mut vp_boost_gpc = 0u32;
     let mut vp_cuda_gpc = 0u32;
     let mut vp_mclk_mhz = 0u32;
+    let mut has_distinct_cuda_vp = false;
     if let Some(vptr) = adjust_prom_ptr(vpstate_raw, image0_end, expansion_delta) {
         if vptr + 11 <= PROM_BYTES {
             let vver = prom_u8(&mut rd32, vptr);
@@ -725,10 +858,13 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                 let mut raw_turbo = read_vp_clk(turbo_idx, gpc_idx);
                 let raw_boost = read_vp_clk(boost_idx, gpc_idx);
                 let raw_cuda = read_vp_clk(cuda_idx, gpc_idx);
-                if pascal_vpstate && !gpc_khz_range.contains(&raw_turbo.saturating_mul(gpc_scale)) {
+                if pascal_vpstate
+                    && !VBIOS_GPC_KHZ_RANGE.contains(&raw_turbo.saturating_mul(gpc_scale))
+                {
                     raw_turbo = 0;
                 }
 
+                has_distinct_cuda_vp = raw_cuda != 0 && cuda_idx != turbo_idx;
                 vp_base_gpc = if raw_rated != 0 { raw_rated } else { raw_boost };
                 vp_boost_gpc = if raw_turbo != 0 {
                     raw_turbo
@@ -778,15 +914,38 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         vp_mclk_mhz
     };
 
-    let base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
-    let boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
-    let cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale).max(base_gpc_khz);
-    let p0_mclk_khz = mclk_mhz.saturating_mul(1000);
+    let mut base_gpc_khz = base_gpc_mhz.saturating_mul(gpc_scale);
+    let mut boost_gpc_khz = boost_gpc_mhz.saturating_mul(gpc_scale);
+    let mut cuda_max_gpc_khz = cuda_max_gpc_mhz.saturating_mul(gpc_scale);
+    let mut p0_mclk_khz = mclk_mhz.saturating_mul(1000);
 
-    if !gpc_khz_range.contains(&base_gpc_khz)
-        || !gpc_khz_range.contains(&boost_gpc_khz)
-        || !gpc_khz_range.contains(&cuda_max_gpc_khz)
-        || !(100_000..=10_000_000).contains(&p0_mclk_khz)
+    // 4. Overlay BIT 'P' +0x98 Factory OC table v1.0 (AIB factory Base/Boost targets & MCLK delta).
+    if let Some(optr) = adjust_prom_ptr(factory_oc_raw, image0_end, expansion_delta) {
+        let oc = read_prom_factory_oc_overrides(&mut rd32, optr, cptr, mclk_idx, gpc_div2);
+        if let Some(oc_base) = oc.base_gpc_khz {
+            base_gpc_khz = oc_base;
+        }
+        if let Some(oc_boost) = oc.boost_gpc_khz {
+            boost_gpc_khz = oc_boost;
+            if !has_distinct_cuda_vp {
+                cuda_max_gpc_khz = oc_boost;
+            }
+        }
+        if oc.mclk_delta_khz != 0 && p0_mclk_khz != 0 {
+            let adj = i64::from(p0_mclk_khz) + i64::from(oc.mclk_delta_khz);
+            if u32::try_from(adj).is_ok_and(|v| VBIOS_MCLK_KHZ_RANGE.contains(&v)) {
+                p0_mclk_khz = adj as u32;
+            }
+        }
+    }
+
+    boost_gpc_khz = boost_gpc_khz.max(base_gpc_khz);
+    cuda_max_gpc_khz = cuda_max_gpc_khz.max(base_gpc_khz);
+
+    if !VBIOS_GPC_KHZ_RANGE.contains(&base_gpc_khz)
+        || !VBIOS_GPC_KHZ_RANGE.contains(&boost_gpc_khz)
+        || !VBIOS_GPC_KHZ_RANGE.contains(&cuda_max_gpc_khz)
+        || !VBIOS_MCLK_KHZ_RANGE.contains(&p0_mclk_khz)
     {
         return None;
     }
@@ -3447,6 +3606,180 @@ mod tests {
                 boost_gpc_khz: 1_328_500,
                 cuda_max_gpc_khz: 1_328_500,
                 p0_mclk_khz: 715_000,
+            })
+        );
+
+        // Helper to populate Clock Domains 3.0 entries and a BIT 'P' +0x98 Factory OC v1.0 table.
+        let put_factory_oc =
+            |rom: &mut [u8; 0x3000], domains: &[(u8, i16, i16)], oc_bytes: &[u8]| {
+                // Enlarge BIT 'P' token size from 0x40 to 0x9c so +0x98 is in bounds.
+                rom[0x114..0x116].copy_from_slice(&0x009cu16.to_le_bytes());
+                rom[0x403] = domains.len() as u8;
+                for (idx, &(usage, dmin, dmax)) in domains.iter().enumerate() {
+                    let off = 0x400 + 7 + idx * 9;
+                    rom[off] = usage;
+                    rom[off + 3..off + 5].copy_from_slice(&dmin.to_le_bytes());
+                    rom[off + 5..off + 7].copy_from_slice(&dmax.to_le_bytes());
+                }
+                // Raw pointer 0x2000 (>= image0_end 0x1000) -> actual PROM offset 0x2800.
+                rom[0x220 + 0x98..0x220 + 0x9c].copy_from_slice(&0x2000u32.to_le_bytes());
+                rom[0x2800..0x2800 + oc_bytes.len()].copy_from_slice(oc_bytes);
+            };
+
+        // 10. Real Zotac GTX 1070 AMP Extreme (GP104 19da:1435, VBIOS 86.04.50.00.98, clocksHAL=2):
+        // Reference P0/VPSTATE has Base 3012 / Boost 3366 MHz GPC2CLK and 4004 MHz MCLK;
+        // BIT 'P'+0x98 carries +254 MHz GPC2CLK delta, +100 MHz MCLK delta, and factory
+        // Base 3265 MHz (1632.5 MHz SM) / Boost 3670 MHz (1835 MHz SM) VPSTATE targets.
+        let mut zotac1070 = build_rom(2, 1139, 3822, 4004, None, None);
+        put_vpstate(
+            &mut zotac1070,
+            &[
+                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x02, 0x01, 0x03, 0x08, 0xff, 0xff, 0xff,
+                0xff, 0xff,
+            ],
+            15,
+            &[
+                (0x0f, 3012, 2, 4004),
+                (0x0f, 3012, 0, 0),
+                (0x0f, 3366, 0, 0),
+            ],
+        );
+        let zotac_domains = [
+            (1u8, -400i16, 2400i16), // dom[0]: GPC2CLK MASTER (OC slot 0)
+            (2, 0, 0),               // dom[1]: XBAR2CLK SLAVE
+            (1, -1000, 1000),        // dom[2]: MCLK MASTER (OC slot 1)
+            (2, 0, 0),               // dom[3]: SYS2CLK SLAVE
+            (2, 0, 0),               // dom[4]: HUB2CLK SLAVE
+            (0, 600, 0),             // dom[5]: FIXED
+            (0, 540, 0),             // dom[6]: FIXED
+            (1, 0, 0),               // dom[7]: DISPCLK MASTER (not OC-capable)
+            (2, 2, 0),               // dom[8]: HOSTCLK SLAVE
+        ];
+        let mut zotac_oc = [0u8; 26];
+        zotac_oc[0..6].copy_from_slice(&[0x10, 6, 5, 2, 5, 2]);
+        zotac_oc[6] = 1;
+        zotac_oc[7..11].copy_from_slice(&254_000i32.to_le_bytes());
+        zotac_oc[11] = 1;
+        zotac_oc[12..16].copy_from_slice(&100_000i32.to_le_bytes());
+        zotac_oc[16] = 1;
+        zotac_oc[17..21].copy_from_slice(&3_265_000u32.to_le_bytes());
+        zotac_oc[21] = 1;
+        zotac_oc[22..26].copy_from_slice(&3_670_000u32.to_le_bytes());
+        put_factory_oc(&mut zotac1070, &zotac_domains, &zotac_oc);
+        assert_eq!(
+            read_rom(&zotac1070),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_632_500,
+                boost_gpc_khz: 1_835_000,
+                cuda_max_gpc_khz: 1_835_000,
+                p0_mclk_khz: 4_104_000,
+            })
+        );
+
+        // 11. Factory-overclocked GTX 1080 Ti (#631: raw VPSTATE TURBO_BOOST 3164 MHz GPC2,
+        // BIT 'P'+0x98 sec2[1] = 3214000 kHz -> 1607000 kHz SM, MCLK untouched when disabled).
+        let mut tiv_oc = tiv;
+        let ti_domains = [
+            (1u8, -400i16, 2400i16),
+            (2, 0, 0),
+            (2, 0, 0),
+            (1, -1000, 1000), // HAL 1: MCLK at dom[3] (OC slot 1)
+        ];
+        let mut ti_oc_tbl = [0u8; 26];
+        ti_oc_tbl[0..6].copy_from_slice(&[0x10, 6, 5, 2, 5, 2]);
+        ti_oc_tbl[6] = 1;
+        ti_oc_tbl[7..11].copy_from_slice(&50_000i32.to_le_bytes());
+        ti_oc_tbl[11] = 0; // MCLK factory OC disabled
+        ti_oc_tbl[16] = 0; // Base unchanged
+        ti_oc_tbl[21] = 1;
+        ti_oc_tbl[22..26].copy_from_slice(&3_214_000u32.to_le_bytes());
+        put_factory_oc(&mut tiv_oc, &ti_domains, &ti_oc_tbl);
+        assert_eq!(
+            read_rom(&tiv_oc),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_480_500,
+                boost_gpc_khz: 1_607_000,
+                cuda_max_gpc_khz: 1_607_000,
+                p0_mclk_khz: 5_505_000,
+            })
+        );
+
+        // 12. Out-of-range MCLK delta and invalid OC table version are ignored without failing
+        // base VBIOS clock parsing.
+        let mut bad_delta = zotac1070;
+        bad_delta[0x2800 + 12..0x2800 + 16].copy_from_slice(&2_000_000i32.to_le_bytes());
+        assert_eq!(
+            read_rom(&bad_delta),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_632_500,
+                boost_gpc_khz: 1_835_000,
+                cuda_max_gpc_khz: 1_835_000,
+                p0_mclk_khz: 4_004_000,
+            })
+        );
+        let mut bad_ver = zotac1070;
+        bad_ver[0x2800] = 0x20;
+        assert_eq!(
+            read_rom(&bad_ver),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_506_000,
+                boost_gpc_khz: 1_683_000,
+                cuda_max_gpc_khz: 1_683_000,
+                p0_mclk_khz: 4_004_000,
+            })
+        );
+
+        // 13. Clock Domains 3.5 (ver=0x35, hsz=9, esz=11, clocksHAL=3 -> gpc_div2=false):
+        // sec2 values are already 1x GPCCLK kHz, signed negative MCLK deltas subtract cleanly,
+        // and a distinct VPSTATE CUDA_MAX entry is preserved when sec2[1] overrides TURBO_BOOST.
+        let mut turing_oc = build_rom(3, 1200, 1650, 7000, None, None);
+        put_vpstate(
+            &mut turing_oc,
+            &[
+                0x20, 0x10, 0x01, 0x0f, 0x04, 0x0a, 0x00, 0x01, 0x00, 0xff, 0xff, 0x02, 0xff, 0xff,
+                0xff, 0xff,
+            ],
+            15,
+            &[
+                (0x0f, 1470, 2, 7000), // vp[0] RATED_TDP
+                (0x0f, 1650, 0, 0),    // vp[1] TURBO_BOOST
+                (0x0f, 1800, 0, 0),    // vp[2] distinct CUDA_MAX
+            ],
+        );
+        turing_oc[0x114..0x116].copy_from_slice(&0x009cu16.to_le_bytes());
+        turing_oc[0x400..0x405].copy_from_slice(&[0x35, 9, 11, 3, 3]);
+        for (idx, &(usage, dmin, dmax)) in [
+            (1u8, -1000i16, 1000i16), // dom[0]: GPCCLK MASTER (OC slot 0)
+            (2, 0, 0),                // dom[1]: XBARCLK SLAVE
+            (1, -1000, 3000),         // dom[2]: MCLK MASTER (OC slot 1)
+        ]
+        .iter()
+        .enumerate()
+        {
+            let off = 0x409 + idx * 11;
+            turing_oc[off] = usage;
+            turing_oc[off + 3..off + 5].copy_from_slice(&dmin.to_le_bytes());
+            turing_oc[off + 5..off + 7].copy_from_slice(&dmax.to_le_bytes());
+        }
+        turing_oc[0x220 + 0x98..0x220 + 0x9c].copy_from_slice(&0x2000u32.to_le_bytes());
+        let mut turing_tbl = [0u8; 26];
+        turing_tbl[0..6].copy_from_slice(&[0x10, 6, 5, 2, 5, 2]);
+        turing_tbl[6] = 1;
+        turing_tbl[7..11].copy_from_slice(&45_000i32.to_le_bytes());
+        turing_tbl[11] = 1;
+        turing_tbl[12..16].copy_from_slice(&(-50_000i32).to_le_bytes());
+        turing_tbl[16] = 1;
+        turing_tbl[17..21].copy_from_slice(&1_515_000u32.to_le_bytes());
+        turing_tbl[21] = 1;
+        turing_tbl[22..26].copy_from_slice(&1_695_000u32.to_le_bytes());
+        turing_oc[0x2800..0x2800 + turing_tbl.len()].copy_from_slice(&turing_tbl);
+        assert_eq!(
+            read_rom(&turing_oc),
+            Some(VbiosP0Clocks {
+                base_gpc_khz: 1_515_000,
+                boost_gpc_khz: 1_695_000,
+                cuda_max_gpc_khz: 1_800_000,
+                p0_mclk_khz: 6_950_000,
             })
         );
     }
