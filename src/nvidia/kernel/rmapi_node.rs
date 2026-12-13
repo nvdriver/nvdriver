@@ -2485,7 +2485,10 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let v = rd(reg);
+            let mut v = 0u32;
+            if nv_rs_pci_read32(pci, reg, &mut v) != 0 {
+                return None;
+            }
             if (v >> 20) == 0xbad || v == u32::MAX {
                 return None;
             }
@@ -2496,7 +2499,8 @@ pub(crate) unsafe fn update_live_telemetry(
                 None
             }
         };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
+        let cur_gpc_khz = read_nafll_khz(0x13_2a58);
+        if let Some(khz) = cur_gpc_khz {
             f.live_gpc_khz = khz;
         }
         if let Some(khz) = read_nafll_khz(0x13_6458) {
@@ -2570,10 +2574,15 @@ pub(crate) unsafe fn update_live_telemetry(
             .with_volt_uv(f.live_volt_uv);
             if bar0_ok {
                 let low_power = live_pstate_low_power_for(gpu_id).unwrap_or(f.live_pstate_low_power);
-                sample = sample.with_pstate(nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(
-                    low_power,
-                    f.live_gpc_khz,
-                ));
+                let pstate = if low_power {
+                    Some(nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(true, 0))
+                } else {
+                    cur_gpc_khz
+                        .map(|khz| nv_rs_core::rmapi::gpu::GpuFacts::pstate_index_for(false, khz))
+                };
+                if let Some(pstate) = pstate {
+                    sample = sample.with_pstate(pstate);
+                }
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
