@@ -9095,6 +9095,16 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
     }
     let facts = node.gpus.facts_mut(gpu_id)?;
     let (bar1, bar1_size) = facts.bars.map_or((0, 0), |b| (b.bar1, b.bar1_size));
+    // If Maxwell EVO runtime attempted a BAR1 identity bind for this GPU, publish only
+    // its confirmed mapped extent (capped at 256 MiB, or 0 if bind/invalidate failed)
+    // instead of the raw PCI BAR1 aperture size.
+    if let Some(evo_bytes) = unsafe { crate::evo_display::bar1_identity_window(gpu_id) } {
+        return if bar1 != 0 && evo_bytes != 0 {
+            Some((bar1, evo_bytes.min(bar1_size)))
+        } else {
+            Some((0, 0))
+        };
+    }
     let runtime = runtime_bar1_window(gpu_id, facts.boot0);
     Some(nv_rs_core::mmu::bar1_setup::resolve_modeset_bar1_window(
         bar1, bar1_size, runtime,
@@ -10038,28 +10048,6 @@ pub(crate) unsafe fn object_exists(client: u32, handle: u32) -> bool {
     let node = unsafe { &*node };
     node.server.object(client, handle).is_some()
 }
-
-pub(crate) unsafe fn query_client_gpu_id(client: u32) -> Option<u32> {
-    #[cfg(not(nv_rs_edu_guest))]
-    let node = unsafe { RMAPI_NODE_PTR };
-    #[cfg(nv_rs_edu_guest)]
-    let node: *mut Node = ptr::null_mut();
-    if !valid(node) {
-        return None;
-    }
-    let node = unsafe { &*node };
-    node.classes
-        .entries()
-        .find(|e| {
-            e.client == client
-                && matches!(
-                    e.kind,
-                    nv_rs_core::rmapi::gpu::Kind::Device | nv_rs_core::rmapi::gpu::Kind::Subdevice
-                )
-        })
-        .map(|e| e.gpu_id)
-}
-
 /// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may
 /// mutate event registrations, action masks, or async waiters, and re-syncs it on every return
 /// path while the caller still holds `nv_rs_rmapi_lock`.
