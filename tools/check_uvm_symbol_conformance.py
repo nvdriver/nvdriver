@@ -67,6 +67,15 @@ R620_ACCESS_BITS_HANDLERS = (
     "nv_rs_uvm_iface_access_bits_buf_dump",
 )
 
+# The 620 profile refuses this one entry point before it reaches its Rust handler:
+# 620's UVM dereferences workSubmissionOffset whenever it rings a doorbell, and a
+# retained channel gives the bridge neither the BAR0 mapping nor the userd page to
+# derive it from (kernel-open/uvm_bridge/nv_uvm_abi.h).  The bridge keeps exporting
+# the symbol (stock UVM must link) but imports one Rust handler fewer, so the gate
+# names that handler instead of loosening the count for any other missing wiring.
+R620_REFUSED_SYMBOL = "nvUvmInterfaceRetainChannel"
+R620_REFUSED_HANDLER = "nv_rs_uvm_iface_retain_channel"
+
 
 def find_tool(name: str) -> str:
     return shutil.which(name) or f"/sbin/{name}"
@@ -242,6 +251,7 @@ def evaluate_conformance(
     stock_nvidia_version: str = "",
     skipped_exact_gate: bool = False,
     expected_symbol_count: int = 76,
+    uvm_abi: str = "580",
     allowed_crc_differences: frozenset[str] = frozenset(),
 ) -> dict:
     required_uvm_syms = sorted(stock_uvm_und & stock_nv_def)
@@ -302,6 +312,9 @@ def evaluate_conformance(
     expected_backing_count = 76 + len(REQUIRED_BRIDGE_HELPERS)
     if check_access_bits:
         expected_backing_count += len(R620_ACCESS_BITS_HANDLERS)
+    refuses_retain_channel = uvm_abi == "620" and R620_REFUSED_SYMBOL in required_uvm_syms
+    if refuses_retain_channel:
+        expected_backing_count -= 1
     allowed_crc_mismatches = []
     unexpected_crc_mismatches = []
     for mismatch in crc_mismatches:
@@ -327,6 +340,12 @@ def evaluate_conformance(
     }
     if check_access_bits:
         internal_checks["r620_access_bits_handlers_wired"] = not missing_access_bits_handlers
+    if refuses_retain_channel:
+        # The count is one lower, so require that this named handler is the one
+        # absent: it keeps any other missing handler failing the count.
+        internal_checks["r620_retain_channel_refused_before_its_rust_handler"] = (
+            R620_REFUSED_HANDLER not in bridge_nv_rs_imports
+        )
     checks = {**exact_checks, **internal_checks}
     passed = all(internal_checks.values()) if skipped_exact_gate else all(checks.values())
 
@@ -339,6 +358,7 @@ def evaluate_conformance(
         "stock_uvm_ko": str(stock_uvm_ko),
         "stock_nvidia_ko": str(stock_nv_ko),
         "expected_symbol_count": expected_symbol_count,
+        "uvm_abi": uvm_abi,
         "allowed_crc_differences": sorted(allowed_crc_differences),
         "allowed_crc_mismatches": allowed_crc_mismatches,
         "missing_access_bits_handlers": missing_access_bits_handlers,
@@ -398,6 +418,14 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--uvm-abi",
+        choices=("580", "620"),
+        help=(
+            "UVM ABI profile the bridge was built with (NV_RS_UVM_ABI; default: 580). "
+            "620 refuses nvUvmInterfaceRetainChannel, so its backing set is one smaller"
+        ),
+    )
+    parser.add_argument(
         "--allow-crc-difference",
         action="append",
         default=[],
@@ -410,6 +438,9 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
+    uvm_abi = args.uvm_abi or os.environ.get("NV_RS_UVM_ABI") or "580"
+    if uvm_abi not in ("580", "620"):
+        parser.error(f"unsupported UVM ABI profile {uvm_abi!r}; expected 580 or 620")
     target = stock_abi.target_abi(args.target_stock_abi)
     expected_symbol_count = (
         args.expected_symbol_count
@@ -476,6 +507,7 @@ def main() -> int:
         stock_nvidia_version=stock_nvidia_version,
         skipped_exact_gate=skipped_exact_gate,
         expected_symbol_count=expected_symbol_count,
+        uvm_abi=uvm_abi,
         allowed_crc_differences=frozenset(args.allow_crc_difference),
     )
     passed = report["passed"]
@@ -494,6 +526,7 @@ def main() -> int:
         "reference_driver_version": reference_version,
         "stock_nvidia_version": stock_nvidia_version,
         "skipped_exact_gate": skipped_exact_gate,
+        "uvm_abi": uvm_abi,
         "required_symbols": report["required_symbol_count"],
         "exact_crc_matches": report["exact_crc_match_count"],
         "rust_ffi_backing": report["rust_ffi_backing_count"],
