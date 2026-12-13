@@ -1212,6 +1212,50 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
             self.assertIn("descendants did not exit after SIGKILL: 646465", out)
             self.assertIn("descendants did not exit after SIGKILL: 646465", log_out.read_text(encoding="utf-8"))
 
+    def test_sudo_kill_timeout_escalates_and_logs_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 656565
+            fake_proc.stdout = fake_stdout
+            fake_proc.poll.return_value = None
+            fake_proc.wait.side_effect = subprocess.TimeoutExpired(["sudo", "-n", "qemu"], 0.05)
+
+            seen_timeouts: list[tuple[list[str], object]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                seen_timeouts.append((list(cmd), _kwargs.get("timeout")))
+                if "-0" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if "-TERM" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, _kwargs.get("timeout") or 0.05)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            try:
+                with (
+                    mock.patch.object(vfio.os, "geteuid", return_value=1000),
+                    mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
+                    mock.patch.object(vfio.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(vfio, "_descendant_pids", return_value=[]),
+                ):
+                    out, rc, timed_out = vfio.run_qemu_streaming(
+                        ["sudo", "-n", "qemu-system-x86_64"],
+                        log_out,
+                        timeout=0.05,
+                        grace_seconds=0.05,
+                    )
+            finally:
+                os.close(w_fd)
+
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertTrue(all(t is not None and float(t) > 0 for _, t in seen_timeouts))
+            self.assertTrue(any("-KILL" in cmd for cmd, _ in seen_timeouts))
+            self.assertIn("SIGTERM: sudo kill -TERM timed out", out)
+            self.assertIn("WARNING: failed to reap timed-out process 656565", out)
+
 
 if __name__ == "__main__":
     unittest.main()

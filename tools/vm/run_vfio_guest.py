@@ -1031,7 +1031,7 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
-def verify_sudo_cleanup_privileges() -> None:
+def verify_sudo_cleanup_privileges(timeout: float = 5.0) -> None:
     """Verify non-interactive `sudo -n kill` works before launching a root-owned QEMU process.
 
     `build_qemu_cmd()` invokes QEMU under `sudo -n`. When a non-root caller times out or
@@ -1039,12 +1039,19 @@ def verify_sudo_cleanup_privileges() -> None:
     Failing fast here avoids unbinding a GPU or leaking a live QEMU holding `/dev/vfio/<group>`
     when sudoers only permits `qemu-system-x86_64` and not `kill`.
     """
-    probe = subprocess.run(
-        ["sudo", "-n", "kill", "-0", str(os.getpid())],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        probe = subprocess.run(
+            ["sudo", "-n", "kill", "-0", str(os.getpid())],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "non-root VFIO runs require passwordless `sudo -n kill` so timed-out QEMU "
+            f"processes can be reaped cleanly (probe timed out after {timeout}s)"
+        ) from exc
     if probe.returncode != 0:
         detail = (probe.stderr or probe.stdout or "").strip()
         raise RuntimeError(
@@ -1123,6 +1130,7 @@ def _signal_process_tree(
     extra_descendants: Sequence[Tuple[int, str]] = (),
     proc_root: Path = Path("/proc"),
     discovered: Optional[List[Tuple[int, str]]] = None,
+    timeout: float = 5.0,
 ) -> Optional[str]:
     """Signal process group `pgid` and every live descendant PID. Returns error text on failure."""
     live_targets: List[int] = []
@@ -1139,12 +1147,16 @@ def _signal_process_tree(
     if use_sudo:
         sig_name = signal.Signals(sig).name.removeprefix("SIG")
         targets = [f"-{pgid}", *(str(pid) for pid in live_targets)]
-        res = subprocess.run(
-            ["sudo", "-n", "kill", f"-{sig_name}", "--", *targets],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                ["sudo", "-n", "kill", f"-{sig_name}", "--", *targets],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return f"sudo kill -{sig_name} timed out after {timeout}s"
         if res.returncode == 0:
             return None
         err = (res.stderr or res.stdout or "").strip()
@@ -1256,6 +1268,7 @@ def run_qemu_streaming(
                         tracked.pop(pid, None)
                 return surviving_now
 
+            signal_timeout = max(grace_seconds, 0.05)
             reap_errors: List[str] = []
             eof_seen = not drain_output
             if proc.poll() is None or tracked:
@@ -1266,6 +1279,7 @@ def run_qemu_streaming(
                     use_sudo=need_sudo_kill,
                     extra_descendants=list(tracked.items()),
                     discovered=term_discovered,
+                    timeout=signal_timeout,
                 )
                 for pid, st in term_discovered:
                     tracked[pid] = st
@@ -1297,6 +1311,7 @@ def run_qemu_streaming(
                     use_sudo=need_sudo_kill,
                     extra_descendants=surviving,
                     discovered=kill_discovered,
+                    timeout=signal_timeout,
                 )
                 for pid, st in kill_discovered:
                     tracked[pid] = st
