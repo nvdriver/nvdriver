@@ -49,6 +49,14 @@ pub enum AllocError {
     NoMemory,
 }
 
+/// Why [`RangeAllocator::deinit`] refused to release the tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeinitError {
+    /// The pool is not the single range `[0, size - 1]`: an allocation is still outstanding, or
+    /// the free ranges are fragmented.
+    NotWhole,
+}
+
 /// Source of allocator identities.
 ///
 /// Stock has no such field: `uvm_range_allocator_free` trusts its caller to pass a range that came
@@ -128,21 +136,25 @@ impl<const N: usize> RangeAllocator<N> {
 
     /// Release the tree (`uvm_range_allocator_deinit`).
     ///
-    /// Stock asserts that the only remaining node is the whole space, i.e. that every allocation
-    /// was freed first.
-    pub fn deinit(&mut self) {
-        debug_assert_eq!(
-            self.tree.len(),
-            1,
-            "deinit with an allocation still outstanding"
-        );
-        if let Some(index) = self.tree.first() {
-            debug_assert!(
-                self.tree.start(index) == 0 && self.tree.end(index) == self.size - 1,
-                "deinit with a fragmented free pool"
-            );
-            self.tree.remove(index);
+    /// Stock takes the first free node in `[0, size - 1]`, asserts that its range is the whole
+    /// space, and removes it anyway. The assertions are compiled out of a release build, so a
+    /// teardown with an allocation still outstanding there removes a range that is not the whole
+    /// space and the addresses above it are lost: returning the outstanding token afterwards
+    /// restores only the part the allocation owned. That assertion is a typed error here, checked
+    /// before anything is removed, so a refused teardown changes nothing and the caller can
+    /// return the token and try again.
+    pub fn deinit(&mut self) -> Result<(), DeinitError> {
+        let Some(index) = self.tree.first() else {
+            return Err(DeinitError::NotWhole);
+        };
+        if self.tree.len() != 1
+            || self.tree.start(index) != 0
+            || self.tree.end(index) != self.size - 1
+        {
+            return Err(DeinitError::NotWhole);
         }
+        self.tree.remove(index);
+        Ok(())
     }
 
     /// Allocate `size` addresses aligned to `alignment` (`uvm_range_allocator_alloc`).
@@ -279,8 +291,24 @@ mod tests {
             RangeAllocator::<4>::new(0).err(),
             Some(AllocError::InvalidSize)
         );
-        allocator.deinit();
+        allocator.deinit().unwrap();
         assert_eq!(allocator.free_range_count(), 0);
+    }
+
+    #[test]
+    fn deinit_refuses_a_pool_that_is_not_whole() {
+        // One allocation is outstanding, so the only free range is [1, 7]. Removing it would lose
+        // those addresses: the token restores only [0, 0] if the pool is discarded first.
+        let mut allocator = RangeAllocator::<3>::new(8).unwrap();
+        let token = allocator.alloc(1, 1).unwrap();
+        assert_eq!(allocator.deinit(), Err(DeinitError::NotWhole));
+        check(&allocator, &[(1, 7)]);
+        allocator.free(token).unwrap();
+        check(&allocator, &[(0, 7)]);
+        allocator.deinit().unwrap();
+        assert_eq!(allocator.free_range_count(), 0);
+        // A pool that is already gone is not whole either.
+        assert_eq!(allocator.deinit(), Err(DeinitError::NotWhole));
     }
 
     #[test]
@@ -424,7 +452,7 @@ mod tests {
             allocator.free(allocation).unwrap();
         }
         assert_eq!(allocator.free_range_count(), 1);
-        allocator.deinit();
+        allocator.deinit().unwrap();
     }
 
     #[test]
@@ -559,6 +587,6 @@ mod tests {
             allocator.free(allocation).unwrap();
         }
         assert_eq!(allocator.free_range_count(), 1);
-        allocator.deinit();
+        allocator.deinit().unwrap();
     }
 }
