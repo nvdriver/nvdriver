@@ -12237,11 +12237,34 @@ impl Engine for LiveEnginePool {
         bar0_b: u64,
         bar1_b: u64,
     ) -> Option<(u8, u8)> {
-        self.setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
+        if let Some(ids) = self.setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b) {
+            return Some(ids);
+        }
+        // Q156 (site 4): a GA10x pair has no LiveEngines on the TU104 route, so
+        // `Node::p2p_object`'s construct-time setup falls through to the GA10x
+        // peer table in `rmapi_node` — the ONE owner of GA10x pair state, shared
+        // with `ensure_p2p_peer_id`'s lazy setup (stock's owner is likewise the
+        // P2P-object construct). `gpu.rs` itself is untouched.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            unsafe { crate::rmapi_node::ga10x_p2p_setup(gpu_a, gpu_b) }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            None
+        }
     }
 
     fn p2p_mailbox_teardown(&mut self, gpu_a: u32, gpu_b: u32) {
         self.teardown_p2p_mailbox(gpu_a, gpu_b);
+        // Q156: release the GA10x table's reference for the same pair (a no-op
+        // when the pair is not in the table — e.g. a LiveEngine pair above).
+        // This is where `Node`'s P2P-object free path (`gpu.rs`, `Kind::P2p`)
+        // reaches the table, exactly as it reaches the LiveEngine teardown.
+        #[cfg(not(nv_rs_edu_guest))]
+        unsafe {
+            crate::rmapi_node::ga10x_p2p_release(gpu_a, gpu_b);
+        }
     }
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
