@@ -247,6 +247,139 @@ class EnsureRejectTest(_ClearOverrides, unittest.TestCase):
             self.assertFalse(module.exists(), "a module with unpatched return sites stayed loadable")
 
 
+class EnsureAnnotationFailureTest(_ClearOverrides, unittest.TestCase):
+    def test_failed_annotation_leaves_the_reload_path(self):
+        # annotate() refuses to replace the blob, so the bytes stay original; the module built
+        # from them is still unpatched and must not stay where dev_reload.sh would insmod it.
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel_output = pathlib.Path(tmp)
+            (kernel_output / ".config").write_text("CONFIG_MITIGATION_RETHUNK=y\n")
+            module = kernel_output / "nvidia_rs.ko"
+            original = _synthetic_elf(extended=False, thunk_rela=True, repaired=False)
+            module.write_bytes(original)
+            obj = kernel_output / "nv-rust.o_binary"
+            obj.write_bytes(original)
+            real_locate, real_annotate = MOD.locate_objtool, MOD.annotate
+
+            def refuse(*_args, **_kwargs):
+                raise SystemExit("objtool answered neither the 5.19+ nor the `check` form")
+
+            MOD.locate_objtool = lambda *_: pathlib.Path("/bin/true")
+            MOD.annotate = refuse
+            try:
+                with self.assertRaises(SystemExit):
+                    MOD.ensure(module, obj, None, kernel_output, True)
+            finally:
+                MOD.locate_objtool, MOD.annotate = real_locate, real_annotate
+            self.assertFalse(
+                module.exists(), "a module with unpatched return sites stayed loadable"
+            )
+            self.assertEqual(obj.read_bytes(), original, "the blob was replaced by a failed run")
+
+
+class MitigationSiteGateTest(_ClearOverrides, unittest.TestCase):
+    """The measured module state passes; a lost indirect table does not."""
+
+    MEASURED = {
+        "path": "module.ko",
+        "machine_is_x86_64": True,
+        "return_thunk_sites": 4378,
+        "return_sites": 4378,
+        "missing_return_sites": 0,
+        "indirect_thunk_sites": 337,
+        "retpoline_sites": 336,
+        "missing_retpoline_sites": 1,
+        "has_return_site_table": True,
+        "has_retpoline_site_table": True,
+    }
+
+    @staticmethod
+    def _module(tmp) -> pathlib.Path:
+        module = pathlib.Path(tmp) / "nvidia_rs.ko"
+        module.write_bytes(b"")
+        return module
+
+    def _check(self, **changes) -> int:
+        report = dict(self.MEASURED, **changes)
+        with tempfile.TemporaryDirectory() as tmp:
+            module = self._module(tmp)
+            real = MOD.coverage
+            MOD.coverage = lambda _path: dict(report)
+            try:
+                return MOD.check(module, True)
+            finally:
+                MOD.coverage = real
+
+    def test_measured_one_site_indirect_deficit_passes(self):
+        # raw: 337 indirect thunk calls, 337 .retpoline_sites entries, one site unregistered.
+        self.assertEqual(self._check(), 0)
+
+    def test_missing_indirect_table_fails_the_gate(self):
+        self.assertEqual(
+            self._check(
+                retpoline_sites=0,
+                missing_retpoline_sites=337,
+                has_retpoline_site_table=False,
+            ),
+            1,
+        )
+
+    def test_module_without_indirect_calls_needs_no_table(self):
+        self.assertEqual(
+            self._check(
+                indirect_thunk_sites=0,
+                retpoline_sites=0,
+                missing_retpoline_sites=0,
+                has_retpoline_site_table=False,
+            ),
+            0,
+        )
+
+    def test_ensure_annotates_a_blob_whose_only_gap_is_the_indirect_table(self):
+        short = dict(
+            self.MEASURED,
+            retpoline_sites=0,
+            missing_retpoline_sites=337,
+            has_retpoline_site_table=False,
+        )
+        complete = dict(self.MEASURED, retpoline_sites=337, missing_retpoline_sites=0)
+        state = {"annotated": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            kernel_output = pathlib.Path(tmp)
+            (kernel_output / ".config").write_text("CONFIG_MITIGATION_RETHUNK=y\n")
+            module = self._module(tmp)
+            obj = kernel_output / "nv-rust.o_binary"
+            obj.write_bytes(b"")
+            real_coverage, real_locate, real_annotate = (
+                MOD.coverage,
+                MOD.locate_objtool,
+                MOD.annotate,
+            )
+
+            def fake_coverage(path):
+                if pathlib.Path(path).name == module.name:
+                    return dict(complete if state["annotated"] else short)
+                return dict(short)
+
+            def fake_annotate(_object, _objtool):
+                state["annotated"] = True
+                return {"return_sites_added": 0, "retpoline_sites_added": 337}
+
+            MOD.coverage = fake_coverage
+            MOD.locate_objtool = lambda *_: pathlib.Path("/bin/true")
+            MOD.annotate = fake_annotate
+            try:
+                status = MOD.ensure(module, obj, None, kernel_output, True)
+            finally:
+                MOD.coverage, MOD.locate_objtool, MOD.annotate = (
+                    real_coverage,
+                    real_locate,
+                    real_annotate,
+                )
+            self.assertEqual(status, 0)
+            self.assertTrue(state["annotated"], "the repair skipped a blob with no indirect table")
+
+
 class ElfTableTest(unittest.TestCase):
     def _elf(self, *, extended: bool):
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,9 +19,12 @@ so annotating a build that is already complete would drop the C sites. `--ensure
 checks first, annotates only the Rust object when the module is short, relinks, and fails
 the build if the tables are still incomplete.
 
-Only return sites gate the build. The indirect table is reported but not required: objtool
-leaves one indirect site unregistered on every measured build (336 of 337), so requiring it
-would fail builds that are as complete as the kernel's own objtool makes them.
+Return sites gate the build by count. The indirect table gates by presence, not by count:
+objtool leaves one indirect site unregistered on every measured build (336 of 337), so a count
+comparison would fail builds that are as complete as the kernel's own objtool makes them. A
+module that makes indirect thunk calls and registers no `.retpoline_sites` entry at all is a
+different state: the Rust blob's indirect registrations are missing, and the kernel cannot
+patch those calls at load (#678).
 
 `--stock-object`/`--stock-driver` report the stock driver's own prebuilt blobs
 (`nv-kernel.o_binary`, `nv-modeset-kernel.o_binary`) beside ours as a comparison baseline.
@@ -202,6 +205,20 @@ def coverage(path: pathlib.Path) -> dict:
         "has_return_site_table": return_index is not None,
         "has_retpoline_site_table": retpoline_index is not None,
     }
+
+
+def sites_complete(report: dict) -> bool:
+    """Can a mitigated kernel patch every mitigation site this module carries?
+
+    Return sites are compared exactly. The indirect table is required to exist once the module
+    makes indirect thunk calls, but not to cover all of them: the measured objtool deficit is
+    one site, and holding the build to zero would fail builds as complete as objtool makes
+    them. An absent or empty table is not that deficit, it is the missing registration #678
+    reports, so it fails the gate.
+    """
+    if report.get("missing_return_sites"):
+        return False
+    return not (report.get("indirect_thunk_sites") and not report.get("retpoline_sites"))
 
 
 def stock_blobs(
@@ -416,8 +433,10 @@ def _emit(payload: dict, as_json: bool) -> None:
     if payload["coverage"]["missing_return_sites"]:
         line += f"  MISSING {payload['coverage']['missing_return_sites']}"
     if payload["coverage"]["missing_retpoline_sites"]:
-        # Reported, not gated: one indirect site stays unregistered on measured builds.
+        # Gated by presence only: one indirect site stays unregistered on measured builds.
         line += f"  indirect missing {payload['coverage']['missing_retpoline_sites']}"
+    if payload["coverage"]["indirect_thunk_sites"] and not payload["coverage"]["retpoline_sites"]:
+        line += f"  no {RETPOLINE_SITES} entry"
     print(line)
     _emit_stock_baseline(baseline)
 
@@ -426,18 +445,27 @@ def check(
     module: pathlib.Path, as_json: bool, baseline: list[dict] | None = None
 ) -> int:
     report = coverage(module)
-    payload: dict = {"ok": report["missing_return_sites"] == 0, "coverage": report}
+    payload: dict = {"ok": sites_complete(report), "coverage": report}
     if baseline:
         payload["stock_baseline"] = list(baseline)
     _emit(payload, as_json)
     if not payload["ok"]:
-        print(
-            f"check_return_sites: {report['missing_return_sites']} of "
-            f"{report['return_thunk_sites']} return-thunk calls in {module} have no "
-            f"{RETURN_SITES} entry, so a mitigated kernel cannot patch them (#678). "
-            "Run `--ensure` (the module build does) to annotate nv-rust.o_binary.",
-            file=sys.stderr,
-        )
+        if report["missing_return_sites"]:
+            print(
+                f"check_return_sites: {report['missing_return_sites']} of "
+                f"{report['return_thunk_sites']} return-thunk calls in {module} have no "
+                f"{RETURN_SITES} entry, so a mitigated kernel cannot patch them (#678). "
+                "Run `--ensure` (the module build does) to annotate nv-rust.o_binary.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"check_return_sites: {module} makes {report['indirect_thunk_sites']} "
+                f"indirect-thunk calls and registers no {RETPOLINE_SITES} entry, so a "
+                "mitigated kernel cannot patch them (#678). Run `--ensure` (the module "
+                "build does) to annotate nv-rust.o_binary.",
+                file=sys.stderr,
+            )
     return 0 if payload["ok"] else 1
 
 
@@ -465,7 +493,7 @@ def ensure(
         _emit(with_baseline({"skipped": True, "reason": f"{module} is not built"}), as_json)
         return 0
     report = coverage(module)
-    if report["missing_return_sites"] == 0:
+    if sites_complete(report):
         _emit(with_baseline({"ok": True, "annotated": False, "coverage": report}), as_json)
         return 0
     if os.environ.get("NV_RS_RETURN_SITES_REBUILD") == "1":
@@ -516,7 +544,11 @@ def ensure(
             return
         print(f"check_return_sites: removed the rejected {module}", file=sys.stderr)
 
-    if obj_report["missing_return_sites"]:
+    # A blob that carries return sites but no indirect table is still short: annotating it is
+    # what registers the Rust indirect sites on a per-object-objtool kernel.
+    if obj_report["missing_return_sites"] or (
+        obj_report["indirect_thunk_sites"] and not obj_report["retpoline_sites"]
+    ):
         objtool = locate_objtool(kernel_output)
         if objtool is None:
             print(
@@ -531,7 +563,14 @@ def ensure(
             discard_module()
             return 1
         original = object_path.read_bytes()
-        payload["annotation"] = annotate(object_path, objtool)
+        try:
+            payload["annotation"] = annotate(object_path, objtool)
+        except BaseException:
+            # annotate() refuses to replace the object, so the blob is still the original one.
+            # The module built from it is not whole and this build is failing: it must not stay
+            # where dev_reload.sh would insmod it (#678).
+            discard_module()
+            raise
         payload["annotated"] = True
         print(
             f"annotated {object_path.name} with {payload['annotation']['return_sites_added']} "
@@ -553,18 +592,28 @@ def ensure(
             return 1
     final = coverage(module)
     payload["coverage"] = final
-    payload["ok"] = final["missing_return_sites"] == 0
+    payload["ok"] = sites_complete(final)
     _emit(payload, as_json)
     if not payload["ok"]:
         restore_original()
         discard_module()
-        print(
-            "check_return_sites: "
-            f"{final['missing_return_sites']} return sites are still unregistered after "
-            "annotation. The kernel's objtool pass may be replacing the annotated table; "
-            "report this on #678 rather than loading the module.",
-            file=sys.stderr,
-        )
+        if final["missing_return_sites"]:
+            print(
+                "check_return_sites: "
+                f"{final['missing_return_sites']} return sites are still unregistered after "
+                "annotation. The kernel's objtool pass may be replacing the annotated table; "
+                "report this on #678 rather than loading the module.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "check_return_sites: "
+                f"{module} still registers no {RETPOLINE_SITES} entry for its "
+                f"{final['indirect_thunk_sites']} indirect-thunk calls. The kernel's objtool "
+                "pass may be replacing the annotated table; report this on #678 rather than "
+                "loading the module.",
+                file=sys.stderr,
+            )
         return 1
     return 0
 
