@@ -209,10 +209,11 @@ impl<const N: usize> RangeAllocator<N> {
             return Ok(allocation);
         }
 
-        debug_assert!(
-            self.tree.release_slot(slot),
-            "the trial slot was reserved here"
-        );
+        // Unconditional, never inside `debug_assert!`: that would skip the call entirely in a
+        // release build, and the reserved slot would stay lost for the life of this allocator, so
+        // a later allocation would fail with `NoMemory` even with every live range freed.
+        let released = self.tree.release_slot(slot);
+        debug_assert!(released, "the trial slot was reserved here");
         Err(AllocError::AddressInUse)
     }
 
@@ -309,6 +310,35 @@ mod tests {
         allocator.free(third).unwrap();
         check(&allocator, &[(0, 999)]);
         assert_eq!(allocator.free_range_count(), 1);
+    }
+
+    #[test]
+    fn a_failed_fit_gives_its_trial_slot_back() {
+        // Three slots hold two live allocations and one free range. Consuming the last free range
+        // leaves exactly one spare slot, which the failed fit below reserves and must hand back.
+        let mut allocator = RangeAllocator::<3>::new(8).unwrap();
+        let first = allocator.alloc(1, 8).unwrap();
+        assert_eq!(first.aligned_start(), 0);
+        let rest = allocator.alloc(7, 1).unwrap();
+        assert_eq!(rest.aligned_start(), 1);
+
+        let spare = allocator.tree.spare_slot_count();
+        assert_eq!(allocator.alloc(1, 1).unwrap_err(), AllocError::AddressInUse);
+        assert_eq!(
+            allocator.tree.spare_slot_count(),
+            spare,
+            "a reservation that found no range must not consume a slot"
+        );
+
+        allocator.free(first).unwrap();
+        let again = allocator
+            .alloc(1, 1)
+            .expect("the trial slot of the failed fit must be back");
+        assert_eq!(again.aligned_start(), 0);
+
+        allocator.free(again).unwrap();
+        allocator.free(rest).unwrap();
+        check(&allocator, &[(0, 7)]);
     }
 
     #[test]

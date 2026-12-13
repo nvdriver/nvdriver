@@ -128,13 +128,12 @@ impl<const N: usize> RbTree<N> {
         self.len == 0
     }
 
-    /// Key of `index`. Panics only if `index` is out of range.
+    /// Key of `index`. Panics if `index` is not a live node of this tree.
     ///
-    /// A released slot still answers with its last stored key, which is zero because releasing
-    /// clears the node. Stock frees the node instead, so reading it there is a use-after-free;
-    /// this bracket does not claim to detect that, because the links alone cannot tell a released
-    /// slot from a live single-node tree. Callers pass indices they hold live.
+    /// A released or still-reserved slot holds no key, and its stored field is zero, which is
+    /// itself a valid key: the slot state decides, and the value cannot.
     pub fn key(&self, index: u32) -> u64 {
+        assert!(self.is_live(index), "key of a slot that is not a live node");
         self.nodes[index as usize].key
     }
 
@@ -243,6 +242,21 @@ impl<const N: usize> RbTree<N> {
     /// True for a slot taken by [`Self::reserve`] and not yet linked or released.
     fn is_reserved(&self, slot: u32) -> bool {
         (slot as usize) < N && self.state[slot as usize] == Slot::Reserved
+    }
+
+    /// True for a slot that is linked into the tree.
+    fn is_live(&self, slot: u32) -> bool {
+        (slot as usize) < N && self.state[slot as usize] == Slot::Live
+    }
+
+    /// Number of slots that can still be reserved. Test-only: production code learns the same
+    /// thing from [`Self::reserve`] returning `None`.
+    #[cfg(test)]
+    pub fn spare_slot_count(&self) -> usize {
+        self.state
+            .iter()
+            .filter(|state| **state == Slot::Free)
+            .count()
     }
 
     /// Where `key` belongs, or [`InsertError::InUse`] if it is already there.

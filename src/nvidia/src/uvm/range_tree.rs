@@ -175,6 +175,12 @@ impl<const N: usize> RangeTree<N> {
         self.tree.release_slot(slot)
     }
 
+    /// Slots that can still be reserved. Test-only; see [`RbTree::spare_slot_count`].
+    #[cfg(test)]
+    pub fn spare_slot_count(&self) -> usize {
+        self.tree.spare_slot_count()
+    }
+
     /// Add `[start, end]` in a slot obtained from [`Self::reserve`] (`uvm_range_tree_add`).
     pub fn put(&mut self, slot: u32, start: u64, end: u64) -> Result<u32, AddError> {
         self.check_add(start, end)?;
