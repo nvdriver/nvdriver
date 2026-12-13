@@ -6,6 +6,14 @@ fn put(output: &mut [u8; 60], index: usize, value: u32) {
 }
 /// CPU-image subset. The original initial raw version-byte read is unchecked;
 /// an out-of-backing pointer is an explicit safety error here.
+///
+/// `output` is the *decoded* 60-byte header, not a copy of the raw DCB block, so
+/// the two offset spaces differ: the signature `0x4edcbdcb` is `values[5]`, a
+/// 4-byte load at raw `+6` (four version bytes, then the 2-byte size field), and
+/// lands at `output[12..16]`, which is where `check_signature` compares it. When
+/// scanning a VBIOS image for the signature bytes `cb bd dc 4e`, the DCB base is
+/// `hit - 6`; subtracting 12 (the decoded offset) lands six bytes early and the
+/// version-byte check rejects the candidate.
 pub fn parse_header(
     data: &[u8],
     offset: u32,
