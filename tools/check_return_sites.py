@@ -19,12 +19,13 @@ so annotating a build that is already complete would drop the C sites. `--ensure
 checks first, annotates only the Rust object when the module is short, relinks, and fails
 the build if the tables are still incomplete.
 
-Return sites gate the build by count. The indirect table gates by presence, not by count:
-objtool leaves one indirect site unregistered on every measured build (336 of 337), so a count
-comparison would fail builds that are as complete as the kernel's own objtool makes them. A
-module that makes indirect thunk calls and registers no `.retpoline_sites` entry at all is a
-different state: the Rust blob's indirect registrations are missing, and the kernel cannot
-patch those calls at load (#678).
+Both tables gate by count. The indirect one is compared against the number of indirect thunk
+calls the module relocates against, and the difference between the two tables' (section, offset)
+pairs is reported but never gated: the relink rewrites `.rela.retpoline_sites`, so a complete
+module still shows an offset diff of 1 locally and 6 on the 6.8 runner. Entry counts do not shift
+with it -- 337 entries for 337 calls, 386 for 386 -- so a short count is the state that means the
+Rust blob's indirect registrations are missing and the kernel cannot patch those calls at load
+(#678).
 
 `--stock-object`/`--stock-driver` report the stock driver's own prebuilt blobs
 (`nv-kernel.o_binary`, `nv-modeset-kernel.o_binary`) beside ours as a comparison baseline.
@@ -210,18 +211,21 @@ def coverage(path: pathlib.Path) -> dict:
 def sites_complete(report: dict) -> bool:
     """Can a mitigated kernel patch every mitigation site this module carries?
 
-    Return sites are compared exactly. The indirect table is required to exist once the module
-    makes indirect thunk calls, but its offset diff is not a coverage count: the table's
-    relocations are rewritten by the relink, so an annotated blob and the module built from it
-    report differing (section, offset) pairs even when every entry is present. Measured on
-    fully registered modules: 386/386 entries with an offset diff of 1 on one host and 6 on
-    the 6.8 runner, so no bound on that diff distinguishes registration from a layout shift.
-    An absent or empty table is the missing registration #678 reports, so it fails the gate;
-    the exact per-site check runs on the object, where the audit can compare one file.
+    Both tables are compared by entry count. Return sites must cover every return-thunk call
+    exactly. The indirect table must carry at least as many entries as the module makes indirect
+    thunk calls; extra entries are allowed, because objtool may register a site the relocation
+    scan does not see.
+
+    The count, not the (section, offset) pairs, is the signal on a linked module: the relink
+    rewrites `.rela.retpoline_sites`, so one pair in a fully registered table still matches
+    nothing (an offset diff of 1 here, 6 on the 6.8 runner) while the counts stay 337/337 and
+    386/386. The object is not consulted on the success path: `nv-rust.o_binary` on disk is the
+    pristine blob until a short module makes `ensure` annotate it, so requiring object entries
+    here would relink every build that the kernel's own objtool pass already completed.
     """
     if report.get("missing_return_sites"):
         return False
-    return not (report.get("indirect_thunk_sites") and not report.get("retpoline_sites"))
+    return report.get("retpoline_sites", 0) >= report.get("indirect_thunk_sites", 0)
 
 
 def stock_blobs(
@@ -476,10 +480,11 @@ def _emit(payload: dict, as_json: bool) -> None:
         line += f"  MISSING {payload['coverage']['missing_return_sites']}"
     if payload["coverage"]["missing_retpoline_sites"]:
         # A relink rewrites the table's relocations, so this offset diff is reported for
-        # diagnosis but not gated: the gate is the table's presence (see sites_complete).
+        # diagnosis but not gated: the gate is the entry count (see sites_complete).
         line += f"  indirect offsets differ {payload['coverage']['missing_retpoline_sites']}"
-    if payload["coverage"]["indirect_thunk_sites"] and not payload["coverage"]["retpoline_sites"]:
-        line += f"  no {RETPOLINE_SITES} entry"
+    short = payload["coverage"]["indirect_thunk_sites"] - payload["coverage"]["retpoline_sites"]
+    if short > 0:
+        line += f"  SHORT {short}"
     print(line)
     _emit_stock_baseline(baseline)
 
@@ -504,9 +509,10 @@ def check(
         else:
             print(
                 f"check_return_sites: {module} makes {report['indirect_thunk_sites']} "
-                f"indirect-thunk calls and registers no {RETPOLINE_SITES} entry, so a "
-                "mitigated kernel cannot patch them (#678). Run `--ensure` (the module "
-                "build does) to annotate nv-rust.o_binary.",
+                f"indirect-thunk calls and registers {report['retpoline_sites']} "
+                f"{RETPOLINE_SITES} entries, so a mitigated kernel cannot patch them "
+                "(#678). Run `--ensure` (the module build does) to annotate "
+                "nv-rust.o_binary.",
                 file=sys.stderr,
             )
     return 0 if payload["ok"] else 1
@@ -580,9 +586,9 @@ def ensure(
                 f"{gaps_report['missing_return_sites']} of "
                 f"{gaps_report['return_thunk_sites']} return-thunk sites"
             )
-        if gaps_report["indirect_thunk_sites"] and not gaps_report["retpoline_sites"]:
+        if gaps_report["retpoline_sites"] < gaps_report["indirect_thunk_sites"]:
             gaps.append(
-                f"no {RETPOLINE_SITES} entry for "
+                f"{gaps_report['retpoline_sites']} of "
                 f"{gaps_report['indirect_thunk_sites']} indirect-thunk sites"
             )
         return " and ".join(gaps) or "no registered mitigation sites"
@@ -673,8 +679,9 @@ def ensure(
         else:
             print(
                 "check_return_sites: "
-                f"{module} still registers no {RETPOLINE_SITES} entry for its "
-                f"{final['indirect_thunk_sites']} indirect-thunk calls. The kernel's objtool "
+                f"{module} still registers {final['retpoline_sites']} {RETPOLINE_SITES} "
+                f"entries for its {final['indirect_thunk_sites']} indirect-thunk calls. "
+                "The kernel's objtool "
                 "pass may be replacing the annotated table; report this on #678 rather than "
                 "loading the module.",
                 file=sys.stderr,

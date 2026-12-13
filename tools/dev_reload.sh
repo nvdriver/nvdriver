@@ -40,10 +40,20 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 # Existing on disk is not the same as passed: --ensure deletes a candidate it rejected only
-# best effort, and a copy that survived the failed build must never reach a GPU. Audit the
-# file itself before anything is unbound or inserted (#678).
+# best effort, and a copy that survived the failed build must never reach a GPU (#678).
+# Audit and insert one artifact, not one pathname: insmod reopens the path after teardown, so a
+# build running alongside this script could replace or remove the candidate in between. The audit
+# below covers a private copy, and that copy is what gets inserted.
+ROOT_DIR=$(git rev-parse --show-toplevel 2>/dev/null)
+[ -n "$ROOT_DIR" ] || ROOT_DIR=$(cd "$(dirname "$0")/.." && pwd)
+STAGE_DIR="$ROOT_DIR/tmp/dev_reload"
+KO_STAGE="$STAGE_DIR/$(basename "$KO")"
+mkdir -p "$STAGE_DIR"
+rm -f "$KO_STAGE"
+cp "$KO" "$KO_STAGE"
 if [ -f tools/check_return_sites.py ] &&
-    ! python3 tools/check_return_sites.py --check "$KO" >/dev/null; then
+    ! python3 tools/check_return_sites.py --check "$KO_STAGE" >/dev/null; then
+    rm -f "$KO_STAGE"
     echo "refusing: $KO fails the return-site audit (#678); rebuild with make modules" >&2
     exit 2
 fi
@@ -222,7 +232,8 @@ if [ -e /sys/module/nvidia_rs ]; then
     rmmod_wait nvidia_rs || exit 1
 fi
 
-sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo insmod "$KO_STAGE" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+rm -f "$KO_STAGE"
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 restore_persistence() {

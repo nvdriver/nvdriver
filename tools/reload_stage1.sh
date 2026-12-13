@@ -157,6 +157,26 @@ module_matches_mok() {
     return "${rc}"
 }
 
+# The build refuses a module it cannot make whole, but a copy can outlive a failed build and this
+# script would then sign, install and load it without asking again. Audit the artifact Stage 1
+# actually selected before signing or installing it (#678): MOK verification below covers the
+# signature, not the mitigation tables.
+audit_return_sites() {
+    local ko="$1"
+    case "$(basename "${ko}")" in
+        nvidia_rs.ko) ;;
+        *) return 0 ;;
+    esac
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "error: python3 is required to audit ${ko} for return-site coverage (#678)" >&2
+        return 1
+    fi
+    if ! python3 "${REPO_ROOT}/tools/check_return_sites.py" --check "${ko}" >/dev/null 2>&1; then
+        echo "error: ${ko} fails the return-site audit (#678); rebuild with 'make modules' and retry" >&2
+        return 1
+    fi
+}
+
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
@@ -166,10 +186,12 @@ for pair in \
     repo_ko="${pair%%:*}"
     inst_ko="${pair#*:}"
     if [ -f "${repo_ko}" ]; then
+        audit_return_sites "${repo_ko}" || exit 1
         if ! module_matches_mok "${repo_ko}"; then
             SIGN_TARGETS+=("${repo_ko}")
         fi
     elif [ -f "${inst_ko}" ]; then
+        audit_return_sites "${inst_ko}" || exit 1
         if ! module_matches_mok "${inst_ko}"; then
             SIGN_TARGETS+=("${inst_ko}")
         fi

@@ -98,7 +98,7 @@ class RetpolineDetectionTest(_ClearOverrides, unittest.TestCase):
             self.assertFalse(MOD.rethunk_enabled(pathlib.Path(tmp), release="nonexistent"))
             self.assertTrue(MOD.mitigation_enabled(pathlib.Path(tmp), release="nonexistent"))
 
-    def test_environment_override_wins(self):
+    def test_rethunk_environment_override_wins(self):
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / ".config").write_text("CONFIG_MITIGATION_RETHUNK=y\n")
             old = os.environ.get("NV_RS_KERNEL_RETHUNK")
@@ -426,7 +426,9 @@ class MitigationSiteGateTest(_ClearOverrides, unittest.TestCase):
         "return_sites": 4378,
         "missing_return_sites": 0,
         "indirect_thunk_sites": 337,
-        "retpoline_sites": 336,
+        # 337 entries for 337 calls: the relink shifts one (section, offset) pair, so the pair
+        # diff is 1 while the counts match (measured on the linked module, #678).
+        "retpoline_sites": 337,
         "missing_retpoline_sites": 1,
         "has_return_site_table": True,
         "has_retpoline_site_table": True,
@@ -449,9 +451,13 @@ class MitigationSiteGateTest(_ClearOverrides, unittest.TestCase):
             finally:
                 MOD.coverage = real
 
-    def test_measured_one_site_indirect_deficit_passes(self):
-        # raw: 337 indirect thunk calls, 337 .retpoline_sites entries, one site unregistered.
+    def test_measured_module_passes(self):
+        # 4378/4378 return sites, 337 .retpoline_sites entries for 337 indirect thunk calls.
         self.assertEqual(self._check(), 0)
+
+    def test_short_indirect_count_fails_the_gate(self):
+        # A table that covers only some of the calls leaves the rest unpatched at load.
+        self.assertEqual(self._check(retpoline_sites=336, missing_retpoline_sites=2), 1)
 
     def test_missing_indirect_table_fails_the_gate(self):
         self.assertEqual(
