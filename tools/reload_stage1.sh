@@ -179,40 +179,52 @@ audit_return_sites() {
 
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
+#
+# The source is selected once per module and copied into a private directory below. That copy is
+# what gets audited, signed, installed and inserted, so nothing after the audit reopens a pathname:
+# a build finishing mid-run cannot substitute an unaudited module for the one that was checked, and
+# an installed fallback is not replaced by a checkout copy that appeared after its audit.
+mkdir -p "${REPO_ROOT}/tmp"
+STAGE_DIR="$(mktemp -d "${REPO_ROOT}/tmp/stage1.XXXXXX")"
+cleanup_stage_dir() { rm -rf "${STAGE_DIR}"; }
+trap cleanup_stage_dir EXIT
 SIGN_TARGETS=()
+STAGED_CORE=""
+STAGED_BRIDGE=""
 for pair in \
     "${REPO_ROOT}/kernel-open/nvidia_rs.ko:${MOD_DIR}/nvidia_rs.ko" \
     "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko:${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
     repo_ko="${pair%%:*}"
     inst_ko="${pair#*:}"
     if [ -f "${repo_ko}" ]; then
-        audit_return_sites "${repo_ko}" || exit 1
-        if ! module_matches_mok "${repo_ko}"; then
-            SIGN_TARGETS+=("${repo_ko}")
-        fi
+        src_ko="${repo_ko}"
     elif [ -f "${inst_ko}" ]; then
-        audit_return_sites "${inst_ko}" || exit 1
-        if ! module_matches_mok "${inst_ko}"; then
-            SIGN_TARGETS+=("${inst_ko}")
-        fi
+        src_ko="${inst_ko}"
     else
         echo "error: required module not found in repo or ${MOD_DIR}: $(basename "${inst_ko}")" >&2
         exit 1
     fi
+    staged_ko="${STAGE_DIR}/$(basename "${inst_ko}")"
+    if ! install -m 0644 "${src_ko}" "${staged_ko}"; then
+        echo "error: cannot stage ${src_ko} for audit and signing" >&2
+        exit 1
+    fi
+    audit_return_sites "${staged_ko}" || exit 1
+    if ! module_matches_mok "${staged_ko}"; then
+        SIGN_TARGETS+=("${staged_ko}")
+    fi
+    case "$(basename "${inst_ko}")" in
+        nvidia_rs.ko) STAGED_CORE="${staged_ko}" ;;
+        *) STAGED_BRIDGE="${staged_ko}" ;;
+    esac
 done
 if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     bash "${REPO_ROOT}/tools/sign_modules.sh" "${SIGN_TARGETS[@]}"
 fi
-if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${REPO_ROOT}/kernel-open/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs.ko"
-fi
-if [ -f "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" ]; then
-    install -d -m 0755 "${MOD_DIR}"
-    install -m 0644 "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
-        "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
-fi
+install -d -m 0755 "${MOD_DIR}"
+install -m 0644 "${STAGED_CORE}" "${MOD_DIR}/nvidia_rs.ko"
+install -m 0644 "${STAGED_BRIDGE}" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
 for inst_ko in "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"; do
     if ! module_matches_mok "${inst_ko}"; then
         echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${inst_ko}" >&2
@@ -356,7 +368,7 @@ MASK
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-insmod "${MOD_DIR}/nvidia_rs.ko" \
+insmod "${STAGED_CORE}" \
     compat_chardev_major=1 \
     pci_target="${PCI_BDF}" \
     runtime_engines=1 \
@@ -370,7 +382,7 @@ if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm
 fi
 
-insmod "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
+insmod "${STAGED_BRIDGE}"
 insmod "${STOCK_DIR}/nvidia-modeset.ko"
 if [ ! -e /dev/nvidia-modeset ]; then
     mknod -m 0666 /dev/nvidia-modeset c 195 254
