@@ -2096,17 +2096,18 @@ pub unsafe extern "C" fn nv_rs_modeset_evo_service_sv(
     gpu_id: u32,
     head: u32,
     sor: u32,
+    dpy_id: u32,
     pclk_khz: u32,
     enable: u32,
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let _guard = LockGuard::acquire();
-        crate::evo_display::service_supervisor(gpu_id, head, sor, pclk_khz, enable)
+        crate::evo_display::service_supervisor(gpu_id, head, sor, dpy_id, pclk_khz, enable)
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (gpu_id, head, sor, pclk_khz, enable);
+        let _ = (gpu_id, head, sor, dpy_id, pclk_khz, enable);
         -19
     }
 }
