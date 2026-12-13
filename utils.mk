@@ -114,6 +114,20 @@ RUST_KERNEL_FLAGS += -C llvm-args=-align-all-functions=4
 endif
 endif
 
+# UVM ABI profile. 620 compiles the 620.85.02 nvUvmInterface layouts into the
+# Rust half of nvidia_rs.ko; it must match the bridge's NV_RS_UVM_ABI, because
+# the Rust structs are written straight into the caller's C block
+# (src/nvidia/src/uvm/interface_abi.rs). The default keeps the 580.178.04
+# reference ABI. Changing it changes RUST_KERNEL_EXTRA_FLAGS, whose receipt
+# below invalidates every Rust artifact, so the two halves cannot drift within
+# one make invocation.
+ifneq ($(filter-out 580 620,$(NV_RS_UVM_ABI)),)
+$(error NV_RS_UVM_ABI must be 580 (default) or 620)
+endif
+ifeq ($(NV_RS_UVM_ABI),620)
+RUST_KERNEL_EXTRA_FLAGS += --cfg nv_rs_uvm_abi_620
+endif
+
 # Matching580 conftest product selectors: ANY nonempty value enables a role.
 # Export passes both inherited environment and explicit `make NAME=value` as data. No CPUID/Xen detection.
 export VGX_BUILD VGX_KVM_BUILD VGX_DEVICE_VM_BUILD
