@@ -1031,6 +1031,54 @@ def build_qemu_cmd(
     return qemu_cmd
 
 
+def _run_bounded_helper(
+    cmd: Sequence[str],
+    timeout: float,
+) -> Tuple[Optional[int], str, Optional[str]]:
+    """Run a short-lived helper command with a strict wall-clock bound.
+
+    Returns `(returncode, output_text, error_text)`. Never raises `OSError`, `PermissionError`,
+    or `subprocess.TimeoutExpired`, and never blocks indefinitely waiting on a stalled
+    setuid-root helper (such as `sudo -n kill`) that a non-root caller cannot `SIGKILL`.
+    """
+    try:
+        helper = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except OSError as exc:
+        return None, "", str(exc)
+
+    try:
+        out, _ = helper.communicate(timeout=timeout)
+        return helper.returncode, (out or "").strip(), None
+    except subprocess.TimeoutExpired:
+        killed = False
+        try:
+            helper.kill()
+            killed = True
+        except ProcessLookupError:
+            killed = True
+        except OSError:
+            # Non-root callers get PermissionError trying to SIGKILL a setuid-root `sudo`
+            # helper; abandon it without blocking so teardown still reaches escalation on time.
+            pass
+        if killed:
+            try:
+                helper.wait(timeout=min(0.2, max(0.05, timeout)))
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        for stream in (helper.stdout, helper.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        return None, "", f"timed out after {timeout}s"
+
+
 def verify_sudo_cleanup_privileges(timeout: float = 5.0) -> None:
     """Verify non-interactive `sudo -n kill` works before launching a root-owned QEMU process.
 
@@ -1039,24 +1087,19 @@ def verify_sudo_cleanup_privileges(timeout: float = 5.0) -> None:
     Failing fast here avoids unbinding a GPU or leaking a live QEMU holding `/dev/vfio/<group>`
     when sudoers only permits `qemu-system-x86_64` and not `kill`.
     """
-    try:
-        probe = subprocess.run(
-            ["sudo", "-n", "kill", "-0", str(os.getpid())],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
+    rc, out, err = _run_bounded_helper(
+        ["sudo", "-n", "kill", "-0", str(os.getpid())],
+        timeout=timeout,
+    )
+    if err is not None:
+        raise RuntimeError(
+            "non-root VFIO runs require passwordless `sudo -n kill` so timed-out QEMU "
+            f"processes can be reaped cleanly (probe failed: {err})"
         )
-    except subprocess.TimeoutExpired as exc:
+    if rc != 0:
         raise RuntimeError(
             "non-root VFIO runs require passwordless `sudo -n kill` so timed-out QEMU "
-            f"processes can be reaped cleanly (probe timed out after {timeout}s)"
-        ) from exc
-    if probe.returncode != 0:
-        detail = (probe.stderr or probe.stdout or "").strip()
-        raise RuntimeError(
-            "non-root VFIO runs require passwordless `sudo -n kill` so timed-out QEMU "
-            f"processes can be reaped cleanly (probe failed: {detail or f'rc={probe.returncode}'})"
+            f"processes can be reaped cleanly (probe failed: {out or f'rc={rc}'})"
         )
 
 
@@ -1147,23 +1190,18 @@ def _signal_process_tree(
     if use_sudo:
         sig_name = signal.Signals(sig).name.removeprefix("SIG")
         targets = [f"-{pgid}", *(str(pid) for pid in live_targets)]
-        try:
-            res = subprocess.run(
-                ["sudo", "-n", "kill", f"-{sig_name}", "--", *targets],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return f"sudo kill -{sig_name} timed out after {timeout}s"
-        if res.returncode == 0:
+        rc, out, err = _run_bounded_helper(
+            ["sudo", "-n", "kill", f"-{sig_name}", "--", *targets],
+            timeout=timeout,
+        )
+        if err is not None:
+            return f"sudo kill -{sig_name} failed: {err}"
+        if rc == 0:
             return None
-        err = (res.stderr or res.stdout or "").strip()
-        err_lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+        err_lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
         if err_lines and all("no such process" in ln.lower() for ln in err_lines):
             return None
-        return err or f"sudo kill -{sig_name} exited with rc={res.returncode}"
+        return out or f"sudo kill -{sig_name} exited with rc={rc}"
 
     errors: List[str] = []
     try:

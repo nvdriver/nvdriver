@@ -961,17 +961,20 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
 
             kill_calls: list[list[str]] = []
 
-            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                kill_calls.append(cmd)
+            def fake_helper(
+                cmd: list[str], timeout: float = 5.0
+            ) -> tuple[int | None, str, str | None]:
+                _ = timeout
+                kill_calls.append(list(cmd))
                 if "-KILL" in cmd:
                     poll_state["killed"] = True
                     os.close(w_fd)
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return 0, "", None
 
             with (
                 mock.patch.object(vfio.os, "geteuid", return_value=1000),
                 mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc) as mock_popen,
-                mock.patch.object(vfio.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(vfio, "_run_bounded_helper", side_effect=fake_helper),
                 mock.patch.object(
                     vfio,
                     "_descendant_pids",
@@ -999,12 +1002,13 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
     def test_sudo_preflight_failure_refuses_before_spawning_qemu(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log_out = Path(td) / "serial.log"
-            failed = subprocess.CompletedProcess(
-                ["sudo", "-n", "kill", "-0", "1"], 1, "", "sudo: a password is required"
-            )
             with (
                 mock.patch.object(vfio.os, "geteuid", return_value=1000),
-                mock.patch.object(vfio.subprocess, "run", return_value=failed),
+                mock.patch.object(
+                    vfio,
+                    "_run_bounded_helper",
+                    return_value=(1, "sudo: a password is required", None),
+                ),
                 mock.patch.object(vfio.subprocess, "Popen") as mock_popen,
             ):
                 with self.assertRaises(RuntimeError) as ctx:
@@ -1030,7 +1034,7 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
 
             with (
                 mock.patch.object(vfio.os, "geteuid", return_value=0),
-                mock.patch.object(vfio.subprocess, "run") as mock_run,
+                mock.patch.object(vfio, "_run_bounded_helper") as mock_helper,
                 mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
             ):
                 out, rc, timed_out = vfio.run_qemu_streaming(
@@ -1041,7 +1045,7 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
             self.assertFalse(timed_out)
             self.assertEqual(rc, 0)
             self.assertEqual(out, "")
-            mock_run.assert_not_called()
+            mock_helper.assert_not_called()
 
     def test_keyboard_interrupt_reaps_process_tree(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1212,32 +1216,44 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
             self.assertIn("descendants did not exit after SIGKILL: 646465", out)
             self.assertIn("descendants did not exit after SIGKILL: 646465", log_out.read_text(encoding="utf-8"))
 
-    def test_sudo_kill_timeout_escalates_and_logs_warning(self) -> None:
+    def test_sudo_kill_timeout_with_permission_error_escalates_and_does_not_block(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             log_out = Path(td) / "serial.log"
             r_fd, w_fd = os.pipe()
             fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
-            fake_proc = mock.MagicMock()
-            fake_proc.pid = 656565
-            fake_proc.stdout = fake_stdout
-            fake_proc.poll.return_value = None
-            fake_proc.wait.side_effect = subprocess.TimeoutExpired(["sudo", "-n", "qemu"], 0.05)
+            fake_qemu = mock.MagicMock()
+            fake_qemu.pid = 656565
+            fake_qemu.stdout = fake_stdout
+            poll_state = {"killed": False}
+            fake_qemu.poll.side_effect = lambda: 0 if poll_state["killed"] else None
 
-            seen_timeouts: list[tuple[list[str], object]] = []
+            stalled_term_helper = mock.MagicMock()
+            stalled_term_helper.stdout = mock.MagicMock()
+            stalled_term_helper.stderr = None
+            stalled_term_helper.communicate.side_effect = subprocess.TimeoutExpired(
+                ["sudo", "-n", "kill", "-TERM"], 0.05
+            )
+            stalled_term_helper.kill.side_effect = PermissionError("Operation not permitted")
 
-            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                seen_timeouts.append((list(cmd), _kwargs.get("timeout")))
-                if "-0" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
+            seen_cmds: list[list[str]] = []
+
+            def fake_popen(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                seen_cmds.append(list(cmd))
+                if "qemu-system-x86_64" in cmd:
+                    return fake_qemu
                 if "-TERM" in cmd:
-                    raise subprocess.TimeoutExpired(cmd, _kwargs.get("timeout") or 0.05)
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return stalled_term_helper
+                if "-KILL" in cmd:
+                    poll_state["killed"] = True
+                ok_helper = mock.MagicMock()
+                ok_helper.returncode = 0
+                ok_helper.communicate.return_value = ("", None)
+                return ok_helper
 
             try:
                 with (
                     mock.patch.object(vfio.os, "geteuid", return_value=1000),
-                    mock.patch.object(vfio.subprocess, "Popen", return_value=fake_proc),
-                    mock.patch.object(vfio.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(vfio.subprocess, "Popen", side_effect=fake_popen),
                     mock.patch.object(vfio, "_descendant_pids", return_value=[]),
                 ):
                     out, rc, timed_out = vfio.run_qemu_streaming(
@@ -1251,10 +1267,77 @@ class RunQemuStreamingTimeoutTests(unittest.TestCase):
 
             self.assertTrue(timed_out)
             self.assertIsNone(rc)
-            self.assertTrue(all(t is not None and float(t) > 0 for _, t in seen_timeouts))
-            self.assertTrue(any("-KILL" in cmd for cmd, _ in seen_timeouts))
-            self.assertIn("SIGTERM: sudo kill -TERM timed out", out)
+            stalled_term_helper.kill.assert_called_once()
+            stalled_term_helper.wait.assert_not_called()
+            stalled_term_helper.stdout.close.assert_called_once()
+            self.assertTrue(any("-KILL" in cmd for cmd in seen_cmds))
+            self.assertIn("SIGTERM: sudo kill -TERM failed: timed out", out)
             self.assertIn("WARNING: failed to reap timed-out process 656565", out)
+
+    def test_sudo_preflight_timeout_with_permission_error_raises_runtime_error(self) -> None:
+        stalled_probe = mock.MagicMock()
+        stalled_probe.stdout = mock.MagicMock()
+        stalled_probe.stderr = None
+        stalled_probe.communicate.side_effect = subprocess.TimeoutExpired(
+            ["sudo", "-n", "kill", "-0"], 0.05
+        )
+        stalled_probe.kill.side_effect = PermissionError("Operation not permitted")
+
+        with mock.patch.object(vfio.subprocess, "Popen", return_value=stalled_probe):
+            with self.assertRaises(RuntimeError) as ctx:
+                vfio.verify_sudo_cleanup_privileges(timeout=0.05)
+
+        self.assertIn("timed out", str(ctx.exception))
+        stalled_probe.kill.assert_called_once()
+        stalled_probe.wait.assert_not_called()
+        stalled_probe.stdout.close.assert_called_once()
+
+    def test_sudo_kill_spawn_oserror_records_warning_and_escalates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_out = Path(td) / "serial.log"
+            r_fd, w_fd = os.pipe()
+            fake_stdout = os.fdopen(r_fd, "rb", buffering=0)
+            fake_qemu = mock.MagicMock()
+            fake_qemu.pid = 666666
+            fake_qemu.stdout = fake_stdout
+            poll_state = {"killed": False}
+            fake_qemu.poll.side_effect = lambda: 0 if poll_state["killed"] else None
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_popen(cmd: list[str], **_kwargs: object) -> mock.MagicMock:
+                seen_cmds.append(list(cmd))
+                if "qemu-system-x86_64" in cmd:
+                    return fake_qemu
+                if "-TERM" in cmd:
+                    raise OSError("Resource temporarily unavailable")
+                if "-KILL" in cmd:
+                    poll_state["killed"] = True
+                ok_helper = mock.MagicMock()
+                ok_helper.returncode = 0
+                ok_helper.communicate.return_value = ("", None)
+                return ok_helper
+
+            try:
+                with (
+                    mock.patch.object(vfio.os, "geteuid", return_value=1000),
+                    mock.patch.object(vfio.subprocess, "Popen", side_effect=fake_popen),
+                    mock.patch.object(vfio, "_descendant_pids", return_value=[]),
+                ):
+                    out, rc, timed_out = vfio.run_qemu_streaming(
+                        ["sudo", "-n", "qemu-system-x86_64"],
+                        log_out,
+                        timeout=0.05,
+                        grace_seconds=0.05,
+                    )
+            finally:
+                os.close(w_fd)
+
+            self.assertTrue(timed_out)
+            self.assertIsNone(rc)
+            self.assertTrue(any("-KILL" in cmd for cmd in seen_cmds))
+            self.assertIn("Resource temporarily unavailable", out)
+            self.assertIn("WARNING: failed to reap timed-out process 666666", out)
 
 
 if __name__ == "__main__":
