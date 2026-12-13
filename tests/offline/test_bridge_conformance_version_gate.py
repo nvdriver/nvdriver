@@ -30,6 +30,15 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
         self.assertEqual(uvm.read_reference_driver_version(), "580.178.04")
         self.assertEqual(ms.read_reference_driver_version(), "580.178.04")
 
+    def test_verdict_never_calls_a_skipped_exact_gate_conformance(self) -> None:
+        uvm = load_module("check_uvm_symbol_conformance", "tools/check_uvm_symbol_conformance.py")
+        ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")
+        for mod in (uvm, ms):
+            self.assertEqual(mod.derive_verdict(True, False), "passed")
+            self.assertEqual(mod.derive_verdict(True, True), "not_comparable")
+            self.assertEqual(mod.derive_verdict(False, True), "failed")
+            self.assertEqual(mod.derive_verdict(False, False), "failed")
+
     def test_uvm_skips_exact_gate_on_stock_version_mismatch_but_enforces_internal_wiring(self) -> None:
         uvm = load_module("check_uvm_symbol_conformance", "tools/check_uvm_symbol_conformance.py")
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -96,6 +105,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 report = json.loads(report_path.read_text())
                 self.assertTrue(report["passed"])
+                self.assertEqual(report["verdict"], "not_comparable")
+                self.assertFalse(report["exact_conformance"])
                 self.assertTrue(report["skipped_exact_gate"])
                 self.assertEqual(report["reference_driver_version"], "580.178.04")
                 self.assertEqual(report["stock_nvidia_version"], "580.196.07")
@@ -104,6 +115,7 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 # Strict mode forces exact gate even on version mismatch.
                 with mock.patch.dict(os.environ, {"NV_RS_STRICT_CONFORMANCE": "1"}):
                     self.assertEqual(uvm.main(), 1)
+                    self.assertEqual(json.loads(report_path.read_text())["verdict"], "failed")
 
     def test_modeset_skips_exact_gate_on_stock_version_mismatch_but_enforces_internal_wiring(self) -> None:
         ms = load_module("check_modeset_symbol_conformance", "tools/check_modeset_symbol_conformance.py")
@@ -178,6 +190,8 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 report = json.loads(report_path.read_text())
                 self.assertTrue(report["passed"])
+                self.assertEqual(report["verdict"], "not_comparable")
+                self.assertFalse(report["exact_conformance"])
                 self.assertTrue(report["skipped_exact_gate"])
                 self.assertEqual(report["reference_driver_version"], "580.178.04")
                 self.assertEqual(report["stock_nvidia_version"], "580.196.07")
@@ -185,6 +199,7 @@ class TestBridgeConformanceVersionGate(unittest.TestCase):
 
                 with mock.patch.dict(os.environ, {"NV_RS_STRICT_CONFORMANCE": "1"}):
                     self.assertEqual(ms.main(), 1)
+                    self.assertEqual(json.loads(report_path.read_text())["verdict"], "failed")
 
 
 if __name__ == "__main__":
