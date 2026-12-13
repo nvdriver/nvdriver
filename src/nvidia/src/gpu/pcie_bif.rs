@@ -140,7 +140,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     let prev_upstream = get_upstream_tls();
     let set_rc = set_upstream_tls(effective as u32);
     match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
-        Ok((before, after)) => Some((before, effective, after)),
+        Ok((_, after)) => Some((before, effective, after)),
         Err(_) => {
             if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
             {
@@ -860,6 +860,53 @@ mod tests {
         assert!(res.is_some());
         assert_eq!(ok_bridge_tls, 3);
         assert_eq!(ok_regs.lcs2 & 0xf, 3);
+
+        // If raising upstream bridge TLS alone retrains the link to Gen3 before
+        // force_link_speed_with_retrain runs, the reported `before` speed must still
+        // reflect the entry Gen1 speed rather than the post-raise Gen3 speed.
+        struct AutoRetrainIo<'a> {
+            lcs: &'a core::cell::Cell<u32>,
+            lcs2: u32,
+        }
+        impl RegisterIo for AutoRetrainIo<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs.get()),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
+                    self.lcs2 = value;
+                }
+                Ok(())
+            }
+        }
+        let lcs_cell = core::cell::Cell::new((16 << 20) | (1 << 16));
+        let mut auto_regs = AutoRetrainIo {
+            lcs: &lcs_cell,
+            lcs2: 1,
+        };
+        let auto_res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                // Simulate bridge TLS raise triggering autonomous Gen3 retrain.
+                if v == 3 {
+                    lcs_cell.set((16 << 20) | (3 << 16));
+                }
+                0
+            },
+            &mut auto_regs,
+            |_| {},
+        );
+        assert_eq!(
+            auto_res,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
     }
 
     #[test]
