@@ -4,3 +4,4 @@
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
 obj-m += nvidia_rs_uvm_bridge.o
 nvidia_rs_uvm_bridge-y := uvm_bridge.o
+ccflags-y += $(if $(filter 1,$(NV_RS_UVM_ABI_620)),-DNV_RS_UVM_ABI_620=1)

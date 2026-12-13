@@ -2186,6 +2186,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     ctx_vram_out: *mut u64,
     ctx_size_out: *mut u64,
     uuid_out: *mut u8,
+    bar0_out: *mut u64,
+    work_token_out: *mut *mut u32,
 ) -> u32 {
     unsafe {
         if retained_out.is_null() {
@@ -2233,6 +2235,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 }
                 if !ctx_size_out.is_null() {
                     *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                }
+                if !bar0_out.is_null() || !work_token_out.is_null() {
+                    let (bar0, token) = iface
+                        .retained_channel_submission(h, chid)
+                        .unwrap_or((0, core::ptr::null_mut()));
+                    if !bar0_out.is_null() {
+                        *bar0_out = bar0;
+                    }
+                    if !work_token_out.is_null() {
+                        *work_token_out = token;
+                    }
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface
