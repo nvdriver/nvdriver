@@ -180,10 +180,12 @@ pub enum PteBatchError {
     ShortPteBits,
 }
 
-/// One PTE batch: `struct uvm_pte_batch_struct` without the push and the inline fragment, which the
-/// sink owns. Deliberately not `Copy`: see the module header.
+/// One PTE batch: `struct uvm_pte_batch_struct`. Stock holds the `uvm_push_t` it writes through, so this
+/// holds the sink: every call of a batch reaches the same push, and its inline fragment cannot be flushed
+/// into a different one. Deliberately not `Copy`: see the module header.
 #[derive(Debug)]
-pub struct PteBatch {
+pub struct PteBatch<'a, S: PushSink> {
+    sink: &'a mut S,
     inlining: bool,
     pte_first_address: PhysAddr,
     pte_entry_size: u32,
@@ -192,10 +194,11 @@ pub struct PteBatch {
     membar: Membar,
 }
 
-impl Default for PteBatch {
-    /// The state `uvm_pte_batch_begin` leaves: zeroed fields, `membar` at [`Membar::Gpu`].
-    fn default() -> Self {
+impl<'a, S: PushSink> PteBatch<'a, S> {
+    /// `uvm_pte_batch_begin`: zeroed fields and `membar` at [`Membar::Gpu`], over `sink`.
+    pub fn begin(sink: &'a mut S) -> Self {
         Self {
+            sink,
             inlining: false,
             pte_first_address: PhysAddr::ZERO,
             pte_entry_size: 0,
@@ -204,18 +207,10 @@ impl Default for PteBatch {
             membar: Membar::Gpu,
         }
     }
-}
-
-impl PteBatch {
-    /// `uvm_pte_batch_begin`. The push lives in the sink the later calls take, so it is not an argument.
-    pub fn begin(&mut self) {
-        *self = Self::default();
-    }
 
     /// `uvm_pte_batch_write_ptes`: every PTE of `pte_bits` written at `first_pte`, `entry_size` apart.
-    pub fn write_ptes<S: PushSink>(
+    pub fn write_ptes(
         &mut self,
-        sink: &mut S,
         first_pte: PhysAddr,
         pte_bits: &[u64],
         entry_size: u32,
@@ -244,13 +239,13 @@ impl PteBatch {
         let mut word = 0usize;
         let mut remaining = entry_count;
         while remaining > 0 {
-            self.flush(sink);
-            self.inline_begin(sink);
+            self.flush();
+            self.inline_begin();
 
             let entries = (remaining as usize).min(max_entries) as u32;
             let bytes = entries as usize * entry_size as usize;
             debug_assert!(word + bytes.div_ceil(8) <= pte_bits.len());
-            let dst = sink.inline_reserve(bytes);
+            let dst = self.sink.inline_reserve(bytes);
             copy_words(dst, pte_bits, word);
 
             self.pte_entry_size = entry_size;
@@ -269,9 +264,8 @@ impl PteBatch {
     }
 
     /// `uvm_pte_batch_write_pte`: one PTE, queued with the ones it continues.
-    pub fn write_pte<S: PushSink>(
+    pub fn write_pte(
         &mut self,
-        sink: &mut S,
         pte: PhysAddr,
         pte_bits: u64,
         pte_size: u32,
@@ -310,22 +304,21 @@ impl PteBatch {
         }
 
         if needs_flush {
-            self.flush(sink);
+            self.flush();
             self.pte_first_address = pte;
             self.pte_entry_size = pte_size;
         }
 
         if !self.inlining && self.pte_count == PTE_BATCH_MAX_PTES as u32 {
-            self.inline_begin(sink);
+            self.inline_begin();
         }
-        self.write_consecutive(sink, pte_bits);
+        self.write_consecutive(pte_bits);
         Ok(())
     }
 
     /// `uvm_pte_batch_clear_ptes`: clear `entry_count` entries with one memset, never queueing.
-    pub fn clear_ptes<S: PushSink>(
+    pub fn clear_ptes(
         &mut self,
-        sink: &mut S,
         first_pte: PhysAddr,
         empty_pte_bits: u64,
         entry_size: u32,
@@ -336,12 +329,12 @@ impl PteBatch {
         }
 
         // Stock computes the address first, then flushes, so the clear lands after the queued writes.
-        let dst = mmu_gpu_address(sink.mmu(), first_pte);
-        self.flush(sink);
+        let dst = mmu_gpu_address(self.sink.mmu(), first_pte);
+        self.flush();
 
-        sink.set_flag(PushFlag::CeNextPipelined);
-        sink.set_flag(PushFlag::NextMembarNone);
-        sink.ce_memset_8(
+        self.sink.set_flag(PushFlag::CeNextPipelined);
+        self.sink.set_flag(PushFlag::NextMembarNone);
+        self.sink.ce_memset_8(
             dst,
             empty_pte_bits,
             entry_size.wrapping_mul(entry_count) as u64,
@@ -354,92 +347,94 @@ impl PteBatch {
     }
 
     /// `uvm_pte_batch_end`: flush what is queued, then wait for idle and membar.
-    pub fn end<S: PushSink>(&mut self, sink: &mut S) {
-        self.flush(sink);
-        sink.wfi_membar(self.membar);
+    pub fn end(&mut self) {
+        self.flush();
+        self.sink.wfi_membar(self.membar);
     }
 
     /// `uvm_pte_batch_flush_ptes`.
-    fn flush<S: PushSink>(&mut self, sink: &mut S) {
+    fn flush(&mut self) {
         if self.pte_count == 0 {
             return;
         }
         if self.inlining {
-            self.flush_inline(sink);
+            self.flush_inline();
         } else {
-            self.flush_memset(sink);
+            self.flush_memset();
         }
         self.pte_count = 0;
     }
 
     /// `uvm_pte_batch_flush_ptes_inline`: one memcopy of the fragment into the page table.
-    fn flush_inline<S: PushSink>(&mut self, sink: &mut S) {
+    fn flush_inline(&mut self) {
         let ptes_size = self.pte_count.wrapping_mul(self.pte_entry_size) as u64;
         debug_assert_ne!(self.pte_count, 0);
         debug_assert!(self.inlining);
-        debug_assert_eq!(ptes_size as usize, sink.inline_size());
+        debug_assert_eq!(ptes_size as usize, self.sink.inline_size());
 
         self.inlining = false;
-        let src = sink.inline_end();
-        sink.set_flag(PushFlag::NextMembarNone);
-        sink.set_flag(PushFlag::CeNextPipelined);
-        let dst = mmu_gpu_address(sink.mmu(), self.pte_first_address);
-        sink.ce_memcopy(dst, src, ptes_size);
+        let src = self.sink.inline_end();
+        self.sink.set_flag(PushFlag::NextMembarNone);
+        self.sink.set_flag(PushFlag::CeNextPipelined);
+        let dst = mmu_gpu_address(self.sink.mmu(), self.pte_first_address);
+        self.sink.ce_memcopy(dst, src, ptes_size);
     }
 
     /// `uvm_pte_batch_flush_ptes_memset`: one memset per queued PTE.
-    fn flush_memset<S: PushSink>(&mut self, sink: &mut S) {
+    fn flush_memset(&mut self) {
         let count = self.pte_count;
         debug_assert_ne!(count, 0);
         debug_assert!(!self.inlining);
 
-        let mut dst = mmu_gpu_address(sink.mmu(), self.pte_first_address);
+        let mut dst = mmu_gpu_address(self.sink.mmu(), self.pte_first_address);
         let mut i = 0;
         while i < count as usize {
-            sink.set_flag(PushFlag::NextMembarNone);
-            sink.set_flag(PushFlag::CeNextPipelined);
-            sink.ce_memset_8(dst, self.pte_bits_queue[i], 8);
+            let pte_bits = self.pte_bits_queue[i];
+            self.sink.set_flag(PushFlag::NextMembarNone);
+            self.sink.set_flag(PushFlag::CeNextPipelined);
+            self.sink.ce_memset_8(dst, pte_bits, 8);
             dst.address = dst.address.wrapping_add(self.pte_entry_size as u64);
             i += 1;
         }
     }
 
     /// `pte_batch_begin_inline`: switch the queued PTEs into an inline fragment they are copied into.
-    fn inline_begin<S: PushSink>(&mut self, sink: &mut S) {
+    fn inline_begin(&mut self) {
         debug_assert!(!self.inlining);
         self.inlining = true;
-        sink.inline_begin();
+        self.sink.inline_begin();
 
         let mut i = 0;
         while i < self.pte_count as usize {
-            self.write_consecutive_inline(sink, self.pte_bits_queue[i]);
+            let pte_bits = self.pte_bits_queue[i];
+            self.write_consecutive_inline(pte_bits);
             i += 1;
         }
     }
 
     /// `uvm_pte_batch_write_consecutive_inline`: the PTE bits plus the tail zeroed to `entry_size`.
-    fn write_consecutive_inline<S: PushSink>(&mut self, sink: &mut S, pte_bits: u64) {
+    fn write_consecutive_inline(&mut self, pte_bits: u64) {
         let extra = (self.pte_entry_size as usize).wrapping_sub(8);
         debug_assert!(extra < self.pte_entry_size as usize);
         debug_assert!(self.inlining);
 
-        let dst = sink.inline_reserve(8);
+        let dst = self.sink.inline_reserve(8);
         let mut i = 0;
         while i < 8 {
             dst[i] = (pte_bits >> (8 * i)) as u8;
             i += 1;
         }
         if extra != 0 {
-            for byte in sink.inline_reserve(extra).iter_mut() {
+            for byte in self.sink.inline_reserve(extra).iter_mut() {
                 *byte = 0;
             }
         }
     }
 
     /// `uvm_pte_batch_write_consecutive`.
-    fn write_consecutive<S: PushSink>(&mut self, sink: &mut S, pte_bits: u64) {
+    fn write_consecutive(&mut self, pte_bits: u64) {
         if self.inlining {
-            self.write_consecutive_inline(sink, pte_bits);
+            self.write_consecutive_inline(pte_bits);
         } else if let Some(slot) = self.pte_bits_queue.get_mut(self.pte_count as usize) {
             debug_assert!((self.pte_count as usize) < PTE_BATCH_MAX_PTES);
             *slot = pte_bits;
@@ -456,10 +451,9 @@ pub fn single_write_ptes<S: PushSink>(
     entry_size: u32,
     entry_count: u32,
 ) -> Result<(), PteBatchError> {
-    let mut batch = PteBatch::default();
-    batch.begin();
-    batch.write_ptes(sink, first_pte, pte_bits, entry_size, entry_count)?;
-    batch.end(sink);
+    let mut batch = PteBatch::begin(sink);
+    batch.write_ptes(first_pte, pte_bits, entry_size, entry_count)?;
+    batch.end();
     Ok(())
 }
 
@@ -614,14 +608,11 @@ mod tests {
     #[test]
     fn four_consecutive_ptes_become_one_memset_each() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
+        let mut batch = PteBatch::begin(&mut sink);
         for i in 0..4u64 {
-            batch
-                .write_pte(&mut sink, vid(0x2000 + i * 8), 0xa000 + i, 8)
-                .unwrap();
+            batch.write_pte(vid(0x2000 + i * 8), 0xa000 + i, 8).unwrap();
         }
-        batch.end(&mut sink);
+        batch.end();
 
         let mut want = Vec::new();
         for i in 0..4u64 {
@@ -634,11 +625,10 @@ mod tests {
     #[test]
     fn a_discontinuous_address_flushes_the_queue() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
-        batch.write_pte(&mut sink, vid(0x2000), 1, 8).unwrap();
-        batch.write_pte(&mut sink, vid(0x4000), 2, 8).unwrap();
-        batch.end(&mut sink);
+        let mut batch = PteBatch::begin(&mut sink);
+        batch.write_pte(vid(0x2000), 1, 8).unwrap();
+        batch.write_pte(vid(0x4000), 2, 8).unwrap();
+        batch.end();
 
         // 0x2000 is flushed before 0x4000 is adopted; the second flush carries 0x4000.
         let mut want = Vec::new();
@@ -651,15 +641,11 @@ mod tests {
     #[test]
     fn the_fifth_queued_pte_switches_to_inline_data() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
+        let mut batch = PteBatch::begin(&mut sink);
         for i in 0..5u64 {
-            batch
-                .write_pte(&mut sink, vid(0x2000 + i * 8), 0xb000 + i, 8)
-                .unwrap();
+            batch.write_pte(vid(0x2000 + i * 8), 0xb000 + i, 8).unwrap();
         }
-        assert_eq!(sink.ops, std::vec![Op::InlineBegin]);
-        batch.end(&mut sink);
+        batch.end();
 
         // One memcopy of 5 x 8 bytes from the fragment into the page table.
         let mut want = std::vec![Op::InlineBegin];
@@ -676,14 +662,11 @@ mod tests {
     #[test]
     fn a_16_byte_entry_zeroes_the_tail_of_each_inline_pte() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
+        let mut batch = PteBatch::begin(&mut sink);
         for i in 0..5u64 {
-            batch
-                .write_pte(&mut sink, vid(0x2000 + i * 16), 0xabcd, 16)
-                .unwrap();
+            batch.write_pte(vid(0x2000 + i * 16), 0xabcd, 16).unwrap();
         }
-        batch.end(&mut sink);
+        batch.end();
 
         // Every entry is the 8 PTE bytes then eight zeros, for the four queued and the fifth.
         assert_eq!(sink.inline.len(), 80);
@@ -696,11 +679,9 @@ mod tests {
     #[test]
     fn sysmem_ptes_promote_the_membar_to_sys() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
+        let mut batch = PteBatch::begin(&mut sink);
         batch
             .write_pte(
-                &mut sink,
                 PhysAddr {
                     address: 0x9000,
                     aperture: Aperture::Sys,
@@ -709,7 +690,7 @@ mod tests {
                 8,
             )
             .unwrap();
-        batch.end(&mut sink);
+        batch.end();
 
         let mut want = Vec::new();
         push_memset(&mut want, gpu(0x9000, Aperture::Sys), 7, 8);
@@ -720,10 +701,9 @@ mod tests {
     #[test]
     fn vidmem_ptes_are_virtual_when_the_ce_cannot_write_physically() {
         let mut sink = Recorder::new(false);
-        let mut batch = PteBatch::default();
-        batch.begin();
-        batch.write_pte(&mut sink, vid(0x2000), 1, 8).unwrap();
-        batch.end(&mut sink);
+        let mut batch = PteBatch::begin(&mut sink);
+        batch.write_pte(vid(0x2000), 1, 8).unwrap();
+        batch.end();
 
         let mut want = Vec::new();
         push_memset(&mut want, virtual_at(FLAT_VIDMEM + 0x2000), 1, 8);
@@ -734,11 +714,10 @@ mod tests {
     #[test]
     fn clear_ptes_is_one_memset_and_leaves_no_queue() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
-        batch.write_pte(&mut sink, vid(0x2000), 1, 8).unwrap();
-        batch.clear_ptes(&mut sink, vid(0x3000), 0, 8, 3).unwrap();
-        batch.end(&mut sink);
+        let mut batch = PteBatch::begin(&mut sink);
+        batch.write_pte(vid(0x2000), 1, 8).unwrap();
+        batch.clear_ptes(vid(0x3000), 0, 8, 3).unwrap();
+        batch.end();
 
         let mut want = Vec::new();
         push_memset(&mut want, gpu(0x2000, Aperture::Vid), 1, 8);
@@ -775,39 +754,38 @@ mod tests {
     #[test]
     fn contracts_are_refused_before_anything_is_emitted() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
+        let mut batch = PteBatch::begin(&mut sink);
 
         let noncoherent = PhysAddr {
             address: 0x1000,
             aperture: Aperture::SysNonCoherent,
         };
         assert_eq!(
-            batch.write_pte(&mut sink, noncoherent, 1, 8),
+            batch.write_pte(noncoherent, 1, 8),
             Err(PteBatchError::NonCoherentPte)
         );
         assert_eq!(
-            batch.write_ptes(&mut sink, noncoherent, &[1], 8, 1),
+            batch.write_ptes(noncoherent, &[1], 8, 1),
             Err(PteBatchError::NonCoherentPte)
         );
         assert_eq!(
-            batch.clear_ptes(&mut sink, noncoherent, 0, 8, 1),
+            batch.clear_ptes(noncoherent, 0, 8, 1),
             Err(PteBatchError::NonCoherentPte)
         );
         // 0 divides, 4 wraps `extra_size`, 12 is not a whole number of words, 32,768 leaves no room
         // for even one entry in an inline fragment.
         for size in [0, 4, 12, 32768] {
             assert_eq!(
-                batch.write_ptes(&mut sink, vid(0x1000), &[1], size, 1),
+                batch.write_ptes(vid(0x1000), &[1], size, 1),
                 Err(PteBatchError::InvalidEntrySize)
             );
             assert_eq!(
-                batch.write_pte(&mut sink, vid(0x1000), 1, size),
+                batch.write_pte(vid(0x1000), 1, size),
                 Err(PteBatchError::InvalidEntrySize)
             );
         }
         assert_eq!(
-            batch.write_ptes(&mut sink, vid(0x1000), &[1], 8, 2),
+            batch.write_ptes(vid(0x1000), &[1], 8, 2),
             Err(PteBatchError::ShortPteBits)
         );
         assert!(sink.ops.is_empty());
@@ -816,16 +794,13 @@ mod tests {
     #[test]
     fn a_full_queue_of_large_entries_flushes_instead_of_inlining() {
         let mut sink = Recorder::new(true);
-        let mut batch = PteBatch::default();
-        batch.begin();
+        let mut batch = PteBatch::begin(&mut sink);
         // Five consecutive 8 KiB entries: the fifth would make the fragment 40 KiB, past the inline
         // limit, so it flushes the four queued entries instead of switching to inline data.
         for i in 0..5u64 {
-            batch
-                .write_pte(&mut sink, vid(i * 0x2000), 0xc000 + i, 8192)
-                .unwrap();
+            batch.write_pte(vid(i * 0x2000), 0xc000 + i, 8192).unwrap();
         }
-        batch.end(&mut sink);
+        batch.end();
 
         assert!(!sink
             .ops
