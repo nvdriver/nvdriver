@@ -182,3 +182,30 @@ counts whether the first copy is old code or was added in the same commit.
   validity test in two places), and check each new `fn` name against the tree (`rg 'fn <name>'`). The scan cannot
   tell a `#[cfg(test)]` module inside a production file from production code: judge those hits by where they are.
 - **Shared kernel files and fixtures.** A new shared file under `src/nvidia/kernel/` must be added to every `#[path]` include list that compiles one of its users (`tests/*/`, `tests/vm/rust_backing.rs`), and a new `#[no_mangle] nv_rs_*` export to the `-u` list in `src/nvidia/Makefile`.
+
+---
+
+## 5. Review gate before commit, push, or PR (OCR delegate)
+
+Every change is reviewed with the `open-code-review-delegate` skill in `.agents/skills/` before
+it is committed, pushed, or turned into a pull request. The skill drives the `ocr` CLI
+(`npm install -g @alibaba-group/open-code-review`); delegation mode runs the review on this
+agent's own model, so it needs no separate LLM endpoint or API key.
+
+1. `ocr delegate preview --format json` for the review mode and the `reviewable_files` list.
+   Account for every entry: each file is reviewed or marked skipped with a concrete reason, so
+   `coverage_rate` is complete. Never drop a file silently.
+2. `ocr delegate rule --format json <paths...>` for the rules that apply to those files, then
+   read each diff with `git --no-pager diff --no-ext-diff --no-textconv --no-color` (workspace
+   mode), `git --no-pager show` (commit mode), or the `merge_base..to` range from `preview`.
+   Untracked files are read directly.
+3. Fix every Critical and High finding before committing. Fix Medium findings too, or say in
+   the commit/PR text why they are left. Report Low findings only when they are clearly worth
+   acting on.
+4. Re-run the affected validation after the fixes (the narrowest relevant check, or
+   `tools/validate_all.sh` for driver logic) and record in the commit or PR text what the
+   review found and what changed.
+
+This gate is additional to, never a replacement for, the parity rules in section 1 and the
+machine-safety rules in section 2. A clean review does not authorize a hardware run, a GPU
+reset, or a reboot.
