@@ -51,6 +51,28 @@ python3 tools/vm/run_guest.py
 python3 tools/vm/run_guest.py --iommu
 ```
 
+### Refreshing the parity ledger
+
+Use the CUDA and NVML libraries from NVIDIA's
+[Linux x86-64 580.178.04 installer](https://download.nvidia.com/XFree86/Linux-x86_64/580.178.04/).
+Extract `libcuda.so.580.178.04` and `libnvidia-ml.so.580.178.04` alongside
+the stock modules in `target/stock-580-kmods` or `NV_RS_STOCK_KMODS_DIR`.
+Use `NV_RS_LIBCUDA` and `NV_RS_LIBNVML` for other paths to those same
+files. Both libraries are verified by SHA-256.
+
+Run `python3 tools/build_parity_ledger.py --strict --check` after rebasing,
+before a full validation run. For an intentional inventory change, run the
+same command without `--check` and review the generated JSON and Markdown
+in the same patch. If it also fails on clean `master` with the same inputs,
+refresh the upstream ledger separately. When stock modules are available,
+`tools/validate_all.sh` runs this check first and stops on failure.
+
+To see what a regenerated ledger actually changes, compare the two JSON files
+with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
+It needs no stock inputs. It reports rows whose only change is a moved source
+line (`location_drift`, exit 0) separately from added or removed rows and from
+changed status, verification or evidence (`semantic`, exit 5).
+
 ## Hardware Testing Safety
 
 - Prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.

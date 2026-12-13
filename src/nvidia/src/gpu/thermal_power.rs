@@ -6,6 +6,8 @@
 //! - Exact `_nv058425rm` (`0x20802069` utilization query) domain mapping and
 //!   `0..=100%` clamping.
 
+use crate::gpu::gr_golden::is_pri_error;
+
 /// Base BAR0 register for `NV_THERM_TEMP1_SENSOR_TSENSE(i)` (`0x20460 + i * 4`,
 /// verified in `_nv059300rm`, `_nv059302rm`, `_nv059303rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_BASE: u32 = 0x0002_0460;
@@ -66,6 +68,25 @@ impl NvTemp {
             return Err(0x40);
         }
         Ok(Self::from_tsense_raw(raw))
+    }
+
+    /// Temperature for the thermal control tick from the live `0x20460` and `0x20400` words.
+    ///
+    /// A PRI error or bus-loss word is not a reading. GM107 has no `0x20460` and returns
+    /// `0xbadf5040`, which has bit 29 set and would decode to -175.75 °C. Falls back to the
+    /// integer `0x20400` sensor; `None` when neither word is usable.
+    pub const fn from_control_sensors(tsense: u32, i2cs: u32) -> Option<Self> {
+        if !is_pri_error(tsense) {
+            if let Some(temp) = Self::decode_tsense_ada(tsense) {
+                return Some(temp);
+            }
+        }
+        let celsius = i2cs & 0x1ff;
+        if is_pri_error(i2cs) || celsius == 0 || celsius > 125 {
+            None
+        } else {
+            Some(Self::from_celsius(celsius as i32))
+        }
     }
 }
 
@@ -409,11 +430,14 @@ impl PowerPolicyState {
     }
 }
 
-/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`).
+/// Closed-loop & open-loop GPC NAFLL power-cap governor (`#136`, `#853`).
 ///
-/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 1 Hz governor loop:
-/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down by 2 NDIV
-///   (15 MHz) per tick while `mw > limit_mw` and steps back up with 10 W hysteresis.
+/// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 5 Hz (`200 ms`)
+/// power-cap loop:
+/// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down
+///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
+///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
+///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
 /// - When no live power sensor is present (`hw_power_mw: None`, e.g., third-party SXM2-to-PCIe
 ///   adapters), proportionally caps GPC NAFLL between boot floor (`74` = 555 MHz) and `target_ndiv`
 ///   according to `limit_mw / max_tdp_mw`.
@@ -433,7 +457,7 @@ impl PowerCapGovernor {
         }
     }
 
-    /// Computes the effective GPC NAFLL NDIV cap for this 1 Hz tick.
+    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
             self.closed_loop_cap = target_ndiv;
@@ -444,9 +468,16 @@ impl PowerCapGovernor {
                 self.closed_loop_cap = target_ndiv;
             }
             if mw > limit_mw {
-                self.closed_loop_cap = self.closed_loop_cap.saturating_sub(2).max(self.floor_ndiv);
+                let overshoot_mw = mw - limit_mw;
+                let step = (overshoot_mw / 4_000).clamp(2, 24) as u16;
+                self.closed_loop_cap = self
+                    .closed_loop_cap
+                    .saturating_sub(step)
+                    .max(self.floor_ndiv);
             } else if mw.saturating_add(10_000) < limit_mw {
-                self.closed_loop_cap = self.closed_loop_cap.saturating_add(2).min(target_ndiv);
+                let headroom_mw = limit_mw - mw;
+                let step = (headroom_mw / 15_000).clamp(2, 6) as u16;
+                self.closed_loop_cap = self.closed_loop_cap.saturating_add(step).min(target_ndiv);
             }
             return self.closed_loop_cap;
         }
@@ -464,6 +495,15 @@ impl PowerCapGovernor {
             .saturating_add(((ndiv_span * avail_mw) / span_mw) as u16);
         self.closed_loop_cap = cap.clamp(self.floor_ndiv, target_ndiv);
         self.closed_loop_cap
+    }
+
+    /// Synchronizes `closed_loop_cap` down to an externally applied clock cap (such as a thermal
+    /// clamp) so releasing that clamp resumes ramping by at most one governor up-step from the
+    /// applied NDIV.
+    pub fn clamp_closed_loop_cap(&mut self, max_ndiv: u16) {
+        if self.closed_loop_cap > max_ndiv {
+            self.closed_loop_cap = max_ndiv;
+        }
     }
 }
 
@@ -643,6 +683,37 @@ mod tests {
     }
 
     #[test]
+    fn control_temperature_ignores_pri_errors_gtx_850m() {
+        // [O] GTX 850M (GM107, 10de:1391), stock 580.178.04, read-only, three samples:
+        // (0x200f8, 0x20400, nvidia-smi degrees C). 0x20460 read 0xbadf5040 throughout.
+        assert_eq!(
+            NvTemp::decode_tsense_ada(0xbadf_5040),
+            Some(NvTemp(-44_992))
+        );
+        for (tsense_0, i2cs, smi) in [
+            (0x2000_3498, 0x34, 52),
+            (0x2000_3a48, 0x3a, 58),
+            (0x2000_38c0, 0x38, 56),
+        ] {
+            let single = NvTemp::decode_tsense_0x200f8(0, tsense_0).unwrap();
+            assert_eq!(single.whole_celsius(), smi);
+            assert_eq!(
+                NvTemp::from_control_sensors(0xbadf_5040, i2cs),
+                Some(NvTemp::from_celsius(smi))
+            );
+        }
+        // A valid TSENSE word wins over the integer sensor.
+        let raw_35 = 0x4000_0000 | ((35u32 << 5) << 3);
+        assert_eq!(
+            NvTemp::from_control_sensors(raw_35, 52),
+            Some(NvTemp::from_celsius(35))
+        );
+        assert_eq!(NvTemp::from_control_sensors(u32::MAX, u32::MAX), None);
+        assert_eq!(NvTemp::from_control_sensors(0, 0), None);
+        assert_eq!(NvTemp::from_control_sensors(0xbadf_5040, 0xbadf_5040), None);
+    }
+
+    #[test]
     fn utilization_domain_and_clamp_match_nv058425rm() {
         assert_eq!(utilization_internal_domain(1), Some(1));
         assert_eq!(utilization_internal_domain(2), Some(0x10_0000));
@@ -729,13 +800,13 @@ mod tests {
     #[test]
     fn power_cap_governor_enforces_closed_loop_and_open_loop_limits() {
         let mut gov = PowerCapGovernor::new(300_000, 74, 172);
-        // Closed-loop: above 200 W cap steps down by 2 NDIV/tick.
-        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 170);
-        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 168);
+        // Closed-loop: 20 W overshoot steps down proportionally by 5 NDIV; 5 W overshoot by 2 NDIV.
+        assert_eq!(gov.tick(200_000, 172, Some(220_000)), 167);
+        assert_eq!(gov.tick(200_000, 172, Some(205_000)), 165);
         // Within 10 W hysteresis band holds steady.
-        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 168);
-        // Below hysteresis band steps back up.
-        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 170);
+        assert_eq!(gov.tick(200_000, 172, Some(195_000)), 165);
+        // Below hysteresis band steps back up smoothly.
+        assert_eq!(gov.tick(200_000, 172, Some(180_000)), 167);
 
         // Open-loop (no INA3221 sensor): 200 W cap lowers 172 NDIV proportionally.
         let cap_200 = gov.tick(200_000, 172, None);
@@ -800,5 +871,32 @@ mod tests {
         for gov in &mut govs {
             assert_eq!(gov.tick(0, 172, Some(280_000)), 172);
         }
+    }
+
+    #[test]
+    fn power_cap_governor_fast_convergence_within_2s_at_5hz() {
+        // #853: Starting from 280 W under sustained FP16 GEMM (NDIV 172), applying -pl 185 W
+        // must converge to <= 185 W within <= 10 ticks (<= 2.0 s at 5 Hz) and hold stably.
+        let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+        let mut ndiv = 172u16;
+        let mut converged_tick = None;
+        for tick in 1..=25u32 {
+            let sim_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+            ndiv = gov.tick(185_000, 172, Some(sim_mw));
+            let next_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+            if converged_tick.is_none() && next_mw <= 185_000 {
+                converged_tick = Some(tick);
+            }
+        }
+        let t = converged_tick.expect("governor must converge <= 185 W");
+        assert!(
+            t <= 10,
+            "expected convergence within <= 10 ticks (2 s), took {t}"
+        );
+        let steady_mw = 80_000u32 + u32::from(ndiv.saturating_sub(74)) * 2_040;
+        assert!(
+            (175_000..=185_000).contains(&steady_mw),
+            "expected steady power in [175, 185] W, got {steady_mw} mW"
+        );
     }
 }

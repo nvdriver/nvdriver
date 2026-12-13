@@ -18,8 +18,8 @@
 //! Selection API: [`request`] parses a `ga10x_gsp_rm` value (`580` keeps the 580.178.04 path, no profile;
 //! `<release>` an exact profile, `<major>` the newest profile of that major, `auto` the newest profile whose
 //! firmware is installed, which the caller checks) and [`select`] makes the result the profile in effect
-//! ([`active`]). Nothing in this revision calls [`select`]: the module parameter and the kernel bring-up that
-//! would come later, so no profile is active and the module runs the 580.178.04 path.
+//! ([`active`]). The kernel calls [`select`] once at module load from the `ga10x_gsp_rm` module parameter
+//! (`nv_rs_profile_select`); without one no profile is active and the module runs the 580.178.04 path.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -51,6 +51,26 @@ pub struct DriverProfile {
     pub defaults: Defaults,
     /// Report items of `reports/driver-profiles/<release>.md` not yet ported or reviewed; logged at selection.
     pub open_items: u32,
+}
+
+impl DriverProfile {
+    /// Numeric major release (e.g., `615`, `620`, `621`) parsed from [`Self::version`].
+    pub const fn major(&self) -> u32 {
+        let bytes = self.version.as_bytes();
+        let mut i = 0usize;
+        let mut acc = 0u32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'.' {
+                break;
+            }
+            if b.is_ascii_digit() {
+                acc = acc * 10 + (b - b'0') as u32;
+            }
+            i += 1;
+        }
+        acc
+    }
 }
 
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
@@ -359,20 +379,8 @@ pub fn request(value: &[u8]) -> Request {
     Request::Unknown
 }
 
-/// Byte-wise equality without `memcmp` (the kernel object may not call it).
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+// Byte-wise equality without `memcmp` (the kernel object may not call it).
+use crate::le::idx::eq as bytes_eq;
 
 fn trim(mut s: &[u8]) -> &[u8] {
     while let [b' ' | b'\n' | b'\t' | 0, rest @ ..] = s {

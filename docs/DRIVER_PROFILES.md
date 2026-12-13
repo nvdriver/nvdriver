@@ -11,9 +11,8 @@ The GMCAPI procedure is written once (`gpu/gsp_gmc.rs`, `gpu/msgq_gmc.rs`, `gpu/
 `gpu/fb_heap_gmc.rs`, `rmapi/abi.rs` with `Abi::Gmc`, the kernel's GA10x path). What one release differs in while
 that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`).
 
-**In this revision only 580.178.04 boots.** The GMCAPI code and the profile framework are compiled in and checked
-offline only (unit and oracle tests against NVIDIA's reference code): nothing calls `profile::select`, so
-`rmapi::abi::current()` stays `R580`, and the kernel's GA10x path does not boot the GMCAPI generation yet.
+580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x when
+`ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)).
 
 
 | Part | Source in the release |
@@ -35,11 +34,9 @@ The extracted facts are kept in `analysis/driver-profiles/<release>/` (JSON), so
 Where the checkout has no `src/nvidia/src/profile.rs` yet, `add` publishes the extracted facts and leaves the
 Rust step out (it says so); `generate` refuses to run there.
 
-## Selecting a profile (planned)
+## Selecting a profile
 
-Not available yet: the profile framework is in the driver (`profile::select`, the `PROFILES` registry), but
-nothing selects a profile and the kernel's GA10x path does not boot the GMCAPI generation in this revision. Until
-then the module runs the 580.178.04 path only. Planned module parameter `ga10x_gsp_rm` (string):
+Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which the module warns and keeps 580):
 
 - `580` (default): the 580.178.04 path, no profile.
 - `<release>`, e.g. `615.71.09`: that profile.
@@ -131,8 +128,33 @@ release's own. 621.73.03 against 620.85.02 lists no item of its own, but carries
 
 Then: `python3 tools/driver_profile.py generate --check` (also run by `make check`; it reports a profile whose
 Rust files do not match its data and report, e.g. after a `report` or `add` that stopped before `generate` ended),
-`cargo test --workspace`, `make modules`. A trial on the card with the release's stock driver as the baseline is
-planned; its harness is not in the tree yet.
+`cargo test --workspace`, `make modules`, and the full gate `sh tools/validate_all.sh` (every step, the `live` one
+included: AGENTS.md section 1.4). The offline gate `prepare` runs (`validate_all.sh --offline`) does not replace it.
+The offline gate includes EDU guest boots. Before running `prepare`, install BusyBox
+(the initramfs builder prefers `busybox.static` when available) and ensure
+`qemu-system-x86_64`, `flock` (util-linux or BusyBox), `ldd`, `cpio`, and `gzip` are on PATH.
+Package names depend on the distribution. The initramfs builder requires `ldd`
+even when BusyBox is static.
+
+The guest boots use KVM by default. The current user needs read/write access to
+`/dev/kvm` (for example, via the `kvm` group), or authorization to run QEMU
+non-interactively via the existing `sudo -n -u <user> -g kvm` fallback.
+For software emulation without KVM, set `NV_RS_VM_ACCEL=tcg` when running `prepare`.
+Both acceleration modes also need a non-empty kernel image matching the guest module build.
+The initramfs builder tries `/usr/lib/modules/$(uname -r)/vmlinuz`, then
+`/boot/vmlinuz-$(uname -r)` if readable, and otherwise uses `sudo -n cat` for the latter.
+If those paths are unavailable or unreadable, set `NV_RS_VMLINUZ` to a readable matching image.
+
+Only then a trial on the card: `bash tools/ada_single_gpu_trial.sh prepare` on the stock driver of the release, then
+`sudo GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (one AD10x GPU; the script's header says what it does
+and needs before it touches the card). With the default `NO_REBOOT=0` the script restarts the machine through sysrq
+(sync, read-only remount, restart) when the trial finishes, and its watchdog does the same when the run overruns.
+For a run watched over SSH, use `sudo NO_REBOOT=1 GSP_RM=<release> bash tools/ada_single_gpu_trial.sh run` (after
+`sudo`, which does not pass the caller's environment on): neither the script nor its watchdog restarts the machine, and
+the operator restarts with `sudo bash tools/ada_single_gpu_trial.sh reboot`. `NO_REBOOT=1` covers those two restarts
+only: a kernel panic still restarts the host after 30 seconds, through the `panic=30` the script requires on the
+kernel command line. The script knows `GSP_RM=580` and `615` (615.71.09) only: its
+firmware and userspace checks are per release, so a new release needs them added first.
 
 ## Regenerating
 

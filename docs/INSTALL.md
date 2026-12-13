@@ -37,6 +37,15 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+`tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
+sanitizer runtimes must be present even when the kernel build succeeds without
+them. Install the package that matches the compiler's libasan soname: on
+Fedora/Nobara and Arch that is `libasan`/`libubsan` (gcc 14+, providing
+`libasan.so.8`), on Ubuntu/Debian `libasan8`/`libubsan1` (Ubuntu 22.04's GCC 11
+uses `libasan6`/`libubsan6` and reports `libasan.so.6`). A version mismatch
+leaves the same failure: without a matching runtime the `test_file_cleanup` step
+stops with `libasan.so.8: cannot open shared object file`.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
@@ -136,7 +145,7 @@ What `./install.sh` does automatically:
 |---|---|---|
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
-| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Customize the immediate `modprobe nvidia_rs` load only (does **not** persist across reboot). To persist options such as `v100_hbm_ndiv=0`, edit the `options nvidia_rs ...` line in `/etc/modprobe.d/nvdriver.conf` and rebuild your initramfs (Step 5). |
+| `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
@@ -277,7 +286,9 @@ done
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
 
-Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` is loaded without stock `nvidia.ko`, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
+Stock `libnvidia-ml.so` and `libcuda.so` check `/sys/module/nvidia/initstate == "live"` before opening `/dev/nvidia0`. When `nvidia_rs.ko` owns the major-195 nodes (`/dev/nvidiactl`, `/dev/nvidia0`), through the standard registration or `compat_chardev_major=1` (the Stage 1 desktop scripts), it presents `/sys/module/nvidia` itself as a link to `/sys/module/nvidia_rs`. Check with `cat /sys/module/nvidia/initstate` (prints `live`).
+
+When it does not own those nodes, `/sys/module/nvidia` does not exist unless presented via a mount namespace:
 
 1. Make sure `/etc/modprobe.d/nvdriver.conf` contains:
    ```text

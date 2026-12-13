@@ -397,19 +397,6 @@ pub mod ctrl {
     pub const NV0073_CTRL_CMD_SPECIFIC_GET_TYPE: u32 = 0x0073_0240;
     pub const NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2: u32 = 0x0073_0245;
     pub const NV0073_CTRL_CMD_SPECIFIC_GET_CONNECTOR_DATA: u32 = 0x0073_0250;
-    /// `NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ` (`0x0073011e`, 8 bytes,
-    /// method-table flags `0x44`).
-    ///
-    /// REA of handler `_nv025608rm` (`0x32f320`), reached from the NV0073 method
-    /// table entry at `.rodata` `0x5db40c0` (`method = 0x73011e`, `paramSize = 8`,
-    /// `flags = 0x44`): the handler resolves `params[0]` through the
-    /// display/subdevice lookup and returns that status unchanged; on success it
-    /// stores the display-class `+0xd80` op result into `params[4]` and nothing
-    /// else. The stock caller (`_nv003169kms+0x1838`, `_nv003169kms` @`0x66eb0`)
-    /// passes `paramSize = 8`, `params[0] = *(dpy+0x2940)`, and copies `params[4]`
-    /// into `dpy+0x2958`; any non-zero status logs "Failure reading maximum pixel
-    /// clock value for display device %s." and aborts the display walk.
-    pub const NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ: u32 = 0x0073_011e;
     /// `NV0073_CTRL_CMD_SPECIFIC_GET_PCLK_LIMIT` (`0x0073028a`, 20 bytes,
     /// `ctrl0073specific.h`): returns the OR pixel-clock ceiling for a display.
     ///
@@ -417,17 +404,6 @@ pub mod ctrl {
     /// after this call. The 165 MHz previously returned here is the single-link
     /// TMDS fallback and capped every 4K mode during validation.
     pub const NV0073_CTRL_CMD_SPECIFIC_GET_PCLK_LIMIT: u32 = 0x0073_028a;
-    /// HDMI 2.1 FRL pixel-clock ceiling, 1,200,000 kHz (`0x124f80`).
-    ///
-    /// `_nv045047rm` (`0x4bb060`) and `_nv045046rm` (`0x4bce00`) both return
-    /// `0x124f80` for the FRL link class (`+0x438c == 7`) and `0x186a00`
-    /// (1,600,000 kHz) for the widest class (`== 0xc`); `_nv024123rm`
-    /// (`0x3e3cb0`) classifies HDMI pixel clocks against `0x28488` /
-    /// `0x53020` / `0x927c0` = 165 / 340 / 600 MHz, which fixes the unit as kHz.
-    pub const HDMI_FRL_MAX_PIXEL_CLOCK_KHZ: u32 = 1_200_000;
-    /// TMDS pixel-clock ceiling, 340,000 kHz (`0x53020`): the second HDMI class
-    /// boundary in `_nv024123rm`.
-    pub const HDMI_TMDS_MAX_PIXEL_CLOCK_KHZ: u32 = 340_000;
     /// HDMI 2.0 TMDS pixel-clock ceiling, 600,000 kHz: the GA10x SOR's
     /// `SOR_CLK_CAP.TMDS_MAX` capability (4K60 RGB at 594 MHz fits).
     pub const HDMI20_TMDS_MAX_PIXEL_CLOCK_KHZ: u32 = 600_000;
@@ -679,22 +655,6 @@ pub struct Nv0073GetConnectorDataParams {
     pub connector_count: u32,
     pub connectors: [Nv0073ConnectorDataEntry; 4],
     pub reserved1: [u8; 4],
-}
-
-/// `NV0073_CTRL_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ_PARAMS` (`0x0073011e`, 8 bytes).
-///
-/// `_nv025608rm+0x22` takes the selector from `+0x0` for the display lookup and
-/// `+0x5a` writes the result into `max_pixel_clock_khz`; the stock caller
-/// (`_nv003169kms+0x1838`) declares the block as 8 bytes and pre-zeroes `+0x4`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Nv0073MaxPixelClockParams {
-    /// Dense display index (`*(dpy+0x2940)`), see
-    /// [`DisplayEngineState::display_selector_valid`].
-    pub display_index: u32,
-    /// Maximum pixel clock in kHz (`_nv025608rm+0x5a`); the unit is pinned by
-    /// `_nv024123rm`'s 165/340/600 MHz HDMI class boundaries.
-    pub max_pixel_clock_khz: u32,
 }
 
 /// `NV0073_CTRL_SPECIFIC_GET_PCLK_LIMIT_PARAMS` (`0x0073028a`, 20 bytes).
@@ -1824,15 +1784,8 @@ pub fn init_display_caps_page(rm_class: u32, window_mask: u32, page: &mut [u8]) 
         return false;
     }
 
-    #[inline(always)]
-    fn wr(page: &mut [u8], off: usize, v: u32) {
-        let b = v.to_le_bytes();
-        // black_box keeps LLVM from turning these stores into a memset call.
-        page[off] = core::hint::black_box(b[0]);
-        page[off + 1] = core::hint::black_box(b[1]);
-        page[off + 2] = core::hint::black_box(b[2]);
-        page[off + 3] = core::hint::black_box(b[3]);
-    }
+    // black_box keeps LLVM from turning these stores into a memset call.
+    use crate::le::idx::put_u32_opaque as wr;
 
     // SYS_CAP: advertise the heads/SORs our RM actually enumerates. Claiming
     // more makes NVKMS walk per-head channel slots that were never allocated
@@ -2046,7 +1999,18 @@ pub struct DispChannelSlot {
     /// RM client (tests/internal). Scoped `_for` lookups never match it: the
     /// wildcard sentinel is an owner identity here, not a lookup wildcard.
     pub internal: bool,
+    /// GPU whose display engine owns this slot. Meaningful only when
+    /// `gpu_assigned` is true; a freshly allocated slot starts unowned.
+    pub gpu: u32,
+    /// True once [`DisplayEngineState::set_channel_gpu_for`] recorded an owner.
+    /// Kept separate from `gpu` so GPU ID 0 is distinguishable from "not yet
+    /// assigned", which the per-GPU drain must not treat as its own.
+    pub gpu_assigned: bool,
     pub h_object: u32,
+    /// Monotonic allocation id for this slot lifetime. RM handles are per
+    /// client and may be recycled, so `(client, h_object)` alone does not
+    /// identify a channel instance; deferred completions key on this too.
+    pub alloc_seq: u64,
     pub rm_class: u32,
     pub channel_num: u32,
     pub user_area_offset: u32,
@@ -2092,6 +2056,8 @@ pub struct DisplayEngineState {
     pub edid_len: u16,
     pub edid_data: [u8; 256],
     pub channels: [DispChannelSlot; MAX_DISP_CHANNEL_SLOTS],
+    /// Next channel allocation id (zero is reserved for "no channel").
+    pub next_alloc_seq: u64,
     pub sor_seq_ctl: [u32; 4],
     pub head_ctrl: [u32; 4],
     pub raster_active: [u32; 4],
@@ -2120,11 +2086,15 @@ impl DisplayEngineState {
             connected_display_mask: 0,
             edid_len: 0,
             edid_data: [0; 256],
+            next_alloc_seq: 1,
             channels: [DispChannelSlot {
                 active: false,
                 client: 0,
                 internal: false,
+                gpu: 0,
+                gpu_assigned: false,
                 h_object: 0,
+                alloc_seq: 0,
                 rm_class: 0,
                 channel_num: 0,
                 user_area_offset: 0,
@@ -2212,8 +2182,8 @@ impl DisplayEngineState {
     ///
     /// `_nv003169kms+0x4e2` (`0x67392`) stores the loop index over the
     /// connected-display pointer array (`dev+0x290`, count `dev+0x288` copied to
-    /// `dev+0x2dc`) into `dpy+0x2940`, and `_nv003169kms+0x1838` /
-    /// `_nv002747kms+0x40` pass that word as `params[0]`. The array is dense over
+    /// `dev+0x2dc`) into `dpy+0x2940`.
+    /// `_nv002747kms+0x40` passes that word as `params[0]`. The array is dense over
     /// connected displays, so the selector is a `0..count-1` index, not a bit.
     pub fn display_selector_valid(&self, selector: u32) -> bool {
         let mut count = 0u32;
@@ -2248,28 +2218,6 @@ impl DisplayEngineState {
             index += 1;
         }
         self.display_selector_valid(index)
-    }
-
-    /// Maximum pixel clock (kHz) reported for the emulated output class.
-    ///
-    /// The RM takes this from the display-class HAL op installed at `+0xd80`
-    /// (called by `_nv025608rm+0x55`); the class constructor's default
-    /// (`_nv022520rm` @`0x326640`) answers 0, and the chip overrides pick a
-    /// ceiling from the link class (`_nv045047rm` @`0x4bb060`: `0x124f80` =
-    /// 1,200,000 kHz for the HDMI 2.1 FRL class, `0x186a00` = 1,600,000 kHz for
-    /// the widest class). Ampere forward expose HDMI 2.1, so report the FRL
-    /// ceiling there and the 340 MHz TMDS ceiling (`0x53020`, the second HDMI
-    /// class boundary in `_nv024123rm`) on the TMDS-only families.
-    pub fn max_pixel_clock_khz(&self) -> u32 {
-        match self.family {
-            ArchFamily::Ampere
-            | ArchFamily::Hopper
-            | ArchFamily::Ada
-            | ArchFamily::Blackwell1
-            | ArchFamily::Blackwell2
-            | ArchFamily::Rubin => ctrl::HDMI_FRL_MAX_PIXEL_CLOCK_KHZ,
-            _ => ctrl::HDMI_TMDS_MAX_PIXEL_CLOCK_KHZ,
-        }
     }
 
     /// Handles `NV2080` subdevice control `0x20803d01` (`_nv058354rm`
@@ -2410,7 +2358,10 @@ impl DisplayEngineState {
             active: true,
             client,
             internal,
+            gpu: 0,
+            gpu_assigned: false,
             h_object,
+            alloc_seq: self.next_alloc_seq,
             rm_class,
             channel_num: ch_num,
             user_area_offset: area.offset,
@@ -2427,6 +2378,7 @@ impl DisplayEngineState {
             mem_size: 0,
             mem_alloc: 0,
         };
+        self.next_alloc_seq = self.next_alloc_seq.wrapping_add(1).max(1);
         self.channels[free_idx] = slot;
         Ok(slot)
     }
@@ -2634,6 +2586,19 @@ impl DisplayEngineState {
         ))
     }
 
+    /// Bring-up diagnostic: kernel VA and recorded backing size for active
+    /// slot `index`, so a bounded dump can never read past the allocation.
+    pub fn diag_channel_backing(&self, index: usize) -> Option<(u64, u32)> {
+        if index >= MAX_DISP_CHANNEL_SLOTS {
+            return None;
+        }
+        let slot = &self.channels[index];
+        if !slot.active || slot.mem_kva == 0 || slot.mem_size == 0 {
+            return None;
+        }
+        Some((slot.mem_kva, slot.mem_size))
+    }
+
     /// Bring-up diagnostic: kernel VA of the backing page for active slot `index`.
     pub fn diag_channel_kva(&self, index: usize) -> Option<u64> {
         if index >= MAX_DISP_CHANNEL_SLOTS {
@@ -2795,6 +2760,47 @@ impl DisplayEngineState {
             }
             i += 1;
         }
+    }
+
+    /// Records the display GPU that owns a live channel slot.
+    ///
+    /// Idempotent for the current owner. A slot that already belongs to a
+    /// different GPU is refused rather than silently moved: the backing token
+    /// did not move, so the old GPU's drain would skip it and the new GPU's
+    /// drain would release it. Reassigning needs an explicit transfer path.
+    pub fn set_channel_gpu_for(&mut self, client: u32, h_object: u32, gpu: u32) -> bool {
+        let Some(index) = self.channel_index_from(client, h_object) else {
+            return false;
+        };
+        let slot = &mut self.channels[index];
+        if slot.gpu_assigned && slot.gpu != gpu {
+            return false;
+        }
+        slot.gpu = gpu;
+        slot.gpu_assigned = true;
+        true
+    }
+
+    /// Chunked per-GPU teardown: clears at most `out.len()` live slots owned
+    /// by `gpu` and writes each backing token into `out`.
+    ///
+    /// Only slots whose owner was recorded by [`Self::set_channel_gpu_for`] are
+    /// candidates: a fresh slot carries `gpu == 0` because it is unassigned,
+    /// not because GPU 0 owns it. Internal (handle-only) slots are never
+    /// cleared by a GPU drain.
+    pub fn take_gpu_memory_chunk(&mut self, gpu: u32, out: &mut [u64]) -> usize {
+        let mut written = 0usize;
+        let mut i = 0usize;
+        while i < MAX_DISP_CHANNEL_SLOTS && written < out.len() {
+            let slot = &self.channels[i];
+            if slot.active && !slot.internal && slot.gpu_assigned && slot.gpu == gpu {
+                out[written] = slot.mem_alloc;
+                self.channels[i] = DispChannelSlot::default();
+                written += 1;
+            }
+            i += 1;
+        }
+        written
     }
 
     /// Chunked per-client teardown: clears at most `out.len()` live slots
@@ -3079,22 +3085,7 @@ impl DisplayEngineState {
         params: &mut [u8],
         irqs: &mut DispIrqRegistry,
     ) -> Option<u32> {
-        #[inline(always)]
-        fn rd_u32(b: &[u8], off: usize) -> u32 {
-            u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-        }
-        #[inline(always)]
-        fn rd_u16(b: &[u8], off: usize) -> u16 {
-            u16::from_le_bytes([b[off], b[off + 1]])
-        }
-        #[inline(always)]
-        fn wr_u32(b: &mut [u8], off: usize, v: u32) {
-            let le = v.to_le_bytes();
-            b[off] = le[0];
-            b[off + 1] = le[1];
-            b[off + 2] = le[2];
-            b[off + 3] = le[3];
-        }
+        use crate::le::idx::{put_u32 as wr_u32, u16 as rd_u16, u32 as rd_u32};
 
         if (cmd >> 16) != 0x0073 {
             return None;
@@ -3141,7 +3132,10 @@ impl DisplayEngineState {
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE => {
-                if params.len() < 16 {
+                let min_len =
+                    crate::rmapi::abi::system_get_active_param_size(crate::rmapi::abi::current())
+                        as usize;
+                if params.len() < min_len {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 // No production caller applies modesets to this model in the
@@ -3155,6 +3149,10 @@ impl DisplayEngineState {
                     return None;
                 }
                 wr_u32(params, 0x0c, self.active_display_mask);
+                if params.len() >= 20 {
+                    // R620 appended `staleSorIndex` (+0x10, ctrl0073system.h:669).
+                    wr_u32(params, 0x10, 0);
+                }
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HEAD_ROUTING_MAP => {
@@ -3390,19 +3388,6 @@ impl DisplayEngineState {
                 // DCB-table read once the output-enumeration agent exposes it.
                 wr_u32(params, 0x18, 0x61);
                 wr_u32(params, 0x1c, 0);
-                Some(NV_OK)
-            }
-            ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ => {
-                if params.len() < core::mem::size_of::<Nv0073MaxPixelClockParams>() {
-                    return Some(NV_ERR_INVALID_ARGUMENT);
-                }
-                // `_nv025608rm+0x22..+0x3f` resolves `params[0]` first; every
-                // failure path returns that lookup status and leaves `params[4]`
-                // untouched (the stock caller pre-zeroes it).
-                if !self.display_selector_valid(rd_u32(params, 0)) {
-                    return Some(NV_ERR_OBJECT_NOT_FOUND);
-                }
-                wr_u32(params, 4, self.max_pixel_clock_khz());
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_PCLK_LIMIT => {
@@ -3712,7 +3697,6 @@ const _: () = {
     assert!(core::mem::size_of::<Nv0073GetScanlineParams>() == 32);
     assert!(core::mem::size_of::<Nv0073GetSupportedParams>() == 12);
     assert!(core::mem::size_of::<Nv0073GetSupportedDisplaysParams>() == 12);
-    assert!(core::mem::size_of::<Nv0073MaxPixelClockParams>() == 8);
     assert!(core::mem::size_of::<Nv0073GetPclkLimitParams>() == 20);
     assert!(core::mem::size_of::<Nv0073OrGetInfoParams>() == 56);
     assert!(core::mem::offset_of!(Nv0073OrGetInfoParams, or_type) == 0x0c);
@@ -4319,89 +4303,17 @@ mod tests {
     }
 
     #[test]
-    fn max_pixel_clock_matches_nv025608rm() {
+    fn boot_display_query_reaches_rm_without_a_synthetic_pixel_clock() {
         let mut disp = DisplayEngineState::new_headless();
         let mut irqs = DispIrqRegistry::new();
-        disp.configure_display(ArchFamily::Ampere, 4, 0xff, 0x05, &[]);
-
-        // HDMI 2.1 FRL class ceiling: 1,200,000 kHz in params[4].
-        let mut p = [0u8; 8];
-        assert_eq!(
-            disp.handle_nv0073_ctrl(
-                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ,
-                &mut p,
-                &mut irqs,
-            ),
-            Some(NV_OK)
-        );
-        assert_eq!(
-            u32::from_le_bytes([p[4], p[5], p[6], p[7]]),
-            ctrl::HDMI_FRL_MAX_PIXEL_CLOCK_KHZ
-        );
-
-        // A connected display bit is a valid routing key too.
-        p[0..4].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(
-            disp.handle_nv0073_ctrl(
-                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ,
-                &mut p,
-                &mut irqs,
-            ),
-            Some(NV_OK)
-        );
-
-        // Disconnected display bit: the RM lookup fails with OBJECT_NOT_FOUND
-        // and params[4] keeps the caller's zero.
-        p[0..4].copy_from_slice(&2u32.to_le_bytes());
-        p[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(
-            disp.handle_nv0073_ctrl(
-                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ,
-                &mut p,
-                &mut irqs,
-            ),
-            Some(NV_ERR_OBJECT_NOT_FOUND)
-        );
-        assert_eq!(u32::from_le_bytes([p[4], p[5], p[6], p[7]]), 0);
-
-        // Undersized parameter block.
-        assert_eq!(
-            disp.handle_nv0073_ctrl(
-                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ,
-                &mut [0u8; 4],
-                &mut irqs,
-            ),
-            Some(NV_ERR_INVALID_ARGUMENT)
-        );
-
-        // No connected display at all.
-        let mut none = DisplayEngineState::new_headless();
-        none.configure_display(ArchFamily::Ampere, 4, 0xff, 0, &[]);
-        assert_eq!(
-            none.handle_nv0073_ctrl(
-                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ,
-                &mut [0u8; 8],
-                &mut irqs,
-            ),
-            Some(NV_ERR_OBJECT_NOT_FOUND)
-        );
-
-        // TMDS generation reports the 340 MHz ceiling (_nv024123rm's 0x53020).
-        let mut tmds = DisplayEngineState::new_headless();
-        tmds.configure_display(ArchFamily::Volta, 4, 0xff, 0x01, &[]);
-        let mut t = [0u8; 8];
-        assert_eq!(
-            tmds.handle_nv0073_ctrl(
-                ctrl::NV0073_CTRL_CMD_SPECIFIC_GET_MAX_PIXEL_CLOCK_FREQ,
-                &mut t,
-                &mut irqs,
-            ),
-            Some(NV_OK)
-        );
-        assert_eq!(
-            u32::from_le_bytes([t[4], t[5], t[6], t[7]]),
-            ctrl::HDMI_TMDS_MAX_PIXEL_CLOCK_KHZ
-        );
+        for (family, connected) in [(ArchFamily::Volta, 1), (ArchFamily::Ampere, 3)] {
+            disp.configure_display(family, 4, 0xff, connected, &[]);
+            let mut params = [0; 8];
+            // NV0073_CTRL_SYSTEM_GET_BOOT_DISPLAYS_PARAMS for subdevice zero.
+            let result = disp.handle_nv0073_ctrl(0x0073_011e, &mut params, &mut irqs);
+            assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), 0);
+            assert_eq!(result, None, "no boot handoff is available in this state");
+        }
     }
 
     #[test]
@@ -5122,6 +5034,17 @@ mod tests {
     }
 
     #[test]
+    fn recycled_channel_handle_has_a_new_allocation_generation() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        let first = disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        disp.detach_object_for(7, 0x2001).unwrap();
+        let second = disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        assert_ne!(first.alloc_seq, 0);
+        assert_ne!(first.alloc_seq, second.alloc_seq);
+    }
+
+    #[test]
     fn client_teardown_retires_only_that_clients_slots() {
         let mut disp = DisplayEngineState::new_headless();
         disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
@@ -5137,6 +5060,58 @@ mod tests {
         assert!(!disp.owns_channel_object_for(1, 0x11));
         assert!(disp.owns_channel_object_for(2, 0x10));
         assert_eq!(disp.take_client_memory_chunk(1, &mut tokens), 0);
+    }
+
+    #[test]
+    fn gpu_teardown_needs_an_assigned_owner_and_skips_internal_slots() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        disp.attach_channel_memory_for(7, 0x2001, 0x1000, 0x2000, DISP_CHANNEL_MEM_SIZE, 7)
+            .unwrap();
+
+        let mut tokens = [0u64; 8];
+        // A freshly allocated slot is unassigned, so GPU 0 does not own it.
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 0);
+        assert!(disp.owns_channel_object_for(7, 0x2001));
+
+        // Explicit GPU 0 ownership is distinct from "unassigned".
+        assert!(disp.set_channel_gpu_for(7, 0x2001, 0));
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 1);
+        assert_eq!(tokens[0], 7);
+        assert!(!disp.owns_channel_object_for(7, 0x2001));
+
+        // Internal (handle-only) slots stay outside every GPU drain even if a
+        // caller forces the ownership fields.
+        disp.alloc_object(0x2002, 0xc67d, 0, 0).unwrap();
+        let internal = (0..MAX_DISP_CHANNEL_SLOTS)
+            .find(|&i| disp.channels[i].active && disp.channels[i].h_object == 0x2002)
+            .expect("internal slot");
+        disp.channels[internal].gpu = 0;
+        disp.channels[internal].gpu_assigned = true;
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 0);
+        assert!(disp.channels[internal].active);
+    }
+
+    #[test]
+    fn gpu_assignment_refuses_a_silent_owner_change() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Turing, 4, 0xff, 0x01, &[]);
+        disp.alloc_object_for(7, 0x2001, 0xc67d, 0, 0).unwrap();
+        disp.attach_channel_memory_for(7, 0x2001, 0x1000, 0x2000, DISP_CHANNEL_MEM_SIZE, 7)
+            .unwrap();
+
+        assert!(disp.set_channel_gpu_for(7, 0x2001, 0));
+        // Idempotent for the current owner.
+        assert!(disp.set_channel_gpu_for(7, 0x2001, 0));
+        // A second owner is refused; the backing did not move with it.
+        assert!(!disp.set_channel_gpu_for(7, 0x2001, 1));
+
+        let mut tokens = [0u64; 8];
+        assert_eq!(disp.take_gpu_memory_chunk(1, &mut tokens), 0);
+        assert!(disp.owns_channel_object_for(7, 0x2001));
+        assert_eq!(disp.take_gpu_memory_chunk(0, &mut tokens), 1);
+        assert_eq!(tokens[0], 7);
     }
 
     #[test]
@@ -5409,6 +5384,38 @@ mod tests {
             Some(NV_OK)
         );
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0x04);
+
+        // R620 20-byte struct: under R580 clears trailing `staleSorIndex`; under GMC rejects 16 B
+        // and serves 20 B cleanly.
+        let mut p20 = [0xffu8; 20];
+        assert_eq!(
+            routed.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE, &mut p20, &mut irqs),
+            Some(NV_OK)
+        );
+        assert_eq!(u32::from_le_bytes(p20[12..16].try_into().unwrap()), 0x04);
+        assert_eq!(u32::from_le_bytes(p20[16..20].try_into().unwrap()), 0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let mut p16_gmc = [0u8; 16];
+        let mut p20_gmc = [0xffu8; 20];
+        let r16 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p16_gmc,
+            &mut irqs,
+        );
+        let r20 = routed.handle_nv0073_ctrl(
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE,
+            &mut p20_gmc,
+            &mut irqs,
+        );
+        crate::rmapi::abi::set_thread_override(None);
+        assert_eq!(r16, Some(NV_ERR_INVALID_ARGUMENT));
+        assert_eq!(r20, Some(NV_OK));
+        assert_eq!(
+            u32::from_le_bytes(p20_gmc[12..16].try_into().unwrap()),
+            0x04
+        );
+        assert_eq!(u32::from_le_bytes(p20_gmc[16..20].try_into().unwrap()), 0);
     }
 
     #[test]

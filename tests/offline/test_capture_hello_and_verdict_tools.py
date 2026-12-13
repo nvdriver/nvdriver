@@ -23,6 +23,17 @@ def load_module(name: str, rel_path: str):
 
 
 class TestBringupVerdict(unittest.TestCase):
+    def test_pri_error_words_cannot_confirm_register_state(self):
+        mod = load_module("bringup_verdict", "tools/bringup_verdict.py")
+        # The low bits of these error words happen to match the success masks.
+        bar1 = {"result": "00000000", "block_1704_after_bind": "badf0000",
+                "bind_status_1710": "badf1000"}
+        reasons = mod.bar1_failures(True, bar1)
+        self.assertTrue(any("0x1704 AFTER THE BIND" in reason for reason in reasons))
+        self.assertTrue(any("BIND STATUS 0x1710" in reason for reason in reasons))
+        reasons = mod.failures(8, {"sec2_stop": "bad00005"}, {}, None)
+        self.assertTrue(any("SEC2 NOT CONFIRMED STOPPED" in reason for reason in reasons))
+
     def test_builtin_check_passes(self) -> None:
         res = subprocess.run(
             [sys.executable, str(ROOT / "tools/bringup_verdict.py"), "--check"],
@@ -169,26 +180,32 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 )
                 self.assertEqual(bad_to.returncode, 2, f"timeout={bad_timeout!r}: {bad_to.stdout}{bad_to.stderr}")
 
-    def test_replay_live_rejects_unknown_flags_and_missing_golden(self) -> None:
-        script = str(ROOT / "tools/ioctl_capture/replay_live.sh")
-        res = subprocess.run(["sh", script, "--bogus"], capture_output=True, text=True)
-        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-        res2 = subprocess.run(["sh", script, "--update", "extra"], capture_output=True, text=True)
-        self.assertEqual(res2.returncode, 2, res2.stdout + res2.stderr)
-
+    def test_replay_live_arguments_without_golden(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp_root = Path(td)
-            (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            (tmp_root / "tools/ioctl_capture/replay_live.sh").write_text(
-                (ROOT / "tools/ioctl_capture/replay_live.sh").read_text()
-            )
-            res3 = subprocess.run(
-                ["sh", str(tmp_root / "tools/ioctl_capture/replay_live.sh")],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res3.returncode, 2, res3.stdout + res3.stderr)
-            self.assertIn("missing golden capture", res3.stderr)
+            root = Path(td)
+            script = root / "tools/ioctl_capture/replay_live.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text((ROOT / "tools/ioctl_capture/replay_live.sh").read_text())
+
+            def run(*args):
+                return subprocess.run(["sh", script, *args], capture_output=True, text=True, timeout=5)
+
+            for flag in ("-h", "--help"):
+                result = run(flag)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("--update", result.stdout)
+                self.assertIn("baseline", result.stdout)
+                self.assertEqual(result.stderr, "")
+            self.assertFalse((root / "captures").exists())
+
+            for args in (("--bogus",), ("--update", "extra"), ("--help", "--update"), ("--update", "-h")):
+                result = run(*args)
+                self.assertEqual(result.returncode, 2, args)
+                self.assertIn("usage:", result.stderr)
+            for args in ((), ("--update",)):
+                result = run(*args)
+                self.assertEqual(result.returncode, 2, args)
+                self.assertIn("missing golden capture", result.stderr)
 
 
 if __name__ == "__main__":

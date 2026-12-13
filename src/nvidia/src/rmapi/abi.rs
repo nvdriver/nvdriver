@@ -156,6 +156,27 @@ pub fn gpu_info_max_list_size() -> usize {
     }
 }
 
+/// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
+/// `60` B on R580 (`580.178.04` `ctrl0073dp.h:1725-1744`), `64` B on GMCAPI/R620+
+/// (`620.73.04` `ctrl0073dp.h:1725-1745`, which inserted `bPollingEnabledForDpMstDetection`
+/// and `bIsInternalDpTunnelingSupported` plus 2 B alignment padding before `DSC`).
+pub const fn dp_get_caps_param_size(abi: Abi) -> u32 {
+    match abi {
+        Abi::R580 => 60,
+        Abi::Gmc => 64,
+    }
+}
+
+/// Parameter-block size of `NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE` (`0x0073_010c`) under `abi`:
+/// `16` B on R580 (`580.178.04` `ctrl0073system.h:650-655`), `20` B on GMCAPI/R620+
+/// (`620.73.04` `ctrl0073system.h:664-670`, which appended `staleSorIndex`).
+pub const fn system_get_active_param_size(abi: Abi) -> u32 {
+    match abi {
+        Abi::R580 => 16,
+        Abi::Gmc => 20,
+    }
+}
+
 /// The size of the allocation parameter block `NV_ESC_RM_ALLOC` copies in for `class` under the active
 /// interface (`serverAllocApiCopyIn`: the class's `allocParamSize`; a required block without a pointer is
 /// INVALID_ARGUMENT; an optional one without a pointer is 0 bytes). Under 615 the size comes from the 615
@@ -252,11 +273,18 @@ pub fn binary_api(abi: Abi, class: u32) -> Option<bool> {
 pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
     match abi {
         Abi::R580 => true,
-        // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body
+        // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
+        // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
+        // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
+        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's zero-and-OK body matches both.
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
-                && crate::rmapi::server::control_info_in(Abi::R580, cmd)
-                    .is_some_and(|m| m.param_size == size)
+                && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
+                    size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else {
+                    crate::rmapi::server::control_info_in(Abi::R580, cmd)
+                        .is_some_and(|m| m.param_size == size)
+                }
         }
     }
 }

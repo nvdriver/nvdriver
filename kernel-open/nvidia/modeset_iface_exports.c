@@ -44,8 +44,16 @@ extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
 extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
                                         u64 *out_bar1_phys);
+extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
+                                  u64 *out_bar1_phys, u64 *out_cookie);
+extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
+extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
+                                                 struct page ***out_pages,
+                                                 u32 *out_page_count,
+                                                 u64 *out_size,
+                                                 u64 *out_pin_token);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
                                           u32 h_device, u32 h_memory,
                                           u32 h_class, u64 phys_addr,
@@ -56,6 +64,14 @@ extern u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client,
                                           u32 flags, u64 offset, u64 limit);
 extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client,
                                          u32 h_channel, u32 h_ctxdma);
+extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
+                                     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
+                                     const void *mode, void *out_plan);
+extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_caps_len,
+                                               u32 link_bw, u32 lanes, u64 pclk_hz,
+                                               u32 hactive, u32 htotal, u32 bpc,
+                                               u32 *out_tu_size, u32 *out_watermark,
+                                               u32 *out_hblank_sym, u32 *out_vblank_sym);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
@@ -358,12 +374,17 @@ EXPORT_SYMBOL(nv_rs_modeset_dispatch_irq);
 EXPORT_SYMBOL(nv_rs_modeset_vram_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_vram_free);
 EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
+EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
+EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
+EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);
+EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
+EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);

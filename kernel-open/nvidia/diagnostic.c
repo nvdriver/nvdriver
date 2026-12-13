@@ -13,6 +13,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "dma_adapter.h"
 #include "ioctl_policy.h"
 #include "pci_driver.h"
 #include "gpu_owner.h"
@@ -244,6 +245,9 @@ static int __init nvidia_rs_init(void)
     /* Publish fops only after every owning subsystem is initialized. */
     status=misc_register(&nv_rs_control);
     if (status) { nv_rs_pci_driver_unregister(); nv_rs_sriov_reveal_exit(); nv_rs_uvm_node_exit(); nv_rs_rmapi_node_exit(); goto fail_software_manager; }
+    /* Commit module init once no fallible step remains so GV100 tuning and
+     * recovery reservations stay disabled during init-error unwind windows. */
+    nv_rs_gpu_module_init_commit();
     pr_info("nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n",
             protocol_version, nv_rs_runtime_engines() ? 1u : 0u);
     return 0;
@@ -269,6 +273,14 @@ static void __exit nvidia_rs_exit(void)
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);
     drain_software_manager();
     kfree(nv_rs_device_state);
+    /* Read after teardown: healthy contexts have closed and returned their
+     * tokens, so a non-zero count is exactly what no longer has an owner. */
+    {
+        unsigned int retained = nv_rs_dma_retained_count();
+        if (retained)
+            pr_warn("nvidia_rs: unloading leaves %u retained DMA token(s); their allocations are not reclaimed\n",
+                    retained);
+    }
 }
 module_init(nvidia_rs_init);
 module_exit(nvidia_rs_exit);

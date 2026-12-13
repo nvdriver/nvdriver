@@ -47,7 +47,7 @@ const EMPTY: Table = Table {
 
 fn client<const C: usize, const R: usize>(
     server: &mut Server<C, R>,
-    objects: &mut AnyClass,
+    objects: &mut impl Objects,
 ) -> u32 {
     let mut request = Alloc {
         root: 0,
@@ -65,7 +65,7 @@ fn client<const C: usize, const R: usize>(
 
 fn child<const C: usize, const R: usize>(
     server: &mut Server<C, R>,
-    objects: &mut AnyClass,
+    objects: &mut impl Objects,
     root: u32,
     parent: u32,
     handle: u32,
@@ -211,6 +211,133 @@ fn channels_and_groups_go_before_everything_else_of_a_client() {
     }
     assert!(position(0x141) < position(0x140) && position(0x140) < position(0x130));
     assert_eq!(*objects.destroyed.last().unwrap(), root);
+}
+
+/// The channel groups and the channel without a group, in the order the free destroys them.
+#[test]
+fn high_priority_free_roots_are_the_topmost_groups_and_channels_in_free_order() {
+    for target in [0x100u32, 0] {
+        let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+        let mut objects = AnyClass {
+            destroyed: Vec::new(),
+        };
+        let (root, _) = workload_tree(&mut server, &mut objects);
+        // A channel directly below the device, with an engine object.
+        for (parent, handle, class) in [(0x100, 0x180, 0xc36f), (0x180, 0x181, 0xc3c0)] {
+            assert_eq!(
+                child(&mut server, &mut objects, root, parent, handle, class),
+                status::OK
+            );
+        }
+        let handle = if target == 0 { root } else { target };
+        let resources = server.resource_count();
+        let roots = server.high_priority_free_roots(Some(CALLER.owner), root, handle, &objects);
+        assert_eq!(server.resource_count(), resources);
+        assert!(objects.destroyed.is_empty());
+
+        assert_eq!(
+            server.free(&CALLER, root, handle, &mut objects).status,
+            status::OK
+        );
+        let topmost = [0x130u32, 0x160, 0x180];
+        let in_free_order: Vec<u32> = objects
+            .destroyed
+            .iter()
+            .copied()
+            .filter(|h| topmost.contains(h))
+            .collect();
+        assert_eq!(roots.as_slice(), in_free_order, "target {target:#x}");
+        assert_eq!(roots.len(), 3);
+        // Each of them, with its subtree, goes before the memory and the VA space.
+        let position = |h: u32| objects.destroyed.iter().position(|d| *d == h).unwrap();
+        for early in [
+            0x130, 0x131, 0x140, 0x141, 0x150, 0x160, 0x161, 0x180, 0x181,
+        ] {
+            for late in [0x110, 0x120, 0x121] {
+                assert!(position(early) < position(late), "{early:#x} {late:#x}");
+            }
+        }
+    }
+
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (root, _) = workload_tree(&mut server, &mut objects);
+    let mut count = |owner: Option<u64>, client: u32, handle: u32| {
+        server
+            .high_priority_free_roots(owner, client, handle, &objects)
+            .len()
+    };
+    assert_eq!(count(None, root, 0x100), 2);
+    // Another file's client: its free would be refused.
+    assert_eq!(count(Some(CALLER.owner + 1), root, 0x100), 0);
+    // A channel group: only what is below it is passed, and its channels have a high-priority parent.
+    assert_eq!(count(None, root, 0x130), 0);
+    // A subdevice (no channels below), an unknown handle, an unknown client.
+    assert_eq!(count(None, root, 0x101), 0);
+    assert_eq!(count(None, root, 0x999), 0);
+    assert_eq!(count(None, root ^ 1, root ^ 1), 0);
+}
+
+/// The kernel frees the roots one by one, and each free can free in this server again, which
+/// rebuilds the scratch list the roots were found in (a walk of that list across the frees read
+/// past its end).
+#[test]
+fn high_priority_free_roots_outlive_a_free_between_them() {
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (root, _) = workload_tree(&mut server, &mut objects);
+    let roots = server.high_priority_free_roots(Some(CALLER.owner), root, 0x100, &objects);
+    assert!(server.free_object(root, 0x121, &mut objects));
+    assert_eq!(roots.as_slice(), [0x130, 0x160]);
+    for &h in roots.as_slice() {
+        assert!(server.free_object(root, h, &mut objects));
+    }
+    assert!(server.resource_meta(root, 0x130).is_none());
+    assert!(server.resource_meta(root, 0x160).is_none());
+}
+
+#[test]
+fn high_priority_free_roots_skip_invalidated_dependants() {
+    // A second device's channel group depends on the first device's VA space: freeing the first
+    // device invalidates the group without freeing it, so it is not passed.
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = Dependant {
+        dependant: 0x230,
+        owner: 0x110,
+        controlled: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    for (parent, handle, class) in [
+        (root, 0x100, 0x80),
+        (0x100, 0x110, 0x90f1),
+        (0x100, 0x130, 0xa06c),
+        (root, 0x200, 0x80),
+        (0x200, 0x230, 0xa06c),
+    ] {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK,
+            "{handle:#x}"
+        );
+    }
+    let mut roots = server
+        .high_priority_free_roots(Some(CALLER.owner), root, root, &objects)
+        .as_slice()
+        .to_vec();
+    roots.sort();
+    // Freeing the whole client frees both groups.
+    assert_eq!(roots, [0x130, 0x230]);
+    let roots = server.high_priority_free_roots(Some(CALLER.owner), root, 0x100, &objects);
+    assert_eq!(roots.as_slice(), [0x130]);
+    assert_eq!(
+        server.free(&CALLER, root, 0x100, &mut objects).status,
+        status::OK
+    );
+    assert!(server.resource_meta(root, 0x230).is_some());
 }
 
 #[test]
@@ -713,13 +840,66 @@ fn may_share_follows_the_dup_share_policy() {
 /// returned 100.
 #[test]
 fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
-    for cmd in [0x0080_1401, 0x2080_8165, 0x2080_183c, 0x2080_0195] {
+    for cmd in [
+        0x0080_1401,
+        0x0080_1402,
+        0x2080_8165,
+        0x2080_183c,
+        0x2080_0195,
+        0x2080_01a3,
+    ] {
         assert!(gsp_host_side_control(cmd), "{cmd:#x}");
     }
     let flags = control_info(0x2080_0195).unwrap().flags;
     assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    let fabric_flags = control_info(0x2080_01a3).unwrap().flags;
+    assert_eq!(
+        fabric_flags & 0x40,
+        0,
+        "0x208001a3 has no ROUTE_TO_PHYSICAL"
+    );
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
+
+    // The GSP-RM escape fallback must never forward host-side 0x2a controls (including 0x2080_01a3)
+    // when an active GSP session exists; short (< 12 B) buffers stay governed by ownership alone.
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    for host_cmd in [
+        0x0080_1401,
+        0x0080_1402,
+        0x2080_8165,
+        0x2080_183c,
+        0x2080_0195,
+        0x2080_01a3,
+    ] {
+        let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
+        assert!(
+            !node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            "host-side cmd {host_cmd:#x} must not forward to GSP-RM"
+        );
+    }
+    let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let short_top = escape_top(&[mine, 0xcaf0_0001]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
+
+    // Under Gmc, GSS-legacy 0x2080_8165 (bit 15 set) remains GSP-RM-owned and must still forward,
+    // while non-GSS-legacy host-side controls (e.g. 0x2080_01a3) stay host-only.
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let gss_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_8165, 0, 0, 0, 0, 0]);
+    let fabric_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_01a3, 0, 0, 0, 0, 0]);
+    let gss_allowed = node.gsp_forward_allowed(&CALLER, 0x2a, &gss_top);
+    let fabric_allowed = node.gsp_forward_allowed(&CALLER, 0x2a, &fabric_top);
+    crate::rmapi::abi::set_thread_override(None);
+    assert!(
+        gss_allowed,
+        "0x2080_8165 is GSS-legacy under Gmc and must still forward to GSP-RM"
+    );
+    assert!(!fabric_allowed, "0x2080_01a3 must stay host-side under Gmc");
 }
 
 #[test]
@@ -759,4 +939,29 @@ fn gss_legacy_controls_are_not_sized_by_an_exported_row_under_615() {
     abi::set_thread_override(None);
     assert_eq!(gss, ControlPlan::Copy(7));
     assert_eq!(ordinary, ControlPlan::Done(status::INVALID_ARGUMENT));
+}
+
+#[test]
+fn global_control_index_preserves_first_match_and_misses() {
+    use super::control_lookup::first_by_id;
+    use super::control_table::METHODS;
+    for method in &METHODS {
+        let expected = METHODS.iter().find(|entry| entry.id == method.id);
+        assert!(core::ptr::eq(
+            first_by_id(method.id).unwrap(),
+            expected.unwrap()
+        ));
+        for neighbor in [method.id.wrapping_sub(1), method.id.wrapping_add(1)] {
+            assert_eq!(
+                first_by_id(neighbor),
+                METHODS.iter().find(|entry| entry.id == neighbor)
+            );
+        }
+    }
+    for command in [0, 1, u32::MAX] {
+        assert_eq!(
+            first_by_id(command),
+            METHODS.iter().find(|entry| entry.id == command)
+        );
+    }
 }
