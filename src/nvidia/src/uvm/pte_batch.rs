@@ -46,6 +46,8 @@
 //! * [`PteBatch`] is neither `Copy` nor `Clone`: the inline fragment belongs to the sink, so a copy holding
 //!   an open fragment would check its own size against another batch's bytes.
 
+use crate::le;
+
 /// `UVM_PTE_BATCH_MAX_PTES` (`uvm_pte_batch.h:60`): PTEs queued for memsets before switching to inline.
 pub const PTE_BATCH_MAX_PTES: usize = 4;
 
@@ -425,9 +427,7 @@ impl<'a, S: PushSink> PteBatch<'a, S> {
             i += 1;
         }
         if extra != 0 {
-            for byte in self.sink.inline_reserve(extra).iter_mut() {
-                *byte = 0;
-            }
+            le::idx::zero(self.sink.inline_reserve(extra));
         }
     }
 
